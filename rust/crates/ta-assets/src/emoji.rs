@@ -2,7 +2,6 @@
 //! Shared custom emoji queue. Capture only notes new IDs. Rearming terminal
 //! failures and scanning historical messages belong to CLI maintenance.
 use crate::{complete, directory, receive};
-use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{Executor, QueryBuilder, Transaction};
 use std::{
@@ -285,7 +284,7 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
             )
             .bind(doc.id)
             .bind(name)
-            .bind(Utc::now().naive_utc())
+            .bind(ta_db::Stamp(ta_clock::now().naive_utc()))
             .execute(pool)
             .await?
             .rows_affected()

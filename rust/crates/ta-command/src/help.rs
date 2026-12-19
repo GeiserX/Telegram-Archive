@@ -4,10 +4,10 @@
 // Usage is the first paragraph, including argparse's continuation indents.
 pub(super) fn text(export_only: bool, name: &str) -> &'static str {
     match (export_only, name) {
-        (false, "telegram-archive") => {
-            r#"usage: telegram-archive [-h] [--data-dir PATH] <command> ...
+        (false, "archive-tg") => {
+            r#"usage: archive-tg [-h] [--data-dir PATH] <command> ...
 
-Telegram Archive - Automated Telegram Backup
+Archive-TG - Automated Telegram Backup (also available as telegram-archive)
 
 positional arguments:
   <command>             Command to execute
@@ -43,59 +43,46 @@ options:
 
 GETTING STARTED:
 
-  1. First time setup (authenticate with Telegram):
-     telegram-archive auth
-     telegram-archive auth --qr      # When the code never arrives
+  Sign in with a code or scan a QR code.
+    archive-tg auth
+    archive-tg auth --qr
 
-  2. Installed with pip? Create the database schema, and again after upgrades
-     (the Docker image does this itself on start):
-     telegram-archive migrate
+  To reuse a 9.x session instead, stop 9.x first. For multiple accounts,
+  add --account N to select the account.
+    archive-tg auth import-telethon --from ./data/session/telegram_backup.session
 
-  3. Run backup:
-     telegram-archive backup       # One-time manual backup
-     telegram-archive schedule     # Continuous scheduled backups (recommended)
+  Prepare the database, then run one backup or start the scheduler.
+    archive-tg migrate
+    archive-tg backup
+    archive-tg schedule
 
-  4. View and export data:
-     telegram-archive list-chats   # List all backed up chats
-     telegram-archive stats        # Show backup statistics
-     telegram-archive status       # Is the archive healthy? (exit code 1 if not)
-     telegram-archive check-media  # Any media file missing? (--repair fixes them)
-     telegram-archive export -o file.json  # Export to JSON
-     telegram-archive export-chat --chat @name --format html --media photo,video  # One chat, as the viewer exports it
-
-  5. Import Telegram Desktop exports:
-     telegram-archive import -p /path/to/export              # JSON (full account export)
-     telegram-archive import -p /path/to/export -c -1001234567890 --merge
-     telegram-archive import -p /path/to/chat_folder -c 123  # HTML (per-chat export)
-
-LOCAL DEVELOPMENT:
-
-  Use --data-dir to specify an alternative data location (default: /data):
-    telegram-archive --data-dir ./data list-chats
-    telegram-archive --data-dir ~/telegram-data backup
-
-  Or use the Python module directly:
-    python -m telegram_archive --data-dir ./data list-chats
+  Inspect the archive, export messages or import a Telegram Desktop export.
+    archive-tg --data-dir ./data list-chats
+    archive-tg stats
+    archive-tg status
+    archive-tg check-media
+    archive-tg export -o file.json
+    archive-tg export-chat --chat @name --format html --media photo,video
+    archive-tg import -p ./export
+    archive-tg import -p ./chat -c -1001234567890 --merge
 
 DOCKER USAGE:
 
-  Authentication (first time only):
-    docker run -it --rm --env-file .env \
-      -v ./data:/data \
-      drumsergio/telegram-archive:<version> \
-      python -m telegram_archive auth
+  Keep Telegram credentials in telegram.env for the backup container only.
+  Sign in once, then start the scheduler with the same data volume.
+    docker run --rm -it --env-file .env --env-file telegram.env \
+      -v ./data:/data drumsergio/archive-tg:10.0.0 archive-tg auth
+    docker run -d --env-file .env --env-file telegram.env \
+      -v ./data:/data drumsergio/archive-tg:10.0.0 archive-tg schedule
 
-  Start scheduled backups:
-    docker run -d --env-file .env \
-      -v ./data:/data \
-      drumsergio/telegram-archive:<version> \
-      python -m telegram_archive schedule
+  The v10 image wrapper translates supported 9.x Python module invocations
+  to native archive-tg commands.
 
-For more information, visit: https://github.com/GeiserX/Telegram-Archive
+For more information, visit: https://github.com/GeiserX/Archive-TG
 "#
         }
         (false, "auth") => {
-            r#"usage: telegram-archive auth [-h] [--qr]
+            r#"usage: archive-tg auth [-h] [--qr]
 
 Set up Telegram authentication. Creates a session file for future use.
 
@@ -106,7 +93,7 @@ options:
 "#
         }
         (false, "backup") => {
-            r#"usage: telegram-archive backup [-h]
+            r#"usage: archive-tg backup [-h]
 
 Execute a one-time backup of all configured chats.
 
@@ -115,7 +102,7 @@ options:
 "#
         }
         (false, "schedule") => {
-            r#"usage: telegram-archive schedule [-h]
+            r#"usage: archive-tg schedule [-h]
 
 Start the backup scheduler. Runs backups according to SCHEDULE env variable.
 
@@ -124,8 +111,8 @@ options:
 "#
         }
         (false, "export") => {
-            r#"usage: telegram-archive export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]
-                               [-e END_DATE] [--changed-since TIMESTAMP]
+            r#"usage: archive-tg export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]
+                         [-e END_DATE] [--changed-since TIMESTAMP]
 
 Export backup data to JSON format with optional filtering.
 
@@ -144,12 +131,11 @@ options:
 "#
         }
         (false, "export-chat") => {
-            r#"usage: telegram-archive export-chat [-h] --chat CHAT [--account N]
-                                    [--format {json,html}] [--media KINDS]
-                                    [--max-file-mb N] [--no-players]
-                                    [--from DATE] [--to DATE]
-                                    [--changed-since TIMESTAMP] [-o PATH]
-                                    [--force]
+            r#"usage: archive-tg export-chat [-h] --chat CHAT [--account N]
+                              [--format {json,html}] [--media KINDS]
+                              [--max-file-mb N] [--no-players] [--from DATE]
+                              [--to DATE] [--changed-since TIMESTAMP]
+                              [-o PATH] [--force]
 
 Export one chat to a file without the web viewer: JSON (the same bytes as the
 viewer's JSON export) or HTML pages in a ZIP that open offline (the same pages
@@ -187,7 +173,7 @@ options:
 "#
         }
         (false, "stats") => {
-            r#"usage: telegram-archive stats [-h]
+            r#"usage: archive-tg stats [-h]
 
 Display statistics about backed up chats, messages, and media.
 
@@ -196,7 +182,7 @@ options:
 "#
         }
         (false, "status") => {
-            r#"usage: telegram-archive status [-h] [--json]
+            r#"usage: archive-tg status [-h] [--json]
 
 Report the last backup run, listener state, media pipeline counts and database
 size, the same answer as the viewer's status panel, without the viewer. Exits
@@ -210,7 +196,7 @@ options:
 "#
         }
         (false, "check-media") => {
-            r#"usage: telegram-archive check-media [-h] [--repair] [-c CHAT_ID]
+            r#"usage: archive-tg check-media [-h] [--repair] [-c CHAT_ID]
 
 Check every downloaded media row of every account: is its file where the row
 says? A missing file is looked for on disk (under its name in _shared, in the
@@ -237,7 +223,7 @@ options:
 "#
         }
         (false, "list-chats") => {
-            r#"usage: telegram-archive list-chats [-h]
+            r#"usage: archive-tg list-chats [-h]
 
 Show a table of all chats in the backup database.
 
@@ -246,8 +232,8 @@ options:
 "#
         }
         (false, "import") => {
-            r#"usage: telegram-archive import [-h] -p PATH [-c CHAT_ID] [--dry-run]
-                               [--skip-media] [--merge]
+            r#"usage: archive-tg import [-h] -p PATH [-c CHAT_ID] [--dry-run] [--skip-media]
+                         [--merge]
 
 Import a Telegram Desktop chat export into the database. Supports both JSON
 format (result.json from Settings > Advanced > Export Telegram data) and HTML
@@ -268,7 +254,7 @@ options:
 "#
         }
         (false, "fill-gaps") => {
-            r#"usage: telegram-archive fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]
+            r#"usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]
 
 Scans backed-up chats for gaps in message ID sequences and recovers skipped
 messages from Telegram. Gaps are caused by API errors, rate limits, or
@@ -284,7 +270,7 @@ options:
 "#
         }
         (false, "backfill-topics") => {
-            r#"usage: telegram-archive backfill-topics [-h] -c CHAT_ID
+            r#"usage: archive-tg backfill-topics [-h] -c CHAT_ID
 
 Telegram Desktop HTML exports carry no forum-topic metadata, so imported forum
 messages land in the General topic. This resets the chat's sync cursor and
@@ -299,7 +285,7 @@ options:
 "#
         }
         (false, "migrate") => {
-            r#"usage: telegram-archive migrate [-h]
+            r#"usage: archive-tg migrate [-h]
 
 Apply every database migration the archive has not seen yet. Run it once
 before the first backup and again after each upgrade when installed with pip.
@@ -310,9 +296,9 @@ options:
 "#
         }
         (false, "merge") => {
-            r#"usage: telegram-archive merge [-h] --source SOURCE [--source-media DIR]
-                              [--account LABEL_OR_ID] [--add-missing-parents]
-                              [--dry-run]
+            r#"usage: archive-tg merge [-h] --source SOURCE [--source-media DIR]
+                        [--account LABEL_OR_ID] [--add-missing-parents]
+                        [--dry-run]
 
 Copy every account of another archive (the source) into this one (the target)
 under new account ids, with their chats, messages, media rows, versions,
@@ -338,7 +324,7 @@ options:
 "#
         }
         (false, "reclassify-round-videos") => {
-            r#"usage: telegram-archive reclassify-round-videos [-h] [-c CHAT_ID] [--dry-run]
+            r#"usage: archive-tg reclassify-round-videos [-h] [-c CHAT_ID] [--dry-run]
 
 Before 8.5.0 neither capture lane looked at the flag that marks a circular
 video message, so round videos were archived as ordinary videos and the viewer
@@ -357,7 +343,7 @@ options:
 "#
         }
         (false, "backfill-details") => {
-            r#"usage: telegram-archive backfill-details [-h] [-c CHAT_ID] [--apply]
+            r#"usage: archive-tg backfill-details [-h] [-c CHAT_ID] [--apply]
 
 Messages archived before locations, venues, live locations, contacts and polls
 were kept have a media row and no payload, so the viewer cannot draw their

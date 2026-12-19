@@ -5,7 +5,7 @@ use crate::{
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::SystemTime,
@@ -234,8 +234,14 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
             .is_some_and(|names| names.iter().any(|n| rule.allows(n, id)))
     };
     let scope = &chat.principal.scope;
-    let mut visible = HashSet::from([chat.account]);
-    if !scope.unrestricted() {
+    // Match search and the account picker. Direct account grants take precedence
+    // over chat refs. The display filter only controls which chats we show.
+    let mut visible = scope.allowed_accounts();
+    let mut holders = BTreeSet::new();
+    if visible.is_none()
+        && let Some(refs) = scope.allowed_chat_refs()
+    {
+        holders.insert(chat.account);
         let other: Vec<_> = rows
             .iter()
             .filter_map(|r| r["sender_account_id"].as_i64())
@@ -249,23 +255,19 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
             for r in args
                 .rows(
                     chat.db(),
-                    format!("SELECT account_id,id,ref FROM chats WHERE account_id IN ({list})"),
+                    format!("SELECT account_id,ref FROM chats WHERE account_id IN ({list})"),
                 )
                 .await?
             {
-                let account = number(&r, "account_id")?;
-                if scope.allows(
-                    account,
-                    number(&r, "id")?,
-                    r["ref"].as_str().unwrap_or_default(),
-                ) {
-                    visible.insert(account);
+                if r["ref"].as_str().is_some_and(|name| refs.contains(name)) {
+                    holders.insert(number(&r, "account_id")?);
                 }
             }
         }
+        visible = Some(&holders);
     }
     for row in rows {
-        if !scope.unrestricted()
+        if let Some(visible) = visible
             && row["sender_account_id"]
                 .as_i64()
                 .is_some_and(|id| !visible.contains(&id))
@@ -330,8 +332,8 @@ async fn transcripts(chat: &Chat, attachments: &mut [Value], ids: &[i64]) -> Res
     let list = args.ids(ids);
     // Only a media item without direct transcripts falls back to identical
     // audio in this account. This includes rows left behind by twin cleanup.
-    // A twin is served only when its owner media sits in this chat, in media
-    // or in media_versions, so a chat grant never reads another chat's text.
+    // A known owner must be in this chat. After twin cleanup only the storage
+    // id remains, so match the literal chat_message_ prefix (escape both underscores).
     let sql = format!("SELECT a.id AS owner_id,t.id,t.status,t.error,t.text,t.language,t.source,
         t.engine_name,t.engine_version,t.preset,t.models,t.confidence,t.duration_s,t.requested_at,
         t.completed_at,t.segments FROM media a JOIN media_transcripts t ON t.account_id=a.account_id
@@ -340,7 +342,11 @@ async fn transcripts(chat: &Chat, attachments: &mut [Value], ids: &[i64]) -> Res
             AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id
                     AND o.chat_id=a.chat_id)
                 OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
-                    AND v.media_id=t.media_id AND v.chat_id=a.chat_id))))
+                    AND v.media_id=t.media_id AND v.chat_id=a.chat_id)
+                OR (t.media_id LIKE (a.chat_id || '!_' || a.message_id || '!_%') ESCAPE '!'
+                    AND NOT EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id)
+                    AND NOT EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
+                        AND v.media_id=t.media_id)))))
         WHERE a.account_id=$1 AND a.chat_id=$2 AND a.message_id IN ({list}) ORDER BY t.id DESC");
     let mut views: HashMap<String, Vec<Value>> = HashMap::new();
     for mut t in args.rows(chat.db(), sql).await? {

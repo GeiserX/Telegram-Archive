@@ -8,6 +8,11 @@ on:
     paths:
       - 'rust/**'
       - 'telegram_archive/**'
+      - '.env.example'
+      - 'telegram.env.example'
+      - 'docker-compose.yml'
+      - '.gitignore'
+      - '.dockerignore'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/parity.yml'
@@ -18,7 +23,7 @@ permissions:
 
 jobs:
   reference:
-    name: Python parity harness controls
+    name: Archive comparisons and browser checks
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -48,6 +53,23 @@ jobs:
         run: uv run --no-sync python -m rust.parity.backup
       - name: Compare independent Python viewers
         run: uv run --no-sync python -m rust.parity.viewer --self-check --inventory
+      - name: Compare interrupted writes and recovery with Python
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-cli -p ta-backup --bins
+          cli="$PWD/rust/target/debug/telegram-archive"
+          uv run --no-sync python -m rust.parity.upgrade.interrupt --candidate "$cli"
+          uv run --no-sync python -m rust.parity.upgrade.recover --candidate "$cli" --replay "$PWD/rust/target/debug/rust-replay"
+      - name: Compare documented configuration examples and public issue key combinations
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-config --example config_probe
+          export TA_CONFIG_PROBE="$PWD/rust/target/debug/examples/config_probe"
+          uv run --no-sync python -m unittest rust.parity.upgrade.test_configs
+          uv run --no-sync python -m rust.parity.upgrade.configs --candidate "$TA_CONFIG_PROBE" --issue-groups rust/parity/upgrade/issue-groups.json
+      - name: Compare all viewer operations on SQLite and PostgreSQL
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock
+          uv run --no-sync python -m rust.parity.viewer --binary rust/target/debug/telegram-archive-viewer --full
+          uv run --no-sync python -m rust.parity.viewer.postgres_events --binary rust/target/debug/telegram-archive-viewer
       - name: Replay backup and listener traffic through the Rust writer
         shell: bash
         run: |
@@ -61,6 +83,7 @@ jobs:
           done
       - name: Install media encoders
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - name: Compare rendered thumbnails and exports
@@ -90,3 +113,21 @@ jobs:
           export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
           bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
           uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config
+      - name: Browse a Rust-generated archive and play its attachments
+        env:
+          CHROME_CHANNEL: chrome
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db
+          work=$(mktemp -d)
+          trap 'rm -r -- "$work"' EXIT
+          rust/target/debug/generate-dummy-db --data-dir "$work/sample"
+          npm ci --ignore-scripts --prefix rust/parity/browser
+          uv run --no-sync python rust/parity/browser/demo.py "$work/sample" "$RUNNER_TEMP/screens" rust/target/debug/telegram-archive-viewer
+      - name: Keep the dark-mode screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-dark
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: warn
+          retention-days: 7

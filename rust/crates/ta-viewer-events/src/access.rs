@@ -103,13 +103,54 @@ impl Identity {
     // Keep the original scope as an upper bound, even if a persistent grant
     // expands. Session deletion, account disable and token expiry are distinct.
     pub async fn refresh(&self, app: &App) -> Result<Option<Access>> {
+        // A master without a session cookie, such as the trusted proxy's,
+        // has nothing stored to check. Keep its scope without a connection,
+        // so a busy or failing pool never closes its socket as revoked.
+        if self.user.role == "master" && self.session.is_none() {
+            return Ok(Some(Access {
+                scopes: vec![self.user.scope.clone()],
+                no_download: self.user.no_download,
+                source: None,
+            }));
+        }
+        match &app.db {
+            ta_db::Database::Sqlite(pool) => {
+                let mut conn = pool.acquire().await?;
+                self.refresh_sqlite(app, &mut conn).await
+            }
+            ta_db::Database::Postgres(pool) => {
+                let mut conn = pool.acquire().await?;
+                self.refresh_postgres(app, &mut conn).await
+            }
+        }
+    }
+
+    pub(crate) async fn refresh_sqlite(
+        &self,
+        app: &App,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Option<Access>> {
+        refresh_on!(self, app, conn)
+    }
+
+    pub(crate) async fn refresh_postgres(
+        &self,
+        app: &App,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Option<Access>> {
+        refresh_on!(self, app, conn)
+    }
+}
+
+macro_rules! refresh_on {
+    ($self:expr, $app:expr, $conn:expr) => {{
         let mut access = Access {
-            scopes: vec![self.user.scope.clone()],
-            no_download: self.user.no_download,
+            scopes: vec![$self.user.scope.clone()],
+            no_download: $self.user.no_download,
             source: None,
         };
         let mut source = None;
-        if let Some(token) = &self.session {
+        if let Some(token) = &$self.session {
             #[derive(FromRow)]
             struct Session {
                 source_token_id: Option<i32>,
@@ -117,30 +158,87 @@ impl Identity {
                 grant: Grant,
             }
             let cutoff = ta_clock::now().timestamp_millis() as f64 / 1000.
-                - app.settings.lifetime.as_secs_f64();
-            let Some(row) = query!(&app.db, fetch_optional, Session,
+                - $app.settings.lifetime.as_secs_f64();
+            let Some(row) = sqlx::query_as::<_, Session>(
                 "SELECT source_token_id, allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
                  FROM viewer_sessions WHERE token=$1 AND username=$2 AND role=$3 AND created_at>$4",
-                 token, &self.user.username, &self.user.role, cutoff)? else { return Ok(None) };
+            )
+            .bind(token)
+            .bind(&$self.user.username)
+            .bind(&$self.user.role)
+            .bind(cutoff)
+            .fetch_optional(&mut *$conn)
+            .await?
+            else {
+                return Ok(None);
+            };
             access.add(row.grant);
             source = row.source_token_id;
         }
-        if self.user.role != "master"
-            && !app
-                .owner(
-                    &mut access,
-                    &self.user.username,
-                    source,
-                    self.user.role == "token",
+        if $self.user.role != "master" {
+            let live = if $self.user.role == "token" {
+                // A persisted session identifies the exact token: its label may
+                // change and link expiry only stops new exchanges, so only
+                // revocation ends it. Never combine grants across labels.
+                let rows = match source {
+                    Some(id) => {
+                        sqlx::query_as::<_, Grant>(
+                            "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                             FROM viewer_tokens WHERE id=$1 AND is_revoked=0",
+                        )
+                        .bind(id)
+                        .fetch_all(&mut *$conn)
+                        .await?
+                    }
+                    None => {
+                        sqlx::query_as::<_, Grant>(concat!(
+                            "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                             FROM viewer_tokens WHERE ",
+                            ta_db::share_name!(),
+                            "=$1
+                             AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)"
+                        ))
+                        .bind(&$self.user.username)
+                        .bind(ta_db::Stamp(ta_clock::now().naive_utc()))
+                        .fetch_all(&mut *$conn)
+                        .await?
+                    }
+                };
+                if rows.is_empty() {
+                    false
+                } else {
+                    for row in rows {
+                        access.add(row);
+                    }
+                    true
+                }
+            } else if !$app.settings.configured.contains(&$self.user.username) {
+                let row = sqlx::query_as::<_, Grant>(
+                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                     FROM viewer_accounts WHERE username=$1 AND is_active=1",
                 )
-                .await?
-        {
-            return Ok(None);
+                .bind(&$self.user.username)
+                .fetch_optional(&mut *$conn)
+                .await?;
+                match row {
+                    Some(row) => {
+                        access.add(row);
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                true
+            };
+            if !live {
+                return Ok(None);
+            }
         }
         access.source = source;
         Ok(Some(access))
-    }
+    }};
 }
+use refresh_on;
 
 impl App {
     pub async fn resolve(&self, name: &str) -> Result<Option<Chat>> {
@@ -186,64 +284,6 @@ impl App {
         })
         .await;
         Ok(ids.contains(&id))
-    }
-
-    async fn owner(
-        &self,
-        access: &mut Access,
-        name: &str,
-        source: Option<i32>,
-        token: bool,
-    ) -> Result<bool> {
-        if token {
-            // A persisted session identifies the exact token: its label may
-            // change and link expiry only stops new exchanges, so only
-            // revocation ends it. Never combine grants across labels.
-            let rows = match source {
-                Some(id) => query!(
-                    &self.db,
-                    fetch_all,
-                    Grant,
-                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                     FROM viewer_tokens WHERE id=$1 AND is_revoked=0",
-                    id
-                )?,
-                None => query!(
-                    &self.db,
-                    fetch_all,
-                    Grant,
-                    concat!(
-                        "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                     FROM viewer_tokens WHERE ",
-                        ta_db::share_name!(),
-                        "=$1
-                     AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)"
-                    ),
-                    name,
-                    ta_clock::now().naive_utc()
-                )?,
-            };
-            if rows.is_empty() {
-                return Ok(false);
-            }
-            for row in rows {
-                access.add(row);
-            }
-        } else if !self.settings.configured.contains(name) {
-            let Some(row) = query!(
-                &self.db,
-                fetch_optional,
-                Grant,
-                "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                 FROM viewer_accounts WHERE username=$1 AND is_active=1",
-                name
-            )?
-            else {
-                return Ok(false);
-            };
-            access.add(row);
-        }
-        Ok(true)
     }
 
     /// Who owns the push channels stored under `name`. ta-db decides; this

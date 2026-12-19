@@ -160,6 +160,18 @@ fn json_byte_budget_drops_entities_before_media() {
 
 #[cfg(unix)]
 #[test]
+fn sqlite_token_uses_the_decoded_database_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive%23?#");
+    std::fs::create_dir(&archive).unwrap();
+    let url = ta_db::sqlite_url(&archive.join("mock.db")).unwrap();
+    let url = format!("{url}?mode=rw");
+    assert!(resolve_internal_push_secret(&url, None).is_some());
+    assert!(archive.join(".push-secret").is_file());
+}
+
+#[cfg(unix)]
+#[test]
 fn sqlite_token_is_private_atomic_and_shared() {
     use std::{
         fs,

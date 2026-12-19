@@ -48,7 +48,8 @@ pub(super) fn routes(app: Arc<App>, sqlite_path: &std::path::Path) -> Router {
             let url = ta_config::environment::var("DATABASE_URL")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("sqlite:///{}", sqlite_path.display()));
+                .or_else(|| ta_db::sqlite_url(sqlite_path).ok())
+                .unwrap_or_default();
             (
                 resolve_internal_push_secret(&url, explicit.as_deref()),
                 None,

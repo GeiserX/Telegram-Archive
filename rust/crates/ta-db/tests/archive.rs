@@ -1,4 +1,4 @@
-use ta_db::{Database, Error, HEAD, connect, migrate};
+use ta_db::{Database, Error, HEAD, OPTIONAL_INDEXES, connect, migrate, migrate_report};
 
 #[tokio::test]
 async fn fresh_sqlite_and_fts_triggers() {
@@ -410,4 +410,189 @@ async fn sqlite_change_pages_read_in_index_order() {
         assert!(found.contains(index), "{table}: {found}");
         assert!(!found.contains("TEMP B-TREE"), "{table}: {found}");
     }
+}
+
+/// A file archive at the head revision without v10's optional indexes, as
+/// 9.x leaves it.
+async fn head_archive_without_indexes(path: &std::path::Path) -> String {
+    let url = format!("sqlite:///{}", path.display());
+    let db = connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    for name in OPTIONAL_INDEXES {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {name}")))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    db.close().await;
+    url
+}
+
+async fn indexes(url: &str) -> Vec<String> {
+    let db = Database::connect(&format!("{url}?mode=ro")).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let names = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE type='index' AND name LIKE 'ix_%_event_at' ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    db.close().await;
+    names
+}
+
+/// Put the archive in SQLite's rollback journal. A WAL archive, which is what
+/// 9.14.2 and v10 write, needs its -shm file: SQLite cannot read one in a
+/// folder it cannot write, and opening one while the file is read-only leaves
+/// read-only -wal and -shm files behind. The tests that need a rollback
+/// archive call this.
+async fn use_rollback_journal(path: &std::path::Path) {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .connect()
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    conn.close().await.unwrap();
+}
+
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// Migrate once through `url` and return the warnings it reports.
+async fn warnings(url: &str) -> ta_db::Result<Vec<String>> {
+    let db = connect(url).await.unwrap();
+    let report = migrate_report(&db).await;
+    db.close().await;
+    report.map(|report| report.warning().into_iter().collect())
+}
+
+const SKIPPED: &str = "read-only archive: skipping 4 optional indexes; queries on the change feed will be slower (ix_message_versions_event_at, ix_reaction_history_event_at, ix_messages_deleted_event_at, ix_media_transcripts_event_at)";
+
+#[tokio::test]
+async fn read_only_archive_at_head_skips_only_the_optional_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    let before = std::fs::read(&path).unwrap();
+    // Opened read-only by its URL, and as a file the process cannot write.
+    let mut seen = warnings(&format!("{url}?mode=ro")).await.unwrap();
+    set_read_only(&path, true);
+    seen.extend(warnings(&url).await.unwrap());
+    set_read_only(&path, false);
+    assert_eq!(seen, [SKIPPED, SKIPPED]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(indexes(&url).await.is_empty());
+    // The same archive, writable, gains all four and warns about nothing.
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
+    let mut expected = OPTIONAL_INDEXES.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(indexes(&url).await, expected);
+}
+
+/// A rollback-journal archive only: SQLite reads it without writing to the
+/// folder. A WAL archive in a read-only folder fails at open, with the
+/// read-only advice (ta-db's connect tests).
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_folder_at_head_skips_the_optional_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("archive");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    use_rollback_journal(&path).await;
+    let before = std::fs::read(&path).unwrap();
+    // The file is writable, but its folder cannot hold a journal.
+    set_read_only(&folder, true);
+    let seen = warnings(&url).await;
+    set_read_only(&folder, false);
+    assert_eq!(seen.unwrap(), [SKIPPED]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_failure_other_than_read_only_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    let db = connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Another object holds the first index's name, so creating it fails.
+    sqlx::query("CREATE TABLE ix_message_versions_event_at (x)")
+        .execute(pool)
+        .await
+        .unwrap();
+    db.close().await;
+    assert!(warnings(&url).await.is_err());
+}
+
+/// A rollback-journal archive, so that making the file writable again is
+/// enough for the upgrade. A WAL archive opened while its file is read-only
+/// keeps read-only -wal and -shm files after the chmod, in 9.14.2 too.
+#[tokio::test]
+async fn read_only_archive_behind_head_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    use_rollback_journal(&path).await;
+    // One required migration is missing: the archive is stamped one revision
+    // behind the head.
+    let db = connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let behind = format!("{:03}", HEAD.parse::<u32>().unwrap() - 1);
+    sqlx::query("UPDATE alembic_version SET version_num=$1")
+        .bind(&behind)
+        .execute(pool)
+        .await
+        .unwrap();
+    db.close().await;
+    let before = std::fs::read(&path).unwrap();
+    assert!(warnings(&format!("{url}?mode=ro")).await.is_err());
+    set_read_only(&path, true);
+    let locked = warnings(&url).await;
+    set_read_only(&path, false);
+    assert!(locked.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Writable, the same archive upgrades: only the open mode failed it.
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
+    let db = connect(&url).await.unwrap();
+    assert_eq!(
+        db.capabilities().await.unwrap().revision.as_deref(),
+        Some(HEAD)
+    );
+    db.close().await;
+}
+
+#[test]
+fn parity_lists_the_same_optional_indexes() {
+    // The Python parity harness allows exactly these extra indexes.
+    let parity = include_str!("parity.py");
+    let block = parity.split("V10_INDEXES = {").nth(1).unwrap();
+    let mut listed: Vec<&str> = block[..block.find('}').unwrap()]
+        .split(',')
+        .map(|name| name.trim().trim_matches('"'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    listed.sort_unstable();
+    let mut optional = OPTIONAL_INDEXES.to_vec();
+    optional.sort_unstable();
+    assert_eq!(listed, optional);
 }

@@ -2,11 +2,11 @@
 # new-repo/templates/zensical.toml. Edit this file, not mkdocs.yml, which is gone.
 
 [project]
-site_name = "Telegram Archive"
-site_url = "https://geiserx.github.io/Telegram-Archive/"
+site_name = "Archive-TG"
+site_url = "https://geiserx.github.io/Archive-TG/"
 site_description = "Self-hosted Telegram backup with a web viewer. Messages, media and edits stay on your own disk."
-repo_url = "https://github.com/GeiserX/Telegram-Archive"
-repo_name = "GeiserX/Telegram-Archive"
+repo_url = "https://github.com/GeiserX/Archive-TG"
+repo_name = "GeiserX/Archive-TG"
 edit_uri = "edit/main/docs/"
 strict = true
 extra_css = ["stylesheets/theme.css"]
@@ -38,8 +38,9 @@ UPGRADING-8.0.md
 requirements-docs.txt
 # Viewer design proposals, mockups and the screenshot rig, read on GitHub.
 design/
-# Keep the Rust port specifications separate from the released manual.
-rust-rewrite/
+# Publish the API contract while keeping planning documents on GitHub.
+rust-rewrite/*
+!rust-rewrite/API-10.md
 """
 nav = [
   { Home = "index.md" },
@@ -78,6 +79,7 @@ nav = [
       { "Environment variables" = "reference/environment-variables.md" },
       { "Command line and Python API" = "reference/cli.md" },
       { "HTTP API" = "reference/api.md" },
+      { "10.0 API types" = "rust-rewrite/API-10.md" },
     ] },
   { Development = [
       { Development = "development.md" },
@@ -128,15 +130,15 @@ toggle.name = "Switch to dark mode"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/github"
-link = "https://github.com/GeiserX/Telegram-Archive"
+link = "https://github.com/GeiserX/Archive-TG"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/docker"
-link = "https://hub.docker.com/r/drumsergio/telegram-archive"
+link = "https://hub.docker.com/r/drumsergio/archive-tg"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/python"
-link = "https://pypi.org/project/telegram-archive/"
+link = "https://pypi.org/project/archive-tg/"
 
 [project.plugins.search]
 

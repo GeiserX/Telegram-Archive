@@ -2,13 +2,12 @@
 //! Small profile photos are shared files. Only the observing account owns the
 //! pointer and history. Absence on a partial or inaccessible peer is unknown.
 use crate::{directory, receive};
-use chrono::Utc;
 use sqlx::Acquire;
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use ta_config::{AccountScopedConfig, ChatKind};
+use ta_config::AccountScopedConfig;
 use ta_db::Database;
 use ta_telegram::{
     Backup, Download, FileOutcome, PeerId, PeerRef, Result as Rpc,
@@ -26,7 +25,6 @@ struct Photo {
 #[derive(Clone, Copy)]
 pub struct Avatar {
     peer: PeerRef,
-    kind: ChatKind,
     photo: Option<Photo>,
 }
 
@@ -45,33 +43,23 @@ impl Avatar {
         };
         Some(Self {
             peer: u.into(),
-            kind: ChatKind {
-                is_user: !u.bot,
-                is_bot: u.bot,
-                ..Default::default()
-            },
             photo,
         })
     }
 
     pub fn chat(c: &t::Chat) -> Option<Self> {
         PeerId::chat(c.id)?;
-        Some(Self::group(c.into(), true, &c.photo))
+        Some(Self::group(c.into(), &c.photo))
     }
 
     pub fn channel(c: &t::Channel) -> Option<Self> {
         PeerId::channel(c.id)?;
-        (!c.min).then(|| Self::group(c.into(), c.megagroup, &c.photo))
+        (!c.min).then(|| Self::group(c.into(), &c.photo))
     }
 
-    fn group(peer: PeerRef, group: bool, photo: &e::ChatPhoto) -> Self {
+    fn group(peer: PeerRef, photo: &e::ChatPhoto) -> Self {
         Self {
             peer,
-            kind: ChatKind {
-                is_group: group,
-                is_channel: !group,
-                ..Default::default()
-            },
             photo: match photo {
                 e::ChatPhoto::Photo(p) => Some(Photo {
                     id: p.photo_id,
@@ -79,6 +67,18 @@ impl Avatar {
                 }),
                 e::ChatPhoto::Empty => None,
             },
+        }
+    }
+
+    // A failed avatar never stops the capture. Report it, as 9.x does.
+    async fn save<F: Future<Output = Rpc<FileOutcome>>>(
+        &self,
+        root: &Path,
+        chat: i64,
+        save: impl Fn(Download, PathBuf) -> F,
+    ) {
+        if let Err(e) = self.download(root, chat, save).await {
+            eprintln!("Could not download an avatar: {e}");
         }
     }
 
@@ -137,8 +137,10 @@ struct Metadata<'a> {
 }
 
 impl Capture<'_> {
-    /// Call after the filtered dialog's chat upsert. A failed file transfer
-    /// never rolls back a sighting. An unchanged pointer still retries a file.
+    /// Call after the admitted dialog's chat upsert. The caller owns
+    /// admission: a followed or whitelisted chat counts even when the chat
+    /// filters alone would skip it. A failed file transfer never rolls back a
+    /// sighting. An unchanged pointer still retries a file.
     pub async fn dialog<F: Future<Output = Rpc<FileOutcome>>>(
         &self,
         avatar: Avatar,
@@ -147,12 +149,8 @@ impl Capture<'_> {
         let Some(chat) = avatar.peer.id.bot_api_dialog_id() else {
             return Ok(());
         };
-        if self.scope.should_backup_chat(chat, avatar.kind)
-            && self.record(chat, avatar.photo, None).await?
-        {
-            let _ = avatar
-                .download(&self.scope.base.media_path, chat, save)
-                .await;
+        if self.record(chat, avatar.photo, None).await? {
+            avatar.save(&self.scope.base.media_path, chat, save).await;
         }
         Ok(())
     }
@@ -256,9 +254,7 @@ impl Capture<'_> {
                 && self.record(chat, avatar.photo, Some(meta)).await?
                 && download
             {
-                let _ = avatar
-                    .download(&self.scope.base.media_path, chat, save)
-                    .await;
+                avatar.save(&self.scope.base.media_path, chat, save).await;
             }
             break;
         }
@@ -313,10 +309,14 @@ impl Capture<'_> {
             Database::Sqlite(p) => record!(
                 p.begin_with("BEGIN IMMEDIATE").await?,
                 "",
-                Utc::now().format("%F %T%.6f").to_string()
+                ta_db::Stamp(ta_clock::now().naive_utc())
             ),
             Database::Postgres(p) => {
-                record!(p.begin().await?, " FOR UPDATE", Utc::now().naive_utc())
+                record!(
+                    p.begin().await?,
+                    " FOR UPDATE",
+                    ta_db::Stamp(ta_clock::now().naive_utc())
+                )
             }
         }
     }

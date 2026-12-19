@@ -5,21 +5,26 @@ use crate::{
     text::{esc, link},
 };
 use jiff::{
-    Zoned,
+    ZonedDateTime,
     tz::{Offset, TimeZone},
 };
 use std::collections::HashMap;
 
-pub(crate) fn local(date: &Value, tz: &TimeZone) -> Option<Zoned> {
+pub(crate) fn local(date: &Value, tz: &TimeZone) -> Option<ZonedDateTime> {
     let dt = parse_utc_timestamp(date.as_str()?).ok()?;
-    Some(Offset::UTC.to_timestamp(dt).ok()?.to_zoned(tz.clone()))
+    Some(
+        Offset::UTC
+            .to_timestamp(dt)
+            .ok()?
+            .to_zoned_datetime(tz.clone()),
+    )
 }
 fn date_label(date: &Value, tz: &TimeZone) -> String {
     local(date, tz)
         .map(|z| z.strftime("%d.%m.%Y %H:%M").to_string())
         .unwrap_or_default()
 }
-fn title(z: &Zoned) -> String {
+fn title(z: &ZonedDateTime) -> String {
     z.strftime("%d.%m.%Y %H:%M:%S UTC%:z").to_string()
 }
 fn field(v: &Value) -> String {
@@ -251,7 +256,7 @@ pub(crate) fn render(
     msg: &Value,
     id: i64,
     tz: &TimeZone,
-    when: Option<&Zoned>,
+    when: Option<&ZonedDateTime>,
     reply: Option<String>,
     media: &str,
 ) -> String {

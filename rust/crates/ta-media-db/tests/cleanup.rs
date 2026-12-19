@@ -2,6 +2,7 @@
 use sqlx::SqlitePool;
 use std::{fs, path::Path};
 use ta_db::Database;
+#[cfg(unix)]
 use ta_media::atomic::compute_file_hash;
 use ta_media_db::*;
 use tempfile::{TempDir, tempdir};
@@ -70,6 +71,9 @@ fn youtube_policy() -> CleanupPolicy {
 
 // A row of another account whose directory fails with ENOTDIR (works as
 // root too, unlike a 000-mode directory) keeps only same-named candidates.
+// Windows reports a path through a file as not found, so the fixture has no
+// unresolvable reference there.
+#[cfg(unix)]
 #[tokio::test]
 async fn unresolvable_reference_keeps_only_same_named_candidates() {
     let f = Fixture::new().await;
@@ -387,5 +391,60 @@ async fn youtube_cleanup_keeps_every_name_two_deleted_rows_give_one_blob() {
         );
         assert_eq!(fs::read(bucket.join(&alternate)).unwrap(), bytes);
         assert_eq!(fs::read(bucket.join("clip.mp4")).unwrap(), b"first");
+    }
+}
+
+// A chat folder linked to another disk, as the backup and the listener write
+// it: delete-existing removes its file as it removes one in the media folder,
+// unless a row of another account still names it. The link itself stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_existing_prunes_a_file_in_a_linked_chat_folder() {
+    for named_by_other_account in [false, true] {
+        let f = Fixture::new().await;
+        let disk = tempdir().unwrap();
+        fs::remove_dir(f.root().join("7")).unwrap();
+        std::os::unix::fs::symlink(disk.path(), f.root().join("7")).unwrap();
+        fs::write(disk.path().join("1_x.bin"), b"data").unwrap();
+        f.sql(
+            "INSERT INTO media(account_id,id,chat_id,message_id,type,file_path,downloaded)
+             VALUES (1,'m',7,1,'document','7/1_x.bin',1);",
+        )
+        .await;
+        if named_by_other_account {
+            f.sql(
+                "INSERT INTO media(account_id,id,chat_id,message_id,type,file_path,downloaded)
+                 VALUES (2,'m',7,1,'document','7/1_x.bin',1);",
+            )
+            .await;
+        }
+        let report = cleanup_skipped_chat(&f.db, f.root(), 1, 7, &skip_policy())
+            .await
+            .unwrap();
+        let case = format!("named by another account: {named_by_other_account}");
+        assert_eq!(
+            f.count("SELECT COUNT(*) FROM media WHERE account_id=1")
+                .await,
+            0,
+            "{case}"
+        );
+        assert_eq!(
+            disk.path().join("1_x.bin").exists(),
+            named_by_other_account,
+            "{case}"
+        );
+        assert_eq!(
+            (report.deleted_files, report.kept, report.failed),
+            (
+                usize::from(!named_by_other_account),
+                usize::from(named_by_other_account),
+                0
+            ),
+            "{case}"
+        );
+        assert!(
+            f.root().join("7").symlink_metadata().unwrap().is_symlink(),
+            "{case}"
+        );
     }
 }

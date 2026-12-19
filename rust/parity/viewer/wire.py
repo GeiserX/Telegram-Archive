@@ -8,6 +8,7 @@ import inspect
 import json
 import re
 from dataclasses import replace
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -31,7 +32,22 @@ def compare(left, right, path="$"):
         for index, (a, b) in enumerate(zip(left, right, strict=True)):
             compare(a, b, f"{path}[{index}]")
     elif left != right:
-        raise AssertionError(f"{path}: different {type(left).__name__} values")
+        raise AssertionError(
+            f"{path}: different {type(left).__name__} values: expected {shown(path, left)}, actual {shown(path, right)}"
+        )
+
+
+REQUEST_BASE = "http://viewer.invalid"
+
+# Never print what could be a credential, even a test one.
+PRIVATE = re.compile(r"cookie|token|auth|secret|password|session|signature", re.IGNORECASE)
+
+
+def shown(path, value):
+    if PRIVATE.search(path):
+        return "<hidden>"
+    text = repr(value)
+    return text if len(text) <= 120 else text[:117] + "..."
 
 
 def expect(actual, expected):
@@ -50,7 +66,8 @@ def signed_headers(key, body):
 
 
 class Peer:
-    def __init__(self, url, key):
+    def __init__(self, url, key, provider=None):
+        self.provider = provider
         self.client = httpx.Client(
             base_url=url,
             trust_env=False,
@@ -69,11 +86,39 @@ class Peer:
             self.socket.close()
         self.client.close()
 
-    def headers(self, response):
+    def headers(self, response, case=None, request_url=None):
+        login = bool(case and case.operation == ("GET", "/api/oidc/login") and case.status == 302)
+        if login:
+            cookie = response.cookies["oidc_state"]
+            self.bindings["state"], self.bindings["code"], normalized = self.provider.login(
+                response.headers["location"], cookie
+            )
+        if case and case.operation == ("GET", "/api/oidc/callback") and case.status == 302:
+            if response.headers["location"] != "/" or self.bindings["code"] in self.provider.pending:
+                raise AssertionError("OIDC exchange did not complete")
         result = {}
         for name, value in response.headers.multi_items():
             if name in {"date", "server", "connection", "transfer-encoding"}:
                 continue
+            if login and name == "location":
+                # Provider.login already compared the full redirect including PKCE.
+                value = "<validated authorization URL>"
+            elif name == "location" and response.is_redirect:
+                if request_url is None:
+                    try:
+                        request = response.request
+                    except RuntimeError:
+                        request = None
+                    if request is not None:
+                        request_url = request.url
+                if request_url is None and case is not None:
+                    request_url = case.url
+                if request_url is None:
+                    raise AssertionError("redirect response is missing its request URL")
+                request_path = urlsplit(str(request_url)).path or "/"
+                value = urljoin(urljoin(REQUEST_BASE, request_path), value)
+            if login and name == "set-cookie" and value.startswith("oidc_state="):
+                value = value.replace(cookie, normalized, 1)
             if name == "set-cookie" and value.startswith("viewer_auth="):
                 pair, sep, flags = value.partition(";")
                 token = pair.removeprefix("viewer_auth=")
@@ -119,7 +164,7 @@ class Peer:
                 payload["token"] = "<share>"
         else:
             payload = hashlib.sha256(response.content).digest()
-        result = {"status": response.status_code, "body": payload, "headers": self.headers(response)}
+        result = {"status": response.status_code, "body": payload, "headers": self.headers(response, case, url)}
         if self.socket and case.target == "/internal/push":
             result["event"] = self.receive(body["type"])
         if self.socket and case.target == "/api/logout":

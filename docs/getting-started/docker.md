@@ -1,19 +1,29 @@
 # Run with Docker
 
-This page takes you from an empty Docker host to a running backup and a viewer you can sign in to. It also explains what the stock `docker-compose.yml` does.
+The stock Compose project starts the scheduler and the viewer. If you already have an archive, follow [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100) before starting these services.
 
-On Unraid, install both containers from Community Applications instead; [Run on Unraid](unraid.md) is that path.
+## Rust images
+
+Both images contain the same executable under both `archive-tg` and `telegram-archive` through 10.x. The published tags work without a build. To build them locally from a clean release checkout, run the following at the repository root.
+
+```bash
+docker buildx build --load --target backup -t ta-backup:local .
+docker buildx build --load --target viewer -t ta-viewer:local .
+docker run --rm --network none ta-backup:local --help
+```
+
+### Rust services
+
+| Service | Image | Default command |
+| --- | --- | --- |
+| `telegram-backup` | `drumsergio/archive-tg:10.0.0` | `archive-tg schedule` |
+| `telegram-viewer` | `drumsergio/archive-tg-viewer:10.0.0` | `archive-tg viewer` |
+
+The images run as UID 1000. The backup checks its heartbeat, and the viewer checks the response from `/api/health`. A healthy process can still be pointed at the wrong archive, so check the accounts and chat counts after setup.
 
 ## Before you start
 
-You need:
-
-- A Linux host with Docker Engine and a recent Docker Compose.
-- An amd64 or arm64 machine. Both images ship for both architectures.
-- A Telegram account and the phone that receives its login codes.
-- An API id and API hash for that account. Open [my.telegram.org/apps](https://my.telegram.org/apps), sign in with your phone number, open **API development tools** and create an app. Copy `api_id` and `api_hash`. The id is a number.
-
-The compose file uses the long `env_file` syntax with `path` and `required: false`. Older Compose releases reject it. If `docker compose up` complains about `env_file`, update Compose.
+Install Docker with Compose 2.24 or later. The stock file uses optional `env_file` entries. Use a directory dedicated to the new project and protect your local settings.
 
 ### Disk space
 
@@ -30,59 +40,54 @@ To limit growth, use `MAX_MEDIA_SIZE_MB`, `DOWNLOAD_MEDIA_TYPES`, `DOWNLOAD_DOCU
 To see how much space you use, pick one:
 
 - In the viewer, signed in with the master login, open the main menu, then Statistics or Archive status.
-- Run `docker compose exec telegram-backup python -m telegram_archive stats`.
+- Run `docker compose exec telegram-backup archive-tg stats`.
 - Run `du -sh data/backups/media` on the host.
 
 ## Set it up
 
 ### 1. Get the files
 
-```bash
-git clone https://github.com/GeiserX/Telegram-Archive.git
-cd Telegram-Archive
-```
+Download the Compose file and examples from the matching release into an empty directory.
 
-The compose file pins both images, `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer`, to the current release. Moving that pin is how you upgrade later.
+```bash
+umask 077
+release=https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0
+curl -fsSLO "$release/docker-compose.yml"
+curl -fsSL "$release/.env.example" -o .env
+curl -fsSL "$release/telegram.env.example" -o telegram.env
+```
 
 ### 2. Write your settings
 
-```bash
-cp .env.example .env
-```
-
-Open `.env` and set these lines:
-
-```ini
-TELEGRAM_API_ID=12345678
-TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-TELEGRAM_PHONE=+15551234567
-VIEWER_USERNAME=admin
-VIEWER_PASSWORD=choose-a-long-password
-VIEWER_TIMEZONE=Europe/London
-```
-
-`TELEGRAM_PHONE` is in international format with the leading `+`. `VIEWER_TIMEZONE` takes a tz database name. Set it, because the code default is `Europe/Madrid`. Without `VIEWER_USERNAME` and `VIEWER_PASSWORD`, every viewer data route answers 503 `Viewer authentication is not configured`. See [The viewer starts closed](../viewer/access.md#the-viewer-starts-closed).
-
-Two defaults to know before the first run:
-
-- Bot chats are not backed up. Add `bots` to `CHAT_TYPES` if you want them. See [Choosing chats](../configuration/choosing-chats.md).
-- The backup skips media files over 100 MB. Set `MAX_MEDIA_SIZE_MB=0` to remove the limit.
+In `telegram.env`, fill in your [Telegram application settings](telegram-login.md#credentials). In `.env` set `VIEWER_USERNAME` and `VIEWER_PASSWORD`. Keep both files private. Compose supplies only the viewer’s settings to the viewer container. The optional PostgreSQL service uses the Compose default `POSTGRES_HOST=postgres`. Leave database settings unset to use SQLite.
 
 ### 3. Create the data directory
 
 ```bash
-mkdir -p data && sudo chown -R 1000:1000 data
+sudo install -d -m 700 -o 1000 -g 1000 data data/backups data/session
 ```
 
-Both containers run as uid 1000 and write the session, database and media under `./data`. The directory must belong to that uid. `chmod 755` does not fix a `Permission denied` here. On Podman, add `--userns=keep-id:uid=1000,gid=1000` to your run commands instead. On macOS with Colima, skip the `chown`: Colima shares the folder as your own user, so the containers can already write it, and a `chown` to 1000 makes it unwritable.
+For a new Linux install, prepare these directories before Compose creates the containers. Both services run as UID 1000. Only backup needs access to `data/session`. For an existing installation, preserve ownership and check [shared settings](#shared-settings) before changing mounts. `chmod 755` does not fix a `Permission denied` here. On Podman, add `--userns=keep-id:uid=1000,gid=1000` to your run commands instead. On macOS with Colima, use `mkdir -p data/backups data/session` as your own user. Colima shares the folder as that user.
+
+Check the configuration after both bind directories exist. The viewer refuses to create a missing `data/backups`.
+
+```bash
+docker compose config --quiet
+docker compose run --rm --no-deps telegram-backup config check
+docker compose run --rm --no-deps telegram-viewer config check
+```
+
+Resolve errors before continuing. The viewer cannot check the database location against the backup until the first run.
 
 ### 4. Log in to Telegram
 
+Skip this step for an existing 9.x login. The first backup imports it automatically. For a new login, choose phone or QR before you start. Append `--qr` to scan a code.
+
 ```bash
-docker compose run --rm telegram-backup python -m telegram_archive auth
+docker compose run --rm telegram-backup auth
 ```
 
-The login code arrives in your Telegram app. If it never does, run the same command with `--qr` and scan the code from your phone. See [The code never arrives](telegram-login.md#the-code-never-arrives). If the account has two-step verification, the command then asks for that password. It does not show the password as you type it. The session is saved under `data/session`. Treat that file like a password: it gives full access to your account. Everything else about login is in [Log in to Telegram](telegram-login.md).
+The login code arrives in your Telegram app. `auth` stops at the first failure. Keep the completed stores. Retry the failed account alone with an unused session name. [Log in to each remaining account separately](telegram-login.md#create-a-login) before restoring the full list with the working names. See [The code never arrives](telegram-login.md#the-code-never-arrives). If the account has two-step verification, the command then asks for that password. It does not show the password as you type it. The session is saved under `data/session`. Treat that file like a password: it gives full access to your account. Everything else about login is in [Log in to Telegram](telegram-login.md).
 
 ### 5. Start both containers
 
@@ -118,89 +123,17 @@ After the first backup the viewer shows your chats:
 
 ## What the stock compose file does
 
-The file runs two services, `telegram-backup` and `telegram-viewer`, both pinned to the same version. It also holds three optional services, all commented out. Those are described at the end of this section.
-
 ### The telegram-backup service
 
-It runs the Telegram client and the scheduler with `python -m telegram_archive schedule`.
-
-It loads the whole `.env` through `env_file`, so every variable you put there reaches this container. It also has its own `environment:` block, and that block wins on conflict:
-
-- `BACKUP_PATH` is hard-set to `/data/backups` in both services. `BACKUP_PATH` in `.env` does nothing.
-- `CHAT_TYPES` is passed as `${CHAT_TYPES:-private,groups,channels}`. An empty `CHAT_TYPES=` in `.env` becomes that default.
-
-The block also sets some defaults that differ from the code defaults:
-
-| Variable | Compose default | Why |
-|----------|-----------------|-----|
-| `VIEWER_HOST` | `telegram-viewer` | Real-time updates on SQLite are pushed to the viewer container by name. |
-| `VIEWER_PORT` | `8000` | The port the viewer listens on. |
-| `POSTGRES_HOST` | `postgres` | The name of the optional PostgreSQL service. |
-
-Compose also sets `DB_PATH` to `/data/backups/telegram_backup.db`. That is the image default, and setting it in both services keeps them on the same file.
+The backup reads `.env` followed by `telegram.env` and mounts `./data` at `/data`. It migrates the selected archive before running the scheduler. It sends SQLite live updates to `telegram-viewer:8000` on the project network.
 
 ### The telegram-viewer service
 
-It serves the web viewer. It has no `env_file` on purpose, so your Telegram credentials and proxy passwords never enter the container that faces the network. It receives only the variables listed in its own `environment:` block:
-
-| Area | Variables |
-|------|-----------|
-| Paths | `BACKUP_PATH` |
-| Sign-in | `VIEWER_USERNAME`, `VIEWER_PASSWORD`, `ALLOW_ANONYMOUS_VIEWER`, `AUTH_SESSION_DAYS` |
-| Display | `VIEWER_TIMEZONE`, `VIEWER_DEFAULT_THEME`, `VIEWER_CHAT_BACKGROUND`, `SHOW_STATS`, `DISPLAY_CHAT_IDS` |
-| Security | `CORS_ORIGINS`, `SECURE_COOKIES`, `TRUST_PROXY_HEADERS`, `INTERNAL_PUSH_SECRET`, `AUTH_PROXY_HEADER`, `AUTH_PROXY_ADMIN_USERS`, `AUTH_PROXY_DEFAULT_ACCESS`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI`, `OIDC_SCOPES`, `OIDC_USERNAME_CLAIM`, `OIDC_ADMIN_USERS`, `OIDC_USER_MAP`, `OIDC_DEFAULT_ACCESS` |
-| Notifications | `PUSH_NOTIFICATIONS`, `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_CONTACT` |
-| Database | `DATABASE_URL`, `DB_TYPE`, `DB_PATH`, `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` |
-| Transcription | `TRANSCRIPTION_ENABLED`, `TRANSCRIPTION_URL` |
-| Logging | `LOG_LEVEL` |
-
-The viewer receives `LOG_LEVEL` but always logs at INFO. The variable only affects the backup container.
-
-The viewer reads more variables than that. These do nothing from `.env` until you add them to the viewer's `environment:` block:
-
-- `STATS_CALCULATION_HOUR`
-- `THUMBNAIL_CACHE_DIR`
-- `DATABASE_PATH`
-- `DATABASE_DIR`
-- `DATABASE_TIMEOUT`
-- `DB_ECHO`
-- `MAX_WS_CONNECTIONS`
-- `MAX_WS_SUBSCRIPTIONS_PER_CONNECTION`
-- `ENABLE_NOTIFICATIONS`
-- `MEDIA_MAX_DOWNLOAD_ATTEMPTS`
-- `TRANSCRIPTION_WEBHOOK_SECRET`: already in the block, commented out.
-- `HEALTHCHECK_URL`: the image's healthcheck reads it. Set it only if you change the viewer's port.
-
-To add one, put it under `telegram-viewer` like this:
-
-```yaml
-  telegram-viewer:
-    environment:
-      STATS_CALCULATION_HOUR: ${STATS_CALCULATION_HOUR:-3}
-```
-
-!!! warning "Keep the database settings the same in both services"
-    `DATABASE_PATH` or `DATABASE_DIR` in `.env` moves the backup's SQLite file but not the viewer's, because the viewer never sees them. The viewer then opens a different, empty database and shows no chats. Add the same variable to both services, or use `DB_PATH`, which both already receive.
+The viewer receives an explicit list of settings from the Compose project environment and mounts only `./data/backups`. The viewer listens on port 8000 inside the container. Compose publishes that port on the host’s loopback interface. The container checks the viewer with `check-viewer`.
 
 ### Shared settings
 
-Both services share the same hardening:
-
-- a read-only root filesystem, with a tmpfs at `/tmp`
-- all Linux capabilities dropped, and `no-new-privileges`
-- `stop_grace_period: 90s`, so a backup that is stopped mid-run has time to finish its writes
-- `json-file` logs capped at 10 MB, three files
-
-`telegram-backup` also has resource limits of 1 CPU and 1 GB, present but commented out.
-
-Both mount `./data:/data` read-write. On SQLite the viewer's mount must stay writable, for the database's WAL files, the shared `.push-secret` file and the thumbnail cache. Mount it `:ro` only when you use PostgreSQL.
-
-The two services start in any order. The backup owns the schema and migrates it on start. The viewer never migrates.
-
-!!! warning "Upgrading from 7.x"
-    Migration 022 rebuilds every table and refuses to run while another process holds the SQLite file. It exits without changing anything, and the container keeps restarting until you stop the viewer. Stop both containers, then start the backup first. See [Upgrading from 7.x](../operations/upgrading.md#upgrading-from-7x).
-
-To apply a change, edit `.env` and run `docker compose up -d` again. Compose recreates only the containers whose settings changed.
+The containers use `BACKUP_PATH=/data/backups`. Both must resolve the same database. When changing a setting, recreate the containers with `docker compose up -d`. A restart alone keeps the previous environment. Use [the environment reference](../reference/environment-variables.md) to check the default and role of each name.
 
 ### Optional services
 
@@ -220,83 +153,32 @@ Enabling PostgreSQL also means uncommenting the `volumes: postgres_data:` block 
 
 ## One-off commands
 
-Run any command with a fresh container:
+Use the running backup container to check a revision or inspect the latest backup. The revision check leaves the database unchanged.
 
 ```bash
-docker compose run --rm telegram-backup python -m telegram_archive <command>
+docker compose exec telegram-backup archive-tg migrate --status
+docker compose exec telegram-backup archive-tg status --json
 ```
 
-`export`, `export-chat`, `stats`, `status` and `list-chats` never change archived data and never connect to Telegram, so you can also run them inside the running container:
-
-```bash
-docker compose exec telegram-backup python -m telegram_archive stats
-docker compose exec telegram-backup python -m telegram_archive export -o /data/backups/export.json
-docker compose exec telegram-backup python -m telegram_archive export-chat --chat @example_channel --format html -o /data/backups/chat.zip
-```
-
-The container's root filesystem is read-only, so any output file must go under `/data`. It then appears under `./data` on the host.
-
-Commands that connect to Telegram use the scheduler's session file, so stop the scheduler first. See [One client per session](telegram-login.md#one-client-per-session).
-
-```bash
-docker compose stop telegram-backup
-docker compose run --rm telegram-backup python -m telegram_archive fill-gaps
-docker compose start telegram-backup
-```
-
-Always give the backup image a command. Without one it prints the help text and exits 0, and `restart: unless-stopped` turns that into a restart loop.
-
-The full list of commands is in [Command line and Python API](../reference/cli.md).
+Before running a one-off maintenance operation that writes to the archive, stop the scheduled backup. See the [command reference](../reference/cli.md).
 
 ## Running without Compose
 
-You can run the same setup with plain `docker run`. First create a network so the backup can push real-time updates to the viewer by name:
+Create private, role-specific environment files using the examples. Include the shared settings in both services, and keep backup credentials out of the viewer file. The following example assumes the data directory is owned by UID 1000 and the viewer file already contains a login.
 
 ```bash
 docker network create telegram-archive
+docker run --rm --env-file .env --env-file telegram.env -v "$PWD/data:/data" \
+  drumsergio/archive-tg:10.0.0 migrate
+docker run -d --name telegram-viewer --network telegram-archive \
+  --env-file viewer.env -v "$PWD/data/backups:/data/backups" -p 127.0.0.1:8000:8000 \
+  drumsergio/archive-tg-viewer:10.0.0
+docker run -d --name telegram-backup --network telegram-archive \
+  --env-file .env --env-file telegram.env -v "$PWD/data:/data" \
+  -e VIEWER_HOST=telegram-viewer -e VIEWER_PORT=8000 drumsergio/archive-tg:10.0.0
 ```
 
-In `.env`, uncomment `VIEWER_HOST=telegram-viewer` and `VIEWER_PORT=8000`.
-
-Plain `docker run --env-file` keeps everything after `=`, inline comments included. Compose strips them, so the file works there as it is. Before you use `.env` outside Compose, delete the trailing `# ...` on the `MAX_MEDIA_SIZE_MB` and `TRANSCRIPTION_URL` lines, or move those comments to their own lines. Otherwise the backup exits at start with `MAX_MEDIA_SIZE_MB must be an integer`.
-
-Log in once, then start the backup:
-
-```bash
-docker run -it --rm --env-file .env -v ./data:/data \
-  drumsergio/telegram-archive:9.14.2 python -m telegram_archive auth
-
-docker run -d --name telegram-backup --restart unless-stopped \
-  --network telegram-archive \
-  --env-file .env \
-  -v ./data:/data \
-  --read-only --tmpfs /tmp \
-  --cap-drop ALL --security-opt no-new-privileges:true \
-  --stop-timeout 90 \
-  --log-opt max-size=10m --log-opt max-file=3 \
-  drumsergio/telegram-archive:9.14.2 python -m telegram_archive schedule
-```
-
-The viewer gets explicit `-e` variables, never the whole `.env`. Its database settings must match the backup's. With the image defaults, both use `/data/backups/telegram_backup.db`:
-
-```bash
-docker run -d --name telegram-viewer --restart unless-stopped \
-  --network telegram-archive \
-  -p 127.0.0.1:8000:8000 \
-  -v ./data:/data \
-  --read-only --tmpfs /tmp \
-  --cap-drop ALL --security-opt no-new-privileges:true \
-  --stop-timeout 90 \
-  --log-opt max-size=10m --log-opt max-file=3 \
-  -e VIEWER_USERNAME=admin \
-  -e VIEWER_PASSWORD=choose-a-long-password \
-  -e VIEWER_TIMEZONE=Europe/London \
-  -e DB_TYPE=sqlite \
-  -e DB_PATH=/data/backups/telegram_backup.db \
-  drumsergio/telegram-archive-viewer:9.14.2
-```
-
-For PostgreSQL, see [SQLite and PostgreSQL](../configuration/database.md). What each setting means is in [Environment variables](../reference/environment-variables.md).
+For a new installation, complete [Telegram login](telegram-login.md) before starting the scheduler. Docker’s `--env-file` passes quote marks through literally. Use plain values without inline comments.
 
 ## Removing the install
 
@@ -306,4 +188,4 @@ docker compose down
 
 This removes the containers and the network and keeps `./data`. With the optional PostgreSQL service, `docker compose down -v` also removes the `postgres_data` volume.
 
-The Telegram login stays valid until you end it. In Telegram, open **Settings > Devices** and terminate the backup's session. Then delete `./data` if you no longer want the archive. To move the archive to another machine instead, copy `./data`, `.env` and `docker-compose.yml` as described in [Backing up the archive](../operations/backup-and-restore.md), and never run both machines at once.
+The Telegram login stays valid until you end it. In Telegram, open **Settings > Devices** and terminate the backup's session. Then delete `./data` if you no longer want the archive. To move the archive to another machine instead, copy `./data/backups`, `./data/session`, `.env`, `telegram.env` if present, secret files, `docker-compose.yml` and any PostgreSQL dump as described in [Backing up the archive](../operations/backup-and-restore.md), and never run both machines at once.

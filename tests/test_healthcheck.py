@@ -132,12 +132,20 @@ class TestHeartbeatLoop:
 
 
 class TestImageWiring:
-    def test_both_dockerfiles_declare_healthchecks(self):
-        backup = (REPO / "Dockerfile").read_text()
-        viewer = (REPO / "Dockerfile.viewer").read_text()
-        assert "HEALTHCHECK" in backup and "healthcheck_backup.py" in backup
-        assert "HEALTHCHECK" in viewer and "healthcheck_viewer.py" in viewer
-        assert "COPY scripts/healthcheck_viewer.py" in viewer
+    def test_each_native_and_rollback_target_has_its_own_healthcheck(self):
+        dockerfile = (REPO / "Dockerfile").read_text()
+
+        def target(stage):
+            section = dockerfile.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
+            assert section.count("HEALTHCHECK ") == 1, stage
+            return section
+
+        assert "healthcheck_backup.py" in target("python-rollback")
+        assert "COPY scripts/healthcheck_viewer.py" in target("python-viewer-rollback")
+        assert 'CMD ["python3", "/app/scripts/healthcheck_viewer.py"]' in target("python-viewer-rollback")
+        assert 'CMD ["archive-tg", "check-health"]' in target("backup")
+        assert 'CMD ["/usr/local/bin/check-viewer"]' in target("viewer")
+        assert 'CMD ["archive-tg", "viewer"]' in target("viewer")
 
     def test_scheduler_starts_the_heartbeat_before_connecting(self):
         src = (REPO / "telegram_archive" / "scheduler.py").read_text()

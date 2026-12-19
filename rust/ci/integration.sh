@@ -28,12 +28,22 @@ touch "$socket/media-fixture"
 export TA_MEDIA_TEST_SOCKET="$socket"
 createdb jobs_test
 export TA_JOBS_TEST_SOCKET="$socket"
+createdb events_test
+export TA_EVENTS_TEST_SOCKET="$socket"
+createdb admin_test
+export TA_ADMIN_TEST_SOCKET="$socket"
+createdb listener_restart
+createdb listener_charges
+createdb listener_concurrent
+export TA_LISTENER_TEST_SOCKET="$socket"
 touch "$socket/merge-fixture"
 export TA_MERGE_TEST_SOCKET="$socket"
 export TA_MESSAGES_TEST_SOCKET="$socket" TA_ACCESS_TEST_SOCKET="$socket"
 export TA_VIEWER_CHATS_TEST_POSTGRES="postgresql+asyncpg:///chats_test?host=$socket&user=fixture"
 export TA_VIEWER_SEARCH_TEST_POSTGRES="postgresql+asyncpg:///search_test?host=$socket&user=fixture"
 export TA_CLI_EXPORT_TEST_POSTGRES="postgresql://fixture@localhost/exports_test?host=$socket"
+createdb identity_test
+export TA_CLI_IDENTITY_TEST_SOCKET="$socket"
 touch "$socket/import-store-fixture"
 export TA_IMPORT_TEST_SOCKET="$socket"
 # ta-db/tests/parity.py provisions its own Python database fixtures.

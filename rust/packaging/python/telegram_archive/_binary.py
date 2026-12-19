@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Find and run the native ``telegram-archive`` program shipped in this wheel."""
+"""Find and run the native ``archive-tg`` program shipped in this wheel."""
 
 import asyncio
 import contextlib
 import os
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 _PACKAGE = Path(__file__).resolve().parent
@@ -13,11 +14,23 @@ _PACKAGE = Path(__file__).resolve().parent
 
 def binary_path():
     """The program inside this installed package."""
+    # Both distributions own these files. Removing either would break the other.
+    try:
+        distribution("archive-tg")
+        distribution("telegram-archive")
+    except PackageNotFoundError:
+        pass
+    else:
+        raise RuntimeError(
+            "archive-tg and telegram-archive are both installed and share files. "
+            "Run 'python -m pip uninstall archive-tg telegram-archive' "
+            "then 'python -m pip install archive-tg' before continuing."
+        )
     name = "telegram-archive.exe" if os.name == "nt" else "telegram-archive"
     path = _PACKAGE / "_bin" / name
     if not path.is_file():
         raise FileNotFoundError(
-            f"{path} is missing. This telegram-archive install is incomplete; reinstall the wheel for this platform."
+            f"{path} is missing. This Archive-TG install is incomplete; reinstall the wheel for this platform."
         )
     return path
 
@@ -28,9 +41,13 @@ def web_dir():
 
 
 def main(argv=None):
-    """Console script ``telegram-archive``: run the program with these arguments."""
+    """Console script ``archive-tg``: run the program with these arguments."""
     args = sys.argv[1:] if argv is None else list(argv)
-    path = str(binary_path())
+    try:
+        path = str(binary_path())
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 1
     env = dict(os.environ)
     if os.name != "nt":
         # Replace this process, so signals, exit codes and the terminal belong
@@ -47,7 +64,7 @@ def main(argv=None):
 
 
 async def run_backup(config=None, client=None, *, account_id=None, env_file=None):
-    """Back up every configured account once by running ``telegram-archive backup``.
+    """Back up every configured account once by running ``archive-tg backup``.
 
     ``config`` is an optional mapping of environment variables that override the
     process environment for this run. ``env_file`` is passed as ``--env-file``.
@@ -86,4 +103,4 @@ async def run_backup(config=None, client=None, *, account_id=None, env_file=None
             await asyncio.shield(child.wait())
         raise
     if code != 0:
-        raise RuntimeError(f"telegram-archive backup exited with status {code}")
+        raise RuntimeError(f"archive-tg backup exited with status {code}")

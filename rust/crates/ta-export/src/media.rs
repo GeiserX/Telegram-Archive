@@ -51,7 +51,7 @@ impl MediaSource for LocalMedia<'_> {
         _may_generate: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         let Some(root) = self.0 else { return Ok(None) };
-        Ok(cached_poster(media, source, root, &root.join(".thumbs")))
+        Ok(cached_poster(media, source, root, None))
     }
 }
 
@@ -65,17 +65,36 @@ fn is_video_name(name: &str) -> bool {
 /// The viewer's cache file stem for a media file name.
 fn poster_key(name: &str) -> String {
     if name.len() > 250 {
-        format!("{:x}", Sha256::digest(name.as_bytes()))
+        hex::encode(Sha256::digest(name.as_bytes()))
     } else {
         name.into()
     }
 }
 
+/// Thumbnail cache directory for `root`: `<configured>/<SHA256(canonical_root)>`
+/// when `THUMBNAIL_CACHE_DIR` is set, else `<root>/.thumbs`.
+pub fn thumbnail_cache_dir(root: &Path, configured: Option<&Path>) -> PathBuf {
+    configured
+        .map(|base| {
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let scope = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+            base.join(scope)
+        })
+        .unwrap_or_else(|| root.join(".thumbs"))
+}
+
 /// Consult the viewer's current cache and unambiguous legacy stills.
-/// Call this from a MediaSource with a custom cache or thumbnail generator.
-pub fn cached_poster(media: &Value, source: &Path, root: &Path, cache: &Path) -> Option<Vec<u8>> {
+/// Pass `configured_cache` from `THUMBNAIL_CACHE_DIR` (`None` for `<root>/.thumbs`).
+pub fn cached_poster(
+    media: &Value,
+    source: &Path,
+    root: &Path,
+    configured_cache: Option<&Path>,
+) -> Option<Vec<u8>> {
     let relative = relative_path(media["file_path"].as_str()?, root)?;
-    let cache = cache.canonicalize().ok()?;
+    let cache = thumbnail_cache_dir(root, configured_cache)
+        .canonicalize()
+        .ok()?;
     cached_in(
         &relative,
         source,
@@ -159,13 +178,13 @@ pub struct ArchiveMedia<G> {
     cache: PathBuf,
     configured: bool,
     readable: Option<PathBuf>,
-    writable: Option<Option<PathBuf>>,
+    writable: Option<Option<StillCache>>,
     generate: G,
 }
 
 impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
     pub fn new(root: &Path, configured_cache: Option<&Path>, generate: G) -> Self {
-        let cache = configured_cache.map_or_else(|| root.join(".thumbs"), Path::to_owned);
+        let cache = thumbnail_cache_dir(root, configured_cache);
         Self {
             root: root.to_owned(),
             canonical: root.canonicalize().ok(),
@@ -177,58 +196,119 @@ impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
         }
     }
 
-    fn writable(&mut self) -> Option<&Path> {
+    fn writable(&mut self) -> Option<&StillCache> {
         if self.writable.is_none() {
-            // Create the cache the way the viewer does; an existing one errors here.
-            let _ = if self.configured {
-                fs::create_dir_all(&self.cache)
-            } else {
-                fs::create_dir(&self.cache)
-            };
-            let dir = self.cache.canonicalize().ok().filter(|dir| {
-                dir.is_dir()
-                    && (self.configured
-                        || self.canonical.as_ref().is_some_and(|r| dir.starts_with(r)))
-            });
+            let cache = StillCache::create(&self.cache, self.configured, self.canonical.as_deref());
             if self.readable.is_none() {
-                self.readable.clone_from(&dir);
+                self.readable = cache.as_ref().map(|c| c.0.clone());
             }
-            self.writable = Some(dir);
+            self.writable = Some(cache);
         }
-        self.writable.as_ref()?.as_deref()
+        self.writable.as_ref()?.as_ref()
     }
 
     fn store(&mut self, relative: &str, bytes: &[u8]) {
-        let Some((folder, name)) = relative.rsplit_once('/') else {
-            return;
-        };
         let Some(cache) = self.writable() else { return };
-        let mut dir = cache.to_owned();
+        if cache.save(relative, bytes).is_err() {
+            self.writable = Some(None);
+        }
+    }
+}
+
+/// The viewer's thumbnail cache, opened for writing 320 px stills. The
+/// backup saves a downloaded file's still here, and an export its posters.
+/// A configured dir may be anywhere; `<root>/.thumbs` must resolve inside
+/// the root. Saving never follows a link below the cache and never
+/// replaces an entry.
+pub struct StillCache(PathBuf);
+
+impl StillCache {
+    /// Create the cache as the viewer does. Pass `configured` from
+    /// `THUMBNAIL_CACHE_DIR`, trimmed, `None` when unset or empty.
+    pub fn open(root: &Path, configured: Option<&Path>) -> Option<Self> {
+        let cache = thumbnail_cache_dir(root, configured);
+        let root = root.canonicalize().ok();
+        Self::create(&cache, configured.is_some(), root.as_deref())
+    }
+
+    /// The cache when it is already there. Creates nothing.
+    pub fn find(root: &Path, configured: Option<&Path>) -> Option<Self> {
+        let cache = thumbnail_cache_dir(root, configured);
+        let root = root.canonicalize().ok();
+        Self::checked(&cache, configured.is_some(), root.as_deref())
+    }
+
+    fn create(cache: &Path, configured: bool, root: Option<&Path>) -> Option<Self> {
+        // An existing cache errors here.
+        let _ = if configured {
+            fs::create_dir_all(cache)
+        } else {
+            fs::create_dir(cache)
+        };
+        Self::checked(cache, configured, root)
+    }
+
+    fn checked(cache: &Path, configured: bool, root: Option<&Path>) -> Option<Self> {
+        let dir = cache.canonicalize().ok()?;
+        (dir.is_dir() && (configured || root.is_some_and(|r| dir.starts_with(r))))
+            .then_some(Self(dir))
+    }
+
+    /// The canonical cache directory.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Whether the still for the file at `relative`, a `/`-separated path
+    /// below the media root with at least one folder, is already there.
+    pub fn has(&self, relative: &str) -> bool {
+        let Some((folder, name)) = relative.rsplit_once('/') else {
+            return false;
+        };
+        let dest = self
+            .0
+            .join("320")
+            .join(folder)
+            .join(format!("{}.webp", poster_key(name)));
+        fs::symlink_metadata(dest).is_ok()
+    }
+
+    /// Save the still for the file at `relative`. `Ok(false)` means nothing
+    /// was written: the path has no folder, a folder below the cache is not
+    /// a real directory, or the entry is already there. An error means the
+    /// cache refused the write.
+    pub fn save(&self, relative: &str, bytes: &[u8]) -> io::Result<bool> {
+        let Some((folder, name)) = relative.rsplit_once('/') else {
+            return Ok(false);
+        };
+        let mut dir = self.0.clone();
         for part in Path::new("320").join(folder).components() {
             let Component::Normal(part) = part else {
-                return;
+                return Ok(false);
             };
             dir.push(part);
             if let Err(e) = fs::create_dir(&dir)
                 && e.kind() != io::ErrorKind::AlreadyExists
             {
-                return;
+                return Ok(false);
             }
             if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                return;
+                return Ok(false);
             }
         }
         let dest = dir.join(format!("{}.webp", poster_key(name)));
         if fs::symlink_metadata(&dest).is_ok() {
-            return;
+            return Ok(false);
         }
         let published = tempfile::NamedTempFile::new_in(&dir).and_then(|mut temp| {
             temp.write_all(bytes)?;
             temp.persist_noclobber(&dest).map(drop).map_err(|e| e.error)
         });
-        // Another writer that published the same entry first is no refusal.
-        if published.is_err_and(|e| e.kind() != io::ErrorKind::AlreadyExists) {
-            self.writable = Some(None);
+        match published {
+            Ok(()) => Ok(true),
+            // Another writer that published the same entry first is no refusal.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
         }
     }
 }
@@ -338,16 +418,51 @@ fn resolve_relative(
     chat_id: i64,
     owns: impl FnOnce(&str) -> bool,
 ) -> Option<PathBuf> {
-    let resolved = root.join(relative).canonicalize().ok().or_else(|| {
-        let (folder, file) = relative.split_once('/')?;
-        let other = legacy_folder(folder, chat_id)?;
-        let fallback = format!("{other}/{file}");
-        if !other.starts_with('-') && !owns(&fallback) {
-            return None;
+    let mut candidate = root.join(relative);
+    let resolved = match candidate.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            let (folder, file) = relative.split_once('/')?;
+            let other = legacy_folder(folder, chat_id)?;
+            let fallback = format!("{other}/{file}");
+            if !other.starts_with('-') && !owns(&fallback) {
+                return None;
+            }
+            candidate = root.join(fallback);
+            candidate.canonicalize().ok()?
         }
-        root.join(fallback).canonicalize().ok()
-    })?;
-    (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+    };
+    (readable_in(root, &candidate, &resolved) && resolved.is_file()).then_some(resolved)
+}
+
+/// Whether `resolved`, the real path of `candidate` below the real media
+/// folder `root`, may be read. It must lie in `root`, with one exception: a
+/// chat folder directly in `root` may be a link to another disk, because the
+/// backup and the listener write through it, as 9.x does. A `chat/name` file
+/// there may lie directly in that folder's real path. Every other link, a link
+/// to a single file included, stays inside `root`.
+pub fn readable_in(root: &Path, candidate: &Path, resolved: &Path) -> bool {
+    if resolved.starts_with(root) {
+        return true;
+    }
+    let Ok(rest) = candidate.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<_> = rest.components().collect();
+    let [Component::Normal(folder), Component::Normal(_)] = parts[..] else {
+        return false;
+    };
+    if folder.to_str().is_none_or(|f| f.parse::<i64>().is_err()) {
+        return false;
+    }
+    let folder = root.join(folder);
+    folder
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        && candidate.symlink_metadata().is_ok_and(|m| m.is_file())
+        && folder
+            .canonicalize()
+            .is_ok_and(|real| resolved.parent() == Some(real.as_path()))
 }
 
 /// The other name of the chat's own folder, if `folder` is one of its two
@@ -905,8 +1020,9 @@ mod tests {
             Some(POSTER.to_vec())
         });
         assert!(source.poster(&media, &file, true).unwrap().is_some());
+        let scoped = thumbnail_cache_dir(&root, Some(cache.as_path()));
         assert_eq!(
-            fs::read(cache.join("320/-7/clip.webm.webp")).unwrap(),
+            fs::read(scoped.join("320/-7/clip.webm.webp")).unwrap(),
             POSTER
         );
         assert!(!root.join(".thumbs").exists());
@@ -919,7 +1035,7 @@ mod tests {
         let (root, file, media) = archive(base.path(), &name);
         let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
         source.poster(&media, &file, true).unwrap();
-        let key = format!("{:x}", Sha256::digest(name.as_bytes()));
+        let key = hex::encode(Sha256::digest(name.as_bytes()));
         assert!(root.join(format!(".thumbs/320/-7/{key}.webp")).is_file());
     }
 
@@ -938,17 +1054,18 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         // A linked segment below a configured cache is not followed.
         let cache = base.path().join("cache");
-        fs::create_dir_all(cache.join("320")).unwrap();
-        symlink(&outside, cache.join("320/-7")).unwrap();
+        let scoped = thumbnail_cache_dir(&root, Some(cache.as_path()));
+        fs::create_dir_all(scoped.join("320")).unwrap();
+        symlink(&outside, scoped.join("320/-7")).unwrap();
         let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
             Some(POSTER.to_vec())
         });
         assert!(source.poster(&media, &file, true).unwrap().is_some());
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         // An existing entry, even a dangling link, is never replaced.
-        fs::remove_file(cache.join("320/-7")).unwrap();
-        fs::create_dir(cache.join("320/-7")).unwrap();
-        let dest = cache.join("320/-7/clip.mp4.webp");
+        fs::remove_file(scoped.join("320/-7")).unwrap();
+        fs::create_dir(scoped.join("320/-7")).unwrap();
+        let dest = scoped.join("320/-7/clip.mp4.webp");
         symlink(outside.join("target"), &dest).unwrap();
         let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
             Some(POSTER.to_vec())
@@ -1051,5 +1168,58 @@ mod tests {
             .unwrap();
         assert_eq!(skips[&Skip::Missing], 2);
         assert!(!card.contains("href="));
+    }
+
+    #[test]
+    fn configured_cache_hits_viewer_warmed_root_scoped_poster() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let cache = base.path().join("shared-cache");
+        let canonical = root.canonicalize().unwrap();
+        let scope = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+        let warmed = cache.join(&scope).join("320/-7/clip.mp4.webp");
+        fs::create_dir_all(warmed.parent().unwrap()).unwrap();
+        fs::write(&warmed, POSTER).unwrap();
+
+        assert_eq!(
+            cached_poster(&media, &file, &root, Some(&cache)).as_deref(),
+            Some(POSTER),
+            "cached_poster must hit the viewer's root-scoped cache"
+        );
+        let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), no_generator);
+        assert_eq!(
+            source.poster(&media, &file, false).unwrap().as_deref(),
+            Some(POSTER),
+            "ArchiveMedia must hit the viewer's root-scoped cache without generating"
+        );
+    }
+
+    #[test]
+    fn configured_cache_matching_default_thumbs_path_still_uses_root_scope() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let default_thumbs = root.join(".thumbs");
+        let canonical = root.canonicalize().unwrap();
+        let scope = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+        let warmed = default_thumbs.join(&scope).join("320/-7/clip.mp4.webp");
+        fs::create_dir_all(warmed.parent().unwrap()).unwrap();
+        fs::write(&warmed, POSTER).unwrap();
+
+        let normalized = PathBuf::from(format!("{}/./.thumbs/", root.display()));
+        for configured in [default_thumbs.as_path(), normalized.as_path()] {
+            assert_eq!(
+                cached_poster(&media, &file, &root, Some(configured)).as_deref(),
+                Some(POSTER),
+                "cached_poster must keep root scoping for configured {}",
+                configured.display()
+            );
+            let mut source = ArchiveMedia::new(&root, Some(configured), no_generator);
+            assert_eq!(
+                source.poster(&media, &file, false).unwrap().as_deref(),
+                Some(POSTER),
+                "ArchiveMedia must keep root scoping for configured {}",
+                configured.display()
+            );
+        }
     }
 }

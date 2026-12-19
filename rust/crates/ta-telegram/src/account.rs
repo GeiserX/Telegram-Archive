@@ -299,34 +299,20 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
 
 // One line per import, without key material or the phone number. 9.x logs
 // the same session file name at startup.
-async fn adopt_telethon(session_path: &Path) -> Result<bool> {
-    let Some(imported) = crate::telethon::import_if_missing(session_path).await? else {
-        return Ok(false);
+fn report_import(session_path: &Path, imported: crate::telethon::Imported) {
+    let name = session_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let state = if imported.update_state {
+        "with its update state"
+    } else {
+        "without saved update state"
     };
-    {
-        let name = session_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let state = if imported.update_state {
-            "with its update state"
-        } else {
-            "without saved update state"
-        };
-        eprintln!(
-            "Imported the 9.x Telethon session of {name} (data center {}, {state}). The Telethon file is unchanged.",
-            imported.dc_id
-        );
-    }
-    Ok(true)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Runs once a discard has moved the store away from its path, while
-    /// this process still holds it and before it is deleted.
-    pub(crate) static AFTER_DISCARD: std::cell::RefCell<Option<fn(&Path)>> =
-        const { std::cell::RefCell::new(None) };
+    ta_say::err!(
+        "Imported the 9.x Telethon session of {name} (data center {}, {state}). The Telethon file is unchanged.",
+        imported.dc_id
+    );
 }
 
 // A silent peer must not delay reporting a rejected identity indefinitely.
@@ -348,8 +334,6 @@ pub struct Account {
     needs_baseline: bool,
     retry: Retry,
     me: tl::enums::User,
-    // This start built the store from a Telethon file.
-    imported: bool,
 }
 
 impl Account {
@@ -381,7 +365,8 @@ impl Account {
         if api_hash.is_empty() {
             return Err(Error::Invalid("API hash"));
         }
-        Self::start(dir, options, phone, true).await
+        Self::check(&options, phone)?;
+        Self::start(dir, &options, true).await
     }
 
     async fn finish_login(mut self, phone: &str) -> Result<Self> {
@@ -436,46 +421,81 @@ impl Account {
     /// from the Telethon session beside it (`<dir>.session`), which is left
     /// untouched. The phone check below still applies to the imported login.
     pub async fn resume(dir: &Path, options: Options, phone: &str) -> Result<Self> {
-        let mut account = Self::start(dir, options, phone, false).await?;
-        if let Err(e) = account.verify(phone).await {
-            // A store just imported from another account's Telethon file
-            // would block the next import. Drop it; the file stays as it was.
-            // Move it away while this process still holds its lock, so no
-            // other start can open it before it is deleted.
-            if matches!(e, Error::WrongAccount) && account.imported {
-                let store = crate::telethon::store_dir(dir);
-                let moved = crate::telethon::discard(&store);
-                #[cfg(test)]
-                if moved.is_ok() {
-                    AFTER_DISCARD.with(|hook| hook.borrow().as_ref().map(|f| f(&store)));
-                }
-                if moved.is_err() {
-                    // Only the session name, as for the import line.
-                    let name = store.file_name().unwrap_or_default().to_string_lossy();
-                    eprintln!(
-                        "Could not remove the store {name} imported from another account's Telethon session. Delete it to import again."
-                    );
-                }
-                let _ = account.shutdown().await;
-                drop(moved);
-            }
-            return Err(e);
-        }
-        Ok(account)
+        Self::resume_until(dir, options, phone, std::future::pending()).await
     }
 
-    async fn start(dir: &Path, options: Options, phone: &str, fresh: bool) -> Result<Self> {
-        // Callers pass the configured session path; see telethon::store_dir.
-        let session_path = dir;
-        let dir = &crate::telethon::store_dir(dir);
+    /// [`Account::resume`] that `stop` can end at any point. A stop returns
+    /// `Error::Cancelled` after every client this start ran has shut down,
+    /// its runner joined. An imported store is published only once its login
+    /// is verified, so a stop or a wrong phone leaves nothing at `dir` and the
+    /// next start imports again.
+    pub async fn resume_until(
+        dir: &Path,
+        options: Options,
+        phone: &str,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Self> {
+        Self::check(&options, phone)?;
+        let mut stop = std::pin::pin!(stop);
+        if let Some(staged) = crate::telethon::stage_if_missing(dir, stop.as_mut()).await? {
+            // The trial client never outlives this block. It runs on the
+            // staged store, which cannot move while open.
+            let mut trial = Self::start(&staged.path(), &options, false).await?;
+            let checked = tokio::select! {
+                biased;
+                checked = trial.verify(phone) => checked,
+                () = stop.as_mut() => Err(Error::Cancelled),
+            };
+            let stopped = trial.shutdown().await;
+            checked?;
+            stopped?;
+            #[cfg(test)]
+            AFTER_TRIAL.with(|hook| hook.get().map(|f| f()));
+            // A stop during the trial's shutdown publishes nothing either.
+            let late = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(stop.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            if late {
+                return Err(Error::Cancelled);
+            }
+            match staged.publish() {
+                Ok(imported) => report_import(dir, imported),
+                // Another start published the same import first.
+                Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut account = Self::start(dir, &options, false).await?;
+        let checked = tokio::select! {
+            biased;
+            checked = account.verify(phone) => checked,
+            () = stop.as_mut() => Err(Error::Cancelled),
+        };
+        match checked {
+            Ok(()) => Ok(account),
+            Err(e) => {
+                let _ = account.shutdown().await;
+                Err(e)
+            }
+        }
+    }
+
+    fn check(options: &Options, phone: &str) -> Result<()> {
         if digits(phone).is_empty() {
             return Err(Error::Invalid("phone"));
         }
         if options.api_id <= 0 {
             return Err(Error::Invalid("API ID"));
         }
+        options.validate_proxy()
+    }
+
+    async fn start(dir: &Path, options: &Options, fresh: bool) -> Result<Self> {
+        // Callers pass the configured session path; see telethon::store_dir.
+        let dir = &crate::telethon::store_dir(dir);
+        // Refuse an unsupported proxy before any store is created.
         options.validate_proxy()?;
-        let imported = !fresh && adopt_telethon(session_path).await?;
         let session = Arc::new(crate::store::open(dir, fresh).await?);
         let routing = Arc::downgrade(&session);
         let bridge = options
@@ -503,7 +523,6 @@ impl Account {
             bridge,
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
             needs_baseline,
-            imported,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
         })
@@ -765,7 +784,6 @@ mod tests {
             needs_baseline: false,
             retry: Retry::ONCE,
             me: tl::types::UserEmpty { id: 0 }.into(),
-            imported: false,
         };
         assert!(matches!(
             account.listen(&[ChannelState { id: 1, pts: 0 }]).await,
@@ -894,9 +912,16 @@ mod tests {
         ] {
             let mut options = Options::new(1);
             options.proxy_url = Some(proxy.into());
-            let result = Account::start(&dir, options, "123", true).await;
+            let result = Account::start(&dir, &options, true).await;
             assert!(matches!(result, Err(Error::Invalid(_))));
             assert!(!dir.exists());
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once a first-start import's trial client has shut down.
+    pub(crate) static AFTER_TRIAL: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
 }

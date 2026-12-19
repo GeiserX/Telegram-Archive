@@ -91,15 +91,53 @@ impl Location {
     }
 }
 
-// Python repr keeps the decimal on whole floats and pads small exponents.
+/// Python's float repr: the shortest digits that read back as the same
+/// float, fixed notation from 1e-4 up to 1e16 with the decimal kept on
+/// whole floats, scientific notation with a two-digit exponent outside it.
 fn coordinate(v: f64) -> String {
-    if v != 0.0 && v.abs() < 1e-4 {
-        let s = format!("{v:e}");
-        let (base, exp) = s.split_once('e').unwrap();
-        format!("{base}e{:03}", exp.parse::<i32>().unwrap())
-    } else {
-        json!(v).to_string()
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0.0" } else { "0.0" }.into();
     }
+    let sign = if v < 0.0 { "-" } else { "" };
+    let v = v.abs();
+    let (mut digits, exp) = scientific(&format!("{v:e}"));
+    // When the float lies exactly halfway between two shortest spellings,
+    // Rust takes the upper one and Python the one with the even last digit.
+    let (exact, exact_exp) = scientific(&format!("{v:.1100e}"));
+    if exact_exp == exp {
+        let (head, tail) = exact.split_at(digits.len());
+        if head != digits
+            && head.as_bytes()[head.len() - 1] % 2 == 0
+            && tail
+                .strip_prefix('5')
+                .is_some_and(|rest| rest.bytes().all(|b| b == b'0'))
+            && format!("0.{head}e{}", exp + 1).parse::<f64>() == Ok(v)
+        {
+            digits = head.to_owned();
+        }
+    }
+    let n = digits.len() as i32;
+    if (-4..16).contains(&exp) {
+        if exp < 0 {
+            format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+        } else if n > exp + 1 {
+            let (whole, fraction) = digits.split_at(exp as usize + 1);
+            format!("{sign}{whole}.{fraction}")
+        } else {
+            format!("{sign}{digits}{}.0", "0".repeat((exp + 1 - n) as usize))
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        let direction = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{first}{point}{rest}e{direction}{:02}", exp.abs())
+    }
+}
+
+/// The significant digits and the decimal exponent of Rust's `{:e}` output.
+fn scientific(s: &str) -> (String, i32) {
+    let (mantissa, exp) = s.split_once('e').unwrap();
+    (mantissa.replace('.', ""), exp.parse().unwrap())
 }
 
 fn stem(p: &t::GeoPoint) -> String {
@@ -108,7 +146,7 @@ fn stem(p: &t::GeoPoint) -> String {
         coordinate(p.lat),
         coordinate(p.long)
     );
-    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let digest = hex::encode(Sha256::digest(key.as_bytes()));
     format!("map_{}", &digest[..16])
 }
 
@@ -217,6 +255,16 @@ impl Previews {
             return Outcome::Unavailable;
         };
         let stem = stem(point);
+        // The row names the picture below the media folder as configured,
+        // as 9.x's os.path.join(MEDIA_PATH, chat) does. The checks use the
+        // resolved folder.
+        let Ok(named) = std::path::absolute(root).map(|r| r.join(loc.chat.to_string())) else {
+            return Outcome::Deferred;
+        };
+        let stored = move |image: Image| Image {
+            path: named.join(&image.name),
+            ..image
+        };
         let Ok(root) = fs::create_dir_all(root).and_then(|_| root.canonicalize()) else {
             return Outcome::Deferred;
         };
@@ -224,7 +272,7 @@ impl Previews {
             return Outcome::Deferred;
         };
         if let Some(image) = existing(&dir, &stem) {
-            return Outcome::Saved(image);
+            return Outcome::Saved(stored(image));
         }
         let Some(source) = source else {
             return Outcome::Deferred;
@@ -251,7 +299,7 @@ impl Previews {
             .await
             .ok()
             .flatten()
-            .map_or(Outcome::Deferred, Outcome::Saved)
+            .map_or(Outcome::Deferred, |image| Outcome::Saved(stored(image)))
     }
 }
 

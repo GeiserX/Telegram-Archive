@@ -388,6 +388,23 @@ async fn revision_backup_and_location_checks() {
 }
 
 #[tokio::test]
+async fn an_old_target_is_refused_and_keeps_its_revision() {
+    // Nothing migrates a merge target first: merge refuses it before any
+    // write, and the operator runs `migrate`.
+    let f = Fixture::new().await;
+    exec(&f.dst, "UPDATE alembic_version SET version_num='032'").await;
+    let accounts = f.number("SELECT count(*) FROM accounts").await;
+    f.refused("target at 032. Upgrade both installs and run migrations first")
+        .await;
+    assert_eq!(
+        f.number("SELECT count(*) FROM alembic_version WHERE version_num='032'")
+            .await,
+        1
+    );
+    assert_eq!(f.number("SELECT count(*) FROM accounts").await, accounts);
+}
+
+#[tokio::test]
 async fn failed_insert_and_failed_recount_roll_back() {
     let f = Fixture::new().await;
     write(f.media.join("-7/photo"), b"photo");
@@ -464,6 +481,7 @@ async fn reads_live_wal_and_streams_multiple_batches() {
     let mut writer = connect(&f.src).await;
     sqlx::raw_sql("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
         INSERT INTO metadata VALUES('import_progress','pending');
+        INSERT INTO metadata VALUES('import_progress_v10','pending copies');
         WITH RECURSIVE seq(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM seq WHERE i<1010)
         INSERT INTO messages(account_id,chat_id,id,date,text) SELECT 1,-7,i,'2026-01-01','bulk' FROM seq;")
         .execute(&mut writer).await.unwrap();
@@ -474,6 +492,12 @@ async fn reads_live_wal_and_streams_multiple_batches() {
             .await,
         "pending"
     );
+    // A pending 10.x checkpoint moves with its account, like 9.x's.
+    assert_eq!(
+        f.text("SELECT value FROM metadata WHERE key='import_progress_v10_account_2'")
+            .await,
+        "pending copies"
+    );
     writer.close().await.unwrap();
 }
 
@@ -483,7 +507,7 @@ async fn shared_blob_reuse_deduplication_and_avatars() {
     use std::os::unix::fs::symlink;
     let mut f = Fixture::new().await;
     let dst = f.options.target_media.clone();
-    let digest = format!("{:x}", Sha256::digest(b"photo"));
+    let digest = hex::encode(Sha256::digest(b"photo"));
     let existing = dst.join("_shared").join(&digest[..2]).join("existing");
     write(existing.clone(), b"photo");
     let mut db = connect(&f.dst).await;
@@ -589,7 +613,7 @@ async fn a_missing_source_file_never_adopts_another_target_file() {
     write(dst.join("-7/5123456789012345678.jpg"), b"telegram file");
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1 WHERE id='voice'")
-        .bind(format!("{:x}", Sha256::digest(b"voice")))
+        .bind(hex::encode(Sha256::digest(b"voice")))
         .execute(&mut db)
         .await
         .unwrap();
@@ -649,7 +673,7 @@ async fn a_numeric_name_proves_identity_only_as_a_file_id_without_a_hash() {
         sqlx::query("INSERT INTO media_versions VALUES($1,1,1,-7,$2,$3,1)")
             .bind(id)
             .bind(format!("-7/{name}"))
-            .bind(format!("{:x}", Sha256::digest(bytes)))
+            .bind(hex::encode(Sha256::digest(bytes)))
             .execute(&mut db)
             .await
             .unwrap();
@@ -728,7 +752,7 @@ async fn retry_does_not_reuse_old_bytes_when_the_source_hash_is_stale() {
     write(f.media.join("-7/photo"), b"new");
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1 WHERE id='photo'")
-        .bind(format!("{:x}", Sha256::digest(b"old")))
+        .bind(hex::encode(Sha256::digest(b"old")))
         .execute(&mut db)
         .await
         .unwrap();
@@ -753,7 +777,7 @@ async fn different_source_blobs_cannot_share_a_stale_digest() {
     }
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1")
-        .bind(format!("{:x}", Sha256::digest(b"voice")))
+        .bind(hex::encode(Sha256::digest(b"voice")))
         .execute(&mut db)
         .await
         .unwrap();
@@ -853,8 +877,10 @@ async fn cli_prints_only_counts_and_safe_failures() {
 #[tokio::test]
 async fn cli_reads_the_install_dotenv_and_exported_values_win() {
     let f = Fixture::new().await;
-    // A copy outside the checkout finds only this synthetic install's .env.
-    let root = tempfile::tempdir().unwrap();
+    // An install whose module folder sits beside the binary, so the lookup
+    // stops at this synthetic .env before it can reach the checkout's own.
+    // Under target/, on the binary's file system, so a hard link works.
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let module = root.path().join("telegram_archive");
     fs::create_dir(&module).unwrap();
     fs::write(module.join("config.py"), "").unwrap();
@@ -864,7 +890,10 @@ async fn cli_reads_the_install_dotenv_and_exported_values_win() {
     )
     .unwrap();
     let exe = root.path().join("ta-merge");
-    fs::copy(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
+    // Link, never copy: a copy holds a write descriptor that a concurrent
+    // test's fork can inherit until its exec, and Linux refuses to run a file
+    // open for writing (ETXTBSY). A link never opens the binary for writing.
+    fs::hard_link(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
     let run = |database: Option<PathBuf>| {
         let mut cmd = Command::new(&exe);
         cmd.env_clear()
@@ -923,11 +952,17 @@ fn paths_and_metadata_follow_the_allowlist() {
         remap_metadata_key("whitelist_unresolved_ids", &map).as_deref(),
         Some("whitelist_unresolved_ids_account_4")
     );
+    assert_eq!(
+        remap_metadata_key("import_progress_v10_account_2", &map).as_deref(),
+        Some("import_progress_v10")
+    );
     for key in [
         "listener_active_since",
         "message_failures_-",
         "import_progress_account_3",
         "cached_stats",
+        // The viewer's clean-stop record belongs to its own archive.
+        "viewer_clean_stop",
     ] {
         assert_eq!(remap_metadata_key(key, &map), None);
     }

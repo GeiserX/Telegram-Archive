@@ -14,8 +14,9 @@ pub enum Target {
 impl Target {
     pub fn resolve(env: &Environment) -> HandlerResult<Self> {
         let value = |key| env.get(key).filter(|s| !s.is_empty());
+        // The same file the viewer and 9.x open: a SQLite filename stays literal.
         if let Some(url) = value("DATABASE_URL") {
-            return Ok(Self::Url(url.into()));
+            return Ok(Self::Url(ta_db::literal_sqlite_name(url.into())));
         }
         if matches!(
             env.get("DB_TYPE")
@@ -49,13 +50,15 @@ impl Target {
             return Ok(Self::Url(url.into()));
         }
         const FILE: &str = "telegram_backup.db";
-        let file = value("DATABASE_PATH")
+        let Some(file) = value("DATABASE_PATH")
             .map(PathBuf::from)
             .or_else(|| value("DATABASE_DIR").map(|d| PathBuf::from(d).join(FILE)))
             .or_else(|| value("DB_PATH").map(PathBuf::from))
-            .unwrap_or_else(|| {
-                PathBuf::from(env.get("BACKUP_PATH").unwrap_or("/data/backups")).join(FILE)
-            });
+        else {
+            let root = ta_config::backup_path(env.get("BACKUP_PATH"))
+                .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
+            return Ok(Self::File(root.join(FILE)));
+        };
         Ok(Self::File(std::path::absolute(file)?))
     }
 
@@ -100,10 +103,7 @@ impl Target {
     pub fn database_url(self) -> ta_db::Result<String> {
         let url = match self {
             Self::Url(url) => url,
-            Self::File(file) => {
-                let url = Url::from_file_path(file).map_err(|_| ta_db::Error::InvalidUrl)?;
-                format!("sqlite:///{}", url.path())
-            }
+            Self::File(file) => ta_db::sqlite_url(&file)?,
         };
         Ok(url)
     }
@@ -156,17 +156,56 @@ pub(crate) use rows;
 mod tests {
     use super::*;
 
+    /// 9.x read DATABASE_URL with SQLAlchemy, which keeps `%20` in a SQLite
+    /// filename. The viewer does the same, so every command opens that file.
     #[test]
     fn merge_preserves_sqlite_filename_and_rejects_read_only_target() {
-        let target = Target::Url("sqlite+aiosqlite:///test%20archive.db?mode=rw".into());
+        let env = Environment::from_map([(
+            "DATABASE_URL",
+            "sqlite+aiosqlite:///test%20archive.db?mode=rw",
+        )]);
         assert_eq!(
-            PathBuf::from(target.merge_location().unwrap()),
-            std::path::absolute("test archive.db").unwrap()
+            PathBuf::from(Target::resolve(&env).unwrap().merge_location().unwrap()),
+            std::path::absolute("test%20archive.db").unwrap()
+        );
+        let url = Target::resolve(&env).unwrap().database_url().unwrap();
+        let opts = url
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim_start_matches("///")
+            .split_once('?')
+            .unwrap()
+            .0
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .unwrap();
+        assert_eq!(
+            opts.get_filename(),
+            std::path::Path::new("test%20archive.db")
         );
         assert!(
             Target::Url("sqlite:///archive.db?mode=ro".into())
                 .merge_location()
                 .is_err()
+        );
+    }
+
+    /// The archive file named by BACKUP_PATH must be the file SQLite opens.
+    /// A file: URL turns C:\a into /C:/a, which Windows opens as C:\C:\a.
+    /// The temporary directory is on a drive there, so this fails on Windows.
+    #[tokio::test]
+    async fn sqlite_url_backup_path_opens_the_named_file() {
+        let root = std::env::temp_dir().join(format!("ta-cli-path-{}", std::process::id()));
+        let backup = root.join("data dir");
+        std::fs::create_dir_all(&backup).unwrap();
+        let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
+        let opened = Target::resolve(&env).unwrap().open(5.0).await;
+        let created = backup.join("telegram_backup.db").is_file();
+        drop(opened);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            created,
+            "SQLite did not create BACKUP_PATH/telegram_backup.db"
         );
     }
 

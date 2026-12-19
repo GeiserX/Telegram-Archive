@@ -24,6 +24,7 @@ pub(super) fn video(path: &Path) -> Option<bool> {
 /// One thumbnail to make: the file to decode, the entry naming it in its chat
 /// folder (the same file unless it links into `_shared`), and the cache file.
 pub(super) struct Job {
+    media: PathBuf,
     source: PathBuf,
     entry: PathBuf,
     dest: PathBuf,
@@ -33,9 +34,8 @@ pub(super) struct Job {
 type Pending = watch::Receiver<Option<Option<PathBuf>>>;
 
 pub(super) struct Cache {
-    media: Option<PathBuf>,
-    root: Option<PathBuf>,
-    _temporary: Option<tempfile::TempDir>,
+    configured: Option<PathBuf>,
+    state: std::sync::Mutex<HashMap<PathBuf, (PathBuf, Option<tempfile::TempDir>)>>,
     images: Semaphore,
     videos: Semaphore,
     // One shared generation per destination, as in 9.x. Waiters only watch it,
@@ -51,36 +51,52 @@ impl Drop for Done {
         self.0.pending().remove(&self.1);
     }
 }
+fn open_cache(
+    media: &Path,
+    configured: Option<&Path>,
+) -> Option<(PathBuf, Option<tempfile::TempDir>)> {
+    let dir = ta_export::media::thumbnail_cache_dir(media, configured);
+    if std::fs::create_dir_all(&dir).is_ok()
+        && let Ok(path) = dir.canonicalize()
+        && (configured.is_some() || path.starts_with(media))
+        && tempfile::tempfile_in(&path).is_ok()
+    {
+        return Some((path, None));
+    }
+    let temporary = tempfile::tempdir().ok()?;
+    let path = temporary.path().canonicalize().ok()?;
+    Some((path, Some(temporary)))
+}
 impl Cache {
     pub(super) fn new(media: Option<&Path>, configured: Option<&Path>) -> Self {
-        let mut temporary = None;
-        let root = media.and_then(|media| {
-            let dir = configured
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| media.join(".thumbs"));
-            if std::fs::create_dir_all(&dir).is_ok()
-                && let Ok(path) = dir.canonicalize()
-                && (configured.is_some() || path.starts_with(media))
-                && tempfile::tempfile_in(&path).is_ok()
-            {
-                return Some(path);
-            }
-            temporary = tempfile::tempdir().ok();
-            temporary.as_ref()?.path().canonicalize().ok()
-        });
+        let mut initial = HashMap::new();
+        if let Some(media) = media
+            && let Some(entry) = open_cache(media, configured)
+        {
+            initial.insert(media.to_path_buf(), entry);
+        }
         Self {
-            media: media.map(Path::to_path_buf),
-            root,
-            _temporary: temporary,
+            configured: configured.map(Path::to_path_buf),
+            state: std::sync::Mutex::new(initial),
             images: Semaphore::new(8),
             videos: Semaphore::new(2),
             inflight: std::sync::Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
         }
     }
-    async fn destination(&self, rel: &Path) -> Option<PathBuf> {
-        let root = self.root.as_ref()?;
-        let mut dir = root.to_owned();
+    fn cache_root(&self, media: &Path) -> Option<PathBuf> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((path, _)) = guard.get(media) {
+            return Some(path.clone());
+        }
+        let created = open_cache(media, self.configured.as_deref())?;
+        let path = created.0.clone();
+        guard.insert(media.to_path_buf(), created);
+        Some(path)
+    }
+    async fn destination(&self, media: &Path, rel: &Path) -> Option<PathBuf> {
+        let root = self.cache_root(media)?;
+        let mut dir = root;
         for segment in Path::new("320").iter().chain(rel.parent()?.iter()) {
             dir.push(segment);
             if let Err(err) = fs::create_dir(&dir).await
@@ -94,14 +110,11 @@ impl Cache {
         }
         let file = rel.file_name()?.to_str()?;
         let name = if file.len() > 250 {
-            format!("{:x}", Sha256::digest(file))
+            hex::encode(Sha256::digest(file))
         } else {
             file.to_owned()
         };
         Some(dir.join(format!("{name}.webp")))
-    }
-    fn media_root(&self) -> Option<&Path> {
-        self.media.as_deref()
     }
     fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Pending>> {
         self.inflight.lock().unwrap_or_else(|e| e.into_inner())
@@ -140,6 +153,7 @@ impl Cache {
     }
     async fn generate(&self, job: Job) -> Option<PathBuf> {
         let Job {
+            media,
             source,
             entry,
             dest,
@@ -163,7 +177,7 @@ impl Cache {
             .ok()?;
         let success = if is_video {
             // Old 400px stills used only the stem. Only reuse an unambiguous one.
-            let legacy = self.legacy_still(&entry, &dest).await;
+            let legacy = self.legacy_still(&media, &entry, &dest).await;
             if let Some(still) = legacy
                 && save(still, dest.clone(), false).await.is_some()
             {
@@ -186,16 +200,15 @@ impl Cache {
     }
     /// The old 400px still for `entry`, unless another image or video in its
     /// chat folder shares the stem it was keyed by (9.x thumbnails.py:244-256).
-    async fn legacy_still(&self, entry: &Path, dest: &Path) -> Option<PathBuf> {
-        let root = self.root.as_deref()?;
+    async fn legacy_still(&self, media: &Path, entry: &Path, dest: &Path) -> Option<PathBuf> {
+        let root = self.cache_root(media)?;
         let rel = dest.strip_prefix(root.join("320")).ok()?;
         let still = root
             .join("400")
             .join(rel.with_extension("").with_extension("webp"));
-        let still = files::contained(root, &still).await?;
+        let still = files::contained(&root, &still).await?;
         let name = entry.file_name()?.to_str()?;
         let prefix = format!("{}.", Path::new(name).file_stem()?.to_str()?);
-        let media = self.media_root()?;
         let folder = fs::canonicalize(entry.parent()?).await.ok()?;
         if !folder.starts_with(media) {
             return None;
@@ -243,6 +256,7 @@ pub(super) async fn thumbnail(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params((size, reference, key)): Params<(String, String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -252,36 +266,80 @@ pub(super) async fn thumbnail(
     if !matches!(size, 200 | 320 | 400) {
         return Err(unavailable());
     }
-    let relative = files::relative(root, row.path.as_deref().ok_or_else(unavailable)?)
+    let relative = files::relative(&root, row.path.as_deref().ok_or_else(unavailable)?)
         .ok_or_else(unavailable)?;
     if relative.components().count() < 2 {
         return Err(unavailable());
     }
     let is_video = video(&relative).ok_or_else(unavailable)?;
-    let (source, entry) = files::locate(root, row.path.as_deref(), chat.id, async |path: &Path| {
-        app.owns(&chat, root, path).await
-    })
-    .await
-    .ok_or_else(unavailable)?;
+    let (source, entry) =
+        files::locate(&root, row.path.as_deref(), chat.id, async |path: &Path| {
+            app.owns(&chat, &root, path).await
+        })
+        .await
+        .ok_or_else(unavailable)?;
     let dest = app
         .thumbs
-        .destination(&relative)
+        .destination(&root, &relative)
         .await
         .ok_or_else(unavailable)?;
     let job = Job {
+        media: root.to_path_buf(),
         source,
         entry,
         dest,
         is_video,
     };
     let path = app.thumbs.get(job).await.ok_or_else(unavailable)?;
-    files::serve(&path, &headers, "image/webp", None, files::PRIVATE).await
+    files::serve(
+        &path,
+        &headers,
+        method == Method::HEAD,
+        "image/webp",
+        None,
+        files::PRIVATE,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The backup saves a downloaded file's still where the viewer looks for
+    /// it, with THUMBNAIL_CACHE_DIR unset, set with spaces around it, or blank.
+    #[tokio::test]
+    async fn backup_and_viewer_resolve_one_cache_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = tmp.path().join("backups");
+        std::fs::create_dir_all(backup.join("media/7")).unwrap();
+        let thumbs = tmp.path().join("thumbs");
+        for configured in [
+            None,
+            Some(format!("  {}  ", thumbs.display())),
+            Some(" ".into()),
+        ] {
+            let mut env = vec![("BACKUP_PATH".to_owned(), backup.display().to_string())];
+            if let Some(value) = configured {
+                env.push(("THUMBNAIL_CACHE_DIR".to_owned(), value));
+            }
+            let lookup = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+            let options = crate::options(lookup("BACKUP_PATH").map(Into::into), lookup);
+            let media = options.media_root.canonicalize().unwrap();
+            let viewer = Cache::new(Some(&media), options.thumbnail_cache.as_deref())
+                .destination(&media, Path::new("7/clip.mp4"))
+                .await
+                .unwrap();
+            let config = ta_config::Config::from_map(env.clone()).unwrap();
+            let saved = ta_export::media::StillCache::open(
+                &config.media_path,
+                config.thumbnail_cache.as_deref(),
+            )
+            .unwrap();
+            assert_eq!(viewer, saved.path().join("320/7/clip.mp4.webp"));
+        }
+    }
 
     /// A media root with chat 7's `clip.mp4` linking into `_shared`, and an
     /// old 400px still keyed by its stem.
@@ -302,22 +360,32 @@ mod tests {
             std::fs::write(media.join("7").join(name), "sibling").unwrap();
         }
         let cache = Arc::new(Cache::new(Some(&media), None));
-        let dest = cache.destination(Path::new("7/clip.mp4")).await.unwrap();
-        (tmp, cache, media.join("7/clip.mp4"), dest)
+        let dest = cache
+            .destination(&media, Path::new("7/clip.mp4"))
+            .await
+            .unwrap();
+        (tmp, cache, media, dest)
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn legacy_still_checks_the_chat_folder_not_the_shared_target() {
-        let (_tmp, cache, entry, dest) = deduplicated(None).await;
-        assert!(cache.legacy_still(&entry, &dest).await.is_some());
+        let (_tmp, cache, media, dest) = deduplicated(None).await;
+        let entry = media.join("7/clip.mp4");
+        assert!(cache.legacy_still(&media, &entry, &dest).await.is_some());
         for sibling in ["clip.webm", "clip.JPG"] {
-            let (_tmp, cache, entry, dest) = deduplicated(Some(sibling)).await;
-            assert_eq!(cache.legacy_still(&entry, &dest).await, None, "{sibling}");
+            let (_tmp, cache, media, dest) = deduplicated(Some(sibling)).await;
+            let entry = media.join("7/clip.mp4");
+            assert_eq!(
+                cache.legacy_still(&media, &entry, &dest).await,
+                None,
+                "{sibling}"
+            );
         }
         // A sibling that only shares a longer stem is a different file.
-        let (_tmp, cache, entry, dest) = deduplicated(Some("clip.old.webm")).await;
-        assert!(cache.legacy_still(&entry, &dest).await.is_some());
+        let (_tmp, cache, media, dest) = deduplicated(Some("clip.old.webm")).await;
+        let entry = media.join("7/clip.mp4");
+        assert!(cache.legacy_still(&media, &entry, &dest).await.is_some());
     }
 
     #[tokio::test]

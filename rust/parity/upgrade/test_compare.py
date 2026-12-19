@@ -1,0 +1,578 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Prove the upgrade comparator can fail: planted drift in rows, refs, files, paths and repeats."""
+
+import json
+import os
+import shlex
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from rust.parity.upgrade import compare
+
+# ---------------------------------------------------------------------------
+# Pure pieces
+# ---------------------------------------------------------------------------
+
+
+def test_encode_keeps_type_and_exact_value():
+    assert compare.encode(None) is None
+    assert compare.encode(True) == ["bool", True]
+    assert compare.encode(1) == ["int", "1"]
+    assert compare.encode(9007199254740993) == ["int", "9007199254740993"]
+    assert compare.encode("1") == ["text", "1"]
+    assert compare.encode(1.5) == ["float", "1.5"]
+    assert compare.encode(Decimal("1.50")) == ["decimal", "1.50"]
+    assert compare.encode(b"\x00\xff") == ["bytes", "00ff"]
+    assert compare.encode(memoryview(b"a")) == ["bytes", "61"]
+    assert compare.encode(datetime(2020, 1, 2, 3, 4, 5)) == ["datetime", "2020-01-02T03:04:05"]
+    assert compare.encode({"b": 1, "a": [2]}) == ["json", '{"a": [2], "b": 1}']
+    assert compare.encode(1) != compare.encode("1") != compare.encode(True)
+    with pytest.raises(TypeError):
+        compare.encode(object())
+
+
+def test_mask_time_only_inside_its_own_window_and_keeps_the_format():
+    window = compare.Window(datetime(2026, 1, 1, 10, 0, 0, 500000), datetime(2026, 1, 1, 10, 0, 3))
+    inside = ["text", "2026-01-01 10:00:00"]  # truncated to the second by SQLite
+    assert compare.mask_time(inside, (window,)) == ["migration-time", "9999-99-99 99:99:99"]
+    micro = ["text", "2026-01-01 10:00:02.123456"]
+    assert compare.mask_time(micro, (window,)) == ["migration-time", "9999-99-99 99:99:99.999999"]
+    assert compare.mask_time(["datetime", "2026-01-01T10:00:01"], (window,)) == ["migration-time", "datetime"]
+    for cell in (
+        ["text", "2020-01-02 03:04:05"],
+        ["text", "2026-01-01 10:00:05"],
+        ["text", "not a time"],
+        ["int", "5"],
+        None,
+    ):
+        assert compare.mask_time(cell, (window,)) == cell
+    # Same instant, different storage format: still visible after masking.
+    assert compare.mask_time(inside, (window,)) != compare.mask_time(["text", "2026-01-01T10:00:00"], (window,))
+
+
+def test_refs_bind_to_account_and_chat_and_reject_bad_values():
+    good = "A" * 21 + "b"
+    other = "c" * 22
+    refs, errors = compare.bind_refs(
+        [{"account_id": 1, "id": -5, "ref": good}, {"account_id": 2, "id": -5, "ref": other}]
+    )
+    assert errors == []
+    assert compare.unbind(["text", good], refs) == ["text", "<ref:1:-5>"]
+    assert compare.unbind(["text", f'["{good}", "{other}"]'], refs) == ["text", '["<ref:1:-5>", "<ref:2:-5>"]']
+    # A 22-character token that is not a known ref, or a longer word, stays.
+    assert compare.unbind(["text", "z" * 22], refs) == ["text", "z" * 22]
+    assert compare.unbind(["text", good + "x"], refs) == ["text", good + "x"]
+    assert compare.unbind(["int", "5"], refs) == ["int", "5"]
+    _, errors = compare.bind_refs([{"account_id": 1, "id": 1, "ref": "short"}])
+    assert errors and "malformed" in errors[0]
+    _, errors = compare.bind_refs([{"account_id": 1, "id": 1, "ref": good}, {"account_id": 1, "id": 2, "ref": good}])
+    assert errors and "duplicate" in errors[0]
+
+
+def test_manifest_sees_bytes_modes_and_link_targets(tmp_path):
+    root = tmp_path / "tree"
+    (root / "a").mkdir(parents=True)
+    (root / "a" / "f").write_bytes(b"abc")
+    (root / "l").symlink_to("a/f")
+    (root / "skip.db").write_bytes(b"x")
+    first = compare.manifest(root, {"skip.db"})
+    assert set(first) == {"a", "a/f", "l"}
+    assert first["l"] == ["symlink", "a/f"]
+    (root / "a" / "f").write_bytes(b"abd")  # same length, different bytes
+    assert compare.manifest(root, {"skip.db"})["a/f"] != first["a/f"]
+    (root / "a" / "f").write_bytes(b"abc")
+    os.chmod(root / "a" / "f", 0o600)
+    assert compare.manifest(root, {"skip.db"})["a/f"] != first["a/f"]
+    (root / "l").unlink()
+    (root / "l").symlink_to("./a/f")  # same file, different literal target
+    assert compare.manifest(root, {"skip.db"})["l"] != first["l"]
+    assert compare.manifest(tmp_path / "missing") == {}
+
+
+def test_resolve_path_maps_prefixes_and_reports_what_is_there(tmp_path):
+    media = tmp_path / "media"
+    (media / "1").mkdir(parents=True)
+    (media / "1" / "f").write_bytes(b"x")
+    (media / "link").symlink_to("1/f")
+    (media / "gone").symlink_to("1/none")
+    (media / "out").symlink_to(str(tmp_path))
+    digest = compare.sha256(media / "1" / "f")
+    prefixes = ("/data/backups/media", "/old/root/")
+    assert compare.resolve_path("/data/backups/media/1/f", media, prefixes) == ["file", digest, None]
+    assert compare.resolve_path("/old/root/1/f", media, prefixes) == ["file", digest, None]
+    assert compare.resolve_path("1/f", media, prefixes) == ["file", digest, None]
+    assert compare.resolve_path("link", media, prefixes) == ["file", digest, "1/f"]
+    assert compare.resolve_path("gone", media, prefixes) == ["dangling", "1/none"]
+    assert compare.resolve_path("1/none", media, prefixes) == ["missing"]
+    assert compare.resolve_path("1", media, prefixes) == ["dir", None]
+    assert compare.resolve_path("/elsewhere/1/f", media, prefixes) == ["external"]
+    assert compare.resolve_path("../media/1/f", media, prefixes) == ["escapes"]
+    assert compare.resolve_path("out/x", media, prefixes)[0] == "escapes"
+    assert compare.path_columns(["id", "file_path", "thumb_path", "pathology"]) == ["file_path", "thumb_path"]
+
+
+# ---------------------------------------------------------------------------
+# Dumps and diffs on real SQLite files
+# ---------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE chats (account_id INTEGER, id INTEGER, ref TEXT, PRIMARY KEY (account_id, id));
+CREATE TABLE viewer_tokens (id INTEGER PRIMARY KEY, allowed_chat_refs TEXT, is_revoked INTEGER, created_at TEXT);
+CREATE TABLE media (id TEXT PRIMARY KEY, file_path TEXT);
+CREATE TABLE notes (v);
+"""
+
+
+def archive(tmp_path: Path, name: str, ref: str, *, revoked=0, note=1, file=b"x", extra="") -> compare.Target:
+    target = compare.Target("sqlite", tmp_path / name)
+    (target.media / "1").mkdir(parents=True)
+    (target.media / "1" / "f").write_bytes(file)
+    with closing(sqlite3.connect(target.sqlite_file)) as conn:
+        conn.executescript(SCHEMA + extra)
+        conn.execute("INSERT INTO chats VALUES (1, -5, ?)", (ref,))
+        conn.execute("INSERT INTO viewer_tokens VALUES (1, ?, ?, '2020-01-01 00:00:00')", (json.dumps([ref]), revoked))
+        conn.execute("INSERT INTO media VALUES ('m', '/srv/media/1/f')")
+        conn.executemany("INSERT INTO notes VALUES (?)", [(note,), (1,)])
+        conn.commit()
+    return target
+
+
+PREFIXES = ("/srv/media",)
+
+
+def compared(left: compare.Target, right: compare.Target):
+    prefixes = PREFIXES
+    return compare.diff(compare.dump(left, prefixes), compare.dump(right, prefixes), ("left", "right"))
+
+
+def test_identical_archives_with_different_refs_agree(tmp_path):
+    left = archive(tmp_path, "left", "a" * 22)
+    right = archive(tmp_path, "right", "b" * 22)
+    findings, _ = compared(left, right)
+    assert findings == []
+    dumped = compare.dump(left, PREFIXES)
+    assert any("<ref:1:-5>" in row for row in dumped.rows["viewer_tokens"])
+    assert any('"file"' in path for path in dumped.paths)
+    assert dumped.files["media/1/f"][0] == "file" and "telegram_backup.db" not in dumped.files
+
+
+@pytest.mark.parametrize(
+    ("change", "kind"),
+    [
+        ({"revoked": 1}, "rows"),  # share link state
+        ({"note": "1"}, "rows"),  # same text, different storage class
+        ({"note": 2}, "rows"),  # duplicate row lost from a multiset
+        ({"file": b"y"}, "file"),  # same-length media change
+        ({"extra": "CREATE TABLE stray (x);"}, "table-only-in"),
+        ({"extra": "CREATE TRIGGER t AFTER INSERT ON notes BEGIN SELECT 1; END;"}, "check"),
+    ],
+)
+def test_planted_drift_is_reported(tmp_path, change, kind):
+    left = archive(tmp_path, "left", "a" * 22)
+    right = archive(tmp_path, "right", "b" * 22, **change)
+    findings, _ = compared(left, right)
+    assert kind in {f["kind"] for f in findings}, findings
+
+
+def test_media_path_resolution_difference_is_reported(tmp_path):
+    left = archive(tmp_path, "left", "a" * 22)
+    right = archive(tmp_path, "right", "b" * 22)
+    (right.media / "1" / "f").unlink()
+    (right.media / "1" / "f").symlink_to("../1/g")
+    (right.media / "1" / "g").write_bytes(b"x")
+    findings, _ = compared(left, right)
+    assert {"media-paths", "file"} <= {f["kind"] for f in findings}
+
+
+def test_ref_bound_to_another_chat_is_reported(tmp_path):
+    left = archive(tmp_path, "left", "a" * 22)
+    right = archive(tmp_path, "right", "b" * 22)
+    with closing(sqlite3.connect(right.sqlite_file)) as conn:
+        # The share link now names another account's chat.
+        conn.execute("INSERT INTO chats VALUES (2, -6, ?)", ("c" * 22,))
+        conn.execute("UPDATE viewer_tokens SET allowed_chat_refs=?", (json.dumps(["c" * 22]),))
+        conn.commit()
+    findings, _ = compared(left, right)
+    assert any(f["kind"] == "rows" and f["table"] == "viewer_tokens" for f in findings)
+    with closing(sqlite3.connect(right.sqlite_file)) as conn:
+        conn.execute("UPDATE chats SET ref='bad' WHERE id=-6")
+        conn.commit()
+    data = compare.dump(right, ())
+    assert data.checks["chat_ref_errors"] and compare.own_checks(data, "right")
+
+
+def test_seed_uses_the_live_columns(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "s.db")) as conn:
+        conn.executescript(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, need TEXT NOT NULL, opt TEXT, d TEXT NOT NULL DEFAULT 'x')"
+        )
+        skipped = compare.seed(conn, "sqlite", [("t", {"need": "a", "later": 1}), ("absent", {"x": 1})])
+        assert skipped == {"tables": ["absent"], "columns": [["t", "later"]]}
+        assert conn.execute("SELECT need, opt, d FROM t").fetchall() == [("a", None, "x")]
+        with pytest.raises(compare.SetupError, match="need"):
+            compare.seed(conn, "sqlite", [("t", {"opt": "b"})])
+
+
+def test_fixture_rows_cover_acl_share_links_and_media(tmp_path):
+    rows = compare.fixture_rows(tmp_path, orphans=True)
+    tables = {table for table, _ in rows}
+    assert {"viewer_accounts", "viewer_tokens", "viewer_sessions", "push_subscriptions", "media"} <= tables
+    paths = [row["file_path"] for table, row in rows if table == "media"]
+    assert str(tmp_path / "1001/photo_1.jpg") in paths
+    assert "1001/photo_1.jpg" in paths and "/data/backups/media/-2002/report.bin" in paths and None in paths
+
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cli(tmp_path):
+    rust = tmp_path / "telegram-archive"
+    rust.write_text("#!/bin/sh\nexit 0\n")
+    rust.chmod(0o755)
+    repo = tmp_path / "repo"
+    (repo / "telegram_archive").mkdir(parents=True)
+    (repo / "telegram_archive" / "alembic.ini").touch()
+    return ["--rust", str(rust), "--repo", str(repo)]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--backend", "postgres"],  # no socket
+        ["--backend", "postgres", "--pg-socket", "/nonexistent"],
+        ["--media", "/"],  # media without a passed-in archive
+        ["--sqlite", "/nonexistent.db"],
+        ["--pg-template", "x"],  # PostgreSQL option on the SQLite backend
+        ["--fixture-revision", "022"],
+    ],
+)
+def test_bad_arguments_are_refused(cli, extra):
+    with pytest.raises(SystemExit):
+        compare.parse(cli + extra)
+
+
+def test_unsafe_postgres_names_are_refused(cli, tmp_path):
+    socket = tmp_path / "socket"
+    socket.mkdir()
+    (socket / ".s.PGSQL.5432").touch()
+    base = cli + ["--backend", "postgres", "--pg-socket", str(socket)]
+    assert compare.parse(base + ["--pg-template", "old_archive"]).cluster.socket == socket.resolve()
+    for extra in (["--pg-template", 'x"; DROP'], ["--pg-template", "upgrade_cmp_python"]):
+        with pytest.raises(SystemExit):
+            compare.parse(base + extra)
+
+
+# ---------------------------------------------------------------------------
+# End to end with the real Python migrations and a stand-in Rust binary
+# ---------------------------------------------------------------------------
+
+FAKE = """#!{python}
+# Stand-in for the Rust CLI: runs the Python migration, then plants one change.
+import os, sqlite3, sys
+sys.path.insert(0, {repo!r})
+assert sys.argv[1:] == ["migrate"], sys.argv
+from telegram_archive.__main__ import main
+sys.argv = ["telegram-archive", "migrate"]
+code = main()
+db = os.environ["DATABASE_URL"].removeprefix("sqlite:///")
+media = os.path.join(os.environ["BACKUP_PATH"], "media")
+plant = {plant!r}
+repeat = os.path.exists("ran-once")
+open("ran-once", "w").close()
+with sqlite3.connect(db) as conn:
+    if plant == "share-link":
+        conn.execute("UPDATE viewer_tokens SET is_revoked=1 WHERE token_hash='th1'")
+    if plant == "acl":
+        conn.execute("UPDATE viewer_accounts SET allowed_chat_refs='[]' WHERE username='reader'")
+    if plant == "not-idempotent" and repeat:
+        conn.execute("INSERT INTO metadata (key, value) VALUES ('second', 'run')")
+if plant == "media":
+    path = os.path.join(media, "1001", "photo_1.jpg")
+    data = bytearray(open(path, "rb").read())
+    data[0] ^= 1
+    open(path, "wb").write(bytes(data))
+sys.exit(code)
+"""
+
+
+def project_ready():
+    if not (compare.ROOT / "telegram_archive" / "alembic.ini").is_file():
+        return None
+    pytest.importorskip("alembic")
+    pytest.importorskip("sqlalchemy")
+    sys.path.insert(0, str(compare.ROOT))
+    from telegram_archive import __version__
+
+    return __version__
+
+
+@pytest.mark.parametrize(
+    ("plant", "section", "kind"),
+    [
+        (None, None, None),  # positive control: identical engines agree
+        ("share-link", "python-vs-rust", "rows"),
+        ("acl", "python-vs-rust", "rows"),
+        ("media", "media-unchanged", "file"),
+        ("not-idempotent", "rust-repeat", "rows"),
+    ],
+)
+def test_end_to_end_sqlite(tmp_path, monkeypatch, plant, section, kind):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")  # main() sets it; restore after the test
+    version = project_ready()
+    if version is None:
+        pytest.skip("needs the project checkout around rust/parity/upgrade")
+    rust = tmp_path / "fake-rust"
+    rust.write_text(FAKE.format(python=sys.executable, repo=str(compare.ROOT), plant=plant))
+    rust.chmod(0o755)
+    report = tmp_path / "report.json"
+    code = compare.main(
+        [
+            "--rust",
+            str(rust),
+            "--expect-version",
+            version,
+            "--workdir",
+            str(tmp_path / "work"),
+            "--report",
+            str(report),
+            "--timeout",
+            "300",
+        ]
+    )
+    result = json.loads(report.read_text())
+    assert "error" not in result, result.get("error")
+    sections = result["backends"]["sqlite"]["sections"]
+    if plant is None:
+        assert code == 0, {name: part["findings"] for name, part in sections.items()}
+        assert result["backends"]["sqlite"]["orm"]["rust"]["rows"]["viewer_tokens"] == 4
+        return
+    assert code == 1
+    assert kind in {f["kind"] for f in sections[section]["findings"]}, sections[section]
+
+
+def test_window_bounds_are_inclusive_and_padded():
+    start = datetime(2026, 1, 1, 0, 0, 0, 900000)
+    window = compare.Window(start, start + timedelta(seconds=2))
+    assert window.contains(datetime(2026, 1, 1))  # truncated start second
+    assert window.contains(start + timedelta(seconds=3))
+    assert not window.contains(start + timedelta(seconds=4))
+    assert not window.contains(datetime(2025, 12, 31, 23, 59, 59))
+
+
+# ---------------------------------------------------------------------------
+# The published 9.14.2 image started on a v10 archive: a stand-in docker client
+# ---------------------------------------------------------------------------
+
+FAKE_DOCKER = """#!{python}
+# Stand-in for `docker run <image>`: the 9.14.2 entrypoint migrates, then runs the command.
+import os, subprocess, sys
+args = sys.argv[1:]
+if args[:1] == ["rm"]:
+    sys.exit(0)
+assert args[0] == "run", args
+image = {image!r}
+if {broken!r}:
+    print("Unable to find image locally", file=sys.stderr)
+    sys.exit(125)
+env = {{"PATH": os.defpath, "PYTHONPATH": {repo!r}, "PYTHON_DOTENV_DISABLED": "1"}}
+for flag, value in zip(args, args[1:]):
+    if flag == "--env":
+        key, _, item = value.partition("=")
+        env[key] = item
+command = args[args.index(image) + 1 :]
+print("SQLite database found at " + env["DATABASE_PATH"] + " - running migrations...", flush=True)
+env["DATABASE_URL"] = "sqlite:///" + env["DATABASE_PATH"]
+code = subprocess.run([sys.executable, "-m", "telegram_archive", "migrate"], env=env).returncode
+if code or not command:
+    sys.exit(code or 1)  # the scheduler stops: synthetic credentials reach no server
+os.execvpe(command[0], command, env)
+"""
+
+CHANGE_ROW = shlex.join(
+    [
+        "python3",
+        "-c",
+        "import os, sqlite3; c = sqlite3.connect(os.environ['DATABASE_PATH']); "
+        "c.execute('UPDATE messages SET text=? WHERE rowid=(SELECT min(rowid) FROM messages)', ('changed',)); "
+        "c.commit()",
+    ]
+)
+ADD_FILE = shlex.join(["python3", "-c", "import os; open(os.environ['BACKUP_PATH'] + '/written-by-9', 'w').close()"])
+
+
+@pytest.mark.parametrize(
+    ("command", "broken", "seconds", "kind"),
+    [
+        ("", False, "300", None),  # positive control: 9.14.2 starts, stops, changes nothing
+        ("sleep 60", False, "3", None),  # still running at the limit, nothing changed
+        (CHANGE_ROW, False, "300", "rows"),  # red control: a start that changes a row fails
+        (ADD_FILE, False, "300", "file"),  # red control: a start that writes a file fails
+        ("", True, "300", "published-start-did-not-run"),  # the image never ran: no proof
+    ],
+)
+def test_published_9_start_must_refuse_or_change_nothing(tmp_path, monkeypatch, command, broken, seconds, kind):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    version = project_ready()
+    if version is None:
+        pytest.skip("needs the project checkout around rust/parity/upgrade")
+    rust = tmp_path / "fake-rust"
+    rust.write_text(FAKE.format(python=sys.executable, repo=str(compare.ROOT), plant=None))
+    rust.chmod(0o755)
+    docker = tmp_path / "fake-docker"
+    image = "sha256:" + "9" * 64
+    docker.write_text(FAKE_DOCKER.format(python=sys.executable, repo=str(compare.ROOT), image=image, broken=broken))
+    docker.chmod(0o755)
+    report = tmp_path / "report.json"
+    argv = ["--rust", str(rust), "--expect-version", version, "--workdir", str(tmp_path / "work")]
+    argv += ["--report", str(report), "--timeout", "300", "--published-9", image, "--docker", str(docker)]
+    argv += ["--published-9-seconds", seconds]
+    if command:
+        argv += ["--published-9-command", command]
+    code = compare.main(argv)
+    result = json.loads(report.read_text())
+    assert "error" not in result, result.get("error")
+    outcome = result["backends"]["sqlite"]
+    start = outcome["sections"][compare.PUBLISHED_9]
+    if kind is None:
+        assert code == 0, start["findings"]
+        assert outcome["published_9"]["reached_archive"] is True
+        assert outcome["published_9"]["outcome"] == ("running" if command else "refused")
+        return
+    assert code == 1
+    assert kind in {f["kind"] for f in start["findings"]}, start
+
+
+def test_published_9_command_needs_the_image(cli):
+    with pytest.raises(SystemExit):
+        compare.parse(cli + ["--published-9-command", "true"])
+
+
+def test_copy_sqlite_refuses_hot_rollback_journal(tmp_path):
+    live = tmp_path / "live.db"
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('committed')")
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO t VALUES ('uncommitted')")
+        # Copy the main file and active rollback journal while the transaction is open.
+        src = tmp_path / "hot.db"
+        journal = tmp_path / "hot.db-journal"
+        src.write_bytes(live.read_bytes())
+        live_journal = tmp_path / "live.db-journal"
+        assert live_journal.exists() and live_journal.stat().st_size > 0
+        journal.write_bytes(live_journal.read_bytes())
+        conn.rollback()
+    before_db = src.read_bytes()
+    before_journal = journal.read_bytes()
+    dst = tmp_path / "copy" / "telegram_backup.db"
+    with pytest.raises(compare.SetupError, match="journal"):
+        compare.copy_sqlite(src, dst)
+    assert not dst.exists()
+    assert src.read_bytes() == before_db
+    assert journal.read_bytes() == before_journal
+
+
+def test_overlong_or_colliding_postgres_names_are_refused(cli, tmp_path):
+    socket = tmp_path / "socket"
+    socket.mkdir()
+    (socket / ".s.PGSQL.5432").touch()
+    viewer = tmp_path / "viewer"
+    viewer.write_text("#!/bin/sh\nexit 0\n")
+    viewer.chmod(0o755)
+    base = cli + ["--backend", "postgres", "--pg-socket", str(socket)]
+    # 55 chars + "_fixture" (8) = 63 bytes: accepted.
+    assert compare.parse(base + ["--pg-prefix", "p" * 55]).pg_prefix == "p" * 55
+    for extra in (
+        ["--pg-prefix", "p" * 56],  # _fixture is 64 bytes
+        ["--pg-prefix", "p" * 57, "--pg-template", "old_archive"],  # _python is 64 bytes
+        ["--pg-prefix", "p" * 54, "--pg-template", "old_archive", "--published-9", "img"],  # _published is 64 bytes
+        ["--pg-prefix", "p" * 58, "--pg-template", "old_archive", "--viewer", str(viewer)],  # _vm_pp is 64 bytes
+        ["--pg-prefix", "p", "--pg-template", "p_python"],
+        ["--pg-prefix", "p", "--pg-template", "p_vm_pp", "--viewer", str(viewer)],
+    ):
+        with pytest.raises(SystemExit):
+            compare.parse(base + extra)
+
+
+def test_passed_in_archive_has_no_seed_expectations_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    version = project_ready()
+    if version is None:
+        pytest.skip("needs the project checkout around rust/parity/upgrade")
+    rust = tmp_path / "fake-rust"
+    rust.write_text(FAKE.format(python=sys.executable, repo=str(compare.ROOT), plant=None))
+    rust.chmod(0o755)
+    viewer = tmp_path / "fake-viewer"
+    viewer.write_text("#!/bin/sh\nexit 0\n")
+    viewer.chmod(0o755)
+    # Build a minimal valid old SQLite archive using the comparator itself, then pass it via --sqlite.
+    source_db = tmp_path / "arbitrary.db"
+    runner = compare.Runner(compare.ROOT, rust, 300.0)
+    target = compare.Target("sqlite", tmp_path / "seed_build", database=source_db)
+    target.backups.mkdir(parents=True)
+    runner.helper("alembic", target, "alembic", "044")
+
+    seen = []
+    from rust.parity.upgrade import answers
+
+    def fake_check(self, stage, copies, windows, work, fixture_name):
+        seen.append((stage, fixture_name))
+        return [], []
+
+    monkeypatch.setattr(answers.Viewers, "check", fake_check)
+
+    # Default for --sqlite: no synthetic seed expectations (fixture_name is None).
+    report = tmp_path / "report-default.json"
+    code = compare.main(
+        [
+            "--rust",
+            str(rust),
+            "--viewer",
+            str(viewer),
+            "--sqlite",
+            str(source_db),
+            "--expect-version",
+            version,
+            "--workdir",
+            str(tmp_path / "work-default"),
+            "--report",
+            str(report),
+        ]
+    )
+    assert code == 0, report.read_text()
+    assert seen == [("migrated", None), ("reopened", None)]
+
+    # Explicit --viewer-fixture seed selects seed expectations.
+    seen.clear()
+    report_seed = tmp_path / "report-seed.json"
+    code = compare.main(
+        [
+            "--rust",
+            str(rust),
+            "--viewer",
+            str(viewer),
+            "--viewer-fixture",
+            "seed",
+            "--sqlite",
+            str(source_db),
+            "--expect-version",
+            version,
+            "--workdir",
+            str(tmp_path / "work-seed"),
+            "--report",
+            str(report_seed),
+        ]
+    )
+    assert code == 0, report_seed.read_text()
+    assert seen == [("migrated", "seed"), ("reopened", "seed")]

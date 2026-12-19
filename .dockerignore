@@ -2,8 +2,11 @@
 .git
 .gitignore
 
-# Environment files
+# Environment and secret files: real ones never enter a build context.
 .env
+*.env
+telegram.env*
+secrets/
 
 # Session files (should be mounted as volume)
 *.session
@@ -43,3 +46,20 @@ Thumbs.db
 logs/
 docker_logs.txt
 error.log
+
+# Keep local configuration, database sidecars and build caches out of nested copies.
+**/.env
+**/.env.*
+**/*.env
+**/*.env.*
+**/secrets/
+**/*.session
+**/*.session-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.db
+**/*.db-*
+**/target/
+**/__pycache__/

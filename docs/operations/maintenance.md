@@ -2,16 +2,18 @@
 
 This page covers one-off jobs on an archive that is already running.
 
+For the [Rust services](../getting-started/docker.md#rust-services), pass the [command](../reference/cli.md#rust-commands) directly, for example `docker compose run --rm telegram-backup check-media`. The entrypoint can migrate the database before the command runs. Use a copy for dry runs. The Python examples and repository scripts below require the Python installation.
+
 ## Ground rules
 
 Stop the backup service before any command that connects to Telegram, and start it again afterwards. See [One client per session](../getting-started/telegram-login.md#one-client-per-session).
 
 The container's root filesystem is read-only. Any file a command writes must go under `/data`, which is the `./data` folder on the host.
 
-Without Docker, run the same commands with the `telegram-archive` command and point it at your data directory:
+Without Docker, run the same commands with the `archive-tg` command and point it at your data directory:
 
 ```bash
-telegram-archive --data-dir ./data fill-gaps
+archive-tg --data-dir ./data fill-gaps
 ```
 
 ## Import a Telegram Desktop export
@@ -49,8 +51,8 @@ Always start with a dry run. It parses and checks the export without writing to 
 === "Without Docker"
 
     ```bash
-    telegram-archive --data-dir ./data import -p ./data/import/<folder> --dry-run
-    telegram-archive --data-dir ./data import -p ./data/import/<folder>
+    archive-tg --data-dir ./data import -p ./data/import/<folder> --dry-run
+    archive-tg --data-dir ./data import -p ./data/import/<folder>
     ```
 
 `-p` names the export folder. For an HTML export, pass the chat id in marked form with `-c`, for example `-1001234567890` for a supergroup or channel. With a multi-chat JSON export, `-c` imports only the first chat, under that id. For every flag, see [import](../reference/cli.md#import).
@@ -59,12 +61,12 @@ When it finishes, the command prints `Import complete:` with the number of chats
 
 ### What the importer does
 
-- It uses `result.json` when the folder has one. Otherwise it reads `messages.html`, `messages2.html` and the rest. When neither exists it stops with `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
+- It uses `result.json` when the folder has one. Otherwise it reads `messages.html`, `messages2.html` and the rest. 9.x stops at the first missing page. 10.x reads every numbered page in the folder, one page at a time. The import prints a warning on stderr (`warning: …`) for each missing or unreadable page and does not move the cursor past it. Backup fetches only messages above the cursor, so if the chat's cursor was already past a missing page, those messages stay missing until you import a complete export with `--merge`. A page missing at the end counts too when the page before it links to it. An empty page, or one with neither Desktop's header nor a message, counts as unreadable. When neither exists it stops with `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
 - For a JSON export it derives the marked id from the chat type. Private chats, bot chats and Saved Messages keep the raw id. Basic groups become `-id`. Supergroups and channels become `-(1000000000000 + id)`, the form that starts with `-100`.
 - It streams `result.json` one message at a time, so memory use stays flat on a large export.
-- If a JSON import stops partway, run the same command on the same file again. The importer skips the chats it finished and replays the interrupted one. You do not need `--merge` for this. An HTML import does not resume.
+- If a JSON import stops partway, run the same command on the same file again. The importer skips the chats it finished and replays the interrupted one. You do not need `--merge` for this. Use the same version that started the import: 9.x and 10.x keep separate import checkpoints and do not resume each other's imports. To finish it with the other version, run the same command with `--merge`. A refusal does not mark the refused chat as started, so running the command again is refused again for that chat until you pass `--merge`. Earlier chats in the same export may already be imported and checkpointed. While the import keeps its checkpoint, because attachments are still pending or a restore is waiting, removing a finished chat's messages makes the next run restore them. While another chat's interrupted import is still pending, that restore waits one more run. Once an import finishes with nothing pending it keeps no checkpoint, so running it again into a chat that already has messages needs `--merge`. An HTML import does not resume.
 - It refuses to import into a chat that already has messages, unless you pass `--merge`.
-- From a JSON export it keeps locations, venues, live locations, shared contacts and polls in the message data, under the same keys the backup uses, so the viewer shows them as cards. The export has no poll option ids, so an imported poll numbers its answers. An HTML export has none of these details.
+- From a JSON export it keeps locations, venues, live locations, shared contacts and polls in the message data, under the same keys the backup uses, so the viewer shows them as cards. The export has no poll option ids, so an imported poll numbers its answers. 10.x reads the same details from a Telegram Desktop HTML export, with less in it: a contact's first and last name arrive as one name and its phone number keeps Desktop's formatting, a live location arrives as a plain location because the page has no period, and a venue's coordinates come from its map link. 9.x keeps none of these details from HTML.
 - It copies media files into `media/<chat_id>/` in the archive. The export must stay readable for the whole run, and the copies need free disk space of their own. Media the archive already holds for a message is skipped. A photo's width and height come from a JSON export as written. An HTML export gives only its thumbnail's size, so the importer reads the photo's size from the file's header instead.
 - Everything is written under account 1, even when the install has several accounts.
 - Only a full-account JSON export tells the importer which messages you sent. HTML and single-chat exports leave that flag unset.
@@ -85,6 +87,8 @@ docker compose start telegram-backup
 ```
 
 `backfill-topics` makes every account forget how far it had backed up that chat, then reads the whole chat again from Telegram. This pass downloads no media, does not sync edits or deletions, and does not verify media. It refuses a chat that is not in the archive yet, so import or back up the chat first. If an account has its own `TG_ACCOUNT_<N>_CHAT_IDS`, that account re-reads the chats in that list, not the chat you passed with `-c`.
+
+If `backfill-topics` refuses because another process is using an account, it changes no chat. An account it already started may still have copied its verified 9.x Telethon session into its v10 session store. That copy is the same login, and the Telethon file is left as it was.
 
 ## Fill gaps in message history
 
@@ -134,7 +138,7 @@ docker compose start telegram-backup
 
 Messages archived before the archive kept locations, venues, live locations and contacts show their card with `Details not archived`. Old polls archived by the backup can be in the same state. Messages archived before 9.0 also lack Telegram's flag for an edit time moved by a reaction, so a reaction shows as a pencil until a backup reads the message again. `backfill-details` asks Telegram for those messages again, each once, and adds only the missing details and flags. It never replaces text, dates, reactions or details already stored. It also clears the placeholder path older releases left on these rows when the file is empty, missing or no longer needed, and leaves every file on disk where it is. Run it where the media folder is mounted, as in the commands below: without it, every path is kept.
 
-It also fetches the map picture of each location, venue and live location that has a point and no picture yet, from Telegram's own servers, the way the backup now keeps it for new messages. It reads those messages in the same requests, so a message on several lists is still asked for once. Each picture is one more request, after the same one-second pause, and a run fetches at most 500; the rest are counted as deferred and wait for the next run. Pictures follow `DOWNLOAD_MEDIA` and `SKIP_MEDIA_CHAT_IDS`, and none is fetched when the media folder is missing or empty where the command runs. The picture takes the place of an old placeholder path on the same row.
+It also fetches the map picture of each location, venue and live location that has a point and no picture yet, from Telegram's own servers, the way the backup now keeps it for new messages. It reads those messages in the same requests, so a message on several lists is still asked for once. Each picture is one more request, after the same one-second pause, and a run fetches at most 500 per account; the rest are counted as deferred and wait for the next run. Pictures follow `DOWNLOAD_MEDIA` and `SKIP_MEDIA_CHAT_IDS`, and none is fetched when the media folder is missing or empty where the command runs. The picture takes the place of an old placeholder path on the same row.
 
 It also collects every custom emoji the account's reactions hold, and those in the text of its messages and their earlier versions. An emoji the archive has no record of gets one, and an emoji whose file is still missing, because Telegram left it out of three answers or its download failed three times, is marked to be fetched again. Nothing is deleted. It then fetches the files the way the backup does, at most 500 per run. A dry run only counts them. See [Custom emoji](../configuration/media.md#custom-emoji).
 
@@ -229,7 +233,7 @@ The command checks everything before it writes, and stops with `Merge refused: <
 - The source or the target is not a SQLite or PostgreSQL database.
 - The target's records say one of its backups is running, or, on SQLite, another process is writing to the target database. Stop the target install. If it is already stopped and the backup flag stays set, a run was cut off: start the target, let one backup finish, stop it and try again.
 - The source database file, the target database file or the `--source-media` folder does not exist.
-- Either archive is not at this release's newest schema revision. Upgrade both installs to the same release and start each once, or run `telegram-archive migrate` against it.
+- Either archive is not at this release's newest schema revision. Upgrade both installs to the same release and start each once, or run `archive-tg migrate` against it.
 - The source has no account, or `--account` matches none, or two source accounts share the label you passed.
 - An account on either side has never logged in, so it has no Telegram user id yet. Start that install once.
 - A source account is the same Telegram account as one in the target. Two archives of one account are not merged.
@@ -323,7 +327,7 @@ The rows that point at them are then copied as they are. The report and the dry 
 
 ## Maintenance scripts
 
-The repository's `scripts/` folder ships in the backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
+The repository's `scripts/` folder ships in the Python backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
 
 ```bash
 docker compose run --rm telegram-backup python scripts/detect_albums.py --dry-run

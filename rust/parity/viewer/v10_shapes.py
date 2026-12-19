@@ -105,7 +105,6 @@ MESSAGE = (
         "is_outgoing",
         "is_pinned",
         "is_deleted",
-        "edit_hide",
         "text_may_be_truncated",
     )
     + _under("media", MEDIA)
@@ -376,9 +375,90 @@ def manifest() -> list[tuple[str, str, str, str]]:
     return rows
 
 
+def _load_openapi_request_bodies() -> dict[tuple[str, str], dict]:
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "crates/ta-viewer/api/generate_openapi.py"
+    spec = importlib.util.spec_from_file_location("_ta_generate_openapi", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.REQUEST_BODIES
+
+
+OPENAPI_REQUEST_BODIES = _load_openapi_request_bodies()
+_OPENAPI_BODY_DELTA = sum(
+    len(',"requestBody":' + json.dumps(body, ensure_ascii=False, separators=(",", ":")))
+    for body in OPENAPI_REQUEST_BODIES.values()
+)
+
+
+def _load_v10_docs_html() -> dict[str, bytes]:
+    from pathlib import Path
+
+    api_dir = Path(__file__).resolve().parents[2] / "crates/ta-viewer/api"
+    swagger = (api_dir / "swagger.html").read_bytes() + b"    "
+    # The viewer builds the ReDoc page from string pieces in docs.rs. Read
+    # them from there so the title and spacing never drift from the binary.
+    rust = (api_dir.parent / "src/docs.rs").read_text(encoding="utf-8")
+    pieces = rust.split("const REDOC: &str = concat!(", 1)[1].split("\n);", 1)[0]
+    redoc = "".join(
+        raw if raw is not None else cooked.encode().decode("unicode_escape")
+        for raw, cooked in (
+            match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S)
+        )
+    ).encode()
+    if b"<title>" not in redoc or not redoc.endswith(b"</html>\n    "):
+        raise RuntimeError("cannot read the ReDoc page from ta-viewer/src/docs.rs")
+    return {"/docs": swagger, "/redoc": redoc}
+
+
+_V10_DOCS_HTML = _load_v10_docs_html()
+
+
 def expected_response(method, path, original):
     """Adjust only the 9.x side. Keep Content-Length strict after a JSON type change."""
     result = dict(original)
+    clean_path = path.split("?", 1)[0]
+    if clean_path in _V10_DOCS_HTML and original.get("status") == 200:
+        import hashlib
+
+        html = _V10_DOCS_HTML[clean_path]
+        headers = original.get("headers", {})
+        if "content-length" in headers:
+            result["headers"] = {**headers, "content-length": [str(len(html))]}
+        if method.upper() != "HEAD":
+            result["body"] = hashlib.sha256(html).digest()
+        return result
+    if clean_path == "/openapi.json" and original.get("status") == 200:
+        if isinstance(original.get("body"), dict):
+            body = original["body"]
+            updated = copy.deepcopy(body)
+            delta = 0
+            for (route, op_method), req_body in OPENAPI_REQUEST_BODIES.items():
+                op = updated.get("paths", {}).get(route, {}).get(op_method)
+                if isinstance(op, dict) and "requestBody" not in op:
+                    op["requestBody"] = copy.deepcopy(req_body)
+                    delta += len(',"requestBody":' + json.dumps(req_body, ensure_ascii=False, separators=(",", ":")))
+            if delta:
+                result["body"] = updated
+                headers = original.get("headers", {})
+                if "content-length" in headers:
+                    (old_length,) = headers["content-length"]
+                    result["headers"] = {
+                        **headers,
+                        "content-length": [str(int(old_length) + delta)],
+                    }
+            return result
+        if method.upper() == "HEAD":
+            headers = original.get("headers", {})
+            if "content-length" in headers:
+                (old_length,) = headers["content-length"]
+                result["headers"] = {
+                    **headers,
+                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA)],
+                }
+            return result
     if isinstance(original.get("body"), (dict, list)):
         body = original["body"]
         updated = expected_v10(method, path, body, status=original["status"])

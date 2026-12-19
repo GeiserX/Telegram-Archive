@@ -1,6 +1,8 @@
-//! Account-scoped Telegram reads and update batches for Telegram Archive.
+//! Account-scoped Telegram reads and update batches for Archive-TG.
 //! See the crate README for store ownership and checkpoint rules.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod account;
 mod download;
@@ -24,7 +26,7 @@ pub use grammers_client::{
 };
 pub use messages::{History, Lookup, Observation};
 pub use pages::{DialogCursor, Folder, Page, TopicCursor};
-pub use updates::{Event, Listener, classify};
+pub use updates::{Event, Listener, classify, envelope_id};
 
 use grammers_client::{
     InvocationError,
@@ -45,6 +47,10 @@ pub enum Error {
     Reply(&'static str),
     #[error("cannot access the account store")]
     Store,
+    /// Another process holds the account store's lock. Only one process can
+    /// use a session at a time; stop the other one or run it through it.
+    #[error("the session file {} is in use by another process", .0.display())]
+    StoreHeld(std::path::PathBuf),
     #[error("authorization required")]
     Unauthorized,
     #[error("account identity did not match")]
@@ -81,6 +87,9 @@ pub enum Error {
     Cdn,
     #[error("file empty, truncated, or larger than allowed")]
     Size,
+    /// The transfer ended before the declared size. A retry may complete it.
+    #[error("download ended before the declared size")]
+    Short,
     /// The destination was published or already exists. Dropping the path
     /// retries removing only the staging link.
     #[error("download staging cleanup pending")]
@@ -214,6 +223,12 @@ async fn cache(
         .collect();
     session.cache_peers(peers).await.map_err(|_| Error::Store)
 }
+
+/// How long a socket test may wait before it counts as hung. It only stops
+/// a hang: no assertion measures time, and a loaded box can take seconds
+/// for a local handshake.
+#[cfg(test)]
+pub(crate) const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests;

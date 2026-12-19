@@ -65,18 +65,14 @@ pub struct Mapped {
     pub extra: Option<Extra>,
 }
 
-pub struct Extra {
-    pub id: i64,
-    pub top: Option<i64>,
-    pub quote: Option<String>,
-    pub hidden: bool,
-    pub media: Option<(&'static str, i64)>,
-}
+pub use ta_backup::Extra;
 
 pub struct Attachment {
     pub id: i64,
     pub kind: &'static str,
     pub download: Download,
+    /// Telegram's own thumbnail of a video, animation or round video.
+    pub thumb: Option<Download>,
 }
 
 fn category(attrs: &[e::DocumentAttribute]) -> &'static str {
@@ -130,9 +126,11 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
         _ => return None,
     };
     let mut meta = MediaMetadata::default();
+    let mut thumb = None;
     let (id, name, download) = if let Some(e::Photo::Photo(p)) = photo {
         meta.kind = if web { "webpage" } else { "photo" };
-        meta.mime = Some("image/jpeg".into());
+        // 9.x reads a MIME type only from a document, so a photo has none.
+        // The YouTube cleanup reads one on a link preview as a video file.
         let (size, w, h) = p
             .sizes
             .iter()
@@ -171,6 +169,9 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
                 }
                 _ => {}
             }
+        }
+        if matches!(meta.kind, "video" | "animation" | "video_note") {
+            thumb = Download::video_thumb(d);
         }
         (d.id, name, Download::document(d, max).ok()?)
     } else {
@@ -212,7 +213,12 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
                 size,
                 mime_type: meta.mime.clone().unwrap_or_default(),
             },
-            Attachment { id, kind, download },
+            Attachment {
+                id,
+                kind,
+                download,
+                thumb,
+            },
         )
     });
     Some((meta, transfer))

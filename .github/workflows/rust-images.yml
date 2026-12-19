@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/rust-images.yml'
       - '.dockerignore'
+      - 'Dockerfile'
       - 'rust/**'
       - 'pyproject.toml'
       - 'telegram_archive/web/**'
@@ -88,10 +89,22 @@ jobs:
       ARCH: ${{ matrix.arch }}
       BACKUP: localhost/telegram-archive:${{ matrix.arch }}
       VIEWER: localhost/telegram-archive-viewer:${{ matrix.arch }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      # 'true' only when both secrets exist; the token itself stays out of the job env.
+      DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Docker Hub refuses many anonymous pulls from hosted runners. Sign in
+      # before buildx pulls its builder and the base images. Fork pull
+      # requests have no secrets and pull anonymously.
+      - name: Sign in to Docker Hub for pulls
+        if: env.DOCKERHUB_LOGIN == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Set the candidate version in the disposable build context
         env:
@@ -107,15 +120,15 @@ jobs:
       - name: Build both image targets from one Dockerfile on native Linux runners
         run: |
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
-            --file rust/docker/Dockerfile --target backup --tag "$BACKUP" .
+            --file Dockerfile --target backup --tag "$BACKUP" .
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
-            --file rust/docker/Dockerfile --target viewer --tag "$VIEWER" .
+            --file Dockerfile --target viewer --tag "$VIEWER" .
       - name: Check one binary, both roles, entrypoints and generated archive through the viewer
         run: bash rust/docker/smoke.sh
       - name: Verify both binaries report the requested release candidate
         run: |
           for image in "$BACKUP" "$VIEWER"; do
-            test "$(docker run --rm --network none "$image" --version)" = "telegram-archive $EXPECTED_VERSION"
+            test "$(docker run --rm --network none "$image" --version)" = "Archive-TG $EXPECTED_VERSION"
           done
       - name: Save the tested images for publication
         if: github.event_name == 'workflow_dispatch' && inputs.publish
@@ -154,17 +167,48 @@ jobs:
               podman manifest add "localhost/$image:$VERSION" "containers-storage:localhost/$image:$arch"
             done
           done
-      - name: Publish only the candidate tags and verify both registry manifests
+      # Same names rule as the release workflows: 9.x only under the old
+      # names, 10.x under both, 11+ only under the new names. The first name is
+      # pushed once; every other name is a digest-preserving copy of it, and
+      # each name is read back and must hash to that one digest.
+      - name: Publish only the candidate tags and verify every registry manifest
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          if [[ ! $VERSION =~ ^v$number\.$number\.$number-rc\.[1-9][0-9]*$ ]]; then
+            echo '::error::Expected vX.Y.Z-rc.N'
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]}
+          # podman and skopeo both read this one login.
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
           printf '%s' "$DOCKERHUB_TOKEN" | podman login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
           trap 'podman logout docker.io' EXIT
           for image in telegram-archive telegram-archive-viewer; do
-            target="docker://docker.io/drumsergio/$image:$VERSION"
-            podman manifest push --all "localhost/$image:$VERSION" "$target"
-            skopeo inspect --raw "$target" | jq -e '
-              [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]
-            '
+            suffix=${image#telegram-archive}
+            names=()
+            if (( major >= 10 )); then names+=("drumsergio/archive-tg$suffix"); fi
+            if (( major <= 10 )); then names+=("drumsergio/telegram-archive$suffix"); fi
+            primary="docker://docker.io/${names[0]}"
+            podman manifest push --all --digestfile "$image.digest" "localhost/$image:$VERSION" "$primary:$VERSION"
+            digest=$(<"$image.digest")
+            [[ $digest == sha256:* ]]
+            for name in "${names[@]:1}"; do
+              skopeo copy --all --preserve-digests "$primary@$digest" "docker://docker.io/$name:$VERSION"
+            done
+            for name in "${names[@]}"; do
+              target="docker://docker.io/$name:$VERSION"
+              skopeo inspect --raw "$target" > manifest.json
+              actual="sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)"
+              if [[ $actual != "$digest" ]]; then
+                echo "::error::$target is $actual, expected $digest"
+                exit 1
+              fi
+              jq -e '
+                [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]
+              ' manifest.json
+            done
           done

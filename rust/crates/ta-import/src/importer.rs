@@ -15,6 +15,9 @@ use crate::{
 
 pub const BATCH_SIZE: usize = 500;
 
+/// The name of an HTML chat whose pages have no header, as in 9.x.
+const UNKNOWN: &str = "Unknown";
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub account_id: i64,
@@ -48,6 +51,9 @@ pub struct Summary {
     pub total_messages: usize,
     pub total_media: usize,
     pub details: Vec<ChatSummary>,
+    /// Problems the caller must show, such as a missing HTML page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -61,29 +67,25 @@ pub struct ChatSummary {
     pub skipped_media: usize,
 }
 
+/// 10.x keeps its import progress apart from 9.x's `import_progress` key,
+/// which 10.x never reads, writes or clears.
 pub fn marker_key(account: i64) -> String {
     if account == DEFAULT_ACCOUNT_ID {
-        "import_progress".to_owned()
+        "import_progress_v10".to_owned()
     } else {
-        format!("import_progress_account_{account}")
+        format!("import_progress_v10_account_{account}")
     }
 }
 
-const PREFIX: usize = 1024 * 1024;
-
-/// Hash every byte. For files up to 1 MiB the Python fingerprint already
-/// covers the entire file. Larger exports use a distinct full-digest tag.
+/// Hash every byte. The tag also keeps the value distinct from 9.x's
+/// size-and-first-MiB fingerprint.
 pub fn fingerprint(file: &mut File) -> io::Result<String> {
-    Ok(hash_export(file, io::sink())?.0)
+    hash_export(file, io::sink())
 }
 
-/// Return the full fingerprint and, for exports over 1 MiB, the Python
-/// fingerprint, which covers only the first MiB.
-fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, Option<String>)> {
+fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<String> {
     file.rewind()?;
     let mut digest = Sha256::new();
-    let mut prefix = Sha256::new();
-    let mut seen = 0;
     let mut buf = [0; 16384];
     loop {
         let n = file.read(&mut buf)?;
@@ -91,20 +93,10 @@ fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, Op
             break;
         }
         digest.update(&buf[..n]);
-        let take = n.min(PREFIX - seen);
-        prefix.update(&buf[..take]);
-        seen += take;
         stage.write_all(&buf[..n])?;
     }
     file.rewind()?;
-    let len = file.metadata()?.len();
-    let hash = hex::encode(digest.finalize());
-    Ok(if len <= PREFIX as u64 {
-        (format!("{len}:{hash}"), None)
-    } else {
-        let legacy = format!("{len}:{}", hex::encode(prefix.finalize()));
-        (format!("sha256:{hash}"), Some(legacy))
-    })
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -156,6 +148,8 @@ struct Run<'a, S> {
     resume: Option<Resume>,
     owner: Option<i64>,
     summary: Summary,
+    // A finished chat whose rows were removed is waiting for a later run.
+    deferred: bool,
 }
 
 fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
@@ -189,11 +183,22 @@ impl<S: Storage> Run<'_, S> {
         {
             // A finished marker survives only for pending attachments. It
             // must not hide a merge or a chat whose rows were removed since.
+            // While another chat holds the one resume permission, a chat
+            // with removed rows waits for the next run: replaying it now
+            // would take that permission away.
             let progress = &resume.progress;
             let replay = progress.finished
-                && (options.merge || progress.started == Some(id) || !self.db.has_messages(key)?);
+                && (options.merge
+                    || progress.started == Some(id)
+                    || (progress.started.is_none() && !self.db.has_messages(key)?));
             if !replay {
                 self.summary.chats_skipped += 1;
+                // A finished chat whose rows were removed waits for the
+                // next run, and so do its attachments: their messages are gone.
+                if progress.finished && !self.db.has_messages(key)? {
+                    self.deferred = true;
+                    return Ok(None);
+                }
                 if options.skip_media || !progress.retry_media.contains_key(&id) {
                     return Ok(None);
                 }
@@ -201,20 +206,14 @@ impl<S: Storage> Run<'_, S> {
             }
         }
         if !options.dry_run && !media_only {
-            // Python checkpoints even a refusal. Only a matching marker
-            // from the previous invocation permits replay without --merge.
+            // Only a chat this importer started writing may be replayed
+            // without --merge. A refusal writes nothing: it grants no later
+            // write and keeps any other export's checkpoint.
             let resuming = self
                 .resume
                 .as_ref()
                 .is_some_and(|r| r.progress.started == Some(id));
             if !options.merge && !resuming && self.db.has_messages(key)? {
-                // A refused override must not replace another chat's resume
-                // point or grant a future merge into a different target.
-                if let Some(resume) = &mut self.resume
-                    && resume.progress.chat_id_override.is_none()
-                {
-                    resume.checkpoint(self.db, Some(id))?;
-                }
                 return Err(Error::AlreadyImported);
             }
             if let Some(resume) = &mut self.resume {
@@ -396,44 +395,77 @@ fn is_control(export: &Path, name: &str) -> Result<bool> {
     }
 }
 
-fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>)> {
-    let mut names = Vec::new();
-    if is_control(export, "messages.html")? {
-        names.push("messages.html".to_owned());
+/// The page number of `messages.html` (1) or `messagesN.html` (N >= 2).
+fn page_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("messages")?.strip_suffix(".html")?;
+    if digits.is_empty() {
+        return Some(1);
     }
-    // Page two can start an export. Later gaps end the sequence.
-    for index in 2usize.. {
-        let name = format!("messages{index}.html");
-        if !is_control(export, &name)? {
-            break;
-        }
-        names.push(name);
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    if names.is_empty() {
-        return Err(Error::MissingExport);
-    }
-    if options.chat_id_override.unwrap_or_default() == 0 {
-        return Err(Error::MissingId);
-    }
-
-    let mut pages = Vec::with_capacity(names.len());
-    for name in names {
-        pages.push(io::read_to_string(open_export(export, &name)?)?);
-    }
-    crate::html::parse(&pages)
+    digits.parse().ok().filter(|n| *n >= 2)
 }
 
+fn page_name(number: u64) -> String {
+    if number == 1 {
+        "messages.html".to_owned()
+    } else {
+        format!("messages{number}.html")
+    }
+}
+
+fn read_page(export: &Path, name: &str) -> Result<String> {
+    if !is_control(export, name)? {
+        return Err(Error::MissingExport);
+    }
+    Ok(io::read_to_string(open_export(export, name)?)?)
+}
+
+/// The numbered pages in the folder. Pages are read later, one at a time.
+fn html_pages(export: &Path) -> Result<BTreeSet<u64>> {
+    let entries = match std::fs::read_dir(export) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::MissingExport),
+        entries => entries?,
+    };
+    let mut numbers = BTreeSet::new();
+    for entry in entries {
+        if let Some(number) = entry?.file_name().to_str().and_then(page_number) {
+            numbers.insert(number);
+        }
+    }
+    Ok(numbers)
+}
+
+/// A page that cannot be read, or that has no content at all. The parser
+/// also refuses a page with neither Desktop's header nor a message block.
+fn readable_page(export: &Path, name: &str) -> Option<String> {
+    read_page(export, name)
+        .ok()
+        .filter(|page| !page.trim().is_empty())
+}
+
+/// Read, parse and apply one page at a time, in page order, including
+/// every page after a gap. A missing or unreadable page may hide messages
+/// anywhere in the chat, so each one adds a warning and a rejected row
+/// that holds the sync cursor, and later messages inherit nothing across it.
 fn import_html(
     db: &mut impl Storage,
     export: &Path,
     root: &Path,
     options: &Options,
 ) -> Result<Summary> {
-    let (name, messages) = read_html(export, options)?;
-    let meta = ChatMeta {
+    let numbers = html_pages(export)?;
+    if numbers.is_empty() {
+        return Err(Error::MissingExport);
+    }
+    if options.chat_id_override.unwrap_or_default() == 0 {
+        return Err(Error::MissingId);
+    }
+    let mut meta = ChatMeta {
         id: None,
         kind: Some("html_export".into()),
-        name: Some(name),
+        name: None,
     };
     let mut run = Run {
         db,
@@ -443,12 +475,83 @@ fn import_html(
         resume: None,
         owner: None,
         summary: Summary::default(),
+        deferred: false,
     };
-    let mut chat = run.begin(meta.clone())?.ok_or(Error::MissingId)?;
-    for message in messages {
-        run.message(&mut chat, message)?;
+    let mut parser = crate::html::Parser::default();
+    let mut warnings = Vec::new();
+    // Rejected rows for gaps before the first readable page wait here.
+    let mut waiting = Vec::new();
+    let mut chat = None;
+    // This import created the chat before any page header named it.
+    let mut unnamed = false;
+    let key = ChatKey {
+        account_id: options.account_id,
+        chat_id: options.chat_id_override.unwrap_or_default(),
+    };
+    let mut linked = 0;
+    let mut next: u64 = 1;
+    let gap = serde_json::json!({"id": null});
+    for number in numbers {
+        let mut rows = Vec::new();
+        if number > next {
+            let last = page_name(number - 1);
+            warnings.push(if number - 1 == next {
+                format!("{last} is missing from the export")
+            } else {
+                format!("{} to {last} are missing from the export", page_name(next))
+            });
+            parser.gap();
+            rows.push(gap.clone());
+        }
+        next = number.saturating_add(1);
+        let name = page_name(number);
+        match readable_page(export, &name).and_then(|page| parser.page(&page)) {
+            Some((records, links)) => {
+                rows.extend(records);
+                // Desktop links each page to the next one it wrote.
+                linked = links
+                    .iter()
+                    .filter_map(|link| page_number(link))
+                    .fold(linked, u64::max);
+                if chat.is_none() {
+                    unnamed = !options.dry_run
+                        && parser.title.is_none()
+                        && run.db.chat_names(key)?.is_none();
+                    meta.name = Some(parser.title.clone().unwrap_or_else(|| UNKNOWN.into()));
+                    chat = Some(run.begin(meta.clone())?.ok_or(Error::MissingId)?);
+                }
+            }
+            None => {
+                warnings.push(format!("{name} could not be read"));
+                parser.gap();
+                rows.push(gap.clone());
+            }
+        }
+        match &mut chat {
+            Some(chat) => {
+                for row in waiting.drain(..).chain(rows) {
+                    run.message(chat, row)?;
+                }
+            }
+            None => waiting.extend(rows),
+        }
     }
+    let Some(mut chat) = chat else {
+        return Err(Error::MissingExport);
+    };
+    // A last page that links to a page the folder lacks.
+    if linked >= next {
+        warnings.push(format!("{} is missing from the export", page_name(next)));
+        run.message(&mut chat, gap)?;
+    }
+    // A later header names a chat this import created with the fallback,
+    // unless another writer named it since.
+    if unnamed && let Some(title) = &parser.title {
+        run.db.replace_placeholder_title(key, UNKNOWN, title)?;
+    }
+    meta.name = Some(parser.title.unwrap_or_else(|| UNKNOWN.into()));
     run.end(chat, meta)?;
+    run.summary.warnings = warnings;
     Ok(run.summary)
 }
 
@@ -456,9 +559,10 @@ fn import_html(
 /// HTML requires a nonzero chat ID override and never uses resume metadata.
 /// For interrupted JSON imports, repeat with the same options and
 /// export. Replay the started chat and retry only missing or failed copies
-/// in completed chats. A pending copy keeps the checkpoint until resolved.
-/// Without an override, a JSON refusal also records that chat as started.
-/// Retrying the same export then resumes it even without an explicit merge.
+/// in completed chats. A pending copy, or a finished chat whose rows were
+/// removed while another chat held the replay, keeps the checkpoint.
+/// A refusal of a populated chat writes nothing, so a retry still needs
+/// --merge. 9.x checkpoints live under another key and are never touched.
 /// Dry runs neither read nor write storage and never create media folders.
 pub fn import(
     db: &mut impl Storage,
@@ -473,16 +577,14 @@ pub fn import(
         return import_html(db, export, root, options);
     }
     let mut file = open_export(export, "result.json")?;
-    let account_marker = marker_key(options.account_id);
-    let mut marker = account_marker.clone();
-    let mut python_marker = false;
+    let mut marker = marker_key(options.account_id);
     let progress = if options.dry_run {
         Progress::default()
     } else {
         // Parse exactly the bytes that granted resume, even if the source
         // is edited in place between fingerprinting and reading the marker.
         let mut staged = tempfile::tempfile()?;
-        let (fingerprint, legacy) = hash_export(&mut file, &mut staged)?;
+        let fingerprint = hash_export(&mut file, &mut staged)?;
         staged.rewind()?;
         file = staged;
         let chat_id_override = options.chat_id_override.filter(|id| *id != 0);
@@ -492,27 +594,18 @@ pub fn import(
             .metadata(&marker)?
             .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok());
         let pending = current.as_ref().is_some_and(|p| !p.retry_media.is_empty());
-        // Python's marker for an export over 1 MiB hashes only the first
-        // MiB, so it cannot prove which chats the rest holds. It grants no
-        // skip or replay. Keep it intact so Python can still resume, and
-        // checkpoint this run beside it under the scoped key.
-        python_marker = legacy.is_some_and(|legacy| {
-            current
-                .as_ref()
-                .is_some_and(|p| p.fingerprint == legacy && p.retry_media.is_empty())
-        });
         if let Some(progress) = current.filter(matches) {
             progress
         } else {
-            // Keep the account marker compatible with existing archives. If
-            // it holds pending attachments, isolate other exports by identity.
+            // If the account marker holds pending attachments, isolate other
+            // exports by identity.
             // Look there even after the original export has finished.
             let scoped = format!("{marker}_{fingerprint}_{}", chat_id_override.unwrap_or(0));
             let saved = db
                 .metadata(&scoped)?
                 .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok())
                 .filter(matches);
-            if pending || python_marker || saved.is_some() {
+            if pending || saved.is_some() {
                 marker = scoped;
             }
             saved.unwrap_or_else(|| Progress {
@@ -544,6 +637,7 @@ pub fn import(
         resume: Some(Resume { marker, progress }),
         owner: None,
         summary: Summary::default(),
+        deferred: false,
     };
     let mut chat = None;
     stream_export(file, |event| {
@@ -571,17 +665,12 @@ pub fn import(
             .progress
             .retry_media
             .retain(|_, pending| !pending.is_empty());
-        if resume.progress.retry_media.is_empty() {
+        if resume.progress.retry_media.is_empty() && !run.deferred {
             run.db.set_metadata(&resume.marker, "")?;
-            // This run covered the whole export, so Python's resume point
-            // for the same file is obsolete. Python clears it the same way.
-            if python_marker {
-                run.db.set_metadata(&account_marker, "")?;
-            }
         } else {
-            // Only pending copies keep this marker. Record that the export
-            // finished so later runs do not treat completed chats as done
-            // when they were merged or emptied since.
+            // Only pending copies and waiting restores keep this marker.
+            // Record that the export finished so later runs do not treat
+            // completed chats as done when they were merged or emptied since.
             resume.progress.finished = true;
             resume.checkpoint(run.db, None)?;
         }

@@ -92,6 +92,37 @@ async def test_revokes_every_session_and_keeps_share_links_and_archive(archive, 
         assert value not in out
 
 
+async def _metadata(manager) -> dict[str, str]:
+    async with manager.engine.connect() as conn:
+        return dict((await conn.execute(text("SELECT key, value FROM metadata"))).all())
+
+
+async def test_removes_the_v10_clean_stop_record_and_no_other_metadata(archive, real_db):
+    """A return to v10 after the rollback must not trust a record from before it."""
+    async with real_db.engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO metadata (key, value) VALUES ('viewer_clean_stop', 'digest'), ('other', 'kept')")
+        )
+
+    assert await rollback.run(["--revoke-all"], archive) == 0
+
+    assert await _metadata(real_db) == {"other": "kept"}
+
+
+async def test_post_commit_check_fails_when_the_clean_stop_record_comes_back(archive, real_db, monkeypatch, capsys):
+    original_verify = rollback.verify
+
+    async def viewer_writes_after_commit(engine, links_before):
+        async with real_db.engine.begin() as conn:
+            await conn.execute(text("INSERT INTO metadata (key, value) VALUES ('viewer_clean_stop', 'digest')"))
+        await original_verify(engine, links_before)
+
+    monkeypatch.setattr(rollback, "verify", viewer_writes_after_commit)
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+    assert "clean-stop record is still there" in capsys.readouterr().err
+
+
 async def test_second_run_on_an_empty_table_passes(archive, real_adapter):
     assert await rollback.run(["--revoke-all"], archive) == 0
     assert await rollback.run(["--revoke-all"], archive) == 0

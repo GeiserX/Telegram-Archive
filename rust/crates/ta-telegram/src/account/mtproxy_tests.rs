@@ -80,12 +80,12 @@ async fn account_pool_reconnects_through_mtproxy_and_never_dials_dc() {
     let options = Options::new(1)
         .with_proxy(cfg.telegram_proxy.as_ref().unwrap())
         .unwrap();
-    let account = Account::start(&dir, options, "123", false).await.unwrap();
+    let account = Account::start(&dir, &options, false).await.unwrap();
     assert!(account.validate_cdn_route(&Options::new(1)).is_err());
     let backup = account.backup().with_retry(Retry::ONCE);
     let mut previous = None;
     for _ in 0..2 {
-        let (result, header) = timeout(Duration::from_secs(5), async {
+        let (result, header) = timeout(crate::HANG_GUARD, async {
             tokio::join!(
                 backup.read_in(42, &tl::functions::help::GetConfig {}),
                 synthetic_peer(&endpoint, 42)

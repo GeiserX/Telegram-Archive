@@ -1,39 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Changes, Time, now, wire};
-use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
+use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use ta_backup::{Error, Result};
 use ta_config::DeletionMode;
-use ta_db::Database;
+use ta_db::{Database, Stamp};
 use ta_telegram::tl::enums as e;
-
-/// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
-/// Keep native timestamp binds on PostgreSQL.
-struct Stamp(Time);
-impl<DB: sqlx::Database> Type<DB> for Stamp
-where
-    Time: Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <Time as Type<DB>>::type_info()
-    }
-}
-impl Encode<'_, Sqlite> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Sqlite>::encode(self.0.format("%F %T%.6f").to_string(), buf)
-    }
-}
-impl Encode<'_, Postgres> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Postgres>::encode(self.0, buf)
-    }
-}
 
 pub(super) enum Tx {
     Lite(Transaction<'static, Sqlite>),
@@ -233,6 +205,7 @@ impl<'a> Store<'a> {
         chat: i64,
         mut batch: wire::Batch<'_>,
         mode: DeletionMode,
+        observed: Time,
         report: &mut Changes,
     ) -> Result<()> {
         let mut tx = self.writer().await?;
@@ -272,7 +245,8 @@ impl<'a> Store<'a> {
                 );
             }
             if let Some(counts) = wire::reactions(m) {
-                tx.reactions(key, counts, false, &mut emoji).await?;
+                tx.reactions(key, counts, false, observed, &mut emoji)
+                    .await?;
             }
         }
         tx.emoji(emoji).await?;
@@ -283,7 +257,12 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    pub async fn refresh(&self, chat: i64, updates: BTreeMap<i32, wire::Counts>) -> Result<()> {
+    pub async fn refresh(
+        &self,
+        chat: i64,
+        updates: BTreeMap<i32, wire::Counts>,
+        observed: Time,
+    ) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -298,6 +277,7 @@ impl<'a> Store<'a> {
                 },
                 counts,
                 true,
+                observed,
                 &mut emoji,
             )
             .await?;
@@ -358,9 +338,15 @@ impl Tx {
         if live.is_none() {
             return Ok(0);
         }
+        // Media IDs are unique within each table only, so another message's
+        // current or earlier media can own the same transcript key.
         run!(self,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN (
             SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 UNION ALL
-            SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)",a,c,i);
+            SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)
+            AND NOT EXISTS (SELECT 1 FROM media WHERE account_id=$1 AND id=media_transcripts.media_id
+                AND (chat_id<>$2 OR chat_id IS NULL OR message_id<>$3 OR message_id IS NULL))
+            AND NOT EXISTS (SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id=media_transcripts.media_id
+                AND (chat_id<>$2 OR message_id<>$3))",a,c,i);
         run!(
             self,
             "DELETE FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3",

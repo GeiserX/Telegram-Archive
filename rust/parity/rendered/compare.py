@@ -11,7 +11,7 @@ from PIL import Image, ImageChops, ImageStat
 
 from ..viewer.wire import expect
 
-STAMP = re.compile(rb"(?m)^<p>Exported (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC by Telegram-Archive ")
+STAMP = re.compile(rb"(?m)^<p>Exported (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC by Archive-TG ")
 POSTER = "video_files/203_1_thumb.webp"
 PAGES = {"index.html", "messages.html", "css/style.css"}
 

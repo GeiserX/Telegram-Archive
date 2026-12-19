@@ -57,6 +57,12 @@ class CommandsTest(unittest.TestCase):
             self.assertEqual(compare(case, mapped, replace(mapped, stderr=mapped.stderr + b"extra\n")), ["stderr"])
         with self.assertRaises(AssertionError):
             expected_native(examples["bad-config"], original)
+        with self.assertRaises(AssertionError):
+            expected_native(examples["help"], original)
+        with self.assertRaises(AssertionError):
+            expected_native(examples["root"], original)
+        with self.assertRaises(AssertionError):
+            expected_native(examples["data-only"], original)
 
     def test_planted_differences(self):
         case = Case("status", ("status", "--json"))

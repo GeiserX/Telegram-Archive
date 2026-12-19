@@ -69,6 +69,7 @@ fn fixtures(root: &Path) {
         ("avatars/users/7_8.jpg", "other avatar"),
         ("avatars/users/9.jpg", "removed"),
         ("-19/legacy.mp4", "legacy"),
+        ("_emoji/9007199254740993.tgs", "tgs-bytes"),
     ] {
         fs::write(root.join(name), data).unwrap()
     }
@@ -571,6 +572,25 @@ async fn transcript_twins_stay_inside_the_served_chat() {
     let item = &data(&app, "/api/chats/room/media").await["items"][0];
     assert_eq!(item["transcript"]["text"], "same chat");
     assert_eq!(item["transcripts"].as_array().unwrap().len(), 1);
+
+    // Only the deleted twin matches the exact prefix without a conflicting owner.
+    run(
+        &db,
+        "INSERT INTO media (account_id,chat_id,message_id,id,type,downloaded,content_hash)
+         VALUES (1,9,1,'7_1_audio_v3','audio',1,'h');
+         INSERT INTO media_versions (account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,9,1,'7_1_audio_v4',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(id,account_id,media_id,status,requested_at,created_at,idempotency_key)
+         VALUES (101,1,'7_1_audio_v2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (102,1,'7_1_audio_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (103,1,'7_1_audio_v4','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (104,1,'7_10_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (105,1,'701_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h');",
+    )
+    .await;
+    let item = &data(&app, "/api/chats/room/media?types=voice").await["items"][0];
+    assert_eq!(item["transcripts"].as_array().unwrap().len(), 2);
+    assert_eq!(item["transcript"]["id"], 101);
 }
 
 #[tokio::test]
@@ -628,4 +648,454 @@ async fn the_old_group_folder_serves_only_files_the_group_names() {
     .await;
     assert_eq!(get(&app, "/media/group/1_photo").await, "user chat");
     assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 200);
+}
+
+#[tokio::test]
+async fn f051_untyped_gallery_item_returns_usable_cursor() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,1,'2024-01-01 12:00:00','one',0,0),
+                (1,7,2,1,'2024-01-02 12:00:00','two',0,0),
+                (1,7,3,1,'2024-01-03 12:00:00','three',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'m1','photo','7/1.png',1),
+                (1,7,2,'m2',NULL,'7/2.png',1),
+                (1,7,3,'m3','','7/3.png',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7/1.png"), "one").unwrap();
+    fs::write(root.join("7/2.png"), "two").unwrap();
+    fs::write(root.join("7/3.png"), "three").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    let p1 = data(&app, "/api/chats/room/media?limit=1").await;
+    assert_eq!(p1["has_more"], true);
+    let c1 = p1["items"][0]["id"]
+        .as_str()
+        .expect("empty-type item must have a string cursor");
+    assert_eq!(c1, "3_");
+
+    let p2 = data(
+        &app,
+        &format!("/api/chats/room/media?before_id={c1}&limit=1"),
+    )
+    .await;
+    assert_eq!(p2["has_more"], true);
+    let c2 = p2["items"][0]["id"]
+        .as_str()
+        .expect("NULL-type item must have a string cursor");
+    assert_eq!(c2, "2_");
+
+    let p3 = data(
+        &app,
+        &format!("/api/chats/room/media?before_id={c2}&limit=1"),
+    )
+    .await;
+    assert_eq!(p3["has_more"], false);
+    assert_eq!(p3["items"][0]["id"], "1_photo");
+
+    assert_eq!(get(&app, "/media/room/2_").await, "two");
+    assert_eq!(get(&app, "/media/room/3_").await, "three");
+}
+
+#[tokio::test]
+async fn f053_media_root_becomes_available_after_startup() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,1,'2024-01-01 12:00:00','late',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'m1','photo','7/photo.png',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let late_root = tmp.path().join("late-media");
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: late_root.clone(),
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    request(&app, "/media/room/1_photo", &[], 404).await;
+
+    fs::create_dir_all(late_root.join("7")).unwrap();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([11, 90, 123]));
+    img.save(late_root.join("7/photo.png")).unwrap();
+
+    request(&app, "/media/room/1_photo", &[], 200).await;
+    let (h, body) = request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+    assert_eq!(h["content-type"], "image/webp");
+    assert!(!body.is_empty());
+}
+
+#[tokio::test]
+async fn f021_emoji_readiness_requires_servable_file() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO custom_emoji (document_id,file_name,downloaded,alt,text_color)
+         VALUES (77,'77.webp',1,'missing',0),(78,'78.webp',1,'present',0);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("_emoji")).unwrap();
+    let img = image::RgbImage::from_pixel(32, 32, image::Rgb([1, 2, 3]));
+    img.save(root.join("_emoji/78.webp")).unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    let meta = data(&app, "/api/custom-emoji?ids=77,78").await;
+    assert_eq!(meta["77"]["ready"], false);
+    assert!(meta["77"]["kind"].is_null());
+    assert_eq!(meta["78"]["ready"], true);
+    assert_eq!(meta["78"]["kind"], "image");
+}
+
+#[tokio::test]
+async fn f022_range_set_with_satisfiable_member_returns_206() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,1,'2024-01-01 12:00:00','audio',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'m1','voice','7/sound.ogg',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7/sound.ogg"), "0123456789").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    let (h, body) = request(
+        &app,
+        "/media/room/1_voice",
+        &[("range", "bytes=0-3, 999-1000")],
+        206,
+    )
+    .await;
+    assert_eq!(h["content-range"], "bytes 0-3/10");
+    assert_eq!(body.as_ref(), b"0123");
+
+    let (h, body) = request(
+        &app,
+        "/media/room/1_voice",
+        &[("range", "bytes=0-1, 7-8, 999-1000")],
+        206,
+    )
+    .await;
+    assert!(
+        h["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("multipart/byteranges")
+    );
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("bytes 0-1/10") && text.contains("bytes 7-8/10"));
+
+    request(
+        &app,
+        "/media/room/1_voice",
+        &[("range", "bytes=999-1000")],
+        416,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn f023_cache_validators_evaluated_before_range() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,1,'2024-01-01 12:00:00','audio',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'m1','voice','7/sound.ogg',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7/sound.ogg"), "0123456789").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    let (full, _) = request(&app, "/media/room/1_voice", &[], 200).await;
+    let etag = full["etag"].to_str().unwrap().to_owned();
+    let modified = full["last-modified"].to_str().unwrap().to_owned();
+
+    let (_, body) = request(
+        &app,
+        "/media/room/1_voice",
+        &[("if-none-match", &etag), ("range", "bytes=0-3")],
+        304,
+    )
+    .await;
+    assert!(body.is_empty());
+
+    let (_, body) = request(
+        &app,
+        "/media/room/1_voice",
+        &[("if-modified-since", &modified), ("range", "bytes=0-3")],
+        304,
+    )
+    .await;
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn f025_gallery_has_more_counts_gallery_items_not_storage_rows() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,10,1,'2024-01-02 12:00:00','twins',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,10,'7_10_photo','photo','7/10a.png',1),
+                (1,7,10,'import_7_10','photo','7/10b.png',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7/10a.png"), "a").unwrap();
+    fs::write(root.join("7/10b.png"), "b").unwrap();
+    let router = router_with_options(
+        db.clone(),
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    let only = data(&app, "/api/chats/room/media?limit=1").await;
+    assert_eq!(only["items"].as_array().unwrap().len(), 1);
+    assert_eq!(only["items"][0]["id"], "10_photo");
+    assert_eq!(
+        only["has_more"], false,
+        "twin storage rows of the same gallery item must not set has_more=true"
+    );
+
+    run(
+        &db,
+        "INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,9,1,'2024-01-01 12:00:00','older',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,9,'7_9_photo','photo','7/9.png',1);",
+    )
+    .await;
+    let p1 = data(&app, "/api/chats/room/media?limit=1").await;
+    assert_eq!(p1["items"][0]["id"], "10_photo");
+    assert_eq!(p1["has_more"], true);
+    let p2 = data(&app, "/api/chats/room/media?before_id=10_photo&limit=1").await;
+    assert_eq!(p2["items"][0]["id"], "9_photo");
+    assert_eq!(p2["has_more"], false);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thumbnail_cache_follows_switched_media_root_symlink() {
+    use std::os::unix::fs::symlink;
+
+    for use_configured_cache in [false, true] {
+        let db = sqlite(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,7,'room','private',0);
+            INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+             VALUES (1,7,1,1,'2024-01-02 12:00:00','photo',0,0);
+            INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+             VALUES (1,7,1,'m1','photo','7/photo.png',1);",
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("root-a");
+        let root_b = tmp.path().join("root-b");
+        fs::create_dir_all(root_a.join("7")).unwrap();
+        fs::create_dir_all(root_b.join("7")).unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([220, 20, 20]))
+            .save(root_a.join("7/photo.png"))
+            .unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 20, 220]))
+            .save(root_b.join("7/photo.png"))
+            .unwrap();
+        let link = tmp.path().join("media");
+        symlink(&root_a, &link).unwrap();
+        let configured = use_configured_cache.then(|| tmp.path().join("cache"));
+        let router = router_with_options(
+            db,
+            Options {
+                media_root: link.clone(),
+                thumbnail_cache: configured,
+                ..Options::default()
+            },
+        );
+        let app = client(&router, "master", false, r#"["room"]"#);
+
+        let (_, first) = request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+        fs::remove_file(&link).unwrap();
+        symlink(&root_b, &link).unwrap();
+        let (_, second) = request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+        assert_ne!(
+            first, second,
+            "switching media_root symlink from A to B must serve B's thumbnail (configured={use_configured_cache})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn media_ignores_unknown_range_unit_and_range_on_head() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,1,'2024-01-01 12:00:00','audio',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'m1','voice','7/sound.ogg',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7/sound.ogg"), "0123456789").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    // Unknown range unit is ignored per RFC 9110 §14.2 -> 200 with full 10-byte file.
+    let (headers, body) =
+        request(&app, "/media/room/1_voice", &[("range", "items=0-1")], 200).await;
+    assert_eq!(headers["content-length"], "10");
+    assert_eq!(&body[..], b"0123456789");
+
+    // HEAD ignores Range per RFC 9110 §14.2 -> 200 with full Content-Length: 10.
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/media/room/1_voice")
+        .header("range", "bytes=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["content-length"], "10");
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    assert!(body.is_empty());
+}
+
+// 9.x and v10 store a file as os.path.join(MEDIA_PATH, chat, name), with the
+// media folder as configured (9.14.2 config.py:728, :1000). The backup and the
+// listener write through a media folder or a chat folder that is a link to
+// another disk, so the viewer serves those files. A link to a file elsewhere
+// stays refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_media_or_chat_folder_serves_its_files() {
+    use std::os::unix::fs::symlink;
+    for linked_root in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = tmp.path().join("disk");
+        let media = tmp.path().join("backup/media");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        if linked_root {
+            fs::create_dir_all(disk.join("7")).unwrap();
+            symlink(&disk, &media).unwrap();
+        } else {
+            fs::create_dir_all(&disk).unwrap();
+            fs::create_dir(&media).unwrap();
+            symlink(&disk, media.join("7")).unwrap();
+        }
+        let stored = media.join("7/1_photo.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 120, 20]))
+            .save(&stored)
+            .unwrap();
+        fs::write(tmp.path().join("secret.png"), "secret").unwrap();
+        symlink(tmp.path().join("secret.png"), media.join("7/2_link.png")).unwrap();
+        let seed = format!(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,7,'room','private',0);
+            INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+             VALUES (1,7,1,1,'2024-01-02 12:00:00','a',0,0),(1,7,2,1,'2024-01-02 12:01:00','b',0,0),
+             (1,7,3,1,'2024-01-02 12:02:00','c',0,0);
+            INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+             VALUES (1,7,1,'m1','photo','{}',1),(1,7,2,'m2','photo','7/2_link.png',1),
+             (1,7,3,'m3','photo','7/1_photo.png',1);",
+            stored.display()
+        );
+        let db = sqlite(Box::leak(seed.into_boxed_str())).await;
+        let router = router_with_options(
+            db,
+            Options {
+                media_root: media.clone(),
+                ..Options::default()
+            },
+        );
+        let app = client(&router, "master", false, r#"["room"]"#);
+        let case = format!("linked root {linked_root}");
+        let photo = fs::read(&stored).unwrap();
+        for url in ["/media/room/1_photo", "/media/room/3_photo"] {
+            assert_eq!(request(&app, url, &[], 200).await.1, photo, "{case}");
+        }
+        request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+        let page = data(&app, "/api/chats/room/media?types=photo").await;
+        let urls: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["media_url"].clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                json!("/media/room/3_photo"),
+                json!("/media/room/2_photo"),
+                json!("/media/room/1_photo")
+            ],
+            "{case}"
+        );
+        request(&app, "/media/room/2_photo", &[], 404).await;
+    }
 }

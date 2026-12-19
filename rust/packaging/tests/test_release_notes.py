@@ -1,13 +1,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
+ROOT = HERE.parents[1]
 spec = importlib.util.spec_from_file_location("release_notes", HERE / "release_notes.py")
 release_notes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release_notes)
+
+
+class ReleaseWorkflow(unittest.TestCase):
+    def test_both_pypi_uploads_can_resume(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        steps = workflow.split("\n      - ")
+        uploads = [step for step in steps if "uses: pypa/gh-action-pypi-publish@" in step]
+        self.assertEqual(len(uploads), 2)
+        for project in ("archive-tg", "telegram-archive"):
+            with self.subTest(project=project):
+                directory = f"          packages-dir: dist/{project}"
+                (step,) = (step for step in uploads if directory in step.splitlines())
+                self.assertIn("          skip-existing: true", step.splitlines())
 
 
 class ReleaseNotes(unittest.TestCase):
@@ -20,7 +35,7 @@ class ReleaseNotes(unittest.TestCase):
         self.guide = self.root / "docs/operations/upgrading.md"
         self.guide.write_text("## Upgrading to 10.0\n")
         self.entry = (
-            "## [10.0.0]\n\n[Upgrade to 10.0](https://github.com/GeiserX/Telegram-Archive/"
+            "## [10.0.0]\n\n[Upgrade to 10.0](https://github.com/GeiserX/Archive-TG/"
             "blob/v10.0.0/docs/operations/upgrading.md#upgrading-to-100)\n\n### Changed\n\nNew feature.\n"
         )
         self.log = self.root / "docs/CHANGELOG.md"
@@ -30,6 +45,17 @@ class ReleaseNotes(unittest.TestCase):
         for tag in ("v10.0.0", "v10.0.0-rc.1"):
             self.assertEqual(
                 release_notes.notes(tag, self.root), self.entry.split("\n\n", 1)[1].replace("v10.0.0", tag)
+            )
+
+    def test_committed_upgrade_link_is_pinned_to_the_release_tag(self):
+        docs = ROOT / "docs"
+        shutil.copyfile(docs / "CHANGELOG.md", self.log)
+        shutil.copyfile(docs / "operations/upgrading.md", self.guide)
+        for tag in ("v10.0.0", "v10.0.0-rc.1"):
+            self.assertEqual(
+                release_notes.notes(tag, self.root).splitlines()[0],
+                f"[Upgrade to 10.0](https://github.com/GeiserX/Archive-TG/blob/{tag}/"
+                "docs/operations/upgrading.md#upgrading-to-100)",
             )
 
     def test_refuse_mismatches(self):

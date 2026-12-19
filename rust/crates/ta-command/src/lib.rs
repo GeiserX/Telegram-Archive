@@ -1,7 +1,9 @@
-//! Typed Telegram Archive CLI. Call [run] with the launcher or module name,
+//! Typed Archive-TG CLI. Call [run] with the launcher or module name,
 //! arguments **after** that name, an [Environment] and the host's [Handlers].
 //! Use [parse] for side-effect-free unified argument parsing.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod args;
 use ta_config::decimal;
@@ -11,7 +13,7 @@ mod handlers;
 mod help;
 
 pub use args::{AuthAction, Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
-pub use environment::Environment;
+pub use environment::{Environment, data_dir_paths};
 pub use export::{Html, Window};
 pub use handlers::{Context, Failure, Handlers, MediaReport, Result as HandlerResult};
 /// As in argparse, numeric options are independent of database column widths.
@@ -53,6 +55,7 @@ pub async fn run(
     let (code, message) = match result {
         Ok(()) => return 0,
         Err(Failure::Reported) => return 1,
+        Err(Failure::Closed) => return ta_say::CLOSED,
         Err(Failure::Failed(message)) => (1, message),
         Err(Failure::Refused(message)) => (2, message),
     };
@@ -62,6 +65,9 @@ pub async fn run(
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
+        if ta_say::closed(&error) {
+            return Self::Closed;
+        }
         Self::Failed(format!("I/O error ({})", error.kind()))
     }
 }
@@ -78,7 +84,7 @@ fn startup(
     match package {
         "src" => writeln!(err, "{DEPRECATED}")?,
         "telegram_archive" => (),
-        "telegram-archive" if module.is_empty() => (),
+        "archive-tg" | "telegram-archive" if module.is_empty() => (),
         _ => return Err(unknown()),
     }
     // These modules invoke main directly and do not parse argv.
@@ -143,6 +149,7 @@ fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
         Command::Status { .. } => "Status failed",
         Command::ListChats => "List chats failed",
         Command::FillGaps { .. } => "Gap-fill failed",
+        Command::BackfillTopics { .. } => "Topic backfill failed",
         Command::Import(_) => "Import failed",
         Command::ReclassifyRoundVideos { .. } => "Reclassification failed",
         _ => "Configuration error",
@@ -198,46 +205,44 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
 }
 
 async fn dispatch(
-    mut cmd: Command,
+    cmd: Command,
     env: &Environment,
     handlers: &mut impl Handlers,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> HandlerResult {
     // Startup has resolved the final --data-dir and loaded dotenv. Migrate
-    // this same target before any DB access, including the early cursor reset.
-    if matches!(cmd, Command::Migrate { status: true }) {
-        writeln!(out, "{}", handlers.migration_status(env).await?)?;
-        return Ok(());
-    }
-    let explicit = matches!(cmd, Command::Migrate { .. });
-    if explicit
-        || (env.get("TA_CONTAINER_MIGRATE") == Some("1")
-            && !matches!(cmd, Command::Auth { .. } | Command::Config))
-    {
-        handlers.migrate(env).await?;
-        let message = "Database schema is up to date.";
-        if explicit {
-            writeln!(out, "{message}")?;
+    // this same target before any DB access.
+    match cmd {
+        Command::Migrate { status: true } => {
+            writeln!(out, "{}", handlers.migration_status(env).await?)?;
             return Ok(());
         }
-        writeln!(err, "{message}")?;
-    }
-    if let Command::BackfillTopics { chat_id } = cmd {
-        // The reset commits even if configuration or capture later fails.
-        if handlers
-            .reset_chat_sync_cursor(env, narrow(&chat_id)?)
-            .await?
-            == 0
-        {
-            writeln!(
-                out,
-                "That chat is not in the archive yet — import or back it up first."
-            )?;
-            return Err(Failure::Reported);
+        Command::Migrate { status: false } => {
+            for warning in handlers.migrate(env).await? {
+                writeln!(err, "{warning}")?;
+            }
+            writeln!(out, "Database schema is up to date.")?;
+            return Ok(());
         }
-        cmd = Command::Backup;
+        _ => (),
     }
+    // As 9.14.2's entrypoint does (scripts/entrypoint.sh:17-23, :378-382),
+    // the launcher migrates before every command but sign-in, reads included.
+    // A fresh volume is then created at head with alembic_version written,
+    // so 9.x can open it after a rollback.
+    if env.get("TA_CONTAINER_MIGRATE") == Some("1")
+        && !matches!(cmd, Command::Auth { .. } | Command::Config)
+    {
+        for warning in handlers.migrate(env).await? {
+            writeln!(err, "{warning}")?;
+        }
+        writeln!(err, "Database schema is up to date.")?;
+    }
+    let topic = match &cmd {
+        Command::BackfillTopics { chat_id } => Some(narrow(chat_id)?),
+        _ => None,
+    };
     let mut config = match Config::from_map(env.values()) {
         Ok(config) => config,
         Err(e @ ConfigError::Invalid { .. }) if matches!(cmd, Command::Config) => {
@@ -260,6 +265,7 @@ async fn dispatch(
         cmd,
         Command::Auth { .. }
             | Command::Backup
+            | Command::BackfillTopics { .. }
             | Command::Schedule
             | Command::Listener
             | Command::FillGaps { .. }
@@ -271,6 +277,8 @@ async fn dispatch(
             .map_err(|e| config_failure(&cmd, e))?;
     }
     diagnostics(&config, &cmd, err)?;
+    // backfill-topics runs this inside its handler, once every store is held
+    // and the chat is known, so a refused run leaves the media untouched.
     if matches!(cmd, Command::Backup | Command::Schedule) {
         handlers
             .migrate_shared_media(Context {
@@ -280,6 +288,25 @@ async fn dispatch(
                 err,
             })
             .await?;
+    }
+    if let Some(chat_id) = topic {
+        // The handler takes every account's store before it resets the
+        // cursor, so a run refused here or beside another process changes
+        // nothing.
+        let ctx = Context {
+            config: &config,
+            env,
+            out: &mut *out,
+            err,
+        };
+        if !handlers.backfill_topics(ctx, chat_id).await? {
+            writeln!(
+                out,
+                "That chat is not in the archive yet — import or back it up first."
+            )?;
+            return Err(Failure::Reported);
+        }
+        return Ok(());
     }
     let ctx = Context {
         config: &config,
@@ -350,8 +377,7 @@ async fn dispatch(
             }
             handlers.export_chat(ctx, args, window, html).await
         }
-        Command::Migrate { .. } | Command::BackfillTopics { .. } => {
-            unreachable!("handled before configuration")
-        }
+        Command::Migrate { .. } => unreachable!("handled before configuration"),
+        Command::BackfillTopics { .. } => unreachable!("handled before this match"),
     }
 }

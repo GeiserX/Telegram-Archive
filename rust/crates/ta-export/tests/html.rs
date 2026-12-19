@@ -321,6 +321,45 @@ fn names_and_containment() {
     }
 }
 
+// The backup and the listener write through a chat folder that is a link to
+// another disk, as 9.x does, so the export reads those files too. A link to a
+// file elsewhere, and a link deeper than the chat folder, stay refused.
+#[cfg(unix)]
+#[test]
+fn a_linked_chat_folder_exports_its_files() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("media");
+    let disk = dir.path().join("disk");
+    fs::create_dir_all(disk.join("deeper")).unwrap();
+    fs::create_dir_all(root.join("8")).unwrap();
+    symlink(&disk, root.join("7")).unwrap();
+    symlink(&disk, root.join("8/sub")).unwrap();
+    symlink(&disk, root.join("avatars")).unwrap();
+    fs::write(disk.join("pic"), "data").unwrap();
+    fs::write(disk.join("deeper/pic"), "deep").unwrap();
+    fs::write(dir.path().join("outside"), "other").unwrap();
+    symlink(dir.path().join("outside"), disk.join("link")).unwrap();
+    symlink(disk.join("pic"), disk.join("alias")).unwrap();
+    let stored = root.join("7/pic");
+    for path in ["7/pic", stored.to_str().unwrap()] {
+        assert_eq!(
+            media_source(path, &root, 7, |_| false).unwrap(),
+            disk.join("pic").canonicalize().unwrap(),
+            "{path}"
+        );
+    }
+    for path in [
+        "7/link",
+        "7/alias",
+        "7/deeper/pic",
+        "8/sub/pic",
+        "avatars/pic",
+    ] {
+        assert!(media_source(path, &root, 7, |_| true).is_none(), "{path}");
+    }
+}
+
 // Rows the archive holds: (account, chat, stored path), as in media and
 // media_versions.
 struct Owned<'a> {

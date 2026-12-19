@@ -3,8 +3,10 @@
 v10 stores SHA-256 of each viewer cookie in ``viewer_sessions``. A 9.x viewer
 compares the cookie with that column as is, so after a rollback a stored digest
 would work as a cookie. This script deletes every row of ``viewer_sessions``
-and nothing else. Share links (``viewer_tokens``) and the archive stay as they
-are. Users sign in again after the rollback.
+and v10's clean-stop record (``viewer_clean_stop`` in ``metadata``), and
+nothing else. Share links (``viewer_tokens``) and the archive stay as they
+are. Users sign in again after the rollback. A later return to v10 clears the
+stored push subscriptions at its first start.
 
 Run it once, with both containers stopped, in the restored 9.14.2 viewer
 service, so it reads that service's database settings::
@@ -21,7 +23,7 @@ database driver the viewer image already has. It:
   SQLite opens an existing file in read-write mode only (SQLite itself may
   add its usual ``-wal``/``-shm``/``-journal`` files next to it);
 - after the commit, checks on a new connection that ``viewer_sessions`` is
-  empty, that the revision is still ``044`` and that every share link row is
+  empty, that the clean-stop record is gone, that the revision is still ``044`` and that every share link row is
   unchanged;
 - prints fixed messages only: no URL, path, host, token or user name.
 
@@ -40,6 +42,7 @@ from urllib.parse import quote, quote_plus, urlsplit
 
 EXPECTED_REVISION = "044"
 COMMAND = "--revoke-all"
+CLEAN_STOP_KEY = "viewer_clean_stop"
 USAGE = f"usage: python - {COMMAND} < scripts/prepare_viewer_rollback.py"
 
 EXIT_OK = 0
@@ -233,24 +236,31 @@ def _check_revision(revisions: Sequence[str]) -> None:
 
 
 async def revoke_all(engine) -> None:
-    """Delete every viewer session in one transaction, then verify on a new connection."""
+    """Delete every viewer session and the clean-stop record in one transaction, then verify."""
     from sqlalchemy import text
 
     async with engine.begin() as conn:
         revisions, _, links_before = await _read_state(conn)
         _check_revision(revisions)
         await conn.execute(text("DELETE FROM viewer_sessions"))
+        await conn.execute(text("DELETE FROM metadata WHERE key = :key"), {"key": CLEAN_STOP_KEY})
     await verify(engine, links_before)
 
 
 async def verify(engine, links_before: str) -> None:
     """The post-commit check. Raises unless the revocation holds and nothing else moved."""
+    from sqlalchemy import text
+
     async with engine.connect() as conn:
         revisions, sessions, links_after = await _read_state(conn)
+        query = text("SELECT COUNT(*) FROM metadata WHERE key = :key")
+        records = (await conn.execute(query, {"key": CLEAN_STOP_KEY})).scalar_one()
     if list(revisions) != [EXPECTED_REVISION]:
         raise RollbackCheckFailed(f"the revision changed from {EXPECTED_REVISION} during the run")
     if sessions != 0:
         raise RollbackCheckFailed("viewer_sessions is not empty after the commit; is a viewer still running?")
+    if records != 0:
+        raise RollbackCheckFailed("the clean-stop record is still there after the commit; is a viewer still running?")
     if links_after != links_before:
         raise RollbackCheckFailed("share links changed during the run; is a viewer still running?")
 
@@ -276,7 +286,10 @@ async def run(argv: Sequence[str], environ: Mapping[str, str]) -> int:
     finally:
         if engine is not None:
             await engine.dispose()
-    print("prepare_viewer_rollback: every viewer login is revoked; share links and the archive are unchanged.")
+    print(
+        "prepare_viewer_rollback: every viewer login is revoked and the clean-stop record is removed; "
+        "share links and the archive are unchanged."
+    )
     return EXIT_OK
 
 

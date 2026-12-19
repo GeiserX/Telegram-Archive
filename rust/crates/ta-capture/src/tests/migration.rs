@@ -175,6 +175,36 @@ async fn migration_live_pointer_wins_and_inaccessible_target_stays_durable() {
 }
 
 #[tokio::test]
+async fn an_archived_only_selection_still_follows_its_migration() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("a"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let cfg = Config::from_map([
+        ("GROUPS_INCLUDE_CHAT_IDS", "-3"),
+        ("FOLLOW_CHAT_MIGRATIONS", "true"),
+    ])
+    .unwrap();
+    let mut sweep = client(scripted(vec![]), &db, archive.account_id(), &cfg);
+    let mut old = group(3, Some(8));
+    old.archived = true;
+    let hint = old.migrated_to.unwrap();
+    sweep.catalog.insert(-3, old);
+    let report = sweep.run(&archive).await.unwrap();
+    assert_eq!(report.completed, [-3]);
+    assert_eq!(
+        *sweep.source.lookups.lock().unwrap(),
+        [(hint.id, Some(hint))]
+    );
+    assert_eq!(
+        sweep.store.followed(true).await.unwrap(),
+        Ids::from([OTHER])
+    );
+}
+
+#[tokio::test]
 async fn migration_type_and_whitelist_admissions_respect_existing_policy() {
     let temp = tempfile::tempdir().unwrap();
     let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -201,4 +231,28 @@ async fn migration_type_and_whitelist_admissions_respect_existing_policy() {
         assert_eq!(report.completed.contains(&CHAT), selected);
         assert!(sweep.source.lookups.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn one_failed_follow_lookup_does_not_block_the_others() {
+    let wanted = Ids::from([OTHER, CHAT]);
+    let down = Some(PeerId::channel(8).unwrap());
+    let source = Fake {
+        down,
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    let admitted = catalog.admit_followed(&source, &wanted).await.unwrap();
+    assert_eq!(admitted, Ids::from([CHAT]));
+    assert!(!catalog.peers.contains_key(&OTHER));
+    // An account-wide failure still stops the pass.
+    let flood = Fake {
+        down,
+        flood: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Catalog::default().admit_followed(&flood, &wanted).await,
+        Err(CaptureError::Flood { .. })
+    ));
 }

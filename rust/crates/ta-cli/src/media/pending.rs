@@ -2,18 +2,17 @@
 //! The retry queue is the archive itself. No transaction spans an RPC, and
 //! nothing is charged until a lookup is definitive or a transfer has failed.
 use super::{
-    Account, AccountScopedConfig, BTreeMap, Database, Error, Ids, PeerId, Reader, Source, e, rows,
-    t,
+    AccountScopedConfig, BTreeMap, Database, Error, Ids, PeerId, Reader, Source, e, rows, t,
 };
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path, time::Duration};
 use ta_backup::Error as ArchiveError;
-use ta_capture::{Attachment, CaptureError};
+use ta_capture::{Attachment, CaptureError, RefreshPolicy};
 use ta_config::{Config, MediaConfig};
 use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
-use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
+use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -31,6 +30,7 @@ struct Item {
     name: Option<String>,
     path: Option<String>,
     hash: Option<String>,
+    size: Option<i64>,
 }
 
 #[derive(Default)]
@@ -50,6 +50,10 @@ struct Pass<'a> {
     account: i32,
     cfg: &'a Config,
     skip: &'a Ids,
+    // MEDIA_REFRESH_MAX_ATTEMPTS and MEDIA_REFRESH_TIMEOUT_SECONDS. 9.x's
+    // retry pass (telegram_backup.py:3052) reaches the same download loop
+    // as the archive pass (:5416, :5471 -> :4962-4964, refresh at :4901).
+    refresh: &'a RefreshPolicy,
 }
 
 type Fields = (
@@ -66,13 +70,38 @@ type Fields = (
     Option<String>,
     Option<String>,
     Option<String>,
+    // The stored message, when there is one, and its forum topic.
+    Option<i64>,
+    Option<i64>,
 );
 
 fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
     !cfg.should_download_media_type(Some(kind))
-        || (kind == "document"
-            && (mime.is_some() || name.is_some())
-            && !cfg.document_mime_allowed(mime, name))
+        || (kind == "document" && !document_kept(cfg, mime, name))
+}
+
+/// 9.x's SQL mirror of the document filter (`_document_mime_condition`). It is
+/// never stricter than the predicate: a row it keeps stays pending, and the
+/// drain decides from the live message. A MIME type with `;parameters` matches
+/// on its prefix, and a name matches on its ending, so `.pdf` alone is kept.
+fn document_kept(cfg: &MediaConfig, mime: Option<&str>, name: Option<&str>) -> bool {
+    let types = &cfg.download_document_mime_types;
+    if types.is_empty() || (mime.is_none() && name.is_none()) {
+        return true;
+    }
+    // SQLite's LOWER and LIKE fold ASCII letters only, so U+212A KELVIN SIGN
+    // never matches `k` there. Fold the same way on both sides.
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    types.contains(&mime)
+        || types.iter().any(|t| {
+            mime.strip_prefix(t.to_ascii_lowercase().as_str())
+                .is_some_and(|rest| rest.contains(';'))
+        })
+        || cfg
+            .download_document_mime_extensions
+            .iter()
+            .any(|extension| name.ends_with(extension.to_ascii_lowercase().as_str()))
 }
 
 impl Pass<'_> {
@@ -83,11 +112,16 @@ impl Pass<'_> {
         let mut cursor = String::new();
         let cfg = &self.cfg.media;
         loop {
-            let page: Vec<Fields> = rows!(self.db, fetch_all,
-                "SELECT id,chat_id,message_id,type,downloaded,download_attempts,skip_reason,
-                 mime_type,file_name,file_size,telegram_file_id,file_path,content_hash FROM media
-                 WHERE account_id=$1 AND id>$2 AND type IS NOT NULL
-                 AND (downloaded=0 OR skip_reason IN ('oversize','filtered')) ORDER BY id LIMIT 512",
+            let page: Vec<Fields> =
+                rows!(self.db, fetch_all,
+                "SELECT md.id,md.chat_id,md.message_id,md.type,md.downloaded,md.download_attempts,
+                 md.skip_reason,md.mime_type,md.file_name,md.file_size,md.telegram_file_id,
+                 md.file_path,md.content_hash,ms.id,ms.reply_to_top_id FROM media md
+                 LEFT JOIN messages ms ON ms.account_id=md.account_id AND ms.chat_id=md.chat_id
+                 AND ms.id=md.message_id
+                 WHERE md.account_id=$1 AND md.id>$2 AND md.type IS NOT NULL
+                 AND (md.downloaded=0 OR md.skip_reason IN ('oversize','filtered'))
+                 ORDER BY md.id LIMIT 512",
                 self.account, &cursor)?;
             let Some(last) = page.last() else { break };
             cursor.clone_from(&last.0);
@@ -105,6 +139,8 @@ impl Pass<'_> {
                 file,
                 path,
                 hash,
+                stored,
+                topic,
             ) in page
             {
                 if ta_messages::METADATA_ONLY_MEDIA_TYPES.contains(&kind.as_str()) {
@@ -143,6 +179,15 @@ impl Pass<'_> {
                     report.capped += 1;
                     continue;
                 }
+                // A topic SKIP_TOPIC_IDS skips, known from the stored message:
+                // the row must not take a place an eligible row needs.
+                // `process` still checks the live message.
+                if let (Some(chat), Some(_)) = (chat, stored)
+                    && self.cfg.should_skip_topic(chat, topic)
+                {
+                    report.skipped += 1;
+                    continue;
+                }
                 let (Some(chat), Some(message)) = (
                     chat.filter(|&c| c != 0),
                     message
@@ -163,6 +208,7 @@ impl Pass<'_> {
                         name,
                         path,
                         hash,
+                        size,
                     },
                 );
                 if work.len() > LIMIT {
@@ -203,7 +249,7 @@ fn stop(error: &Error) -> bool {
     )
 }
 
-trait Transfer: Source {
+pub(super) trait Transfer: Source {
     async fn save(
         &self,
         file: &Download,
@@ -445,7 +491,7 @@ impl Pass<'_> {
                 for salted in [false, true] {
                     if salted { payload["entities"] = json!(spans); }
                     payload.sort_all_objects();
-                    let hash = format!("{:x}", Sha256::digest(payload.to_string()));
+                    let hash = hex::encode(Sha256::digest(payload.to_string()));
                     let inserted = sqlx::query(
                         "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
                          source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
@@ -461,13 +507,24 @@ impl Pass<'_> {
                         break;
                     }
                 }
-                // A partial rich tree must never erase the archived caption.
-                let caption = if m.rich_message.is_some() && m.message.is_empty() {
-                    text.as_deref()
-                } else {
-                    data["entities"] = entities(m);
-                    data.as_object_mut().unwrap().remove("rich_message");
-                    Some(m.message.as_str())
+                // A partial rich tree must never erase the archived caption. A
+                // complete one is the caption, as 9.14.2's _apply_edit takes it.
+                let rendered;
+                let caption = match &m.rich_message {
+                    Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
+                        let tree = ta_capture::rich_message(tree);
+                        let (whole, spans) = ta_messages::render_rich_message(&tree);
+                        data["entities"] = spans.into();
+                        data["rich_message"] = tree;
+                        rendered = whole;
+                        Some(rendered.as_str())
+                    }
+                    Some(_) if m.message.is_empty() => text.as_deref(),
+                    _ => {
+                        data["entities"] = entities(m);
+                        data.as_object_mut().unwrap().remove("rich_message");
+                        Some(m.message.as_str())
+                    }
                 };
                 sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
                              WHERE account_id=$1 AND chat_id=$2 AND id=$3")
@@ -498,6 +555,7 @@ impl Pass<'_> {
         row.name = None;
         row.path = None;
         row.hash = None;
+        row.size = None;
         Ok(true)
     }
 }
@@ -533,7 +591,8 @@ impl Pass<'_> {
         };
         let mut fresh;
         let mut request = &live.file.download;
-        for attempt in 1..=3 {
+        let tries = self.refresh.max_attempts;
+        for attempt in 1..=tries {
             let save = source.save(request, path, &options);
             let result = if policy.download_timeout_seconds > 0 {
                 let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
@@ -547,17 +606,27 @@ impl Pass<'_> {
             match result {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
                 Err(Error::Size) => continue,
-                Err(Error::RefreshFile) if attempt < 3 => {
-                    let mut reply = tokio::time::timeout(
-                        Duration::from_secs(120),
+                Err(Error::RefreshFile) if attempt < tries => {
+                    // A refresh that misses its deadline, fails on Telegram's
+                    // side or finds no message keeps the current reference,
+                    // and the file is tried again within the same attempts,
+                    // as 9.x does (telegram_backup.py:4913-4918, :5004-5019).
+                    let Ok(reply) = tokio::time::timeout(
+                        self.refresh.timeout,
                         source.lookup(row.chat, &[row.message]),
                     )
                     .await
-                    .map_err(|_| Error::RefreshFile)??;
-                    let m = reply
-                        .remove(&row.message)
-                        .flatten()
-                        .ok_or(Error::RefreshFile)?;
+                    else {
+                        continue;
+                    };
+                    let mut reply = match reply {
+                        Ok(reply) => reply,
+                        Err(e) if ta_capture::refresh_failure_passes(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let Some(m) = reply.remove(&row.message).flatten() else {
+                        continue;
+                    };
                     fresh = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
                     if m.id != row.message
                         || fresh.file.id != live.file.id
@@ -569,8 +638,9 @@ impl Pass<'_> {
                     }
                     request = &fresh.file.download;
                 }
-                // Exhausted retries with the same confirmed attachment are
-                // a transfer failure. A missing or changed refresh above is not.
+                // Exhausted retries are a transfer failure, as in 9.x, also
+                // when no refresh found the message. A changed attachment
+                // above is not.
                 Err(Error::RefreshFile) => return Err(Error::Size),
                 Err(err) => return Err(err),
                 Ok(_) => return Err(Error::Size),
@@ -604,7 +674,11 @@ impl Pass<'_> {
                 .as_deref()
                 .and_then(|p| resolve_stored_media_path(&root, Path::new(p)))
                 && path.parent() == Some(root.join(chat.to_string()).as_path())
-                && broken_shared_link_target(&path, &root.join(SHARED)).is_some()
+                // Keep the original basename even when Telegram now suggests
+                // another one. The publisher checks the actual shared target
+                // and requires a strict prefix before replacing either file.
+                && (broken_shared_link_target(&path, &root.join(SHARED)).is_some()
+                    || path.metadata().is_ok_and(|m| m.is_file() && m.len() < size))
                 && let Some(original) = path.file_name().and_then(|n| n.to_str())
             {
                 name = original.to_owned();
@@ -661,6 +735,31 @@ impl Pass<'_> {
         let published = worker.await.map_err(|_| Error::Stopped)?;
         result?;
         published
+    }
+
+    /// The 320 px still for the viewer, as 9.x's retry pass saves it through
+    /// _process_media (telegram_backup.py:3052 and :5537-5549). Telegram's
+    /// own thumbnail comes first for a video. Best effort: the row is done.
+    async fn still(&self, source: &impl Transfer, live: &Live, path: &Path) {
+        let Ok(root) = std::path::absolute(&self.cfg.media_path) else {
+            return;
+        };
+        let telegram = async {
+            let thumb = live.file.thumb.as_ref()?;
+            let temp = tempfile::tempdir().ok()?;
+            let staged = temp.path().join("thumb");
+            match source
+                .save(thumb, &staged, &DownloadOptions::default())
+                .await
+            {
+                Ok(FileOutcome::Saved { bytes }) if Some(bytes) == thumb.expected_bytes => {}
+                _ => return None,
+            }
+            let bytes = tokio::fs::read(&staged).await.ok()?;
+            (Some(bytes.len() as u64) == thumb.expected_bytes).then_some(bytes)
+        };
+        let cache = self.cfg.thumbnail_cache.as_deref();
+        ta_thumbnails::still::pregenerate(&root, cache, path, telegram).await;
     }
 
     // A concurrent edit may have re-keyed the row during transfer. Only
@@ -764,18 +863,22 @@ impl Pass<'_> {
             return Ok(());
         }
         let refresh = preview && stored.is_some_and(|old| old != file);
+        // Older releases sized and hashed incomplete files. Invalidate the
+        // stale hash together with the size update so an interrupted attempt
+        // cannot leave the next sweep trusting it against the new size.
+        let discard_hash = refresh || row.size != Some(live.size);
         let changed = execute!(self.db,
             "UPDATE media SET type=$5,telegram_file_id=$6,file_name=$7,mime_type=$8,file_size=$9,
              width=$10,height=$11,duration=$12,skip_reason=$13,
              file_path=CASE WHEN $14=1 THEN NULL ELSE file_path END,
-             content_hash=CASE WHEN $14=1 THEN NULL ELSE content_hash END
+             content_hash=CASE WHEN $20=1 THEN NULL ELSE content_hash END
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4 AND downloaded=0
              AND skip_reason IS NULL AND download_attempts=$15 AND telegram_file_id IS NOT DISTINCT FROM $16
              AND file_name IS NOT DISTINCT FROM $17 AND file_path IS NOT DISTINCT FROM $18
-             AND content_hash IS NOT DISTINCT FROM $19",
+             AND content_hash IS NOT DISTINCT FROM $19 AND file_size IS NOT DISTINCT FROM $21",
             self.account, row.chat, message, &row.id, live.file.kind, &file, &live.name, &live.mime, live.size,
             live.width, live.height, live.duration, live.reason, i32::from(refresh), row.attempts,
-            &row.file, &row.name, &row.path, &row.hash).map_err(ArchiveError::from)?;
+            &row.file, &row.name, &row.path, &row.hash, i32::from(discard_hash), row.size).map_err(ArchiveError::from)?;
         if changed == 0 || live.reason.is_some() {
             report.skipped += 1;
             return Ok(());
@@ -783,10 +886,16 @@ impl Pass<'_> {
         row.file = Some(file);
         if refresh {
             row.path = None;
+        }
+        if discard_hash {
             row.hash = None;
         }
         match self.publish(source, scope, row, &live).await {
-            Ok(stored) => report.downloaded += usize::from(self.complete(row, stored).await?),
+            Ok(stored) => {
+                let path = stored.path.clone();
+                report.downloaded += usize::from(self.complete(row, stored).await?);
+                self.still(source, &live, &path).await;
+            }
             Err(err) if stop(&err) => return Err(err.into()),
             Err(Error::RefreshFile) => report.skipped += 1,
             Err(_) => {
@@ -809,9 +918,10 @@ impl Pass<'_> {
                 .push(row);
         }
         if report.capped != 0 {
-            eprintln!(
+            ta_say::err!(
                 "{} media file(s) reached MEDIA_MAX_DOWNLOAD_ATTEMPTS ({}).",
-                report.capped, self.cfg.media.max_media_download_attempts
+                report.capped,
+                self.cfg.media.max_media_download_attempts
             );
         }
         if chats.is_empty() {
@@ -873,34 +983,35 @@ impl Pass<'_> {
 
 pub(super) async fn run(
     db: &Database,
-    client: &Account,
+    reader: &Reader<'_>,
     cfg: &Config,
     index: usize,
     account: i32,
     skip: &Ids,
 ) -> Result<usize, CaptureError> {
-    let reader = Reader::new(client.backup().with_retry(Retry {
-        retries: 3,
-        max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
-        ..Retry::from_env()
-    }));
     let pass = Pass {
         db,
         account,
         cfg,
         skip,
+        refresh: RefreshPolicy::from_env(),
     };
-    let r = pass.drain(&reader, index).await?;
+    let r = pass.drain(reader, index).await?;
     if r.oversize + r.filtered + r.cleared > 0 {
-        eprintln!(
+        ta_say::err!(
             "Media skip reasons changed: {} oversize, {} filtered, {} cleared.",
-            r.oversize, r.filtered, r.cleared
+            r.oversize,
+            r.filtered,
+            r.cleared
         );
     }
     if r.downloaded + r.failed + r.skipped > 0 || r.twins > 0 {
-        eprintln!(
+        ta_say::err!(
             "Pending media retry: {} downloaded, {} skipped, {} failed, {} duplicate row(s) removed.",
-            r.downloaded, r.skipped, r.failed, r.twins
+            r.downloaded,
+            r.skipped,
+            r.failed,
+            r.twins
         );
     }
     Ok(r.downloaded)

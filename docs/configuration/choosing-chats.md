@@ -39,12 +39,15 @@ Every chat falls into one of four types:
 | `groups` | Basic groups and supergroups |
 | `channels` | Broadcast channels |
 
-[CHAT_TYPES] takes a comma-separated list of these four tokens. Any other token stops startup with an error. Bots have no include or exclude lists of their own. They use the `PRIVATE_` lists.
+[CHAT_TYPES] takes a comma-separated list of the four types above, or `none`. An unknown type stops startup. Bots use the `PRIVATE_` include and exclude lists.
 
-If you set [CHAT_TYPES] to an empty value, no type matches. Only chats named in an include list are then captured.
+In 10.0, `config check` and `config migrate` warn that a blank `CHAT_TYPES=` selects no types. Write `CHAT_TYPES=none` to make that choice explicit. A whitelist or an include list can still select chats.
 
-!!! warning "An empty `CHAT_TYPES` under Docker Compose"
-    The stock `docker-compose.yml` passes `CHAT_TYPES` with a fallback to `private,groups,channels`. An empty value in `.env` therefore becomes the default, not "no types". See [Run with Docker](../getting-started/docker.md) for how the compose file handles `.env`.
+The 9.x Compose file substituted the default for a blank value. To keep that selection, write `CHAT_TYPES=private,groups,channels`. Add `,bots` to include all four types.
+
+## Check each account
+
+Run `telegram-archive config check` with the backup settings to see validation errors, warnings and their totals. Then run `telegram-archive config show` and compare the `TG_ACCOUNT_<N>_*` rows with the global settings. Each row shows the value and its source. For ID lists, the count tells you how many entries you supplied. Neither command counts chats after applying [per-account filters](multiple-accounts.md#per-account-filters).
 
 ## Two filter modes
 

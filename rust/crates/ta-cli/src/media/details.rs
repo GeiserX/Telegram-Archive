@@ -110,6 +110,9 @@ struct Pass<'a> {
     account: i32,
     apply: bool,
     root: Option<PathBuf>,
+    // MEDIA_PATH as configured. Rows name a picture below it, as 9.x's
+    // os.path.join(MEDIA_PATH, chat) does; `root` is the resolved folder.
+    media: PathBuf,
     download: bool,
     skip: Ids,
     attempts: usize,
@@ -288,7 +291,8 @@ impl Pass<'_> {
                         self.edit(chat, id, &date, msg).await?;
                     }
                     for item in std::mem::take(&mut work.items) {
-                        self.fill(chat, id, &mut work, &item, msg, source).await?;
+                        self.fill(chat, id, &mut work, &item, msg, refused, source)
+                            .await?;
                         if self.report.flood.is_some() {
                             return Ok(());
                         }
@@ -365,6 +369,7 @@ impl Pass<'_> {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fill(
         &mut self,
         chat: i64,
@@ -372,6 +377,7 @@ impl Pass<'_> {
         work: &mut Work,
         item: &Item,
         msg: Option<&t::Message>,
+        refused: bool,
         source: &impl maps::Maps,
     ) -> HandlerResult {
         let kind = &item.kind;
@@ -392,7 +398,11 @@ impl Pass<'_> {
                 self.report.kinds.entry(kind.clone()).or_default().missing += 1;
             }
         }
-        if item.map && work.data.get(kind).is_some() {
+        // As 9.14.2: a chat Telegram refused is counted, and its maps stay
+        // pending for a run that can read it again. No marker is written.
+        if item.map && refused && work.data.get(kind).is_some() {
+            self.report.not_served += 1;
+        } else if item.map && work.data.get(kind).is_some() {
             let point = msg
                 .and_then(|m| m.media.as_ref())
                 .and_then(payload::geo)
@@ -465,12 +475,17 @@ impl Pass<'_> {
             };
             match maps::fetch(source, root, chat, point).await {
                 Ok(pic) => {
+                    let stored = pic
+                        .path
+                        .file_name()
+                        .map(|name| self.media.join(chat.to_string()).join(name));
+                    let stored = stored.as_deref().and_then(|p| p.to_str());
                     let changed = execute!(self.db,
                         "UPDATE media SET file_name=$6,file_path=$7,file_size=$8,mime_type=$9,width=640,height=480,
                          downloaded=1,download_date=CURRENT_TIMESTAMP,skip_reason=NULL WHERE account_id=$1 AND chat_id=$2
-                         AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND file_path IS NOT DISTINCT FROM $10",
+                         AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($10,'')",
                         self.account, chat, &item.id, &item.kind, &item.name, pic.path.file_name().and_then(|s|s.to_str()),
-                        pic.path.to_str().ok_or_else(||Failure::failed("Invalid map path."))?, pic.size, pic.mime, &item.path)
+                        stored.ok_or_else(||Failure::failed("Invalid map path."))?, pic.size, pic.mime, &item.path)
                         .map_err(database_error)?;
                     self.report.saved += changed as usize;
                     return Ok(changed == 1);
@@ -494,7 +509,7 @@ impl Pass<'_> {
         }
         if self.apply {
             execute!(self.db, "UPDATE media SET skip_reason='map_not_served' WHERE account_id=$1 AND chat_id=$2 AND id=$3
-                AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND file_path IS NOT DISTINCT FROM $6",
+                AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($6,'')",
                 self.account, chat, &item.id, &item.kind, &item.name, &item.path).map_err(database_error)?;
         }
         Ok(false)
@@ -525,13 +540,18 @@ pub(super) async fn run(
         account,
         apply,
         root: root.clone(),
+        media: std::path::absolute(&cfg.media_path)
+            .map_err(|_| Failure::failed("Invalid media path."))?,
         download: cfg.media.download_media,
         skip,
         attempts: 0,
         requested: false,
         report,
     }
-    .scan(chat, &super::Reader::new(source))
+    .scan(
+        chat,
+        &super::Reader::new(source, cfg.whitelist_resolve_dialog_limit),
+    )
     .await?;
     let mut counts = emoji::prepare(db, account, chat, apply)
         .await

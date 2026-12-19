@@ -8,7 +8,7 @@ mod media;
 mod messages;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use db::{Sql, Stamp, Tx, checked, execute, rows, storage_error, transaction};
+use db::{Sql, Tx, checked, execute, now, rows, storage_error, transaction};
 use std::path::Path;
 use ta_db::Database;
 use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, media::Media};
@@ -247,7 +247,28 @@ impl Storage for ImportStore {
                 first_name=COALESCE(excluded.first_name,chats.first_name),
                 title=COALESCE(excluded.title,chats.title),updated_at=excluded.updated_at",
                 checked::<_, i32>(key.account_id)?, key.chat_id, &token, patch.kind,
-                &patch.first_name, &patch.title, Stamp::now());
+                &patch.first_name, &patch.title, now());
+            Ok(())
+        })
+    }
+
+    fn replace_placeholder_title(
+        &mut self,
+        key: ChatKey,
+        placeholder: &str,
+        title: &str,
+    ) -> Result<()> {
+        self.write(async |tx| {
+            execute!(
+                tx,
+                "UPDATE chats SET title=$3,updated_at=$5
+                WHERE account_id=$1 AND id=$2 AND title=$4",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id,
+                title,
+                placeholder,
+                now()
+            );
             Ok(())
         })
     }
@@ -268,7 +289,7 @@ impl Storage for ImportStore {
         self.write(async |tx| {
             execute!(tx, "INSERT INTO users(id,first_name,is_bot,updated_at) VALUES($1,$2,0,$3)
                 ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,updated_at=excluded.updated_at",
-                id, name, Stamp::now());
+                id, name, now());
             Ok(())
         })
     }
@@ -292,11 +313,19 @@ impl Storage for ImportStore {
     }
 
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement).await)
+        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement, None).await)
     }
 
     fn refresh_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row, media::Write::Metadata).await)
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Metadata, Some(&row)).await
+        })
+    }
+
+    fn replace_media(&mut self, key: ChatKey, seen: &Media, row: Media) -> Result<bool> {
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Replacement, Some(seen)).await
+        })
     }
 
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {
@@ -323,7 +352,7 @@ impl Storage for ImportStore {
                 last_sync_date=CASE WHEN excluded.last_message_id>sync_status.last_message_id
                     THEN excluded.last_sync_date ELSE sync_status.last_sync_date END,
                 message_count=excluded.message_count",
-                account, key.chat_id, last_message_id, Stamp::now());
+                account, key.chat_id, last_message_id, now());
             Ok(())
         })
     }

@@ -18,10 +18,10 @@ refuse() {
     exit 2
 }
 
-viewer_refusal="This image runs the backup. Run the viewer and its config commands from the telegram-archive-viewer image."
+viewer_refusal="This image runs the backup. Run the viewer and its config commands from the archive-tg-viewer image."
 
 unsupported_python() {
-    refuse "Unsupported Python command. This image has no Python. Use telegram-archive <command>, or python -m telegram_archive <command>."
+    refuse "Unsupported Python command. This image has no Python. Use archive-tg <command>, or python -m telegram_archive <command>."
 }
 
 no_sign_in() {
@@ -47,7 +47,7 @@ python_script() {
     if [ $# -eq 2 ]; then
         case $2 in
             /app/scripts/healthcheck_backup.py|scripts/healthcheck_backup.py|./scripts/healthcheck_backup.py)
-                echo "Running the legacy health check as telegram-archive check-health. Replace it with telegram-archive check-health." >&2
+                echo "Running the legacy health check as archive-tg check-health. Replace it with archive-tg check-health." >&2
                 exec telegram-archive check-health ;;
             /app/scripts/healthcheck_viewer.py|scripts/healthcheck_viewer.py|./scripts/healthcheck_viewer.py)
                 refuse "$viewer_refusal" ;;
@@ -56,6 +56,7 @@ python_script() {
     unsupported_python
 }
 
+archive=telegram-archive
 case "${1:-}" in
     python|python3)
         if [ "${2:-}" != -m ] || [ $# -lt 3 ]; then python_script "$@"; fi
@@ -82,6 +83,13 @@ case "${1:-}" in
             telegram_archive.scheduler|src.scheduler)
                 [ $# -eq 0 ] || unsupported_python
                 set -- schedule ;;
+            telegram_archive.listener|src.listener|telegram_archive.config|src.config)
+                [ $# -eq 0 ] || unsupported_python
+                # The CLI selects these modules by argv[0]. Keep the argument
+                # list nonempty so startup loads settings instead of taking
+                # the no-argument help path. Neither module parses arguments.
+                archive=/usr/local/libexec/telegram_archive.${module#*.}
+                set -- -- ;;
             telegram_archive.export_backup|src.export_backup)
                 case $(command_word "$@") in
                     ""|-h|--help|export|list-chats|stats) ;;
@@ -89,21 +97,25 @@ case "${1:-}" in
                 esac ;;
             *) unsupported_python ;;
         esac
-        echo "Running the legacy Python command as telegram-archive. Replace it with telegram-archive <command>." >&2 ;;
+        if [ "$archive" = telegram-archive ]; then
+            echo "Running the legacy Python command as archive-tg. Replace it with archive-tg <command>." >&2
+        else
+            echo "Running the legacy Python command as archive-tg." >&2
+        fi ;;
     uvicorn) refuse "$viewer_refusal" ;;
     # alembic upgrade head and telegram-archive migrate both apply every pending
     # migration. The status command does not perform startup migration.
     alembic)
         if [ $# -eq 3 ] && [ "$2" = upgrade ] && [ "$3" = head ]; then
-            echo "Running the legacy Alembic command as telegram-archive migrate. Replace it with telegram-archive migrate." >&2
+            echo "Running the legacy Alembic command as archive-tg migrate. Replace it with archive-tg migrate." >&2
             set -- migrate
         elif [ $# -eq 2 ] && [ "$2" = current ]; then
-            echo "Use telegram-archive migrate --status instead of alembic current." >&2
+            echo "Use archive-tg migrate --status instead of alembic current." >&2
             set -- migrate --status
         else
-            refuse "Unsupported Alembic command. Use telegram-archive migrate to upgrade the database schema."
+            refuse "Unsupported Alembic command. Use archive-tg migrate to upgrade the database schema."
         fi ;;
-    telegram-archive) shift ;;
+    archive-tg|telegram-archive) shift ;;
 esac
 
 # The viewer faces the internet, so it never runs next to the Telegram sessions.
@@ -116,4 +128,4 @@ fi
 # Config commands never migrate, connect or create anything. An exec command
 # runs beside the started container, which has already migrated.
 if [ -z "$exec_alias" ]; then export TA_CONTAINER_MIGRATE=1; fi
-exec telegram-archive "$@"
+exec "$archive" "$@"

@@ -6,18 +6,31 @@ on:
     paths: [README.md, .github/workflows/dockerhub-description.yml]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   update-description:
     runs-on: ubuntu-latest
     strategy:
+      # One missing repository must not stop the other pages from updating.
+      fail-fast: false
       matrix:
+        # The old names receive the same 10.x images until v11, so their pages
+        # keep the same README and say where the images moved.
         include:
-          - repository: drumsergio/telegram-archive
+          - repository: drumsergio/archive-tg
             description: "Self-hosted Telegram backup: messages, media, edits and deletions to SQLite or PostgreSQL"
+          - repository: drumsergio/archive-tg-viewer
+            description: "Web viewer to read and search an Archive-TG backup; it never talks to Telegram"
+          - repository: drumsergio/telegram-archive
+            description: "Old name of drumsergio/archive-tg: same 10.x images until v11, 9.x tags stay here"
           - repository: drumsergio/telegram-archive-viewer
-            description: "Web viewer to read and search a Telegram-Archive backup; it never talks to Telegram"
+            description: "Old name of drumsergio/archive-tg-viewer: same 10.x images until v11, 9.x tags stay here"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:

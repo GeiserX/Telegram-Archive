@@ -8,7 +8,7 @@ With `ALLOW_ANONYMOUS_VIEWER=true` and no other login method set, every visitor 
 
 ## The archive
 
-The saved data: the media folder and session files under the data directory, plus the database, which is a file in that directory on SQLite and a separate PostgreSQL volume otherwise. The backup writes it and the viewer reads it. The product itself is called Telegram Archive. See [Backing up the archive](../operations/backup-and-restore.md#where-everything-lives).
+The saved data: the media folder and session files under the data directory, plus the database, which is a file in that directory on SQLite and a separate PostgreSQL volume otherwise. The backup writes it and the viewer reads it. The product itself is called Archive-TG. See [Backing up the archive](../operations/backup-and-restore.md#where-everything-lives).
 
 ## Archive status
 
@@ -36,7 +36,7 @@ A random 22-character handle the archive gives each chat when it first stores it
 
 ## Data directory
 
-The directory mounted at `/data` in both containers. The stock compose file uses `./data` on the host. It holds the session files, the database and the media, and it must belong to uid 1000. See [Create the data directory](../getting-started/docker.md#3-create-the-data-directory).
+The stock Compose file mounts `./data` at `/data` for backup. Only `./data/backups` is shared with the viewer by default. Keep sessions private and give UID 1000 write access to the mounted directories. See [Create the data directory](../getting-started/docker.md#3-create-the-data-directory).
 
 ## Deletion mode
 
@@ -108,7 +108,7 @@ The normal mode of operation: the `schedule` command, which starts a backup run 
 
 ## Session file
 
-The file under `SESSION_DIR` that holds a Telegram account's login, one per account. Anyone who has it can read and send messages as that account, so keep it private and include it in backups. See [Session files](../getting-started/telegram-login.md#session-files).
+Python keeps a [Telethon file](../getting-started/telegram-login.md#session-files) per account. Rust uses a [private directory](../getting-started/telegram-login.md#rust-login) per account under `SESSION_DIR`. Both grant account access. Keep them private and separate from each other and from the viewer.
 
 ## Share link
 

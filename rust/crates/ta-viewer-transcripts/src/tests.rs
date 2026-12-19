@@ -6,7 +6,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use ta_scope::ChatScope;
 use tokio::sync::broadcast;
@@ -297,17 +297,18 @@ async fn bubble_uses_same_account_done_twins_until_any_own_row_and_reads_history
     assert_eq!(call(&app, "GET", CHAT, user(), 200).await, json!([queued]));
 }
 
-// A same-hash twin owned by another chat, or by no media at all,
-// is never served; a same-chat twin found only in media history still is.
 #[tokio::test]
-async fn twins_from_another_chat_or_without_an_owner_are_not_served() {
+async fn twins_require_a_same_chat_owner_or_an_exact_deleted_message_prefix() {
     let db = archive().await;
     sql(
         &db,
         r#"INSERT INTO media_transcripts
         (account_id,media_id,status,idempotency_key,text,requested_at,created_at) VALUES
         (1,'elsewhere','done','digest','other chat',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-        (1,'vanished','done','digest','no owner',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#,
+        (1,'vanished','done','digest','unknown owner',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'20_7_audio','done','digest','other chat orphan',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'10_70_audio','done','digest','other message',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'1007_audio','done','digest','wrong delimiter',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#,
     )
     .await;
     let app = protected(db.clone(), settings());
@@ -327,6 +328,59 @@ async fn twins_from_another_chat_or_without_an_owner_are_not_served() {
     let rows = call(&app, "GET", CHAT, reader, 200).await;
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["text"], "same chat");
+}
+
+#[tokio::test]
+async fn live_twin_owner_overrides_a_matching_deleted_message_prefix() {
+    let db = archive().await;
+    sql(
+        &db,
+        "INSERT INTO media
+         (account_id,chat_id,message_id,id,type,downloaded,mime_type,content_hash)
+         VALUES (1,20,9,'10_7_audio_v9','voice',1,NULL,'digest');
+         INSERT INTO media_transcripts
+         (account_id,media_id,status,idempotency_key,requested_at,created_at)
+         VALUES (1,'10_7_audio_v9','done','digest',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .await;
+    let media = db::chat_media(&db, 1, 10, "7_video_note", false)
+        .await
+        .unwrap();
+    assert!(db::records(&db, &media, true).await.unwrap().is_empty());
+
+    sql(
+        &db,
+        "DELETE FROM media WHERE account_id=1 AND id='10_7_audio_v9'",
+    )
+    .await;
+    assert_eq!(db::records(&db, &media, true).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleted_audio_twin_lends_only_its_done_transcript_to_the_surviving_voice() {
+    let db = archive().await;
+    sql(
+        &db,
+        r#"INSERT INTO media
+        (account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash) VALUES
+        (1,10,7,'10_7_voice','voice',1,'10/7.ogg','sound'),
+        (1,10,7,'10_7_audio','audio',1,'10/7.ogg','sound');
+        INSERT INTO media_transcripts
+        (account_id,media_id,status,idempotency_key,text,requested_at,created_at) VALUES
+        (1,'10_7_audio','done','sound','said once',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'10_7_audio','failed','sound','failed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'10_7_audio','done','other','different audio',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (2,'10_7_audio','done','sound','other account',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        DELETE FROM media WHERE account_id=1 AND id='10_7_audio';"#,
+    )
+    .await;
+    let app = protected(db, settings());
+    let path = "/api/chats/one/media/7_voice/transcripts";
+    let rows = call(&app, "GET", path, user(), 200).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["text"], "said once");
+    let queued = call(&app, "POST", path, user(), 200).await;
+    assert_eq!(call(&app, "GET", path, user(), 200).await, json!([queued]));
 }
 
 #[tokio::test]
@@ -554,10 +608,11 @@ async fn callback_fills_matching_open_rows_once_and_publishes_only_changes() {
         &db,
         r#"INSERT INTO media_transcripts
         (account_id,media_id,status,idempotency_key,job_id,requested_at,created_at,source) VALUES
-        (1,'shared','queued','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'original'),
+        (1,'shared','queued','digest','job',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'original'),
         (2,'shared','running','digest','job',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL),
         (1,'imported','running','digest','other',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL),
-        (1,'elsewhere','done','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL)"#,
+        (1,'elsewhere','done','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL),
+        (1,'duplicate','queued','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL)"#,
     )
     .await;
     let (tx, mut rx) = broadcast::channel::<TranscriptChange>(8);
@@ -610,8 +665,18 @@ async fn callback_fills_matching_open_rows_once_and_publishes_only_changes() {
         assert!(row["completed_at"].is_string());
     }
     assert_eq!(rows[1]["source"], "original");
-    assert!(rows[1]["job_stored_at"].is_string());
-    assert!(rows[0]["job_stored_at"].is_null());
+    // Same audio, no job yet: a later attempt the delivery must not answer.
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let unbound: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_transcripts WHERE media_id='duplicate'
+         AND status='queued' AND job_id IS NULL AND text IS NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(unbound, 1);
     assert_eq!(
         call(&read, "GET", AUDIO, user(), 200).await[0]["status"],
         "running"
@@ -631,7 +696,7 @@ async fn callback_fills_matching_open_rows_once_and_publishes_only_changes() {
 }
 
 #[tokio::test]
-async fn unassigned_outcomes_cancel_and_fail_without_touching_assigned_jobs() {
+async fn deliveries_without_a_matching_job_leave_open_attempts_alone() {
     let db = archive().await;
     sql(
         &db,
@@ -642,24 +707,60 @@ async fn unassigned_outcomes_cancel_and_fail_without_touching_assigned_jobs() {
     )
     .await;
     let app = callback::routes(db.clone(), true, &secret()).merge(protected(db, settings()));
-    send(
-        &app,
-        signed(
-            r#"{"type":"transcription.cancelled","data":{"metadata":{"content_hash":"digest"}}}"#,
-        ),
-        204,
-    )
-    .await;
+    // A jobless redelivery and another job's outcome for the same audio say
+    // nothing about the open attempt that has no job yet.
+    for body in [
+        r#"{"type":"transcription.cancelled","data":{"metadata":{"content_hash":"digest"}}}"#,
+        r#"{"type":"transcription.failed","data":{"job_id":"","metadata":{"content_hash":"digest"}}}"#,
+        r#"{"type":"transcription.completed","data":{"job_id":"earlier","metadata":{"content_hash":"digest"},"text":"stale"}}"#,
+    ] {
+        send(&app, signed(body), 204).await;
+    }
     let rows = call(&app, "GET", STORAGE, user(), 200).await;
-    assert_eq!(rows[1]["status"], "failed");
-    assert_eq!(rows[1]["error"], "cancelled");
-    assert!(rows[1]["job_stored_at"].is_null());
+    assert_eq!(rows[1]["status"], "queued");
+    assert!(rows[1]["text"].is_null());
+    assert!(rows[1]["job_id"].is_null());
     assert_eq!(rows[0]["status"], "running");
     send(&app,signed(r#"{"type":"transcription.failed","data":{"job_id":"remaining","metadata":{"content_hash":"digest"},"error":{"code":"no_audio"}}}"#),204).await;
     let rows = call(&app, "GET", STORAGE, user(), 200).await;
     assert_eq!(rows[0]["status"], "failed");
     assert_eq!(rows[0]["error"], "no_audio");
     assert!(rows[0]["engine_name"].is_null());
+    assert_eq!(rows[1]["status"], "queued");
+}
+
+// F039: an edit can replace a message's media while its transcript is
+// pending. The completion still signals the chat through the historical copy.
+// F040: if that lookup fails, nothing commits and a redelivery signals.
+#[tokio::test]
+async fn completion_signals_historical_media_and_stays_retryable() {
+    let db = archive().await;
+    sql(
+        &db,
+        "INSERT INTO media_transcripts
+        (account_id,media_id,status,idempotency_key,job_id,requested_at,created_at) VALUES
+        (1,'old-z','running','digest','old-job',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    )
+    .await;
+    let (tx, mut rx) = broadcast::channel::<TranscriptChange>(8);
+    let app = callback::routes(db.clone(), true, &secret()).layer(Extension(tx));
+    let body = r#"{"type":"transcription.completed","data":{"job_id":"old-job",
+        "metadata":{"content_hash":"digest"},"text":"sample"}}"#;
+    sql(&db, "ALTER TABLE media_versions RENAME TO versions_gone").await;
+    send(&app, signed(body), 500).await;
+    assert!(rx.try_recv().is_err());
+    sql(&db, "ALTER TABLE versions_gone RENAME TO media_versions").await;
+    send(&app, signed(body), 204).await;
+    let change = rx.try_recv().unwrap();
+    assert_eq!(
+        (change.account_id, change.chat_id, change.message_id),
+        (1, 10, Some(7))
+    );
+    assert_eq!(
+        (change.media_id.as_str(), change.status.as_str()),
+        ("old-z", "done")
+    );
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]

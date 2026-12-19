@@ -493,6 +493,78 @@ async fn bounded_history_preserves_old_drop_and_return() {
 }
 
 #[tokio::test]
+async fn sender_badge_ignores_display_chat_ids() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Account 2 sent this message but holds only chat 7, outside the display filter.
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,sender_id,date,is_pinned,is_outgoing)
+         VALUES(1,8,1,70,'2024-03-10 05:00:00',0,0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (role, refs, expected) in [
+        ("master", None, json!(2)),
+        ("viewer", Some(r#"["empty","other-room"]"#), json!(2)),
+        ("viewer", Some(r#"["empty"]"#), Value::Null),
+    ] {
+        let app = router(&db).layer(Extension(Principal {
+            username: role.into(),
+            role: role.into(),
+            no_download: false,
+            scope: ChatScope::from_columns([8], None, refs, false),
+        }));
+        let page = get(&app, "empty/messages", 200).await;
+        assert_eq!(page[0]["sender_account_id"], expected, "{role} {refs:?}");
+        get(&app, "other-room/messages", 404).await;
+    }
+}
+
+#[tokio::test]
+async fn sender_badge_uses_account_grants_before_chat_refs() {
+    let db = sqlite().await;
+    for (accounts, refs, expected) in [
+        ("[1,2]", r#"["sample-room"]"#, json!(2)),
+        ("[1]", r#"["sample-room","other-room"]"#, Value::Null),
+    ] {
+        let viewer = router(&db).layer(Extension(Principal {
+            username: "viewer".into(),
+            role: "viewer".into(),
+            no_download: false,
+            scope: ChatScope::from_columns([], Some(accounts), Some(refs), false),
+        }));
+        let page = read(&viewer, "?before_id=3&limit=1").await;
+        assert_eq!(page[0]["sender_account_id"], expected);
+        get(&viewer, "other-room/messages", 404).await;
+    }
+}
+
+#[tokio::test]
+async fn sender_badge_resolves_duplicate_owners_before_masking() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("INSERT INTO accounts(id,telegram_user_id) VALUES(3,70)")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (accounts, expected) in [("[1,2,3]", json!(3)), ("[1,2]", Value::Null)] {
+        let viewer = router(&db).layer(Extension(Principal {
+            username: "viewer".into(),
+            role: "viewer".into(),
+            no_download: false,
+            scope: ChatScope::from_columns([], Some(accounts), None, false),
+        }));
+        let page = read(&viewer, "?before_id=3&limit=1").await;
+        assert_eq!(page[0]["sender_account_id"], expected);
+    }
+}
+
+#[tokio::test]
 async fn direct_ref_and_sender_entitlements_are_independent() {
     let db = sqlite().await;
     let user = Principal {
@@ -999,6 +1071,35 @@ async fn pending_media_notice_ignores_orphan_media_rows() {
             .as_deref(),
         Some("1")
     );
+}
+
+#[tokio::test]
+async fn deleted_audio_twin_must_match_the_served_chat_and_message() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    filter_message(&db, 1, None).await;
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash)
+         VALUES (1,8,1,'8_1_voice','voice',1,'8/1.ogg','sound'),
+                (1,7,1,'8_1_audio_v3','voice',1,'7/1.ogg','sound');
+         INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,type,downloaded)
+         VALUES (1,7,1,'8_1_audio_v4',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'audio',1);
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'8_1_audio_v2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Deleted twin','sound'),
+                (1,'7_1_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other chat','sound'),
+                (1,'8_10_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other message','sound'),
+                (1,'801_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Wrong delimiter','sound'),
+                (1,'8_1_audio_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other owner','sound'),
+                (1,'8_1_audio_v4','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other history','sound');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let page = get(&app(&db, false), "empty/messages", 200).await;
+    assert_eq!(page[0]["media"]["transcript"]["text"], "Deleted twin");
+    assert_eq!(page[0]["media"]["transcripts"].as_array().unwrap().len(), 1);
 }
 
 // F060: identical audio in another chat never lends its transcript.

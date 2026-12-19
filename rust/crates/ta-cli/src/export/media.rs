@@ -156,4 +156,62 @@ mod tests {
         assert_eq!((&poster[..4], &poster[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));
         assert_eq!(fs::read(cached).unwrap(), poster);
     }
+
+    // F003: a missing file of chat -3 comes from the shared old folder `3`
+    // only when a row of chat -3 in the same account names it there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_fallback_needs_a_row_of_the_exported_chat() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("media");
+        fs::create_dir_all(root.join("3")).unwrap();
+        for name in ["1_doc.bin", "2_doc.bin", "3_doc.bin"] {
+            fs::write(root.join("3").join(name), name).unwrap();
+        }
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(
+            "INSERT INTO accounts(id,label) VALUES(2,'second');
+            INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+             (1,-3,'group','group',0),(1,3,'user','private',0),(2,-3,'other','group',0);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
+             (1,-3,1,'2025-01-01',0,0),(1,3,1,'2025-01-01',0,0),(2,-3,1,'2025-01-01',0,0);
+            INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded) VALUES
+             (1,-3,1,'own','document','3/1_doc.bin',1),
+             (1,3,1,'user','document','3/2_doc.bin',1),
+             (2,-3,1,'other','document','3/2_doc.bin',1);
+            INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,downloaded,file_path)
+             VALUES (1,-3,1,'own','2025-01-01','2025-01-01',1,'3/3_doc.bin');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let resolved = tokio::task::spawn_blocking(move || {
+            let mut files = Files {
+                media: ArchiveMedia::new(&root, None, video as Generate),
+                canonical: root.canonicalize().ok(),
+                root: root.clone(),
+                db: None,
+            };
+            let names = ["-3/1_doc.bin", "-3/2_doc.bin", "-3/3_doc.bin"];
+            let detached: Vec<_> = names.iter().map(|n| files.resolve(n, 1, -3)).collect();
+            files.attach(db);
+            let attached: Vec<_> = names.iter().map(|n| files.resolve(n, 1, -3)).collect();
+            (detached, attached, root.canonicalize().unwrap())
+        })
+        .await
+        .unwrap();
+        let (detached, attached, root) = resolved;
+        assert_eq!(detached, [None, None, None]);
+        assert_eq!(
+            attached,
+            [
+                Some(root.join("3/1_doc.bin")),
+                None,
+                Some(root.join("3/3_doc.bin"))
+            ]
+        );
+    }
 }

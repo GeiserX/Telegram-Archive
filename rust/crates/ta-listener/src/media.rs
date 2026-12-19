@@ -2,7 +2,7 @@
 use crate::{Listener, wire::Message};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::Duration};
+use std::path::{Path, PathBuf};
 use ta_backup::{Client, Document};
 use ta_telegram::{Download, tl::enums as e};
 use tokio::fs;
@@ -13,6 +13,8 @@ pub(super) struct Attachment {
     pub name: String,
     pub attrs: Value,
     download: Download,
+    /// Telegram's own thumbnail of a video, animation or round video.
+    thumb: Option<Download>,
     document: Option<Document>,
     youtube: bool,
 }
@@ -41,6 +43,7 @@ impl Attachment {
         };
         let max = i64::MAX as u64;
         let mut original = None;
+        let mut thumb = None;
         let (id, download, payload) = if let Some(e::Photo::Photo(p)) = photo {
             let sizes = p
                 .sizes
@@ -69,6 +72,7 @@ impl Attachment {
                     _=>return None,
                 })
             }).collect::<Vec<_>>();
+            thumb = Download::video_thumb(d);
             (
                 d.id,
                 Download::document(d, max).ok()?,
@@ -103,6 +107,7 @@ impl Attachment {
             name,
             attrs,
             download,
+            thumb: thumb.filter(|_| matches!(kind, "video" | "animation" | "video_note")),
             document,
             youtube: doc.is_some() && url.is_some_and(|u| ta_messages::is_youtube_url(u)),
         })
@@ -126,20 +131,31 @@ impl Attachment {
             return None;
         }
         let expected = self.download.expected_bytes?;
-        if expected == 0 || expected > cfg.get_max_media_size_bytes() as u64 {
+        if expected > cfg.get_max_media_size_bytes() as u64 {
             return None;
         }
         let dir = listener.config.base.media_path.join(chat.to_string());
         fs::create_dir_all(&dir).await.ok()?;
-        if !fs::symlink_metadata(&dir).await.ok()?.is_dir() {
+        // The chat folder may be a link to another disk, as 9.x allows.
+        if !fs::metadata(&dir).await.ok()?.is_dir() {
             return None;
         }
         let path = dir.join(&self.name);
         let transfer = async {
             if fs::symlink_metadata(&path).await.is_ok() {
-                return tokio::task::spawn_blocking(move || inspect(path, expected))
-                    .await
-                    .ok()?;
+                let found = path.clone();
+                let (repair, file) = tokio::task::spawn_blocking(move || {
+                    let repair = short(&found, expected) || dangling(&found);
+                    (repair, inspect(found, expected))
+                })
+                .await
+                .ok()?;
+                // The shared publisher below extends a short file, also one
+                // behind a shared link, or keeps the download beside it. It
+                // restores the target of a dangling link under its name.
+                if !repair {
+                    return file;
+                }
             }
             // Download to a private sibling. The shared publisher checks
             // for concurrent writers and only links complete files.
@@ -147,9 +163,30 @@ impl Attachment {
             let account_id = i64::from(listener.account_id());
             let name = self.name.clone();
             let deduplicate = listener.config.base.deduplicate_media;
-            let temp = tempfile::tempdir_in(&dir).ok()?;
+            // Reuse a shared file with the same bytes that this account
+            // already archived. The publisher asks from a blocking thread.
+            let db = listener.db.clone();
+            let runtime = tokio::runtime::Handle::current();
+            // Stage where the publisher stages (_shared, or the chat folder
+            // without deduplication), so the move below never crosses a
+            // mount when the chat folder is a link to another disk.
+            let staging = if deduplicate {
+                root.join(ta_media::layout::SHARED)
+            } else {
+                dir.clone()
+            };
+            fs::create_dir_all(&staging).await.ok()?;
+            let temp = tempfile::Builder::new()
+                .prefix(".download-")
+                .suffix(".part")
+                .tempdir_in(&staging)
+                .ok()?;
             let stage = temp.path().join("incoming");
-            if let Some(tg) = listener.telegram {
+            // As in 9.x, a file declared as 0 bytes is an empty file.
+            // There is nothing to transfer, so Telegram is not asked.
+            if expected == 0 {
+                fs::write(&stage, b"").await.ok()?;
+            } else if let Some(tg) = listener.telegram {
                 tg.download(&self.download, &stage).await.ok()?;
             } else {
                 let doc = self.document.as_ref()?;
@@ -179,7 +216,14 @@ impl Attachment {
                         std::fs::rename(stage, to)?;
                         Ok(None)
                     },
-                    |_, _| None,
+                    |account, digest| {
+                        runtime
+                            .block_on(ta_media_db::find_media_by_content_hash(
+                                &db, account, digest,
+                            ))
+                            .ok()
+                            .flatten()
+                    },
                 )
                 .ok()?
                 else {
@@ -190,33 +234,122 @@ impl Attachment {
             .await
             .ok()?
         };
-        tokio::time::timeout(
-            Duration::from_secs(cfg.download_timeout_seconds.max(1) as u64),
-            transfer,
+        // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
+        // to the backup only, as in 9.x, whose listener downloads without one.
+        let file = transfer.await?;
+        // The 320 px still for the viewer, as 9.x's listener saves it after a
+        // download (listener.py:1501-1510). Best effort, and the file stays.
+        let telegram = async {
+            match (listener.telegram.as_ref(), &self.thumb, &self.document) {
+                (Some(tg), Some(thumb), _) => tg.read_small(thumb).await,
+                (None, Some(_), Some(doc)) => client.video_thumb(chat, id, doc).await,
+                _ => None,
+            }
+        };
+        ta_thumbnails::still::pregenerate(
+            &listener.config.base.media_path,
+            listener.config.base.thumbnail_cache.as_deref(),
+            Path::new(&file.path),
+            telegram,
         )
-        .await
-        .ok()?
+        .await;
+        Some(file)
     }
 }
 
-fn inspect(path: PathBuf, expected: u64) -> Option<File> {
-    // The backup writer publishes a relative link into the shared store.
-    // Inspect its regular file while preserving the chat path in the DB.
-    let target = if path.symlink_metadata().ok()?.is_symlink() {
-        let shared = path.parent()?.parent()?.join("_shared");
-        if !shared.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-        ta_media::layout::shared_link_target(&path, &shared)?
-    } else {
-        path.clone()
+// The backup writer publishes a relative link into the shared store.
+// Resolve only a valid link to its regular file. A shared entry that is
+// itself a link inside the store, as shared migration keeps them, gives
+// its regular file too.
+fn target(path: &Path) -> Option<PathBuf> {
+    if !path.symlink_metadata().ok()?.is_symlink() {
+        return Some(path.to_owned());
+    }
+    let shared = path.parent()?.parent()?.join("_shared");
+    if !shared.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let entry = ta_media::layout::shared_link_target(path, &shared)?;
+    match entry.canonicalize() {
+        Ok(real) => real
+            .starts_with(shared.canonicalize().ok()?)
+            .then_some(real),
+        // A missing target stays as it is: the download below restores it.
+        Err(_) => Some(entry),
+    }
+}
+
+// A chat link into _shared whose target is gone, as 9.x restores it
+// (message_utils.py:741-743). The target's folders are made, _shared
+// included, so the publisher can restore the target under its own name.
+// A present target is never one.
+fn dangling(path: &Path) -> bool {
+    let Ok(link) = std::fs::read_link(path) else {
+        return false;
     };
+    if !path
+        .metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let Some(chat) = path.parent() else {
+        return false;
+    };
+    let Some(root) = chat.parent() else {
+        return false;
+    };
+    let shared = root.join(ta_media::layout::SHARED);
+    if std::fs::create_dir_all(&shared).is_err() {
+        return false;
+    }
+    let Ok(shared) = shared.canonicalize() else {
+        return false;
+    };
+    let target = chat.join(link);
+    let Some(folder) = target.parent() else {
+        return false;
+    };
+    if folder.canonicalize().is_ok_and(|f| f == shared) {
+        return true;
+    }
+    // Otherwise only a two-digit bucket right under _shared.
+    let bucket = folder.file_name().and_then(|b| b.to_str());
+    bucket.is_some_and(|b| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+        && folder
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p == shared)
+        && std::fs::create_dir_all(folder).is_ok()
+}
+
+fn short(path: &Path, expected: u64) -> bool {
+    target(path)
+        .and_then(|t| t.symlink_metadata().ok())
+        .is_some_and(|meta| meta.is_file() && meta.len() < expected)
+}
+
+fn inspect(path: PathBuf, expected: u64) -> Option<File> {
+    // Inspect the regular file while preserving the chat path in the DB.
+    let target = target(&path)?;
     let meta = target.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() != expected {
         return None;
     }
     let mut hash = Sha256::new();
-    let bytes = std::io::copy(&mut std::fs::File::open(&target).ok()?, &mut hash).ok()?;
+    let mut file = std::fs::File::open(&target).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        hash.update(&buf[..n]);
+        bytes += n as u64;
+    }
     (bytes == expected).then(|| File {
         path: path.to_string_lossy().into_owned(),
         hash: hex::encode(hash.finalize()),

@@ -1,0 +1,1 @@
+- Explain how to keep 9.x Telegram logins, update commands and run additional viewers on 10.0.

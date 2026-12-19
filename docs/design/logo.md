@@ -24,7 +24,7 @@ Each proposal is drawn in two colourways.
 | Blue | `#2AABEE` | `#C5E4F3`, `#7FC1EA` | The docs accent and the old mark |
 | Teal | `#2DD4BF` | `#CCFBF1`, `#5EEAD4` | The accent colour of the iOS app |
 
-`#2AABEE` is Telegram's brand blue. With the plane gone, a reviewer can still read that blue on an app named "TG Archive" as Telegram's look. Teal removes that risk, and the iOS app already uses it for its buttons and links. If we pick teal, the docs accent in `docs/stylesheets/theme.css` and the banner divider change to it as well.
+`#2AABEE` is Telegram's brand blue. With the plane gone, a reviewer can still read that blue on an app named "Archive TG" as Telegram's look. Teal removes that risk, and the iOS app already uses it for its buttons and links. If we pick teal, the docs accent in `docs/stylesheets/theme.css` and the banner divider change to it as well.
 
 ## The proposals
 
@@ -121,7 +121,7 @@ In this repository:
 - A small-size drawing of the mark with a heavier outline, for the favicon
 - `docs/stylesheets/theme.css`, if the accent changes to teal
 
-In TG-Archive-iOS:
+In Archive-TG-iOS:
 
 - `AppIcon.png`, `docs/images/banner.svg` and `docs/images/social-preview.png`
 - The App Store subtitle. The rejection names it too: it holds the name of this project, which contains "Telegram". A subtitle with no brand in it, for example "Read your self-hosted backup", removes that.

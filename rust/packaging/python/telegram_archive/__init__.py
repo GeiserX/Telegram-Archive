@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Telegram Archive: incremental Telegram backups you can browse.
+"""Archive-TG: incremental Telegram backups you can browse.
 
-From 10.0 the backup and the viewer are one native program, ``telegram-archive``.
+From 10.0 the backup and the viewer are one native program, ``archive-tg``.
 This package installs that program and keeps a small Python surface::
 
     import asyncio
@@ -10,7 +10,7 @@ This package installs that program and keeps a small Python surface::
 
     asyncio.run(run_backup())
 
-``run_backup`` runs ``telegram-archive backup`` once, with the same environment
+``run_backup`` runs ``archive-tg backup`` once, with the same environment
 variables as the command line. ``Config`` and ``TelegramBackup`` were retired in
 10.0. Pin ``telegram-archive<10`` to keep them.
 """
@@ -20,7 +20,7 @@ from telegram_archive._retired import UPGRADE_URL, retired
 from telegram_archive._version import __version__
 
 # Where an operator is sent when the session is not authorized.
-LOGIN_DOCS_URL = "https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/"
+LOGIN_DOCS_URL = "https://geiserx.github.io/Archive-TG/getting-started/telegram-login/"
 
 __all__ = ["LOGIN_DOCS_URL", "UPGRADE_URL", "__version__", "run_backup"]
 

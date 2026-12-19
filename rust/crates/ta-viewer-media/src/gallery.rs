@@ -55,7 +55,7 @@ impl Item {
         self,
         chat: i64,
         reference: &str,
-        root: Option<&Path>,
+        root: Option<&files::Root>,
         transcripts: Option<Vec<Value>>,
     ) -> Value {
         let name = format!(
@@ -72,11 +72,11 @@ impl Item {
         .flatten()
         .map(str::trim)
         .find(|s| !s.is_empty());
-        let key = self
-            .kind
-            .as_ref()
-            .filter(|k| !k.is_empty())
-            .map(|k| format!("{}_{k}", self.message_id));
+        let key = format!(
+            "{}_{}",
+            self.message_id,
+            self.kind.as_deref().unwrap_or_default()
+        );
         let mut item = json!({
             "id":key,"message_id":self.message_id,"chat_id":chat,"type":self.kind,
             "file_name":self.file_name,"file_size":self.file_size,"mime_type":self.mime_type,
@@ -90,7 +90,7 @@ impl Item {
             item["transcript"] = json!(views.iter().find(|v| v["status"] == "done"));
             item["transcripts"] = Value::Array(views)
         }
-        if let (Some(root), Some(path), Some(key)) = (root, self.file_path, key)
+        if let (Some(root), Some(path)) = (root, self.file_path)
             && let Some(relative) = files::relative(root, &path)
         {
             let version = self
@@ -160,9 +160,9 @@ pub(super) async fn page(
         };
         // Skip all storage rows sharing the same public key, including imported twins.
         let sql = if forward {
-            "SELECT MAX(id) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND type=$4"
+            "SELECT MAX(id) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND COALESCE(type,'')=$4"
         } else {
-            "SELECT MIN(id) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND type=$4"
+            "SELECT MIN(id) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND COALESCE(type,'')=$4"
         };
         let found = with_pool!(app.db, |pool| sqlx::query_scalar::<_, Option<String>>(sql)
             .bind(chat.account)
@@ -183,16 +183,26 @@ pub(super) async fn page(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let order = if forward {
-        " ORDER BY m.message_id,m.id"
+    let (sort_expr, page_order, outer_order) = if forward {
+        (
+            "MIN(m.id)",
+            " ORDER BY m.message_id,sort_id",
+            " ORDER BY m.message_id,p.sort_id",
+        )
     } else {
-        " ORDER BY m.message_id DESC,m.id DESC"
+        (
+            "MAX(m.id)",
+            " ORDER BY m.message_id DESC,sort_id DESC",
+            " ORDER BY m.message_id DESC,p.sort_id DESC",
+        )
     };
     let mut rows = with_pool!(app.db, |pool| {
         let mut q = sqlx::QueryBuilder::new(
-            "WITH page AS (SELECT m.account_id,m.chat_id,m.id FROM media m WHERE m.downloaded=1 AND m.account_id=",
+            "WITH page AS (SELECT m.account_id,m.chat_id,MIN(m.id) AS id,m.message_id,",
         );
-        q.push_bind(chat.account)
+        q.push(sort_expr)
+            .push(" AS sort_id FROM media m WHERE m.downloaded=1 AND m.account_id=")
+            .push_bind(chat.account)
             .push(" AND m.chat_id=")
             .push_bind(chat.id);
         if !types.is_empty() {
@@ -214,13 +224,18 @@ pub(super) async fn page(
             .push_bind(storage)
             .push(")");
         }
-        q.push(order).push(" LIMIT ").push_bind(limit+1).push(")
+        q.push(" GROUP BY m.account_id,m.chat_id,m.message_id,COALESCE(m.type,'')")
+            .push(page_order)
+            .push(" LIMIT ")
+            .push_bind(limit + 1)
+            .push(")
             SELECT m.id,m.message_id,m.type AS kind,m.file_path,m.file_name,m.file_size,m.mime_type,
                    m.width,m.height,m.duration,s.date,s.sender_name,s.text,s.is_deleted,s.deleted_at,
                    u.first_name,u.last_name,u.username
             FROM page p JOIN media m ON (p.account_id,p.chat_id,p.id)=(m.account_id,m.chat_id,m.id)
             JOIN messages s ON (m.account_id,m.chat_id,m.message_id)=(s.account_id,s.chat_id,s.id)
-            LEFT JOIN users u ON u.id=s.sender_id").push(order);
+            LEFT JOIN users u ON u.id=s.sender_id")
+            .push(outer_order);
         q.build_query_as::<Item>().fetch_all(pool).await
     })?;
     let more = rows.len() > limit as usize;
@@ -230,14 +245,14 @@ pub(super) async fn page(
     } else {
         None
     };
-    let root = app.root.as_deref().filter(|_| !user.no_download);
+    let root = (!user.no_download).then(|| app.resolved_root()).flatten();
     let items: Vec<_> = rows
         .into_iter()
         .map(|row| {
             let transcript = views
                 .as_mut()
                 .map(|map| map.remove(&row.id).unwrap_or_default());
-            row.wire(chat.id, &reference, root, transcript)
+            row.wire(chat.id, &reference, root.as_ref(), transcript)
         })
         .collect();
     Ok(Json(json!({"items":items,"has_more":more})))
@@ -309,8 +324,8 @@ fn turns(segments: Vec<Value>) -> Value {
 
 // The media row under this account and chat is the entitlement. A matching
 // same-account recording is used only when the row has no transcripts of its own,
-// and only when that recording's own media, current or a kept version, belongs to
-// the same chat: equal audio does not carry a grant to another chat's text.
+// and a current or historical owner must belong to this chat. Only a deleted
+// twin with neither owner can fall back to the exact chat_message_ prefix.
 async fn transcripts(app: &App, chat: &Chat, rows: &[Item]) -> Result<HashMap<String, Vec<Value>>> {
     let records = with_pool!(app.db, |pool| {
         let mut q=sqlx::QueryBuilder::new("SELECT m.id AS storage,t.id,t.status,t.error,t.text,t.language,t.source,
@@ -319,7 +334,10 @@ async fn transcripts(app: &App, chat: &Chat, rows: &[Item]) -> Result<HashMap<St
             (t.media_id=m.id OR (t.status='done' AND t.idempotency_key=m.content_hash AND NOT EXISTS
              (SELECT 1 FROM media_transcripts d WHERE d.account_id=m.account_id AND d.media_id=m.id)
              AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id=m.account_id AND o.id=t.media_id AND o.chat_id=m.chat_id)
-              OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=m.account_id AND v.media_id=t.media_id AND v.chat_id=m.chat_id))))
+              OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=m.account_id AND v.media_id=t.media_id AND v.chat_id=m.chat_id)
+              OR (t.media_id LIKE (m.chat_id || '!_' || m.message_id || '!_%') ESCAPE '!'
+               AND NOT EXISTS (SELECT 1 FROM media o WHERE o.account_id=m.account_id AND o.id=t.media_id)
+               AND NOT EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=m.account_id AND v.media_id=t.media_id)))))
             WHERE m.account_id=");
         q.push_bind(chat.account)
             .push(" AND m.chat_id=")

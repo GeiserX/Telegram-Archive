@@ -2,7 +2,7 @@
 //! Synthetic archives only. Exercise the real parser, handlers and writers.
 use crate::Commands;
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use ta_command::Environment;
 use ta_db::Database;
 
@@ -70,15 +70,23 @@ impl Fixture {
     }
 }
 
+/// One entry under the export's top folder, read in process.
 fn read_zip(zip: &Path, entry: &str) -> Vec<u8> {
-    let output = Command::new("unzip")
-        .arg("-p")
-        .arg(zip)
-        .arg(format!("*/{entry}"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{entry}");
-    output.stdout
+    let mut archive = zip::ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        if file
+            .name()
+            .unwrap()
+            .split_once('/')
+            .is_some_and(|(_, rest)| rest == entry)
+        {
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut out).unwrap();
+            return out;
+        }
+    }
+    panic!("{entry}")
 }
 
 async fn exercise(root: &Path, url: &str) {
@@ -286,9 +294,13 @@ async fn exercise(root: &Path, url: &str) {
     assert_eq!(unfiltered["messages"][261]["id"], 260);
 
     fs::create_dir_all(root.join("media/-7")).unwrap();
-    fs::create_dir_all(root.join("thumbs/320/-7")).unwrap();
     fs::write(root.join("media/-7/clip.mp4"), b"fixture-video").unwrap();
-    fs::write(root.join("thumbs/320/-7/clip.mp4.webp"), b"fixture-poster").unwrap();
+    // The viewer scopes a configured cache by the media root it serves.
+    let posters =
+        ta_export::media::thumbnail_cache_dir(&root.join("media"), Some(&root.join("thumbs")))
+            .join("320/-7");
+    fs::create_dir_all(&posters).unwrap();
+    fs::write(posters.join("clip.mp4.webp"), b"fixture-poster").unwrap();
     fs::write(root.join("outside.jpg"), b"private").unwrap();
     let zip = root.join("export.zip");
     let path = zip.to_str().unwrap();
@@ -314,10 +326,7 @@ async fn exercise(root: &Path, url: &str) {
     )
     .await;
     let index = String::from_utf8(read_zip(&zip, "index.html")).unwrap();
-    assert!(index.contains(&format!(
-        "by Telegram-Archive {}.</p>",
-        ta_export::APP_VERSION
-    )));
+    assert!(index.contains(&format!("by Archive-TG {}.</p>", ta_export::APP_VERSION)));
     assert_eq!(read_zip(&zip, "video_files/1_1.mp4"), b"fixture-video");
     assert_eq!(
         read_zip(&zip, "video_files/1_1_thumb.webp"),
@@ -389,7 +398,7 @@ async fn exercise(root: &Path, url: &str) {
 async fn failed_read_preserves_existing_destination() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    let url = format!("sqlite:///{}/test.db", dir.display());
+    let url = ta_db::sqlite_url(&dir.join("test.db")).unwrap();
     let db = Database::connect(&url).await.unwrap();
     db.migrate().await.unwrap();
     let Database::Sqlite(pool) = db else {
@@ -435,7 +444,7 @@ async fn sqlite_commands() {
     let root = tempfile::tempdir().unwrap();
     exercise(
         root.path(),
-        &format!("sqlite:///{}/test.db", root.path().display()),
+        &ta_db::sqlite_url(&root.path().join("test.db")).unwrap(),
     )
     .await;
 }

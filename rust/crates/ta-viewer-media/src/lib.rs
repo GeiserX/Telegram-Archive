@@ -2,7 +2,7 @@
 use axum::{
     Extension, Json, Router,
     extract::{Path as Params, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -26,6 +26,7 @@ macro_rules! with_pool {
     };
 }
 mod files;
+pub use files::{ByteRanges, parse_byte_ranges};
 mod gallery;
 mod images;
 mod open;
@@ -41,27 +42,29 @@ pub struct Options {
 }
 
 pub fn router(db: Database) -> Router {
+    router_with_options(
+        db,
+        options(ta_config::environment::var_os("BACKUP_PATH"), |name| {
+            ta_config::environment::var(name).ok()
+        }),
+    )
+}
+
+/// The viewer's settings, from BACKUP_PATH and a lookup of the others.
+fn options(backup: Option<std::ffi::OsString>, var: impl Fn(&str) -> Option<String>) -> Options {
     let setting = |name| {
-        ta_config::environment::var(name)
-            .ok()
+        var(name)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    router_with_options(
-        db,
-        Options {
-            media_root: PathBuf::from(
-                ta_config::environment::var_os("BACKUP_PATH")
-                    .unwrap_or_else(|| "/data/backups".into()),
-            )
-            .join("media"),
-            thumbnail_cache: setting("THUMBNAIL_CACHE_DIR").map(Into::into),
-            open_file: setting("MEDIA_OPEN_CMD"),
-            open_path: setting("MEDIA_OPEN_PATH_CMD"),
-            transcription_enabled: setting("TRANSCRIPTION_ENABLED")
-                .is_none_or(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes" | "on")),
-        },
-    )
+    Options {
+        media_root: PathBuf::from(backup.unwrap_or_else(|| "/data/backups".into())).join("media"),
+        thumbnail_cache: ta_config::thumbnail_cache(var("THUMBNAIL_CACHE_DIR").as_deref()),
+        open_file: setting("MEDIA_OPEN_CMD"),
+        open_path: setting("MEDIA_OPEN_PATH_CMD"),
+        transcription_enabled: setting("TRANSCRIPTION_ENABLED")
+            .is_none_or(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes" | "on")),
+    }
 }
 
 pub fn router_with_options(db: Database, options: Options) -> Router {
@@ -96,7 +99,6 @@ pub fn router_with_options(db: Database, options: Options) -> Router {
         .with_state(Arc::new(App {
             db,
             options,
-            root,
             thumbs,
             senders: images::Senders::default(),
         }))
@@ -105,7 +107,6 @@ pub fn router_with_options(db: Database, options: Options) -> Router {
 struct App {
     db: Database,
     options: Options,
-    root: Option<PathBuf>,
     thumbs: Arc<thumbnails::Cache>,
     senders: images::Senders,
 }
@@ -169,9 +170,6 @@ struct Media {
 
 fn parse_key(key: &str) -> Option<(i64, &str)> {
     let (id, kind) = key.split_once('_')?;
-    if kind.is_empty() {
-        return None;
-    }
     Some((id.trim().parse().ok()?, kind))
 }
 fn digits(value: &str) -> bool {
@@ -191,12 +189,14 @@ impl App {
             .ok_or_else(|| missing("Chat not found"))?;
         Ok(Chat { account, id, kind })
     }
-    fn root(&self) -> Result<&Path> {
-        self.root
-            .as_deref()
+    fn resolved_root(&self) -> Option<files::Root> {
+        files::Root::new(&self.options.media_root)
+    }
+    fn root(&self) -> Result<files::Root> {
+        self.resolved_root()
             .ok_or_else(|| missing("Media directory not configured"))
     }
-    fn download_root(&self, user: &Principal) -> Result<&Path> {
+    fn download_root(&self, user: &Principal) -> Result<files::Root> {
         let root = self.root()?;
         if user.no_download {
             return Err(forbidden("Downloads disabled for this account"));
@@ -205,7 +205,7 @@ impl App {
     }
     /// Whether a media or media_versions row of `chat` names `relative`
     /// under `root`. A failed read confirms nothing.
-    async fn owns(&self, chat: &Chat, root: &Path, relative: &Path) -> bool {
+    async fn owns(&self, chat: &Chat, root: &files::Root, relative: &Path) -> bool {
         let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
@@ -256,7 +256,7 @@ impl App {
         } else {
             with_pool!(self.db, |pool| sqlx::query_as(
                 "SELECT file_path,file_name FROM media
-                WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND type=$4
+                WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND COALESCE(type,'')=$4
                 ORDER BY downloaded DESC,id LIMIT 1"
             )
             .bind(chat.account)
@@ -276,6 +276,7 @@ async fn media(
     Extension(user): Extension<Principal>,
     Params((reference, key)): Params<(String, String)>,
     Query(args): Query<Args>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -286,8 +287,8 @@ async fn media(
         .unwrap_or(0);
     let root = app.download_root(&user)?;
     let row = app.row(&chat, &key).await?;
-    let path = files::resolve(root, row.path.as_deref(), chat.id, async |path: &Path| {
-        app.owns(&chat, root, path).await
+    let path = files::resolve(&root, row.path.as_deref(), chat.id, async |path: &Path| {
+        app.owns(&chat, &root, path).await
     })
     .await
     .ok_or_else(no_file)?;
@@ -306,6 +307,7 @@ async fn media(
     files::serve(
         &path,
         &headers,
+        method == Method::HEAD,
         mime.unwrap_or("application/octet-stream"),
         disposition,
         files::PRIVATE,

@@ -7,7 +7,8 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - The viewer listens on port 8000. Every path on this page is relative to that address, or to the address of your reverse proxy.
 - Chats are addressed by an opaque `ref`, never by the Telegram chat id. Get refs from `GET /api/chats`.
 - Request bodies are JSON. Send `Content-Type: application/json`.
-- Dates are ISO 8601. A timestamp without an offset is read as UTC.
+- The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
+- Flags are JSON booleans. `edit_hide` can also be `null`. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
 The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. The `/docs` and `/redoc` pages also exist, but they render blank, because the viewer's content security policy allows no scripts from other hosts. The document lists paths and query parameters, but it has no request bodies, no response shapes and no permission rules. Use this page for those.
 
@@ -185,7 +186,7 @@ Each listener row also carries:
 
 | Field | Value |
 |-------|-------|
-| `active_since` | When the listener started, in the backup's local time with no UTC offset. `null` after a clean stop. |
+| `active_since` | When the listener started, in UTC. `null` after a clean stop. |
 | `last_update_at` | When the listener last handled any Telegram update for the account, UTC. Written with the heartbeat, so up to 30 seconds behind, and kept after the listener stops. `null` until the listener has handled one. |
 | `deletions_blocked` | Deletions the [rate limiter](../configuration/listener.md#mass-operation-protection) refused since the listener last started. Starts again at 0 on every start, a watchdog restart included. `null` until a listener of this version has started. |
 | `last_rate_limit_at` | When the rate limiter last tripped for the account, UTC, kept across restarts. `null` if it never has. |
@@ -532,7 +533,7 @@ The ZIP holds one folder, `ChatExport_<chat name>/`, laid out the way Telegram D
 
 | Path | Content |
 |------|---------|
-| `index.html` | The chat, the filters, the export time in UTC, the Telegram Archive version, the media options, the count of files left out by reason, and a link to each page with its first and last day. |
+| `index.html` | The chat, the filters, the export time in UTC, the Archive-TG version, the media options, the count of files left out by reason, and a link to each page with its first and last day. |
 | `messages.html`, `messages2.html`, … | The messages, oldest first. A page ends after 1000 messages or 40 players. |
 | `css/style.css` | The one stylesheet, light or dark from the system setting. |
 | `photos/` | `photo` |

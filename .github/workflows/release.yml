@@ -6,114 +6,93 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  native:
+    uses: ./.github/workflows/native-release.yml
+    with:
+      sha: ${{ github.sha }}
+
+  wheels:
+    uses: ./.github/workflows/wheels.yml
+
   release:
-    name: Create GitHub Release
+    name: Publish the versioned upgrade notes
+    needs: [native, wheels]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-
-      - name: Get version from tag
-        id: version
-        run: echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Extract changelog for this version
-        id: changelog
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          # Extract section for this version from CHANGELOG.md
-          # Look for ## [version] and extract until next ## [
-          if [ -f docs/CHANGELOG.md ]; then
-            NOTES=$(awk "/^## \[${VERSION#v}\]/{found=1; next} /^## \[/{if(found) exit} found{print}" docs/CHANGELOG.md)
-            if [ -n "$NOTES" ]; then
-              echo "Found changelog notes for $VERSION"
-              # Write to file to preserve newlines
-              echo "$NOTES" > /tmp/release_notes.md
-              echo "" >> /tmp/release_notes.md
-              echo "---" >> /tmp/release_notes.md
-              echo "" >> /tmp/release_notes.md
-              echo "📋 **Full changelog:** [docs/CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/docs/CHANGELOG.md)" >> /tmp/release_notes.md
-              echo "has_notes=true" >> $GITHUB_OUTPUT
-            else
-              echo "No changelog notes found for $VERSION"
-              echo "has_notes=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "No CHANGELOG.md found"
-            echo "has_notes=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Create Release with changelog
-        if: steps.changelog.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+          persist-credentials: false
+      - name: Require a matching version and a link to the upgrade steps
+        run: python3 rust/packaging/release_notes.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/notes.md"
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          body_path: /tmp/release_notes.md
+          body_path: ${{ runner.temp }}/notes.md
           draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create Release with auto-generated notes
-        if: steps.changelog.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          prerelease: ${{ contains(github.ref_name, '-rc.') }}
 
   pypi:
     name: Publish to PyPI
+    needs: [release, wheels]
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
-    # Trusted publishing: PyPI trusts this workflow and the "pypi" environment,
-    # so no API token exists anywhere. The OIDC token is the only credential.
+    timeout-minutes: 15
+    # Trusted publishing: PyPI trusts this workflow file and the "pypi"
+    # environment; the OIDC token is the only credential. The environment's
+    # required reviewers are the approval step.
     environment:
       name: pypi
-      url: https://pypi.org/project/telegram-archive/
+      url: https://pypi.org/project/archive-tg/
     permissions:
       contents: read
       id-token: write
+      attestations: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Refuse anything but a stable 10.x+ tag equal to pyproject.toml
+        run: python rust/packaging/wheel.py gate --tag "$GITHUB_REF_NAME"
 
-      # A tag that disagrees with the version files would publish a package
-      # whose version no git tag describes. Refuse before anything is built.
-      - name: Check the tag matches the project version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Require one checked wheel per project and platform
+        run: python rust/packaging/wheel.py check --all-targets dist/*.whl
+
+      - name: Record build provenance for the wheels
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/*.whl
+
+      - name: Separate the projects for Trusted Publishing
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          PACKAGE_VERSION=$(python3 -c 'import re; print(re.search(r"^__version__ = \"([^\"]+)\"", open("telegram_archive/__init__.py").read(), re.M).group(1))')
-          echo "tag=$TAG_VERSION pyproject=$PROJECT_VERSION package=$PACKAGE_VERSION"
-          if [ "$TAG_VERSION" != "$PROJECT_VERSION" ] || [ "$TAG_VERSION" != "$PACKAGE_VERSION" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml ($PROJECT_VERSION) and telegram_archive/__init__.py ($PACKAGE_VERSION)"
-            exit 1
+          mkdir dist/archive-tg dist/telegram-archive
+          mv dist/archive_tg-*.whl dist/archive-tg/
+          if [[ "$GITHUB_REF_NAME" == v10.* ]]; then
+            mv dist/telegram_archive-*.whl dist/telegram-archive/
           fi
 
-      - name: Build the sdist and wheel
-        run: uv build
-
-      - name: Check the package before upload
-        run: |
-          uvx twine@7.0.0 check --strict dist/*
-          python3 .github/scripts/check_dist.py dist
-          .github/scripts/package_smoke.sh dist/*.whl
-
-      - name: Publish to PyPI
+      - name: Publish archive-tg
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/archive-tg
+          skip-existing: true
+
+      - name: Publish telegram-archive
+        if: startsWith(github.ref_name, 'v10.')
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/telegram-archive
+          skip-existing: true

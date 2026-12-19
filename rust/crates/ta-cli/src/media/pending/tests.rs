@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{fixture, message, sql},
+    tests::{document, fixture, message, sql},
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,11 +12,80 @@ fn config(dir: &tempfile::TempDir) -> Config {
 }
 
 fn pass<'a>(db: &'a Database, cfg: &'a Config) -> Pass<'a> {
+    static DEFAULT: std::sync::OnceLock<RefreshPolicy> = std::sync::OnceLock::new();
+    refreshing(
+        db,
+        cfg,
+        DEFAULT.get_or_init(|| RefreshPolicy::from_lookup(|_| None)),
+    )
+}
+
+fn refreshing<'a>(db: &'a Database, cfg: &'a Config, refresh: &'a RefreshPolicy) -> Pass<'a> {
     Pass {
         db,
         account: 1,
         cfg,
         skip: &cfg.accounts[0].filters.skip_media_chat_ids,
+        refresh,
+    }
+}
+
+// 9.x adapter.py _document_mime_condition: a row its SQL keeps is never
+// marked filtered, even where the exact predicate would decline it.
+#[test]
+fn document_filter_marks_only_what_the_9x_sql_declines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "application/pdf"),
+    ])
+    .unwrap();
+    for (mime, name, declined) in [
+        // Kept by the SQL, declined by the predicate.
+        (None, Some(".pdf"), false),
+        (Some("application/pdfx; a=b"), None, false),
+        // Kept by both.
+        (None, None, false),
+        (None, Some("REPORT.PDF"), false),
+        (Some("Application/PDF ; charset=utf-8"), None, false),
+        (Some("text/plain"), Some("notes.pdf"), false),
+        // Declined by both.
+        (Some("text/plain"), None, true),
+        (Some("text/plain"), Some("x.txt"), true),
+        (None, Some("pdf"), true),
+    ] {
+        assert_eq!(
+            filtered(&cfg.media, "document", mime, name),
+            declined,
+            "{mime:?} {name:?}"
+        );
+    }
+    assert!(!filtered(&cfg.media, "photo", Some("text/plain"), None));
+}
+
+// 9.x runs that check in SQLite, whose LOWER and LIKE fold ASCII only. A
+// KELVIN SIGN (U+212A) lowercases to `k` in Unicode but not there.
+#[test]
+fn document_filter_folds_case_like_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "video/x-matroska"),
+    ])
+    .unwrap();
+    assert!(cfg.media.download_document_mime_extensions.contains(".mkv"));
+    for (mime, name, declined) in [
+        (None, Some("FILM.MKV"), false),
+        (None, Some("FILM.M\u{212A}V"), true),
+        (Some("VIDEO/X-MATROSKA"), None, false),
+        (Some("VIDEO/X-MATROS\u{212A}A"), None, true),
+        (Some("VIDEO/X-MATROS\u{212A}A; codecs=x"), None, true),
+    ] {
+        assert_eq!(
+            filtered(&cfg.media, "document", mime, name),
+            declined,
+            "{mime:?} {name:?}"
+        );
     }
 }
 
@@ -101,6 +170,40 @@ impl Transfer for Missing {
     }
 }
 
+/// Rows of a topic SKIP_TOPIC_IDS skips, known from the stored message, do
+/// not take the queue's 1,000 places, so an eligible row still gets one.
+#[tokio::test]
+async fn skipped_topic_rows_leave_room_for_eligible_ones() {
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,reply_to_top_id)
+          VALUES (1,7,2,CURRENT_TIMESTAMP,0,0,5);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        SELECT 7,2,'a'||i,'photo',1,0 FROM n;
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        VALUES (7,1,'z','photo',1,0);",
+    )
+    .await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("SKIP_TOPIC_IDS", "7:5"),
+    ])
+    .unwrap();
+    let mut r = Report::default();
+    let work = pass(&db, &cfg).queue(&mut r).await.unwrap();
+    assert!(work.iter().any(|v| v.id == "z"), "{}", work.len());
+    assert!(work.iter().all(|v| !v.id.starts_with('a')));
+    let (attempts,): (i64,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT sum(download_attempts) FROM media WHERE id LIKE 'a%'"
+    )
+    .unwrap();
+    assert_eq!(attempts, 0);
+}
+
 #[tokio::test]
 async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch_errors_do_not() {
     let (dir, db) = fixture().await;
@@ -129,28 +232,6 @@ async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch
     let untouched: Vec<(i32,i64)> = rows!(&db,fetch_all,
        "SELECT account_id,message_id FROM media WHERE downloaded=0 AND download_attempts=0 ORDER BY account_id,message_id").unwrap();
     assert_eq!(untouched, [(1, 2), (1, 101), (2, 1)]);
-}
-
-fn document(id: i64, size: i64) -> t::Message {
-    let mut m = message(1);
-    let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
-    media.document = Some(
-        t::Document {
-            id,
-            access_hash: 0,
-            file_reference: vec![],
-            date: 1,
-            mime_type: "text/plain".into(),
-            size,
-            thumbs: None,
-            video_thumbs: None,
-            dc_id: 1,
-            attributes: vec![],
-        }
-        .into(),
-    );
-    m.media = Some(media.into());
-    m
 }
 
 enum Action<'a> {
@@ -226,6 +307,53 @@ async fn live_mime_and_size_are_saved_without_spending_attempts_and_relaxation_r
         .await
         .unwrap();
     assert_eq!((r.cleared, r.downloaded), (1, 1));
+}
+
+fn rich(text: &str, part: bool) -> e::RichMessage {
+    t::RichMessage {
+        rtl: false,
+        part,
+        photos: vec![],
+        documents: vec![],
+        blocks: vec![
+            t::PageBlockParagraph {
+                text: t::TextPlain { text: text.into() }.into(),
+            }
+            .into(),
+        ],
+    }
+    .into()
+}
+
+/// As 9.14.2's _apply_edit: a replacement whose rich caption is complete
+/// takes that caption, even with empty wire text. A partial tree still keeps
+/// the archived caption.
+#[tokio::test]
+async fn a_replacement_with_a_complete_rich_caption_takes_it() {
+    for (part, caption) in [(false, "next caption"), (true, "prior")] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        sql(
+            &db,
+            "UPDATE messages SET text='prior',raw_data='{}' WHERE account_id=1 AND chat_id=7;",
+        )
+        .await;
+        let cfg = config(&dir);
+        let mut m = document(42, 3);
+        m.edit_date = Some(120);
+        m.message = String::new();
+        m.rich_message = Some(rich("next caption", part));
+        let p = pass(&db, &cfg);
+        let _ = p.drain(&Fake(m, Action::Stop), 1).await;
+        let (text, raw): (String, String) = rows!(
+            &db,
+            fetch_one,
+            "SELECT text,raw_data FROM messages WHERE account_id=1 AND chat_id=7 AND id=1"
+        )
+        .unwrap();
+        assert_eq!(text, caption, "part={part}");
+        assert_eq!(raw.contains("rich_message"), !part, "part={part}: {raw}");
+    }
 }
 
 #[tokio::test]
@@ -489,4 +617,338 @@ async fn changed_attachment_on_reference_refresh_is_not_published_or_charged() {
     assert_eq!(src.0.load(Ordering::Relaxed), 2);
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!((work[0].file.as_deref(), work[0].attempts), (Some("41"), 0));
+}
+
+// The download link of the same attachment keeps expiring. `stall` makes
+// every refresh after the first lookup hang.
+struct Expiring {
+    saves: AtomicUsize,
+    lookups: AtomicUsize,
+    stall: bool,
+}
+impl Source for Expiring {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        if self.lookups.fetch_add(1, Ordering::Relaxed) > 0 && self.stall {
+            std::future::pending::<()>().await;
+        }
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+impl Transfer for Expiring {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        self.saves.fetch_add(1, Ordering::Relaxed);
+        Err(Error::RefreshFile)
+    }
+}
+
+fn refresh_policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
+    RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
+}
+
+// The retry pass tries a file MEDIA_REFRESH_MAX_ATTEMPTS times, as 9.x's
+// pass does through `_process_media` (telegram_backup.py:3052, :4962-4964).
+// Each attempt but the last fetches the message again first.
+#[tokio::test]
+async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
+    for (value, saves, lookups) in [
+        (None, 3, 3),
+        (Some("5"), 5, 5),
+        (Some("1"), 1, 1),
+        (Some("0"), 0, 1),
+    ] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let refresh = refresh_policy("MEDIA_REFRESH_MAX_ATTEMPTS", value);
+        let p = refreshing(&db, &cfg, &refresh);
+        let source = Expiring {
+            saves: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
+            stall: false,
+        };
+        let report = p.drain(&source, 1).await.unwrap();
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+            report.failed,
+        );
+        assert_eq!(
+            seen,
+            (saves, lookups, 1),
+            "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}"
+        );
+        let work = p.queue(&mut Report::default()).await.unwrap();
+        assert_eq!(work[0].attempts, 1, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
+    }
+}
+
+// A refresh in the retry pass stops at MEDIA_REFRESH_TIMEOUT_SECONDS, as
+// 9.x's `_refresh_message_for_media` does (telegram_backup.py:4898-4902).
+// The file is then tried again with the reference it has (:4913-4915,
+// :5004-5019): 3 attempts and 2 stalled refreshes.
+#[tokio::test]
+async fn a_stalled_refresh_in_the_retry_pass_stops_at_media_refresh_timeout_seconds() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let refresh = refresh_policy("MEDIA_REFRESH_TIMEOUT_SECONDS", Some("30"));
+    let p = refreshing(&db, &cfg, &refresh);
+    let source = Expiring {
+        saves: AtomicUsize::new(0),
+        // The pass has already read the message once.
+        lookups: AtomicUsize::new(1),
+        stall: true,
+    };
+    let row = p.queue(&mut Report::default()).await.unwrap().remove(0);
+    // The scope `drain` builds for the pass.
+    let mut mapping = cfg.clone();
+    mapping.media.download_media = true;
+    mapping.media.max_media_size_mb = 0;
+    mapping.media.download_media_types.clear();
+    mapping.media.download_document_mime_types.clear();
+    let scope = mapping.for_account(1).unwrap();
+    let live = observe(&scope, &cfg.media, &row, &document(41, 3)).unwrap();
+    let path = dir.path().join("file");
+    // Only the transfer runs on the paused clock. The database is not used.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let done = tokio::time::timeout(
+        Duration::from_secs(3600),
+        p.transfer(&source, &scope, &row, &live, &path),
+    )
+    .await;
+    let waited = start.elapsed();
+    assert!(matches!(done, Ok(Err(Error::Size))), "{done:?}");
+    // Tokio rounds each deadline up to its next millisecond tick.
+    assert!(
+        waited >= Duration::from_secs(60) && waited < Duration::from_secs(61),
+        "{waited:?}"
+    );
+    assert_eq!(source.saves.load(Ordering::Relaxed), 3);
+}
+
+// What every refresh after the pass's first lookup returns.
+enum Refresh {
+    Missing,
+    Deleted,
+    Fails(fn() -> Error),
+}
+struct Unrefreshed {
+    refresh: Refresh,
+    saves: AtomicUsize,
+    lookups: AtomicUsize,
+}
+impl Source for Unrefreshed {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        if self.lookups.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Ok([(1, Some(document(41, 3)))].into());
+        }
+        match &self.refresh {
+            Refresh::Missing => Ok(Replies::new()),
+            Refresh::Deleted => Ok([(1, None)].into()),
+            Refresh::Fails(error) => Err(error()),
+        }
+    }
+}
+impl Transfer for Unrefreshed {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        self.saves.fetch_add(1, Ordering::Relaxed);
+        Err(Error::RefreshFile)
+    }
+}
+
+// 9.x's refresh returns None when it finds no message or Telegram fails it
+// (telegram_backup.py:4913-4918), and the file is tried again with the old
+// reference until MEDIA_REFRESH_MAX_ATTEMPTS runs out (:5004-5019). The
+// last failure records the file as not downloaded and spends an attempt.
+#[tokio::test]
+async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
+    let cases: [(&str, Refresh); 5] = [
+        ("missing", Refresh::Missing),
+        ("deleted", Refresh::Deleted),
+        (
+            "rpc",
+            Refresh::Fails(|| Error::Rpc {
+                code: 400,
+                name: "MSG_ID_INVALID".into(),
+                value: None,
+            }),
+        ),
+        ("disconnected", Refresh::Fails(|| Error::Disconnected)),
+        (
+            "flood",
+            Refresh::Fails(|| Error::Flood {
+                seconds: 4000,
+                premium: false,
+            }),
+        ),
+    ];
+    for (name, refresh) in cases {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let p = pass(&db, &cfg);
+        let source = Unrefreshed {
+            refresh,
+            saves: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
+        };
+        let report = p.drain(&source, 1).await.unwrap();
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+            report.failed,
+            report.skipped,
+        );
+        assert_eq!(seen, (3, 3, 1, 0), "{name}");
+        let work = p.queue(&mut Report::default()).await.unwrap();
+        assert_eq!(work[0].attempts, 1, "{name}");
+    }
+}
+
+// Any other refresh failure still ends the transfer at once.
+#[tokio::test]
+async fn a_refresh_that_fails_otherwise_still_stops_the_retry_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let source = Unrefreshed {
+        refresh: Refresh::Fails(|| Error::Invalid("protocol")),
+        saves: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    };
+    let _ = p.drain(&source, 1).await;
+    assert_eq!(source.saves.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
+    use std::{fs, os::unix::fs::symlink};
+    use ta_media_db::{CheckOptions, check_media};
+
+    struct Movie(Vec<u8>);
+    impl Source for Movie {
+        async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+            assert_eq!((chat, ids), (7, &[1][..]));
+            Ok([(1, Some(document(41, self.0.len() as i64)))].into())
+        }
+    }
+    impl Transfer for Movie {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            fs::write(path, &self.0)?;
+            Ok(FileOutcome::Saved {
+                bytes: self.0.len() as u64,
+            })
+        }
+    }
+
+    let mut cut = vec![0; 128 * 1024];
+    cut[..4].copy_from_slice(&131072_u32.to_be_bytes());
+    cut[4..8].copy_from_slice(b"ftyp");
+    let mut full = cut.clone();
+    full.extend_from_slice(b"\0\0\0\x08moov");
+    let movie = Movie(full);
+    for (shared, matches) in [(true, true), (false, true), (true, false)] {
+        let (dir, db) = fixture().await;
+        let cfg = config(&dir);
+        let root = &cfg.media_path;
+        let chat = root.join("7/41_old.mp4");
+        let blob = root.join("_shared/ab/41_old.mp4");
+        let alias = root.join("8/alias.mp4");
+        for folder in ["7", "8", "_shared/ab"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        if !matches {
+            cut[12] = 1;
+        }
+        if shared {
+            fs::write(&blob, &cut).unwrap();
+            for link in [&chat, &alias] {
+                symlink("../_shared/ab/41_old.mp4", link).unwrap();
+            }
+        } else {
+            fs::write(&chat, &cut).unwrap();
+        }
+        sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
+        let hash = hex::encode(Sha256::digest(&cut));
+        execute!(
+            &db,
+            "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
+             file_size=$1,content_hash=$2",
+            cut.len() as i64,
+            &hash
+        )
+        .unwrap();
+        let options = |repair| CheckOptions {
+            repair,
+            chat_id: None,
+        };
+        let first = check_media(&db, root, options(true)).await.unwrap();
+        assert_eq!((first.truncated, first.refetch), (1, 1));
+        let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+        if !matches {
+            assert_eq!(fs::read(&chat).unwrap(), cut);
+            assert_eq!(fs::read(&alias).unwrap(), cut);
+            continue;
+        }
+        assert_eq!(report.downloaded, 1);
+        let state: (i32, i64, String, i32) = rows!(
+            &db,
+            fetch_one,
+            "SELECT downloaded,file_size,content_hash,download_attempts FROM media"
+        )
+        .unwrap();
+        assert_eq!(
+            state,
+            (
+                1,
+                movie.0.len() as i64,
+                hex::encode(Sha256::digest(&movie.0)),
+                0
+            )
+        );
+        assert_eq!(fs::read(&chat).unwrap(), movie.0);
+        if shared {
+            assert!(chat.is_symlink());
+            assert_eq!(fs::read(&alias).unwrap(), movie.0);
+            assert_eq!(fs::read(&blob).unwrap(), movie.0);
+        }
+        let second = check_media(&db, root, options(false)).await.unwrap();
+        assert_eq!((second.exit_code(false), second.present), (0, 1));
+    }
+}
+
+#[tokio::test]
+async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
+    let (dir, db) = fixture().await;
+    let cfg = config(&dir);
+    let hash = hex::encode(Sha256::digest(b"xyz"));
+    execute!(
+        &db,
+        "UPDATE media SET downloaded=0,content_hash=$1 WHERE account_id=1 AND id='v'",
+        &hash
+    )
+    .unwrap();
+    let report = pass(&db, &cfg)
+        .drain(&Fake(document(41, 3), Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!((report.downloaded, report.failed), (0, 1));
 }

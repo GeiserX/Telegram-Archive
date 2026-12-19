@@ -21,16 +21,55 @@ pub(super) fn encode(s: &str) -> String {
     utf8_percent_encode(s, RESERVED).to_string()
 }
 
-pub(super) fn relative(root: &Path, stored: &str) -> Option<PathBuf> {
+/// The media folder. Every read is checked against `real`, its resolved
+/// path. Rows name files below `named`, the folder as configured and made
+/// absolute: 9.x and v10 store os.path.join(MEDIA_PATH, chat, name), and the
+/// media folder may be a link to another disk.
+#[derive(Clone, Debug)]
+pub(super) struct Root {
+    real: PathBuf,
+    named: PathBuf,
+}
+
+impl Root {
+    pub(super) fn new(configured: &Path) -> Option<Self> {
+        let real = configured.canonicalize().ok().filter(|p| p.is_dir())?;
+        let named = std::path::absolute(configured).unwrap_or_else(|_| real.clone());
+        Some(Self { real, named })
+    }
+}
+
+impl std::ops::Deref for Root {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.real
+    }
+}
+
+impl AsRef<Path> for Root {
+    fn as_ref(&self) -> &Path {
+        &self.real
+    }
+}
+
+pub(super) fn relative(root: &Root, stored: &str) -> Option<PathBuf> {
     let normalized = stored.replace('\\', "/");
     let path = if normalized.starts_with('/')
         || matches!(normalized.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
     {
-        let prefix = format!("{}/", root.to_str()?.replace('\\', "/"));
-        let anchor = format!("/{}/", root.file_name()?.to_str()?);
-        normalized
-            .strip_prefix(&prefix)
-            .or_else(|| normalized.rsplit_once(&anchor).map(|(_, tail)| tail))?
+        let roots = [&root.real, &root.named];
+        let below = |base: &PathBuf| {
+            let prefix = format!("{}/", base.to_str()?.replace('\\', "/"));
+            normalized.strip_prefix(&prefix)
+        };
+        let anchored = |base: &PathBuf| {
+            let anchor = format!("/{}/", base.file_name()?.to_str()?);
+            normalized.rsplit_once(&anchor).map(|(_, tail)| tail)
+        };
+        roots
+            .iter()
+            .find_map(|base| below(base))
+            .or_else(|| roots.iter().find_map(|base| anchored(base)))?
     } else {
         &normalized
     };
@@ -45,17 +84,25 @@ pub(super) fn relative(root: &Path, stored: &str) -> Option<PathBuf> {
     Some(path.into())
 }
 
+/// The real file `path` names, if it may be read: inside the real media
+/// folder `root`, or in a chat folder of `root` that is a link to another
+/// disk (`ta_export::media::readable_in`).
 pub(super) async fn contained(root: &Path, path: &Path) -> Option<PathBuf> {
     let resolved = fs::canonicalize(path).await.ok()?;
-    (resolved.starts_with(root) && fs::metadata(&resolved).await.ok()?.is_file())
-        .then_some(resolved)
+    let readable = resolved.starts_with(root) || {
+        let (root, path, real) = (root.to_owned(), path.to_owned(), resolved.clone());
+        tokio::task::spawn_blocking(move || ta_export::media::readable_in(&root, &path, &real))
+            .await
+            .unwrap_or(false)
+    };
+    (readable && fs::metadata(&resolved).await.ok()?.is_file()).then_some(resolved)
 }
 
 /// The file a media row of chat `chat_id` names. A missing path falls back
 /// only to that chat's own legacy folder: file names repeat across chats, so
 /// any other folder could hold a file of a chat the viewer may not see.
 pub(super) async fn resolve(
-    root: &Path,
+    root: &Root,
     stored: Option<&str>,
     chat_id: i64,
     owns: impl AsyncFnOnce(&Path) -> bool,
@@ -73,7 +120,7 @@ pub(super) async fn resolve(
 /// `owns` confirms, from the chat's own media or media_versions rows, that the
 /// chat names that file. The chat's current folder `-X` is its alone.
 pub(super) async fn locate(
-    root: &Path,
+    root: &Root,
     stored: Option<&str>,
     chat_id: i64,
     owns: impl AsyncFnOnce(&Path) -> bool,
@@ -160,20 +207,54 @@ fn validators_match(headers: &HeaderMap, etag: &str, modified: &str) -> bool {
     since.is_some_and(|since| httpdate::parse_http_date(modified).is_ok_and(|mtime| mtime <= since))
 }
 
-enum InvalidRange {
+/// Parsed `Range` header outcome shared by media and static asset handlers.
+pub enum ByteRanges {
+    /// No `Range` header, `HEAD` request, unknown unit, `If-Range` mismatch,
+    /// or excessive range set (>= 100 commas): serve the full 200 response.
+    Ignore,
+    /// One or more merged, satisfiable byte ranges for a 206 response.
+    Partial(Vec<Range<u64>>),
+    /// Syntactically invalid byte range for a 400 response.
     Malformed(&'static str),
+    /// Valid byte ranges, none overlapping `0..len`, for a 416 response.
     Unsatisfiable,
 }
 
-fn ranges(value: &str, len: u64) -> std::result::Result<Vec<Range<u64>>, InvalidRange> {
-    use InvalidRange::*;
-    let (unit, parts) = value
-        .split_once('=')
-        .ok_or(Malformed("Malformed range header."))?;
+/// Evaluate `Range` / `If-Range` according to RFC 9110 §14.2 and Starlette's limits.
+pub fn parse_byte_ranges(
+    headers: &HeaderMap,
+    head: bool,
+    len: u64,
+    etag: &str,
+    modified: &str,
+) -> ByteRanges {
+    // RFC 9110 §14.2: Range applies only to GET, never to HEAD.
+    if head {
+        return ByteRanges::Ignore;
+    }
+    let Some(value) = headers.get(RANGE) else {
+        return ByteRanges::Ignore;
+    };
+    if headers
+        .get(IF_RANGE)
+        .is_some_and(|h| h != etag && h != modified)
+    {
+        return ByteRanges::Ignore;
+    }
+    // Match Starlette's limit: ignore excessive range sets and send a full response.
+    if value.as_bytes().iter().filter(|&&b| b == b',').count() >= 100 {
+        return ByteRanges::Ignore;
+    }
+    let raw = value.to_str().unwrap_or_default();
+    let Some((unit, parts)) = raw.split_once('=') else {
+        return ByteRanges::Malformed("Malformed range header.");
+    };
     if !unit.trim().eq_ignore_ascii_case("bytes") {
-        return Err(Malformed("Only support bytes range"));
+        // RFC 9110 §14.2: ignore Range headers with unknown units.
+        return ByteRanges::Ignore;
     }
     let mut result = Vec::new();
+    let mut saw_any = false;
     for part in parts.split(',') {
         let Some((start, end)) = part.split_once('-') else {
             continue;
@@ -184,24 +265,26 @@ fn ranges(value: &str, len: u64) -> std::result::Result<Vec<Range<u64>>, Invalid
                 .ok()
                 .map(|n| len.saturating_sub(n)..len),
             (start, "") => start.parse::<u64>().ok().map(|n| n..len),
-            (start, end) => start
-                .parse::<u64>()
-                .ok()
-                .zip(end.parse::<u64>().ok())
-                .map(|(a, b)| a..b.saturating_add(1).min(len)),
+            (start, end) => match (start.parse::<u64>().ok(), end.parse::<u64>().ok()) {
+                (Some(a), Some(b)) if a > b => {
+                    return ByteRanges::Malformed("Range header: start must be less than end");
+                }
+                (Some(a), Some(b)) => Some(a..b.saturating_add(1).min(len)),
+                _ => None,
+            },
         };
         if let Some(range) = range {
-            result.push(range);
+            saw_any = true;
+            if range.start < len && !range.is_empty() {
+                result.push(range);
+            }
         }
     }
+    if !saw_any {
+        return ByteRanges::Malformed("Range header: range must be requested");
+    }
     if result.is_empty() {
-        return Err(Malformed("Range header: range must be requested"));
-    }
-    if result.iter().any(|range| range.start >= len) {
-        return Err(Unsatisfiable);
-    }
-    if result.iter().any(Range::is_empty) {
-        return Err(Malformed("Range header: start must be less than end"));
+        return ByteRanges::Unsatisfiable;
     }
     result.sort_unstable_by_key(|range| range.start);
     let mut merged: Vec<Range<u64>> = Vec::new();
@@ -214,7 +297,7 @@ fn ranges(value: &str, len: u64) -> std::result::Result<Vec<Range<u64>>, Invalid
             merged.push(range)
         }
     }
-    Ok(merged)
+    ByteRanges::Partial(merged)
 }
 
 fn stream(
@@ -245,6 +328,7 @@ fn stream(
 pub(super) async fn serve(
     path: &Path,
     headers: &HeaderMap,
+    head: bool,
     mime: &str,
     disposition: Option<String>,
     cache: &str,
@@ -262,71 +346,66 @@ pub(super) async fn serve(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let etag = format!("\"{:x}\"", Md5::digest(format!("{stamp:?}-{len}")));
+    let etag = format!(
+        "\"{}\"",
+        hex::encode(Md5::digest(format!("{stamp:?}-{len}")))
+    );
     let mut response = Response::builder()
         .header(CACHE_CONTROL, cache)
         .header(ETAG, &etag);
-    let request_range = headers.get(RANGE).filter(|value| {
-        // Match Starlette's limit: ignore excessive range sets and send a full response.
-        value.as_bytes().iter().filter(|&&b| b == b',').count() < 100
-            && headers
-                .get(IF_RANGE)
-                .is_none_or(|h| h == &etag || h == &modified)
-    });
-    let mut parts = Vec::new();
-    let mut end = String::new();
-    let mut content_type = mime.to_string();
-    if let Some(value) = request_range {
-        let spans = match ranges(value.to_str().unwrap_or_default(), len) {
-            Err(InvalidRange::Malformed(msg)) => {
-                return Ok((StatusCode::BAD_REQUEST, msg).into_response());
-            }
-            Err(InvalidRange::Unsatisfiable) => {
-                return Ok((
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(CONTENT_RANGE, format!("bytes */{len}"))],
-                    "",
-                )
-                    .into_response());
-            }
-            Ok(spans) => spans,
-        };
-        response = response.status(StatusCode::PARTIAL_CONTENT);
-        if spans.len() == 1 {
-            let span = &spans[0];
-            response = response.header(
-                CONTENT_RANGE,
-                format!("bytes {}-{}/{len}", span.start, span.end - 1),
-            );
-            parts.push((String::new(), span.clone()));
-        } else {
-            let mut random = [0u8; 13];
-            getrandom::fill(&mut random).map_err(|_| {
-                Error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!("Internal server error"),
-                )
-            })?;
-            let boundary = hex::encode(random);
-            content_type = format!("multipart/byteranges; boundary={boundary}");
-            for span in spans {
-                let separator = if parts.is_empty() { "" } else { "\r\n" };
-                let prefix = format!(
-                    "{separator}--{boundary}\r\nContent-Type: {mime}\r\nContent-Range: bytes {}-{}/{len}\r\n\r\n",
-                    span.start,
-                    span.end - 1
-                );
-                parts.push((prefix, span));
-            }
-            end = format!("\r\n--{boundary}--");
-        }
-    } else if validators_match(headers, &etag, &modified) {
+    if validators_match(headers, &etag, &modified) {
         return response
             .status(StatusCode::NOT_MODIFIED)
             .body(Body::empty())
             .map_err(|_| no_file());
-    } else {
-        parts.push((String::new(), 0..len))
+    }
+    let mut parts = Vec::new();
+    let mut end = String::new();
+    let mut content_type = mime.to_string();
+    match parse_byte_ranges(headers, head, len, &etag, &modified) {
+        ByteRanges::Malformed(msg) => {
+            return Ok((StatusCode::BAD_REQUEST, msg).into_response());
+        }
+        ByteRanges::Unsatisfiable => {
+            return Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{len}"))],
+                "",
+            )
+                .into_response());
+        }
+        ByteRanges::Ignore => parts.push((String::new(), 0..len)),
+        ByteRanges::Partial(spans) => {
+            response = response.status(StatusCode::PARTIAL_CONTENT);
+            if spans.len() == 1 {
+                let span = &spans[0];
+                response = response.header(
+                    CONTENT_RANGE,
+                    format!("bytes {}-{}/{len}", span.start, span.end - 1),
+                );
+                parts.push((String::new(), span.clone()));
+            } else {
+                let mut random = [0u8; 13];
+                getrandom::fill(&mut random).map_err(|_| {
+                    Error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!("Internal server error"),
+                    )
+                })?;
+                let boundary = hex::encode(random);
+                content_type = format!("multipart/byteranges; boundary={boundary}");
+                for span in spans {
+                    let separator = if parts.is_empty() { "" } else { "\r\n" };
+                    let prefix = format!(
+                        "{separator}--{boundary}\r\nContent-Type: {mime}\r\nContent-Range: bytes {}-{}/{len}\r\n\r\n",
+                        span.start,
+                        span.end - 1
+                    );
+                    parts.push((prefix, span));
+                }
+                end = format!("\r\n--{boundary}--");
+            }
+        }
     }
     if let Some(value) = disposition {
         response = response.header(CONTENT_DISPOSITION, value)
@@ -367,9 +446,9 @@ mod tests {
     }
 
     /// A canonical archive root holding `files`, each with its own bytes.
-    fn archive(files: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    fn archive(files: &[&str]) -> (tempfile::TempDir, Root) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = Root::new(dir.path()).unwrap();
         for name in files {
             let path = root.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -483,7 +562,10 @@ mod tests {
 
     #[test]
     fn reject_traversal_and_rebase_moved_archives_lexically() {
-        let root = Path::new("/new/media");
+        let root = &Root {
+            real: "/new/media".into(),
+            named: "/new/media".into(),
+        };
         for raw in [
             "../x",
             "/etc/x",

@@ -2,7 +2,7 @@
 //! locks, the JSON priority list, and the untyped binds of the shared update.
 //! The test needs a new, empty database `jobs_test` on the Unix socket
 //! directory in `TA_JOBS_TEST_SOCKET`, owned by the `fixture` role.
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -34,12 +34,13 @@ macro_rules! exec {
     };
 }
 
-fn stamp(at: i64) -> NaiveDateTime {
-    DateTime::from_timestamp(at, 0).unwrap().naive_utc()
+// Archive times are stored as 9.x writes them: six fractional digits on SQLite.
+fn stamp(at: i64) -> ta_db::Stamp {
+    ta_db::Stamp(DateTime::from_timestamp(at, 0).unwrap().naive_utc())
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn identity() -> RequestIdentity {
@@ -83,10 +84,12 @@ async fn seed(
     hash: Option<&str>,
     day: u32,
 ) {
-    let date = NaiveDate::from_ymd_opt(2026, 11, day)
-        .unwrap()
-        .and_hms_opt(9, 30, 0)
-        .unwrap();
+    let date = ta_db::Stamp(
+        NaiveDate::from_ymd_opt(2026, 11, day)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap(),
+    );
     exec!(
         db,
         "INSERT INTO accounts(id) VALUES ($1) ON CONFLICT DO NOTHING",

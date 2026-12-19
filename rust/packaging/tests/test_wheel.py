@@ -53,7 +53,7 @@ def fake_repo(root, version=VERSION):
         textwrap.dedent(
             f"""\
             [project]
-            name = "telegram-archive"
+            name = "archive-tg"
             version = "{version}"
             description = "Synthetic description."
             readme = "README.md"
@@ -79,9 +79,9 @@ def fake_program(path, version=VERSION):
             f"""\
             #!/bin/sh
             case "$1" in
-              --version) echo "telegram-archive {version}"; exit 0 ;;
-              --help) echo "Usage: telegram-archive [COMMAND]"; exit 0 ;;
-              viewer) echo "Usage: telegram-archive viewer [config <check|show|migrate|docs>]"; exit 0 ;;
+              --version) echo "Archive-TG {version}"; exit 0 ;;
+              --help) echo "usage: archive-tg [COMMAND] - Archive-TG"; exit 0 ;;
+              viewer) echo "Usage: archive-tg viewer [config <check|show|migrate|docs>]"; exit 0 ;;
             esac
             printf '%s\\n' "$@" > "$TA_SYNTH_LOG"
             printf 'web=%s\\nmark=%s\\n' "${{VIEWER_WEB_DIR-}}" "${{SYNTH_MARK-}}" >> "$TA_SYNTH_LOG"
@@ -206,7 +206,7 @@ class BuildAndCheck(Fixture):
         for target, (tag, kind, _, _) in W.TARGETS.items():
             with self.subTest(target=target):
                 wheel = self.build(target, out=target)
-                self.assertEqual(wheel.name, f"telegram_archive-{VERSION}-py3-none-{tag}.whl")
+                self.assertEqual(wheel.name, f"archive_tg-{VERSION}-py3-none-{tag}.whl")
                 self.assertEqual(W.check(wheel, self.repo, unchecked=True), target)
                 exe = "telegram-archive.exe" if kind == "pe" else "telegram-archive"
                 with zipfile.ZipFile(wheel) as z:
@@ -218,11 +218,23 @@ class BuildAndCheck(Fixture):
         with self.assertRaisesRegex(W.PackagingError, "differs from the release source"):
             W.check(wheel, self.repo, unchecked=True)
 
+    def test_both_projects_ship_the_same_program_and_assets(self):
+        self.assertEqual(W.distributions("10.8.1"), ("archive-tg", "telegram-archive"))
+        self.assertEqual(W.distributions("11.0.0"), ("archive-tg",))
+        for target in W.TARGETS:
+            with self.subTest(target=target):
+                wheels = [self.build(target, name=name) for name in W.distributions(VERSION)]
+                W.check_set(wheels, self.repo, unchecked=True)
+                with zipfile.ZipFile(wheels[0]) as new, zipfile.ZipFile(wheels[1]) as old:
+                    for path in new.namelist():
+                        if path.startswith("telegram_archive/"):
+                            self.assertEqual(new.read(path), old.read(path))
+
     def test_contents(self):
         wheel = self.build()
         with zipfile.ZipFile(wheel) as z:
             names = z.namelist()
-            info = f"telegram_archive-{VERSION}.dist-info"
+            info = f"archive_tg-{VERSION}.dist-info"
             self.assertEqual(names[-1], f"{info}/RECORD")
             self.assertIn("telegram_archive/web/templates/index.html", names)
             self.assertIn("telegram_archive/web/static/i18n/en.json", names)
@@ -236,6 +248,15 @@ class BuildAndCheck(Fixture):
             self.assertIn("Requires-Python: >=3.10\n", meta)
             self.assertIn("License-Expression: GPL-3.0-or-later\n", meta)
             self.assertNotIn("Requires-Dist", meta)
+            self.assertIn("Name: archive-tg\n", meta)
+            self.assertEqual(
+                z.read(f"{info}/entry_points.txt").decode().splitlines(),
+                [
+                    "[console_scripts]",
+                    "archive-tg = telegram_archive._binary:main",
+                    "telegram-archive = telegram_archive._binary:main",
+                ],
+            )
             self.assertNotIn("Python :: 3.14", meta)
             self.assertIn("Root-Is-Purelib: false", z.read(f"{info}/WHEEL").decode())
             mode = z.getinfo("telegram_archive/_bin/telegram-archive").external_attr >> 16
@@ -281,10 +302,12 @@ class BuildAndCheck(Fixture):
 
     def test_all_targets_flag(self):
         wheel = self.build("x86_64-unknown-linux-musl")
-        self.assertEqual(W.main(["check", str(wheel), "--repo-root", str(self.repo), "--unchecked-binary"]), 0)
-        self.assertEqual(
-            W.main(["check", str(wheel), "--repo-root", str(self.repo), "--unchecked-binary", "--all-targets"]), 1
-        )
+        other = self.build("x86_64-unknown-linux-musl", name="telegram-archive")
+        with self.assertRaises(W.PackagingError):
+            W.check_set([wheel], self.repo, unchecked=True)
+        args = ["check", str(wheel), str(other), "--repo-root", str(self.repo), "--unchecked-binary"]
+        self.assertEqual(W.main(args), 0)
+        self.assertEqual(W.main([*args, "--all-targets"]), 1)
 
 
 @unittest.skipUnless(os.name == "posix" and host_target(), "the synthetic program is a POSIX shell script")
@@ -300,7 +323,7 @@ class Installed(Fixture):
 
     def test_smoke_passes_and_fails_on_a_wrong_version(self):
         W.smoke(self.wheel, self.repo)
-        with self.assertRaisesRegex(W.PackagingError, "expected 'telegram-archive 10.0.1'"):
+        with self.assertRaisesRegex(W.PackagingError, "expected 'Archive-TG 10.0.1'"):
             W.smoke(self.wheel, fake_repo(self.tmp / "newer", "10.0.1"))
 
     def run_backup(self, body, **env):

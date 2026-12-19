@@ -578,11 +578,24 @@ fn session_names_never_put_the_store_on_the_lock_file() {
             "{bad}: {error}"
         );
     }
+    // The v10 import queue lock beside it is reserved the same way.
+    let queue = ".tg-archive.import.lock";
+    for bad in [
+        queue,
+        ".tg-archive.import.lock.session",
+        ".TG-Archive.Import.LOCK",
+    ] {
+        let error = Config::from_map([("SESSION_NAME", bad)]).unwrap_err();
+        assert!(error.to_string().contains(queue), "{bad}: {error}");
+    }
     // Names that only contain the lock name keep working.
     for good in [
         ".tg-archive.lock.bak",
         "tg-archive.lock",
         ".tg-archive.locks",
+        ".tg-archive.import",
+        // Only the two lock names are reserved.
+        ".telegram-archive.lock",
     ] {
         assert!(Config::from_map([("SESSION_NAME", good)]).is_ok(), "{good}");
     }

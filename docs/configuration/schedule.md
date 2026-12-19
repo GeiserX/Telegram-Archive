@@ -15,12 +15,22 @@ The `schedule` command opens one shared Telegram connection per account and keep
 
 ### The backup command
 
-The `backup` command runs one backup over every account and exits. It fails only when every account failed. It runs no gap-fill, starts no listener and writes no heartbeat.
+The `backup` command runs one backup over every account and exits. It runs no gap-fill, starts no listener and writes no heartbeat. For multi-account backups, Python reports failure if all accounts fail. Rust reports a failure if any account cannot resume or its backup fails. Check each account’s result.
 
 !!! warning "Stop the scheduler before a one-shot backup"
     Stop the `schedule` process first and start it again afterwards. See [One client per session](../getting-started/telegram-login.md#one-client-per-session).
 
-=== "Docker"
+=== "Rust images"
+
+    With the [Rust services](../getting-started/docker.md#rust-services), stop the scheduler first. Review the backup result before restarting it.
+
+    ```bash
+    docker compose stop telegram-backup
+    docker compose run --rm telegram-backup backup
+    docker compose start telegram-backup
+    ```
+
+=== "Python images"
 
     ```bash
     docker compose stop telegram-backup
@@ -81,6 +91,19 @@ A run that starts late, for example after the machine was asleep, still runs if 
 
 Accounts are backed up one after another, in configuration order. With several accounts, one run takes as long as all the accounts' runs added together. See [Multiple accounts](multiple-accounts.md).
 
+## Settings that can delete data
+
+Check these settings before you start the backup. At `LOG_LEVEL=INFO`, `DEBUG` or `NOTSET`, the startup summary lists each enabled `*_DELETE_EXISTING` switch on a separate line. A standalone `backup` omits `DELETION_MODE`. Only `schedule` and `listener` show it, and only when both `ENABLE_LISTENER` and `LISTEN_DELETIONS` are on.
+
+| Setting | What it can remove |
+| --- | --- |
+| `DELETION_MODE=hard` | Messages that Telegram reports as deleted, including their history and media. Use `soft` to keep and mark them. |
+| `EXCLUDE_DELETE_EXISTING=true` | Archived data for [excluded chats](choosing-chats.md). |
+| `SKIP_MEDIA_DELETE_EXISTING=true` | Previously downloaded media for chats in `SKIP_MEDIA_CHAT_IDS`. |
+| `YOUTUBE_VIDEOS_DELETE_EXISTING=true` | Saved YouTube previews when `DOWNLOAD_YOUTUBE_VIDEOS=false`. |
+
+To keep existing data, use `DELETION_MODE=soft` and set all three `*_DELETE_EXISTING` switches to `false`. Each switch works independently of `DELETION_MODE`.
+
 ## What one run does
 
 For each account, in order:
@@ -116,7 +139,7 @@ The last backup time is taken at the start of the run. The archive stores one va
 
 Each chat has a stored position per account: the id of the newest message already archived. A run fetches only messages with a higher id. A chat with no position starts from its first message, so the first run fetches the whole history. The position never moves back.
 
-Messages are written in batches of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) messages, 100 by default. The position is saved every [`CHECKPOINT_INTERVAL`](../reference/environment-variables.md#checkpoint_interval) batches. The default is 1, which is also the minimum. It is saved once more at the end of each chat. After a crash, only the messages since the last saved position are fetched again.
+The backup writes messages in batches of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) (100 by default). `CHECKPOINT_INTERVAL` sets how many batches it writes before saving the position. The default is one batch. The backup also saves any remaining progress when it finishes the chat. After a crash it fetches messages since the last saved position again.
 
 A message that fails to process holds the position just before it. The rest of the chat is still stored, and the failed message is tried again on the next run. Once the same message has failed on 2 separate runs, the position moves past it. The backup records its id in the metadata.
 

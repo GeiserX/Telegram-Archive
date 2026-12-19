@@ -176,7 +176,6 @@ fn message() -> Vec<Field> {
                 "is_outgoing",
                 "is_pinned",
                 "is_deleted",
-                "edit_hide",
                 "text_may_be_truncated",
             ],
         ),

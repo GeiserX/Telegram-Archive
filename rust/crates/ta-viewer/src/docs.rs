@@ -15,6 +15,42 @@ pub fn routes() -> Router<Shared> {
             get(|| async { Html(REDIRECT) }).fallback(get_head_only),
         )
         .route(
+            "/docs/assets/swagger-ui.css",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../api/vendor/swagger-ui.css"),
+                )
+            })
+            .fallback(get_head_only),
+        )
+        .route(
+            "/docs/assets/swagger-ui-bundle.js",
+            get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/javascript; charset=utf-8",
+                    )],
+                    include_str!("../api/vendor/swagger-ui-bundle.js"),
+                )
+            })
+            .fallback(get_head_only),
+        )
+        .route(
+            "/docs/assets/redoc.standalone.js",
+            get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/javascript; charset=utf-8",
+                    )],
+                    include_str!("../api/vendor/redoc.standalone.js"),
+                )
+            })
+            .fallback(get_head_only),
+        )
+        .route(
             "/redoc",
             get(|| async { Html(REDOC) }).fallback(get_head_only),
         )
@@ -36,16 +72,13 @@ const REDOC: &str = concat!(
     <!DOCTYPE html>
     <html>
     <head>
-    <title>Telegram Archive - ReDoc</title>
+    <title>Archive-TG - ReDoc</title>
     <!-- needed for adaptive design -->
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1">
 "#,
     "    \n",
-    r#"    <link href="https://fonts.googleapis.com/css?family=Montserrat:300,400,700|Roboto:300,400,700" rel="stylesheet">
-"#,
-    "    \n",
-    r#"    <link rel="shortcut icon" href="https://fastapi.tiangolo.com/img/favicon.png">
+    r#"    <link rel="shortcut icon" href="/static/favicon.ico">
     <!--
     ReDoc doesn't change outer page styles
     -->
@@ -61,7 +94,7 @@ const REDOC: &str = concat!(
         ReDoc requires Javascript to function. Please enable it to browse the documentation.
     </noscript>
     <redoc spec-url="/openapi.json"></redoc>
-    <script src="https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js"> </script>
+    <script src="/docs/assets/redoc.standalone.js"></script>
     </body>
     </html>
 "#,

@@ -1,8 +1,13 @@
 # Binary wheels
 
-From 10.0, `pip install telegram-archive` installs the native `telegram-archive`
-program. The viewer is part of it, as `telegram-archive viewer`. These files
-build that wheel. The Python project at the repository root is used for comparison and rollback tests.
+Install `archive-tg` in a fresh environment. The native wheel provides
+`archive-tg`, `telegram-archive` and `python -m telegram_archive`. Both
+commands invoke `telegram_archive._binary:main`. The Python project at
+the repository root is for comparison and rollback tests.
+
+Every 10.x release also ships the full wheel as `telegram-archive`. Upgrade
+9.x under that name or uninstall it first. Installing both projects together
+leaves two pip records for the same files, so the launcher refuses to start.
 
 ## What the wheel holds
 
@@ -11,14 +16,14 @@ build that wheel. The Python project at the repository root is used for comparis
 | `telegram_archive/_bin/telegram-archive[.exe]` | The program, built for one platform. Static on Linux. |
 | `telegram_archive/web/templates/`, `web/static/` | The viewer page and assets, copied from `telegram_archive/web/`. |
 | `telegram_archive/__init__.py` | `__version__`, `run_backup()`, `LOGIN_DOCS_URL`, `UPGRADE_URL`. |
-| `telegram_archive/_binary.py` | The `telegram-archive` console script and `python -m telegram_archive`. |
+| `telegram_archive/_binary.py` | Both console scripts and `python -m telegram_archive`. |
 | `config.py`, `telegram_backup.py`, `web/main.py` | Raise `ImportError` with the upgrade link. |
 
 The console script replaces itself with the program on POSIX, so signals and
 exit codes are the program's own. The native executable resolves the packaged assets relative to its location unless `VIEWER_WEB_DIR` selects another directory. The wheel has no Python dependencies and needs Python 3.10 or newer.
 
 `run_backup(config=None, *, env_file=None)` is a coroutine. It runs
-`telegram-archive [--env-file F] backup` once. `config` is an optional mapping
+`archive-tg [--env-file F] backup` once. `config` is an optional mapping
 of environment variables. A non-zero exit raises `RuntimeError`. Passing a
 Telegram client or `account_id` raises `TypeError`.
 
@@ -26,11 +31,11 @@ Telegram client or `account_id` raises `TypeError`.
 
 There is one source for the version: `[project].version` in the root
 `pyproject.toml`. `ta-export/build.rs` compiles it into
-`telegram-archive --version`, and `wheel.py` reads it for the file name, the
+`archive-tg --version`, and `wheel.py` reads it for the file name, the
 metadata and `__version__`. The checks below make sure all of these agree:
 
 - `build` refuses a program that does not contain the version. This catches stale builds.
-- `smoke` installs the wheel and compares `telegram-archive --version` and
+- `smoke` installs the wheel and compares both commands with `--version` and
   `python -m telegram_archive --version` with the version.
 - `gate` accepts only a `vX.Y.Z` tag that equals `pyproject.toml`, is stable
   and is 10.0.0 or later.
@@ -55,7 +60,8 @@ minimum version is newer than its tag.
 python rust/packaging/wheel.py build --target aarch64-apple-darwin \
     --binary rust/target/aarch64-apple-darwin/release/telegram-archive --out dist
 python rust/packaging/wheel.py check dist/*.whl
-python rust/packaging/wheel.py smoke dist/*.whl --real
+python rust/packaging/test_publish.py dist/*.whl
+for wheel in dist/*.whl; do python rust/packaging/wheel.py smoke "$wheel" --real; done
 python -m unittest discover -s rust/packaging/tests -v
 ```
 
@@ -65,3 +71,9 @@ Two builds from the same inputs give byte-identical wheels.
 
 `.github/workflows/wheels.yml` runs these steps on a native runner for each
 target. It uploads the wheels as run artifacts and publishes nothing.
+
+On each platform, `test_publish.py` compares the contents of the two 10.x
+wheels. The Linux upgrade job installs the published 9.14.2 package in a fresh
+environment, then checks the in-place upgrade and the mixed-install recovery.
+The stable release workflow requires those jobs before publishing both projects
+through Trusted Publishing. From v11 only `archive-tg` receives new wheels.

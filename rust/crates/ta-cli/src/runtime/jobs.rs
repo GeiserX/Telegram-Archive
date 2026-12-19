@@ -49,11 +49,11 @@ pub(super) fn viewer(cfg: &Config, env: &Environment) -> JobResult<RealtimeConfi
     // Mirror the viewer's SQLite secret location, including --data-dir and
     // dotenv overrides from this invocation, without rereading process state.
     let config = RealtimeConfig {
-        database_url: env
-            .get("DATABASE_URL")
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("sqlite:///{}", cfg.database_path.display())),
+        database_url: match env.get("DATABASE_URL").filter(|url| !url.is_empty()) {
+            Some(url) => url.to_owned(),
+            // The viewer keys its push secret on this exact form.
+            None => format!("sqlite:///{}", cfg.database_path.display()),
+        },
         viewer_host: env.get("VIEWER_HOST").unwrap_or("localhost").into(),
         viewer_port: env
             .get("VIEWER_PORT")
@@ -79,7 +79,7 @@ impl Drain {
         let runner = match notifier(db, cfg, env) {
             Ok(sender) => runner.with_notifier(Arc::new(sender)),
             Err(_) => {
-                eprintln!("Transcript notifications unavailable. Check viewer push settings.");
+                ta_say::err!("Transcript notifications unavailable. Check viewer push settings.");
                 runner
             }
         };
@@ -146,6 +146,27 @@ mod tests {
         matchers::{header, method, path},
     };
 
+    /// The viewer names its SQLite file without escaping it, and the secret
+    /// resolver does not decode the URL. `%`, `?` and `#` in BACKUP_PATH must
+    /// still lead both sides to the same `.push-secret`.
+    #[cfg(unix)]
+    #[test]
+    fn push_secret_dir_matches_the_viewer_for_an_unusual_backup_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("archive%fixture");
+        fs::create_dir(&backup).unwrap();
+        let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
+        let cfg = Config::from_map(env.values()).unwrap();
+        let ours = viewer(&cfg, &env).unwrap().database_url;
+        let theirs = format!("sqlite:///{}", cfg.database_path.display());
+        let token = ta_notify::realtime::resolve_internal_push_secret(&ours, None);
+        assert!(token.is_some());
+        assert_eq!(
+            token,
+            ta_notify::realtime::resolve_internal_push_secret(&theirs, None)
+        );
+    }
+
     // The worker deliberately skips ticks during any other process-local drain.
     static SERIAL: Mutex<()> = Mutex::const_new(());
     const ACCOUNT: Account = Account { index: 1, id: 7 };
@@ -173,7 +194,7 @@ mod tests {
                 ("INTERNAL_PUSH_SECRET", "synthetic-push".into()),
             ]);
             let cfg = Config::from_map(env.values()).unwrap();
-            let db = Database::connect(&format!("sqlite:///{}", cfg.database_path.display()))
+            let db = Database::connect(&ta_db::sqlite_url(&cfg.database_path).unwrap())
                 .await
                 .unwrap();
             db.migrate().await.unwrap();
@@ -219,6 +240,8 @@ mod tests {
                 env: &self.env,
                 drain: Mutex::new(None),
                 slots: vec![],
+                starting: vec![],
+                retiring: vec![],
             }
         }
     }

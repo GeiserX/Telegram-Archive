@@ -64,10 +64,10 @@ reader() {
 
 new_volume
 docker image inspect "$BACKUP" | jq -e '.[0].Config |
-    (.Entrypoint[0] | split("/")[-1]) == "start-archive" and .Cmd == ["telegram-archive","schedule"]
-    and .Healthcheck.Test == ["CMD","telegram-archive","check-health"]'
+    (.Entrypoint[0] | split("/")[-1]) == "start-archive" and .Cmd == ["archive-tg","schedule"]
+    and .Healthcheck.Test == ["CMD","archive-tg","check-health"]'
 docker image inspect "$VIEWER" | jq -e '.[0].Config |
-    (.Entrypoint[0] | split("/")[-1]) == "start-viewer" and .Cmd == ["telegram-archive","viewer"]
+    (.Entrypoint[0] | split("/")[-1]) == "start-viewer" and .Cmd == ["archive-tg","viewer"]
     and .Healthcheck.Test == ["CMD","/usr/local/bin/check-viewer"]
     and .StopSignal == "SIGINT" and (.ExposedPorts | keys) == ["8000/tcp"]'
 [[ $(run --entrypoint id "$BACKUP" -u) == 1000 ]]
@@ -80,8 +80,16 @@ binary=$(run --entrypoint sha256sum "$BACKUP" /usr/local/bin/telegram-archive)
 # Command substitution inside [[ ]] hides a failed command, so read each
 # version first: two identical error exits must not count as a match.
 version=$(run "$BACKUP" --version)
-[[ $version =~ ^telegram-archive\ [0-9] ]]
+[[ $version =~ ^Archive-TG\ [0-9] ]]
 [[ $(run "$VIEWER" --version) == "$version" ]]
+for image in "$BACKUP" "$VIEWER"; do
+    for command in archive-tg telegram-archive; do
+        reported=$(run "$image" "$command" --version)
+        [[ $reported == "$version" ]]
+        reported=$(run --entrypoint "$command" "$image" --version)
+        [[ $reported == "$version" ]]
+    done
+done
 # The 9.x program names link to each image's wrapper. Neither image has Python.
 docker run --rm --network none --entrypoint sh "$VIEWER" -ec '
 for name in generate-dummy-db telegram-archive-viewer; do
@@ -115,17 +123,49 @@ done
 run "$BACKUP" --help
 run "$BACKUP" backup --help
 for module in telegram_archive src; do
-    run "$BACKUP" python -m "$module" auth --help | grep -F 'telegram-archive auth'
-    run "$BACKUP" python3 -m "$module.setup_auth" --help | grep -F 'telegram-archive auth'
-    run "$BACKUP" python -m "$module" schedule --help | grep -F 'telegram-archive schedule'
+    run "$BACKUP" python -m "$module" auth --help | grep -F 'archive-tg auth'
+    run "$BACKUP" python3 -m "$module.setup_auth" --help | grep -F 'archive-tg auth'
+    run "$BACKUP" python -m "$module" schedule --help | grep -F 'archive-tg schedule'
 done
 # Legacy commands print one notice on stderr and never repeat their arguments.
 notice=$(run "$BACKUP" python -m telegram_archive --help 2>&1 >/dev/null)
-[[ $notice == 'Running the legacy Python command as telegram-archive.'* ]]
+[[ $notice == 'Running the legacy Python command as archive-tg.'* ]]
 notice=$(expect_exit 2 run "$BACKUP" python -m scripts.detect_albums secret-value 2>&1)
 [[ $notice == 'Unsupported Python command.'* && $notice != *secret-value* ]]
 notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app --ssl-keyfile=/secret/value 2>&1)
 [[ $notice == *--ssl-keyfile* && $notice != */secret/value* ]]
+# A TLS request must never start a plain HTTP listener. Bound the run so an
+# accidental server start fails the check instead of hanging the job.
+refuse_transport() {
+    local option=$1 notice stdout
+    shift
+    stdout=$(mktemp)
+    notice=$(expect_exit 2 timeout 20s docker run --rm --network none --read-only --tmpfs /tmp \
+        -v "$data:/data" -e ALLOW_ANONYMOUS_VIEWER=true "$@" 2>&1 >"$stdout")
+    [[ ! -s $stdout ]]
+    rm -f "$stdout"
+    [[ $notice == *"$option"* && $notice != */secret/value* && $notice != *'Viewer listening'* ]]
+}
+for option in UVICORN_SSL_KEYFILE UVICORN_SSL_CERTFILE UVICORN_UDS; do
+    refuse_transport "$option" -e "$option=/secret/value" "$VIEWER" uvicorn src.web.main:app
+done
+refuse_transport UVICORN_SSL_CERTFILE -e UVICORN_SSL_KEYFILE=/secret/value -e UVICORN_SSL_CERTFILE=/secret/value \
+    "$VIEWER" uvicorn src.web.main:app
+refuse_transport --ssl-keyfile "$VIEWER" uvicorn src.web.main:app --ssl-keyfile /secret/value --ssl-certfile /secret/value
+# Empty settings are unused. A second line in a value is never a variable.
+refuse_transport UVICORN_UDS -e UVICORN_FD= -e $'UVICORN_UDS=/secret/value\nUVICORN_APP_DIR=/secret/value' \
+    "$VIEWER" uvicorn src.web.main:app
+for flag in --proxy-headers --no-proxy-headers --forwarded-allow-ips --workers --root-path; do
+    notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app "$flag" secret-value 2>&1)
+    [[ $notice == *"$flag"* && $notice != *secret-value* && $notice != *$'\n'* ]]
+    case $flag in
+        --workers) [[ $notice == *VIEWER_PORT* ]] ;;
+        --root-path) [[ $notice == *VIEWER_HOST* ]] ;;
+        *) [[ $notice == *TRUST_PROXY_HEADERS* ]] ;;
+    esac
+done
+notice=$(expect_exit 2 run -e UVICORN_WORKERS=secret-value "$VIEWER" uvicorn src.web.main:app 2>&1)
+[[ $notice == *UVICORN_WORKERS* && $notice == *VIEWER_PORT* && $notice != *secret-value* ]]
 expect_exit 2 run "$VIEWER" uvicorn other.web.main:app --host 0.0.0.0
 expect_exit 2 run "$VIEWER" uvicorn telegram_archive.web.main:app --port
 expect_exit 2 run "$VIEWER" uvicorn telegram_archive.web.main:app --host --port 8000
@@ -154,9 +194,9 @@ exec_alias() {
 }
 for name in python python3; do
     notice=$(exec_alias "$BACKUP" "$name" -m src --data-dir /data/alias list-chats --help 2>&1 >/dev/null)
-    [[ $notice == 'Running the legacy Python command as telegram-archive.'* ]]
-    exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'telegram-archive'
-    exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'telegram-archive stats'
+    [[ $notice == 'Running the legacy Python command as archive-tg.'* ]]
+    exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'archive-tg'
+    exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'archive-tg stats'
     for command in "-m telegram_archive auth" "-m src --data-dir /data/alias auth --qr" \
             "-m telegram_archive --data=/data/alias auth" "-m telegram_archive.setup_auth" \
             "-m src.setup_auth"; do
@@ -167,8 +207,8 @@ for name in python python3; do
     for command in "" "-V" "-c secret-value" "-m" "-m telegram_archive secret-value" \
             "-m telegram_archive -- backup" "-m telegram_archive --env-file /secret/value backup" \
             "-m telegram_archive check-health" "-m telegram_archive.telegram_backup secret-value" \
-            "-m telegram_archive.scheduler secret-value" "-m telegram_archive.listener" \
-            "-m telegram_archive.export_backup backup" "scripts/auth_noninteractive.py send" \
+            "-m telegram_archive.scheduler secret-value" "-m telegram_archive.listener secret-value" \
+            "-m telegram_archive.config secret-value" "-m telegram_archive.export_backup backup" "scripts/auth_noninteractive.py send" \
             "scripts/cleanup_legacy_avatars.py --dry-run secret-value" \
             "/app/scripts/healthcheck_backup.py secret-value"; do
         # shellcheck disable=SC2086 # Split each command into its arguments.
@@ -199,7 +239,7 @@ notice=$(expect_exit 2 run "$BACKUP" uvicorn telegram_archive.web.main:app 2>&1)
 # No archive exists yet. Even the entrypoint must leave it that way.
 for method in exec_alias run; do
     notice=$(expect_exit 1 "$method" "$BACKUP" alembic current 2>&1)
-    [[ $notice == *'telegram-archive migrate --status'* ]]
+    [[ $notice == *'archive-tg migrate --status'* ]]
 done
 for command in "" upgrade "current extra" "upgrade head secret-value" "downgrade 043" "stamp head" \
         "-c /secret/value upgrade head" "upgrade heads"; do
@@ -267,7 +307,7 @@ done
 hash=0123456789abcdef0123456789abcdef
 telegram=(-e TELEGRAM_API_ID=12345 -e "TELEGRAM_API_HASH=$hash" -e TELEGRAM_PHONE=+15555550100)
 viewer_env=(-e ALLOW_ANONYMOUS_VIEWER=true)
-for prefix in "" telegram-archive; do
+for prefix in "" archive-tg telegram-archive; do
     # shellcheck disable=SC2086 # An empty prefix adds no argument.
     {
         report=$(run "${telegram[@]}" "$BACKUP" $prefix config check 2>&1)
@@ -284,6 +324,12 @@ for prefix in "" telegram-archive; do
         done
     }
 done
+# The module self-check reads the environment and reports only phone presence.
+report=$(run "${telegram[@]}" "$BACKUP" python -m telegram_archive.config 2>&1)
+[[ $report == *'Configuration test successful'* && $report == *'Phone configured: True'* ]]
+[[ $report != *15555550100* && $report != *"$hash"* ]]
+report=$(run "${telegram[@]}" --entrypoint python3 "$BACKUP" -m src.config 2>&1)
+[[ $report == *'Phone configured: True'* ]]
 # Neither probes nor config commands create a database.
 files=$(run --entrypoint find "$BACKUP" /data -name '*.db*')
 [[ -z $files ]]
@@ -311,6 +357,14 @@ for path in expected:
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("044",)], path
 PY
+
+# A fresh volume has no session. Only the standalone listener reports this
+# failure. The entrypoint migrates the database before the exec alias uses it.
+new_volume
+report=$(expect_exit 1 run "${telegram[@]}" "$BACKUP" python -m telegram_archive.listener 2>&1)
+[[ $report == *'No configured listener started.'* ]]
+report=$(expect_exit 1 run "${telegram[@]}" --entrypoint python3 "$BACKUP" -m src.listener 2>&1)
+[[ $report == *'No configured listener started.'* ]]
 
 # Generators randomize chat refs. Look them up in the expected database,
 # independently of the viewer. Inventory comparisons pin them across copies.
@@ -409,8 +463,9 @@ else:
         WHERE v.text IS NOT NULL ORDER BY v.id LIMIT 1""")[0]
     assert any(v["text"] == text for v in api(f"chats/{key}/messages/{ident}/versions"))
     assert get(f"/media/{ref}/{mid}_photo") == path.read_bytes()
-    assert b"<title>Telegram Archive</title>" in get("/")
+    assert b"<title>Archive-TG</title>" in get("/")
     assert get("/sw.js") and json.loads(get("/static/manifest.json"))["name"]
+    assert json.loads(get("/static/i18n/en.json"))
 PY
 }
 
@@ -423,14 +478,25 @@ compare_inventory() {
 # Optional arguments after the mode replace the image command.
 check_viewer() {
     local image=$1 mode=$2
-    local extra=() logs
+    local extra=() logs bind=0.0.0.0:8000
     shift 2
-    if [[ $mode == wrong ]]; then extra=(-e DATABASE_PATH=/data/backups/wrong.db); fi
+    case $mode in
+        wrong) extra=(-e DATABASE_PATH=/data/backups/wrong.db) ;;
+        loopback) bind=127.0.0.1:8000 ;;
+        uvicorn-env)
+            extra=(-e UVICORN_APP=telegram_archive.web.main:app -e UVICORN_HOST=0.0.0.0
+                -e VIEWER_HOST=127.0.0.1 -e VIEWER_PORT=9001
+                -e UVICORN_PORT=8000 -e HEALTHCHECK_URL=http://127.0.0.1:8000/api/health) ;;
+        uvicorn-flags) extra=(-e UVICORN_HOST=127.0.0.1 -e UVICORN_PORT=9001) ;;
+    esac
     viewer=$(docker run -d --network none --read-only --tmpfs /tmp -v "$data:/data" \
         -e ALLOW_ANONYMOUS_VIEWER=true --health-interval 2s --health-start-interval 2s \
         "${extra[@]}" "$image" "$@")
     [[ $(wait_health "$viewer") == healthy ]]
     logs=$(docker logs "$viewer" 2>&1)
+    if [[ $image == "$VIEWER" ]]; then
+        [[ $logs == *"Viewer listening on $bind"* ]]
+    fi
     if [[ ${1:-} == uvicorn || ${1:-} == python ]]; then
         [[ $logs == *'Running the legacy Uvicorn command'* ]]
     else
@@ -480,9 +546,11 @@ run "$BACKUP" export-chat --chat="$chat" -o - |
         any(.[0].messages[]; .text == "Trail report from Saturday is up. The ridge loop was muddy but worth it.")'
 check_viewer "$VIEWER" normal
 check_viewer "$VIEWER" normal telegram-archive viewer
-# Both 9.x viewer commands, with each flag spelling.
+# Check the 9.x defaults and the precedence of flags over environment settings.
+check_viewer "$VIEWER" loopback uvicorn src.web.main:app
+check_viewer "$VIEWER" uvicorn-env uvicorn
 check_viewer "$VIEWER" normal uvicorn telegram_archive.web.main:app --host 0.0.0.0 --port 8000
-check_viewer "$VIEWER" normal python -m uvicorn src.web.main:app --host=0.0.0.0 --port=8000
+check_viewer "$VIEWER" uvicorn-flags python -m uvicorn src.web.main:app --host=0.0.0.0 --port=8000
 check_viewer "$VIEWER" wrong
 compare_inventory "$native_before"
 

@@ -8,36 +8,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDateTime as Time, Timelike};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
+use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
+use ta_db::Stamp;
 
-/// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
-/// Keep native timestamp binds on PostgreSQL.
-pub struct Stamp(pub Time);
-impl<DB: sqlx::Database> Type<DB> for Stamp
-where
-    Time: Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <Time as Type<DB>>::type_info()
-    }
-}
-impl Encode<'_, Sqlite> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Sqlite>::encode(self.0.format("%F %T%.6f").to_string(), buf)
-    }
-}
-impl Encode<'_, Postgres> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Postgres>::encode(self.0, buf)
-    }
-}
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
         "%FT%T"
@@ -95,6 +69,7 @@ macro_rules! rows {
 
 struct CurrentMedia {
     id: String,
+    path: Option<String>,
     recorded: bool,
     downloaded: bool,
     kind: Option<String>,
@@ -141,6 +116,44 @@ impl Tx {
         match self {
             Self::Lite(t) => t.commit().await?,
             Self::Pg(t) => t.commit().await?,
+        }
+        Ok(())
+    }
+    pub(super) async fn enrich(
+        &mut self,
+        account: i32,
+        chat: i64,
+        rows: &[crate::Extra],
+    ) -> Result<()> {
+        for r in rows {
+            if r.top.is_some() || r.quote.is_some() || r.hidden {
+                run!(
+                    self,
+                    "UPDATE messages SET reply_to_top_id=COALESCE(reply_to_top_id,$4),
+                     reply_to_text=COALESCE(reply_to_text,$5),
+                     edit_hide=CASE WHEN $6=1 THEN 1 ELSE edit_hide END
+                     WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    account,
+                    chat,
+                    r.id,
+                    r.top,
+                    &r.quote,
+                    i32::from(r.hidden)
+                );
+            }
+            if let Some((kind, file)) = r.media {
+                run!(
+                    self,
+                    "UPDATE media SET type=$4 WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+                     AND telegram_file_id=$5 AND type='document' AND id=$6",
+                    account,
+                    chat,
+                    r.id,
+                    kind,
+                    file.to_string(),
+                    format!("{chat}_{}_document", r.id)
+                );
+            }
         }
         Ok(())
     }
@@ -261,16 +274,23 @@ impl Tx {
         if id <= 0 {
             return Err(Error::Invalid);
         }
+        // As 9.x does, a profile replaces the stored identity, and a removed
+        // field is cleared. Only a deleted or fully unnamed profile keeps the
+        // archived names, and keeps the phone unless it carries one.
+        let keep = p.deleted
+            || [&p.first, &p.last, &p.username]
+                .iter()
+                .all(|v| v.as_deref().is_none_or(str::is_empty));
         run!(self,"INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at,created_at,updated_at)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)
             ON CONFLICT(id) DO UPDATE SET
-            first_name=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.first_name END,NULLIF(excluded.first_name,''),users.first_name),
-            last_name=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.last_name END,NULLIF(excluded.last_name,''),users.last_name),
-            username=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.username END,NULLIF(excluded.username,''),users.username),
-            phone=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.phone END,NULLIF(excluded.phone,''),users.phone),
+            first_name=CASE WHEN $9=1 THEN users.first_name ELSE NULLIF(excluded.first_name,'') END,
+            last_name=CASE WHEN $9=1 THEN users.last_name ELSE NULLIF(excluded.last_name,'') END,
+            username=CASE WHEN $9=1 THEN users.username ELSE NULLIF(excluded.username,'') END,
+            phone=CASE WHEN $9=1 THEN COALESCE(NULLIF(excluded.phone,''),users.phone) ELSE NULLIF(excluded.phone,'') END,
             is_bot=excluded.is_bot,account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
             updated_at=excluded.updated_at", id,&p.first,&p.last,&p.username,&p.phone,i32::from(p.bot),
-            p.deleted.then_some(Stamp(now)), Stamp(now));
+            p.deleted.then_some(Stamp(now)), Stamp(now), i32::from(keep));
         Ok(())
     }
 
@@ -373,18 +393,28 @@ impl Tx {
         chat: i64,
         message: i64,
     ) -> Result<Option<CurrentMedia>> {
-        type Row = (String, Option<String>, Option<String>, Option<String>, i32);
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+            Option<String>,
+        );
         let row:Option<Row> = rows!(self,fetch_optional,
-            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0),file_path FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
             ORDER BY downloaded DESC,id LIMIT 1",a,chat,message);
-        Ok(row.map(|(id, kind, file, name, downloaded)| CurrentMedia {
-            id,
-            kind,
-            downloaded: downloaded != 0,
-            recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
-            file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
-                .map(str::to_owned),
-        }))
+        Ok(
+            row.map(|(id, kind, file, name, downloaded, path)| CurrentMedia {
+                id,
+                path,
+                kind,
+                downloaded: downloaded != 0,
+                recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
+                file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
+                    .map(str::to_owned),
+            }),
+        )
     }
 
     pub(super) async fn save_media(
@@ -398,14 +428,35 @@ impl Tx {
             return Ok(());
         };
         let message = item.message.id;
-        let (file, missing, observed) = match &item.download {
-            Download::Stored(file) => (Some(file), None, 1_i32),
-            Download::Pending(path) => (None, path.as_ref().and_then(|p| p.still_missing()), 1),
-            Download::Deferred => (None, None, 0),
+        let current = self.current_media(a, chat, message).await?;
+        let (file, missing, observed, kept) = match &item.download {
+            Download::Stored(file) => (Some(file), None, 1_i32, false),
+            // A kept file stays as its row names it only while that row
+            // still names, as downloaded, the path this sweep inspected. A
+            // message deleted meanwhile is written again with the kept
+            // path. A row that changed meanwhile, by an edit or by the
+            // verifier clearing a lost file, keeps its newer state: nothing
+            // is certified over it.
+            Download::Kept(file, stored) => match &current {
+                None => (Some(file), None, 1, false),
+                Some(row) if row.downloaded && row.path.as_deref() == Some(stored) => {
+                    (Some(file), None, 1, true)
+                }
+                Some(_) => (None, None, 1, false),
+            },
+            Download::Pending(path) => (
+                None,
+                path.as_ref().and_then(|p| p.still_missing()),
+                1,
+                false,
+            ),
+            Download::Deferred => (None, None, 0, false),
+            // The row stays exactly as it is.
+            Download::Untouched => return Ok(()),
         };
         let file_id = media.file_id.map(|id| id.to_string());
         let kind = media.kind;
-        let id = match self.current_media(a, chat, message).await? {
+        let id = match current {
             Some(row)
                 if row.recorded && file_id.as_ref().is_none_or(|id| row.conflicts(kind, id)) =>
             {
@@ -459,7 +510,11 @@ impl Tx {
                 }
             }
         };
-        let path = file
+        // A kept file stays as its row names it: path, name and the
+        // download date are not rewritten. Its hash is the one just verified,
+        // so a hash recorded for a shorter file is corrected.
+        let written = file.filter(|_| !kept);
+        let path = written
             .map(|f| f.path.to_str().ok_or(Error::Storage))
             .transpose()?;
         // Initial capture does not spend a pending-pass attempt. A failed
@@ -489,9 +544,9 @@ impl Tx {
             WHERE media.chat_id=excluded.chat_id AND media.message_id=excluded.message_id
             AND (media.telegram_file_id=excluded.telegram_file_id OR NULLIF(media.telegram_file_id,'') IS NULL
                  OR (media.type='webpage' AND excluded.type='webpage'))",
-            a,id,chat,message,kind,path,file.map(|f|f.name.as_str()).or(media.name.as_deref()),
+            a,id,chat,message,kind,path,written.map(|f|f.name.as_str()).or(media.name.as_deref().filter(|_|!kept)),
             file.map(|f|f.size).or(media.size),&media.mime,file.map(|f|&f.hash),i32::from(file.is_some()),
-            file.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
+            written.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
         if affected != 1 {
             return Err(Error::Database);
         }
@@ -673,10 +728,13 @@ impl Tx {
         let Some((old, date, edited, hidden, stored)) = row else {
             return Ok(Edit::Missing);
         };
-        let mut previous: Value = match stored {
-            Some(s) => serde_json::from_str(&s).map_err(|_| Error::Invalid)?,
-            None => json!({}),
+        // An empty raw_data holds nothing. A stored value that is not an
+        // object is kept as it is: the edit merges nothing into it.
+        let mut previous: Value = match stored.as_deref() {
+            None | Some("") => json!({}),
+            Some(s) => serde_json::from_str(s).map_err(|_| Error::Invalid)?,
         };
+        let mergeable = previous.is_object();
         let live = matches!(origin, Origin::Live);
         let backup = matches!(origin, Origin::Backup);
         let fields = item.metadata.as_ref();
@@ -760,11 +818,12 @@ impl Tx {
             .await?;
         }
         let before = previous.clone();
-        if fields.is_some() {
+        if fields.is_some() && mergeable {
             self.merge_payloads(a, chat, m.id, receipt, &mut previous, raw)
                 .await?;
         }
-        let values = previous.as_object_mut().ok_or(Error::Invalid)?;
+        let mut unmerged = serde_json::Map::new();
+        let values = previous.as_object_mut().unwrap_or(&mut unmerged);
         if apply {
             values.insert("entities".into(), raw["entities"].clone());
             if let Some(tree) = raw.get("rich_message") {
@@ -845,6 +904,7 @@ impl Tx {
         Ok(())
     }
 
+    /// True when the write changed the stored aggregate.
     pub(super) async fn reconcile(
         &mut self,
         a: i32,
@@ -853,7 +913,7 @@ impl Tx {
         counts: &[(String, i32)],
         now: Time,
         source: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Writers for this account are serialized, but their buffered snapshots
         // can arrive out of order. Compare full receipts, then bind the same
         // whole microsecond to both databases for history and reaction dates.
@@ -876,7 +936,7 @@ impl Tx {
             .await?
             .is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
         let parent: Option<(Option<String>,)> = rows!(
             self,
@@ -892,12 +952,12 @@ impl Tx {
             Stamp(now)
         );
         let Some((watermark,)) = parent else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(value) = &watermark
             && decode_receipt(value)? > at
         {
-            return Ok(());
+            return Ok(false);
         }
         type Prior = (i32, String, i32, Option<Time>, Option<Time>);
         let prior:Vec<Prior>=rows!(self,fetch_all,
@@ -996,7 +1056,11 @@ impl Tx {
             );
         }
         // A whole-microsecond change carries its own watermark in history.
-        if !changed || remainder != 0 {
+        // A backup page sees an empty snapshot for most messages. As in 9.x,
+        // it adds no stamp unless the message has reactions or one already.
+        let stamp =
+            watermark.is_some() || source == "listener" || !prior.is_empty() || !desired.is_empty();
+        if stamp && (!changed || remainder != 0) {
             let value = encode_receipt(at);
             // Also guard against a missing parent on the metadata write.
             match self {
@@ -1019,26 +1083,71 @@ impl Tx {
         } else if watermark.is_some() {
             run!(self, "DELETE FROM metadata WHERE key=$1", &key);
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
 impl Archive {
     pub(super) async fn writer(&self) -> Result<Tx> {
-        let mut t = Tx::begin(&self.db).await?;
+        Self::lock(&self.db, self.account).await
+    }
+
+    async fn lock(db: &Database, account: i32) -> Result<Tx> {
+        let mut t = Tx::begin(db).await?;
         if let Tx::Pg(c) = &mut t {
             // Serialize live and sweep decisions for this account. Never hold
             // the lock during a transport request or file transfer.
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-                .bind(self.account)
+                .bind(account)
                 .fetch_one(&mut **c)
                 .await?;
         }
         Ok(t)
     }
 
-    pub(super) async fn start(&self, now: Time) -> Result<()> {
+    /// Mark a sweep as running. `stamp` receives the start time written with
+    /// the flag before the commit, so a reset can tell this sweep's flag from
+    /// a newer one's. Each stamp is later than the stored one, so no two
+    /// sweeps ever share one.
+    pub(super) async fn start(&self, now: Time, stamp: &mut Option<String>) -> Result<()> {
         let mut t = self.writer().await?;
+        let stored: Option<(String,)> = match &mut t {
+            // Two accounts lock different rows, so lock the stamp too. With
+            // no stored stamp FOR UPDATE locks nothing, so make the row
+            // first. Its empty value never parses as a stamp, and this
+            // transaction replaces it before the commit.
+            Tx::Pg(c) => {
+                sqlx::query(
+                    "INSERT INTO metadata(key,value) VALUES('last_backup_time','')
+                     ON CONFLICT(key) DO NOTHING",
+                )
+                .execute(&mut **c)
+                .await?;
+                sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time' FOR UPDATE")
+                    .fetch_optional(&mut **c)
+                    .await?
+            }
+            // BEGIN IMMEDIATE already serializes every SQLite writer.
+            Tx::Lite(c) => {
+                sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time'")
+                    .fetch_optional(&mut **c)
+                    .await?
+            }
+        };
+        let mut started = now;
+        if let Some((v,)) = &stored
+            && let Ok(last) = Time::parse_from_str(v.trim_end_matches('Z'), "%FT%T%.f")
+        {
+            started = started.max(last + chrono::TimeDelta::microseconds(1));
+        }
+        // A stored value that does not parse is still never reused.
+        while stored
+            .as_ref()
+            .is_some_and(|(v,)| *v == format!("{}Z", iso(started)))
+        {
+            started += chrono::TimeDelta::microseconds(1);
+        }
+        let started = format!("{}Z", iso(started));
         t.meta("owner_id", &self.owner.to_string()).await?;
         run!(
             &mut t,
@@ -1046,14 +1155,29 @@ impl Archive {
             self.account,
             self.owner
         );
-        t.meta("last_backup_time", &format!("{}Z", iso(now)))
-            .await?;
+        t.meta("last_backup_time", &started).await?;
         t.meta("backup_in_progress", "1").await?;
+        *stamp = Some(started);
         t.commit().await
     }
     pub(super) async fn finish(&self) -> Result<()> {
-        let mut t = self.writer().await?;
+        Self::clear(&self.db, self.account).await
+    }
+    pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
+        let mut t = Self::lock(db, account).await?;
         t.meta("backup_in_progress", "0").await?;
+        t.commit().await
+    }
+    /// Clear the flag only while the sweep that wrote `stamp` owns it. A
+    /// newer sweep writes its own stamp with its flag.
+    pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
+        let mut t = Self::lock(db, account).await?;
+        run!(
+            &mut t,
+            "UPDATE metadata SET value='0' WHERE key='backup_in_progress'
+            AND EXISTS(SELECT 1 FROM metadata WHERE key='last_backup_time' AND value=$1)",
+            stamp
+        );
         t.commit().await
     }
 
@@ -1130,20 +1254,49 @@ impl Archive {
 
     // Only restore the path of the same confirmed file. A replacement
     // must never put its bytes behind the previous version's links.
+    // An older release recorded cut downloads as complete, with the short
+    // file's size and hash. That hash cannot judge the whole file, so it is
+    // dropped when the recorded size differs from Telegram's. The link step
+    // then completes the old file only if it is a prefix of the new one.
     pub(super) async fn prior_file(
         &self,
         chat: i64,
         message: i64,
         file: i64,
-    ) -> Result<Option<(String, Option<String>)>> {
+        size: u64,
+    ) -> Result<Option<Prior>> {
+        type Row = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i32,
+        );
         let mut tx = Tx::begin(&self.db).await?;
-        let row: Option<(Option<String>, Option<String>, Option<String>)> = rows!(&mut tx, fetch_optional,
-            "SELECT telegram_file_id,file_path,content_hash FROM media
+        let row: Option<Row> = rows!(&mut tx, fetch_optional,
+            "SELECT telegram_file_id,file_name,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
             self.account,chat,message);
         tx.commit().await?;
-        Ok(match row {
-            Some((Some(id), Some(path), hash)) if id == file.to_string() => Some((path, hash)),
+        let Some((id, name, Some(path), hash, recorded, downloaded)) = row else {
+            return Ok(None);
+        };
+        let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
+        let hash = hash.filter(|_| whole);
+        let file = file.to_string();
+        Ok(match id.filter(|id| !id.is_empty()) {
+            Some(id) if id == file => Some(Prior::Recorded(path, hash)),
+            // A row from before file IDs were recorded holds this file only
+            // when the ID in its file name says so. As in 9.x, that guess
+            // never certifies a row otherwise (db/adapter.py:6138-6142).
+            None if downloaded != 0 => Some(
+                if ta_messages::stored_media_file_id(None, name.as_deref()) == Some(file.as_str()) {
+                    Prior::Legacy(path, hash)
+                } else {
+                    Prior::Unproven(path)
+                },
+            ),
             _ => None,
         })
     }
@@ -1204,4 +1357,15 @@ impl Archive {
         t.meta("stats_calculated_at", &iso(now)).await?;
         t.commit().await
     }
+}
+
+/// What a message's stored media row says about the current file.
+pub(super) enum Prior {
+    /// The row records this file's ID.
+    Recorded(String, Option<String>),
+    /// A row from before file IDs were recorded, named for this file.
+    Legacy(String, Option<String>),
+    /// A downloaded row from before file IDs, not proven to be this file,
+    /// with its stored path.
+    Unproven(String),
 }

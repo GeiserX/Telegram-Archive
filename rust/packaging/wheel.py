@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build, check, smoke-test and release-gate the telegram-archive binary wheels.
+"""Build, check, smoke-test and release-gate the Archive-TG binary wheels.
 
 Standard library only, no network. Run from anywhere; paths are arguments.
 
@@ -11,7 +11,7 @@ Standard library only, no network. Run from anywhere; paths are arguments.
 
 The version has one source: ``[project].version`` in the repository's
 ``pyproject.toml``, the same file ``ta-export/build.rs`` compiles into
-``telegram-archive --version``. ``build`` refuses a binary that does not carry
+``archive-tg --version``. ``build`` refuses a binary that does not carry
 that version, ``smoke`` runs the installed program and compares its output, and
 ``gate`` refuses a tag that is not that exact stable version.
 """
@@ -42,8 +42,13 @@ HERE = Path(__file__).resolve().parent
 SHIM = HERE / "python" / "telegram_archive"
 DEFAULT_REPO = HERE.parent.parent
 
-NAME = "telegram-archive"
-DIST = "telegram_archive"
+NAME = "archive-tg"
+PACKAGE = "telegram_archive"
+PROGRAM = "telegram-archive"
+ENTRY_POINTS = (
+    b"[console_scripts]\narchive-tg = telegram_archive._binary:main\ntelegram-archive = telegram_archive._binary:main\n"
+)
+
 REQUIRES_PYTHON = ">=3.10"
 EXTRA_CLASSIFIERS = ["Environment :: Console", "Programming Language :: Rust"]
 # A fixed timestamp keeps two builds of the same inputs byte-identical.
@@ -92,6 +97,11 @@ class PackagingError(Exception):
 # --- version -------------------------------------------------------------
 
 
+def distributions(version):
+    """Keep in-place upgrades under the original PyPI name throughout 10.x."""
+    return (NAME, PROGRAM) if version.startswith("10.") else (NAME,)
+
+
 def project(repo):
     path = Path(repo) / "pyproject.toml"
     try:
@@ -108,7 +118,7 @@ def project(repo):
 
 
 def gate(tag, repo):
-    """The only route to publishing: a vX.Y.Z tag equal to pyproject, stable, 10 or later."""
+    """Require a stable vX.Y.Z tag equal to pyproject, 10 or later."""
     version = project(repo)["version"]
     if not tag.startswith("v") or tag[1:] != version:
         raise PackagingError(f"tag {tag!r} does not match pyproject.toml version {version!r}")
@@ -180,7 +190,7 @@ def check_binary(data, target):
         raise PackagingError("the program is truncated") from None
 
 
-# --- build ---------------------------------------------------------------
+# --- writing wheels ------------------------------------------------------
 
 
 def _hash(data):
@@ -201,24 +211,19 @@ def _files_under(root):
     return out
 
 
-def metadata(data, readme):
-    """Core metadata 2.4. No Requires-Dist: the wheel carries the whole program."""
-    lines = [
-        "Metadata-Version: 2.4",
-        f"Name: {data['name']}",
-        f"Version: {data['version']}",
-        f"Summary: {data['description']}",
-    ]
+def metadata(data, *, name, version, summary, readme, classifiers=()):
+    """Core metadata 2.4 from the root pyproject's shared fields."""
+    lines = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}", f"Summary: {summary}"]
     for author in data.get("authors", []):
         if "name" in author and "email" in author:
             lines.append(f"Author-email: {author['name']} <{author['email']}>")
     if data.get("keywords"):
         lines.append(f"Keywords: {','.join(data['keywords'])}")
     lines.append(f"License-Expression: {data['license']}")
-    for name in data.get("license-files", []):
-        lines.append(f"License-File: {name}")
-    classifiers = [c for c in data.get("classifiers", []) if not c.startswith("Programming Language :: Python :: 3.")]
-    lines += [f"Classifier: {c}" for c in sorted(set(classifiers + EXTRA_CLASSIFIERS))]
+    for license_file in data.get("license-files", []):
+        lines.append(f"License-File: {license_file}")
+    shared = [c for c in data.get("classifiers", []) if not c.startswith("Programming Language :: Python :: 3.")]
+    lines += [f"Classifier: {c}" for c in sorted(set(shared + list(classifiers)))]
     lines.append(f"Requires-Python: {REQUIRES_PYTHON}")
     for label, url in data.get("urls", {}).items():
         lines.append(f"Project-URL: {label}, {url}")
@@ -226,11 +231,53 @@ def metadata(data, readme):
     return ("\n".join(lines) + "\n\n" + readme).encode()
 
 
-def wheel_name(version, target):
-    return f"{DIST}-{version}-py3-none-{TARGETS[target][0]}.whl"
+def _wheel_file(tags):
+    lines = ["Wheel-Version: 1.0", "Generator: archive-tg rust/packaging/wheel.py"]
+    lines.append("Root-Is-Purelib: false")
+    lines += [f"Tag: {tag}" for tag in tags]
+    return ("\n".join(lines) + "\n").encode()
 
 
-def entries(repo, binary, target, unchecked=False):
+def _license_entries(repo, data, info):
+    return [(f"{info}/licenses/{n}", (Path(repo) / n).read_bytes(), False) for n in data.get("license-files", [])]
+
+
+def _write(path, info, files):
+    """Write the wheel with RECORD last, deterministically, through a temporary file."""
+    names = [name for name, _, _ in files]
+    if len(names) != len(set(names)):
+        raise PackagingError("duplicate paths in the wheel")
+    record = io.StringIO()
+    writer = csv.writer(record, lineterminator="\n")
+    for name, data, _ in files:
+        writer.writerow([name, _hash(data), len(data)])
+    writer.writerow([f"{info}/RECORD", "", ""])
+    files = [*files, (f"{info}/RECORD", record.getvalue().encode(), False)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with zipfile.ZipFile(tmp, "w") as z:
+        for name, data, executable in files:
+            entry = zipfile.ZipInfo(name, ZIP_DATE)
+            entry.create_system = 3
+            entry.external_attr = ((0o100755 if executable else 0o100644) & 0xFFFF) << 16
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(entry, data, compresslevel=9)
+    tmp.replace(path)
+    return path
+
+
+# --- archive-tg wheel ----------------------------------------------------
+
+
+def wheel_name(version, target, name=NAME):
+    return f"{name.replace('-', '_')}-{version}-py3-none-{TARGETS[target][0]}.whl"
+
+
+def _exe(target):
+    return f"{PROGRAM}.exe" if TARGETS[target][1] == "pe" else PROGRAM
+
+
+def entries(repo, binary, target, unchecked=False, *, name=NAME):
     """Every (path in the wheel, bytes, executable) in wheel order, RECORD excluded."""
     if target not in TARGETS:
         raise PackagingError(f"unknown target {target!r}; known: {', '.join(TARGETS)}")
@@ -245,72 +292,74 @@ def entries(repo, binary, target, unchecked=False):
     if (SHIM / "_version.py").exists():
         raise PackagingError(f"{SHIM / '_version.py'} must not exist; the build generates it")
 
-    out = []
-    for rel in SHIM_FILES:
-        out.append((f"{DIST}/{rel}", (SHIM / rel).read_bytes(), False))
-    out.append((f"{DIST}/_version.py", f'__version__ = "{version}"\n'.encode(), False))
-    exe = "telegram-archive.exe" if TARGETS[target][1] == "pe" else "telegram-archive"
-    out.append((f"{DIST}/_bin/{exe}", program, True))
+    out = [(f"{PACKAGE}/{rel}", (SHIM / rel).read_bytes(), False) for rel in SHIM_FILES]
+    out.append((f"{PACKAGE}/_version.py", f'__version__ = "{version}"\n'.encode(), False))
+    out.append((f"{PACKAGE}/_bin/{_exe(target)}", program, True))
     web = Path(repo) / "telegram_archive" / "web"
     if not (web / "templates" / "index.html").is_file():
         raise PackagingError(f"{web}/templates/index.html is missing; the viewer cannot start without it")
     for sub in WEB_SUBDIRS:
         for rel, path in _files_under(web / sub):
-            out.append((f"{DIST}/web/{sub}/{rel}", path.read_bytes(), False))
+            out.append((f"{PACKAGE}/web/{sub}/{rel}", path.read_bytes(), False))
 
-    info = f"{DIST}-{version}.dist-info"
+    info = f"{name.replace('-', '_')}-{version}.dist-info"
     readme = (Path(repo) / data.get("readme", "README.md")).read_text(encoding="utf-8")
-    tags = TARGETS[target][0].split(".")
-    wheel = ["Wheel-Version: 1.0", "Generator: telegram-archive rust/packaging/wheel.py", "Root-Is-Purelib: false"]
-    wheel += [f"Tag: py3-none-{tag}" for tag in tags]
-    out.append((f"{info}/METADATA", metadata(data, readme), False))
-    out.append((f"{info}/WHEEL", ("\n".join(wheel) + "\n").encode(), False))
-    out.append(
-        (f"{info}/entry_points.txt", b"[console_scripts]\ntelegram-archive = telegram_archive._binary:main\n", False)
+    meta = metadata(
+        data,
+        name=name,
+        version=version,
+        summary=data["description"],
+        readme=readme,
+        classifiers=EXTRA_CLASSIFIERS,
     )
-    for name in data.get("license-files", []):
-        out.append((f"{info}/licenses/{name}", (Path(repo) / name).read_bytes(), False))
+    tags = [f"py3-none-{tag}" for tag in TARGETS[target][0].split(".")]
+    out.append((f"{info}/METADATA", meta, False))
+    out.append((f"{info}/WHEEL", _wheel_file(tags), False))
+    out.append((f"{info}/entry_points.txt", ENTRY_POINTS, False))
+    out += _license_entries(repo, data, info)
     return version, info, out
 
 
-def build(repo, binary, target, out_dir, unchecked=False):
-    version, info, files = entries(repo, binary, target, unchecked)
-    names = [name for name, _, _ in files]
-    if len(names) != len(set(names)):
-        raise PackagingError("duplicate paths in the wheel")
-    record = io.StringIO()
-    writer = csv.writer(record, lineterminator="\n")
-    for name, data, _ in files:
-        writer.writerow([name, _hash(data), len(data)])
-    writer.writerow([f"{info}/RECORD", "", ""])
-    files.append((f"{info}/RECORD", record.getvalue().encode(), False))
-
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / wheel_name(version, target)
-    tmp = path.with_suffix(".tmp")
-    with zipfile.ZipFile(tmp, "w") as z:
-        for name, data, executable in files:
-            entry = zipfile.ZipInfo(name, ZIP_DATE)
-            entry.create_system = 3
-            entry.external_attr = ((0o100755 if executable else 0o100644) & 0xFFFF) << 16
-            entry.compress_type = zipfile.ZIP_DEFLATED
-            z.writestr(entry, data, compresslevel=9)
-    tmp.replace(path)
-    return path
+def build(repo, binary, target, out_dir, unchecked=False, *, name=NAME):
+    version, info, files = entries(repo, binary, target, unchecked, name=name)
+    return _write(Path(out_dir) / wheel_name(version, target, name), info, files)
 
 
 # --- check ---------------------------------------------------------------
 
-WHEEL_FILE = re.compile(r"^telegram_archive-(?P<version>[^-]+)-py3-none-(?P<platform>[^-]+)\.whl$")
+WHEEL_FILE = re.compile(r"^(?P<dist>archive_tg|telegram_archive)-(?P<version>[^-]+)-py3-none-(?P<platform>[^-]+)\.whl$")
+
+
+def _verify_record(z, label, info):
+    """Every entry listed once in RECORD, RECORD last, every hash and size right. Returns the names."""
+    names = [i.filename for i in z.infolist()]
+    if len(names) != len(set(names)):
+        raise PackagingError(f"{label}: duplicate entries")
+    if not names or names[-1] != f"{info}/RECORD":
+        raise PackagingError(f"{label}: RECORD must be the last entry")
+    rows = list(csv.reader(io.StringIO(z.read(f"{info}/RECORD").decode())))
+    recorded = {row[0]: row for row in rows}
+    if set(recorded) != set(names) or len(rows) != len(names):
+        raise PackagingError(f"{label}: RECORD does not list exactly the files in the wheel")
+    for name in names:
+        if name == f"{info}/RECORD":
+            continue
+        content = z.read(name)
+        if recorded[name][1:] != [_hash(content), str(len(content))]:
+            raise PackagingError(f"{label}: {name} does not match its RECORD hash or size")
+    return names
+
+
+def _headers(meta):
+    return meta.split("\n\n", 1)[0].splitlines()
 
 
 def check(path, repo, unchecked=False):
-    """Inspect a built wheel the way an installer would, plus our own rules. Returns its target."""
+    """Inspect a native wheel the way an installer would, plus our own rules. Returns its target."""
     path = Path(path)
     match = WHEEL_FILE.fullmatch(path.name)
     if not match:
-        raise PackagingError(f"{path.name}: not a telegram_archive py3-none-<platform> wheel name")
+        raise PackagingError(f"{path.name}: not a supported py3-none-<platform> wheel name")
     data = project(repo)
     version = data["version"]
     if match["version"] != version:
@@ -318,51 +367,39 @@ def check(path, repo, unchecked=False):
     target = next((t for t, spec in TARGETS.items() if spec[0] == match["platform"]), None)
     if target is None:
         raise PackagingError(f"{path.name}: platform {match['platform']} is not one we build")
-    info = f"{DIST}-{version}.dist-info"
-    exe = f"{DIST}/_bin/" + ("telegram-archive.exe" if TARGETS[target][1] == "pe" else "telegram-archive")
+    distribution = match["dist"].replace("_", "-")
+    if distribution not in distributions(version):
+        raise PackagingError(f"{path.name}: unexpected distribution for {version}")
+    info = f"{match['dist']}-{version}.dist-info"
+    exe = f"{PACKAGE}/_bin/{_exe(target)}"
 
     with zipfile.ZipFile(path) as z:
-        infos = z.infolist()
-        names = [i.filename for i in infos]
-        if len(names) != len(set(names)):
-            raise PackagingError(f"{path.name}: duplicate entries")
-        if not names or names[-1] != f"{info}/RECORD":
-            raise PackagingError(f"{path.name}: RECORD must be the last entry")
-        rows = list(csv.reader(io.StringIO(z.read(f"{info}/RECORD").decode())))
-        recorded = {row[0]: row for row in rows}
-        if set(recorded) != set(names) or len(rows) != len(names):
-            raise PackagingError(f"{path.name}: RECORD does not list exactly the files in the wheel")
-        for name in names:
-            if name == f"{info}/RECORD":
-                continue
-            content = z.read(name)
-            if recorded[name][1:] != [_hash(content), str(len(content))]:
-                raise PackagingError(f"{path.name}: {name} does not match its RECORD hash or size")
-
-        allowed = {f"{DIST}/{rel}" for rel in SHIM_FILES} | {f"{DIST}/_version.py", exe}
+        names = _verify_record(z, path.name, info)
+        allowed = {f"{PACKAGE}/{rel}" for rel in SHIM_FILES} | {f"{PACKAGE}/_version.py", exe}
         allowed |= {f"{info}/{n}" for n in ("METADATA", "WHEEL", "entry_points.txt", "RECORD")}
         allowed |= {f"{info}/licenses/{n}" for n in data.get("license-files", [])}
         for sub in WEB_SUBDIRS:
             for rel, source in _files_under(Path(repo) / "telegram_archive" / "web" / sub):
-                asset = f"{DIST}/web/{sub}/{rel}"
+                asset = f"{PACKAGE}/web/{sub}/{rel}"
                 allowed.add(asset)
-                if asset in recorded and z.read(asset) != source.read_bytes():
+                if asset in names and z.read(asset) != source.read_bytes():
                     raise PackagingError(f"{path.name}: {asset} differs from the release source")
         for name in names:
             if name not in allowed:
                 raise PackagingError(f"{path.name}: unexpected file {name}")
-        missing = (allowed | {f"{DIST}/web/templates/index.html"}) - set(names)
+        missing = (allowed | {f"{PACKAGE}/web/templates/index.html"}) - set(names)
         if missing:
             raise PackagingError(f"{path.name}: missing {', '.join(sorted(missing))}")
 
-        if z.read(f"{DIST}/_version.py").decode() != f'__version__ = "{version}"\n':
+        if z.read(f"{PACKAGE}/_version.py").decode() != f'__version__ = "{version}"\n':
             raise PackagingError(f"{path.name}: _version.py does not say {version}")
-        meta = z.read(f"{info}/METADATA").decode()
-        head = meta.split("\n\n", 1)[0].splitlines()
-        if f"Version: {version}" not in head or f"Name: {NAME}" not in head:
+        head = _headers(z.read(f"{info}/METADATA").decode())
+        if f"Version: {version}" not in head or f"Name: {distribution}" not in head:
             raise PackagingError(f"{path.name}: METADATA name or version is wrong")
         if any(line.startswith("Requires-Dist:") for line in head):
             raise PackagingError(f"{path.name}: the binary wheel must not depend on other packages")
+        if z.read(f"{info}/entry_points.txt") != ENTRY_POINTS:
+            raise PackagingError(f"{path.name}: entry points must be exactly archive-tg and telegram-archive")
         tags = sorted(line for line in z.read(f"{info}/WHEEL").decode().splitlines() if line.startswith("Tag: "))
         if tags != sorted(f"Tag: py3-none-{t}" for t in match["platform"].split(".")):
             raise PackagingError(f"{path.name}: WHEEL tags do not match the file name")
@@ -377,7 +414,19 @@ def check(path, repo, unchecked=False):
     return target
 
 
-# --- smoke ---------------------------------------------------------------
+def check_set(paths, repo, unchecked=False, all_targets=False):
+    """Require a complete set of distributions for each requested target."""
+    seen = []
+    for path in paths:
+        target = check(path, repo, unchecked)
+        seen.append((target, path.name.split("-", 1)[0].replace("_", "-")))
+        print(f"{path.name}: ok ({target})")
+    targets = TARGETS if all_targets else {target for target, _ in seen}
+    names = distributions(project(repo)["version"])
+    expected = [(target, name) for target in targets for name in names]
+    if sorted(seen) != sorted(expected):
+        raise PackagingError(f"expected one wheel per project and target: {sorted(expected)}, got {sorted(seen)}")
+
 
 API_CHECK = r"""
 import inspect, os, sys
@@ -424,10 +473,10 @@ def clean_env(**extra):
     return env
 
 
-def venv_paths(venv):
+def venv_paths(venv, command=NAME):
     bindir = Path(venv) / ("Scripts" if os.name == "nt" else "bin")
     suffix = ".exe" if os.name == "nt" else ""
-    return bindir / f"python{suffix}", bindir / f"telegram-archive{suffix}"
+    return bindir / f"python{suffix}", bindir / f"{command}{suffix}"
 
 
 def install(wheel, venv):
@@ -582,7 +631,7 @@ def _wait_until_empty(survivors, seconds):
 class ProcessTree:
     """Run a program so that it and every process it starts can be stopped and proven gone.
 
-    On Windows the tg-archive console script is a launcher that starts Python, which
+    On Windows each console script is a launcher that starts Python, which
     starts the program, so stopping the launcher alone leaves the program running with
     its executable locked. The launcher starts suspended and joins a job object before
     it runs, so no descendant can escape the job. On POSIX the program gets its own
@@ -716,15 +765,19 @@ def smoke(wheel, repo, real=False):
         work = Path(tmp) / "work"
         work.mkdir()
         env = clean_env()
-        expected = f"telegram-archive {version}"
-        for args in ([cli, "--version"], [python, "-I", "-m", "telegram_archive", "--version"]):
+        expected = f"Archive-TG {version}"
+        alias = venv_paths(Path(tmp) / "venv", PROGRAM)[1]
+        for args in ([cli, "--version"], [alias, "--version"], [python, "-I", "-m", "telegram_archive", "--version"]):
             got = _run(args, work, env).strip()
             if got != expected:
                 raise PackagingError(f"{' '.join(map(str, args[1:]))} printed {got!r}, expected {expected!r}")
         print(f"version {version}: ok")
-        _run([cli, "--help"], work, env)
-        if "telegram-archive viewer" not in _run([cli, "viewer", "--help"], work, env):
-            raise PackagingError("telegram-archive viewer --help did not print the viewer usage")
+        for command in (cli, alias):
+            help_text = _run([command, "--help"], work, env)
+            if "Archive-TG" not in help_text or "usage: archive-tg " not in help_text:
+                raise PackagingError(f"{command.name} --help did not identify Archive-TG")
+        if "archive-tg viewer" not in _run([cli, "viewer", "--help"], work, env):
+            raise PackagingError("archive-tg viewer --help did not print the viewer usage")
         print("command line: ok")
         _run([python, "-I", "-c", API_CHECK, version], work, env)
         print("python api and retired names: ok")
@@ -745,7 +798,8 @@ def smoke(wheel, repo, real=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("build", "check", "smoke", "gate"):
+    commands = ("build", "check", "smoke", "gate")
+    for name in commands:
         p = sub.add_parser(name)
         p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
         if name == "build":
@@ -754,7 +808,7 @@ def main(argv=None):
             p.add_argument("--out", type=Path, default=Path("dist"))
         if name == "check":
             p.add_argument("wheels", nargs="+", type=Path)
-            p.add_argument("--all-targets", action="store_true", help="require exactly one wheel per target")
+            p.add_argument("--all-targets", action="store_true", help="require one wheel per project on every target")
         if name == "smoke":
             p.add_argument("wheel", type=Path)
             p.add_argument("--real", action="store_true", help="also migrate a SQLite archive and start the viewer")
@@ -766,13 +820,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
-            print(build(args.repo_root, args.binary, args.target, args.out, args.unchecked_binary))
+            for name in distributions(project(args.repo_root)["version"]):
+                print(build(args.repo_root, args.binary, args.target, args.out, args.unchecked_binary, name=name))
         elif args.command == "check":
-            targets = [check(w, args.repo_root, args.unchecked_binary) for w in args.wheels]
-            if args.all_targets and sorted(targets) != sorted(TARGETS):
-                raise PackagingError(f"expected one wheel for each of {sorted(TARGETS)}, got {sorted(targets)}")
-            for wheel, target in zip(args.wheels, targets, strict=True):
-                print(f"{wheel.name}: ok ({target})")
+            check_set(args.wheels, args.repo_root, args.unchecked_binary, args.all_targets)
         elif args.command == "smoke":
             smoke(args.wheel, args.repo_root, args.real)
         else:

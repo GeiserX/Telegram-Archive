@@ -192,6 +192,111 @@ async fn tags_preserve_the_selected_copy_and_match_whole_tokens() {
     }
 }
 
+// F017: SQLite folds only ASCII case, so the SQL prefilter must keep the
+// Unicode case variants the hashtag matcher accepts.
+#[tokio::test]
+async fn hashtag_candidates_keep_unicode_case_variants() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "UPDATE messages SET text='caf\u{e9} #CAF\u{c9}' WHERE account_id=1 AND id=1;
+        UPDATE messages SET text='#\u{212a}ey and $XY' WHERE account_id=2 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    // #café against #CAFÉ, #key against the Kelvin sign, and a cashtag.
+    for path in [
+        "/api/tags/%23caf%C3%A9",
+        "/api/tags/%23key",
+        "/api/tags/$XY",
+    ] {
+        assert_eq!(request(&app, path, 200).await["total"], 1, "{path}");
+    }
+}
+
+// Only true case variants are candidates: newer unrelated tags that share a
+// prefix must not use up the scan cap before an older exact match.
+#[tokio::test]
+async fn unrelated_tags_do_not_use_up_the_scan_cap() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+         INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         SELECT 1,8,1000+i,'2021-01-01 00:00:00','x #catalog #ca\u{df}a',0,0 FROM n;
+         UPDATE messages SET text='old #cats', date='2019-01-01 00:00:00'
+         WHERE account_id=1 AND chat_id=8 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    let page = request(&app, "/api/tags/%23cats", 200).await;
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["total_capped"], false, "{page}");
+    assert_eq!(page["results"][0]["text"], "old #cats");
+}
+
+// A cashtag matches case-sensitively, so other-case decoys never use up the cap.
+#[tokio::test]
+async fn other_case_cashtags_do_not_use_up_the_scan_cap() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+         INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         SELECT 1,8,1000+i,'2021-01-01 00:00:00','x $k',0,0 FROM n;
+         UPDATE messages SET text='old $K', date='2019-01-01 00:00:00'
+         WHERE account_id=1 AND chat_id=8 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    let page = request(&app, "/api/tags/%24K", 200).await;
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["total_capped"], false, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
+    assert_eq!(page["results"][0]["text"], "old $K");
+}
+
+// F018: a scan that read exactly the cap and found the end is not truncated.
+#[tokio::test]
+async fn truncation_needs_a_candidate_past_the_cap() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2999)
+         INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         SELECT 1,8,1000+i,'2020-01-01 00:00:00','x#cap',0,0 FROM n;
+         UPDATE messages SET text='#cap' WHERE account_id=1 AND chat_id=8 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    let flags = |page: Value| {
+        [
+            page["total"].clone(),
+            page["total_capped"].clone(),
+            page["truncated"].clone(),
+        ]
+    };
+    assert_eq!(
+        flags(request(&app, "/api/tags/%23cap", 200).await),
+        [json!(1), json!(false), json!(false)]
+    );
+    sqlx::raw_sql(
+        "INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,8,9000,'2019-01-01 00:00:00','x#cap',0,0)",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    assert_eq!(
+        flags(request(&app, "/api/tags/%23cap", 200).await),
+        [json!(1), json!(true), json!(true)]
+    );
+}
+
 #[tokio::test]
 async fn transcript_hits_keep_account_keys_deduplicate_and_respect_no_download() {
     let db = archive().await;
@@ -342,6 +447,13 @@ async fn validation_auth_and_redacted_failures() {
         "%23a-b",
         "abc",
         "%23%D9%A1",
+        // Pattern metacharacters never reach the prefilter.
+        "%23a.b",
+        "%23c%2B%2B",
+        "%23x%5B1%5D",
+        "%23a%2Ab",
+        "%23a%3Fb",
+        "%23a%5Cb",
     ] {
         assert_eq!(
             request(&app, &format!("/api/tags/{tag}"), 400).await,
@@ -396,7 +508,7 @@ async fn avatar_removals_are_account_scoped_and_duplicate_owners_do_not_repeat_h
     let page = request(&app, "/api/search/messages?q=red", 200).await;
     let hits = page["results"].as_array().unwrap();
     assert_eq!(hits.len(), 3);
-    assert_eq!(hits[0]["sender_account_id"], 2);
+    assert_eq!(hits[0]["sender_account_id"], 3);
     assert_eq!(hits[0]["chat"]["avatar_url"], "/media/avatar/first");
     assert_eq!(hits[1]["chat"]["avatar_url"], "/media/avatar/two");
     assert_eq!(hits[1]["chat"]["account_deleted_at"], "2026-02-01T00:00:00");

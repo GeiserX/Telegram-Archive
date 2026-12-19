@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
@@ -115,8 +115,9 @@ impl Archive {
     }
 }
 
-fn stamp(at: i64) -> chrono::NaiveDateTime {
-    DateTime::from_timestamp(at, 0).unwrap().naive_utc()
+// Archive times are stored as 9.x writes them: six fractional digits on SQLite.
+fn stamp(at: i64) -> ta_db::Stamp {
+    ta_db::Stamp(DateTime::from_timestamp(at, 0).unwrap().naive_utc())
 }
 fn identity() -> RequestIdentity {
     RequestIdentity {
@@ -313,9 +314,14 @@ async fn signed_callback_fans_out_once_and_cannot_consume_a_repeat_press() {
     let (first, second) = tokio::join!(deliver(), deliver());
     let mut ids = first.unwrap();
     ids.extend(second.unwrap());
-    assert_eq!(ids, [1, 2]);
-    // A late submission response cannot reopen the completed twin.
+    assert_eq!(ids, [1]);
+    // Row 2 shares the audio but holds no job, so it may be a later attempt:
+    // the delivery leaves it open for its own submission to answer.
+    assert!(r.open_jobs(2).await.unwrap().is_empty());
     r.attach(2, "j1", OpenStatus::Running).await.unwrap();
+    assert!(deliver().await.unwrap().is_empty());
+    assert_eq!(r.open_jobs(2).await.unwrap()[0].job_id, "j1");
+    assert!(r.finish(2, Some("j1"), &done()).await.unwrap());
     assert!(r.open_jobs(2).await.unwrap().is_empty());
     assert_eq!(r.open_jobs(3).await.unwrap()[0].job_id, "j2");
     assert_eq!(r.cursor().await.unwrap().unwrap(), "009");
@@ -342,7 +348,7 @@ async fn signed_callback_fans_out_once_and_cannot_consume_a_repeat_press() {
         rows,
         [
             (1, "hello".into(), "2".into(), Some("j1".into())),
-            (2, "hello".into(), "2".into(), Some("j1".into())),
+            (2, "synthetic".into(), "2".into(), Some("j1".into())),
             (4, "synthetic".into(), "2".into(), None)
         ]
     );
@@ -372,7 +378,7 @@ fn client(server: &MockServer) -> TranscriptionClient {
 async fn restart_reconciles_the_persisted_job_then_copies_without_resubmitting() {
     let mut a = Archive::new().await;
     let server = MockServer::start().await;
-    let digest = format!("{:x}", Sha256::digest(AUDIO));
+    let digest = hex::encode(Sha256::digest(AUDIO));
     a.seed(1, 10, "original", "voice", None).await;
     fs::write(a.file(1, "original"), AUDIO).unwrap();
     let settings = DrainSettings {
@@ -509,7 +515,7 @@ async fn synchronous_file_refusal_preserves_engine_identity() {
 async fn repair_restores_verified_twins_and_only_refetches_when_permitted() {
     let a = Archive::new().await;
     let r = a.runner();
-    let digest = format!("{:x}", Sha256::digest(AUDIO));
+    let digest = hex::encode(Sha256::digest(AUDIO));
     a.seed(1, 1, "missing", "voice", Some(&digest)).await;
     a.seed(2, 2, "missing", "voice", Some(&digest)).await;
     let media = r
@@ -972,4 +978,30 @@ async fn polling_without_a_submission_key_only_shares_by_job_metadata() {
         ]
     );
     assert_eq!(a.updates.0.lock().unwrap().len(), 3);
+}
+
+// F039: an edit can replace a message's media while its transcript waits.
+// The completion still reaches the chat through the historical copy.
+#[tokio::test]
+async fn completion_of_replaced_media_still_names_its_chat() {
+    let a = Archive::new().await;
+    a.seed(1, 10, "current", "voice", Some("digest")).await;
+    sqlx::raw_sql(
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,10,1,'replaced',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(account_id,media_id,status,idempotency_key,job_id,requested_at,created_at)
+         VALUES (1,'replaced','running','digest','jv',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .execute(a.pool())
+    .await
+    .unwrap();
+    let r = a.runner();
+    assert_eq!(r.fill_job("jv", &done()).await.unwrap(), [1]);
+    let events = a.updates.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        [
+            json!({"account_id":1,"chat_id":10,"message_id":1,"media_id":"replaced","transcript_id":1,"status":"done"})
+        ]
+    );
 }

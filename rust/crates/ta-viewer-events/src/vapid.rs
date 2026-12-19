@@ -6,10 +6,7 @@ use p256::{
     PublicKey, SecretKey,
     ecdh::EphemeralSecret,
     ecdsa::{Signature, SigningKey, signature::Signer},
-    elliptic_curve::{
-        rand_core::{OsRng, RngCore},
-        sec1::ToEncodedPoint,
-    },
+    elliptic_curve::{Generate, sec1::ToSec1Point},
     pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
 };
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -28,7 +25,7 @@ fn decode(encoded: &str) -> Option<Vec<u8>> {
 
 impl Keys {
     fn from_secret(key: SecretKey) -> Self {
-        let public = B64.encode(key.public_key().to_encoded_point(false));
+        let public = B64.encode(key.public_key().to_sec1_point(false));
         Self {
             private: key.into(),
             public,
@@ -72,7 +69,7 @@ impl Keys {
         if let Some((secret, public)) = pair {
             return Ok(Self::parse(&secret, &public));
         }
-        let key = SecretKey::random(&mut OsRng);
+        let key = SecretKey::generate();
         let Ok(pem) = key.to_pkcs8_pem(LineEnding::LF) else {
             return Ok(None);
         };
@@ -134,6 +131,18 @@ impl App {
     }
 }
 
+/// The browser keys `encrypt` can use: `p256dh` an uncompressed P-256 point
+/// (65 octets) and `auth` 16 octets, both base64url as the browser sends them.
+pub fn valid_keys(p256dh: &str, auth: &str) -> bool {
+    let (Some(client), Some(auth)) = (decode(p256dh), decode(auth)) else {
+        return false;
+    };
+    client.len() == 65
+        && client[0] == 4
+        && auth.len() == 16
+        && PublicKey::from_sec1_bytes(&client).is_ok()
+}
+
 pub fn encrypt(p256dh: &str, auth: &str, data: &[u8]) -> Option<Vec<u8>> {
     // 86 octets of record header, one delimiter and a 16-octet GCM tag.
     if data.len() > 3993 {
@@ -145,15 +154,14 @@ pub fn encrypt(p256dh: &str, auth: &str, data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let peer = PublicKey::from_sec1_bytes(&client).ok()?;
-    let ephemeral = EphemeralSecret::random(&mut OsRng);
-    let server = ephemeral.public_key().to_encoded_point(false);
+    let ephemeral = EphemeralSecret::generate();
+    let server = ephemeral.public_key().to_sec1_point(false);
     let secret = ephemeral.diffie_hellman(&peer);
     let mut ikm = [0; 32];
     Hkdf::<Sha256>::new(Some(&auth), secret.raw_secret_bytes())
         .expand_multi_info(&[b"WebPush: info\0", &client, server.as_bytes()], &mut ikm)
         .ok()?;
-    let mut salt = [0; 16];
-    OsRng.fill_bytes(&mut salt);
+    let salt = <[u8; 16]>::generate();
     let hkdf = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut cek = [0; 16];
     let mut nonce = [0; 12];

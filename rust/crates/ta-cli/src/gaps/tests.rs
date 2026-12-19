@@ -38,6 +38,8 @@ type Request = (i32, i32, Result<Page>);
 struct Fake {
     resolved: Mutex<Vec<i64>>,
     requests: Mutex<VecDeque<Request>>,
+    /// A listener confirmation committed while the attachment downloads.
+    confirmation: Mutex<Option<(sqlx::SqlitePool, String, String)>>,
 }
 
 impl Source for Fake {
@@ -75,6 +77,15 @@ impl Source for Fake {
     ) -> Result<()> {
         assert_eq!((peer.id, id, file.id), (PeerId::user(CHAT).unwrap(), 2, 91));
         assert!(!path.exists());
+        let confirmation = self.confirmation.lock().unwrap().take();
+        if let Some((pool, key, value)) = confirmation {
+            sqlx::query("INSERT INTO metadata(key,value) VALUES($1,$2)")
+                .bind(key)
+                .bind(value)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         std::fs::write(path, b"pdf")?;
         Ok(())
     }
@@ -322,9 +333,8 @@ async fn skips_excluded_topics_and_bad_rows_but_flushes_good_tail() {
     assert_eq!(row, ("recovered 5".into(), "Fixture".into(), 9, 1));
 }
 
-#[tokio::test]
-async fn sparse_pages_preserve_document_and_reaction_snapshot() {
-    let f = Fixture::new(&[1, 9]).await;
+/// Message 2 with a three-byte document and four paid reactions.
+fn document_with_reactions() -> t::Message {
     let mut item = message(2);
     item.media = Some(
         t::MessageMediaDocument {
@@ -378,6 +388,13 @@ async fn sparse_pages_preserve_document_and_reaction_snapshot() {
         }
         .into(),
     );
+    item
+}
+
+#[tokio::test]
+async fn sparse_pages_preserve_document_and_reaction_snapshot() {
+    let f = Fixture::new(&[1, 9]).await;
+    let item = document_with_reactions();
     let mut first = page(&[], Some(2)).unwrap();
     first.messages.push(item.into());
     let report = f
@@ -400,4 +417,108 @@ async fn sparse_pages_preserve_document_and_reaction_snapshot() {
     let counts: (String, i32, String) = sqlx::query_as("SELECT emoji,count,source FROM reaction_history WHERE account_id=1 AND chat_id=17 AND message_id=2")
         .fetch_one(f.pool()).await.unwrap();
     assert_eq!(counts, ("paid".into(), 4, "backup".into()));
+}
+
+// 9.x 845b5bbe: the page's reactions carry the time the page arrived, not
+// the time its attachments finished. A listener confirmation newer than the
+// page, committed during the download, wins.
+#[tokio::test]
+async fn page_receipt_time_is_taken_before_media_downloads() {
+    let arrived = page(&[], None).unwrap().received;
+    let scan = async |confirmation: Option<String>| {
+        let f = Fixture::new(&[1, 9]).await;
+        let mut first = page(&[], Some(2)).unwrap();
+        first.messages.push(document_with_reactions().into());
+        let mut scan = f.scan([
+            (1, 9, Ok(first)),
+            (2, 9, page(&[], Some(6))),
+            (6, 9, page(&[8], None)),
+        ]);
+        scan.source.confirmation = Mutex::new(confirmation.map(|value| {
+            (
+                f.pool().clone(),
+                "reaction_observed_us:1:17:2".to_string(),
+                value,
+            )
+        }));
+        let report = scan.run(None).await.unwrap();
+        assert_eq!((report.total_recovered, report.errors), (2, 0));
+        drop(scan);
+        f
+    };
+    let f = scan(None).await;
+    let stamped: (i32, chrono::NaiveDateTime) = sqlx::query_as(
+        "SELECT count,observed_at FROM reaction_history WHERE account_id=1 AND chat_id=17 AND message_id=2",
+    )
+    .fetch_one(f.pool())
+    .await
+    .unwrap();
+    assert_eq!(stamped, (4, arrived));
+    let newer = (arrived + chrono::TimeDelta::seconds(1))
+        .and_utc()
+        .timestamp_micros()
+        .to_string();
+    let f = scan(Some(newer.clone())).await;
+    let left: (i64, i64, String) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM reaction_history WHERE account_id=1 AND chat_id=17),
+         (SELECT COUNT(*) FROM reactions WHERE account_id=1 AND chat_id=17),
+         (SELECT value FROM metadata WHERE key='reaction_observed_us:1:17:2')",
+    )
+    .fetch_one(f.pool())
+    .await
+    .unwrap();
+    assert_eq!(left, (0, 0, newer));
+}
+
+// A rejected session ends the scan at once, as it ends the sweep: the next
+// range is never requested and the caller reports a sign-in problem. Before,
+// each range and chat counted one error and the scan kept asking Telegram.
+#[tokio::test]
+async fn a_rejected_session_stops_the_scan_and_asks_nothing_more() {
+    let f = Fixture::new(&[1, 8, 11]).await;
+    let scan = f.scan([(1, 8, Err(Error::Unauthorized))]);
+    assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
+    assert!(scan.source.requests.lock().unwrap().is_empty());
+    assert_eq!(f.ids(1).await, [1, 8, 11]);
+}
+
+// Ranges recovered before the session is rejected are committed, so the
+// viewer's cached totals are refreshed for them before the scan reports the
+// sign-in problem, as 9.14.2 refreshes them after every recovery.
+#[tokio::test]
+async fn a_rejected_session_still_refreshes_totals_for_what_it_recovered() {
+    let f = Fixture::new(&[1, 8, 11]).await;
+    let scan = f.scan([
+        (1, 8, page(&[2, 3, 4, 5, 6, 7], None)),
+        (8, 11, Err(Error::Unauthorized)),
+    ]);
+    assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
+    assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6, 7, 8, 11]);
+    let cache: String = sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+        .fetch_one(f.pool())
+        .await
+        .expect("cached totals were not refreshed after the recovery");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&cache).unwrap()["messages"],
+        9
+    );
+}
+
+// Only a rejected session stops the scan. Every other Telegram error costs
+// the chat or range it hit, as in 9.14.2.
+#[test]
+fn only_auth_errors_read_as_a_rejected_session() {
+    use super::telegram::rejected;
+    assert!(matches!(
+        rejected(ta_telegram::Error::Unauthorized),
+        Error::Unauthorized
+    ));
+    assert!(matches!(
+        rejected(ta_telegram::Error::CodeExpired),
+        Error::Unauthorized
+    ));
+    assert!(matches!(
+        rejected(ta_telegram::Error::Stopped),
+        Error::Client
+    ));
 }

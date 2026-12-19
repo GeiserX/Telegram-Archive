@@ -1,4 +1,4 @@
-//! SQLx access to Python Telegram Archive databases. Opening and schema
+//! SQLx access to Python Archive-TG databases. Opening and schema
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;
@@ -8,17 +8,19 @@ mod migrate;
 mod schema;
 mod settings;
 mod share;
+mod stamp;
 mod viewer;
 
 pub use connect::{connect, postgres_options, read_stamp};
-pub use migrate::{HEAD, migrate};
+pub use migrate::{HEAD, Migrated, OPTIONAL_INDEXES, migrate, migrate_report};
 pub use schema::Capabilities;
-pub use settings::sqlite_url;
+pub use settings::{literal_sqlite_name, sqlite_url};
 pub use share::{
     Claimant, Collision, PushOwner, PushStore, lock_name, purge_channels, purge_channels_many,
     push_owner, share_link_name, share_username,
 };
 use sqlx::{PgPool, SqlitePool};
+pub use stamp::Stamp;
 pub use viewer::AvatarPhotos;
 
 #[derive(Clone, Debug)]
@@ -41,6 +43,11 @@ impl Database {
         migrate(self).await
     }
 
+    /// [Database::migrate], and report what it had to leave undone.
+    pub async fn migrate_report(&self) -> Result<Migrated> {
+        migrate_report(self).await
+    }
+
     pub async fn close(&self) {
         match self {
             Self::Sqlite(pool) => pool.close().await,
@@ -57,12 +64,50 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
+    #[error(
+        "ambiguous archive database URL: it reads both as a host with a query and as a login on another host. Percent-encode the user name and password: ? as %3F and @ as %40"
+    )]
+    AmbiguousUrl,
+    #[error(
+        "unsupported or conflicting ssl setting in the archive database URL: use one of disable, allow, prefer, require, verify-ca or verify-full"
+    )]
+    InvalidSsl,
     #[error("could not open archive database")]
     Open,
     #[error("file is not a database")]
     NotDatabase,
+    /// `target` is the plain SQLite path, or the PostgreSQL
+    /// `user@host:port/database`, never its password or query string.
+    /// `cause` is the driver's own text.
+    #[error("could not open archive database {target}: {cause}")]
+    OpenAt { target: String, cause: String },
     #[error("archive database operation failed")]
     Sql,
+    /// SQLite 5, after waiting DATABASE_TIMEOUT.
+    #[error(
+        "the archive database is busy: another program held its lock longer than DATABASE_TIMEOUT; stop that program or raise DATABASE_TIMEOUT"
+    )]
+    Busy,
+    /// SQLite 6: two statements of this program met on one table.
+    #[error(
+        "an archive database table is locked by another statement in this program; try again, and report it if it repeats"
+    )]
+    Locked,
+    /// SQLite 8. A WAL archive also needs its -wal and -shm files writable:
+    /// SQLite gives them the database file's mode when it creates them.
+    #[error(
+        "the archive database is read-only: let this program write the database file, its -wal and -shm files and its folder, and check that the volume is not mounted read-only"
+    )]
+    ReadOnly,
+    /// SQLite 13.
+    #[error("the disk that holds the archive database is full: free some space and try again")]
+    Full,
+    /// SQLite 5 when the legacy rebuild asks for its exclusive lock. The
+    /// rebuild sets busy_timeout=0, so it fails at once instead of waiting.
+    #[error(
+        "the archive upgrade needs the database to itself: stop the viewer and every other program that uses it, then run the upgrade again"
+    )]
+    UpgradeBusy,
     #[error("unsupported or ambiguous Alembic revision")]
     UnknownRevision,
     #[error("archive upgrade committed, but SQLite connection cleanup failed")]
@@ -73,20 +118,63 @@ pub enum Error {
     RebuildSpace,
     #[error("database does not have the expected archive schema")]
     Incompatible,
+    /// A PostgreSQL archive below the head, with tables from other schemas
+    /// on its search_path. v10 never spreads an upgrade over two schemas.
+    #[error(
+        "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
+    )]
+    OtherSchemas(String),
 }
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        Self::sqlite_error(error, Self::Sql)
+        sqlite_code(&error)
+            .and_then(Self::sqlite)
+            .unwrap_or(Self::Sql)
     }
 }
 
 impl Error {
-    fn sqlite_error(error: sqlx::Error, fallback: Self) -> Self {
-        // SQLITE_NOTADB. PostgreSQL SQLSTATEs always contain five characters.
-        match error {
-            sqlx::Error::Database(e) if e.code().as_deref() == Some("26") => Self::NotDatabase,
-            _ => fallback,
+    /// The advice for a SQLite result code, extended or primary.
+    fn sqlite(code: i32) -> Option<Self> {
+        match code & 0xff {
+            5 => Some(Self::Busy),
+            6 => Some(Self::Locked),
+            8 => Some(Self::ReadOnly),
+            13 => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// The SQLite result code of a SQLite error. A PostgreSQL SQLSTATE is not one.
+pub(crate) fn sqlite_code(error: &sqlx::Error) -> Option<i32> {
+    let sqlx::Error::Database(error) = error else {
+        return None;
+    };
+    error.try_downcast_ref::<sqlx::sqlite::SqliteError>()?;
+    error.code()?.parse().ok()
+}
+
+#[cfg(test)]
+mod sqlite_codes {
+    use super::Error;
+
+    #[test]
+    fn each_sqlite_code_gets_its_own_advice() {
+        for (code, error) in [
+            (5, Error::Busy),
+            (517, Error::Busy),
+            (6, Error::Locked),
+            (262, Error::Locked),
+            (8, Error::ReadOnly),
+            (1032, Error::ReadOnly),
+            (13, Error::Full),
+        ] {
+            assert_eq!(Error::sqlite(code), Some(error), "{code}");
+        }
+        for code in [1, 14, 19, 2067] {
+            assert_eq!(Error::sqlite(code), None, "{code}");
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Public presentation routes and common HTTP policy for Telegram Archive.
+//! Public presentation routes and common HTTP policy for Archive-TG.
 mod assets;
 mod docs;
 mod health;
@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 use axum::{
     Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, Uri, header, uri::Authority},
+    http::{StatusCode, Uri, header},
     middleware,
     response::{Html, IntoResponse, Response},
     routing::{any, get},
@@ -120,28 +120,21 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     // Preflight must run before method dispatch so Axum does not add an Allow header.
-    // The v10 shape layer sits inside CORS so it sees the handler's own response.
-    Router::new()
-        .fallback_service(application)
-        .layer(middleware::from_fn(ta_viewer_shape::layer))
-        .layer(middleware::from_fn_with_state(cors, policy::apply))
+    // The v10 shape layer and CatchPanicLayer sit inside CORS so caught panics still
+    // receive CORS and security headers.
+    ta_viewer_shape::wrap(application)
         .layer(CatchPanicLayer::custom(|_| {
             ViewerError::Internal.into_response()
         }))
+        .layer(middleware::from_fn_with_state(cors, policy::apply))
 }
 
-async fn redirect(uri: Uri, headers: HeaderMap) -> Response {
-    let path = uri.path().strip_suffix('/').unwrap_or("/static/");
-    let mut location = String::new();
-    if let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<Authority>().ok())
-        .filter(|v| !v.as_str().contains('@'))
-    {
-        location = format!("{}://{host}", uri.scheme_str().unwrap_or("http"));
-    }
-    location.push_str(path);
+async fn redirect(uri: Uri) -> Response {
+    let mut location = uri
+        .path()
+        .strip_suffix('/')
+        .unwrap_or("/static/")
+        .to_owned();
     if let Some(query) = uri.query() {
         location.push('?');
         location.push_str(query);

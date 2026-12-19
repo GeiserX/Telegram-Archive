@@ -402,6 +402,121 @@ async fn postgres_lifecycle() {
     db.close().await;
 }
 
+// On PostgreSQL, end-all must hold each ended session's share link until it
+// has purged the link's current name. Otherwise the link can be renamed in
+// between, another link can claim the freed name and register a channel,
+// and end-all deletes that other link's channel.
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_end_all_holds_the_link_until_its_name_is_purged() {
+    use std::time::Duration;
+    let socket = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("viewer_test")
+        .database("access_test")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    // Link 1 is named token:a now. Its session was minted under an older name.
+    sqlx::raw_sql(
+        "INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES (1,'one','616263','a','operator','[]','[\"room\"]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('old','token:x','token',1,extract(epoch from now()),extract(epoch from now()));",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Hold token:a's name lock, as a registration does, so end-all stops
+    // after reading the link's name and before purging it.
+    let mut registrar = pool.begin().await.unwrap();
+    ta_db::lock_name(&mut *registrar, "token:a").await.unwrap();
+    let ender_db = db.clone();
+    let ender = tokio::spawn(async move { store::end_all(&ender_db, None, None, false).await });
+    let mut waiting = false;
+    for _ in 0..500 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE locktype='advisory' AND classid=1182 AND NOT granted",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(waiting, "end-all never reached the purge of token:a");
+
+    // Rename link 1 away from token:a, bounded by lock_timeout.
+    let mut renamer = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *renamer)
+        .await
+        .unwrap();
+    let renamed = sqlx::query("UPDATE viewer_tokens SET label='b' WHERE id=1")
+        .execute(&mut *renamer)
+        .await;
+    if renamed.is_ok() {
+        renamer.commit().await.unwrap();
+        // Link 2 claims the freed name and registers a channel under it.
+        sqlx::raw_sql(
+            "INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+             VALUES (2,'two','616263','a','operator','[]','[\"room\"]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+             VALUES ('https://example.invalid/reclaimed','sample','sample','token:a')",
+        )
+        .execute(&mut *registrar)
+        .await
+        .unwrap();
+    } else {
+        renamer.rollback().await.unwrap();
+    }
+    registrar.commit().await.unwrap();
+    let (ended, kept) = ender.await.unwrap().unwrap();
+    assert_eq!((ended.len(), kept), (1, false));
+    if renamed.is_ok() {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM push_subscriptions WHERE endpoint='https://example.invalid/reclaimed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            left, 1,
+            "end-all purged token:a after link 1 gave it up and link 2 claimed it"
+        );
+    }
+    let code = renamed
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code().map(|c| c.into_owned()));
+    assert_eq!(
+        code.as_deref(),
+        Some("55P03"),
+        "the rename must wait for end-all's lock on link 1"
+    );
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    db.close().await;
+}
+
 #[tokio::test]
 async fn setup_proxy_and_anonymous() {
     let db = memory().await;
@@ -696,6 +811,44 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
 }
 
+// 9.x stores and compares SQLite times as text with six fractional digits.
+// A link is still valid at its exact expiry second (`expires_at >= now`),
+// and the times this exchange writes carry all six digits.
+#[tokio::test]
+async fn share_times_are_written_and_compared_as_9x_text() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,expires_at)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'demo','operator','[]','[\"room\"]','2030-01-01 00:00:00.000000')");
+    let a = app(&db, config());
+    let expiry = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    {
+        let _clock = ta_clock::fix(expiry);
+        request(&a, "/auth/token", SHARE, &[], 200).await;
+    }
+    {
+        let _clock = ta_clock::fix(expiry + chrono::Duration::microseconds(1));
+        request(&a, "/auth/token", SHARE, &[], 401).await;
+    }
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let used: String = sqlx::query_scalar("SELECT CAST(last_used_at AS TEXT) FROM viewer_tokens")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(used, "2030-01-01 00:00:00.000000");
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT CAST(created_at AS TEXT) FROM viewer_audit_log ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        audited,
+        ["2030-01-01 00:00:00.000000", "2030-01-01 00:00:00.000001"]
+    );
+}
+
 #[tokio::test]
 async fn long_share_labels_mint_a_username_that_fits() {
     let db = memory().await;
@@ -880,7 +1033,410 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
     assert_eq!(channels().await, ["https://example.invalid/3"]);
 }
 
+// A stale session of a renamed share link must never delete channels now
+// owned by another principal under its old label, whether the stale session
+// logs out or the renamed link is revoked.
+#[tokio::test]
+async fn stale_renamed_share_session_never_purges_new_owners_channels() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids)
+         VALUES (1,'a','h1','s','operator','[]'), (2,'a','h2','s','operator','[]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('s1','token:a','token',1,unixepoch(),unixepoch()),
+                ('s1-second','token:a','token',1,unixepoch(),unixepoch());
+         UPDATE viewer_tokens SET label='b' WHERE id=1;
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/token2','sample','sample','token:a'),
+                ('https://example.invalid/token1','sample','sample','token:b')"
+    );
+    // The rows above hold raw cookies, as 9.x wrote them. Startup stores
+    // them as session ids, which end_session looks up.
+    assert_eq!(protect_sessions(&db).await.unwrap(), 2);
+    let remaining = || {
+        let db = &db;
+        async move {
+            let Database::Sqlite(pool) = db else {
+                unreachable!()
+            };
+            sqlx::query_scalar::<_, String>(
+                "SELECT endpoint FROM push_subscriptions ORDER BY endpoint",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Path (a): logging out s1 purges token 1's current name (`token:b`) and
+    // leaves token 2's channel under `token:a` intact.
+    end_session(&db, "s1").await.unwrap();
+    assert_eq!(remaining().await, ["https://example.invalid/token2"]);
+    // Path (b): revoking token 1 (with another stale `token:a` session) also
+    // leaves token 2's channel under `token:a` intact.
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/token1b','sample','sample','token:b')"
+    );
+    revoke_share(&db, 1).await.unwrap();
+    assert_eq!(remaining().await, ["https://example.invalid/token2"]);
+}
+
+// End-all with keep_current=true preserves the kept master's legacy unnamed
+// 9.x channels (username NULL or empty string).
+#[tokio::test]
+async fn end_all_keep_current_preserves_legacy_unnamed_channels() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let master_cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('other-sess','reader','viewer',unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/null','sample','sample',NULL),
+                ('https://example.invalid/empty','sample','sample',''),
+                ('https://example.invalid/reader','sample','sample','reader')"
+    );
+    request(
+        &a,
+        "/api/admin/sessions/end-all",
+        r#"{"keep_current":true}"#,
+        &[("cookie", &master_cookie)],
+        200,
+    )
+    .await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        [
+            "https://example.invalid/empty",
+            "https://example.invalid/null"
+        ]
+    );
+}
+
+// On SQLite WAL, end_session must take the write lock up front (BEGIN
+// IMMEDIATE). A deferred BEGIN reads first and then upgrades to a write; if
+// another connection commits a write in between, the upgrade fails with
+// SQLITE_BUSY_SNAPSHOT (517).
+#[tokio::test]
+async fn end_session_uses_begin_immediate_on_sqlite() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "ta-access-m1-{}-{}.db",
+        std::process::id(),
+        ta_clock::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::ZERO);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts.clone())
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool);
+    db.migrate().await.unwrap();
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('s1','reader','viewer',unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/m1','sample','sample','reader')"
+    );
+    // The rows above hold raw cookies, as 9.x wrote them. Startup stores
+    // them as session ids, which end_session looks up.
+    assert_eq!(protect_sessions(&db).await.unwrap(), 1);
+
+    let writer_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let writer_blocked = Arc::new(AtomicBool::new(false));
+    let wp = writer_pool.clone();
+    let wb = writer_blocked.clone();
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            // Try a concurrent write on a second connection right after
+            // end_session's initial SELECT. With BEGIN IMMEDIATE, end_session
+            // already holds the write lock so this writer is blocked
+            // (SQLITE_BUSY). With a deferred BEGIN, this writer commits and
+            // advances the WAL, causing end_session's DELETE to fail with
+            // SQLITE_BUSY_SNAPSHOT (517).
+            match wp.begin_with("BEGIN IMMEDIATE").await {
+                Ok(mut tx) => {
+                    sqlx::query(
+                        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                         VALUES ('other','other','viewer',unixepoch(),unixepoch())",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                }
+                Err(_) => wb.store(true, Ordering::SeqCst),
+            }
+        })
+    });
+
+    let result = store::with_after_read_hook(hook, end_session(&db, "s1")).await;
+    writer_pool.close().await;
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+    assert!(
+        result.is_ok(),
+        "end_session failed under concurrent writer: {result:?}"
+    );
+    assert_eq!(
+        result.unwrap(),
+        Some(("reader".to_owned(), "viewer".to_owned()))
+    );
+    assert!(
+        writer_blocked.load(Ordering::SeqCst),
+        "concurrent writer should have been blocked by BEGIN IMMEDIATE"
+    );
+}
+
+// revoke_share reads the link's name before its DELETE. On SQLite a
+// deferred transaction would make that read a snapshot, and a writer that
+// commits before the DELETE would fail it with SQLITE_BUSY_SNAPSHOT (517).
+#[tokio::test]
+async fn revoke_share_uses_begin_immediate_on_sqlite() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "ta-access-revoke-{}-{}.db",
+        std::process::id(),
+        ta_clock::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::ZERO);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts.clone())
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool);
+    db.migrate().await.unwrap();
+    execute!(
+        &db,
+        "INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES (1,'one','616263','a','operator','[]','[\"room\"]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('s1','token:a','token',1,unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/revoke','sample','sample','token:a')"
+    );
+
+    let writer_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let writer_blocked = Arc::new(AtomicBool::new(false));
+    let wp = writer_pool.clone();
+    let wb = writer_blocked.clone();
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            // Right after the name read, try to commit a write on a second
+            // connection. BEGIN IMMEDIATE in revoke_share blocks it.
+            match wp.begin_with("BEGIN IMMEDIATE").await {
+                Ok(mut tx) => {
+                    sqlx::query(
+                        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                         VALUES ('other','other','viewer',unixepoch(),unixepoch())",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                }
+                Err(_) => wb.store(true, Ordering::SeqCst),
+            }
+        })
+    });
+
+    let result = store::with_after_read_hook(hook, revoke_share(&db, 1)).await;
+    let left = (
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE source_token_id=1"
+        ),
+        count!(&db, "SELECT COUNT(*) FROM push_subscriptions"),
+    );
+    writer_pool.close().await;
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+    assert!(
+        result.is_ok(),
+        "revoke_share failed under a concurrent writer: {result:?}"
+    );
+    assert_eq!(left, (0, 0), "the share session or its channel survived");
+    assert!(
+        writer_blocked.load(Ordering::SeqCst),
+        "the concurrent writer should have been blocked by BEGIN IMMEDIATE"
+    );
+}
+
+// The end_session hook belongs to the task that installed it. Tests run in
+// parallel in one process, so an end_session on another database, in
+// another task, must neither take nor run it.
+#[tokio::test]
+async fn the_end_session_hook_reaches_only_its_own_task() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (mine, other) = (memory().await, memory().await);
+    for db in [&mine, &other] {
+        execute!(
+            db,
+            "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+             VALUES ('s1','reader','viewer',unixepoch(),unixepoch())"
+        );
+        assert_eq!(protect_sessions(db).await.unwrap(), 1);
+    }
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            flag.store(true, Ordering::SeqCst);
+        })
+    });
+    store::with_after_read_hook(hook, async {
+        let parallel = tokio::spawn(async move { end_session(&other, "s1").await.unwrap() });
+        assert!(parallel.await.unwrap().is_some());
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "an end_session in another task took this task's hook"
+        );
+        assert!(end_session(&mine, "s1").await.unwrap().is_some());
+    })
+    .await;
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the hook never ran in its own task"
+    );
+}
+
+// A logout can end the kept session while end-all runs. Then no master
+// session is kept, so the unnamed 9.x master channels go with the rest.
+#[tokio::test]
+async fn end_all_keeps_unnamed_channels_only_while_the_kept_session_lives() {
+    let db = memory().await;
+    let unnamed = || async {
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM push_subscriptions WHERE username IS NULL"
+        )
+    };
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/legacy','sample','sample',NULL)"
+    );
+    // Control: a kept session that is still stored keeps them.
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('here','admin','master',unixepoch(),unixepoch())"
+    );
+    assert_eq!(protect_sessions(&db).await.unwrap(), 1);
+    let (_, kept) = store::end_all(&db, Some("here"), None, false)
+        .await
+        .unwrap();
+    assert!(kept);
+    assert_eq!(unnamed().await, 1);
+    // A kept session that lives only in memory keeps them too.
+    let (_, kept) = store::end_all(&db, Some("memory"), None, true)
+        .await
+        .unwrap();
+    assert!(kept);
+    assert_eq!(unnamed().await, 1);
+    // The kept session is gone: nothing is kept, and they go.
+    execute!(&db, "DELETE FROM viewer_sessions");
+    let (_, kept) = store::end_all(&db, Some("here"), None, false)
+        .await
+        .unwrap();
+    assert!(
+        !kept,
+        "a session that no longer exists was reported as kept"
+    );
+    assert_eq!(
+        unnamed().await,
+        0,
+        "unnamed master channels survived an end-all that kept no session"
+    );
+}
+
 mod sso;
+
+#[tokio::test]
+async fn share_exchange_is_refused_where_its_cookie_cannot_sign_in() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'demo','operator','[]','[\"room\"]')");
+    let unconfigured = Config::from_vars(|_| String::new()).unwrap();
+    let anonymous = Config::from_vars(|key| {
+        if key == "ALLOW_ANONYMOUS_VIEWER" {
+            "true"
+        } else {
+            ""
+        }
+        .to_owned()
+    })
+    .unwrap();
+    let mut proxy_only = config();
+    proxy_only.password.clear();
+    for cfg in [unconfigured, anonymous, proxy_only] {
+        let a = app(&db, cfg);
+        let reply = request(&a, "/auth/token", SHARE, &[], 403).await;
+        assert!(reply.headers.get(header::SET_COOKIE).is_none());
+    }
+    // Behind the proxy the header identity wins over any cookie.
+    let a = app(&db, config());
+    request(&a, "/auth/token", SHARE, &[("x-identity", "sample")], 403).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+    assert_eq!(
+        count!(&db, "SELECT COUNT(*) FROM viewer_tokens WHERE use_count>0"),
+        0
+    );
+    let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+}
 
 #[tokio::test]
 async fn failed_conversion_keeps_all_rows_at_their_original_revision() {

@@ -341,6 +341,10 @@ async fn token_is_returned_once_and_access_edits_revoke_only_its_sessions() {
     let updated = call(&app, "PUT", "tokens/1", json!({"label":"  "}), 200).await;
     assert!(updated["label"].is_null());
     assert_eq!(sessions(&pool).await, stored(&["first", "second"]));
+    // Renaming to an empty label moved token 1 to `token:token:1` and purged
+    // its old `token:shared` channel; re-seed under its current name.
+    assert_eq!(owners(&pool).await, ["token:other"]);
+    channel(&pool, Some("token:token:1")).await;
     for field in [
         json!({"no_download":true}),
         json!({"allowed_chat_refs":["other"]}),
@@ -349,7 +353,7 @@ async fn token_is_returned_once_and_access_edits_revoke_only_its_sessions() {
         call(&app, "PUT", "tokens/1", field, 200).await;
         assert_eq!(sessions(&pool).await, stored(&["second"]));
         assert_eq!(owners(&pool).await, ["token:other"]);
-        session(&pool, "first", "token:shared", Some(1)).await;
+        session(&pool, "first", "token:token:1", Some(1)).await;
     }
     call(&app, "DELETE", "tokens/1", Value::Null, 200).await;
     assert_eq!(sessions(&pool).await, stored(&["second"]));
@@ -474,6 +478,7 @@ const COOKIE: &[(&str, &str)] = &[("cookie", "misc=sample; viewer_auth=current")
 #[tokio::test]
 async fn end_all_validates_first_and_clears_cookie_even_if_audit_fails() {
     let (pool, app) = setup().await;
+    link(&app, "one").await;
     session(&pool, "current", "operator", None).await;
     session(&pool, "other", "reader", None).await;
     session(&pool, "share", "token:one", Some(1)).await;
@@ -549,7 +554,7 @@ async fn end_all_reads_the_session_cookie_like_the_access_layer() {
             "{cookie}"
         );
         assert!(!set.contains_key("set-cookie"));
-        assert_eq!(sessions(&pool).await, ["current"], "{cookie}");
+        assert_eq!(sessions(&pool).await, stored(&["current"]), "{cookie}");
         let (set, response) = send(&app, "POST", END, "", &headers, 200).await;
         assert_eq!(
             response,
@@ -746,7 +751,7 @@ async fn account_changes_and_their_push_cleanup_commit_together() {
     call(&app, "DELETE", "viewers/1", Value::Null, 500).await;
     // Neither change committed without its push cleanup.
     assert_eq!(hash().await, Some(Some("fixture".into())));
-    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(sessions(&pool).await, stored(&["current"]));
     assert_eq!(owners(&pool).await, ["reader"]);
     sqlx::query("DROP TRIGGER refuse_purge")
         .execute(&pool)
@@ -925,33 +930,30 @@ async fn run(pool: &SqlitePool, sql: &str) {
         .unwrap();
 }
 
-// A session keeps the name it was redeemed under. After a rename, revoking or
-// deleting the link must still remove that older name's channels, in the same
-// transaction as the change, so a failure leaves everything for the retry.
+// After a rename, revoking or deleting the link purges its current name
+// atomically (so a failed purge leaves everything for the retry), and never
+// touches channels under its old name, which another principal may own now.
 #[tokio::test]
-async fn revoking_or_deleting_a_renamed_link_removes_its_sessions_older_names() {
+async fn revoking_or_deleting_a_renamed_link_purges_only_its_current_name() {
     for (method, body) in [("PUT", json!({"is_revoked":true})), ("DELETE", Value::Null)] {
         let (pool, app) = setup().await;
         link(&app, "old").await;
         session(&pool, "redeemed", "token:old", Some(1)).await;
         call(&app, "PUT", "tokens/1", json!({"label":"new"}), 200).await;
-        // The rename removed the old name's channel. One that 9.x wrote under
-        // the old name afterwards still belongs to the redeemed session.
         assert!(owners(&pool).await.is_empty());
-        run(
-            &pool,
-            "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
-            VALUES ('https://push.invalid/late', 'token:old', 'fixture', 'fixture')",
-        )
-        .await;
+        // A new link reuses the old label and subscribes, while token 1
+        // subscribes under its current name.
+        link(&app, "old").await;
+        channel(&pool, Some("token:old")).await;
+        channel(&pool, Some("token:new")).await;
         run(&pool, REFUSE_PURGE).await;
         call(&app, method, "tokens/1", body.clone(), 500).await;
-        assert_eq!(sessions(&pool).await, ["redeemed"]);
-        assert_eq!(owners(&pool).await, ["token:old"]);
+        assert_eq!(sessions(&pool).await, stored(&["redeemed"]));
+        assert_eq!(owners(&pool).await, ["token:new", "token:old"]);
         run(&pool, "DROP TRIGGER refuse_purge").await;
         call(&app, method, "tokens/1", body, 200).await;
         assert!(sessions(&pool).await.is_empty(), "{method}");
-        assert!(owners(&pool).await.is_empty(), "{method}");
+        assert_eq!(owners(&pool).await, ["token:old"], "{method}");
     }
 }
 
@@ -1110,4 +1112,361 @@ async fn end_all_removes_the_channels_of_every_session_it_ends() {
             .await
             .unwrap();
     assert_eq!(left, [Some("other".to_owned())]);
+}
+
+// End-all with keep_current=true preserves the kept master's legacy unnamed
+// 9.x channels (username NULL or empty string).
+#[tokio::test]
+async fn end_all_keep_current_preserves_legacy_unnamed_channels() {
+    let (pool, app) = setup().await;
+    session(&pool, "kept-master", "operator", None).await;
+    session(&pool, "ended-viewer", "reader", None).await;
+    for name in [Some(""), None] {
+        channel(&pool, name).await;
+    }
+    let (_, response) = send(
+        &app,
+        "POST",
+        &format!("{END}?keep_current=true"),
+        "",
+        &[("cookie", "viewer_auth=kept-master")],
+        200,
+    )
+    .await;
+    assert_eq!(response["ended"], 1);
+    assert_eq!(response["current_session_ended"], false);
+    let left: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT username FROM push_subscriptions ORDER BY username NULLS FIRST")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        [None, Some(String::new()), Some("operator".to_owned())]
+    );
+}
+
+// End-all must never purge push channels under a stale pre-rename share-link
+// username: after a share link is renamed and another principal takes the old
+// name, end-all purges the renamed link's current name and keeps the new
+// owner's channel (even when the stale session is also in LiveSessions).
+#[tokio::test]
+async fn end_all_does_not_purge_stale_renamed_share_name() {
+    let (pool, app) = setup().await;
+    let memory = Arc::new(Memory(std::sync::Mutex::new(vec![(
+        "s1".into(),
+        "token:old".into(),
+    )])));
+    let cache: Arc<dyn LiveSessions> = memory;
+    let app = app.layer(Extension(cache));
+
+    link(&app, "old").await;
+    session(&pool, "s1", "token:old", Some(1)).await;
+    call(&app, "PUT", "tokens/1", json!({"label": "new"}), 200).await;
+    assert!(owners(&pool).await.is_empty());
+
+    // Another principal takes the old name and subscribes, while token 1
+    // subscribes under its current name.
+    link(&app, "old").await;
+    channel(&pool, Some("token:old")).await;
+    channel(&pool, Some("token:new")).await;
+
+    let (_, response) = send(&app, "POST", END, "", &[], 200).await;
+    assert_eq!(response["ended"], 1);
+    assert_eq!(owners(&pool).await, ["token:old"]);
+}
+
+// End-all through the session cache. The cache keeps each session under its
+// cookie, while viewer_sessions stores the hashed id. A session in both is
+// one session: it is counted once, leaves the cache, so its cookie no longer
+// signs in there, and its owner's channel goes. A session only in the cache
+// is ended too.
+#[tokio::test]
+async fn end_all_through_the_cache_counts_each_session_once() {
+    let (pool, app) = setup().await;
+    let memory = Arc::new(Memory(std::sync::Mutex::new(vec![
+        ("both".into(), "reader".into()),
+        ("cache-only".into(), "visitor".into()),
+    ])));
+    let cache: Arc<dyn LiveSessions> = memory.clone();
+    let app = app.layer(Extension(cache));
+    session(&pool, "both", "reader", None).await;
+    for name in ["reader", "visitor", "other"] {
+        channel(&pool, Some(name)).await;
+    }
+    let (_, response) = send(&app, "POST", END, "", &[], 200).await;
+    assert_eq!(
+        response,
+        json!({"success":true,"ended":2,"current_session_ended":false})
+    );
+    assert!(memory.0.lock().unwrap().is_empty());
+    assert!(sessions(&pool).await.is_empty());
+    assert_eq!(owners(&pool).await, ["other"]);
+}
+
+// Creating an inactive viewer claims nothing in push_owner, so existing
+// channels owned by another principal under that name must survive.
+#[tokio::test]
+async fn creating_an_inactive_viewer_does_not_purge_existing_channels() {
+    let (pool, app) = setup().await;
+    link(&app, "shared").await;
+    channel(&pool, Some("token:shared")).await;
+    call(
+        &app,
+        "POST",
+        "viewers",
+        json!({
+            "username": "token:shared",
+            "password": "fixture-password-0001",
+            "is_active": false,
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(owners(&pool).await, ["token:shared"]);
+}
+
+// On PostgreSQL READ COMMITTED, tokens::update and tokens::delete must lock
+// the viewer_tokens row when reading `before` (SELECT ... FOR UPDATE), so a
+// concurrent rename to a middle name cannot leave a channel under that middle
+// name unpurged.
+#[tokio::test]
+#[ignore = "requires an empty admin_test database on a private PostgreSQL socket"]
+async fn postgres_token_update_and_delete_lock_row_against_concurrent_rename() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use std::time::Duration;
+
+    let socket = std::env::var("TA_ADMIN_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("fixture")
+        .database("admin_test")
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+
+    for (method, body) in [("PUT", json!({"label": "b"})), ("DELETE", Value::Null)] {
+        sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+            .execute(&pool)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let app = router(db.clone()).layer(Extension(master()));
+        let created = call(
+            &app,
+            "POST",
+            "tokens",
+            json!({"label": "a", "allowed_chat_refs": ["one"]}),
+            200,
+        )
+        .await;
+        let id = created["id"].as_i64().unwrap();
+
+        // Hold a row lock on viewer_tokens(id) before starting the concurrent
+        // update/delete. Without FOR UPDATE on share_link_name, the racing
+        // handler reads `before = "token:a"` and then blocks on UPDATE/DELETE.
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query_scalar::<_, i32>("SELECT id FROM viewer_tokens WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+
+        let racing_app = app.clone();
+        let path = format!("tokens/{id}");
+        let racing = tokio::spawn(async move { call(&racing_app, method, &path, body, 200).await });
+
+        // Wait until the racing handler is blocked on our row lock.
+        let mut blocked = false;
+        for _ in 0..100 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            blocked,
+            "{method}: racing handler never blocked on row lock"
+        );
+
+        // Rename the link to middle name "m" and register a channel under
+        // "token:m" before committing.
+        sqlx::query("UPDATE viewer_tokens SET label = 'm' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+             VALUES ('https://push.invalid/middle', 'token:m', 'fixture', 'fixture')",
+        )
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+        holder.commit().await.unwrap();
+
+        racing.await.unwrap();
+        let left: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT username FROM push_subscriptions")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            left.is_empty(),
+            "{method}: middle-name channel survived concurrent rename: {left:?}"
+        );
+    }
+    db.close().await;
+}
+
+// On PostgreSQL, a share login that commits between end-all's scan of the
+// links and its DELETE leaves a session whose link end-all never locked.
+// Locking that link after deleting its session reverses the order token
+// deletes use (link, then sessions), and the two deadlock. End-all must
+// start again instead, so both requests succeed.
+#[tokio::test]
+#[ignore = "requires an empty admin_test database on a private PostgreSQL socket"]
+async fn postgres_end_all_and_token_delete_never_deadlock_over_a_late_login() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use std::time::Duration;
+
+    let socket = std::env::var("TA_ADMIN_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("fixture")
+        .database("admin_test")
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    let app = router(db.clone()).layer(Extension(master()));
+    let mut links = Vec::new();
+    for label in ["one", "two"] {
+        let created = call(
+            &app,
+            "POST",
+            "tokens",
+            json!({"label": label, "allowed_chat_refs": ["one"]}),
+            200,
+        )
+        .await;
+        links.push(created["id"].as_i64().unwrap() as i32);
+    }
+    let insert = |key: &'static str, name: &'static str, link: i32| {
+        sqlx::query(
+            "INSERT INTO viewer_sessions (token, username, role, source_token_id, created_at, last_accessed)
+             VALUES ($1, $2, 'token', $3, 1, 1)",
+        )
+        .bind(ta_scope::viewer_session_id(key))
+        .bind(name)
+        .bind(link)
+    };
+    insert("first", "token:one", links[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Wait until at least `n` lock requests are waiting.
+    let waiters = |n: i64, what: &'static str| {
+        let pool = pool.clone();
+        async move {
+            for _ in 0..500 {
+                let waiting: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE NOT granted")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                if waiting >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what} never waited");
+        }
+    };
+    let status = |app: Router, method: &'static str, path: String, body: &'static str| async move {
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("/api/admin/{path}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = res.status().as_u16();
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (code, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    // Stop end-all after its scan, while it locks the first link.
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM viewer_tokens WHERE id = $1 FOR UPDATE")
+        .bind(links[0])
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let ender = tokio::spawn(status(app.clone(), "POST", "sessions/end-all".into(), "{}"));
+    waiters(1, "end-all on the first link").await;
+    // A login on the second link commits after the scan. Hold its row, so
+    // end-all's DELETE queues on it before the token delete does.
+    insert("late", "token:two", links[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut late = pool.begin().await.unwrap();
+    sqlx::query("SELECT token FROM viewer_sessions WHERE token = $1 FOR UPDATE")
+        .bind(ta_scope::viewer_session_id("late"))
+        .execute(&mut *late)
+        .await
+        .unwrap();
+    first.commit().await.unwrap();
+    waiters(1, "end-all's DELETE on the late session").await;
+    let deleter = tokio::spawn(status(
+        app.clone(),
+        "DELETE",
+        format!("tokens/{}", links[1]),
+        "",
+    ));
+    waiters(2, "the token delete on the late session").await;
+    late.commit().await.unwrap();
+
+    let (ended, ended_body) = ender.await.unwrap();
+    let (deleted, deleted_body) = deleter.await.unwrap();
+    assert_eq!(
+        (ended, deleted),
+        (200, 200),
+        "end-all: {ended_body}; token delete: {deleted_body}"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM viewer_sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    db.close().await;
 }

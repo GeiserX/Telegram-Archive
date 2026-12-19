@@ -1,21 +1,18 @@
-# Rust candidate images
+# Docker images
 
-Use these images for isolated evaluation with synthetic data. Keep the
-Python deployment intact. See the [upgrade and rollback rehearsal](../../docs/rust-rewrite/UPGRADE.md)
-before evaluating an existing archive.
+One Dockerfile builds `drumsergio/archive-tg` and
+`drumsergio/archive-tg-viewer`. Releases publish both as `10.0.0`.
+To move a 9.x archive, follow [Upgrading to 10.0](../../docs/operations/upgrading.md#upgrading-to-100).
+[REHEARSAL.md](REHEARSAL.md) is the synthetic test recipe for that move.
 
-Use a checkout with the integrated Rust workspace and its committed
-`rust/Cargo.lock`. One Dockerfile builds both images from the same
-`telegram-archive` binary. Run both builds from the repository root so the
-viewer can copy the existing frontend. The second build reuses the first
-build's compile stage.
+Use a checkout with the integrated Rust workspace, its committed
+`rust/Cargo.lock` and both image targets. Run both builds from the
+repository root so the viewer can copy the existing frontend.
 
 ```sh
-docker buildx build --load -f rust/docker/Dockerfile --target backup -t ta-backup:local .
-docker buildx build --load -f rust/docker/Dockerfile --target viewer -t ta-viewer:local .
+docker buildx build --load --target backup -t ta-backup:local .
+docker buildx build --load --target viewer -t ta-viewer:local .
 ```
-
-A build without `--target` produces the backup image.
 
 ## Try a disposable archive
 
@@ -64,7 +61,7 @@ for the following mounts.
 | --- | --- |
 | `/data/backups` | Both services use this default `BACKUP_PATH`. It holds `telegram_backup.db` and `media/`. SQLite needs write access to the database directory for sidecars and `.push-secret`. |
 | Separate SQLite directory | Bind the same directory at the same path on both services. Match `DATABASE_URL`, `DB_TYPE`, `DATABASE_PATH`, `DATABASE_DIR` and `DB_PATH`. |
-| `/data/session` or custom `SESSION_DIR` | Backup only. The viewer image has no session folder. Use a fresh private store outside the shared tree. Keep Telegram credentials and existing account directories out of the viewer. |
+| `/data/session` or custom `SESSION_DIR` | Backup only. Use a fresh private store outside the shared tree. Keep Telegram credentials and existing account directories out of the viewer. |
 
 With PostgreSQL, match connection settings and pre-create
 `/data/backups/media` before mounting it read-only in the viewer.
@@ -77,23 +74,9 @@ child mount can cause `EXDEV`. The default `/app/demo-data` is unwritable.
 For `export-chat`, specify `-o /data/backups/chat.json` or stream JSON with
 `-o -`. The default output directory is also under `/app`.
 
-Backup runs `telegram-archive schedule` by default. Arguments replace
-`schedule`. The viewer runs `telegram-archive viewer` by default.
-
-Each image runs only its own role. The backup image refuses `viewer`. The
-viewer image accepts `viewer`, `config <command>` and `--version`, with or
-without a leading `telegram-archive`, and runs other installed programs such
-as `sh` unchanged. Anything else exits 2, so a backup command never runs in
-the viewer. Config commands check the settings of the image they run in:
-
-```sh
-docker compose run --rm --no-deps telegram-backup config check
-docker compose run --rm --no-deps telegram-viewer config check
-```
-
-The viewer wrapper turns the second command into
-`telegram-archive viewer config check`. Config commands never migrate,
-connect to a database or create files. The wrapper sets `TA_CONTAINER_MIGRATE=1` and the CLI resolves
+Both images support `archive-tg` and its `telegram-archive` alias through 10.x.
+Backup runs `archive-tg schedule` by default. Arguments replace
+`schedule`. The wrapper sets `TA_CONTAINER_MIGRATE=1` and the CLI resolves
 the target **after** parsing flags. Commands including `stats` can migrate
 it. Help, parse errors, `auth` and `check-health` skip migration. Explicit
 `migrate` runs once. Run it before starting the viewer. The viewer can
@@ -105,16 +88,9 @@ The backup wrapper accepts legacy `python -m telegram_archive` and
 and `python -m src.setup_auth` map to `auth`. These aliases also accept
 `python3`. Neither native image includes a Python interpreter.
 
-The viewer accepts the old `uvicorn` and `python -m uvicorn` commands for
-`telegram_archive.web.main:app` or `src.web.main:app`, with `--host` and
-`--port`, and run `telegram-archive viewer`. Both wrappers print a notice on stderr when translating a command.
-Remove custom `entrypoint` overrides so Docker runs the wrapper. Other Uvicorn
-flags fail with an explanation. Set `VIEWER_PORT` to match a custom port so
-the Docker health check uses it too. New installations can omit the command
-and set `VIEWER_HOST=0.0.0.0` and `VIEWER_PORT=8000` directly.
-
-For SQLite pushes from a separate backup container,
-set its destination to `VIEWER_HOST=telegram-viewer` on the shared network
+The viewer reads its address and port from `VIEWER_HOST` and
+`VIEWER_PORT`. The image defaults are `0.0.0.0` and `8000`. For SQLite
+pushes from a separate backup container, set its destination to `VIEWER_HOST=telegram-viewer` on the shared network
 and `VIEWER_PORT=8000`. Otherwise backup defaults to `localhost:8080`.
 Update both ports, the published mapping and any custom probe URL together.
 
@@ -136,20 +112,26 @@ Update both ports, the published mapping and any custom probe URL together.
 Use **Rust candidate images** in GitHub Actions with a version such as
 `v10.0.0-rc.1`. Only `vX.Y.Z-rc.N` is accepted, with a positive candidate
 number and no leading zeroes. Choose a fresh number for each publication.
-Do not create a Git tag. Version tags can trigger the Python release workflows.
+The workflow sets the version in its temporary checkout. For example,
+both images tagged `v10.0.0-rc.1` must print `Archive-TG 10.0.0-rc.1`
+when started with `--version`. The shipped Python version stays unchanged.
+Do not create a Git tag. Version tags trigger the release workflows.
 
 Leave **publish** unchecked for validation. The workflow runs locked workspace
 tests and the FFmpeg demo test, then gates publication on those results and
-native Linux amd64 and arm64 builds. Both platforms check that both images
-hold the same binary, CLI startup, each image's role and config commands,
-fresh and stale synthetic heartbeats, generated media, viewer health, the page,
+native Linux amd64 and arm64 builds. Both platforms check CLI startup, fresh
+and stale synthetic heartbeats, generated media, viewer health, the page,
 the web manifest and the service worker. This smoke check does not connect
 a live scheduler or establish full archive parity.
 
 Select `main` and enable **publish** to transfer the tested images to the publish
 job. The run title records the candidate version and source branch. That job uses the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`
-secrets to push and read back both multi-platform manifests. The only
-registry destinations are `drumsergio/telegram-archive:vX.Y.Z-rc.N` and
-`drumsergio/telegram-archive-viewer:vX.Y.Z-rc.N`. The two pushes are separate.
-If one fails, verify both repositories before using either image. The
-workflow leaves stable, `latest` and `dev` tags alone.
+secrets to push and read back both multi-platform manifests. For a 10.x
+candidate, it pushes each image with the `vX.Y.Z-rc.N` tag and copies the
+same digest to its old name.
+
+- Backup: `drumsergio/archive-tg` and `drumsergio/telegram-archive`
+- Viewer: `drumsergio/archive-tg-viewer` and `drumsergio/telegram-archive-viewer`
+
+If any push or copy fails, verify all four repositories before using either
+image. The workflow leaves stable, `latest` and `dev` tags alone.

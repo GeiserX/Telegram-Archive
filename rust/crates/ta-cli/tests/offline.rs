@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Every command runs with a clean environment, temporary paths and no login.
 use serde_json::Value;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     fs,
     path::Path,
@@ -56,12 +58,134 @@ fn invoke(cmd: &mut Command, code: i32) -> (String, String) {
     (stdout, stderr)
 }
 
+// The viewer's startup check reads the marker against its own settings.
+fn viewer_check(settings: &[(&str, &str)]) -> Option<bool> {
+    let config = ta_config::Config::from_map(settings.iter().copied()).unwrap();
+    Database::configured_backup_matches(&config).unwrap()
+}
+
+#[tokio::test]
+async fn a_migrated_archive_is_verified_before_the_first_backup() {
+    let f = Fixture::new();
+    f.migrate();
+    let backups = f.0.path().join("backups");
+    let backups = backups.to_str().unwrap();
+    // Without file IDs (non-unix) the marker cannot prove identity.
+    let verified = if cfg!(unix) { Some(true) } else { None };
+    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), verified);
+    // Control: a viewer set to another database still gets the mismatch.
+    let other = f.0.path().join("other.db");
+    let other = other.to_str().unwrap();
+    assert_eq!(
+        viewer_check(&[("BACKUP_PATH", backups), ("DB_PATH", other)]),
+        Some(false)
+    );
+}
+
+#[test]
+fn migration_creates_a_missing_backup_root_for_the_marker() {
+    let f = Fixture::new();
+    let backups = f.0.path().join("missing/backups");
+    let db = f.0.path().join("elsewhere.db");
+    let (_, err) = invoke(
+        f.base_command()
+            .env("BACKUP_PATH", &backups)
+            .env("DB_PATH", &db)
+            .arg("migrate"),
+        0,
+    );
+    assert!(!err.contains("Cannot record"), "{err}");
+    assert_eq!(
+        viewer_check(&[
+            ("BACKUP_PATH", backups.to_str().unwrap()),
+            ("DB_PATH", db.to_str().unwrap()),
+        ]),
+        cfg!(unix).then_some(true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn migrating_another_database_keeps_the_backup_record() {
+    let f = Fixture::new();
+    f.migrate();
+    let backups = f.0.path().join("backups");
+    let backups = backups.to_str().unwrap();
+    let other = f.0.path().join("other.db");
+    let other = other.to_str().unwrap();
+    invoke(
+        f.base_command()
+            .env("BACKUP_PATH", backups)
+            .env("DB_PATH", other)
+            .arg("migrate"),
+        0,
+    );
+    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), Some(true));
+    assert_eq!(
+        viewer_check(&[("BACKUP_PATH", backups), ("DB_PATH", other)]),
+        Some(false)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_normalizes_the_marker_root_like_the_viewer() {
+    let f = Fixture::new();
+    let root = f.0.path();
+    fs::create_dir_all(root.join("target/child")).unwrap();
+    std::os::unix::fs::symlink("target/child", root.join("link")).unwrap();
+    invoke(
+        f.base_command()
+            .env("BACKUP_PATH", "link/../backups")
+            .arg("migrate"),
+        0,
+    );
+    let backups = root.join("backups");
+    assert_eq!(
+        viewer_check(&[("BACKUP_PATH", backups.to_str().unwrap())]),
+        Some(true)
+    );
+    assert!(backups.join("telegram_backup.db").is_file());
+    assert!(!root.join("target/backups").exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL cluster from ci/integration.sh"]
+async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
+    let socket = std::env::var("TA_CLI_IDENTITY_TEST_SOCKET").unwrap();
+    let url = format!("postgresql://fixture@localhost/identity_test?host={socket}");
+    let root = tempfile::tempdir().unwrap();
+    let backups = root.path().to_str().unwrap();
+    let f = Fixture::new();
+    let out = invoke(
+        f.base_command()
+            .env("DATABASE_URL", &url)
+            .env("BACKUP_PATH", backups)
+            .arg("migrate"),
+        0,
+    )
+    .0;
+    assert!(out.contains("up to date"), "{out}");
+    let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
+    assert_eq!(viewer_check(&settings), Some(true));
+    // Control: another database on the same server still mismatches.
+    let other = format!("postgresql://fixture@localhost/postgres?host={socket}");
+    let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", other.as_str())];
+    assert_eq!(viewer_check(&settings), Some(false));
+}
+
 #[test]
 fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
     let f = Fixture::new();
+    // Windows forbids `?` in a file name; the `%3F` escape is still checked.
+    let name = if cfg!(windows) {
+        "file %3F.db"
+    } else {
+        "file %3F?.db"
+    };
     fs::write(
         f.0.path().join(".env"),
-        "DATABASE_PATH='file %3F?.db'\nTELEGRAM_API_ID=invalid\n",
+        format!("DATABASE_PATH='{name}'\nTELEGRAM_API_ID=invalid\n"),
     )
     .unwrap();
     invoke(
@@ -70,7 +194,7 @@ fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
             .arg("migrate"),
         0,
     );
-    assert!(f.0.path().join("file %3F?.db").is_file());
+    assert!(f.0.path().join(name).is_file());
     assert!(!f.0.path().join("backups/telegram_backup.db").exists());
     let (_, err) = invoke(
         f.command()
@@ -79,6 +203,21 @@ fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
         1,
     );
     assert!(!err.contains("private-value"));
+}
+
+/// The archive's Alembic stamp, if the archive and its version table exist.
+async fn stamp(f: &Fixture) -> Option<String> {
+    if !f.0.path().join("backups/telegram_backup.db").is_file() {
+        return None;
+    }
+    let db = f.db().await;
+    let stamp = sqlx::query_scalar("SELECT version_num FROM alembic_version")
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten();
+    db.close().await;
+    stamp
 }
 
 #[tokio::test]
@@ -96,16 +235,28 @@ async fn container_migrates_only_the_selected_archive_and_preserves_json() {
                 .args(prefix);
             cmd
         };
+        // Every command migrates the selected archive first in the
+        // container, a read included, as 9.14.2's entrypoint does.
         let (out, err) = invoke(container().args(["status", "--json"]), 1);
         let report: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(report["healthy"], false);
-        assert!(err.contains("Database schema is up to date."));
+        assert!(err.contains("Database schema is up to date."), "{err}");
+        assert_eq!(stamp(&f).await.as_deref(), Some(ta_db::HEAD));
+        fs::create_dir(f.0.path().join("export")).unwrap();
+        fs::write(
+            f.0.path().join("export/result.json"),
+            r#"{"id":4,"name":"Synthetic","type":"personal_chat",
+            "messages":[{"id":1,"date_unixtime":"0","text":"sample"}]}"#,
+        )
+        .unwrap();
+        let (out, err) = invoke(
+            container().args(["import", "-p", "export", "--skip-media"]),
+            0,
+        );
+        assert!(out.contains("Import complete:"), "{out}");
+        assert!(err.contains("Database schema is up to date."), "{err}");
+        assert_eq!(stamp(&f).await.as_deref(), Some(ta_db::HEAD));
         let db = f.db().await;
-        let stamp: String = sqlx::query_scalar("SELECT version_num FROM alembic_version")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stamp, ta_db::HEAD);
         sqlx::query(
             "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (8,'demo','private',0)",
         )
@@ -119,8 +270,29 @@ async fn container_migrates_only_the_selected_archive_and_preserves_json() {
         );
         let export: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(export["chat"]["ref"], "demo");
+        // The archives the other flags name are never created or stamped.
         assert!(!f.0.path().join("default").exists());
         assert!(!f.0.path().join("first").exists());
+    }
+}
+
+/// 9.14.2's entrypoint creates a fresh SQLite archive with Alembic, so it is
+/// at head with alembic_version written (scripts/entrypoint.sh:378-382).
+/// A 9.x image rolled back onto the volume reads that stamp.
+#[tokio::test]
+async fn a_read_in_the_container_creates_a_fresh_archive_at_head() {
+    for args in [&["stats"][..], &["list-chats"], &["status", "--json"]] {
+        let f = Fixture::new();
+        let mut cmd = f.command();
+        cmd.env("TA_CONTAINER_MIGRATE", "1").args(args);
+        let status = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&status.stderr);
+        assert_eq!(
+            stamp(&f).await.as_deref(),
+            Some(ta_db::HEAD),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("Database schema is up to date."), "{args:?}");
     }
 }
 
@@ -197,6 +369,45 @@ async fn status_reports_health_and_distinguishes_retry_states() {
         serde_json::json!({"downloaded":1,"pending":1,"exhausted":1,"skipped":1})
     );
     assert!(f.run(&["status"], 0).contains("Archive status: healthy"));
+}
+
+// 9.x reads SCHEDULE only in the scheduler and in status (status.py:176), after
+// the settings have created the folders. Other commands never read it, and
+// `config check` reports it up front.
+#[test]
+fn a_bad_schedule_fails_status_like_9x_and_leaves_other_commands_alone() {
+    let f = Fixture::new();
+    f.migrate();
+    let root = f.0.path();
+    for dir in ["session", "backups/media"] {
+        let _ = fs::remove_dir_all(root.join(dir));
+    }
+    let with_schedule = |args: &[&str]| {
+        let mut cmd = f.base_command();
+        cmd.env("BACKUP_PATH", root.join("backups"))
+            .env("SESSION_DIR", root.join("session"))
+            .env("SCHEDULE", "invalid")
+            .args(args);
+        cmd
+    };
+    let (out, err) = invoke(&mut with_schedule(&["status"]), 1);
+    assert_eq!(out, "");
+    // The startup summary comes first, as in 9.x; then status fails at its own parse.
+    assert_eq!(
+        err.lines().last(),
+        Some("Status failed: Wrong number of fields; got 1, expected 5"),
+        "{err}"
+    );
+    assert!(!err.contains("error:"), "{err}");
+    for dir in ["session", "backups/media"] {
+        assert!(root.join(dir).is_dir(), "{dir}");
+    }
+    invoke(&mut with_schedule(&["stats"]), 0);
+    let (out, err) = invoke(&mut with_schedule(&["config", "check"]), 1);
+    assert!(
+        format!("{out}{err}").contains("SCHEDULE: Wrong number of fields; got 1, expected 5."),
+        "{out}{err}"
+    );
 }
 
 #[test]
@@ -396,32 +607,239 @@ async fn media_repairs_are_scoped_and_require_a_visible_root() {
     pool.close().await;
 }
 
+/// Hold the account store of the default session the way a running capture
+/// process does, without any Telegram login.
+#[cfg(unix)]
+fn hold_default_store(root: &Path) -> fs::File {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let store = root.join("session/telegram_backup");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&store)
+        .unwrap();
+    let mut files = fs::OpenOptions::new();
+    files.read(true).write(true).create(true).mode(0o600);
+    files.open(store.join("session.sqlite")).unwrap();
+    let marker = files.open(store.join("ta-telegram-sqlx-v1")).unwrap();
+    marker.try_lock().unwrap();
+    marker
+}
+
+/// Every file under `root` with its bytes, in path order.
+#[cfg(unix)]
+fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                files.push((path.strip_prefix(root).unwrap().to_owned(), bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[cfg(unix)]
+async fn media_paths(pool: &sqlx::SqlitePool) -> Vec<Option<String>> {
+    sqlx::query_scalar("SELECT file_path FROM media ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+// 9.x #716: backfill-topics takes the store before it resets the cursor, so
+// a run refused by its settings or beside a running backup changes nothing.
+#[cfg(unix)]
 #[tokio::test]
-async fn backfill_resets_only_the_requested_chat_before_credential_validation() {
+async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
     let f = Fixture::new();
     f.migrate();
     let pool = f.db().await;
     sqlx::raw_sql(
         "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES
-        (8,'first','private',12),(9,'second','private',21);
-        INSERT INTO metadata(key,value) VALUES ('cached_stats','{\"chats\":2,\"messages\":33}');",
+        (8,'first','private',12),(9,'second','private',21);",
     )
     .execute(&pool)
     .await
     .unwrap();
-    assert!(f.run(&["stats"], 0).contains("Total messages:     33"));
-    assert!(
-        f.run(&["backfill-topics", "-c", "99"], 1)
-            .contains("not in the archive")
-    );
+    // Media the shared-media migration would shard and the extension repair
+    // would rename, if either ran before the stores were held.
+    let media = f.0.path().join("backups/media");
+    fs::create_dir_all(media.join("_shared")).unwrap();
+    fs::create_dir_all(media.join("8")).unwrap();
+    fs::write(media.join("_shared/flat"), b"shared").unwrap();
+    fs::write(media.join("8/sample.jpg.22.1234"), b"photo").unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,file_path,file_name,downloaded)
+        VALUES (1,'x',8,'8/sample.jpg.22.1234','sample.jpg',1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = (tree(&media), media_paths(&pool).await);
     let (_, err) = invoke(f.command().args(["backfill-topics", "-c", "8"]), 1);
     assert!(err.contains("missing required Telegram credentials"));
+    assert_eq!((tree(&media), media_paths(&pool).await), before);
+    let held = hold_default_store(f.0.path());
+    let (_, err) = invoke(
+        f.command()
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .args(["backfill-topics", "-c", "8"]),
+        1,
+    );
+    assert!(err.contains("could not resume"), "{err}");
+    assert!(err.contains("another Telegram Archive process"), "{err}");
+    assert!(!err.contains("test-value"));
+    drop(held);
+    assert_eq!((tree(&media), media_paths(&pool).await), before);
     let ids: Vec<i64> = sqlx::query_scalar("SELECT last_synced_message_id FROM chats ORDER BY id")
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(ids, [0, 21]);
+    assert_eq!(ids, [12, 21]);
     pool.close().await;
+}
+
+// 9.x e351b2e9: a refused backup, scheduler or listener says another process
+// holds the session and points a standalone listener at schedule.
+#[cfg(unix)]
+#[test]
+fn a_held_session_names_the_other_process_and_points_at_schedule() {
+    let f = Fixture::new();
+    f.migrate();
+    let held = hold_default_store(f.0.path());
+    // The standalone listener is the `telegram_archive.listener` entry point.
+    let listener = f.0.path().join("telegram_archive.listener");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_telegram-archive"), &listener).unwrap();
+    for command in ["backup", "listener", "schedule"] {
+        let mut cmd = f.command();
+        if command == "listener" {
+            cmd = Command::new(&listener);
+            cmd.env_clear()
+                .current_dir(f.0.path())
+                .env("PYTHON_DOTENV_DISABLED", "1")
+                .env("TZ", "UTC")
+                .env("HEARTBEAT_FILE", f.0.path().join("beat"))
+                .env("BACKUP_PATH", f.0.path().join("backups"))
+                .env("SESSION_DIR", f.0.path().join("session"));
+        } else {
+            cmd.arg(command);
+        }
+        let (_, err) = invoke(
+            cmd.env("TELEGRAM_API_ID", "1")
+                .env("TELEGRAM_API_HASH", "test-value")
+                .env("TELEGRAM_PHONE", "00001")
+                .env("SCHEDULE", "0 0 1 1 *"),
+            1,
+        );
+        assert!(
+            err.contains("another Telegram Archive process is using this account's session"),
+            "{command}: {err}"
+        );
+        assert!(err.contains("run the schedule command"), "{command}: {err}");
+        // The standalone listener says up front that it holds the sessions.
+        assert_eq!(
+            err.contains("The listener holds the account sessions, so no other process can use them while it runs."),
+            command == "listener",
+            "{command}: {err}"
+        );
+        assert!(!err.contains("test-value"));
+    }
+    drop(held);
+    fs::remove_dir_all(f.0.path().join("session/telegram_backup")).unwrap();
+    // Without the other process, the refusal is a different one.
+    let (_, err) = invoke(
+        f.command()
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .arg("backup"),
+        1,
+    );
+    assert!(!err.contains("another Telegram Archive process"), "{err}");
+}
+
+/// A version 7 Telethon session with an authorization key, as 9.x leaves it.
+#[cfg(unix)]
+async fn telethon_file(path: &Path) {
+    use sqlx::Connection;
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE version (version integer primary key);
+        INSERT INTO version VALUES (7);
+        CREATE TABLE sessions (dc_id integer primary key, server_address text, port integer,
+            auth_key blob, takeout_id integer);
+        CREATE TABLE entities (id integer primary key, hash integer not null, username text,
+            phone integer, name text, date integer);
+        CREATE TABLE update_state (id integer primary key, pts integer, qts integer,
+            date integer, seq integer);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sessions VALUES (2,'149.154.167.51',443,$1,NULL)")
+        .bind(vec![7_u8; 256])
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+}
+
+// v10 takes the 9.x session lock (.tg-archive.lock) only while it imports,
+// and v10 imports queue on .tg-archive.import.lock first, so a Telethon
+// import is not refused beside a v10 process on the same data directory.
+// Only a 9.x holding that lock stops it.
+#[cfg(unix)]
+#[tokio::test]
+async fn telethon_import_runs_beside_v10_and_stops_for_a_running_9x() {
+    let f = Fixture::new();
+    // Account 1's store, held as a running v10 backup or listener holds it.
+    let running = hold_default_store(f.0.path());
+    let source = f.0.path().join("old.session");
+    telethon_file(&source).await;
+    let import = || {
+        let mut cmd = f.command();
+        for (n, phone) in [(1, "00001"), (2, "00002")] {
+            cmd.env(format!("TG_ACCOUNT_{n}_API_ID"), "1")
+                .env(format!("TG_ACCOUNT_{n}_API_HASH"), "test-value")
+                .env(format!("TG_ACCOUNT_{n}_PHONE_NUMBER"), phone);
+        }
+        cmd.args(["auth", "import-telethon", "--account", "2", "--from"])
+            .arg(&source);
+        cmd
+    };
+    // Control: 9.x holds its lock in the session folder while it runs.
+    let nine = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(f.0.path().join("session/.tg-archive.lock"))
+        .unwrap();
+    nine.try_lock().unwrap();
+    let (_, err) = invoke(&mut import(), 1);
+    assert!(err.contains("9.x holds .tg-archive.lock"), "{err}");
+    assert!(!f.0.path().join("session/telegram_backup_account2").exists());
+    drop(nine);
+    let (out, err) = invoke(&mut import(), 0);
+    assert!(
+        out.contains("Account 2: imported the Telethon session"),
+        "{out}{err}"
+    );
+    assert!(f.0.path().join("session/telegram_backup_account2").is_dir());
+    let (_, err) = invoke(&mut import(), 1);
+    assert!(err.contains("already exists"), "{err}");
+    drop(running);
 }
 
 #[tokio::test]
@@ -465,4 +883,132 @@ async fn html_import_requires_a_chat_and_persists_joined_messages_across_pages()
         vec![(11, "line\none".to_owned()), (12, "two".to_owned())]
     );
     db.close().await;
+}
+
+#[tokio::test]
+async fn html_import_warns_on_stderr_about_a_missing_page() {
+    let f = Fixture::new();
+    f.migrate();
+    let page = |id: i64| {
+        format!(
+            r#"<div class="message default" id="message{id}"><div class="body">
+            <div class="date details" title="01.09.2025 14:00:00 UTC+01:00"></div>
+            <div class="text">text</div></div></div>"#
+        )
+    };
+    fs::write(f.0.path().join("messages.html"), page(1)).unwrap();
+    fs::write(f.0.path().join("messages3.html"), page(3)).unwrap();
+    let (out, err) = invoke(
+        f.command().args(["import", "-p", ".", "--chat-id", "-123"]),
+        0,
+    );
+    assert!(out.contains("Messages: 2"), "{out}");
+    assert!(
+        err.contains("\nwarning: messages2.html is missing from the export\n"),
+        "{err}"
+    );
+}
+
+/// A reader that goes away, as with `| head`, ends the command quietly with
+/// exit status 141: no panic and no error line. The help text and a
+/// command's own output both go through it.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_ends_the_command_quietly() {
+    use std::process::Stdio;
+    let f = Fixture::new();
+    f.migrate();
+    for args in [
+        &["check-health", "--help"][..],
+        &["migrate"][..],
+        &["status"][..],
+        &["status", "--json"][..],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = f
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(141), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert!(!err.contains("I/O error"), "{args:?}: {err}");
+    }
+}
+
+/// `check-health` as the value of `--data-dir` is not the liveness probe, so
+/// help for that line must not read the heartbeat settings first.
+#[test]
+fn check_health_as_an_option_value_does_not_load_heartbeat_settings() {
+    let f = Fixture::new();
+    let (out, _) = invoke(
+        f.base_command().args([
+            "--env-file",
+            "missing.env",
+            "--data-dir",
+            "check-health",
+            "--help",
+        ]),
+        0,
+    );
+    assert!(out.starts_with("usage: archive-tg"), "{out}");
+}
+
+/// 9.x module entry points such as `telegram_archive.listener` never read
+/// argv, so `--help` there starts the listener with the normal settings
+/// instead of printing help with an empty environment.
+#[cfg(unix)]
+#[test]
+fn a_legacy_listener_entry_point_ignores_a_data_dir_argument() {
+    let f = Fixture::new();
+    let listener = f.0.path().join("telegram_archive.listener");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_telegram-archive"), &listener).unwrap();
+    let output = Command::new(&listener)
+        .args(["--data-dir", "other"])
+        .env_clear()
+        .current_dir(f.0.path())
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("TZ", "UTC")
+        .env("TA_CONTAINER_MIGRATE", "1")
+        .env("BACKUP_PATH", f.0.path().join("backups"))
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    // The launcher migrates the configured archive, not the argv folder.
+    assert!(
+        f.0.path().join("backups/telegram_backup.db").is_file(),
+        "{log}"
+    );
+    assert!(!f.0.path().join("other").exists(), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_legacy_listener_entry_point_ignores_help() {
+    let f = Fixture::new();
+    let listener = f.0.path().join("telegram_archive.listener");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_telegram-archive"), &listener).unwrap();
+    let run = |extra: &[&str]| {
+        let output = Command::new(&listener)
+            .args(extra)
+            .env_clear()
+            .current_dir(f.0.path())
+            .env("PYTHON_DOTENV_DISABLED", "1")
+            .env("TZ", "UTC")
+            .env("BACKUP_PATH", f.0.path().join("backups"))
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let plain = run(&[]);
+    assert_ne!(plain.0, Some(0), "{plain:?}");
+    assert_eq!(run(&["--help"]), plain);
 }

@@ -11,7 +11,7 @@ mod failures;
 mod topics;
 mod transport;
 mod wire;
-pub use wire::rich as rich_message;
+pub use wire::{giveaway_until, rich as rich_message};
 
 use chrono::Utc;
 use dialogs::{Catalog, Dialog};
@@ -33,6 +33,7 @@ use ta_db::Database;
 use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 use transport::Source;
+pub use transport::{RefreshPolicy, passing as refresh_failure_passes};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -42,12 +43,18 @@ pub enum CaptureError {
     Telegram,
     #[error("Telegram rate limit exceeded, retry after {seconds} seconds")]
     Flood { seconds: u32 },
+    /// 9.14.2's words (telegram_backup.py:1272) and its login page.
+    #[error("{}", ta_backup::SIGN_IN)]
+    Unauthorized,
 }
 
 impl From<ta_telegram::Error> for CaptureError {
     fn from(error: ta_telegram::Error) -> Self {
         match error {
             ta_telegram::Error::Flood { seconds, .. } => Self::Flood { seconds },
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Self::Unauthorized
+            }
             _ => Self::Telegram,
         }
     }
@@ -92,7 +99,9 @@ pub async fn sweep(
         index,
         &config.account.label,
     )
-    .await?;
+    .await?
+    .deduplicate_media(config.base.deduplicate_media)
+    .thumbnail_cache(config.base.thumbnail_cache.clone());
     let store = Store {
         db,
         account: archive.account_id(),
@@ -109,16 +118,6 @@ pub async fn sweep(
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
     client.run(&archive).await
-}
-
-/// Apply the legacy topic, quote, edit and media fields to a recovered gap batch.
-pub async fn enrich(db: &Database, account: i32, chat: i64, rows: &[Extra]) -> Result<()> {
-    Store {
-        db: db.clone(),
-        account,
-    }
-    .enrich(chat, rows)
-    .await
 }
 
 /// Transfer a gap attachment with reference checks and the media parallel policy.
@@ -154,9 +153,26 @@ pub async fn download_attachment_to(
     config: &ta_config::MediaConfig,
     path: &Path,
 ) -> Result<()> {
-    transport::transfer(&source, peer, message, file, path, config, None)
+    gap_transfer(&source, peer, message, file, config, path).await
+}
+
+async fn gap_transfer(
+    source: &impl Source,
+    peer: PeerRef,
+    message: i64,
+    file: &Attachment,
+    config: &ta_config::MediaConfig,
+    path: &Path,
+) -> Result<()> {
+    transport::transfer(source, peer, message, file, path, config, None)
         .await
-        .map_err(|_| Error::Client)
+        .map_err(|err| match err {
+            // As in the sweep: the session is rejected, so the fill ends.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Error::Unauthorized
+            }
+            _ => Error::Client,
+        })
 }
 
 struct History {
@@ -256,12 +272,18 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     }
 
     async fn capture(&mut self, archive: &Archive) -> std::result::Result<(), CaptureError> {
+        // A swallowed pin, topic or folder failure records an error too.
+        // Never let one pass report the previous pass's failure.
+        self.failure = None;
         let batch = self.batch;
         let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
             return Err(error);
+        }
+        if let Err(Error::Unauthorized) = result {
+            return Err(CaptureError::Unauthorized);
         }
         result?;
         Ok(())
@@ -412,9 +434,20 @@ fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
 }
 
 impl<S: Source> Client for TelegramClient<'_, S> {
+    // The transport runs 9.x's one loop of MEDIA_REFRESH_MAX_ATTEMPTS, short
+    // files included, so the writer adds no attempts of its own.
+    fn download_tries(&self) -> usize {
+        1
+    }
+
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         let list = self.catalog.list(archived, &self.config);
-        if !archived {
+        // The backup captures an archived-only selection too, so its
+        // migrations are reconciled like any other. 9.x reconciles both
+        // lists it backed up (telegram_backup.py:1913).
+        if archived {
+            self.has_primary |= !list.is_empty();
+        } else {
             self.has_primary = !list.is_empty();
         }
         Ok(list)
@@ -628,6 +661,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         self.history.as_mut()?.metadata.take()
     }
 
+    fn checkpoint_interval(&self) -> i64 {
+        self.config.base.checkpoint_interval
+    }
+
     fn history_cursor_limit(&self) -> Option<i64> {
         self.history.as_ref()?.progress.limit()
     }
@@ -669,7 +706,19 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             self.cdn.as_ref(),
         )
         .await
-        .map_err(|err| failed(&mut self.failure, err))?;
+        .map_err(|err| match err {
+            // A stop ends the sweep before the batch commits, as 9.x
+            // cancels the task. A short read already used the transport's
+            // attempts, as 9.x retries it in one loop, so it fails here like
+            // any other transfer.
+            ta_telegram::Error::Stopped => Error::Interrupted,
+            // An auth failure cannot be fixed by another file attempt. It ends
+            // the sweep before the batch commits.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Error::Unauthorized
+            }
+            err => failed(&mut self.failure, err),
+        })?;
         // Count completed transfers only. The writer checks again while hashing.
         let meta = tokio::fs::symlink_metadata(path).await?;
         if !meta.is_file() {
@@ -680,6 +729,39 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         }
         self.report.downloads += 1;
         Ok(())
+    }
+
+    // One plain read of a small file: no reference refresh and no retry.
+    // A failure here never counts against the sweep.
+    async fn video_thumb(
+        &mut self,
+        chat: i64,
+        message: i64,
+        document: &Document,
+    ) -> Option<Vec<u8>> {
+        let h = self.history.as_ref()?;
+        let (id, file) = h.current.as_ref()?;
+        if h.chat != chat || *id != message || file.id != document.id {
+            return None;
+        }
+        let thumb = file.thumb.as_ref()?;
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("thumb");
+        let saved = self
+            .source
+            .save(
+                thumb,
+                &path,
+                &ta_telegram::DownloadOptions::default(),
+                self.config.base.media.media_flood_sleep_threshold,
+            )
+            .await;
+        if !matches!(saved, Ok(ta_telegram::FileOutcome::Saved { bytes }) if Some(bytes) == thumb.expected_bytes)
+        {
+            return None;
+        }
+        let bytes = tokio::fs::read(&path).await.ok()?;
+        (Some(bytes.len() as u64) == thumb.expected_bytes).then_some(bytes)
     }
 
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
@@ -694,7 +776,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 ids.truncate(limit);
                 Ok(ids)
             }
-            Err(e) if transport::inaccessible(&e) => self.store.pins(chat).await,
+            // 9.x skips the pin sync on a failed request and writes nothing
+            // (telegram_backup.py:4254-4271). ta-backup keeps the previous
+            // list on Client; no failure is recorded for a closed chat.
+            Err(e) if transport::inaccessible(&e) => Err(Error::Client),
             Err(e) => Err(failed(&mut self.failure, e)),
         }
     }

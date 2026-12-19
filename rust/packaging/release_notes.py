@@ -19,7 +19,10 @@ def notes(tag: str, root: Path) -> str:
     body = entries[0].partition("\n")[2].strip()
     if version == "10.0.0":
         guide = "docs/operations/upgrading.md"
-        target = f"https://github.com/GeiserX/Telegram-Archive/blob/v{version}/{guide}#upgrading-to-100"
+        target = f"https://github.com/GeiserX/Archive-TG/blob/v{version}/{guide}#upgrading-to-100"
+        relative = "[Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)"
+        if body.startswith(relative):
+            body = f"[Upgrade to 10.0]({target})" + body.removeprefix(relative)
         if not body.startswith(f"[Upgrade to 10.0]({target})") or "## Upgrading to 10.0\n" not in (
             root / guide
         ).read_text(encoding="utf-8"):

@@ -153,7 +153,8 @@ async fn delivery_uses_archived_identity_and_first_tombstone_only() {
         .unwrap();
     assert_eq!(edited["old_text"], "old");
     assert_eq!(edited["new_text"], "new");
-    assert_eq!(edited["date"], "1970-01-01T00:00:55");
+    // 9.x sends the edit time with its UTC offset, as the webhook docs promise.
+    assert_eq!(edited["date"], "1970-01-01T00:00:55+00:00");
     let deleted = events
         .iter()
         .find(|e| e["event"] == "message_deleted")
@@ -197,6 +198,7 @@ async fn failed_writes_cannot_publish_or_checkpoint_and_viewer_errors_are_isolat
             queue: VecDeque::from([batch(vec![update])]),
             acks: 0,
             fail_ack: false,
+            held: None,
         };
         assert!(
             live.drive(&mut feed, &mut Offline, pending())
@@ -216,6 +218,7 @@ async fn failed_writes_cannot_publish_or_checkpoint_and_viewer_errors_are_isolat
         queue: VecDeque::from([batch(vec![delete(&[2])])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     // End of this synthetic feed is a transport stop after the successful ack.
     assert!(matches!(
@@ -356,6 +359,7 @@ async fn shutdown_finishes_the_started_envelope_and_bounds_stalled_hooks() {
         ]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     let stop = async {
         local.recv().await.unwrap();

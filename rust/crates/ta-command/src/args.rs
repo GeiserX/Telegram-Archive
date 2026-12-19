@@ -4,10 +4,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 
 #[derive(Parser)]
-#[command(
-    name = "telegram-archive",
-    about = "Telegram Archive - Automated Telegram Backup"
-)]
+#[command(name = "archive-tg", about = "Archive-TG - Automated Telegram Backup")]
 pub struct Cli {
     /// Base data directory (default /data). Sets BACKUP_PATH and SESSION_DIR.
     #[arg(long, value_name = "PATH")]
@@ -465,6 +462,41 @@ impl<'a> Scope<'a> {
             .find(|arg| arg.get_short().is_some_and(|c| key[1..].starts_with(c))))
     }
 
+    /// Walk a short-flag cluster such as `-hoout` the way argparse does.
+    /// An unknown letter ends it, and a value option takes the rest of the
+    /// token or the next one. True when it holds help and parses cleanly.
+    fn cluster_asks_for_help(
+        &self,
+        first: &clap::Arg,
+        mut rest: &str,
+        next: Option<&OsString>,
+    ) -> Result<bool, ParseFailure> {
+        let mut help = first.get_long() == Some("help");
+        while let Some(c) = rest.chars().next() {
+            let Some(arg) = self
+                .cmd
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(c))
+            else {
+                break;
+            };
+            rest = &rest[c.len_utf8()..];
+            if arg.get_action().takes_values() {
+                if rest.is_empty()
+                    && next.is_none_or(|v| self.looks_like_option(&v.to_string_lossy()))
+                {
+                    return Err(self.syntax(
+                        ErrorKind::InvalidValue,
+                        format!("argument {}: expected one argument", label(arg)),
+                    ));
+                }
+                break;
+            }
+            help |= arg.get_long() == Some("help");
+        }
+        Ok(help)
+    }
+
     fn looks_like_option(&self, value: &str) -> bool {
         let Some(rest) = value.strip_prefix('-') else {
             return false;
@@ -541,6 +573,15 @@ impl<'a> Scope<'a> {
                             continue;
                         }
                     }
+                } else if !word.starts_with("--")
+                    && word.len() > 2
+                    && !word[2..].starts_with('=')
+                    && self.cluster_asks_for_help(arg, &word[2..], tokens.peek())?
+                {
+                    // argparse reads the rest of a short flag's token as more
+                    // short options: -hoout=path is -h -o out=path.
+                    result.push("--help".into());
+                    return Ok(());
                 } else if let Some((_, value)) = word.split_once('=') {
                     return Err(self.syntax(
                         ErrorKind::TooManyValues,

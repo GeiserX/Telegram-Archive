@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::{fs, process::Command};
+use std::{ffi::OsString, fs, process::Command};
 use tempfile::tempdir;
 
 #[test]
@@ -161,4 +161,151 @@ fn image_marker_skips_dotenv_and_probe_ignores_unrelated_errors_after_separator(
             .unwrap()
             .contains("scheduler heartbeat")
     );
+}
+
+#[test]
+fn config_check_refuses_a_database_url_the_programs_cannot_parse() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], url: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(root)
+            .env_clear()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .env("BACKUP_PATH", root.join("archive"))
+            .env("SESSION_DIR", root.join("sessions"))
+            .env("TELEGRAM_API_ID", "100")
+            .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+            .env("TELEGRAM_PHONE", "+15550000001")
+            .env("DATABASE_URL", url)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        let text =
+            String::from_utf8(result.stdout).unwrap() + &String::from_utf8(result.stderr).unwrap();
+        (result.status.code(), text)
+    };
+    let good = "sqlite:///archive.db";
+    for args in [&["config", "check"][..], &["viewer", "config", "check"]] {
+        let (_, text) = run(args, good);
+        assert!(!text.contains("DATABASE_URL:"), "{text}");
+        let (code, text) = run(args, "garbage");
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("DATABASE_URL: invalid archive database URL"),
+            "{text}"
+        );
+    }
+}
+
+// 9.x applies --data-dir to the process environment before it loads the
+// .env file (__main__.py:928-936, config.py:25). A ${BACKUP_PATH} there then
+// names the selected folder, and the selection beats a process BACKUP_PATH.
+#[test]
+fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join(".env"),
+        "DATABASE_PATH=${BACKUP_PATH}/custom.db\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], backup: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+        cmd.current_dir(root).env_clear().env("TZ", "UTC");
+        if let Some(backup) = backup {
+            cmd.env("BACKUP_PATH", backup);
+        }
+        // Name the file: a container skips the implicit .env.
+        cmd.args(["--env-file", ".env"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Without --data-dir the reference stays empty, as in 9.x.
+    let show = run(&["config", "show", "--json"], None);
+    let json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let db = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "DB_PATH")
+        .unwrap()["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(db.ends_with("custom.db") && !db.contains("backups"), "{db}");
+    #[cfg(unix)]
+    assert_eq!(db, "/custom.db");
+    // The archive the selected folder should hold. status never creates one.
+    let (backup, _) = ta_command::data_dir_paths(root.join("data").to_str().unwrap()).unwrap();
+    let migrate = run(&["migrate"], Some(&backup));
+    assert!(migrate.status.success(), "{migrate:?}");
+    assert!(backup.join("custom.db").is_file());
+    for process in [None, Some(root.join("elsewhere"))] {
+        let status = run(
+            &["--data-dir", "data", "status", "--json"],
+            process.as_deref(),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout)
+            .unwrap_or_else(|_| panic!("{process:?}: {status:?}"));
+        assert!(report["database"]["size_bytes"].as_u64().unwrap() > 0);
+    }
+    assert!(!root.join("elsewhere").exists());
+    // The selected folder is the plain path 9.x's Path.resolve() gives, also
+    // on Windows, where canonicalize returns the verbatim \\?\ form.
+    let canonical = root.canonicalize().unwrap();
+    let plain = canonical
+        .to_str()
+        .unwrap()
+        .strip_prefix(r"\\?\")
+        .map_or(canonical.clone(), std::path::PathBuf::from);
+    assert_eq!(backup, plain.join("data").join("backups"));
+    assert!(!backup.to_str().unwrap().starts_with(r"\\?\"));
+}
+
+// The probe reads the heartbeat the scheduler writes: --data-dir selects the
+// folder before a ${BACKUP_PATH} in the .env file names it, for both.
+#[test]
+fn check_health_reads_the_heartbeat_under_the_selected_data_dir() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".env"), "HEARTBEAT_FILE=${BACKUP_PATH}/beat\n").unwrap();
+    let (backup, _) = ta_command::data_dir_paths(root.join("data").to_str().unwrap()).unwrap();
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("beat"), "").unwrap();
+    let probe = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(root)
+            .env_clear()
+            .env("TZ", "UTC")
+            .args(["--env-file", ".env"])
+            .args(args)
+            .arg("check-health")
+            .output()
+            .unwrap()
+    };
+    let selected = probe(&["--data-dir", "data"]);
+    assert_eq!(selected.status.code(), Some(0), "{selected:?}");
+    assert_eq!(probe(&[]).status.code(), Some(1));
+}
+
+// The settings loader parses the command the dispatcher runs, so a legacy
+// name keeps the --data-dir that selects the folders.
+#[test]
+fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
+    let args = |line: &str| line.split(' ').map(OsString::from).collect::<Vec<_>>();
+    for (line, command) in [
+        ("--data-dir data run", "backup"),
+        ("--data-dir=data scheduler", "schedule"),
+    ] {
+        let native = ta_cli::native_args(args(line));
+        let parsed = ta_command::parse(&native).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(parsed.data_dir.as_deref(), Some("data"), "{line}");
+        assert!(native.iter().any(|arg| arg == command), "{line}");
+    }
+    // An alias given as an option value stays a value.
+    let value = args("--data-dir run backup");
+    assert_eq!(ta_cli::native_args(value.clone()), value);
 }

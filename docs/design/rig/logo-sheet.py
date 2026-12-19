@@ -160,15 +160,15 @@ def sheet(key: str, body: str) -> None:
             page.rect(520, y, 250, 50, tab, rx=8)
             page.icon(body, colourway, 532, y + 9, 32, radius=0.2)
             page.icon(body, colourway, 580, y + 17, 16, radius=0.2)
-            page.text(610, y + 30, "Telegram Archive", size=14, fill=ink)
+            page.text(610, y + 30, "Archive-TG", size=14, fill=ink)
         # Docs header: the bare mark beside the site name.
         page.text(810, top + 16, "Docs header and viewer sidebar", size=14)
         page.rect(810, top + 28, 350, 50, PLATE, rx=8)
         page.mark(body, colourway, 822, top + 38, 30)
-        page.text(862, top + 60, "Telegram Archive", size=17, fill=TEXT, weight=800)
+        page.text(862, top + 60, "Archive-TG", size=17, fill=TEXT, weight=800)
         page.rect(810, top + 90, 350, 50, PANEL, rx=8)
         page.mark(body, colourway, 822, top + 100, 30)
-        page.text(862, top + 122, "TG Archive", size=17, fill=TEXT, weight=800)
+        page.text(862, top + 122, "Archive TG", size=17, fill=TEXT, weight=800)
     page.write(LOGO_DIR / key / "sheet.webp")
 
 
