@@ -214,6 +214,11 @@ pub async fn subscribe(
     macro_rules! register {
         ($tx:expr, $refresh:ident) => {{
             let mut tx = $tx;
+            // Lock order: the name first, then plain reads only. The purge
+            // paths hold session and link rows when they take the name, so
+            // a row lock or row write here would close a lock cycle on
+            // PostgreSQL. The test postgres_purge_holding_rows_and_subscribe_
+            // holding_the_name_do_not_deadlock pins this.
             ta_db::lock_name(&mut *tx, &user.username)
                 .await
                 .map_err(unavailable)?;

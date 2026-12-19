@@ -226,6 +226,8 @@ For a native rollback, supply the restored viewer settings in the 9.14.2 Python 
 
 Check account access, history, search, media and sync positions. If you used the script, resume capture with `docker compose up -d telegram-backup`. Confirm the next backup for each account.
 
+To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). If 9.x changed viewer accounts, share links or push subscriptions, the first 10.0 viewer start clears every stored push subscription, including the ones 9.x added. Browsers subscribe again when the app is opened.
+
 ## The routine upgrade
 
 1. Read the [changelog](https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md) for every release between yours and the new one. Check the table of [releases that need action](#releases-that-need-action) below.
