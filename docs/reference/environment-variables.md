@@ -30,7 +30,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `CHANNELS_INCLUDE_FOLDER_IDS` | empty | backup | list, `_FILE` | <span id="channels_include_folder_ids"></span>Folder-based allow-list for channels. |
 | `CHAT_IDS` | empty | backup | list, `_FILE` | <span id="chat_ids"></span>Whitelist mode: archive only these chats and ignore every other filter, folder filters included. |
 | `CHAT_TYPES` | `private,groups,channels` | backup |  | <span id="chat_types"></span>Types archived: private, groups, channels, bots. An empty value means no types, as in 9.x. |
-| `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Accepted for 9.x compatibility. A value must still be an integer, but 10.0 saves a chat's progress after every batch. |
+| `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Batches the backup writes before it saves a chat's position, as in 9.x. A finished chat always saves the rest. Values below 1 mean 1. |
 | `CORS_ORIGINS` | `*` | viewer |  | <span id="cors_origins"></span>Allowed cross-origin origins. With *, credentials are not allowed. |
 | `DATABASE_TIMEOUT` | `60.0` | backup, viewer |  | <span id="database_timeout"></span>Seconds to wait for SQLite locks or for a schema status check on either database. |
 | `DATABASE_URL` | unset | backup, viewer | secret, `_FILE` | <span id="database_url"></span>Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings. |
@@ -45,7 +45,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `DOWNLOAD_DOCUMENT_MIME_TYPES` | empty | backup |  | <span id="download_document_mime_types"></span>MIME types of documents to download. Empty downloads every document. |
 | `DOWNLOAD_MEDIA` | `true` | backup |  | <span id="download_media"></span><span id="media"></span>Download media files. |
 | `DOWNLOAD_MEDIA_TYPES` | empty | backup |  | <span id="download_media_types"></span>Media types to download. Empty downloads every type. |
-| `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | backup |  | <span id="download_timeout_seconds"></span>Time limit for one download attempt. 0 turns the limit off. |
+| `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | backup |  | <span id="download_timeout_seconds"></span>Time limit for one download attempt by the backup. 0 turns the limit off. Live listener downloads have no time limit, as in 9.x. |
 | `DOWNLOAD_YOUTUBE_VIDEOS` | `false` | backup |  | <span id="download_youtube_videos"></span>Download the video file of a YouTube link preview. |
 | `ENABLE_LISTENER` | `true` | backup |  | <span id="enable_listener"></span>Follow new messages, edits and deletions in real time between scheduled runs. |
 | `ENABLE_NOTIFICATIONS` | `false` | viewer |  | <span id="enable_notifications"></span>Legacy. Notifications are on when this is true or PUSH_NOTIFICATIONS is basic or full. |
@@ -53,7 +53,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `EVENT_WEBHOOK_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="event_webhook_chat_ids"></span>Chats whose events are sent. Empty sends every chat. |
 | `EVENT_WEBHOOK_ENABLED` | `false` | backup |  | <span id="event_webhook_enabled"></span>Send edit and deletion events to EVENT_WEBHOOK_URL. Needs the listener. |
 | `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | backup |  | <span id="event_webhook_events"></span>Events to send. |
-| `EVENT_WEBHOOK_HEADERS` | empty | backup | secret, `_FILE` | <span id="event_webhook_headers"></span>Extra request headers as a JSON object. |
+| `EVENT_WEBHOOK_HEADERS` | empty | backup | secret, `_FILE` | <span id="event_webhook_headers"></span>Extra request headers as a JSON object. They travel in cleartext unless EVENT_WEBHOOK_URL is https://. See [Settings](../configuration/event-webhook.md#settings). |
 | `EVENT_WEBHOOK_METHOD` | `POST` | backup |  | <span id="event_webhook_method"></span>HTTP method: POST or PUT. |
 | `EVENT_WEBHOOK_URL` | empty | backup | secret, `_FILE` | <span id="event_webhook_url"></span>Address the events go to. |
 | `EXCLUDE_DELETE_EXISTING` | `false` | backup |  | <span id="exclude_delete_existing"></span>Delete what the archive holds for chats in any exclude list. |

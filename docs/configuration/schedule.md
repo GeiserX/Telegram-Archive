@@ -139,9 +139,7 @@ The last backup time is taken at the start of the run. The archive stores one va
 
 Each chat has a stored position per account: the id of the newest message already archived. A run fetches only messages with a higher id. A chat with no position starts from its first message, so the first run fetches the whole history. The position never moves back.
 
-The backup saves its position after every batch of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) messages (100 by default). After a crash it fetches messages since the last saved position.
-
-10.0 accepts `CHECKPOINT_INTERVAL` but ignores its value, and it logs no warning. The backup saves after every batch, the 9.x default. A value above 1 does not delay the save.
+The backup writes messages in batches of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) (100 by default). `CHECKPOINT_INTERVAL` sets how many batches it writes before saving the position. The default is one batch. The backup also saves any remaining progress when it finishes the chat. After a crash it fetches messages since the last saved position again.
 
 A message that fails to process holds the position just before it. The rest of the chat is still stored, and the failed message is tried again on the next run. Once the same message has failed on 2 separate runs, the position moves past it. The backup records its id in the metadata.
 

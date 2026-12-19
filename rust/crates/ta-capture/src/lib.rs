@@ -661,6 +661,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         self.history.as_mut()?.metadata.take()
     }
 
+    fn checkpoint_interval(&self) -> i64 {
+        self.config.base.checkpoint_interval
+    }
+
     fn history_cursor_limit(&self) -> Option<i64> {
         self.history.as_ref()?.progress.limit()
     }
