@@ -159,6 +159,8 @@ struct Fake {
     refresh_error: Option<fn() -> RpcError>,
     /// The refresh answers with an empty message.
     refresh_empty: bool,
+    /// This many first saves fail with this media location error.
+    location: Option<(&'static str, usize)>,
     policy: Option<RefreshPolicy>,
     /// The followed lookup of this peer fails: with a flood when `flood` is
     /// set, otherwise with a lost connection.
@@ -340,6 +342,15 @@ impl Source for Fake {
         }
         if attempt <= self.slow {
             std::future::pending::<()>().await;
+        }
+        if let Some((name, failures)) = self.location
+            && attempt <= failures
+        {
+            return Err(RpcError::Rpc {
+                code: 400,
+                name: name.into(),
+                value: None,
+            });
         }
         if (self.refresh.is_some() && attempt == 1) || attempt <= self.expired {
             return Err(RpcError::RefreshFile);
@@ -720,6 +731,86 @@ async fn a_refresh_that_finds_no_message_tries_the_file_again() {
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
     }
+}
+
+// 9.x refreshes the message after LOCATION_NOT_AVAILABLE or
+// LOCATION_INVALID, waits, and tries the file again (media_errors.py:27-41,
+// telegram_backup.py:5039-5065). Here the refresh finds no message, so the
+// current reference is tried again, as 9.x does.
+#[tokio::test]
+async fn a_media_location_error_refreshes_waits_and_tries_again() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for name in ["LOCATION_NOT_AVAILABLE", "LOCATION_INVALID"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            location: Some((name, 1)),
+            refresh_empty: true,
+            policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert!(matches!(result, Ok(())), "{name}: {result:?}");
+        // The jitter alone waits at least half a second.
+        assert!(started.elapsed() >= Duration::from_millis(500), "{name}");
+        let seen = (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap(),
+        );
+        assert_eq!(seen, (2, 1), "{name}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc", "{name}");
+    }
+}
+
+// A location error on every attempt uses MEDIA_REFRESH_MAX_ATTEMPTS and
+// ends with that error, which leaves the row not downloaded, as 9.x
+// raises it on the last attempt (telegram_backup.py:5043-5049).
+#[tokio::test]
+async fn a_media_location_error_on_every_attempt_stops_after_the_attempts() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        location: Some(("LOCATION_NOT_AVAILABLE", usize::MAX)),
+        refresh_empty: true,
+        policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+        ..Default::default()
+    };
+    let result = transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+    assert!(
+        matches!(&result, Err(e) if e.is_media_location()),
+        "{result:?}"
+    );
+    let seen = (
+        *source.saves.lock().unwrap(),
+        *source.refreshes.lock().unwrap(),
+    );
+    assert_eq!(seen, (3, 2));
+    assert!(!path.exists());
+}
+
+// The pause is 9.x's: BACKOFF_MIN_SECONDS doubled per attempt, capped at
+// BACKOFF_MAX_SECONDS, plus 0.5 to 1.5 s (telegram_backup.py:197-204).
+#[test]
+fn a_media_location_wait_doubles_up_to_its_cap_plus_jitter() {
+    let policy = RefreshPolicy::from_lookup(|key| match key {
+        "BACKOFF_MIN_SECONDS" => Some(" 2 ".into()),
+        "BACKOFF_MAX_SECONDS" => Some("5".into()),
+        _ => None,
+    });
+    for (attempt, base) in [(0, 2.0), (1, 4.0), (2, 5.0), (60, 5.0)] {
+        let wait = policy.location_wait(attempt).as_secs_f64();
+        assert!(
+            (base + 0.5..=base + 1.5).contains(&wait),
+            "{attempt}: {wait}"
+        );
+    }
+    let defaults = RefreshPolicy::from_lookup(|_| None);
+    assert_eq!((defaults.backoff_min, defaults.backoff_max), (2.0, 300.0));
 }
 
 // A message that never comes back uses the attempts and no more.

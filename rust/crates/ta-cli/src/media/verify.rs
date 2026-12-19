@@ -91,7 +91,7 @@ async fn transfer(
     let mut current: Option<Download> = None;
     // Telegram's own thumbnail of that same message's attachment.
     let mut thumb = None;
-    for _ in 0..refresh.max_attempts {
+    for attempt in 0..refresh.max_attempts {
         let read = tokio::time::timeout(refresh.timeout, reader.lookup(row.chat_id, &[id])).await;
         let found = match read {
             Ok(Ok(mut replies)) => Some(replies.remove(&id).flatten()),
@@ -145,6 +145,14 @@ async fn transfer(
             Ok(FileOutcome::Saved { .. }) => return Ok(Ok((dir, thumb))),
             Ok(FileOutcome::Exists) => return Ok(Err(Fetch::Failed)),
             Err(Error::RefreshFile | Error::Size) => continue,
+            // The next attempt reads the message again for a new location.
+            // 9.x waits before it, never after the last attempt
+            // (telegram_backup.py:5043-5065).
+            Err(e) if e.is_media_location() => {
+                if attempt + 1 < refresh.max_attempts {
+                    tokio::time::sleep(refresh.location_wait(attempt)).await;
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -500,6 +508,76 @@ mod tests {
 
     fn refresh_policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
         RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
+    }
+
+    // The first `failures` saves fail with a media location error.
+    struct Located {
+        name: &'static str,
+        failures: usize,
+        saves: AtomicUsize,
+        lookups: AtomicUsize,
+    }
+    impl Source for Located {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            Ok([(1, Some(document(41, 3)))].into())
+        }
+    }
+    impl Transfer for Located {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            if self.saves.fetch_add(1, Ordering::Relaxed) < self.failures {
+                return Err(Error::Rpc {
+                    code: 400,
+                    name: self.name.into(),
+                    value: None,
+                });
+            }
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+
+    // Verification re-downloads through 9.x's download loop
+    // (telegram_backup.py:2844, :5039-5065): a media location error reads
+    // the message again, waits and tries the file again. On every attempt
+    // it ends as a failed repair, as an expired reference does.
+    #[tokio::test]
+    async fn a_media_location_error_in_verification_reads_the_message_again() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        let refresh = refresh_policy("BACKOFF_MIN_SECONDS", Some("0"));
+        for (name, failures, repaired, seen) in [
+            ("LOCATION_NOT_AVAILABLE", 1, true, (2, 2)),
+            ("LOCATION_INVALID", 1, true, (2, 2)),
+            ("LOCATION_INVALID", usize::MAX, false, (3, 3)),
+        ] {
+            let source = Located {
+                name,
+                failures,
+                saves: AtomicUsize::new(0),
+                lookups: AtomicUsize::new(0),
+            };
+            let started = std::time::Instant::now();
+            let result = transfer(&db, &source, &cfg, &refresh, &video(), 1)
+                .await
+                .unwrap();
+            assert!(started.elapsed() >= Duration::from_millis(500), "{name}");
+            assert_eq!(result.is_ok(), repaired, "{name} {failures}");
+            if !repaired {
+                assert!(matches!(result, Err(Fetch::Failed)), "{name}");
+            }
+            let counts = (
+                source.saves.load(Ordering::Relaxed),
+                source.lookups.load(Ordering::Relaxed),
+            );
+            assert_eq!(counts, seen, "{name} {failures}");
+        }
     }
 
     // Verification tries a file MEDIA_REFRESH_MAX_ATTEMPTS times, as 9.x
