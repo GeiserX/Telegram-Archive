@@ -182,7 +182,7 @@ Do not leave `VERIFY_MEDIA` on in `.env`. It checks every file on every run.
 
 Check that each Telegram identity maps to its existing archive account, even if labels or account positions changed. Stop on an unexpected account, lost grants, missing history or an unexplained change of sync position. Review unresolved items and download failures. Check the integrations you depend on, including login providers, live updates, transcription, notifications, webhooks and exports.
 
-Then start the backup and wait for its startup migration to finish before you start the viewer.
+Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. It prints `Building index` for each one. Do not stop it. If it is stopped anyway, the archive stays unchanged and the next start builds the indexes again.
 
 ```bash
 docker compose up -d --wait telegram-backup

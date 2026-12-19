@@ -1012,3 +1012,141 @@ fn a_legacy_listener_entry_point_ignores_help() {
     assert_ne!(plain.0, Some(0), "{plain:?}");
     assert_eq!(run(&["--help"]), plain);
 }
+
+const BUILDING: &str = "Building index ";
+
+/// The first start after the upgrade builds the change-feed indexes, which
+/// takes minutes on a large archive. Each build says so before it starts and
+/// how long it took after; a start with nothing to build says nothing.
+#[tokio::test]
+async fn migrate_announces_each_index_it_builds_and_only_then() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::query("DROP INDEX ix_messages_deleted_event_at")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    let (out, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(out.contains("up to date"), "{out}");
+    assert_eq!(err.matches(BUILDING).count(), 1, "{err}");
+    assert!(
+        err.contains("Building index ix_messages_deleted_event_at on messages. This can take several minutes on large archives. Do not stop it."),
+        "{err}"
+    );
+    assert!(
+        err.contains("Built index ix_messages_deleted_event_at in "),
+        "{err}"
+    );
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(!err.contains(BUILDING), "{err}");
+}
+
+/// An operator stops the first start while an index is being built. The
+/// archive stays valid at its revision, and the next start builds the
+/// index and finishes.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interrupted_index_build_leaves_a_valid_archive_and_the_next_start_finishes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    const INDEX: &str = "ix_message_versions_event_at";
+    for signal in ["INT", "TERM", "KILL"] {
+        let f = Fixture::new();
+        f.migrate();
+        let db = f.db().await;
+        // Enough rows that the build is still running when the signal lands.
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX ix_message_versions_event_at;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
+             INSERT INTO message_versions(account_id,message_id,chat_id,date,change_hash,captured_at)
+             SELECT 1,i,7,'2024-01-01 00:00:00','h'||i,'2024-01-01 00:00:00.'||printf('%06d',i%1000000)
+             FROM n;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+
+        // A job a non-interactive shell starts in the background inherits
+        // SIGINT ignored, and so would this child. Restore the default
+        // actions first, as a terminal or a container runtime gives them.
+        let inner = f.command();
+        let mut wrapped = Command::new("/usr/bin/perl");
+        wrapped.env_clear();
+        for (key, value) in inner.get_envs() {
+            if let Some(value) = value {
+                wrapped.env(key, value);
+            }
+        }
+        if let Some(dir) = inner.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        let mut child = wrapped
+            .args([
+                "-e",
+                "$SIG{$_} = 'DEFAULT' for qw(INT TERM); exec { $ARGV[0] } @ARGV or exit 127",
+            ])
+            .arg(inner.get_program())
+            .args(inner.get_args())
+            .arg("migrate")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Started before the build, so the signal costs no process start:
+        // the shell's own kill runs as soon as it reads a line.
+        let mut killer = Command::new("sh")
+            .args(["-c", &format!("read go && kill -s {signal} {}", child.id())])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let announced = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|line| line.starts_with(&format!("{BUILDING}{INDEX}")));
+        assert!(announced, "{signal}: the build was never announced");
+        writeln!(killer.stdin.take().unwrap(), "go").unwrap();
+        assert!(killer.wait().unwrap().success());
+        let rest: Vec<String> = lines.map_while(Result::ok).collect();
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "{signal}: the build finished first: {rest:?}"
+        );
+
+        let db = f.db().await;
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(check, "ok", "{signal}");
+        let built: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=$1)",
+        )
+        .bind(INDEX)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(!built, "{signal}: a stopped build left the index");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_versions")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1000000, "{signal}");
+        db.close().await;
+        assert_eq!(stamp(&f).await.as_deref(), Some(ta_db::HEAD), "{signal}");
+
+        let (out, err) = invoke(f.command().arg("migrate"), 0);
+        assert!(out.contains("up to date"), "{signal}: {out}");
+        assert!(
+            err.contains(&format!("Built index {INDEX} in ")),
+            "{signal}: {err}"
+        );
+        let (_, err) = invoke(f.command().arg("migrate"), 0);
+        assert!(!err.contains(BUILDING), "{signal}: {err}");
+    }
+}
