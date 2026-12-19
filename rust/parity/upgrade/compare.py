@@ -350,6 +350,21 @@ class Runner:
                 timeout=self.timeout,
             )
             record["removed"] = removed.returncode
+            if removed.returncode != 0:
+                inspect = subprocess.run(
+                    [str(args.docker), "inspect", "--format", "{{.State.Running}}", name],
+                    env=docker_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=self.timeout,
+                )
+                if inspect.returncode == 0 or "no such" not in inspect.stderr.lower():
+                    self.steps.append(
+                        {**record, "stdout": record["stdout"][-2000:], "stderr": record["stderr"][-4000:]}
+                    )
+                    raise StepFailed(f"{label}: could not stop timed-out container {name} (rm={removed.returncode})")
         output = record["stdout"] + record["stderr"]
         record["reached_archive"] = any(line in output for line in PUBLISHED_9_REACHED)
         self.steps.append({**record, "stdout": record["stdout"][-2000:], "stderr": record["stderr"][-4000:]})
@@ -1173,6 +1188,12 @@ def build_fixture(runner: Runner, target: Target, revision: str) -> dict:
 
 
 def copy_sqlite(source: Path, destination: Path) -> str:
+    journal = source.with_name(source.name + "-journal")
+    if journal.exists() and journal.stat().st_size > 0:
+        raise SetupError(
+            f"SQLite source has a hot rollback journal ({journal}); "
+            "close the writer or recover the archive before comparing"
+        )
     destination.parent.mkdir(parents=True, exist_ok=True)
     wal = source.with_name(source.name + "-wal")
     if not wal.exists() or wal.stat().st_size == 0:
@@ -1194,6 +1215,44 @@ def pg_drop(cluster: Cluster, *names: str) -> None:
     with pg_connect(cluster, "postgres", autocommit=True) as db, db.cursor() as cursor:
         for name in names:
             cursor.execute(f'DROP DATABASE IF EXISTS "{name}"')
+
+
+PG_MAX_IDENT_BYTES = 63
+
+
+def pg_destination_names(prefix: str, *, built_fixture: bool, published_9: bool, viewer: bool) -> list[str]:
+    """Every PostgreSQL database name this run can DROP or CREATE."""
+    names = [f"{prefix}_python", f"{prefix}_rust"]
+    if built_fixture:
+        names.append(f"{prefix}_fixture")
+    if published_9:
+        names.append(f"{prefix}_published")
+    if viewer:
+        for stage in ("migrated", "reopened"):
+            for side in ("python", "rust"):
+                for engine in ("python", "native"):
+                    names.append(f"{prefix}_v{stage[0]}_{side[0]}{engine[0]}")
+    return names
+
+
+def validate_pg_names(prefix: str, template: str | None, *, published_9: bool, viewer: bool) -> list[str]:
+    """Reject overlong (>63-byte) or colliding PostgreSQL database names before any DDL."""
+    destinations = pg_destination_names(prefix, built_fixture=template is None, published_9=published_9, viewer=viewer)
+    for name in destinations:
+        if len(name.encode("utf-8")) > PG_MAX_IDENT_BYTES or not PG_NAME.fullmatch(name):
+            raise ValueError(
+                f"derived PostgreSQL database name exceeds {PG_MAX_IDENT_BYTES} bytes or is unsafe: {name!r}"
+            )
+    if len(set(destinations)) != len(destinations):
+        raise ValueError(f"derived PostgreSQL database names are not distinct for prefix {prefix!r}")
+    if template is not None:
+        if len(template.encode("utf-8")) > PG_MAX_IDENT_BYTES or not PG_NAME.fullmatch(template):
+            raise ValueError(f"unsafe PostgreSQL template name {template!r}")
+        if template in destinations:
+            raise ValueError(
+                f"--pg-template {template!r} collides with a destination database for --pg-prefix {prefix!r}"
+            )
+    return destinations
 
 
 def make_copy(source: Target, root: Path, dbname: str | None, media: Path | None) -> Target:
@@ -1237,6 +1296,16 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
         return sections.setdefault(name, Section(name))
 
     cluster = args.cluster if backend == "postgres" else None
+    if backend == "postgres":
+        try:
+            validate_pg_names(
+                args.pg_prefix,
+                args.pg_template,
+                published_9=bool(args.published_9),
+                viewer=bool(args.viewer),
+            )
+        except ValueError as error:
+            raise SetupError(str(error)) from error
     names = {side: f"{args.pg_prefix}_{side}" for side in ("fixture", "python", "rust")}
     built = []
     try:
@@ -1320,7 +1389,12 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
             from .answers import Viewers
 
             viewers = Viewers(args.viewer, args.repo, args.pg_prefix, args.keep)
-            fixture = "builtin" if "fixture" in result else "seed"
+            if args.viewer_fixture == "none":
+                fixture = None
+            elif args.viewer_fixture is not None:
+                fixture = args.viewer_fixture
+            else:
+                fixture = "builtin" if "fixture" in result else None
             section("viewer-after-migrations").add(
                 viewers.check("migrated", copies, windows_of(windows), base / "viewer", fixture)
             )
@@ -1467,6 +1541,11 @@ def parse(argv: list[str]):
     )
     parser.add_argument("--rust", type=Path, required=True, help="Rust telegram-archive executable")
     parser.add_argument("--viewer", type=Path, help="native viewer executable: also compare viewer answers")
+    parser.add_argument(
+        "--viewer-fixture",
+        choices=("none", "seed", "builtin"),
+        help="synthetic viewer expectations to enforce (default: builtin for built fixture, none for passed-in archives)",
+    )
     parser.add_argument("--backend", choices=("sqlite", "postgres", "both"), default="sqlite")
     parser.add_argument("--sqlite", type=Path, help="old, populated SQLite archive (never modified)")
     parser.add_argument("--media", type=Path, help="media tree belonging to --sqlite or --pg-template")
@@ -1505,6 +1584,8 @@ def parse(argv: list[str]):
     args.published_9_command = shlex.split(args.published_9_command)
     if args.published_9_command and not args.published_9:
         parser.error("--published-9-command needs --published-9")
+    if args.viewer_fixture and not args.viewer:
+        parser.error("--viewer-fixture needs --viewer")
 
     rust = args.rust.resolve()
     if not rust.is_file() or not os.access(rust, os.X_OK):
@@ -1537,8 +1618,15 @@ def parse(argv: list[str]):
         for value in (args.pg_template, args.pg_prefix, args.pg_user):
             if value is not None and not PG_NAME.fullmatch(value):
                 parser.error(f"unsafe PostgreSQL name {value!r}")
-        if args.pg_template and args.pg_template.startswith(args.pg_prefix + "_"):
-            parser.error("--pg-template must not use --pg-prefix")
+        try:
+            validate_pg_names(
+                args.pg_prefix,
+                args.pg_template,
+                published_9=bool(args.published_9),
+                viewer=bool(args.viewer),
+            )
+        except ValueError as error:
+            parser.error(str(error))
         args.cluster = Cluster(socket, args.pg_user, args.pg_port)
     given = {"sqlite": bool(args.sqlite), "postgres": bool(args.pg_template)}
     if args.media is not None:
