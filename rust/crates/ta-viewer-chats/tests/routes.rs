@@ -454,3 +454,67 @@ async fn stats_cache_does_not_outlive_the_chat_ref() {
     .unwrap();
     assert_eq!(get(&app, "/api/chats/after/stats").await["messages"], 1);
 }
+
+#[tokio::test]
+async fn pre022_folder_refs_are_backfilled_and_listed() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(include_str!("../../ta-db/tests/021.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats (id,type,title,last_synced_message_id)
+             VALUES (-42,'group','folder chat',0);
+         INSERT INTO messages (id,chat_id,date,is_outgoing,is_pinned)
+             VALUES (1,-42,'2024-01-01 00:00:00',0,0);
+         INSERT INTO chat_folders (id,title) VALUES (3,'folder');
+         INSERT INTO chat_folder_members (folder_id,chat_id) VALUES (3,-42);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let app = as_user(
+        &router_with_media_path(db, media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    let folders = get(&app, "/api/folders").await["folders"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(folders.len(), 1);
+    let reference = folders[0]["ref"].as_str().unwrap();
+    assert_eq!(reference.len(), 22);
+    assert!(
+        reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    );
+}
+
+#[tokio::test]
+async fn folder_routes_tolerate_a_python_schema_without_ref() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("ALTER TABLE chat_folders DROP COLUMN ref")
+        .execute(pool)
+        .await
+        .unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let app = as_user(
+        &router_with_media_path(db, media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    assert_eq!(get(&app, "/api/folders").await["folders"], json!([]));
+    assert_eq!(
+        get(&app, "/api/chats?folder=legacy-folder-ref").await,
+        json!({"chats":[],"total":0,"offset":0,"limit":50,"has_more":false})
+    );
+}

@@ -1237,7 +1237,7 @@ impl Archive {
         for (order, f) in folders.iter().enumerate() {
             let reference = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
             run!(&mut t,"INSERT INTO chat_folders(account_id,id,ref,title,sort_order,created_at,updated_at)
-                VALUES($1,$2,$3,$4,$5,$6,$6) ON CONFLICT(account_id,id) DO UPDATE SET title=$4,sort_order=$5,updated_at=$6",
+                VALUES($1,$2,$3,$4,$5,$6,$6) ON CONFLICT(account_id,id) DO UPDATE SET ref=COALESCE(ref,$3),title=$4,sort_order=$5,updated_at=$6",
                 a,f.id,&reference,&f.title,order as i32,Stamp(now));
             run!(
                 &mut t,

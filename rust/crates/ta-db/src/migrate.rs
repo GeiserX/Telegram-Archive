@@ -6,6 +6,13 @@ use std::collections::{BTreeMap, HashSet};
 
 pub const HEAD: &str = "044";
 
+fn folder_ref_is_well_formed(value: &str) -> bool {
+    value.len() == 22
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 /// Create an empty archive or upgrade a supported archive. All
 /// DDL, backfills and bookkeeping share a single transaction and lock.
 pub async fn migrate(db: &Database) -> Result<()> {
@@ -567,8 +574,14 @@ impl Session<'_> {
         }
         add!("chats", "avatar_photo_id", "BIGINT");
         add!("chat_folders", "ref", "VARCHAR(22)");
-        if before.has_table("chat_folders") && !before.has_column("chat_folders", "ref") {
-            self.fill_folder_refs().await?;
+        // A pre-022 SQLite archive is rebuilt from sqlite_core.sql, which
+        // already has this column. Inspect after the additive DDL so the
+        // rebuild path gets the same backfill as a stamped archive.
+        if before.has_table("chat_folders") {
+            let schema = self.inspect().await?;
+            if schema.has_column("chat_folders", "ref") {
+                self.fill_folder_refs().await?;
+            }
         }
         add!("media", "skip_reason", "VARCHAR(16)");
         add!("media_transcripts", "options_tag", "VARCHAR(16)");
@@ -613,12 +626,11 @@ impl Session<'_> {
                     .await?
             }
         };
-        let mut used = rows
-            .iter()
-            .filter_map(|(_, _, reference)| reference.clone())
-            .collect::<HashSet<_>>();
+        let mut used = HashSet::new();
         for (account, id, reference) in rows {
-            if reference.is_some() {
+            if reference.as_deref().is_some_and(|value| {
+                folder_ref_is_well_formed(value) && used.insert(value.to_owned())
+            }) {
                 continue;
             }
             let reference = loop {

@@ -91,6 +91,12 @@ pub(crate) async fn accounts(db: &Database, scope: &ChatScope) -> Result<Vec<Val
 }
 
 pub(crate) async fn folders(db: &Database, scope: &ChatScope) -> Result<Vec<Value>, Error> {
+    // The viewer is intentionally read-only and does not migrate a Python
+    // archive. A 9.x schema has no folder ref, so there is no safe opaque
+    // value to return until the backup process upgrades it.
+    if !has_folder_ref(db).await? {
+        return Ok(Vec::new());
+    }
     let rows = with_pool!(db, pool, {
         let mut q = QueryBuilder::new(
             "SELECT f.ref,f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
@@ -199,7 +205,30 @@ pub(crate) async fn page_and_total(
     scope: &ChatScope,
     filter: &Filter,
 ) -> Result<(Vec<PageRow>, i64), Error> {
+    if filter.folder.is_some() && !has_folder_ref(db).await? {
+        return Ok((Vec::new(), 0));
+    }
     listing(db, scope, filter, async || {}).await
+}
+
+async fn has_folder_ref(db: &Database) -> Result<bool, Error> {
+    Ok(match db {
+        Database::Sqlite(pool) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_folders') WHERE name='ref')",
+            )
+            .fetch_one(pool)
+            .await?
+        }
+        Database::Postgres(pool) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                 WHERE table_schema=current_schema() AND table_name='chat_folders' AND column_name='ref')",
+            )
+            .fetch_one(pool)
+            .await?
+        }
+    })
 }
 
 // `between` runs between the two reads; tests use it to commit a change there.
