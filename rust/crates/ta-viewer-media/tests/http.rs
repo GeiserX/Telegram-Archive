@@ -1025,3 +1025,77 @@ async fn media_ignores_unknown_range_unit_and_range_on_head() {
         .unwrap();
     assert!(body.is_empty());
 }
+
+// 9.x and v10 store a file as os.path.join(MEDIA_PATH, chat, name), with the
+// media folder as configured (9.14.2 config.py:728, :1000). The backup and the
+// listener write through a media folder or a chat folder that is a link to
+// another disk, so the viewer serves those files. A link to a file elsewhere
+// stays refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_media_or_chat_folder_serves_its_files() {
+    use std::os::unix::fs::symlink;
+    for linked_root in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = tmp.path().join("disk");
+        let media = tmp.path().join("backup/media");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        if linked_root {
+            fs::create_dir_all(disk.join("7")).unwrap();
+            symlink(&disk, &media).unwrap();
+        } else {
+            fs::create_dir_all(&disk).unwrap();
+            fs::create_dir(&media).unwrap();
+            symlink(&disk, media.join("7")).unwrap();
+        }
+        let stored = media.join("7/1_photo.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 120, 20]))
+            .save(&stored)
+            .unwrap();
+        fs::write(tmp.path().join("secret.png"), "secret").unwrap();
+        symlink(tmp.path().join("secret.png"), media.join("7/2_link.png")).unwrap();
+        let seed = format!(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,7,'room','private',0);
+            INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+             VALUES (1,7,1,1,'2024-01-02 12:00:00','a',0,0),(1,7,2,1,'2024-01-02 12:01:00','b',0,0),
+             (1,7,3,1,'2024-01-02 12:02:00','c',0,0);
+            INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+             VALUES (1,7,1,'m1','photo','{}',1),(1,7,2,'m2','photo','7/2_link.png',1),
+             (1,7,3,'m3','photo','7/1_photo.png',1);",
+            stored.display()
+        );
+        let db = sqlite(Box::leak(seed.into_boxed_str())).await;
+        let router = router_with_options(
+            db,
+            Options {
+                media_root: media.clone(),
+                ..Options::default()
+            },
+        );
+        let app = client(&router, "master", false, r#"["room"]"#);
+        let case = format!("linked root {linked_root}");
+        let photo = fs::read(&stored).unwrap();
+        for url in ["/media/room/1_photo", "/media/room/3_photo"] {
+            assert_eq!(request(&app, url, &[], 200).await.1, photo, "{case}");
+        }
+        request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+        let page = data(&app, "/api/chats/room/media?types=photo").await;
+        let urls: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["media_url"].clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                json!("/media/room/3_photo"),
+                json!("/media/room/2_photo"),
+                json!("/media/room/1_photo")
+            ],
+            "{case}"
+        );
+        request(&app, "/media/room/2_photo", &[], 404).await;
+    }
+}

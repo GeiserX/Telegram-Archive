@@ -418,16 +418,50 @@ fn resolve_relative(
     chat_id: i64,
     owns: impl FnOnce(&str) -> bool,
 ) -> Option<PathBuf> {
-    let resolved = root.join(relative).canonicalize().ok().or_else(|| {
-        let (folder, file) = relative.split_once('/')?;
-        let other = legacy_folder(folder, chat_id)?;
-        let fallback = format!("{other}/{file}");
-        if !other.starts_with('-') && !owns(&fallback) {
-            return None;
+    let mut candidate = root.join(relative);
+    let resolved = match candidate.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            let (folder, file) = relative.split_once('/')?;
+            let other = legacy_folder(folder, chat_id)?;
+            let fallback = format!("{other}/{file}");
+            if !other.starts_with('-') && !owns(&fallback) {
+                return None;
+            }
+            candidate = root.join(fallback);
+            candidate.canonicalize().ok()?
         }
-        root.join(fallback).canonicalize().ok()
-    })?;
-    (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+    };
+    (readable_in(root, &candidate, &resolved) && resolved.is_file()).then_some(resolved)
+}
+
+/// Whether `resolved`, the real path of `candidate` below the real media
+/// folder `root`, may be read. It must lie in `root`, with one exception: a
+/// chat folder directly in `root` may be a link to another disk, because the
+/// backup and the listener write through it, as 9.x does. A `chat/name` file
+/// there may lie directly in that folder's real path. Every other link, a link
+/// to a single file included, stays inside `root`.
+pub fn readable_in(root: &Path, candidate: &Path, resolved: &Path) -> bool {
+    if resolved.starts_with(root) {
+        return true;
+    }
+    let Ok(rest) = candidate.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<_> = rest.components().collect();
+    let [Component::Normal(folder), Component::Normal(_)] = parts[..] else {
+        return false;
+    };
+    if folder.to_str().is_none_or(|f| f.parse::<i64>().is_err()) {
+        return false;
+    }
+    let folder = root.join(folder);
+    folder
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        && folder
+            .canonicalize()
+            .is_ok_and(|real| resolved.parent() == Some(real.as_path()))
 }
 
 /// The other name of the chat's own folder, if `folder` is one of its two

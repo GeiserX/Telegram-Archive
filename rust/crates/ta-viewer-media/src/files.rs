@@ -21,16 +21,55 @@ pub(super) fn encode(s: &str) -> String {
     utf8_percent_encode(s, RESERVED).to_string()
 }
 
-pub(super) fn relative(root: &Path, stored: &str) -> Option<PathBuf> {
+/// The media folder. Every read is checked against `real`, its resolved
+/// path. Rows name files below `named`, the folder as configured and made
+/// absolute: 9.x and v10 store os.path.join(MEDIA_PATH, chat, name), and the
+/// media folder may be a link to another disk.
+#[derive(Clone, Debug)]
+pub(super) struct Root {
+    real: PathBuf,
+    named: PathBuf,
+}
+
+impl Root {
+    pub(super) fn new(configured: &Path) -> Option<Self> {
+        let real = configured.canonicalize().ok().filter(|p| p.is_dir())?;
+        let named = std::path::absolute(configured).unwrap_or_else(|_| real.clone());
+        Some(Self { real, named })
+    }
+}
+
+impl std::ops::Deref for Root {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.real
+    }
+}
+
+impl AsRef<Path> for Root {
+    fn as_ref(&self) -> &Path {
+        &self.real
+    }
+}
+
+pub(super) fn relative(root: &Root, stored: &str) -> Option<PathBuf> {
     let normalized = stored.replace('\\', "/");
     let path = if normalized.starts_with('/')
         || matches!(normalized.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
     {
-        let prefix = format!("{}/", root.to_str()?.replace('\\', "/"));
-        let anchor = format!("/{}/", root.file_name()?.to_str()?);
-        normalized
-            .strip_prefix(&prefix)
-            .or_else(|| normalized.rsplit_once(&anchor).map(|(_, tail)| tail))?
+        let roots = [&root.real, &root.named];
+        let below = |base: &PathBuf| {
+            let prefix = format!("{}/", base.to_str()?.replace('\\', "/"));
+            normalized.strip_prefix(&prefix)
+        };
+        let anchored = |base: &PathBuf| {
+            let anchor = format!("/{}/", base.file_name()?.to_str()?);
+            normalized.rsplit_once(&anchor).map(|(_, tail)| tail)
+        };
+        roots
+            .iter()
+            .find_map(|base| below(base))
+            .or_else(|| roots.iter().find_map(|base| anchored(base)))?
     } else {
         &normalized
     };
@@ -45,17 +84,25 @@ pub(super) fn relative(root: &Path, stored: &str) -> Option<PathBuf> {
     Some(path.into())
 }
 
+/// The real file `path` names, if it may be read: inside the real media
+/// folder `root`, or in a chat folder of `root` that is a link to another
+/// disk (`ta_export::media::readable_in`).
 pub(super) async fn contained(root: &Path, path: &Path) -> Option<PathBuf> {
     let resolved = fs::canonicalize(path).await.ok()?;
-    (resolved.starts_with(root) && fs::metadata(&resolved).await.ok()?.is_file())
-        .then_some(resolved)
+    let readable = resolved.starts_with(root) || {
+        let (root, path, real) = (root.to_owned(), path.to_owned(), resolved.clone());
+        tokio::task::spawn_blocking(move || ta_export::media::readable_in(&root, &path, &real))
+            .await
+            .unwrap_or(false)
+    };
+    (readable && fs::metadata(&resolved).await.ok()?.is_file()).then_some(resolved)
 }
 
 /// The file a media row of chat `chat_id` names. A missing path falls back
 /// only to that chat's own legacy folder: file names repeat across chats, so
 /// any other folder could hold a file of a chat the viewer may not see.
 pub(super) async fn resolve(
-    root: &Path,
+    root: &Root,
     stored: Option<&str>,
     chat_id: i64,
     owns: impl AsyncFnOnce(&Path) -> bool,
@@ -73,7 +120,7 @@ pub(super) async fn resolve(
 /// `owns` confirms, from the chat's own media or media_versions rows, that the
 /// chat names that file. The chat's current folder `-X` is its alone.
 pub(super) async fn locate(
-    root: &Path,
+    root: &Root,
     stored: Option<&str>,
     chat_id: i64,
     owns: impl AsyncFnOnce(&Path) -> bool,
@@ -399,9 +446,9 @@ mod tests {
     }
 
     /// A canonical archive root holding `files`, each with its own bytes.
-    fn archive(files: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    fn archive(files: &[&str]) -> (tempfile::TempDir, Root) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = Root::new(dir.path()).unwrap();
         for name in files {
             let path = root.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -515,7 +562,10 @@ mod tests {
 
     #[test]
     fn reject_traversal_and_rebase_moved_archives_lexically() {
-        let root = Path::new("/new/media");
+        let root = &Root {
+            real: "/new/media".into(),
+            named: "/new/media".into(),
+        };
         for raw in [
             "../x",
             "/etc/x",

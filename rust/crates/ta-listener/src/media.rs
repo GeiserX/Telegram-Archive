@@ -167,7 +167,20 @@ impl Attachment {
             // already archived. The publisher asks from a blocking thread.
             let db = listener.db.clone();
             let runtime = tokio::runtime::Handle::current();
-            let temp = tempfile::tempdir_in(&dir).ok()?;
+            // Stage where the publisher stages (_shared, or the chat folder
+            // without deduplication), so the move below never crosses a
+            // mount when the chat folder is a link to another disk.
+            let staging = if deduplicate {
+                root.join(ta_media::layout::SHARED)
+            } else {
+                dir.clone()
+            };
+            fs::create_dir_all(&staging).await.ok()?;
+            let temp = tempfile::Builder::new()
+                .prefix(".download-")
+                .suffix(".part")
+                .tempdir_in(&staging)
+                .ok()?;
             let stage = temp.path().join("incoming");
             // As in 9.x, a file declared as 0 bytes is an empty file.
             // There is nothing to transfer, so Telegram is not asked.
