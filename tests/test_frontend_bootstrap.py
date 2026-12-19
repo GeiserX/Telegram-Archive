@@ -821,7 +821,7 @@ def test_gallery_close_restores_reading_position_and_focus():
 
     watcher_start = html.index("watch(showMediaGallery")
     watcher_body = html[watcher_start : html.index("const filteredChats = computed", watcher_start)]
-    jump_start = html.index("const jumpToMessage = async (item) =>")
+    jump_start = html.index("const jumpToMessage = async (item, ticket = null) =>")
     jump_body = html[jump_start : html.index("const formatMediaDate = (dateStr) =>", jump_start)]
 
     assert "let galleryReturnState = null" in html
@@ -967,7 +967,7 @@ def test_detached_window_loads_newer_pages_with_independent_state():
     assert "hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit" in jump_body
 
     assert '@click="jumpToReply(msg.reply_to_msg_id)"' in html
-    reply_start = html.index("const jumpToReply = async (msgId) =>")
+    reply_start = html.index("const jumpToReply = async (msgId, ticket = null) =>")
     reply_body = html[reply_start : html.index("const calendarAvailabilityKey", reply_start)]
     assert "findMessageElement(msgId)" in reply_body
     assert "await loadMessagesAroundId(msgId)" in reply_body
