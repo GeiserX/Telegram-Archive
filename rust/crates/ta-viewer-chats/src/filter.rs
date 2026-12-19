@@ -6,6 +6,7 @@ pub(crate) struct Filter {
     pub offset: i64,
     pub search: Option<String>,
     pub archived: Option<bool>,
+    pub folder: Option<String>,
     pub folder_id: Option<i64>,
     pub folder_account_id: Option<i64>,
 }
@@ -34,6 +35,7 @@ impl Filter {
                         None
                     }
                 });
+        let folder = query.remove("folder").filter(|s| !s.is_empty());
         let folder_id = number(&query, "folder_id", None, None, &mut errors);
         let folder_account_id = number(&query, "folder_account_id", None, None, &mut errors);
         if !errors.is_empty() {
@@ -43,6 +45,7 @@ impl Filter {
             limit,
             offset,
             archived,
+            folder,
             folder_id,
             folder_account_id,
             search: query.remove("search").filter(|s| !s.is_empty()),

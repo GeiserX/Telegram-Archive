@@ -2286,6 +2286,36 @@ async fn unavailable_folders_keep_membership_while_history_advances() {
     assert_eq!(state, (8, 1, 1));
 }
 
+#[tokio::test]
+async fn folder_refresh_repairs_an_existing_null_ref() {
+    let (_db, pool, _dir, archive) = setup().await;
+    let batch = 1.try_into().unwrap();
+    archive
+        .sweep(&mut Transport::new(vec![message(7)]), time(), batch)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat_folders SET ref=NULL WHERE account_id=1 AND id=4")
+        .execute(&pool)
+        .await
+        .unwrap();
+    archive
+        .sweep(&mut Transport::new(vec![message(8)]), time(), batch)
+        .await
+        .unwrap();
+    let reference: Option<String> =
+        sqlx::query_scalar("SELECT ref FROM chat_folders WHERE account_id=1 AND id=4")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let reference = reference.unwrap();
+    assert_eq!(reference.len(), 22);
+    assert!(
+        reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    );
+}
+
 fn fields(raw: serde_json::Value) -> Option<ta_backup::HistoryMetadata> {
     Some(ta_backup::HistoryMetadata {
         raw,

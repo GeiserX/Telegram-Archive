@@ -1,9 +1,17 @@
 use crate::{Capabilities, Database, Error, Result, schema::Session};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const HEAD: &str = "044";
+
+fn folder_ref_is_well_formed(value: &str) -> bool {
+    value.len() == 22
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
 
 /// Create an empty archive or upgrade a supported archive. All
 /// DDL, backfills and bookkeeping share a single transaction and lock.
@@ -565,6 +573,16 @@ impl Session<'_> {
             };
         }
         add!("chats", "avatar_photo_id", "BIGINT");
+        add!("chat_folders", "ref", "VARCHAR(22)");
+        // A pre-022 SQLite archive is rebuilt from sqlite_core.sql, which
+        // already has this column. Inspect after the additive DDL so the
+        // rebuild path gets the same backfill as a stamped archive.
+        if before.has_table("chat_folders") {
+            let schema = self.inspect().await?;
+            if schema.has_column("chat_folders", "ref") {
+                self.fill_folder_refs().await?;
+            }
+        }
         add!("media", "skip_reason", "VARCHAR(16)");
         add!("media_transcripts", "options_tag", "VARCHAR(16)");
         add!("messages", "edit_hide", "INTEGER");
@@ -590,6 +608,46 @@ impl Session<'_> {
             }
             Self::Postgres(_) => {
                 dates!("TIMESTAMP WITHOUT TIME ZONE");
+            }
+        }
+        Ok(())
+    }
+
+    async fn fill_folder_refs(&mut self) -> Result<()> {
+        let rows: Vec<(i32, i32, Option<String>)> = match self {
+            Self::Sqlite(c) => {
+                sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+                    .fetch_all(&mut **c)
+                    .await?
+            }
+            Self::Postgres(c) => {
+                sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+                    .fetch_all(&mut **c)
+                    .await?
+            }
+        };
+        let mut used = HashSet::new();
+        for (account, id, reference) in rows {
+            if reference.as_deref().is_some_and(|value| {
+                folder_ref_is_well_formed(value) && used.insert(value.to_owned())
+            }) {
+                continue;
+            }
+            let reference = loop {
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|_| Error::Sql)?;
+                let candidate = URL_SAFE_NO_PAD.encode(bytes);
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            match self {
+                Self::Sqlite(c) => {
+                    sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3 AND ref IS NULL").bind(&reference).bind(account).bind(id).execute(&mut **c).await?;
+                }
+                Self::Postgres(c) => {
+                    sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3 AND ref IS NULL").bind(&reference).bind(account).bind(id).execute(&mut **c).await?;
+                }
             }
         }
         Ok(())
