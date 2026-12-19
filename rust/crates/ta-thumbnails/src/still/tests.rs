@@ -353,3 +353,29 @@ async fn a_linked_folder_in_the_cache_is_not_followed() {
     run(tmp.path(), &source).await;
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
+
+// The backup names its files below the resolved media folder. On Windows
+// that is `\\?\C:\...` with long names, while the setting may hold 8.3 ones.
+#[tokio::test]
+async fn a_source_below_the_resolved_root_gets_its_still() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().canonicalize().unwrap().join("chat1/photo.jpg");
+    write(&source, &jpeg(300, 300));
+    run(tmp.path(), &source).await;
+    assert!(still(tmp.path(), "chat1/photo.jpg").exists());
+}
+
+// A media setting that names a linked folder spells the root another way
+// than the stored file does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_media_folder_still_gets_the_still() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    let source = real.join("chat1/photo.jpg");
+    write(&source, &jpeg(300, 300));
+    let root = tmp.path().join("media");
+    std::os::unix::fs::symlink(&real, &root).unwrap();
+    run(&root, &source.canonicalize().unwrap()).await;
+    assert!(still(&real, "chat1/photo.jpg").exists());
+}
