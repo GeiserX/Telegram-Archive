@@ -18,14 +18,29 @@ use tokio::runtime::Handle;
 const PAGE: usize = 128;
 type Key = (i64, i64, i64);
 
-enum Snapshot {
+enum SnapshotTx {
     Sqlite(Transaction<'static, Sqlite>),
     Postgres(Transaction<'static, Postgres>),
+}
+
+struct Snapshot {
+    tx: SnapshotTx,
+    #[cfg(test)]
+    queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 enum Param {
     Number(i64),
     Text(String),
+}
+
+enum Pager {
+    Keyset(Option<Key>),
+    Changed {
+        since: DateTime,
+        keys: Option<Vec<Key>>,
+        offset: usize,
+    },
 }
 
 fn key(row: &Value, id: &str) -> sqlx::Result<Key> {
@@ -35,6 +50,31 @@ fn key(row: &Value, id: &str) -> sqlx::Result<Key> {
 
 fn read_error(_: sqlx::Error) -> io::Error {
     io::Error::other("Archive read failed")
+}
+
+fn parent_select(backup: bool) -> &'static str {
+    if backup {
+        "SELECT m.id,m.chat_id,m.sender_id,m.sender_name,m.date,m.text,m.reply_to_msg_id,
+         m.reply_to_top_id,m.reply_to_text,m.forward_from_id,m.edit_date,m.edit_hide,
+         m.raw_data,m.created_at,m.is_outgoing,m.is_pinned,m.is_deleted,m.deleted_at,m.account_id
+         FROM messages m"
+    } else {
+        "SELECT m.id,m.account_id,m.chat_id,m.date,m.text,m.is_outgoing,m.reply_to_msg_id,
+         m.sender_name,m.edit_date,m.edit_hide,m.is_deleted,m.deleted_at,m.raw_data,
+         m.reply_to_text,m.is_pinned,u.first_name,u.last_name,u.username
+         FROM messages m LEFT JOIN users u ON u.id=m.sender_id"
+    }
+}
+
+fn key_values(keys: &[Key]) -> (String, Vec<Param>) {
+    let mut args = Vec::with_capacity(keys.len() * 3);
+    let mut slots = Vec::with_capacity(keys.len());
+    for &(a, c, m) in keys {
+        let i = args.len() + 1;
+        slots.push(format!("(${i},${},${})", i + 1, i + 2));
+        args.extend([a, c, m].map(Param::Number));
+    }
+    (slots.join(","), args)
 }
 
 #[derive(Clone, Copy)]
@@ -48,9 +88,16 @@ struct Selection {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    fn record_sql(&self, sql: &str) {
+        self.queries.lock().unwrap().push(sql.to_owned());
+    }
+
     // SQL fragments below are static column lists, operators and numbered
     // placeholders. All archive values and user input are bound.
     async fn rows(&mut self, sql: &str, args: &[Param], iso: bool) -> sqlx::Result<Vec<Value>> {
+        #[cfg(test)]
+        self.record_sql(sql);
         macro_rules! fetch {
             ($tx:expr, $decode:expr) => {{
                 let mut query = sqlx::query(AssertSqlSafe(sql.to_owned()));
@@ -68,10 +115,129 @@ impl Snapshot {
                     .collect()
             }};
         }
-        match self {
-            Self::Sqlite(tx) => fetch!(tx, sqlite_row),
-            Self::Postgres(tx) => fetch!(tx, postgres_row),
+        match &mut self.tx {
+            SnapshotTx::Sqlite(tx) => fetch!(tx, sqlite_row),
+            SnapshotTx::Postgres(tx) => fetch!(tx, postgres_row),
         }
+    }
+
+    async fn keys(&mut self, sql: &str, args: &[Param]) -> sqlx::Result<Vec<Key>> {
+        #[cfg(test)]
+        self.record_sql(sql);
+        macro_rules! fetch {
+            ($tx:expr, $account:expr) => {{
+                let mut query = sqlx::query(AssertSqlSafe(sql.to_owned()));
+                for arg in args {
+                    query = match arg {
+                        Param::Number(n) => query.bind(*n),
+                        Param::Text(s) => query.bind(s),
+                    };
+                }
+                // Stream rows into compact keys. Buffering every driver row
+                // first costs several hundred bytes per key at peak.
+                let mut rows = query.fetch(&mut **$tx);
+                let mut out = Vec::new();
+                while let Some(r) = futures_util::TryStreamExt::try_next(&mut rows).await? {
+                    out.push((
+                        $account(&r)?,
+                        r.try_get::<i64, _>(1)?,
+                        r.try_get::<i64, _>(2)?,
+                    ));
+                }
+                Ok(out)
+            }};
+        }
+        match &mut self.tx {
+            SnapshotTx::Sqlite(tx) => {
+                fetch!(tx, |r: &sqlx::sqlite::SqliteRow| r.try_get::<i64, _>(0))
+            }
+            SnapshotTx::Postgres(tx) => fetch!(tx, |r: &sqlx::postgres::PgRow| {
+                r.try_get::<i32, _>(0).map(i64::from)
+            }),
+        }
+    }
+
+    fn timestamp_slot(&self, args: &mut Vec<Param>, dt: DateTime, inclusive_end: bool) -> String {
+        args.push(Param::Text(ta_export::timestamp_bound(dt, inclusive_end)));
+        let slot = format!("${}", args.len());
+        if matches!(self.tx, SnapshotTx::Sqlite(_)) {
+            slot
+        } else {
+            format!("CAST({slot} AS TIMESTAMP)")
+        }
+    }
+
+    fn append_filters(
+        &self,
+        sql: &mut String,
+        args: &mut Vec<Param>,
+        filter: Selection,
+        backup: bool,
+    ) {
+        for (column, value) in [("account_id", filter.account), ("chat_id", filter.chat)] {
+            if let Some(n) = value {
+                args.push(Param::Number(n));
+                sql.push_str(&format!(" AND m.{column}=${}", args.len()));
+            }
+        }
+        if let Some(from) = filter.from {
+            let slot = self.timestamp_slot(args, from, false);
+            sql.push_str(&format!(" AND m.date >= {slot}"));
+        }
+        if let Some(to) = filter.to {
+            let op = if backup { "<=" } else { "<" };
+            let slot = self.timestamp_slot(args, to, backup);
+            sql.push_str(&format!(" AND m.date {op} {slot}"));
+        }
+    }
+
+    async fn changed_keys(
+        &mut self,
+        filter: Selection,
+        changed: DateTime,
+    ) -> sqlx::Result<Vec<Key>> {
+        let backup = filter.account.is_none();
+        let mut sql = String::from("SELECT m.account_id,m.chat_id,m.id FROM messages m WHERE TRUE");
+        let mut args = Vec::new();
+        self.append_filters(&mut sql, &mut args, filter, backup);
+        let since = self.timestamp_slot(&mut args, changed, false);
+        let keys = [
+            ("messages", "id", "created_at"),
+            ("messages", "id", "deleted_at"),
+            ("message_versions", "message_id", "captured_at"),
+            ("media_versions", "message_id", "captured_at"),
+            ("message_snapshots", "message_id", "observed_at"),
+            ("reaction_history", "message_id", "observed_at"),
+        ]
+        .map(|(table, id, time)| {
+            format!("SELECT account_id,chat_id,{id} FROM {table} WHERE {time}>={since}")
+        });
+        // Separate INs let SQLite use each change-time index. PostgreSQL
+        // can use one semi-join over the union.
+        let join = if matches!(self.tx, SnapshotTx::Sqlite(_)) {
+            ") OR (m.account_id,m.chat_id,m.id) IN ("
+        } else {
+            " UNION ALL "
+        };
+        sql.push_str(&format!(
+            " AND ((m.account_id,m.chat_id,m.id) IN ({})) ORDER BY m.date,m.account_id,m.chat_id,m.id",
+            keys.join(join)
+        ));
+        self.keys(&sql, &args).await
+    }
+
+    async fn page_keys(&mut self, filter: Selection, keys: &[Key]) -> sqlx::Result<Vec<Value>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let backup = filter.account.is_none();
+        let (values, args) = key_values(keys);
+        let sql = format!(
+            "{} WHERE (m.account_id,m.chat_id,m.id) IN (VALUES {values}) ORDER BY m.date,m.account_id,m.chat_id,m.id",
+            parent_select(backup)
+        );
+        let parents = self.rows(&sql, &args, !backup).await?;
+        self.hydrate(filter, parents).await
     }
 
     async fn page(
@@ -79,18 +245,11 @@ impl Snapshot {
         filter: Selection,
         after: Option<Key>,
     ) -> sqlx::Result<(Vec<Value>, Option<Key>)> {
+        // Changed exports page through `changed_keys`; this cursor has no
+        // change filter.
+        debug_assert!(filter.changed.is_none());
         let backup = filter.account.is_none();
-        let mut sql = String::from(if backup {
-            "SELECT m.id,m.chat_id,m.sender_id,m.sender_name,m.date,m.text,m.reply_to_msg_id,
-             m.reply_to_top_id,m.reply_to_text,m.forward_from_id,m.edit_date,m.edit_hide,
-             m.raw_data,m.created_at,m.is_outgoing,m.is_pinned,m.is_deleted,m.deleted_at,m.account_id
-             FROM messages m WHERE TRUE"
-        } else {
-            "SELECT m.id,m.account_id,m.chat_id,m.date,m.text,m.is_outgoing,m.reply_to_msg_id,
-             m.sender_name,m.edit_date,m.edit_hide,m.is_deleted,m.deleted_at,m.raw_data,
-             m.reply_to_text,m.is_pinned,u.first_name,u.last_name,u.username
-             FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE TRUE"
-        });
+        let mut sql = format!("{} WHERE TRUE", parent_select(backup));
         let mut args = Vec::new();
         for (column, value) in [("account_id", filter.account), ("chat_id", filter.chat)] {
             if let Some(n) = value {
@@ -103,51 +262,20 @@ impl Snapshot {
             // survives the page boundary, including tied dates across chats.
             let i = args.len() + 1;
             let (j, k) = (i + 1, i + 2);
-            sql.push_str(&format!(" AND (m.date,m.account_id,m.chat_id,m.id) >
-                 ((SELECT date FROM messages WHERE account_id=${i} AND chat_id=${j} AND id=${k}),${i},${j},${k})"));
+            sql.push_str(&format!(
+                " AND (m.date,m.account_id,m.chat_id,m.id) >
+                 ((SELECT date FROM messages WHERE account_id=${i} AND chat_id=${j} AND id=${k}),${i},${j},${k})"
+            ));
             args.extend([a, c, m].map(Param::Number));
         }
-        let sqlite = matches!(self, Self::Sqlite(_));
-        let mut timestamp = |dt: DateTime, inclusive_end: bool| {
-            args.push(Param::Text(ta_export::timestamp_bound(dt, inclusive_end)));
-            let slot = format!("${}", args.len());
-            if sqlite {
-                slot
-            } else {
-                format!("CAST({slot} AS TIMESTAMP)")
-            }
-        };
         if let Some(from) = filter.from {
-            sql.push_str(&format!(" AND m.date >= {}", timestamp(from, false)));
+            let slot = self.timestamp_slot(&mut args, from, false);
+            sql.push_str(&format!(" AND m.date >= {slot}"));
         }
         if let Some(to) = filter.to {
             let op = if backup { "<=" } else { "<" };
-            sql.push_str(&format!(" AND m.date {op} {}", timestamp(to, backup)));
-        }
-        if let Some(changed) = filter.changed {
-            let since = timestamp(changed, false);
-            let keys = [
-                ("messages", "id", "created_at"),
-                ("messages", "id", "deleted_at"),
-                ("message_versions", "message_id", "captured_at"),
-                ("media_versions", "message_id", "captured_at"),
-                ("message_snapshots", "message_id", "observed_at"),
-                ("reaction_history", "message_id", "observed_at"),
-            ]
-            .map(|(table, id, time)| {
-                format!("SELECT account_id,chat_id,{id} FROM {table} WHERE {time}>={since}")
-            });
-            // Separate INs let SQLite use each change-time index. PostgreSQL
-            // can use one semi-join over the union.
-            let join = if sqlite {
-                ") OR (m.account_id,m.chat_id,m.id) IN ("
-            } else {
-                " UNION ALL "
-            };
-            sql.push_str(&format!(
-                " AND ((m.account_id,m.chat_id,m.id) IN ({}))",
-                keys.join(join)
-            ));
+            let slot = self.timestamp_slot(&mut args, to, backup);
+            sql.push_str(&format!(" AND m.date {op} {slot}"));
         }
         sql.push_str(&format!(
             " ORDER BY m.date,m.account_id,m.chat_id,m.id LIMIT {PAGE}"
@@ -156,26 +284,33 @@ impl Snapshot {
         if parents.is_empty() {
             return Ok((parents, None));
         }
-
         // Save the cursor before removing account and chat from the public JSON.
         let next = parents
             .get(PAGE - 1)
             .map(|row| key(row, "id"))
             .transpose()?;
-        let mut parts = HashMap::new();
-        args.clear();
-        let mut slots = Vec::new();
-        for row in &parents {
-            let (a, c, m) = key(row, "id")?;
-            parts.insert((a, c, m), Parts::default());
-            let i = args.len() + 1;
-            slots.push(format!("(${i},${},${})", i + 1, i + 2));
-            args.extend([a, c, m].map(Param::Number));
+        let rows = self.hydrate(filter, parents).await?;
+        Ok((rows, next))
+    }
+
+    async fn hydrate(
+        &mut self,
+        filter: Selection,
+        parents: Vec<Value>,
+    ) -> sqlx::Result<Vec<Value>> {
+        if parents.is_empty() {
+            return Ok(parents);
         }
-        let scope = format!(
-            "(account_id,chat_id,message_id) IN (VALUES {})",
-            slots.join(",")
-        );
+        let backup = filter.account.is_none();
+        let mut parts = HashMap::with_capacity(parents.len());
+        let mut keys = Vec::with_capacity(parents.len());
+        for row in &parents {
+            let k = key(row, "id")?;
+            parts.insert(k, Parts::default());
+            keys.push(k);
+        }
+        let (values, args) = key_values(&keys);
+        let scope = format!("(account_id,chat_id,message_id) IN (VALUES {values})");
         let files = if filter.render {
             ",file_path,downloaded"
         } else {
@@ -237,7 +372,7 @@ impl Snapshot {
                 .transcripts
                 .push(row);
         }
-        let rows = parents
+        parents
             .into_iter()
             .map(|row| {
                 let items = parts
@@ -245,8 +380,7 @@ impl Snapshot {
                     .ok_or(sqlx::Error::RowNotFound)?;
                 Ok(assemble(row, items, backup, filter.render))
             })
-            .collect::<sqlx::Result<Vec<_>>>()?;
-        Ok((rows, next))
+            .collect()
     }
 }
 
@@ -306,28 +440,55 @@ fn postgres_row(row: &sqlx::postgres::PgRow, iso: bool) -> sqlx::Result<Value> {
 
 // The synchronous writer runs on spawn_blocking. The CLI's async task keeps
 // the current-thread Tokio reactor running for these SQLx futures.
-pub(super) struct Source(Option<Snapshot>);
+pub(super) struct Source {
+    snapshot: Option<Snapshot>,
+    #[cfg(test)]
+    queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
 
 impl Source {
     pub async fn begin(db: &Database) -> sqlx::Result<Self> {
-        Ok(Self(Some(match db {
-            Database::Sqlite(pool) => Snapshot::Sqlite(pool.begin().await?),
-            Database::Postgres(pool) => Snapshot::Postgres(
+        #[cfg(test)]
+        let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = match db {
+            Database::Sqlite(pool) => SnapshotTx::Sqlite(pool.begin().await?),
+            Database::Postgres(pool) => SnapshotTx::Postgres(
                 pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     .await?,
             ),
-        })))
+        };
+        Ok(Self {
+            snapshot: Some(Snapshot {
+                tx,
+                #[cfg(test)]
+                queries: std::sync::Arc::clone(&queries),
+            }),
+            #[cfg(test)]
+            queries,
+        })
     }
 
     fn snapshot(&mut self) -> io::Result<&mut Snapshot> {
-        self.0
+        self.snapshot
             .as_mut()
             .ok_or_else(|| io::Error::other("Export snapshot closed"))
     }
 
+    #[cfg(test)]
+    pub(super) fn recorded_sql(&self) -> Vec<String> {
+        self.queries.lock().unwrap().clone()
+    }
+
     fn messages_pagewise(&mut self, filter: Selection) -> Rows<'_> {
         let mut page = Vec::new().into_iter();
-        let mut after = None;
+        let mut pager = match filter.changed {
+            Some(since) => Pager::Changed {
+                since,
+                keys: None,
+                offset: 0,
+            },
+            None => Pager::Keyset(None),
+        };
         let mut done = false;
         Box::new(std::iter::from_fn(move || {
             if let Some(row) = page.next() {
@@ -339,13 +500,34 @@ impl Source {
             done = true;
             let fetch = async {
                 let tx = self.snapshot()?;
-                let (rows, next) = tx.page(filter, after).await.map_err(read_error)?;
-                if next.is_some() {
-                    after = next;
+                let (rows, has_more) = match &mut pager {
+                    Pager::Keyset(after) => {
+                        let (rows, next) = tx.page(filter, *after).await.map_err(read_error)?;
+                        *after = next;
+                        (rows, next.is_some())
+                    }
+                    Pager::Changed {
+                        since,
+                        keys,
+                        offset,
+                    } => {
+                        if keys.is_none() {
+                            *keys =
+                                Some(tx.changed_keys(filter, *since).await.map_err(read_error)?);
+                        }
+                        let all = keys.as_deref().unwrap_or(&[]);
+                        let end = (*offset + PAGE).min(all.len());
+                        let slice = &all[*offset..end];
+                        *offset = end;
+                        let rows = tx.page_keys(filter, slice).await.map_err(read_error)?;
+                        (rows, end < all.len())
+                    }
+                };
+                if has_more {
                     done = false;
                 } else if filter.account.is_some() {
                     // HTML streams its ZIP only after this snapshot closes.
-                    self.0.take();
+                    self.snapshot.take();
                 }
                 Ok::<_, io::Error>(rows)
             };
@@ -415,7 +597,7 @@ impl BackupSource for Source {
         let rows = Handle::current()
             .block_on(self.snapshot()?.rows(SQL, &[], false))
             .map_err(read_error)?;
-        self.0.take();
+        self.snapshot.take();
         Ok(rows)
     }
 
