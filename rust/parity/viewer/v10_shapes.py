@@ -404,9 +404,7 @@ def _load_v10_docs_html() -> dict[str, bytes]:
     pieces = rust.split("const REDOC: &str = concat!(", 1)[1].split("\n);", 1)[0]
     redoc = "".join(
         raw if raw is not None else cooked.encode().decode("unicode_escape")
-        for raw, cooked in (
-            match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S)
-        )
+        for raw, cooked in (match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S))
     ).encode()
     if b"<title>" not in redoc or not redoc.endswith(b"</html>\n    "):
         raise RuntimeError("cannot read the ReDoc page from ta-viewer/src/docs.rs")

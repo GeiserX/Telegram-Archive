@@ -18,6 +18,13 @@ from test_frontend_audit_fixes import (
     _search_predicates,
 )
 
+# The reader changes no view in these programs: every ticket stays current.
+STILL_VIEW = """
+const viewTicket = () => ({ current: () => true, pick: (open) => open() });
+const startViewJump = () => viewTicket();
+"""
+_STILL_TICKET = "const viewTicket = () => ({ current: () => true, pick: (open) => open() });\n"
+
 CHAT_PRELUDE = """
 "use strict";
 const assert = require('node:assert/strict');
@@ -81,6 +88,8 @@ const runMessageSearch = async (append = false) => {
     pageLoads++;
     state.loading = false;
 };
+// The reader changes no view here.
+const startViewJump = () => ({ current: () => true, pick: (open) => open() });
 """
 
 
@@ -90,7 +99,7 @@ def _nav_functions(html: str) -> str:
     A template without the bound fails on the behaviour, not on the slicing:
     a ``goToSearchResult`` that still calls it throws in node.
     """
-    parts = []
+    parts = [_STILL_TICKET]
     if "const messageSearchLastIndex = " in html:
         parts.append(_extract_const_arrow_function(html, "messageSearchLastIndex", asynchronous=False))
     parts.append(_extract_const_arrow_function(html, "goToSearchResult", asynchronous=True))
@@ -100,6 +109,27 @@ def _nav_functions(html: str) -> str:
 def _functions(html: str, names: tuple[tuple[str, bool], ...]) -> str:
     return "\n".join(
         _extract_const_arrow_function(html, name, asynchronous=asynchronous) for name, asynchronous in names
+    )
+
+
+def _view_epoch(html: str) -> str:
+    """The template's view epoch: noteViewPick, viewTicket and startViewJump.
+
+    The program declares ``ref``, ``jumpTarget``, ``stopHoldingJumpTarget``,
+    ``heldLink`` and ``holdLink`` itself.
+    """
+    if "const viewTicket = () =>" not in html:
+        # The template before the epoch: its own counters, so a test runs there
+        # and fails on its assertion, not on a missing name.
+        return (
+            "\nlet viewPickSeq = 0;\nlet viewEpoch = 0;\nlet pendingLink = null;\nlet linkPicking = false;\n"
+            + _functions(html, (("noteViewPick", False), ("asLinkPick", False)))
+            + "\n"
+        )
+    return (
+        "\nlet viewEpoch = 0;\nlet jumpPicking = false;\n"
+        + _functions(html, (("noteViewPick", False), ("viewTicket", False), ("startViewJump", False)))
+        + "\n"
     )
 
 
@@ -799,7 +829,8 @@ const jumps = [];
 const goToSearchResult = async index => { jumps.push([index, messageSearchTotal.value]); };
 """
         + _search_predicates(html)
-        + "\n"
+        + "\nconst noteViewPick = () => {};\n"
+        + _STILL_TICKET
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1183,7 +1214,8 @@ const jumps = [];
 const goToSearchResult = async index => { jumps.push(index); };
 """
         + _search_predicates(html)
-        + "\n"
+        + "\nconst noteViewPick = () => {};\n"
+        + _STILL_TICKET
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1301,6 +1333,7 @@ def test_sidebar_next_stops_on_a_page_without_progress(failed: bool) -> None:
         prelude
         + f"""
 const failed = {str(failed).lower()};
+const startViewJump = () => ({{ current: () => true, pick: (open) => open() }});
 """
         + """
 const runMessageSearch = async () => {
@@ -1347,7 +1380,10 @@ const picks = [];
 const toasts = [];
 const showToast = message => toasts.push(message);
 const nextTick = async () => {};
-const asLinkPick = fn => fn();
+const jumpTarget = ref(null);
+const stopHoldingJumpTarget = () => {};
+let heldLink = null;
+const holdLink = () => {};
 const topics = ref([{ id: 3, title: 'Topic' }]);
 const GENERAL_TOPIC_ID = 1;
 const reloadViewAfterFailedJump = async () => assert.fail('no reload');
@@ -1362,10 +1398,11 @@ const resolveChatById = async ref => {
     return { ref, is_forum: ref === 'older' && stage === 'topic' };
 };
 const selectChat = async chat => {
+    noteViewPick();
     picks.push(chat.ref);
     selectedChat.value = chat;
 };
-const selectTopic = async () => { picks.push('topic'); };
+const selectTopic = async () => { noteViewPick(); picks.push('topic'); };
 const fetch = async () => {
     await pause();
     return { ok: true, json: async () => [{ id: 22, reply_to_top_id: 3 }] };
@@ -1377,6 +1414,8 @@ const loadMessagesAroundId = async (id, current) => {
     return true;
 };
 """
+        + "\n// No chat search is waiting for its debounce.\nlet messageSearchDebounceTimer = null;\n"
+        + _view_epoch(html)
         + _functions(
             html,
             (
@@ -1655,7 +1694,8 @@ let completed = false;
 process.on('beforeExit', () => assert.ok(completed, 'assertions did not complete'));
 """
         + _search_predicates(html)
-        + "\n"
+        + "\nconst noteViewPick = () => {};\n"
+        + _STILL_TICKET
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1837,6 +1877,7 @@ def test_selected_chat_hit_reveals_its_transcript(already_loaded: bool) -> None:
             + f"\nconst alreadyLoaded = {str(already_loaded).lower()};\n"
             + """
 let chatVersion = 0;
+let viewEpoch = 0;
 const page = ref(0);
 const loading = ref(false);
 const messagesLoadError = ref(false);
@@ -1922,21 +1963,34 @@ const loadMessagesAroundId = async id => opened.push(['window', id]);
     )
 
 
-@pytest.mark.parametrize("stage", ["chat", "topic", "window", "none"])
-def test_tag_jump_yields_to_a_new_view_pick(stage: str) -> None:
+@pytest.mark.parametrize(
+    ("stage", "leave"),
+    [
+        *((stage, "another chat") for stage in ("chat", "topic", "window", "none")),
+        *((stage, "a new search") for stage in ("chat", "topic", "window")),
+        *((stage, "typing") for stage in ("chat", "topic", "window")),
+    ],
+)
+def test_tag_jump_yields_to_a_new_view_pick(stage: str, leave: str) -> None:
+    """A cross-chat tag jump stops once the reader picks another view.
+
+    Picking another chat is one such pick. Starting a new search in the chat on
+    screen is another: the old jump must not move on and clear that search.
+    Typing that search is one already, before its 300 ms debounce ends: a jump
+    that resolves inside the debounce must not switch the chat and clear the
+    query, or the debounced search finds the view changed and never runs.
+    """
     html = INDEX_HTML.read_text(encoding="utf-8")
     _run_node(
         HIT_PAGE_PRELUDE.split("const fetch =", 1)[0]
-        + f"\nconst stage = '{stage}';\n"
+        + f"\nconst stage = '{stage}';\nconst leave = '{leave}';\n"
         + """
 const chatSearchListOpen = ref(true);
 const chatSearchOpen = ref(true);
 const messageHighlight = ref(null);
 const jumpTarget = ref(null);
-let viewPickSeq = 0;
-let pendingLink = null;
-let linkPicking = false;
-const appGuardSuppressed = false;
+let heldLink = null;
+const holdLink = () => {};
 const stopHoldingJumpTarget = () => {};
 const location = { href: 'https://example.test/' };
 const views = [];
@@ -1945,7 +1999,6 @@ const topics = ref([{ id: 3 }]);
 const GENERAL_TOPIC_ID = 1;
 const nextTick = async () => {};
 const showToast = message => assert.fail(message);
-const asLinkPick = () => assert.fail('tag results should use a normal view pick');
 const reloadViewAfterFailedJump = async () => assert.fail('no reload');
 let reached;
 let resume;
@@ -1961,28 +2014,63 @@ const fetch = async () => {
     if (stage === 'topic') await pause();
     return { ok: true, json: async () => [{ id: 22, reply_to_top_id: 3 }] };
 };
+// Like the real ones, a pick clears the chat search's query.
 const selectChat = async chat => {
     noteViewPick();
     views.push(chat.ref);
     selectedChat.value = chat;
+    messageSearchQuery.value = '';
     chatSearchHitsSeq++;
 };
 const selectTopic = async (chat, topic) => {
     noteViewPick();
     views.push(topic.id);
+    messageSearchQuery.value = '';
     chatSearchHitsSeq++;
 };
+// The window keeps the pane, but jumps into it only under its epoch.
 const loadMessagesAroundId = async (id, current) => {
+    const epoch = viewEpoch;
     if (stage === 'window') await pause();
     if (current && !current()) return;
+    if (epoch !== viewEpoch) return;
     opened.push(id);
     return true;
 };
+// What typing in the chat search closes over.
+let messageSearchDebounceTimer = null;
+const searchFilteredMessages = async () => assert.fail('no filtered search');
+const clearChatSearchView = async () => assert.fail('no cleared search');
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// What a new text search in the chat on screen closes over.
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const chatSearchTagForQuery = () => null;
+const loadMessageSearchTotal = async () => {
+    messageSearchTotal.value = 1;
+    messageSearchTotalLoading.value = false;
+};
+const loadChatSearchHitsPage = async () => {
+    chatSearchHits.value = [{ id: 5 }];
+    chatSearchHitsHasMore.value = false;
+};
+const searchJumps = [];
+const goToSearchResult = async index => { searchJumps.push(index); };
 """
+        + _search_predicates(html)
+        + "\n"
+        + _view_epoch(html)
         + _functions(
             html,
-            (("noteViewPick", False), ("openNotificationTarget", True), ("openTagResultInChat", True)),
+            (
+                ("openNotificationTarget", True),
+                ("openTagResultInChat", True),
+                ("startChatSearch", True),
+                ("searchMessages", True),
+                ("onMessageSearchInput", False),
+            ),
         )
+        + ("\n" + _functions(html, (("armChatSearch", False),)) if "const armChatSearch = () =>" in html else "")
         + """
 (async () => {
     const jump = openTagResultInChat({ chat_ref: 'tag-chat', id: 22 });
@@ -1998,6 +2086,41 @@ const loadMessagesAroundId = async (id, current) => {
         waiting,
         jump.then(() => assert.ok(resume, `tag jump never reached the ${stage} pause`)),
     ]);
+    if (leave === 'typing') {
+        // The reader opens the search again and types while the jump waits.
+        const viewsBefore = [...views];
+        const chatBefore = selectedChat.value.ref;
+        messageSearchQuery.value = 'lantern';
+        onMessageSearchInput();
+        resume();
+        await jump;
+        assert.deepEqual(views, viewsBefore, 'the old jump picked a view while the reader typed');
+        assert.equal(selectedChat.value.ref, chatBefore);
+        assert.deepEqual(opened, []);
+        assert.equal(messageSearchQuery.value, 'lantern', 'the old jump cleared what the reader typed');
+        await sleep(350);
+        assert.deepEqual(chatSearchHits.value, [{ id: 5 }], 'the typed search never ran');
+        assert.deepEqual(searchJumps, [0]);
+        completed = true;
+        return;
+    }
+    if (leave === 'a new search') {
+        const viewsBefore = [...views];
+        const chatBefore = selectedChat.value.ref;
+        messageSearchQuery.value = 'lantern';
+        await startChatSearch();
+        resume();
+        await jump;
+        assert.deepEqual(views, viewsBefore, 'the old jump picked a view after the new search');
+        assert.equal(selectedChat.value.ref, chatBefore);
+        assert.deepEqual(opened, []);
+        assert.equal(messageSearchQuery.value, 'lantern');
+        assert.deepEqual(chatSearchHits.value, [{ id: 5 }]);
+        assert.deepEqual(searchJumps, [0]);
+        assert.equal(messageHighlight.value, null);
+        completed = true;
+        return;
+    }
     await selectChat({ ref: 'new-chat' });
     resume();
     await jump;
@@ -2009,3 +2132,175 @@ const loadMessagesAroundId = async (id, current) => {
 })();
 """
     )
+
+
+def test_clearing_the_chat_search_is_a_view_pick() -> None:
+    """Back to the plain timeline stops a jump still on its way, before the reload."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        """
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const order = [];
+let chatVersion = 0;
+const messageHighlight = ref({ query: 'old', messageId: 3 });
+const loading = ref(false);
+const messages = ref([{ id: 3 }]);
+const selectedChat = ref({ ref: 'chat' });
+const noteViewPick = () => order.push('pick');
+const resetChatSearchState = () => order.push('reset');
+const resetMessagePagination = () => {};
+const loadMessages = async () => { order.push('load'); };
+const nextTick = async () => {};
+const setupMessagesScrollObserver = () => {};
+const startMessageRefresh = () => {};
+const scrollToBottom = () => {};
+"""
+        + _functions(html, (("clearChatSearchView", True),))
+        + """
+(async () => {
+    await clearChatSearchView();
+    assert.deepEqual(order, ['pick', 'reset', 'load']);
+    assert.equal(messageHighlight.value, null);
+})().catch(error => {
+    process.stderr.write(`${error.stack}\\n`);
+    process.exitCode = 1;
+});
+"""
+    )
+
+
+def _still_epoch(html: str) -> str:
+    """The template's viewTicket over a bare epoch the program moves itself."""
+    return "let viewEpoch = 0;\nlet jumpPicking = false;\n" + _extract_const_arrow_function(
+        html, "viewTicket", asynchronous=False
+    )
+
+
+@pytest.mark.parametrize("change", ["none", "chat switch", "view change"])
+def test_a_failed_page_toasts_only_in_the_view_that_asked(change: str) -> None:
+    """A page that fails after the reader moved on names no view he left."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const loading = ref(false);
+const hasMore = ref(true);
+const selectedChat = ref({ ref: 'c1' });
+const messages = ref([]);
+const page = ref(0);
+const messagesLoadError = ref(false);
+const isAuthenticated = ref(true);
+const messageSearchQuery = ref('');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const viewerFilterParams = () => '';
+const activeTopicId = () => null;
+const messageFilterOn = () => false;
+let chatVersion = 0;
+let loadFailureStreak = 0;
+let messagesScrollObserver = null;
+const loadMoreSentinel = ref(null);
+const nextTick = async () => {};
+const TOASTS = [];
+const showToast = (m) => TOASTS.push(m);
+let CHANGE = () => {};
+// The network fails: the request rejects after the reader may have moved on.
+const fetch = async () => { await Promise.resolve(); CHANGE(); throw new TypeError('offline'); };
+"""
+        + _still_epoch(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "loadMessages", asynchronous=True)
+        + f"""
+const change = {change!r};
+(async () => {{
+    if (change === 'chat switch') CHANGE = () => {{ viewEpoch++; chatVersion++; selectedChat.value = {{ ref: 'c2' }}; }};
+    // A chat search typed while the page loads: the pane stays, the view changed.
+    if (change === 'view change') CHANGE = () => {{ viewEpoch++; }};
+    await loadMessages();
+    if (change === 'none') assert.deepEqual(TOASTS, ['Failed to load messages']);
+    else assert.deepEqual(TOASTS, [], 'the toast named a view the reader left');
+    // The pane's own error stays with the pane that failed.
+    assert.equal(messagesLoadError.value, change !== 'chat switch');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    )
+    _run_node(script)
+
+
+@pytest.mark.parametrize("mode", ["openDeletedOnly", "openEditedOnly"])
+@pytest.mark.parametrize("change", [False, True])
+def test_a_filter_list_opens_its_field_only_in_its_own_view(mode: str, change: bool) -> None:
+    """The deleted or edited list reopens and focuses the search field only while it is the view."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const chatMenuOpen = ref(true);
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+let messageSearchDebounceTimer = null;
+const closePinnedView = () => {};
+let CHANGE = false;
+let opened = 0;
+"""
+        + _still_epoch(html)
+        + """
+// The list is a view change of its own, then it loads.
+const searchMessages = async () => { viewEpoch++; await Promise.resolve(); if (CHANGE) viewEpoch++; };
+const openChatSearch = async () => { opened++; };
+"""
+        + _extract_const_arrow_function(html, mode, asynchronous=True)
+        + f"""
+(async () => {{
+    CHANGE = {str(change).lower()};
+    await {mode}();
+    assert.equal(opened, CHANGE ? 0 : 1);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    )
+    _run_node(script)
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_a_change_card_marks_only_the_history_it_still_shows(change: bool) -> None:
+    """An entry's "earlier versions" marks the history as the feed's only while the reader stays there."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const window = { getSelection: () => null };
+const closeChangesFeed = () => {};
+const messages = ref([{ id: 42 }]);
+const versionsMessage = ref(null);
+const versionsFromFeed = ref(false);
+let CHANGE = false;
+"""
+        + _still_epoch(html)
+        + """
+const startViewJump = () => { viewEpoch++; return viewTicket(); };
+const openNotificationTarget = async () => { await Promise.resolve(); return true; };
+// The history opens, then loads its versions; the reader may move on meanwhile.
+const toggleMessageVersions = async (msg) => {
+    versionsMessage.value = msg;
+    versionsFromFeed.value = false;
+    await Promise.resolve();
+    if (CHANGE) viewEpoch++;
+};
+"""
+        + _extract_const_arrow_function(html, "openChangeCard", asynchronous=True)
+        + f"""
+(async () => {{
+    CHANGE = {str(change).lower()};
+    await openChangeCard({{ chatRef: 'c1', messageId: 42 }}, true);
+    assert.equal(versionsFromFeed.value, !CHANGE);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    )
+    _run_node(script)

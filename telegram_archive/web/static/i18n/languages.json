@@ -1,5 +1,10 @@
 [
   {
+    "code": "ar",
+    "name": "Arabic",
+    "native": "العربية"
+  },
+  {
     "code": "es",
     "name": "Spanish",
     "native": "Español"

@@ -404,7 +404,9 @@ class RoleDifferences(Case):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
                 self.assertEqual(result.code, 1, f"{name}={value!r}: {result.text}")
                 shown = value if value == value.strip() else f'"{value}"'
-                self.assertIn(f"{name}={shown}: 9.x read this value as false; set true or false explicitly.", result.out)
+                self.assertIn(
+                    f"{name}={shown}: 9.x read this value as false; set true or false explicitly.", result.out
+                )
             for value in ("true", "TRUE", "false", "0", "no", ""):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
                 self.assertNotIn("9.x read this value as false", result.out, f"{name}={value!r}")

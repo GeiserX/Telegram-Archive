@@ -157,7 +157,7 @@ pub(crate) struct Avatars {
     listing: tokio::sync::Mutex<Option<AvatarIndex>>,
 }
 
-// File names per user id; the account rule picks among them per request.
+// File names per id in one avatar folder; the account rule picks among them per request.
 type AvatarNames = Arc<HashMap<i64, Vec<String>>>;
 
 struct AvatarIndex {
@@ -166,8 +166,7 @@ struct AvatarIndex {
 }
 
 impl Avatars {
-    async fn ids(&self, root: &Path) -> std::io::Result<AvatarNames> {
-        let path = root.join("avatars/users");
+    async fn ids(&self, path: &Path) -> std::io::Result<AvatarNames> {
         let mut listing = self.listing.lock().await;
         let modified = tokio::fs::metadata(&path).await?.modified()?;
         if let Some(old) = listing.as_ref()
@@ -200,26 +199,41 @@ impl Avatars {
 }
 
 pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
-    let avatar_ids = if rows
+    let root = &chat.viewer.media_root;
+    // A user sender takes its avatar from the users folder. A negative sender
+    // is a group or a channel. Only the open chat itself, where an anonymous
+    // admin posts as the group (#862), takes its own avatar: the reader is
+    // entitled to that chat and maybe to no other.
+    let senders: HashSet<i64> = rows
         .iter()
-        .any(|r| r["sender_id"].as_i64().is_some_and(|n| n > 0))
-    {
+        .filter_map(|r| r["sender_id"].as_i64())
+        .filter(|&n| n > 0 || n == chat.id)
+        .collect();
+    let user_ids = if senders.iter().any(|&n| n > 0) {
         chat.viewer
             .avatars
-            .ids(&chat.viewer.media_root)
+            .ids(&root.join("avatars/users"))
             .await
             .unwrap_or_default()
     } else {
         Arc::default()
     };
+    let chat_ids = if chat.id < 0 && senders.contains(&chat.id) {
+        chat.viewer
+            .chat_avatars
+            .ids(&root.join("avatars/chats"))
+            .await
+            .unwrap_or_default()
+    } else {
+        Arc::default()
+    };
+    let files = |id: i64| if id > 0 { &user_ids } else { &chat_ids }.get(&id);
     // The sender route serves by this account's avatar rule, so advertise a
     // URL only when that rule admits a cached file.
-    let pairs: Vec<(i32, i64)> = rows
+    let pairs: Vec<(i32, i64)> = senders
         .iter()
-        .filter_map(|r| r["sender_id"].as_i64())
-        .filter(|id| avatar_ids.contains_key(id))
-        .collect::<HashSet<_>>()
-        .into_iter()
+        .copied()
+        .filter(|&id| files(id).is_some())
         .filter_map(|id| Some((i32::try_from(chat.account).ok()?, id)))
         .collect();
     let rules = chat.db().avatar_photos(&pairs).await;
@@ -229,9 +243,8 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
             .and_then(|account| rules.get(&(account, id)))
             .cloned()
             .unwrap_or_default();
-        avatar_ids
-            .get(&id)
-            .is_some_and(|names| names.iter().any(|n| rule.allows(n, id)))
+        senders.contains(&id)
+            && files(id).is_some_and(|names| names.iter().any(|n| rule.allows(n, id)))
     };
     let scope = &chat.principal.scope;
     // Match search and the account picker. Direct account grants take precedence
@@ -274,10 +287,7 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
         {
             row["sender_account_id"] = Value::Null;
         }
-        row["sender_avatar_url"] = if row["sender_id"]
-            .as_i64()
-            .is_some_and(|n| n > 0 && has_avatar(n))
-        {
+        row["sender_avatar_url"] = if row["sender_id"].as_i64().is_some_and(has_avatar) {
             json!(format!("/media/avatar/{}/{}", chat.reference, row["id"]))
         } else {
             Value::Null

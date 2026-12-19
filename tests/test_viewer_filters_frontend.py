@@ -311,7 +311,8 @@ def test_template_uses_exported_names() -> None:
 
 
 def test_new_strings_are_translated_in_every_dictionary() -> None:
-    for code in ("en", "es", "zh-hans", "zh-hant"):
+    languages = json.loads((I18N_ROOT / "languages.json").read_text(encoding="utf-8"))
+    for code in ["en", *(row["code"] for row in languages)]:
         data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
         for key in NEW_KEYS + ("Off", "Show all messages"):
             assert isinstance(data.get(key), str) and data[key].strip(), (code, key)
@@ -441,7 +442,7 @@ const sortedLoadedMessages = () => messages.value, oldestMessageFrom = rows => r
 const applied = []
 const compareMessagesDesc = (a,b) => b.id-a.id, syncPendingMediaNotice = () => {}
 const upsertMessages = rows => applied.push(...rows.map(m => m.id))
-let chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
+let viewEpoch = 0, chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
 let verify = 'exists', probes = 0
 const fetch = async url => {
     const params = new URL(url, 'https://example.invalid').searchParams
