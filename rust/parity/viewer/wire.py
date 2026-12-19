@@ -8,6 +8,7 @@ import inspect
 import json
 import re
 from dataclasses import replace
+from urllib.parse import urljoin
 
 import httpx
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -35,6 +36,8 @@ def compare(left, right, path="$"):
             f"{path}: different {type(left).__name__} values: expected {shown(path, left)}, actual {shown(path, right)}"
         )
 
+
+REQUEST_BASE = "http://viewer.invalid"
 
 # Never print what could be a credential, even a test one.
 PRIVATE = re.compile(r"cookie|token|auth|secret|password|session|signature", re.IGNORECASE)
@@ -100,6 +103,8 @@ class Peer:
             if login and name == "location":
                 # Provider.login already compared the full redirect including PKCE.
                 value = "<validated authorization URL>"
+            elif name == "location" and response.is_redirect:
+                value = urljoin(REQUEST_BASE, value)
             if login and name == "set-cookie" and value.startswith("oidc_state="):
                 value = value.replace(cookie, normalized, 1)
             if name == "set-cookie" and value.startswith("viewer_auth="):

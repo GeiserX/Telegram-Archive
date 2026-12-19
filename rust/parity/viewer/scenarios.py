@@ -317,8 +317,19 @@ def full_scenarios(password):
     yield Scenario("invalid", [login, Case("PUT", TOKENS + "/{token_id}", 400, {}, {"token_id": "1"})])
 
     # A numeric, globally classified address avoids DNS. We never trigger delivery.
+    # Valid Web Push client keys: p256dh is the uncompressed NIST P-256 generator
+    # point G (ec.derive_private_key(1, ec.SECP256R1()), 65 bytes starting with 0x04,
+    # unpadded base64url; public constant, not a secret), auth is 16 bytes
+    # (b"sample-push-auth", unpadded base64url).
     endpoint = "https://[2001:3::1]/sample"
-    subscription = {"endpoint": endpoint, "keys": {"auth": "sample", "p256dh": "sample"}, "chat_ref": "sample-room"}
+    subscription = {
+        "endpoint": endpoint,
+        "keys": {
+            "auth": "c2FtcGxlLXB1c2gtYXV0aA",
+            "p256dh": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        },
+        "chat_ref": "sample-room",
+    }
     yield Scenario(
         "push",
         [
