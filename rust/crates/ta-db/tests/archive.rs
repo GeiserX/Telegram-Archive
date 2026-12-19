@@ -525,7 +525,9 @@ async fn read_only_folder_at_head_skips_the_optional_indexes() {
 }
 
 /// A file archive at the head as 9.x writes it: no optional indexes and no
-/// folder ref, with two accounts that both have folder 2 (#719).
+/// folder ref, with two accounts that both have folder 2 (#719). It uses the
+/// rollback journal, so making the file writable again is enough for the
+/// upgrade (see `read_only_archive_behind_head_still_fails`).
 async fn head_archive_without_folder_refs(path: &std::path::Path) -> String {
     let url = head_archive_without_indexes(path).await;
     let db = connect(&url).await.unwrap();
@@ -541,6 +543,7 @@ async fn head_archive_without_folder_refs(path: &std::path::Path) -> String {
     .await
     .unwrap();
     db.close().await;
+    use_rollback_journal(path).await;
     url
 }
 
