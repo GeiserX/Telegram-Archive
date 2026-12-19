@@ -63,7 +63,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 #### 1. Stop 9.x and verify a backup { #record-100 }
 
-**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 takes `.tg-archive.lock` in the session folder while it runs. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while 9.15.0 runs. After the import, 10.0 cannot detect a 9.15.0 that starts. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
+**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 takes `.tg-archive.lock` in the session folder while it runs. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while 9.15.0 runs. After the import, 10.0 cannot detect a 9.15.0 that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 

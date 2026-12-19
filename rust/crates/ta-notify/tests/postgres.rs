@@ -35,6 +35,9 @@ async fn setup_pool(options: PgPoolOptions) -> (TcpListener, PgPool) {
 /// The fake peers never answer UNLISTEN, so stop() waits out its 5 s teardown.
 const STOP_BOUND: Duration = Duration::from_secs(6);
 
+/// A stalled listener handshake: its 30 s bound, the 5 s retry delay and slack.
+const HANDSHAKE_BOUND: Duration = Duration::from_secs(45);
+
 async fn read_frame(peer: &mut TcpStream, tag: Option<u8>) -> Vec<u8> {
     if let Some(tag) = tag {
         assert_eq!(peer.read_u8().await.unwrap(), tag);
@@ -287,4 +290,84 @@ async fn listen_ordered_keeps_order_across_a_reconnect() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn notify_times_out_when_postgres_never_answers() {
+    let (server, notifier) = setup().await;
+    let peer = tokio::spawn(async move {
+        let (_stalled, _) = server.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let sent = timeout(
+        Duration::from_secs(7),
+        notifier.notify(NotificationType::NewMessage, -8, None, json!({"ok": true})),
+    )
+    .await
+    .expect("notify hung on a dead PostgreSQL endpoint");
+    assert!(!sent);
+    peer.abort();
+}
+
+#[tokio::test]
+async fn notify_times_out_when_postgres_stalls_after_startup() {
+    let (server, notifier) = setup().await;
+    let peer = tokio::spawn(async move {
+        let _stalled = startup(&server).await;
+        std::future::pending::<()>().await;
+    });
+    let sent = timeout(
+        Duration::from_secs(7),
+        notifier.notify(NotificationType::NewMessage, -8, None, json!({"ok": true})),
+    )
+    .await
+    .expect("notify hung on a PostgreSQL server that stalled mid-query");
+    assert!(!sent);
+    peer.abort();
+}
+
+#[tokio::test]
+async fn listen_retries_after_stalled_handshake() {
+    let (server, notifier) = setup().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut listener = notifier.listen(move |payload| {
+        let tx = tx.clone();
+        async move {
+            tx.send(payload).unwrap();
+        }
+    });
+    timeout(HANDSHAKE_BOUND, async {
+        // First connection stalls during startup; listener must time out and reconnect.
+        let (_stalled, _) = server.accept().await.unwrap();
+        let mut peer = subscribe(&server).await;
+        send(&mut peer, &json!({"n": 1}).to_string()).await;
+        assert_eq!(rx.recv().await.unwrap(), json!({"n": 1}));
+    })
+    .await
+    .expect("listener hung on a stalled PostgreSQL handshake");
+    timeout(STOP_BOUND, listener.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn listen_retries_after_a_stall_during_listen() {
+    let (server, notifier) = setup().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut listener = notifier.listen(move |payload| {
+        let tx = tx.clone();
+        async move {
+            tx.send(payload).unwrap();
+        }
+    });
+    timeout(HANDSHAKE_BOUND, async {
+        // Startup completes, then LISTEN never gets an answer. The dropped
+        // attempt's UNLISTEN stays stuck on this socket; the retry must not
+        // wait for it.
+        let _stalled = startup(&server).await;
+        let mut peer = subscribe(&server).await;
+        send(&mut peer, &json!({"n": 2}).to_string()).await;
+        assert_eq!(rx.recv().await.unwrap(), json!({"n": 2}));
+    })
+    .await
+    .expect("listener never reconnected after a stall during LISTEN");
+    timeout(STOP_BOUND, listener.stop()).await.unwrap();
 }

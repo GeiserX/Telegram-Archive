@@ -5,7 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
@@ -19,7 +19,7 @@ use reqwest::{
 use serde_json::Value;
 use sqlx::{
     PgPool,
-    postgres::{PgListener, PgPoolOptions},
+    postgres::{PgConnectOptions, PgListener, PgPoolOptions},
 };
 use tokio::{
     task::JoinSet,
@@ -34,6 +34,12 @@ pub use crate::{
 
 pub const CHANNEL: &str = "telegram_updates";
 pub const MAX_CALLBACK_TASKS: usize = 200;
+/// Bound for one `pg_notify` call, from pool checkout to the server's answer.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound for a listener's connect, startup, authentication and LISTEN. 9.x
+/// leaves this to asyncpg's 60 s connect timeout; 30 s keeps a slow but
+/// healthy server working and still ends a stalled handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -129,7 +135,9 @@ impl RealtimeNotifier {
             // Unix-socket form with an empty host (`user@/db?host=/dir`).
             let options = ta_db::postgres_options(&format!("postgresql://{rest}"))
                 .map_err(|_| ConfigError::Database)?;
-            let pool = PgPoolOptions::new().connect_lazy_with(options);
+            let pool = PgPoolOptions::new()
+                .acquire_timeout(NOTIFY_TIMEOUT)
+                .connect_lazy_with(options);
             return Ok(Self::postgres(pool));
         }
         let host = config.viewer_host;
@@ -185,12 +193,17 @@ impl RealtimeNotifier {
             Backend::Postgres(pool) => {
                 // One auto-committed statement. Keep even dollar tokens out of the SQL.
                 let sent = body.len() < 8000
-                    && sqlx::query("SELECT pg_notify($1, $2)")
-                        .bind(CHANNEL)
-                        .bind(body)
-                        .execute(pool)
-                        .await
-                        .is_ok();
+                    && matches!(
+                        timeout(
+                            NOTIFY_TIMEOUT,
+                            sqlx::query("SELECT pg_notify($1, $2)")
+                                .bind(CHANNEL)
+                                .bind(body)
+                                .execute(pool),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    );
                 if !sent {
                     log::warn!("PostgreSQL notification failed");
                 }
@@ -246,21 +259,17 @@ impl RealtimeNotifier {
             callback,
             task: JoinSet::new(),
             dropped: Arc::new(AtomicU64::new(0)),
-            pool: None,
+            attempts: None,
         };
         if let Backend::Postgres(pool) = &self.backend {
-            // Dropping a PgListener spawns an UNLISTEN with no deadline that
-            // keeps its connection checked out. A private one-connection pool
-            // confines that to this listener, so the caller's pool never
-            // waits on a stalled socket and stop() waits at most 5 s.
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .max_lifetime(None)
-                .idle_timeout(None)
-                .connect_lazy_with((*pool.connect_options()).clone());
-            listener.pool = Some(pool.clone());
+            let attempts = Arc::new(Attempts {
+                options: (*pool.connect_options()).clone(),
+                current: Mutex::new(None),
+                stopped: AtomicBool::new(false),
+            });
+            listener.attempts = Some(attempts.clone());
             listener.task.spawn(listen_loop(
-                pool,
+                attempts,
                 listener.callback.clone(),
                 listener.dropped.clone(),
                 delivery,
@@ -282,7 +291,44 @@ pub struct RealtimeListener {
     callback: Callback,
     task: JoinSet<()>,
     dropped: Arc<AtomicU64>,
-    pool: Option<PgPool>,
+    attempts: Option<Arc<Attempts>>,
+}
+
+/// The listener's connection attempts. Dropping a PgListener spawns an
+/// UNLISTEN with no deadline that keeps its connection checked out. Each
+/// attempt therefore gets its own one-connection pool: the caller's pool
+/// never waits on a stalled socket, and a handshake that stalls during
+/// LISTEN pins only the pool of that failed attempt, never the next one.
+struct Attempts {
+    options: PgConnectOptions,
+    /// The pool of the running attempt, for stop() to close.
+    current: Mutex<Option<PgPool>>,
+    stopped: AtomicBool,
+}
+
+impl Attempts {
+    /// A fresh pool for the next attempt, or `None` once stop() ran.
+    fn next(&self) -> Option<PgPool> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(HANDSHAKE_TIMEOUT)
+            .max_lifetime(None)
+            .idle_timeout(None)
+            .connect_lazy_with(self.options.clone());
+        *current = Some(pool.clone());
+        Some(pool)
+    }
+
+    /// Mark the listener stopped and hand over the running attempt's pool.
+    fn stop(&self) -> Option<PgPool> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        self.stopped.store(true, Ordering::Release);
+        current.take()
+    }
 }
 
 impl RealtimeListener {
@@ -305,7 +351,7 @@ impl RealtimeListener {
     /// pool alive until it answers or the OS breaks the connection. It never
     /// holds a connection of the caller's pool.
     pub async fn stop(&mut self) {
-        let pool = self.pool.take();
+        let pool = self.attempts.take().and_then(|attempts| attempts.stop());
         let _ = timeout(TEARDOWN_TIMEOUT, async {
             if let Some(pool) = &pool {
                 // Marks the pool closed at once, which also wakes the receive loop.
@@ -321,17 +367,20 @@ impl RealtimeListener {
 }
 
 async fn listen_loop(
-    pool: PgPool,
+    attempts: Arc<Attempts>,
     callback: Callback,
     dropped: Arc<AtomicU64>,
     delivery: Delivery,
 ) {
     let mut tasks = JoinSet::new();
-    while !pool.is_closed() {
+    while let Some(pool) = attempts.next() {
         let _ = receive(&pool, &callback, &dropped, &mut tasks, delivery).await;
         if pool.is_closed() {
             break;
         }
+        // Give up this attempt's pool: a connection still stuck in its
+        // UNLISTEN closes when that ends, and the next attempt never waits on it.
+        drop(pool.close());
         log::warn!("PostgreSQL listener disconnected, retrying");
         sleep(RETRY_DELAY).await;
     }
@@ -344,9 +393,14 @@ async fn receive(
     tasks: &mut JoinSet<()>,
     delivery: Delivery,
 ) -> Result<(), sqlx::Error> {
-    let mut listener = PgListener::connect_with(pool).await?;
-    listener.eager_reconnect(false);
-    listener.listen(CHANNEL).await?;
+    let mut listener = timeout(HANDSHAKE_TIMEOUT, async {
+        let mut listener = PgListener::connect_with(pool).await?;
+        listener.eager_reconnect(false);
+        listener.listen(CHANNEL).await?;
+        Ok::<_, sqlx::Error>(listener)
+    })
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)??;
     while let Some(message) = listener.try_recv().await? {
         if message.channel() != CHANNEL {
             continue;

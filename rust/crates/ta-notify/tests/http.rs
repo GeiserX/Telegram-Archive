@@ -661,3 +661,72 @@ async fn proxy_delivery_child() {
     let expected = if expected == "0" { 0 } else { 1 };
     assert_eq!(sender.stats().webhook_sent, expected);
 }
+
+/// Regression cover: the client's 5 s total timeout, as in 9.x
+/// (`ClientTimeout(total=5)`), also bounds connect and the body read.
+#[tokio::test]
+async fn sqlite_push_times_out_when_viewer_never_answers() {
+    let server = bind().await;
+    let notifier = RealtimeNotifier::new(RealtimeConfig {
+        database_url: "sqlite:///:memory:".into(),
+        viewer_host: "127.0.0.1".into(),
+        viewer_port: server.local_addr().unwrap().port(),
+        push_secret: Some("fixture".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let peer = tokio::spawn(async move {
+        let (_stalled, _) = server.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let sent = timeout(
+        Duration::from_secs(7),
+        notifier.notify(NotificationType::Edit, -9, Some(2), json!({})),
+    )
+    .await
+    .expect("HTTP push hung on a dead viewer endpoint");
+    assert!(!sent);
+    peer.abort();
+}
+
+/// Regression cover: the client's 5 s total timeout, as in 9.x
+/// (`ClientTimeout(total=5)`), also bounds connect and the body read.
+#[tokio::test]
+async fn sqlite_push_times_out_when_viewer_stalls_response_body() {
+    let server = bind().await;
+    let notifier = RealtimeNotifier::new(RealtimeConfig {
+        database_url: "sqlite:///:memory:".into(),
+        viewer_host: "127.0.0.1".into(),
+        viewer_port: server.local_addr().unwrap().port(),
+        push_secret: Some("fixture".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = server.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    });
+    let sent = timeout(
+        Duration::from_secs(7),
+        notifier.notify(NotificationType::Edit, -9, Some(2), json!({})),
+    )
+    .await
+    .expect("HTTP push hung on a stalled response body");
+    assert!(!sent);
+    peer.abort();
+}
