@@ -51,6 +51,10 @@ counters and ordered requests on stdout and closes its database before exit.
 - `reuse` delivers a second message referencing the sweep's document, then
   delivers it again after restart. Both media rows must name the same relative
   link and intact shared blob, with no listener download or cursor advance.
+- `anonymous` delivers two messages from an anonymous admin in a supergroup,
+  which have no `from_id`. The envelope names the group in `dialog`. As in
+  9.15.1, both are stored with the group as sender, under its title, including
+  the account's own anonymous message. The `post_author` signature is kept.
 - `download` delivers an uncached document. It must request the four synthetic
   bytes exactly once and publish the expected content hash, shard and link.
 

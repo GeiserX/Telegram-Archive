@@ -56,7 +56,7 @@ def prepare(root, full, create):
             if not (root / name).is_dir():
                 raise ValueError(f"missing fixture {name}")
             continue
-        counts = (0, 0, 0) if name == "empty" else (2, 3, 3)
+        counts = (0, 0, 0) if name == "empty" else (3, 6, 3)
         path = root / name / "archive.db"
         if not path.is_file():
             raise ValueError(f"missing fixture {name}")

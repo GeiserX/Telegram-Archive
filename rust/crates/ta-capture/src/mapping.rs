@@ -349,15 +349,14 @@ pub(crate) fn map_content(
         ),
         e::Message::Empty(_) => return Ok(None),
     };
-    let sender_id = from.as_ref().map(marked).transpose()?.unwrap_or({
-        if out {
-            owner
-        } else if matches!(peer, e::Peer::Chat(_)) {
-            0
-        } else {
-            chat
-        }
-    });
+    // Without from_id, a group or channel message comes from the chat itself:
+    // a channel post, or an anonymous admin posting as the group (#862). As in
+    // 9.15.1, that holds for the account's own messages too.
+    let sender_id = match from.as_ref().map(marked).transpose()? {
+        Some(id) => id,
+        None if out && matches!(peer, e::Peer::User(_)) => owner,
+        None => chat,
+    };
     let sender = User {
         id: sender_id,
         first_name: names
@@ -368,7 +367,7 @@ pub(crate) fn map_content(
     let date = time(date)?;
     let edit_date = edited.map(time).transpose()?;
     input["id"] = id.into();
-    input["sender_id"] = (sender_id != 0).then_some(sender_id).into();
+    input["sender_id"] = sender_id.into();
     input["sender"] = json!({"title":sender.first_name});
     input["date"] = date.format("%FT%T").to_string().into();
     input["edit_date"] = json!(edit_date.map(|d| d.format("%FT%T").to_string()));

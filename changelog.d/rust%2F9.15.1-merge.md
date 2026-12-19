@@ -1,0 +1,1 @@
+- 10.0 includes 9.15.0 and 9.15.1. The backup and the listener archive a message from an anonymous group admin as sent by the group, with the group's title, and keep the admin's signature. The viewer shows the group's name and avatar for it.

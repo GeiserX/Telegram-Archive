@@ -75,6 +75,7 @@ The additional fixtures cover the following behavior.
 - [group.json](fixtures/group.json) uses the same bare ID for the group and a member, a bot reply and a resumed outgoing reply.
 - [forum.json](fixtures/forum.json) checks a pinned topic, direct and nested replies, live delivery and the overlapping history sweep.
 - [channel.json](fixtures/channel.json) checks broadcast posts without a user sender, a reaction and a channel-scoped deletion.
+- [anonymous.json](fixtures/anonymous.json) checks anonymous admins in a supergroup, as 9.15.1 stores them. A message with `anonymous` has no `from_id`. The group is its sender, under the group's title, also when the account itself posts anonymously. An optional `post_author` signature goes to `raw_data` from the sweep and from the listener.
 - [short_live.json](fixtures/short_live.json) interrupts a first live attachment. The next history sweep must recover its bytes and record the later creation time.
 
 ## Comparison scope

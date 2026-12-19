@@ -1192,3 +1192,77 @@ fn router_with_root(db: &Database, root: &std::path::Path) -> Router {
         no_download: false,
     }))
 }
+
+// #862, as 9.15.1: an anonymous admin posts as the group, so the group's own
+// avatar stands for that sender, under the same account rule as a user's.
+// Another chat as sender, or no sender, gets no URL.
+#[tokio::test]
+async fn a_group_sender_takes_the_groups_avatar_and_no_other_chat_does() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id,avatar_photo_id)
+         VALUES (1,-1000000000009,'sample-group','group','Test Group',0,5);
+         INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,is_pinned,is_outgoing,is_deleted)
+         VALUES (1,-1000000000009,1,-1000000000009,'Test Group','2024-03-10 05:00:00','hi',0,0,0),
+                (1,-1000000000009,2,-1000000000008,NULL,'2024-03-10 05:01:00','as a channel',0,0,0),
+                (1,-1000000000009,3,NULL,NULL,'2024-03-10 05:02:00','before the fix',0,0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("ta-group-sender-{}", std::process::id()));
+    let chats = root.join("avatars/chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    std::fs::write(chats.join("-1000000000008_6.jpg"), b"other channel").unwrap();
+    let viewer = ta_viewer_messages::router_with(
+        db.clone(),
+        ViewerSettings {
+            media_root: root.clone(),
+            ..settings()
+        },
+    )
+    .layer(Extension(Principal {
+        username: "viewer".into(),
+        role: "viewer".into(),
+        scope: ChatScope::from_columns([], None, Some(r#"["sample-group"]"#), false),
+        no_download: false,
+    }));
+    let urls = |page: Value| {
+        page.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_i64().unwrap(),
+                    row["sender_avatar_url"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let page = get(&viewer, "sample-group/messages", 200).await;
+    assert_eq!(
+        urls(page),
+        [(3, Value::Null), (2, Value::Null), (1, Value::Null)]
+    );
+    // Only the photo the account recorded for the group counts.
+    std::fs::write(chats.join("-1000000000009_4.jpg"), b"older").unwrap();
+    let page = get(&viewer, "sample-group/messages", 200).await;
+    assert_eq!(
+        urls(page),
+        [(3, Value::Null), (2, Value::Null), (1, Value::Null)]
+    );
+    std::fs::write(chats.join("-1000000000009_5.jpg"), b"group").unwrap();
+    let page = get(&viewer, "sample-group/messages", 200).await;
+    assert_eq!(
+        urls(page),
+        [
+            (3, Value::Null),
+            (2, Value::Null),
+            (1, json!("/media/avatar/sample-group/1"))
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
