@@ -219,7 +219,7 @@ def opaque_ref(value, accounts: set[int]) -> bool:
 
 # Route -> (list field, {key each row gains in v10: the check its native value must
 # pass}). 9.14.2 cannot say the value, so a native value that passes is expected; the
-# Python-copy against Rust-copy comparison still compares it. Ledger row 100: each
+# Python-copy against Rust-copy comparison still compares it. Ledger row 103: each
 # folder names its account so two accounts' folder 2 stay apart, first as account_id
 # (F047), then as an opaque ref (#882). Add a key here when the folder shape changes.
 V10_ADDED = {"/api/folders": ("folders", {"account_id": listed_account, "ref": opaque_ref})}
