@@ -257,18 +257,30 @@ where
     D::Arguments: Default,
 {
     {
+        // SQLite: each `+` is a no-op on the value that keeps a lookup off
+        // an index (#881). MAX(m.date) on (chat_id, date DESC) read a table
+        // row per step to check the account, through every newer row of
+        // another account's copy of the chat; on the covering
+        // idx_messages_topic it reads the copy's own index entries only.
+        // The newest kept message on the primary key sorted the whole chat;
+        // (chat_id, date DESC) stops at the first kept row.
+        let (date, account) = if D::NAME == "PostgreSQL" {
+            ("m.date", "latest.account_id")
+        } else {
+            ("+m.date", "+latest.account_id")
+        };
         let mut q = matching(scope, filter);
-        q.push(
+        q.push(format!(
             ", page AS (
-            SELECT k.*, (SELECT MAX(m.date) FROM messages m
+            SELECT k.*, (SELECT MAX({date}) FROM messages m
                 WHERE m.account_id=k.account_id AND m.chat_id=k.id) AS last_message_date
             FROM matching k ORDER BY last_message_date DESC NULLS LAST,k.id DESC,k.account_id DESC
-            LIMIT ",
-        )
+            LIMIT "
+        ))
         .push_bind(filter.limit)
         .push(" OFFSET ")
         .push_bind(filter.offset)
-        .push(
+        .push(format!(
             ")
             SELECT c.*,p.last_message_date,m.id AS message_id,m.date AS message_date,
                 SUBSTR(m.text,1,400) AS message_text,m.raw_data,m.is_outgoing,m.sender_name,
@@ -279,11 +291,11 @@ where
                     AND media.chat_id=m.chat_id AND media.message_id=m.id LIMIT 1) AS media_type
             FROM page p JOIN chats c ON c.account_id=p.account_id AND c.id=p.id AND c.ref=p.ref
             LEFT JOIN messages m ON m.account_id=p.account_id AND m.chat_id=p.id
-                AND m.id=(SELECT latest.id FROM messages latest WHERE latest.account_id=p.account_id
+                AND m.id=(SELECT latest.id FROM messages latest WHERE {account}=p.account_id
                     AND latest.chat_id=p.id AND COALESCE(latest.is_deleted,0)=0
                     ORDER BY latest.date DESC,latest.id DESC LIMIT 1)
-            ORDER BY p.last_message_date DESC NULLS LAST,p.id DESC,p.account_id DESC",
-        );
+            ORDER BY p.last_message_date DESC NULLS LAST,p.id DESC,p.account_id DESC"
+        ));
         q
     }
 }
@@ -470,5 +482,157 @@ mod tests {
         assert_eq!(total, 2);
         let (page, total) = page_and_total(&db, &scope, &filter).await.ok().unwrap();
         assert_eq!((page[0].chat.chat_ref.as_str(), total), ("older", 1));
+    }
+
+    // Three accounts. A shared group lists its lowest account's copy. Chat
+    // 10's listed copy is stale and chat 70's is empty, so both lookups
+    // pass the other copies' newer rows. Chat 20 is one private id held by
+    // two accounts, listed twice. Chat 30's newest rows are deleted, so its
+    // preview is an older row; chat 40's are all deleted. Dates tie across
+    // ids and spellings.
+    const SHAPES: &str = "
+INSERT INTO accounts(id,label) VALUES(2,'two'),(3,'three');
+INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+ (1,10,'a10','group',0),(2,10,'b10','group',0),(3,10,'c10','group',0),
+ (1,20,'a20','private',0),(2,20,'b20','private',0),
+ (1,30,'a30','group',0),(1,40,'a40','group',0),(2,50,'b50','channel',0),(3,60,'c60','group',0),
+ (1,70,'a70','group',0),(2,70,'b70','group',0);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200)
+INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned,is_deleted)
+SELECT a, c, i, '2025-01-' || printf('%02d', 1 + i/10) || ' 00:00:0' || (i%3) ||
+         CASE i%4 WHEN 0 THEN '' WHEN 1 THEN '.000000' WHEN 2 THEN '.5' ELSE '.500000' END,
+       't' || i, 0, 0, CASE WHEN c IN (30,40) AND i>150 THEN 1 ELSE 0 END
+FROM n, (SELECT 1 AS a, 10 AS c UNION ALL SELECT 2,10 UNION ALL SELECT 1,20 UNION ALL SELECT 2,20
+         UNION ALL SELECT 1,30 UNION ALL SELECT 1,40 UNION ALL SELECT 2,50 UNION ALL SELECT 2,70)
+WHERE NOT (a=1 AND c=10 AND i>40) AND NOT (c=40 AND i<=150) AND NOT (c=50 AND i%2=0);";
+
+    fn shapes_filter(limit: i64, offset: i64) -> Filter {
+        Filter::parse(HashMap::from([
+            ("limit".into(), limit.to_string()),
+            ("offset".into(), offset.to_string()),
+        ]))
+        .ok()
+        .unwrap()
+    }
+
+    async fn shapes() -> Database {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(SHAPES).execute(pool).await.unwrap();
+        db
+    }
+
+    type Listed = (String, Option<String>, Option<i64>, Option<String>);
+
+    async fn listed(pool: &sqlx::SqlitePool, sql: String, filter: &Filter) -> Vec<Listed> {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(filter.limit)
+            .bind(filter.offset)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                use sqlx::Row;
+                // Dates as stored, unparsed, so a spelling change shows.
+                (
+                    row.get("ref"),
+                    row.try_get_unchecked("last_message_date").unwrap(),
+                    row.get("message_id"),
+                    row.try_get_unchecked("message_date").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sqlite_page_matches_the_lookups_it_replaced() {
+        let db = shapes().await;
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let scope = ChatScope::from_columns([], None, None, false);
+        for (limit, offset) in [(50, 0), (1, 0), (2, 1), (3, 3), (4, 6), (2, 8), (5, 20)] {
+            let filter = shapes_filter(limit, offset);
+            let sql = page_query::<sqlx::Sqlite>(&scope, &filter)
+                .sql()
+                .as_str()
+                .to_owned();
+            // PostgreSQL still gets the query as it was before #881, and
+            // without a scope its text is the same for both databases.
+            let legacy = page_query::<sqlx::Postgres>(&scope, &filter)
+                .sql()
+                .as_str()
+                .to_owned();
+            assert_ne!(legacy, sql);
+            let expected = listed(pool, legacy, &filter).await;
+            assert_eq!(
+                listed(pool, sql, &filter).await,
+                expected,
+                "{limit} {offset}"
+            );
+            if offset == 0 && limit == 50 {
+                // Stale and empty listed copies keep their own date, and a
+                // deleted tail never becomes the preview.
+                assert_eq!(expected.len(), 8);
+                let get = |r: &str| expected.iter().find(|row| row.0 == r).unwrap().clone();
+                assert_eq!(get("a10").1.as_deref(), Some("2025-01-05 00:00:01"));
+                assert_eq!(get("a70").1, None);
+                assert!(get("b20").1.is_some());
+                assert_eq!(get("a30").2, Some(150));
+                assert_eq!(get("a40").2, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_page_lookups_use_the_bounded_indexes() {
+        let db = shapes().await;
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let scope = ChatScope::from_columns([], None, None, false);
+        let filter = shapes_filter(50, 0);
+        let sql = page_query::<sqlx::Sqlite>(&scope, &filter)
+            .sql()
+            .as_str()
+            .to_owned();
+        let plan = listed_plan(pool, format!("EXPLAIN QUERY PLAN {sql}"), &filter).await;
+        // MAX(date) reads the copy's own entries of a covering index; the
+        // preview walks (chat_id, date DESC) from the newest row. Neither
+        // reads table rows of other copies or sorts a whole chat.
+        assert!(
+            plan.iter().any(|line| line
+                == "SEARCH m USING COVERING INDEX idx_messages_topic (chat_id=? AND account_id=?)"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line
+                    == "SEARCH latest USING INDEX idx_messages_chat_date_desc (chat_id=?)"),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.starts_with("SEARCH latest USING INDEX sqlite_autoindex")),
+            "{plan:?}"
+        );
+    }
+
+    async fn listed_plan(pool: &sqlx::SqlitePool, sql: String, filter: &Filter) -> Vec<String> {
+        use sqlx::Row;
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(filter.limit)
+            .bind(filter.offset)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
     }
 }
