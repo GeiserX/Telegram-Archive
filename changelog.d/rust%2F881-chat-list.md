@@ -1,0 +1,1 @@
+- Speed up the chat list on large SQLite archives: the last-message date and the preview now use indexes that stop at the chat's own rows, instead of walking other accounts' copies of a shared chat or sorting a whole chat.
