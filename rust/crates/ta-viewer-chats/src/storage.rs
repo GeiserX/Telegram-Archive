@@ -93,23 +93,23 @@ pub(crate) async fn accounts(db: &Database, scope: &ChatScope) -> Result<Vec<Val
 pub(crate) async fn folders(db: &Database, scope: &ChatScope) -> Result<Vec<Value>, Error> {
     let rows = with_pool!(db, pool, {
         let mut q = QueryBuilder::new(
-            "SELECT f.account_id,f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
+            "SELECT f.ref,f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
              FROM chat_folders f JOIN chat_folder_members fm
              ON fm.account_id=f.account_id AND fm.folder_id=f.id
              JOIN chats c ON c.account_id=fm.account_id AND c.id=fm.chat_id WHERE 1=1",
         );
         restrict(&mut q, scope);
-        q.push(" GROUP BY f.account_id,f.id,f.title,f.emoticon,f.sort_order ORDER BY f.sort_order,f.title")
-            .build_query_as::<(i32,i32,String,Option<String>,i32,i64)>().fetch_all(pool).await?
+        q.push(" GROUP BY f.account_id,f.id,f.ref,f.title,f.emoticon,f.sort_order ORDER BY f.sort_order,f.title")
+            .build_query_as::<(Option<String>,i32,String,Option<String>,i32,i64)>().fetch_all(pool).await?
     });
-    // Folder ids are per account, so two accounts can both have folder 2.
-    // account_id lets a tab ask for its own folder (folder_account_id).
     Ok(rows
         .into_iter()
-        .map(|(account, id, title, emoticon, sort_order, count)| {
-            json!({
-                "id":id,"account_id":account,"title":title,"emoticon":emoticon,
-                "sort_order":sort_order,"chat_count":count
+        .filter_map(|(reference, id, title, emoticon, sort_order, count)| {
+            reference.map(|reference| {
+                json!({
+                    "ref":reference,"id":id,"title":title,"emoticon":emoticon,
+                    "sort_order":sort_order,"chat_count":count
+                })
             })
         })
         .collect())
@@ -131,14 +131,21 @@ where
     // A folder tab lists the folder's own copies. Its membership applies
     // before a shared chat's copy is chosen, so the list shows the chats the
     // folder's count names (`folders`), not another account's copy of them.
-    if let Some(folder) = filter.folder_id {
+    if let Some(reference) = filter.folder.as_deref() {
+        q.push(
+            " AND EXISTS (SELECT 1 FROM chat_folder_members fm
+                 JOIN chat_folders f ON f.account_id=fm.account_id AND f.id=fm.folder_id
+                 WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND f.ref=",
+        )
+        .push_bind(reference.to_owned())
+        .push(")");
+    } else if let Some(folder) = filter.folder_id {
         q.push(
             " AND EXISTS (SELECT 1 FROM chat_folder_members fm
                  WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND fm.folder_id=",
         )
         .push_bind(folder);
-        // Without the account, folder_id keeps matching every visible
-        // account's folder with that id, as older viewers expect.
+        // Legacy clients can disambiguate with folder_account_id for one release.
         if let Some(account) = filter.folder_account_id {
             q.push(" AND fm.account_id=").push_bind(account);
         }

@@ -1235,9 +1235,10 @@ impl Archive {
             }
         }
         for (order, f) in folders.iter().enumerate() {
-            run!(&mut t,"INSERT INTO chat_folders(account_id,id,title,sort_order,created_at,updated_at)
-                VALUES($1,$2,$3,$4,$5,$5) ON CONFLICT(account_id,id) DO UPDATE SET title=$3,sort_order=$4,updated_at=$5",
-                a,f.id,&f.title,order as i32,Stamp(now));
+            let reference = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+            run!(&mut t,"INSERT INTO chat_folders(account_id,id,ref,title,sort_order,created_at,updated_at)
+                VALUES($1,$2,$3,$4,$5,$6,$6) ON CONFLICT(account_id,id) DO UPDATE SET title=$4,sort_order=$5,updated_at=$6",
+                a,f.id,&reference,&f.title,order as i32,Stamp(now));
             run!(
                 &mut t,
                 "DELETE FROM chat_folder_members WHERE account_id=$1 AND folder_id=$2",

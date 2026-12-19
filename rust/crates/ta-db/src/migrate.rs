@@ -1,7 +1,8 @@
 use crate::{Capabilities, Database, Error, Result, schema::Session};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const HEAD: &str = "044";
 
@@ -565,6 +566,10 @@ impl Session<'_> {
             };
         }
         add!("chats", "avatar_photo_id", "BIGINT");
+        add!("chat_folders", "ref", "VARCHAR(22)");
+        if before.has_table("chat_folders") && !before.has_column("chat_folders", "ref") {
+            self.fill_folder_refs().await?;
+        }
         add!("media", "skip_reason", "VARCHAR(16)");
         add!("media_transcripts", "options_tag", "VARCHAR(16)");
         add!("messages", "edit_hide", "INTEGER");
@@ -590,6 +595,47 @@ impl Session<'_> {
             }
             Self::Postgres(_) => {
                 dates!("TIMESTAMP WITHOUT TIME ZONE");
+            }
+        }
+        Ok(())
+    }
+
+    async fn fill_folder_refs(&mut self) -> Result<()> {
+        let rows: Vec<(i32, i32, Option<String>)> = match self {
+            Self::Sqlite(c) => {
+                sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+                    .fetch_all(&mut **c)
+                    .await?
+            }
+            Self::Postgres(c) => {
+                sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+                    .fetch_all(&mut **c)
+                    .await?
+            }
+        };
+        let mut used = rows
+            .iter()
+            .filter_map(|(_, _, reference)| reference.clone())
+            .collect::<HashSet<_>>();
+        for (account, id, reference) in rows {
+            if reference.is_some() {
+                continue;
+            }
+            let reference = loop {
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|_| Error::Sql)?;
+                let candidate = URL_SAFE_NO_PAD.encode(bytes);
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            match self {
+                Self::Sqlite(c) => {
+                    sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3 AND ref IS NULL").bind(&reference).bind(account).bind(id).execute(&mut **c).await?;
+                }
+                Self::Postgres(c) => {
+                    sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3 AND ref IS NULL").bind(&reference).bind(account).bind(id).execute(&mut **c).await?;
+                }
             }
         }
         Ok(())
