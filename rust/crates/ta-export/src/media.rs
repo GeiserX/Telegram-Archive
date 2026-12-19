@@ -380,7 +380,8 @@ pub fn names_file(stored: &str, root: &Path, relative: &str) -> bool {
 }
 
 /// The file a row of chat `chat_id` names, inside `root`. `owns` confirms a
-/// fallback into the shared old folder; see [`MediaSource::owns`].
+/// fallback into the shared old folder: it is asked whether a row of the chat
+/// names the stored path itself; see [`MediaSource::owns`].
 pub fn media_source(
     stored: &str,
     root: &Path,
@@ -388,7 +389,8 @@ pub fn media_source(
     owns: impl FnOnce(&str) -> bool,
 ) -> Option<PathBuf> {
     let relative = relative_path(stored, root)?;
-    resolve_relative(&relative, &root.canonicalize().ok()?, chat_id, owns)
+    let canonical = root.canonicalize().ok()?;
+    resolve_relative(&relative, &canonical, chat_id, |_| owns(&relative))
 }
 
 /// [`media_source`] with the root canonicalized once by the caller. The stored
@@ -400,12 +402,8 @@ pub fn media_source_in(
     chat_id: i64,
     owns: impl FnOnce(&str) -> bool,
 ) -> Option<PathBuf> {
-    resolve_relative(
-        &relative_path(stored, configured_root)?,
-        canonical_root,
-        chat_id,
-        owns,
-    )
+    let relative = relative_path(stored, configured_root)?;
+    resolve_relative(&relative, canonical_root, chat_id, |_| owns(&relative))
 }
 
 // Archives started before v4.0.5 stored group `-X` and channel `-(10^12 + X)`
@@ -413,8 +411,9 @@ pub fn media_source_in(
 // current folder and moved no file, so a row naming `-X/<name>` may have its
 // file at `X/<name>`. That folder is also the folder of user chat `X`, so the
 // fallback takes only the row's own `<name>`, and only when `owns` confirms a
-// row of the exported chat naming `-X/<name>`. The chat's current folder `-X`
-// is its alone and needs none.
+// row of the exported chat naming `-X/<name>` (the callers ask it about the
+// stored path, not the fallback). The chat's current folder `-X` is its alone
+// and needs none.
 fn resolve_relative(
     relative: &str,
     root: &Path,
@@ -424,10 +423,10 @@ fn resolve_relative(
     let resolved = root.join(relative).canonicalize().ok().or_else(|| {
         let (folder, file) = relative.split_once('/')?;
         let other = legacy_folder(folder, chat_id)?;
-        if !other.starts_with('-') && !owns(relative) {
+        let fallback = format!("{other}/{file}");
+        if !other.starts_with('-') && !owns(&fallback) {
             return None;
         }
-        let fallback = format!("{other}/{file}");
         root.join(fallback).canonicalize().ok()
     })?;
     (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
