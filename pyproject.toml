@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-archive"
-version = "9.14.2"
+version = "9.15.0"
 description = "Automated Telegram backup with Docker. Performs incremental backups of messages and media on a configurable schedule."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -57,7 +57,7 @@ dev = [
     "pytest>=9.0",
     "pytest-asyncio>=0.26.0",
     "pytest-cov>=7.1.0",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "pre-commit>=4.5.1",
 ]
 

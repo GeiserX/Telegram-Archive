@@ -55,7 +55,7 @@ fn is_video_name(name: &str) -> bool {
 /// The viewer's cache file stem for a media file name.
 fn poster_key(name: &str) -> String {
     if name.len() > 250 {
-        format!("{:x}", Sha256::digest(name.as_bytes()))
+        hex::encode(Sha256::digest(name.as_bytes()))
     } else {
         name.into()
     }
@@ -875,7 +875,7 @@ mod tests {
         let (root, file, media) = archive(base.path(), &name);
         let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
         source.poster(&media, &file, true).unwrap();
-        let key = format!("{:x}", Sha256::digest(name.as_bytes()));
+        let key = hex::encode(Sha256::digest(name.as_bytes()));
         assert!(root.join(format!(".thumbs/320/-7/{key}.webp")).is_file());
     }
 

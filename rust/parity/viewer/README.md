@@ -23,7 +23,7 @@ The Python process fixes `time.time()` and the archive UTC timestamp helper. Mon
 
 ## Coverage and comparison
 
-The Python app's live route table supplies 63 HTTP operations, one optional callback, one WebSocket, eight framework operations and two static mount verbs. The independent recipes in `scenarios.py` expand the mount over 23 files. Preflights, slash redirects, wrong methods and absent routes are extra probes. Use `--inventory` to print both tables. A new method or path requires an explicit recipe.
+The Python app's live route table supplies 63 HTTP operations, one optional callback, one WebSocket, eight framework operations and two static mount verbs. The independent recipes in `scenarios.py` expand the mount over 24 files. Preflights, slash redirects, wrong methods and absent routes are extra probes. Use `--inventory` to print both tables. A new method or path requires an explicit recipe.
 
 * HTTP requests use a common Host header and never follow redirects. Compare status, headers including repeated cookie fields, and response bodies. Ignore transport-specific Date, Server, Connection and Transfer-Encoding. HTTP header names are case-insensitive.
 * JSON objects compare by key, preserving missing versus null, scalar types and array order. Other bodies compare by SHA-256, including static files served as non-JSON and media ranges. Archive IDs, times, cache validators and cookie attributes stay in the comparison.

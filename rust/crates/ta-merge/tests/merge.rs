@@ -483,7 +483,7 @@ async fn shared_blob_reuse_deduplication_and_avatars() {
     use std::os::unix::fs::symlink;
     let mut f = Fixture::new().await;
     let dst = f.options.target_media.clone();
-    let digest = format!("{:x}", Sha256::digest(b"photo"));
+    let digest = hex::encode(Sha256::digest(b"photo"));
     let existing = dst.join("_shared").join(&digest[..2]).join("existing");
     write(existing.clone(), b"photo");
     let mut db = connect(&f.dst).await;
@@ -589,7 +589,7 @@ async fn a_missing_source_file_never_adopts_another_target_file() {
     write(dst.join("-7/5123456789012345678.jpg"), b"telegram file");
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1 WHERE id='voice'")
-        .bind(format!("{:x}", Sha256::digest(b"voice")))
+        .bind(hex::encode(Sha256::digest(b"voice")))
         .execute(&mut db)
         .await
         .unwrap();
@@ -649,7 +649,7 @@ async fn a_numeric_name_proves_identity_only_as_a_file_id_without_a_hash() {
         sqlx::query("INSERT INTO media_versions VALUES($1,1,1,-7,$2,$3,1)")
             .bind(id)
             .bind(format!("-7/{name}"))
-            .bind(format!("{:x}", Sha256::digest(bytes)))
+            .bind(hex::encode(Sha256::digest(bytes)))
             .execute(&mut db)
             .await
             .unwrap();
@@ -728,7 +728,7 @@ async fn retry_does_not_reuse_old_bytes_when_the_source_hash_is_stale() {
     write(f.media.join("-7/photo"), b"new");
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1 WHERE id='photo'")
-        .bind(format!("{:x}", Sha256::digest(b"old")))
+        .bind(hex::encode(Sha256::digest(b"old")))
         .execute(&mut db)
         .await
         .unwrap();
@@ -753,7 +753,7 @@ async fn different_source_blobs_cannot_share_a_stale_digest() {
     }
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1")
-        .bind(format!("{:x}", Sha256::digest(b"voice")))
+        .bind(hex::encode(Sha256::digest(b"voice")))
         .execute(&mut db)
         .await
         .unwrap();
