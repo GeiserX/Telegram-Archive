@@ -22,7 +22,9 @@ Findings name the stage, the copy, the viewer, a check and a ref-free URL. They
 never carry response bodies or message text.
 """
 
+import copy
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -200,6 +202,72 @@ def first_diff(left, right, path: str = "$") -> str | None:
     if left != right:
         return f"{path}: different {type(left).__name__} values"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Fields v10 adds to a 9.14.2 answer
+# ---------------------------------------------------------------------------
+
+
+def listed_account(value, accounts: set[int]) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value in accounts
+
+
+def opaque_ref(value, accounts: set[int]) -> bool:
+    return isinstance(value, str) and REF.fullmatch(value) is not None
+
+
+# Route -> (list field, {key each row gains in v10: the check its native value must
+# pass}). 9.14.2 cannot say the value, so a native value that passes is expected; the
+# Python-copy against Rust-copy comparison still compares it. Ledger row 100: each
+# folder names its account so two accounts' folder 2 stay apart, first as account_id
+# (F047), then as an opaque ref (#882). Add a key here when the folder shape changes.
+V10_ADDED = {"/api/folders": ("folders", {"account_id": listed_account, "ref": opaque_ref})}
+
+
+def account_ids(answers: dict) -> set[int]:
+    """The account ids the ``/api/accounts`` answer lists (``{"accounts": [...]}``)."""
+    rows = answers.get("/api/accounts", {}).get("body")
+    if isinstance(rows, dict):
+        rows = rows.get("accounts")
+    if not isinstance(rows, list):
+        return set()
+    return {
+        row["id"]
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), int) and not isinstance(row["id"], bool)
+    }
+
+
+def json_size(data) -> int:
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def expect_v10_added(url: str, expected: dict, native: dict, accounts: set[int]) -> dict:
+    """``expected`` with each v10-added key whose native value passes its check."""
+    route = V10_ADDED.get(url.partition("?")[0])
+    if route is None or expected.get("status") != 200 or native.get("status") != 200:
+        return expected
+    field_name, keys = route
+    body, theirs = expected.get("body"), native.get("body")
+    if not isinstance(body, dict) or not isinstance(theirs, dict):
+        return expected
+    rows, native_rows = body.get(field_name), theirs.get(field_name)
+    if not isinstance(rows, list) or not isinstance(native_rows, list) or len(rows) != len(native_rows):
+        return expected
+    updated = copy.deepcopy(body)
+    for row, native_row in zip(updated[field_name], native_rows, strict=True):
+        if not isinstance(row, dict) or not isinstance(native_row, dict):
+            continue
+        for key, valid in keys.items():
+            if key not in row and key in native_row and valid(native_row[key], accounts):
+                row[key] = native_row[key]
+    result = {**expected, "body": updated}
+    headers = expected.get("headers", {})
+    if "content-length" in headers:
+        (length,) = headers["content-length"]
+        result["headers"] = {**headers, "content-length": [str(int(length) + json_size(updated) - json_size(body))]}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -643,8 +711,11 @@ class Viewers:
                     plan, left = sets[side, "python"]
                     right = sets[side, "native"][1]
                     refs, _ = bind(chats_of(left.get(DISCOVERY)))
+                    accounts = account_ids(left)
                     for url in [LOGIN, *plan]:
                         expected = left[url] if url == LOGIN else expected_response("GET", url, left[url])
+                        if url != LOGIN:
+                            expected = expect_v10_added(url, expected, right[url], accounts)
                         detail = first_diff(expected, right[url])
                         if detail is not None:
                             finding("viewer-differs", side=side, url=unref(url, refs), detail=clip(detail))

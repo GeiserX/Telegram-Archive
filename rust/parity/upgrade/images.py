@@ -69,6 +69,22 @@ SECTIONS = {
 }
 
 
+# compare.py runs from the reference tree, so these must be the current copies.
+# viewer/v10_shapes.py reads the three ta-viewer files when it is imported.
+REFERENCE_FILES = tuple(
+    Path(name)
+    for name in (
+        "rust/parity/upgrade/compare.py",
+        "rust/parity/upgrade/answers.py",
+        "rust/parity/viewer/reference.py",
+        "rust/parity/viewer/v10_shapes.py",
+        "rust/crates/ta-viewer/api/generate_openapi.py",
+        "rust/crates/ta-viewer/api/swagger.html",
+        "rust/crates/ta-viewer/src/docs.rs",
+    )
+)
+
+
 def required_sections(tag: str) -> set[str]:
     return SECTIONS | ({"published-9-start"} if tag == PUBLISHED_9_TAG else set())
 
@@ -881,8 +897,7 @@ def parse(argv: list[str]):
     args.reference = (args.reference or args.repo).resolve()
     if not (args.reference / "telegram_archive/alembic.ini").is_file():
         parser.error("reference tree must contain telegram_archive/alembic.ini")
-    for module in ("upgrade/compare.py", "upgrade/answers.py", "viewer/reference.py", "viewer/v10_shapes.py"):
-        relative = Path("rust/parity") / module
+    for relative in REFERENCE_FILES:
         path = args.reference / relative
         if not path.is_file() or sha256(path) != sha256(args.repo / relative):
             parser.error(f"reference tree needs the current {relative}")
