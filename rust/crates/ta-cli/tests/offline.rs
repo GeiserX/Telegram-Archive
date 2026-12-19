@@ -795,7 +795,8 @@ async fn telethon_file(path: &Path) {
     db.close().await.unwrap();
 }
 
-// v10 never takes the 9.x session lock (.tg-archive.lock), so a Telethon
+// v10 takes the 9.x session lock (.tg-archive.lock) only while it imports,
+// and v10 imports queue on .tg-archive.import.lock first, so a Telethon
 // import is not refused beside a v10 process on the same data directory.
 // Only a 9.x holding that lock stops it.
 #[cfg(unix)]
