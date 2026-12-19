@@ -40,7 +40,11 @@ test "$(psql -XAtc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" 
 test -z "$(find archive -mindepth 1 -print -quit)"
 pg_ctl -D "$socket/pg" -m fast -w stop
 printf '{"kind":"postgres","host":"%s","port":5432,"database":"stamps","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
-query viewer config check --strict
+# Offline, the viewer cannot read the PostgreSQL schema, so a marker of this
+# database stays unverified: a warning, never a mismatch. --strict would fail.
+query viewer config check >out 2>&1
+grep -F 'could not be verified' out
+if grep -F 'locations or revisions differ' out; then exit 1; fi
 printf '{"kind":"postgres","host":"%s","port":5432,"database":"other","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
 if query viewer config check --strict >out 2>&1;then exit 1; fi
 grep -F 'locations or revisions differ' out
