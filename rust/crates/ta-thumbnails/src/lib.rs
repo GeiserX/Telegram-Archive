@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod resize;
+pub mod still;
 mod video;
 
 use image::{ImageDecoder, ImageFormat, ImageReader, RgbaImage};

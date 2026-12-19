@@ -1,0 +1,1 @@
+- The backup saves each new photo's and video's 320 px still in the viewer's cache after the download, as 9.x does, so the first view is fast. A video uses Telegram's own thumbnail first, and ffmpeg runs only when there is none. The cache follows `THUMBNAIL_CACHE_DIR`, as in the viewer.

@@ -27,6 +27,7 @@ ta-jobs = { path = "../ta-jobs" }
 ta-notify = { path = "../ta-notify" }
 ta-messages = { path = "../ta-messages" }
 ta-telegram = { path = "../ta-telegram" }
+ta-thumbnails = { path = "../ta-thumbnails" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "fs"] }

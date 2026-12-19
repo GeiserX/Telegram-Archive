@@ -144,7 +144,8 @@ impl<'a> Listener<'a> {
             &config.account.label,
         )
         .await?
-        .deduplicate_media(config.base.deduplicate_media);
+        .deduplicate_media(config.base.deduplicate_media)
+        .thumbnail_cache(config.base.thumbnail_cache.clone());
         let mut this = Self {
             config,
             archive,

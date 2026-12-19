@@ -617,7 +617,28 @@ impl Destination {
 }
 
 impl Archive {
+    /// Store the item's file, then save its 320 px still for the viewer, as
+    /// 9.x does after each download (telegram_backup.py:5537-5549). The
+    /// still is best effort: it never changes the download or its row.
     pub(super) async fn document(
+        &self,
+        client: &mut impl Client,
+        chat: i64,
+        item: &Prepared,
+        tries: usize,
+    ) -> Result<Download> {
+        let download = self.receive(client, chat, item, tries).await?;
+        if let (Download::Stored(file) | Download::Kept(file, _), Some(doc)) =
+            (&download, &item.message.document)
+        {
+            let telegram = client.video_thumb(chat, item.message.id, doc);
+            let cache = self.thumbnail_cache.as_deref();
+            ta_thumbnails::still::pregenerate(&self.media, cache, &file.path, telegram).await;
+        }
+        Ok(download)
+    }
+
+    async fn receive(
         &self,
         client: &mut impl Client,
         chat: i64,

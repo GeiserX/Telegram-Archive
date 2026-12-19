@@ -2340,3 +2340,60 @@ async fn a_photo_is_archived_without_a_mime_type() {
     assert_eq!((row.0.as_str(), row.1.as_deref()), ("photo", None));
     assert!(row.2.ends_with("30.jpg"), "{}", row.2);
 }
+
+// 9.x asks Telegram for its own thumbnail only for a video, an animation or
+// a round video (telegram_backup.py:293), never for a document or a link
+// preview's video.
+#[test]
+fn only_videos_carry_telegrams_thumbnail() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "")]).unwrap();
+    let with = |attrs: Vec<e::DocumentAttribute>| {
+        let e::MessageMedia::Document(mut m) = media(12) else {
+            unreachable!()
+        };
+        let Some(e::Document::Document(d)) = &mut m.document else {
+            unreachable!()
+        };
+        d.mime_type = "video/mp4".into();
+        d.thumbs = Some(vec![
+            t::PhotoSize {
+                r#type: "m".into(),
+                w: 320,
+                h: 180,
+                size: 900,
+            }
+            .into(),
+        ]);
+        d.attributes = attrs;
+        e::MessageMedia::Document(m)
+    };
+    let video = |round_message| -> e::DocumentAttribute {
+        t::DocumentAttributeVideo {
+            round_message,
+            supports_streaming: false,
+            nosound: false,
+            duration: 1.0,
+            w: 640,
+            h: 360,
+            preload_prefix_size: None,
+            video_start_ts: None,
+            video_codec: None,
+        }
+        .into()
+    };
+    for (attrs, kind) in [
+        (vec![video(false)], "video"),
+        (vec![video(true)], "video_note"),
+        (
+            vec![e::DocumentAttribute::Animated, video(false)],
+            "animation",
+        ),
+    ] {
+        let (_, file) = mapping::attachment(Some(&with(attrs)), &config.media).unwrap();
+        assert_eq!(file.kind, kind);
+        assert_eq!(file.thumb.unwrap().expected_bytes, Some(900), "{kind}");
+    }
+    let (_, file) = mapping::attachment(Some(&with(vec![])), &config.media).unwrap();
+    assert_eq!(file.kind, "document");
+    assert!(file.thumb.is_none());
+}

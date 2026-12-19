@@ -85,6 +85,8 @@ pub struct Config {
     pub phone: Option<String>,
     pub backup_path: PathBuf,
     pub media_path: PathBuf,
+    /// THUMBNAIL_CACHE_DIR, read as the viewer reads it.
+    pub thumbnail_cache: Option<PathBuf>,
     pub database_path: PathBuf,
     database_options: std::collections::BTreeMap<&'static str, String>,
     pub session_dir: PathBuf,
@@ -251,6 +253,15 @@ pub(crate) fn session_location(env: &Env) -> Result<(PathBuf, String)> {
     Ok((dir, name.to_owned()))
 }
 
+/// THUMBNAIL_CACHE_DIR as the backup and the viewer both read it: trimmed,
+/// and unset when empty. Both then write and read the same cache.
+pub fn thumbnail_cache(value: Option<&str>) -> Option<PathBuf> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Resolve the archive root even for commands that run before full validation.
 pub fn backup_path(value: Option<&str>) -> Result<PathBuf> {
     absolute(value.unwrap_or("/data/backups"))
@@ -409,6 +420,7 @@ impl Config {
             phone: legacy.phone,
             backup_path,
             media_path,
+            thumbnail_cache: thumbnail_cache(env.get("THUMBNAIL_CACHE_DIR")),
             database_path,
             database_options: [
                 "DATABASE_URL",

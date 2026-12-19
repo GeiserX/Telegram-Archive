@@ -42,27 +42,29 @@ pub struct Options {
 }
 
 pub fn router(db: Database) -> Router {
+    router_with_options(
+        db,
+        options(ta_config::environment::var_os("BACKUP_PATH"), |name| {
+            ta_config::environment::var(name).ok()
+        }),
+    )
+}
+
+/// The viewer's settings, from BACKUP_PATH and a lookup of the others.
+fn options(backup: Option<std::ffi::OsString>, var: impl Fn(&str) -> Option<String>) -> Options {
     let setting = |name| {
-        ta_config::environment::var(name)
-            .ok()
+        var(name)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    router_with_options(
-        db,
-        Options {
-            media_root: PathBuf::from(
-                ta_config::environment::var_os("BACKUP_PATH")
-                    .unwrap_or_else(|| "/data/backups".into()),
-            )
-            .join("media"),
-            thumbnail_cache: setting("THUMBNAIL_CACHE_DIR").map(Into::into),
-            open_file: setting("MEDIA_OPEN_CMD"),
-            open_path: setting("MEDIA_OPEN_PATH_CMD"),
-            transcription_enabled: setting("TRANSCRIPTION_ENABLED")
-                .is_none_or(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes" | "on")),
-        },
-    )
+    Options {
+        media_root: PathBuf::from(backup.unwrap_or_else(|| "/data/backups".into())).join("media"),
+        thumbnail_cache: ta_config::thumbnail_cache(var("THUMBNAIL_CACHE_DIR").as_deref()),
+        open_file: setting("MEDIA_OPEN_CMD"),
+        open_path: setting("MEDIA_OPEN_PATH_CMD"),
+        transcription_enabled: setting("TRANSCRIPTION_ENABLED")
+            .is_none_or(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes" | "on")),
+    }
 }
 
 pub fn router_with_options(db: Database, options: Options) -> Router {

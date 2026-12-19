@@ -53,6 +53,9 @@ struct Transport {
     stall: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Panic at the dialog list.
     explode: bool,
+    /// Telegram's own thumbnail for a video, and how often it was asked for.
+    thumb: Option<Vec<u8>>,
+    thumb_calls: usize,
 }
 
 impl Transport {
@@ -77,6 +80,8 @@ impl Transport {
             formatting: ta_backup::Formatting::default(),
             stall: None,
             explode: false,
+            thumb: None,
+            thumb_calls: 0,
         }
     }
 }
@@ -121,6 +126,10 @@ impl Client for Transport {
             .unwrap_or_else(time);
         self.offset += 1;
         Ok(m)
+    }
+    async fn video_thumb(&mut self, _: i64, _: i64, _: &Document) -> Option<Vec<u8>> {
+        self.thumb_calls += 1;
+        self.thumb.clone()
     }
     async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
         self.transfers += 1;
@@ -3518,4 +3527,102 @@ async fn a_failed_enrichment_leaves_the_recovered_rows_unstored() {
         count, 0,
         "message 7 must stay eligible for the next gap fill"
     );
+}
+
+fn jpeg(w: u32, h: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h))
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .unwrap();
+    out.into_inner()
+}
+
+/// The 320 px stills saved for chat 44.
+fn stills(root: &std::path::Path) -> Vec<(String, (u32, u32))> {
+    let Ok(dir) = std::fs::read_dir(root.join(".thumbs/320/44")) else {
+        return vec![];
+    };
+    dir.map(|entry| {
+        let entry = entry.unwrap();
+        let still = image::load_from_memory(&std::fs::read(entry.path()).unwrap()).unwrap();
+        (
+            entry.file_name().into_string().unwrap(),
+            (still.width(), still.height()),
+        )
+    })
+    .collect()
+}
+
+fn attached(name: &str, mime: &str, bytes: &[u8]) -> Message {
+    Message {
+        document: Some(Document {
+            id: 60,
+            name: name.into(),
+            size: bytes.len() as u64,
+            mime_type: mime.into(),
+        }),
+        ..message(7)
+    }
+}
+
+// 9.x saves the 320 px still right after a download (telegram_backup.py:5537-5549),
+// so the viewer serves it from its cache on first view.
+#[tokio::test]
+async fn a_stored_photo_gets_its_still_in_the_viewers_cache() {
+    let (_, pool, dir, a) = setup().await;
+    let bytes = jpeg(640, 480);
+    let mut client = Transport::new(vec![attached("photo.jpg", "image/jpeg", &bytes)]);
+    client.downloads.push_back(Ok(bytes));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let name: String = sqlx::query_scalar("SELECT file_name FROM media WHERE downloaded=1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stills(dir.path()), [(format!("{name}.webp"), (320, 240))]);
+}
+
+// Telegram's own thumbnail comes first for a video (telegram_backup.py:282).
+// Once a still is there, a later sweep neither asks again nor replaces it.
+#[tokio::test]
+async fn a_stored_video_gets_telegrams_thumbnail_once() {
+    let (_, _pool, dir, a) = setup().await;
+    let mut client = Transport::new(vec![attached("clip.mp4", "video/mp4", b"video")]);
+    client.downloads.push_back(Ok(b"video".to_vec()));
+    client.thumb = Some(jpeg(640, 360));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let saved = stills(dir.path());
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].1, (320, 180));
+    assert_eq!(client.thumb_calls, 1);
+    client.thumb = Some(jpeg(100, 100));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.thumb_calls, 1);
+    assert_eq!(stills(dir.path()), saved);
+}
+
+// A still that cannot be made changes nothing else: the file and its row
+// are stored as without it.
+#[tokio::test]
+async fn a_failed_still_leaves_the_download_and_its_row() {
+    let (_, pool, dir, a) = setup().await;
+    let mut client = Transport::new(vec![attached("photo.jpg", "image/jpeg", b"not a jpeg")]);
+    client.downloads.push_back(Ok(b"not a jpeg".to_vec()));
+    client.thumb = Some(b"not a thumbnail".to_vec());
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let (downloaded, path): (i32, String) =
+        sqlx::query_as("SELECT downloaded,file_path FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(downloaded, 1);
+    assert_eq!(std::fs::read(path).unwrap(), b"not a jpeg");
+    assert!(stills(dir.path()).is_empty());
 }

@@ -581,3 +581,85 @@ async fn server_retries_are_bounded_and_permanent_errors_stop_at_once() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
+
+// Ports of 9.14.2's tests/test_video_thumb_source.py thumbnail choice.
+fn video(thumbs: Vec<e::PhotoSize>) -> t::Document {
+    t::Document {
+        id: 1,
+        access_hash: 2,
+        file_reference: b"fixture".to_vec(),
+        date: 1,
+        mime_type: "video/mp4".into(),
+        size: 10_000,
+        thumbs: Some(thumbs),
+        video_thumbs: None,
+        dc_id: 3,
+        attributes: vec![],
+    }
+}
+
+fn sized(kind: &str, w: i32, h: i32) -> e::PhotoSize {
+    t::PhotoSize {
+        r#type: kind.into(),
+        w,
+        h,
+        size: 1000,
+    }
+    .into()
+}
+
+fn stripped() -> e::PhotoSize {
+    t::PhotoStrippedSize {
+        r#type: "i".into(),
+        bytes: b"not-a-real-thumb".to_vec(),
+    }
+    .into()
+}
+
+fn thumb_size(download: &Download) -> &str {
+    let InputFileLocation::InputDocumentFileLocation(l) = &download.location else {
+        panic!("not a document location");
+    };
+    &l.thumb_size
+}
+
+#[test]
+fn a_picks_the_largest_usable_server_thumb() {
+    let document = video(vec![
+        stripped(),
+        sized("s", 90, 90),
+        sized("m", 320, 180),
+        sized("x", 240, 240),
+    ]);
+    let download = Download::video_thumb(&document).unwrap();
+    assert_eq!(thumb_size(&download), "m");
+    assert_eq!(download.expected_bytes, Some(1000));
+}
+
+#[test]
+fn a_is_unavailable_when_only_small_or_stripped_thumbs_exist() {
+    assert!(Download::video_thumb(&video(vec![stripped(), sized("s", 90, 90)])).is_none());
+    let mut none = video(vec![]);
+    none.thumbs = None;
+    assert!(Download::video_thumb(&none).is_none());
+}
+
+#[test]
+fn a_downloads_a_progressive_document_thumb() {
+    let document = video(vec![
+        t::PhotoSizeProgressive {
+            r#type: "x".into(),
+            w: 320,
+            h: 180,
+            sizes: vec![800, 1400],
+        }
+        .into(),
+    ]);
+    let download = Download::video_thumb(&document).unwrap();
+    let InputFileLocation::InputDocumentFileLocation(l) = &download.location else {
+        panic!("not a document location");
+    };
+    assert_eq!((l.id, l.thumb_size.as_str()), (document.id, "x"));
+    assert_eq!(download.expected_bytes, Some(1400));
+    assert_eq!(download.dc, Some(document.dc_id));
+}
