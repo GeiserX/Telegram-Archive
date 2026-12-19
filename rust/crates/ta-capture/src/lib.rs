@@ -32,6 +32,7 @@ use ta_config::AccountScopedConfig;
 use ta_db::Database;
 use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
+pub use transport::RefreshPolicy;
 use transport::Source;
 
 #[derive(Debug, thiserror::Error)]
