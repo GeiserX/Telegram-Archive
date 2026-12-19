@@ -63,6 +63,7 @@ fn app(db: &Database, cfg: Config) -> Router {
         db.clone(),
         Router::new()
             .route("/private", get(who))
+            .route("/ws/updates", get(who))
             .route("/api/admin/test", get(who)),
         cfg,
     )
@@ -116,7 +117,7 @@ async fn request(
     let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
     Reply {
         headers,
-        body: if status == 302 {
+        body: if status == 302 || (path == "/ws/updates" && status == 403) {
             assert!(bytes.is_empty());
             Value::Null
         } else {
@@ -786,11 +787,14 @@ async fn display_filter_failure_is_not_cached_and_never_blocks_a_session() {
 
 #[tokio::test]
 async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
+    let db = memory().await;
     let auth = Auth {
-        db: memory().await,
+        reader: db.clone(),
+        db,
         cfg: config(),
         attempts: Mutex::default(),
         temporary: Mutex::default(),
+        sessions: Mutex::default(),
         hashing: Arc::new(Semaphore::new(1)),
     };
     let lifetime = auth.cfg.lifetime as f64;
@@ -1462,4 +1466,202 @@ async fn failed_conversion_keeps_all_rows_at_their_original_revision() {
     execute!(&db, "DROP TRIGGER refuse_second");
     assert_eq!(protect_sessions(&db).await.unwrap(), 2);
     assert_eq!(protect_sessions(&db).await.unwrap(), 0);
+}
+
+/// Another process holds the SQLite write lock (#884). The pool waits 60 s for
+/// a lock, as a real archive does, so a request that waits on the lock runs
+/// into the 5 s limit here instead of answering at once.
+async fn held_write_lock(mode: sqlx::sqlite::SqliteJournalMode, wal: bool) {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::time::{Duration, Instant};
+
+    async fn quick(app: &Router, path: &str, cookie: &str, status: u16) -> Reply {
+        let start = Instant::now();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            request(app, path, "", &[("cookie", cookie)], status),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} waited for the write lock"));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(1), "{path} took {took:?}");
+        reply
+    }
+
+    let path = std::env::temp_dir().join(format!(
+        "ta-access-lock-{}-{}.db",
+        if wal { "wal" } else { "delete" },
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(mode)
+        .busy_timeout(Duration::from_secs(60));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts.clone())
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool.clone());
+    db.migrate().await.unwrap();
+    let a = app(&db, config());
+    let cold = app(&db, config());
+
+    let cached = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let ended = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let deleted = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert_eq!(quick(&a, "/private", &cached, 200).await.body[0], "master");
+    request(&a, "/api/logout", "", &[("cookie", ended.as_str())], 200).await;
+    // Another process ends a session. This viewer sees it on the next request.
+    let raw = deleted.trim_start_matches("viewer_auth=");
+    sqlx::query("DELETE FROM viewer_sessions WHERE token=$1")
+        .bind(ta_scope::viewer_session_id(raw))
+        .execute(&pool)
+        .await
+        .unwrap();
+    quick(&a, "/private", &deleted, 401).await;
+
+    let locker = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts.busy_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let lock = locker.begin_with("BEGIN EXCLUSIVE").await.unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(
+            quick(&a, CHECK, &cached, 200).await.body["authenticated"],
+            true
+        );
+        assert_eq!(quick(&a, "/private", &cached, 200).await.body[0], "master");
+    }
+    for revoked in [&ended, &deleted] {
+        assert_eq!(
+            quick(&a, CHECK, revoked, 200).await.body["authenticated"],
+            false
+        );
+        quick(&a, "/private", revoked, 401).await;
+    }
+    if wal {
+        // WAL readers never wait for the writer, so the database still answers.
+        assert_eq!(
+            quick(&cold, CHECK, &cached, 200).await.body["authenticated"],
+            true
+        );
+        assert_eq!(
+            quick(&cold, "/private", &cached, 200).await.body[0],
+            "master"
+        );
+        quick(&cold, "/private", &ended, 401).await;
+    } else {
+        // Nothing can be read: a session this viewer never saw fails closed.
+        quick(&cold, CHECK, &cached, 503).await;
+        quick(&cold, "/private", &cached, 503).await;
+        quick(&cold, "/private", &ended, 503).await;
+    }
+
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    assert_eq!(
+        quick(&cold, "/private", &cached, 200).await.body[0],
+        "master"
+    );
+    quick(&cold, "/private", &ended, 401).await;
+    db.close().await;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[tokio::test]
+async fn wal_write_lock_neither_blocks_nor_signs_out_a_session() {
+    held_write_lock(sqlx::sqlite::SqliteJournalMode::Wal, true).await;
+}
+
+#[tokio::test]
+async fn rollback_journal_write_lock_neither_blocks_nor_signs_out_a_session() {
+    held_write_lock(sqlx::sqlite::SqliteJournalMode::Delete, false).await;
+}
+
+#[tokio::test]
+async fn database_error_keeps_cached_session_and_returns_503_when_uncached() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs,no_download)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[2]','[\"room\"]',1)"
+    );
+    let a = app(&db, config());
+    let cold = app(&db, config());
+
+    let master_cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let viewer_cookie = request(&a, "/api/login", VIEWER, &[], 200).await.cookie();
+    let m = [("cookie", master_cookie.as_str())];
+    let v = [("cookie", viewer_cookie.as_str())];
+
+    assert_eq!(request(&a, "/private", "", &m, 200).await.body[0], "master");
+    assert_eq!(request(&a, "/private", "", &v, 200).await.body[0], "viewer");
+
+    // Simulate a database outage (e.g., PostgreSQL stopped).
+    db.close().await;
+
+    // Cached sessions stay authenticated on both /api/auth/check and data routes.
+    let check_m = request(&a, CHECK, "", &m, 200).await;
+    assert_eq!(check_m.body["authenticated"], true);
+    assert_eq!(check_m.body["role"], "master");
+    assert_eq!(request(&a, "/private", "", &m, 200).await.body[0], "master");
+
+    let check_v = request(&a, CHECK, "", &v, 200).await;
+    assert_eq!(check_v.body["authenticated"], true);
+    assert_eq!(check_v.body["role"], "viewer");
+    assert_eq!(
+        request(&a, "/private", "", &v, 200).await.body,
+        json!(["viewer", "reader", true, false, false, false, true])
+    );
+
+    // With no cached session, a database error returns 503, never 401/403 or authenticated:false.
+    request(&cold, CHECK, "", &m, 503).await;
+    request(&cold, "/private", "", &m, 503).await;
+    request(&cold, "/ws/updates", "", &m, 503).await;
+
+    // An unauthenticated visitor with no cookie still gets authenticated:false.
+    assert_eq!(
+        request(&cold, CHECK, "", &[], 200).await.body["authenticated"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn deleted_session_row_returns_401_immediately() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let headers = [("cookie", cookie.as_str())];
+
+    // Warm the cache.
+    assert_eq!(
+        request(&a, "/private", "", &headers, 200).await.body[0],
+        "master"
+    );
+    assert_eq!(
+        request(&a, CHECK, "", &headers, 200).await.body["authenticated"],
+        true
+    );
+
+    // Delete the session row directly (revocation / another process).
+    execute!(&db, "DELETE FROM viewer_sessions");
+
+    // Revocation takes effect immediately (0 s bound).
+    request(&a, "/private", "", &headers, 401).await;
+    assert_eq!(
+        request(&a, CHECK, "", &headers, 200).await.body["authenticated"],
+        false
+    );
+    request(&a, "/ws/updates", "", &headers, 403).await;
+
+    // A later database outage keeps the ended session refused.
+    db.close().await;
+    request(&a, "/private", "", &headers, 401).await;
 }

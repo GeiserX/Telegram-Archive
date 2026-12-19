@@ -11,7 +11,7 @@ mod share;
 mod stamp;
 mod viewer;
 
-pub use connect::{connect, postgres_options, read_stamp};
+pub use connect::{connect, postgres_options, read_stamp, sqlite_in_memory};
 pub use migrate::{
     HEAD, Migrated, OPTIONAL_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
