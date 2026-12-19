@@ -34,6 +34,7 @@ pub use crate::{
 
 pub const CHANNEL: &str = "telegram_updates";
 pub const MAX_CALLBACK_TASKS: usize = 200;
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -129,7 +130,9 @@ impl RealtimeNotifier {
             // Unix-socket form with an empty host (`user@/db?host=/dir`).
             let options = ta_db::postgres_options(&format!("postgresql://{rest}"))
                 .map_err(|_| ConfigError::Database)?;
-            let pool = PgPoolOptions::new().connect_lazy_with(options);
+            let pool = PgPoolOptions::new()
+                .acquire_timeout(NOTIFY_TIMEOUT)
+                .connect_lazy_with(options);
             return Ok(Self::postgres(pool));
         }
         let host = config.viewer_host;
@@ -185,12 +188,17 @@ impl RealtimeNotifier {
             Backend::Postgres(pool) => {
                 // One auto-committed statement. Keep even dollar tokens out of the SQL.
                 let sent = body.len() < 8000
-                    && sqlx::query("SELECT pg_notify($1, $2)")
-                        .bind(CHANNEL)
-                        .bind(body)
-                        .execute(pool)
-                        .await
-                        .is_ok();
+                    && matches!(
+                        timeout(
+                            NOTIFY_TIMEOUT,
+                            sqlx::query("SELECT pg_notify($1, $2)")
+                                .bind(CHANNEL)
+                                .bind(body)
+                                .execute(pool),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    );
                 if !sent {
                     log::warn!("PostgreSQL notification failed");
                 }
@@ -255,6 +263,7 @@ impl RealtimeNotifier {
             // waits on a stalled socket and stop() waits at most 5 s.
             let pool = PgPoolOptions::new()
                 .max_connections(1)
+                .acquire_timeout(NOTIFY_TIMEOUT)
                 .max_lifetime(None)
                 .idle_timeout(None)
                 .connect_lazy_with((*pool.connect_options()).clone());
@@ -344,9 +353,14 @@ async fn receive(
     tasks: &mut JoinSet<()>,
     delivery: Delivery,
 ) -> Result<(), sqlx::Error> {
-    let mut listener = PgListener::connect_with(pool).await?;
-    listener.eager_reconnect(false);
-    listener.listen(CHANNEL).await?;
+    let mut listener = timeout(NOTIFY_TIMEOUT, async {
+        let mut listener = PgListener::connect_with(pool).await?;
+        listener.eager_reconnect(false);
+        listener.listen(CHANNEL).await?;
+        Ok::<_, sqlx::Error>(listener)
+    })
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)??;
     while let Some(message) = listener.try_recv().await? {
         if message.channel() != CHANNEL {
             continue;

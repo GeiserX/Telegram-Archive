@@ -1,8 +1,11 @@
 use std::time::Duration;
 
 use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
+use tokio::time::timeout;
 
 use crate::ConfigError;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(crate) struct Endpoint {
@@ -40,7 +43,8 @@ impl Endpoint {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(5));
+            .connect_timeout(REQUEST_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT);
         // External webhooks follow the deployment's proxy and CA settings.
         // The internal viewer request must always stay on its direct route.
         if webhook {
@@ -95,13 +99,21 @@ impl Endpoint {
     // Final headers acknowledge an event. A stalled or truncated response
     // body after acceptance must never cause a duplicate delivery.
     pub(crate) async fn send_headers(&self, body: &str) -> Result<StatusCode, ()> {
-        Ok(self.post(body).await?.status())
+        timeout(REQUEST_TIMEOUT, async {
+            Ok(self.post(body).await?.status())
+        })
+        .await
+        .map_err(|_| ())?
     }
 
     pub(crate) async fn send(&self, body: &str) -> Result<StatusCode, ()> {
-        let mut response = self.post(body).await?;
-        // Drain without retaining the response. An interrupted read is a transport failure.
-        while response.chunk().await.map_err(|_| ())?.is_some() {}
-        Ok(response.status())
+        timeout(REQUEST_TIMEOUT, async {
+            let mut response = self.post(body).await?;
+            // Drain without retaining the response. An interrupted read is a transport failure.
+            while response.chunk().await.map_err(|_| ())?.is_some() {}
+            Ok(response.status())
+        })
+        .await
+        .map_err(|_| ())?
     }
 }

@@ -138,12 +138,16 @@ pub(crate) async fn stage_if_missing(
     // until the store is published or the import gives up: no 9.x can start
     // between the live file and its backups.
     let folder = lock_folder(&files[0])?;
+    let mut stop = std::pin::pin!(stop);
     let one = tokio::select! {
         biased;
         one = import_lock(folder) => one,
-        () = stop => return Err(Error::Cancelled),
+        () = stop.as_mut() => return Err(Error::Cancelled),
     };
-    let live = session_lock(&files[0])?;
+    let live = session_lock(&files[0], stop.as_mut()).await?;
+    if exists(store_dir)? {
+        return Ok(None);
+    }
     let (mut damaged, mut keyless) = (None, false);
     for source in &files {
         if !exists(source)? {
@@ -210,6 +214,11 @@ fn busy(e: &Error) -> bool {
 /// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
 /// folder of its session for as long as it runs.
 const LOCK_FILE: &str = ".tg-archive.lock";
+/// Bounded wait when `.tg-archive.lock` is held: a concurrent v10 first start
+/// in another process releases the lock once its import finishes, while a
+/// running 9.x holds it for its whole lifetime and still fails with `LOCK_HELD`.
+const LOCK_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// One import at a time per folder 9.x locks, in this process: a second
 /// handle on the same lock file would find it held and refuse as if 9.x were
@@ -303,7 +312,7 @@ fn resolve_live(session: &Path) -> Result<PathBuf> {
 /// meanwhile refuses to run. Where the file system cannot lock files, 9.x
 /// runs without the lock, and so does the import. An older 9.x takes no
 /// lock, so the best-effort checks run in every case.
-fn session_lock(session: &Path) -> Result<Live> {
+async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<Live> {
     let real = resolve_live(session)?;
     let folder = real.parent().unwrap_or(&real);
     let mut options = fs::OpenOptions::new();
@@ -316,16 +325,31 @@ fn session_lock(session: &Path) -> Result<Live> {
         options.mode(0o600);
     }
     let file = options.open(folder.join(LOCK_FILE))?;
-    let lock = match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
-        Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
-            ta_say::err!(
-                "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
-            );
-            None
+    let deadline = tokio::time::Instant::now() + LOCK_RETRY_TIMEOUT;
+    let mut stop = std::pin::pin!(stop);
+    let lock = loop {
+        match file.try_lock() {
+            Ok(()) => break Some(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    return Err(Error::Invalid(LOCK_HELD));
+                };
+                let wait = remaining.min(LOCK_RETRY_INTERVAL);
+                tokio::select! {
+                    biased;
+                    () = stop.as_mut() => return Err(Error::Cancelled),
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+            Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
+                ta_say::err!(
+                    "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
+                );
+                break None;
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     };
     // Seen only with the lock held: every candidate must find the live file
     // as it was here, so a write or a restore between candidates stops the
@@ -355,7 +379,7 @@ pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
     }
     let session = &telethon_files(session_path)[0];
     let _one = import_lock(lock_folder(session)?).await;
-    let live = session_lock(session)?;
+    let live = session_lock(session, std::future::pending()).await?;
     import_watching(source, store_dir, &live).await
 }
 

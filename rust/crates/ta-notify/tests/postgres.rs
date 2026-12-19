@@ -288,3 +288,59 @@ async fn listen_ordered_keeps_order_across_a_reconnect() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn notify_times_out_when_postgres_never_answers() {
+    let (server, notifier) = setup().await;
+    let peer = tokio::spawn(async move {
+        let (_stalled, _) = server.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let sent = timeout(
+        Duration::from_secs(7),
+        notifier.notify(NotificationType::NewMessage, -8, None, json!({"ok": true})),
+    )
+    .await
+    .expect("notify hung on a dead PostgreSQL endpoint");
+    assert!(!sent);
+    peer.abort();
+}
+
+#[tokio::test]
+async fn notify_times_out_when_postgres_stalls_after_startup() {
+    let (server, notifier) = setup().await;
+    let peer = tokio::spawn(async move {
+        let _stalled = startup(&server).await;
+        std::future::pending::<()>().await;
+    });
+    let sent = timeout(
+        Duration::from_secs(7),
+        notifier.notify(NotificationType::NewMessage, -8, None, json!({"ok": true})),
+    )
+    .await
+    .expect("notify hung on a PostgreSQL server that stalled mid-query");
+    assert!(!sent);
+    peer.abort();
+}
+
+#[tokio::test]
+async fn listen_retries_after_stalled_handshake() {
+    let (server, notifier) = setup().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut listener = notifier.listen(move |payload| {
+        let tx = tx.clone();
+        async move {
+            tx.send(payload).unwrap();
+        }
+    });
+    timeout(Duration::from_secs(13), async {
+        // First connection stalls during startup; listener must time out and reconnect.
+        let (_stalled, _) = server.accept().await.unwrap();
+        let mut peer = subscribe(&server).await;
+        send(&mut peer, &json!({"n": 1}).to_string()).await;
+        assert_eq!(rx.recv().await.unwrap(), json!({"n": 1}));
+    })
+    .await
+    .expect("listener hung on a stalled PostgreSQL handshake");
+    timeout(STOP_BOUND, listener.stop()).await.unwrap();
+}

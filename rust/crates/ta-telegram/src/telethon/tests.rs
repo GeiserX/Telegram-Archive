@@ -3171,3 +3171,77 @@ async fn firststart81_a_live_link_moved_to_another_folder_during_the_import_stop
     );
     assert!(!store_dir(&dir).exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_concurrent_first_start_waits_when_another_process_briefly_holds_the_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("brief81");
+    let [live, ..] = telethon_files(&dir);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+    let holder = Fs81Lock::hold(root.path());
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        drop(holder);
+    });
+    let imported = import_if_missing(&dir)
+        .await
+        .expect("transient lock holder must not fail first start with LOCK_HELD")
+        .expect("import should produce a native store");
+    releaser.await.unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+}
+
+#[tokio::test]
+async fn firststart81_concurrent_import_child() {
+    let Some(dir) = std::env::var_os("TA_FS81_CONCURRENT_DIR") else {
+        return;
+    };
+    let result = import_if_missing(Path::new(&dir)).await;
+    assert!(result.is_ok(), "concurrent child import failed: {result:?}");
+}
+
+#[tokio::test]
+async fn firststart81_two_processes_starting_together_in_one_folder_both_succeed() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, same) = (
+        root.path().join("proc_one81"),
+        root.path().join("proc_two81"),
+        root.path().join("proc_same81"),
+    );
+    let (key_a, key_b, key_same) = (random_key(), random_key(), random_key());
+    fs81_session(&telethon_files(&a)[0], &key_a).await;
+    fs81_session(&telethon_files(&b)[0], &key_b).await;
+    fs81_session(&telethon_files(&same)[0], &key_same).await;
+    let exe = std::env::current_exe().unwrap();
+
+    let spawn_pair = |left: &Path, right: &Path| {
+        let mut c1 = std::process::Command::new(&exe);
+        c1.env("TA_FS81_CONCURRENT_DIR", left).args([
+            "--exact",
+            "telethon::tests::firststart81_concurrent_import_child",
+        ]);
+        let mut c2 = std::process::Command::new(&exe);
+        c2.env("TA_FS81_CONCURRENT_DIR", right).args([
+            "--exact",
+            "telethon::tests::firststart81_concurrent_import_child",
+        ]);
+        let mut p1 = c1.spawn().unwrap();
+        let mut p2 = c2.spawn().unwrap();
+        let s1 = p1.wait().unwrap();
+        let s2 = p2.wait().unwrap();
+        assert!(s1.success(), "first concurrent process failed: {s1}");
+        assert!(s2.success(), "second concurrent process failed: {s2}");
+    };
+
+    spawn_pair(&a, &b);
+    let (_, dcs_a, _, _) = native(&a).await;
+    let (_, dcs_b, _, _) = native(&b).await;
+    assert_eq!(dcs_a[&2].auth_key, Some(key_a));
+    assert_eq!(dcs_b[&2].auth_key, Some(key_b));
+
+    spawn_pair(&same, &same);
+    let (_, dcs_same, _, _) = native(&same).await;
+    assert_eq!(dcs_same[&2].auth_key, Some(key_same));
+}
