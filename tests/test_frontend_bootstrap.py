@@ -509,7 +509,9 @@ def test_jump_to_message_resets_history_pagination():
     """Replacing the message window should rebuild history pagination from that window."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
+    jump_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
+    )
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
 
     assert "const myVersion = ++chatVersion" in jump_body
@@ -527,7 +529,9 @@ def test_jump_window_suppresses_realtime_poll():
     """A jump-to-message window pauses the offset=0 poll so it can't snap to newest (#213)."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
+    jump_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
+    )
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     refresh_start = html.index("const checkForNewMessages = async () =>")
     refresh_body = html[refresh_start : html.index("const loadMessages = async () =>", refresh_start)]
@@ -560,7 +564,9 @@ def test_jump_window_fetches_context_and_scrolls_to_target():
     """The jump loads history + after-context scoped to the topic and scrolls to the target (#213)."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
+    jump_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
+    )
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
 
     # Exclusive bound keeps the target as the newest row of the history half.
@@ -570,7 +576,7 @@ def test_jump_window_fetches_context_and_scrolls_to_target():
     assert "${windowLimit}${topicParam}" in jump_body
     assert "await Promise.all([" in jump_body
     # Target scroll goes through the shared id-anchored helper.
-    assert "scrollToMessage(messageId, instant)" in jump_body
+    assert "scrollToMessage(messageId, instant, hold)" in jump_body
 
 
 def test_message_rows_bind_the_msg_id_anchor():
@@ -606,12 +612,14 @@ def test_scroll_to_message_uses_id_anchor_not_positional_index():
     assert "querySelectorAll('.message-bubble')" not in html
 
     helper_start = html.index("const findMessageElement = (msgId) =>")
-    helper_body = html[helper_start : html.index("const scrollToMessage = (msgId, instant = false) =>", helper_start)]
+    helper_body = html[
+        helper_start : html.index("const scrollToMessage = (msgId, instant = false, hold = false) =>", helper_start)
+    ]
     assert '[data-msg-id="${msgId}"]' in helper_body
     # Album-hidden targets resolve to their visible first-in-album sibling.
     assert "getGroupedId" in helper_body
 
-    scroll_start = html.index("const scrollToMessage = (msgId, instant = false) =>")
+    scroll_start = html.index("const scrollToMessage = (msgId, instant = false, hold = false) =>")
     scroll_body = html[scroll_start : html.index("const openDatePicker", scroll_start)]
     assert "findMessageElement(msgId)" in scroll_body
     # Smooth unless the reader asked for reduced motion.
@@ -838,7 +846,9 @@ def test_toast_exists_and_is_wired_into_jump_failure_path():
     assert "toastMessage," in html
     assert "showToast," in html
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
+    jump_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
+    )
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     assert "showToast(t('Could not load messages around that message'))" in jump_body
     # HTTP errors and rejected requests share the jump failure handler.
@@ -949,7 +959,9 @@ def test_detached_window_loads_newer_pages_with_independent_state():
     assert "upsertMessages(newMessages)" in loader_body
     assert "newestMessageId = newest.id" in loader_body
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
+    jump_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
+    )
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     assert "newestMessageId = newestLoadedMessageId()" in jump_body
     assert "hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit" in jump_body
@@ -1094,7 +1106,9 @@ def test_all_pane_requests_use_retained_topic_scope():
     """Forward/history/poll/calendar/date requests must all read the pane topic, not sidebar state."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
+    jump_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
+    )
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     refresh_start = html.index("const checkForNewMessages = async () =>")
     refresh_body = html[refresh_start : html.index("const loadMessages = async () =>", refresh_start)]
@@ -1259,12 +1273,18 @@ def test_date_jump_latest_intent_wins_and_cancellation_propagates_to_window_load
     jump_start = html.index("const jumpToDate = async () =>")
     jump_body = html[jump_start : html.index("// Admin panel", jump_start)]
     assert "const jumpRequestSeq = ++dateJumpRequestSeq" in jump_body
-    assert jump_body.count("jumpRequestSeq !== dateJumpRequestSeq") >= 4
+    # A date jump is a jump: its ticket and its own sequence guard every stage,
+    # the catch's toast included.
+    assert "const jump = startViewJump()" in jump_body
+    stale = jump_body[jump_body.index("const stale = () =>") : jump_body.index("try {")]
+    assert "!jump.current()" in stale and "jumpRequestSeq !== dateJumpRequestSeq" in stale
+    assert jump_body.count("if (stale()) return") >= 3
+    assert "if (!jump.current() || jumpRequestSeq !== dateJumpRequestSeq) return" in jump_body
     assert "closeDatePicker(false)" in jump_body
-    assert "() => jumpRequestSeq === dateJumpRequestSeq" in jump_body
+    assert "() => jump.current() && jumpRequestSeq === dateJumpRequestSeq" in jump_body
 
     window_start = html.index(
-        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>"
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"
     )
     window_body = html[window_start : html.index("watch(showMediaGallery", window_start)]
     assert "const isCurrentIntent = () =>" in window_body
@@ -2161,7 +2181,9 @@ const loadPinnedMessages = async () => {}
 const getChatName = (chat) => chat.title || ''
 const navigateTo = (entry) => { navStack.value.push(entry) }
 const noteViewPick = () => {}
+const keepChatSearch = () => {}
 const loadTopics = async (ref) => { topics.value = TOPICS_BY_REF[ref] || [] }
+const startViewJump = () => ({ current: () => true, pick: (open) => open() })
 const findMessageElement = () => null
 const scrollToMessage = (id) => { SCROLLS.push(id) }
 const loadMessagesAroundId = async (messageId) => {
@@ -2742,6 +2764,7 @@ let loadFailureStreak = 0
 let newestMessageId = null
 let newerLoadRequestSeq = 0
 let chatVersion = 0
+let viewEpoch = 0
 let messagesScrollObserver = null
 const loadMoreSentinel = { value: null }
 let TOPIC = null
@@ -2879,7 +2902,8 @@ let messagesNewerObserver = null
 const loadNewerSentinel = { value: null }
 """
             + _setup_function(
-                self.html, "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>"
+                self.html,
+                "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>",
             )
         )
         epilogue = """

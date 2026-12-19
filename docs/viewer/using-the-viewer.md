@@ -305,7 +305,7 @@ At the top of the loaded history the pane says "Nothing older in the archive", a
 
 ### Links to a message
 
-Every message has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message.
+Every message has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. The viewer takes the link out of the address bar as the page loads. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
 
 To get the link, select the message with the info panel open, or open the sender's details, and click **Copy message link**. A notice says "Link copied". On a plain `http` address the browser does not allow copying, so the link appears in the notice instead.
 
@@ -511,8 +511,8 @@ The master login has **Archive status** in the main menu. It opens with one line
 Below 768 px wide, the layout changes:
 
 - The sidebar hides once a chat is open, and the chat takes the full width.
-- A back button in the chat header returns to the chat list.
-- The phone's Back button closes the view on top, one at a time: a dialog, a photo, the message actions, the gallery, the info panel, a search in the chat, a topic, the chat, then a search of the chat list. A chat opened from search results returns to the results. A topic returns to its forum's topic list. With nothing open, Back leaves the viewer. The browser's Back button does the same on a computer. In Chrome and other Chromium browsers, the first Back after a shared link opens still leaves the viewer, until you tap or click the page. Two Back presses in very quick succession can also leave the viewer while views are open.
+- A back button in the chat header returns to the chat list (or, in a forum topic, to the topic list).
+- The phone's Back button closes the view on top, one at a time: a dialog, a photo, the message actions, menus, the gallery, the info panel, a search in the chat, a topic, the chat, then a search of the chat list. A chat opened from search results returns to the results. A topic returns to its forum's topic list. With nothing open, Back leaves the viewer. The browser's Back button does the same on a computer. In Chrome and other Chromium browsers, the first Back after a shared link opens still leaves the viewer, until you tap or click the page. Two Back presses in very quick succession can also leave the viewer while views are open.
 - The info panel covers the whole screen.
 - A long press opens the same message actions as the desktop right-click, as a bottom sheet.
 - Header buttons get 44 px touch targets, and the menus and dialogs open as bottom sheets.
