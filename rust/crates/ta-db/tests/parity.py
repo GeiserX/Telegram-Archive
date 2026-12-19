@@ -25,12 +25,11 @@ sys.path.insert(0, str(ROOT))
 V10_COLUMNS = (("chat_folders", "ref"),)
 
 
-def schema_diff(parity, reference, url):
-    """The schema differences of a Rust result from a Python reference, after it showed every v10 column."""
-    diff = parity["_diff"](reference, parity["_snapshot"](url))
+def without_v10_columns(diff, rust_side, where):
+    """A schema diff between a Python and a Rust archive, after it showed
+    every v10 column on the Rust side ("orm" left, "alembic" right)."""
     for table, column in V10_COLUMNS:
-        key = f"column-only-in-alembic:{table}.{column}"
-        assert diff.pop(key, None), (url, f"no v10 column {table}.{column}")
+        assert diff.pop(f"column-only-in-{rust_side}:{table}.{column}", None), (where, f"no v10 {table}.{column}")
     return diff
 
 
@@ -215,7 +214,8 @@ def exercise(directory, sqlite_only):
         for name, rev in LEGACY.items():
             url = urls[name]
             reference = urls["replay" if name == "unstamped021" else f"oracle{rev:03}"]
-            diff = schema_diff(parity, parity["_snapshot"](reference), url)
+            diff = parity["_diff"](parity["_snapshot"](reference), parity["_snapshot"](url))
+            without_v10_columns(diff, "alembic", url)
             assert not diff, (name, diff)
             assert rows(url) == rows(reference), name
             carried = violations(reference)
@@ -224,13 +224,13 @@ def exercise(directory, sqlite_only):
             verify(url, carried=carried)
             added_indexes(url, reference)
             upgrade(url)
-        # Rust upgraded the Alembic archive too, so it holds the v10 columns
-        # and the Rust results below compare with it unchanged.
-        for table, column in V10_COLUMNS:
-            assert column in expected[table]["columns"], (urls["alembic"], f"no v10 column {table}.{column}")
+        # Rust upgraded the Alembic archive too, so the expected schema holds
+        # the v10 columns. Only "reference" stays a Python archive.
         for name in NAMES:
             url = urls[name]
             diff = parity["_diff"](expected, parity["_snapshot"](url))
+            if name == "reference":
+                without_v10_columns(diff, "orm", url)
             assert not diff, (name, diff)
             if name == "orm":
                 engine = sa.create_engine(url)
