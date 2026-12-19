@@ -8,7 +8,7 @@ import inspect
 import json
 import re
 from dataclasses import replace
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -86,7 +86,7 @@ class Peer:
             self.socket.close()
         self.client.close()
 
-    def headers(self, response, case=None):
+    def headers(self, response, case=None, request_url=None):
         login = bool(case and case.operation == ("GET", "/api/oidc/login") and case.status == 302)
         if login:
             cookie = response.cookies["oidc_state"]
@@ -104,7 +104,19 @@ class Peer:
                 # Provider.login already compared the full redirect including PKCE.
                 value = "<validated authorization URL>"
             elif name == "location" and response.is_redirect:
-                value = urljoin(REQUEST_BASE, value)
+                if request_url is None:
+                    try:
+                        request = response.request
+                    except RuntimeError:
+                        request = None
+                    if request is not None:
+                        request_url = request.url
+                if request_url is None and case is not None:
+                    request_url = case.url
+                if request_url is None:
+                    raise AssertionError("redirect response is missing its request URL")
+                request_path = urlsplit(str(request_url)).path or "/"
+                value = urljoin(urljoin(REQUEST_BASE, request_path), value)
             if login and name == "set-cookie" and value.startswith("oidc_state="):
                 value = value.replace(cookie, normalized, 1)
             if name == "set-cookie" and value.startswith("viewer_auth="):
@@ -152,7 +164,7 @@ class Peer:
                 payload["token"] = "<share>"
         else:
             payload = hashlib.sha256(response.content).digest()
-        result = {"status": response.status_code, "body": payload, "headers": self.headers(response, case)}
+        result = {"status": response.status_code, "body": payload, "headers": self.headers(response, case, url)}
         if self.socket and case.target == "/internal/push":
             result["event"] = self.receive(body["type"])
         if self.socket and case.target == "/api/logout":

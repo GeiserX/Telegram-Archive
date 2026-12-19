@@ -313,6 +313,14 @@ class DriverTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"location"):
             compare(absolute, other_scheme)
 
+    def test_relative_redirect_uses_nested_request_path(self):
+        case = get("/nested/path/", 307)
+        absolute = self.capture(
+            httpx.Response(307, headers={"location": "http://viewer.invalid/nested/path/next"}), case
+        )
+        relative = self.capture(httpx.Response(307, headers={"location": "next"}), case)
+        compare(absolute, relative)
+
     def test_push_subscription_keys_decode_to_p256_and_auth(self):
         push = next(item for item in full_scenarios("sample") if item.name == "push")
         subscribe = next(
