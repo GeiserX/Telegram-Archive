@@ -65,7 +65,7 @@ pub(crate) trait Source: Send + Sync + ta_assets::map::Source {
 /// How often a file is tried and how long one message refresh may take.
 /// Read the way 9.x's `_get_int_env` reads them (telegram_backup.py:131-139,
 /// defaults at :176 and :178).
-pub(crate) struct RefreshPolicy {
+pub struct RefreshPolicy {
     /// Download attempts in total, the first one included. `0` means none,
     /// like 9.x's empty `range(MEDIA_REFRESH_MAX_ATTEMPTS)`.
     pub max_attempts: u64,
@@ -74,12 +74,12 @@ pub(crate) struct RefreshPolicy {
 }
 
 impl RefreshPolicy {
-    pub(crate) fn from_env() -> &'static RefreshPolicy {
+    pub fn from_env() -> &'static RefreshPolicy {
         static POLICY: OnceLock<RefreshPolicy> = OnceLock::new();
         POLICY.get_or_init(|| Self::from_lookup(|key| ta_config::environment::var(key).ok()))
     }
 
-    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let integer = |key: &str, default: u64| {
             let Some(raw) = lookup(key) else {
                 return default;
