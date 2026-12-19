@@ -442,7 +442,7 @@ const sortedLoadedMessages = () => messages.value, oldestMessageFrom = rows => r
 const applied = []
 const compareMessagesDesc = (a,b) => b.id-a.id, syncPendingMediaNotice = () => {}
 const upsertMessages = rows => applied.push(...rows.map(m => m.id))
-let chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
+let viewEpoch = 0, chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
 let verify = 'exists', probes = 0
 const fetch = async url => {
     const params = new URL(url, 'https://example.invalid').searchParams
