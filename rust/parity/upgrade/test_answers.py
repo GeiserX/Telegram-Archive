@@ -2,7 +2,6 @@
 """Prove the viewer-answer checks can fail: planted ref, value, fixture, byte and source drift."""
 
 import copy
-import dataclasses
 import hashlib
 import json
 import os
@@ -697,27 +696,3 @@ def test_v10_folder_account_differing_between_copies_is_reported(tmp_path):
         item["kind"] == "viewer-copies-differ" and item["viewer"] == "native" and item["url"] == "/api/folders"
         for item in findings
     ), findings
-
-
-@pytest.mark.parametrize(
-    ("native_serves", "differs"),
-    [
-        (False, False),  # v10 refuses the old-folder file with the uniform 404
-        (True, True),  # serving it is the 9.14.2 fallback v10 closed
-    ],
-)
-def test_v10_refuses_a_fixture_file_in_the_old_folder(tmp_path, monkeypatch, native_serves, differs):
-    monkeypatch.setitem(
-        answers.FIXTURES, "seed", dataclasses.replace(answers.SEED, old_folder=(((1, -42), "1_photo"),))
-    )
-    old_file = answers.media_url("g" * 22, "1_photo")
-
-    def plant(side, viewer, target, found):
-        absent = found[answers.media_url(REF_A if side == "python" else REF_B, "2_document")]
-        found[old_file] = blob(b"old folder file") if viewer == "python" or native_serves else copy.deepcopy(absent)
-        return found
-
-    findings, _ = stage(tmp_path, Stub(plant))
-    urls = {item["url"] for item in findings if item["kind"] == "viewer-differs"}
-    assert urls == ({old_file.replace("g" * 22, "<ref:1:-42>")} if differs else set()), findings
-    assert kinds(findings) <= {"viewer-differs"}

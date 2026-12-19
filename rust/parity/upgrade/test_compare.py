@@ -322,10 +322,10 @@ def test_other_new_columns_and_shared_refs_still_fail(tmp_path):
 def test_no_builtin_fixture_expects_an_old_folder_refusal():
     from rust.parity.upgrade import answers
 
-    picked = {revision: compare.builtin_viewer_fixture(revision) for revision in compare.FIXTURE_REVISIONS}
-    assert {r for r, name in picked.items() if name == "builtin-before-013"} == {"010", "011", "012"}
-    # #894 serves the file a row migration 013 moved, as 9.14.2 does.
-    assert not answers.FIXTURES["builtin-before-013"].old_folder and not answers.FIXTURES["builtin"].old_folder
+    # #894 serves the file a row migration 013 moved, as 9.14.2 does, so every
+    # revision compares the old-folder photo with 9.14.2's answer.
+    assert set(answers.FIXTURES) == {"seed", "builtin"}
+    assert "old_folder" not in answers.Fixture.__dataclass_fields__
 
 
 def test_seed_uses_the_live_columns(tmp_path):

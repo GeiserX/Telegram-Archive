@@ -829,16 +829,6 @@ def expect_v10_schema(found: list[dict], notes: list[dict]) -> list[dict]:
     return [item for item in found if item.get("key") not in accepted]
 
 
-def builtin_viewer_fixture(revision: str) -> str:
-    """The viewer expectations for the fixture built at ``revision``.
-
-    Migration 013 renames the old positive folder in the media rows of an older
-    fixture. v10 still serves its old-folder photo (#894), so both expect 9.14.2's
-    answer today; the split stays so a refusal can be named per revision.
-    """
-    return "builtin" if revision >= "013" else "builtin-before-013"
-
-
 def own_checks(result: Dump, side: str) -> list[dict]:
     """Findings that hold for a single archive regardless of the other side."""
     findings = []
@@ -1476,8 +1466,6 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
                 fixture = args.viewer_fixture
             else:
                 fixture = "builtin" if "fixture" in result else None
-            if fixture == "builtin" and "fixture" in result:
-                fixture = builtin_viewer_fixture(args.fixture_revision)
             section("viewer-after-migrations").add(
                 viewers.check("migrated", copies, windows_of(windows), base / "viewer", fixture)
             )

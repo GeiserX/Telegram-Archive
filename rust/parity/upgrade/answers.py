@@ -33,7 +33,7 @@ import socket
 import stat
 import subprocess
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -74,10 +74,6 @@ class Fixture:
     chats: int | None  # exact chat count, when the fixture fixes it
     attachments: dict[str, bytes]  # media key in that chat -> exact bytes
     absent: str  # a media key in that chat with no row
-    # (chat, media key) whose file 9.14.2 finds in the chat's old positive folder
-    # and v10 refuses with the uniform 404. No fixture has one: #894 carries the
-    # fallback for a row migration 013 moved (ledger row 103).
-    old_folder: tuple[tuple[tuple[int, int], str], ...] = ()
 
 
 # The release fixture includes a private document and a group reaction.
@@ -108,12 +104,7 @@ BUILTIN = Fixture(
     attachments={f"{BIG_ID}_document": b"synthetic photo one\n"},
     absent="3_photo",
 )
-# The same rows seeded before revision 013. m-legacy's photo sits in the old folder
-# 4004 and migration 013 points its row at -1000000004004. v10 serves it from 4004,
-# because the broadcast's own row names that file (#894, ledger row 103), so the
-# 9.14.2 answer stands.
-BUILTIN_BEFORE_013 = replace(BUILTIN, name="builtin-before-013")
-FIXTURES = {fixture.name: fixture for fixture in (SEED, BUILTIN, BUILTIN_BEFORE_013)}
+FIXTURES = {fixture.name: fixture for fixture in (SEED, BUILTIN)}
 
 
 # ---------------------------------------------------------------------------
@@ -277,26 +268,6 @@ def expect_v10_added(url: str, expected: dict, native: dict, accounts: set[int])
         (length,) = headers["content-length"]
         result["headers"] = {**headers, "content-length": [str(int(length) + json_size(updated) - json_size(body))]}
     return result
-
-
-def expect_v10_old_folder(fixture: Fixture | None, answers: dict, url: str, expected: dict) -> dict:
-    """A fixture's old-folder file: v10 answers as 9.14.2 answers the fixture's absent key.
-
-    9.14.2 tries a chat's old positive folder for any path. That folder is shared with
-    user chat X, so v10 serves a file there only for a row of the chat that names it
-    (docs/rust-rewrite/PLAN.md, ledger row 103). A fixture lists a file here only when
-    v10 must refuse it.
-    """
-    if fixture is None or not fixture.old_folder or expected.get("status") != 200:
-        return expected
-    refs = {key: ref for ref, key in chats_of(answers.get(DISCOVERY))}
-    own = refs.get(fixture.chat)
-    for chat, key in fixture.old_folder:
-        ref = refs.get(chat)
-        if isinstance(ref, str) and isinstance(own, str) and url.partition("?")[0] == media_url(ref, key):
-            refused = answers.get(media_url(own, fixture.absent))
-            return refused if refused and refused.get("status") == 404 else expected
-    return expected
 
 
 # ---------------------------------------------------------------------------
@@ -745,7 +716,6 @@ class Viewers:
                         expected = left[url] if url == LOGIN else expected_response("GET", url, left[url])
                         if url != LOGIN:
                             expected = expect_v10_added(url, expected, right[url], accounts)
-                            expected = expect_v10_old_folder(fixture, left, url, expected)
                         detail = first_diff(expected, right[url])
                         if detail is not None:
                             finding("viewer-differs", side=side, url=unref(url, refs), detail=clip(detail))
