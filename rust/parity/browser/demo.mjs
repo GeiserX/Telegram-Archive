@@ -4,6 +4,7 @@ import { chromium } from 'playwright'
 import { join } from 'node:path'
 
 const { BASE, OUTPUT, USERNAME, PASSWORD, CHROME_CHANNEL } = process.env
+const CI_TIMEOUT = 60_000
 assert.equal(new URL(BASE).hostname, '127.0.0.1')
 for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844]]) {
   const browser = await chromium.launch({ channel: CHROME_CHANNEL || undefined, args: ['--disable-gpu'] })
@@ -26,9 +27,9 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
       if (response.status() >= 400) console.log('HTTP',response.status(),new URL(response.url()).pathname)
       if (response.status() >= 500) errors.push(response.status() + ' ' + new URL(response.url()).pathname)
     })
-    await page.goto(BASE + '/?theme=night')
+    await page.goto(BASE + '/?theme=night', { waitUntil: 'networkidle', timeout: CI_TIMEOUT })
     const hikers = page.locator('.chat-row h3').filter({ hasText: 'Weekend Hikers' }).first()
-    await hikers.waitFor({ state: 'visible' })
+    await hikers.waitFor({ state: 'visible', timeout: CI_TIMEOUT })
     const palette = await page.evaluate(() => {
       const root = document.documentElement
       const css = getComputedStyle(root)
@@ -44,13 +45,16 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     assert.ok(count >= 14)
     await shot('chats')
     await hikers.click()
-    await page.locator('.message-row').first().waitFor()
+    await page.locator('.message-row').first().waitFor({ timeout: CI_TIMEOUT })
     const album = page.locator('.message-row').filter({has: page.locator('.album-grid')}).filter({hasText: 'A few shots from the ridge loop'}).first()
-    await album.waitFor({state:'attached'})
+    await album.waitFor({state:'attached', timeout:CI_TIMEOUT})
     await album.scrollIntoViewIfNeeded()
     await album.evaluate(el => el.scrollIntoView({block:'center'}))
-    await album.locator('.album-item img').first().waitFor({ state:'attached', timeout:10000 })
-    await page.waitForFunction(() => [...document.querySelectorAll('.album-grid img')].filter(i => i.naturalWidth > 0).length >= 4, null, {timeout:20000})
+    await album.locator('.album-item img').first().waitFor({ state:'attached', timeout:CI_TIMEOUT })
+    await page.waitForFunction(() => {
+      const images = [...document.querySelectorAll('.album-grid img')]
+      return images.length === 4 && images.every(image => image.complete && image.naturalWidth > 0)
+    }, null, {timeout:CI_TIMEOUT})
     // Lazy image dimensions can make the existing chat scroll anchor move.
     await album.evaluate(async row => {
       const images = [...row.querySelectorAll('.album-item img')]
@@ -65,7 +69,7 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
         const box=row.querySelector('.album-grid').getBoundingClientRect()
         return box.top > 80 && box.bottom < innerHeight && box.height > 100
       })
-    }, null, {timeout:5000})
+    }, null, {timeout:CI_TIMEOUT})
     await shot('album')
     await album.locator('.album-grid').screenshot({
       path: join(OUTPUT, name + '-photos.png'), animations: 'disabled'
