@@ -374,6 +374,32 @@ impl Candidates {
     }
 }
 
+// A chat folder directly in the media folder may be a link to another disk:
+// the backup and the listener write through it, as 9.x does. A file named
+// `chat/name` there is pruned like one in the media folder. Any other path
+// outside the media folder is left alone.
+fn in_linked_chat_folder(root: &Path, stored: &str, path: &Path) -> bool {
+    let Some(named) = resolve_stored_media_path(root, Path::new(stored)) else {
+        return false;
+    };
+    let Some(folder) = named.parent() else {
+        return false;
+    };
+    folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.parse::<i64>().is_ok())
+        && folder
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .as_deref()
+            == Some(root)
+        && folder
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        && folder.canonicalize().ok().as_deref() == path.parent()
+}
+
 fn prune(
     db: &Database,
     root: &Path,
@@ -395,8 +421,8 @@ fn prune(
         }
     };
     let mut files = Candidates::default();
-    for (path, name, hash) in rows {
-        let path = match path.as_deref().map(|p| entry(&root, p)).transpose() {
+    for (stored, name, hash) in rows {
+        let path = match stored.as_deref().map(|p| entry(&root, p)).transpose() {
             Ok(p) => p.flatten(),
             Err(_) => {
                 report.failed += 1;
@@ -404,7 +430,10 @@ fn prune(
             }
         };
         if let Some(path) = path
-            && path.starts_with(&root)
+            && (path.starts_with(&root)
+                || stored
+                    .as_deref()
+                    .is_some_and(|s| in_linked_chat_folder(&root, s, &path)))
             && !path.starts_with(&shared)
             && !path.starts_with(&real_shared)
             && (youtube || path.exists())

@@ -340,6 +340,7 @@ fn a_linked_chat_folder_exports_its_files() {
     fs::write(disk.join("deeper/pic"), "deep").unwrap();
     fs::write(dir.path().join("outside"), "other").unwrap();
     symlink(dir.path().join("outside"), disk.join("link")).unwrap();
+    symlink(disk.join("pic"), disk.join("alias")).unwrap();
     let stored = root.join("7/pic");
     for path in ["7/pic", stored.to_str().unwrap()] {
         assert_eq!(
@@ -348,7 +349,13 @@ fn a_linked_chat_folder_exports_its_files() {
             "{path}"
         );
     }
-    for path in ["7/link", "7/deeper/pic", "8/sub/pic", "avatars/pic"] {
+    for path in [
+        "7/link",
+        "7/alias",
+        "7/deeper/pic",
+        "8/sub/pic",
+        "avatars/pic",
+    ] {
         assert!(media_source(path, &root, 7, |_| true).is_none(), "{path}");
     }
 }
