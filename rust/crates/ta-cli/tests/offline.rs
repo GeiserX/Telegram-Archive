@@ -1260,3 +1260,100 @@ async fn an_interrupted_index_build_leaves_a_valid_archive_and_the_next_start_fi
         assert!(!err.contains(BUILDING), "{signal}: {err}");
     }
 }
+
+/// Drop one change-feed index and add rows, so the next migrate has real
+/// work to do.
+async fn missing_index_with_rows(f: &Fixture) {
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         DROP INDEX ix_message_versions_event_at;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200000)
+         INSERT INTO message_versions(account_id,message_id,chat_id,date,change_hash,captured_at)
+         SELECT 1,i,7,'2024-01-01 00:00:00','h'||i,'2024-01-01 00:00:00.'||printf('%06d',i%1000000)
+         FROM n;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+}
+
+/// The image's health check reads only the scheduler heartbeat, and the
+/// container migrates before the scheduler starts. While it works, the
+/// launcher's migrate keeps that file fresh. An explicit `migrate` leaves
+/// the heartbeat to the scheduler.
+#[tokio::test]
+async fn a_container_migrate_writes_the_heartbeat_while_it_works() {
+    let f = Fixture::new();
+    f.migrate();
+    let beat = f.0.path().join("beat");
+    missing_index_with_rows(&f).await;
+    invoke(f.command().arg("migrate"), 0);
+    assert!(!beat.exists(), "a plain migrate wrote the heartbeat");
+
+    drop_event_index(&f).await;
+    let before = SystemTime::now() - Duration::from_secs(1);
+    // The launcher migrates before the command, which then fails on the
+    // missing login, as the image's first start does without settings.
+    let (_, err) = invoke(
+        f.command()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .args(["status", "--json"]),
+        1,
+    );
+    assert!(
+        err.contains("Built index ix_message_versions_event_at"),
+        "{err}"
+    );
+    let written = fs::metadata(&beat).unwrap().modified().unwrap();
+    assert!(written >= before, "{written:?}");
+    let epoch: i64 = fs::read_to_string(&beat).unwrap().parse().unwrap();
+    assert!(epoch > 0);
+}
+
+async fn drop_event_index(f: &Fixture) {
+    let db = f.db().await;
+    sqlx::query("DROP INDEX ix_message_versions_event_at")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+}
+
+/// The heartbeat shows progress, not a running clock: a container migrate
+/// that waits on another writer's lock writes nothing, so the health check
+/// turns unhealthy. Once the lock is gone, it works and writes it.
+#[tokio::test]
+async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
+    let f = Fixture::new();
+    f.migrate();
+    let beat = f.0.path().join("beat");
+    missing_index_with_rows(&f).await;
+    let db = f.db().await;
+    let mut writer = db.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut child = f
+        .command()
+        .env("TA_CONTAINER_MIGRATE", "1")
+        .env("DATABASE_TIMEOUT", "120")
+        .args(["status", "--json"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(child.try_wait().unwrap().is_none(), "migrate did not wait");
+    assert!(
+        !beat.exists(),
+        "a migrate waiting on a lock wrote the heartbeat"
+    );
+    sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+    drop(writer);
+    db.close().await;
+    child.wait().unwrap();
+    assert!(beat.exists(), "the migrate never wrote the heartbeat");
+}
