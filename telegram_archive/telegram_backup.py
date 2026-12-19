@@ -74,6 +74,7 @@ from .message_utils import (
     _photo_size_bytes,
     _text_with_entities_to_string,
     account_deleted,
+    archived_sender,
     bare_peer_id,
     broken_shared_link_target,
     build_media_filename,
@@ -110,7 +111,6 @@ from .message_utils import (
     replace_short_file_or_keep_beside,
     resolve_shared_file_path,
     rich_message_of,
-    sender_display_name,
     service_action_type,
     service_message_text,
     short_file_behind,
@@ -4449,6 +4449,9 @@ class TelegramBackup:
         if sender:
             await self._save_sender(sender)
 
+        # An anonymous group admin posts as the group, so the group is the sender (#862).
+        sender_id, sender_name = archived_sender(message, chat_id, sender)
+
         # Extract message data
         # v6.0.0: media_type, media_id, media_path removed - media stored in separate table
         # v6.2.0: reply_to_top_id added for forum topic threading
@@ -4457,8 +4460,8 @@ class TelegramBackup:
         message_data = {
             "id": message.id,
             "chat_id": chat_id,
-            "sender_id": message.sender_id,
-            "sender_name": sender_display_name(sender),
+            "sender_id": sender_id,
+            "sender_name": sender_name,
             "date": message.date,
             "text": message_plain_text(message),
             "reply_to_msg_id": message.reply_to_msg_id,

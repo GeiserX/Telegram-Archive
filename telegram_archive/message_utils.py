@@ -70,6 +70,35 @@ def sender_display_name(sender: object | None) -> str | None:
     return None
 
 
+def archived_sender(
+    message: object, chat_id: int, sender: object | None, chat: object | None = None
+) -> tuple[int | None, str | None]:
+    """Return the sender id and capture-time sender name to store for a message.
+
+    Telethon derives ``sender_id`` from ``from_id``. Without a ``from_id`` it
+    uses the peer only for a channel post or an incoming private message. A
+    group message without a ``from_id`` comes from an anonymous admin, who
+    posts as the group (#862), so Telethon leaves ``sender_id`` None there.
+    Telegram shows the group itself as the sender, and the archive stores it
+    the same way: the group's marked id and its title, from ``chat`` when the
+    caller already holds the entity, else from the chat Telethon attached. The
+    admin's signature stays in ``raw_data.post_author``. This makes no API
+    request.
+
+    The peer type is checked by name, as ``classify_media_type`` does, because the
+    viewer image imports this module and installs no telethon.
+    """
+    sender_id = getattr(message, "sender_id", None)
+    if sender_id is not None:
+        return sender_id, sender_display_name(sender)
+    peer_kind = getattr(message, "peer_id", None).__class__.__name__
+    if peer_kind not in ("PeerChannel", "PeerChat"):
+        return None, sender_display_name(sender)
+    if chat is None:
+        chat = getattr(message, "chat", None)
+    return chat_id, sender_display_name(sender) or sender_display_name(chat)
+
+
 def resolve_sender_display_name(
     sender_name: str | None,
     first_name: str | None,

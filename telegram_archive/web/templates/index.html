@@ -18665,8 +18665,18 @@
                     if (msg.sender_name) return msg.sender_name
                     const currentName = getCurrentSenderName(msg)
                     if (currentName) return currentName
+                    // An anonymous admin posts as the group (#862). The archive
+                    // stores the group as the sender, sometimes with no name, and
+                    // rows archived before the fix kept no sender at all. Name the
+                    // group, as Telegram does.
+                    const chat = selectedChat.value
+                    if (chat?.title && chat.type !== 'private' && (msg.chat_id == null || msg.chat_id === chat.id) &&
+                        (msg.sender_id == null || msg.sender_id === chat.id)) {
+                        return chat.title
+                    }
                     if (msg.sender_id) return `User ${msg.sender_id}`
-                    return 'Deleted Account'
+                    if (msg.sender_account_deleted_at) return 'Deleted Account'
+                    return t('Unknown')
                 }
 
                 const getCurrentSenderName = (msg) => {
