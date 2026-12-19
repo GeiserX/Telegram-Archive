@@ -614,8 +614,19 @@ impl Session<'_> {
                     skipped.push(*name);
                     continue;
                 }
+                // On a large archive one index takes minutes, and the step
+                // prints nothing else. Say what runs, so nobody stops it as
+                // a hang. Stopping it is safe: the migration's transaction
+                // rolls back and the next start builds the index again.
+                ta_say::err!(
+                    "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
+                );
+                let started = std::time::Instant::now();
                 match sqlx::raw_sql(*sql).execute(&mut **c).await {
-                    Ok(_) => {}
+                    Ok(_) => ta_say::err!(
+                        "Built index {name} in {:.1} s.",
+                        started.elapsed().as_secs_f64()
+                    ),
                     Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
                     Err(error) => return Err(error.into()),
                 }
