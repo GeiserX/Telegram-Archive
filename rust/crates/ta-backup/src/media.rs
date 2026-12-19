@@ -2,6 +2,7 @@
 use crate::{Archive, Client, Document, Error, Prepared, Result, store::Prior};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -119,17 +120,59 @@ fn stored(name: &str, doc: &Document) -> bool {
         && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
 }
 
+#[cfg(unix)]
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(_path: &Path, meta: &fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+#[cfg(not(unix))]
+fn file_id(path: &Path, _meta: &fs::Metadata) -> Option<FileId> {
+    fs::canonicalize(path).ok()
+}
+
 pub(super) fn disk_size(root: &Path) -> u64 {
-    fs::read_dir(root)
+    let mut seen = HashSet::new();
+    let Ok(meta) = fs::metadata(root) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return 0;
+    }
+    if let Some(id) = file_id(root, &meta) {
+        seen.insert(id);
+    }
+    walk_disk_size(root, &mut seen)
+}
+
+fn walk_disk_size(dir: &Path, seen: &mut HashSet<FileId>) -> u64 {
+    fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let kind = entry.file_type().ok()?;
+            let path = entry.path();
             if kind.is_file() {
-                Some(entry.metadata().ok()?.len())
+                let meta = entry.metadata().ok()?;
+                seen.insert(file_id(&path, &meta)?).then_some(meta.len())
             } else if kind.is_dir() {
-                Some(disk_size(&entry.path()))
+                let meta = entry.metadata().ok()?;
+                seen.insert(file_id(&path, &meta)?)
+                    .then(|| walk_disk_size(&path, seen))
+            } else if kind.is_symlink() {
+                let meta = fs::metadata(&path).ok()?;
+                if meta.is_dir() && seen.insert(file_id(&path, &meta)?) {
+                    Some(walk_disk_size(&path, seen))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -861,5 +904,55 @@ mod tests {
             assert_eq!(fs::read(target).unwrap().as_slice(), winner);
             assert!(!dir.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_size_counts_ordinary_and_linked_chat_folders() {
+        const MIB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let linked = dir.path().join("linked");
+        let outside = dir.path().join("outside.bin");
+        fs::create_dir_all(media.join("10")).unwrap();
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(media.join("10").join("a.bin"), vec![1u8; MIB]).unwrap();
+        fs::write(linked.join("b.bin"), vec![2u8; MIB]).unwrap();
+        fs::write(&outside, vec![3u8; MIB]).unwrap();
+        std::os::unix::fs::symlink(&linked, media.join("44")).unwrap();
+        // Arbitrary file links must stay excluded (confinement).
+        std::os::unix::fs::symlink(&outside, media.join("10").join("escape.bin")).unwrap();
+        assert_eq!(disk_size(&media), (2 * MIB) as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_size_counts_two_links_to_same_target_once() {
+        const MIB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&media).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.bin"), vec![1u8; MIB]).unwrap();
+        std::os::unix::fs::symlink(&target, media.join("44")).unwrap();
+        std::os::unix::fs::symlink(&target, media.join("45")).unwrap();
+        assert_eq!(disk_size(&media), MIB as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_size_link_cycle_terminates_and_counts_once() {
+        const MIB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&media).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.bin"), vec![1u8; MIB]).unwrap();
+        std::os::unix::fs::symlink(&target, media.join("44")).unwrap();
+        std::os::unix::fs::symlink(&target, target.join("self_loop")).unwrap();
+        std::os::unix::fs::symlink(&media, target.join("root_loop")).unwrap();
+        assert_eq!(disk_size(&media), MIB as u64);
     }
 }

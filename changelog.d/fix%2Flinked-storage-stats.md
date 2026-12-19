@@ -1,0 +1,1 @@
+- Archive statistics now count storage inside linked chat folders once, without double-counting aliases, repeated links to the same target, or directory link cycles.
