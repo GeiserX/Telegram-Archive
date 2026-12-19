@@ -107,7 +107,11 @@ pub fn deduplicate_shared_file(
     // A link inside the shared store gives its regular file, so a chat
     // entry never links to a link.
     let real = blob.canonicalize().ok()?;
-    (real.starts_with(shared.canonicalize().ok()?) && real.is_file()).then_some(real)
+    let inside = real.strip_prefix(shared.canonicalize().ok()?).ok()?;
+    // Name it below `shared` as the caller spells it, as a new blob is
+    // named. The resolved form differs through a linked folder, and on
+    // Windows (`\\?\C:\...`, long names for 8.3 ones).
+    real.is_file().then(|| shared.join(inside))
 }
 
 fn stored(

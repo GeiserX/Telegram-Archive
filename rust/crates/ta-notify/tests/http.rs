@@ -347,13 +347,7 @@ async fn external_webhook_uses_deployment_proxy() {
     let server = bind().await;
     let port = server.local_addr().unwrap().port();
     let child = tokio::task::spawn_blocking(move || {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.env_clear();
-        // Windows sockets cannot start without SystemRoot.
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
-        command
+        bare(std::env::current_exe().unwrap())
             .env("HTTP_PROXY", format!("http://127.0.0.1:{port}"))
             .env("TA_NOTIFY_TEST_DELIVER", "1")
             .args(["--exact", "proxy_delivery_child"])
@@ -387,9 +381,8 @@ async fn dotenv_proxy_exclusions_apply_to_webhooks() {
         let executable = root.path().join("synthetic-notify-test");
         copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
         let child = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(executable)
+            bare(executable)
                 .current_dir(root.path())
-                .env_clear()
                 .env("TA_NOTIFY_TEST_DELIVER", if excluded { "0" } else { "1" })
                 .env("TA_NOTIFY_TEST_DOTENV", "1")
                 .args(["--exact", "proxy_delivery_child"])
@@ -433,10 +426,9 @@ async fn deliver_with(
     std::fs::write(root.path().join(".env"), &dotenv).unwrap();
     let executable = root.path().join("synthetic-notify-test");
     copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
-    let mut command = std::process::Command::new(executable);
+    let mut command = bare(executable);
     command
         .current_dir(root.path())
-        .env_clear()
         .env("TA_NOTIFY_TEST_DELIVER", if proxied { "1" } else { "0" })
         .env(
             if install {
@@ -619,6 +611,17 @@ async fn the_startup_snapshot_keeps_dotenv_transport_settings() {
         )
         .await
     );
+}
+
+/// A child with an empty environment, except what Windows needs to start
+/// its sockets: without SystemRoot every request fails before it is sent.
+fn bare(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_clear();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    command
 }
 
 // As in ta-config's startup tests: a copy written by this process can still

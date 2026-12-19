@@ -864,6 +864,26 @@ fn dedup_reuses_only_verified_same_account_downloads() {
     assert_eq!(deduplicate_shared_file(&shared, 2, &digest, &twin), None);
 }
 
+// A reused blob is named as the caller names the media folder, as a new
+// blob is, and not by its resolved path.
+#[cfg(unix)]
+#[test]
+fn dedup_names_the_blob_below_a_linked_media_folder() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    put(&real, "_shared/saved", b"abcdef");
+    let root = dir.path().join("media");
+    symlink(&real, &root).unwrap();
+    let shared = root.join("_shared");
+    let mut twin = row("8/saved");
+    let digest = compute_file_hash(&shared.join("saved")).unwrap();
+    twin.content_hash = Some(digest.clone());
+    assert_eq!(
+        deduplicate_shared_file(&shared, 2, &digest, &twin),
+        Some(shared.join("saved"))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn dedup_refuses_an_external_hash_match_and_a_redirected_bucket() {

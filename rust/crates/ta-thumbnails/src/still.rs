@@ -54,10 +54,19 @@ fn kind(name: &str) -> Kind {
 }
 
 /// The `/`-separated path of `source` below `root`, with at least one folder.
+/// The backup stores below the resolved media folder, so its file names
+/// may spell the root another way than the setting does: through a linked
+/// folder, or on Windows as `\\?\C:\...` with long names for 8.3 ones.
 fn relative(root: &Path, source: &Path) -> Option<String> {
-    let parts = source
-        .strip_prefix(root)
-        .ok()?
+    let resolved;
+    let tail = match source.strip_prefix(root) {
+        Ok(tail) => tail,
+        Err(_) => {
+            resolved = root.canonicalize().ok()?;
+            source.strip_prefix(&resolved).ok()?
+        }
+    };
+    let parts = tail
         .components()
         .map(|part| match part {
             Component::Normal(part) => part.to_str(),
