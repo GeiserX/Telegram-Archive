@@ -22,6 +22,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgListener, PgPoolOptions},
 };
 use tokio::{
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -42,6 +43,9 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stopped attempt waits for its UNLISTEN and a clean close
+/// before its connection is dropped. Stays inside TEARDOWN_TIMEOUT.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 pub fn uses_postgres(database_url: &str, db_type: &str) -> bool {
     if database_url.is_empty() {
@@ -264,6 +268,7 @@ impl RealtimeNotifier {
         if let Backend::Postgres(pool) = &self.backend {
             let attempts = Arc::new(Attempts {
                 options: (*pool.connect_options()).clone(),
+                delivery,
                 current: Mutex::new(None),
                 stopped: AtomicBool::new(false),
             });
@@ -295,36 +300,76 @@ pub struct RealtimeListener {
 }
 
 /// The listener's connection attempts. Dropping a PgListener spawns an
-/// UNLISTEN with no deadline that keeps its connection checked out. Each
-/// attempt therefore gets its own one-connection pool: the caller's pool
-/// never waits on a stalled socket, and a handshake that stalls during
-/// LISTEN pins only the pool of that failed attempt, never the next one.
+/// UNLISTEN with no deadline on the runtime that drops it, and that task
+/// keeps the socket open until the server answers. Each attempt therefore
+/// runs on its own thread and current-thread runtime, and that runtime is
+/// dropped when the attempt ends: dropping it cancels every task it spawned,
+/// the stuck UNLISTEN included, and closes its socket. So a failed or stopped
+/// attempt never leaves a connection behind, and the caller's pool is never
+/// used.
 struct Attempts {
     options: PgConnectOptions,
-    /// The pool of the running attempt, for stop() to close.
-    current: Mutex<Option<PgPool>>,
+    delivery: Delivery,
+    /// Fires once the running attempt's runtime and sockets are gone.
+    current: Mutex<Option<oneshot::Receiver<()>>>,
     stopped: AtomicBool,
 }
 
+/// What the main loop holds of a running attempt.
+struct Attempt {
+    notes: mpsc::Receiver<Note>,
+    /// Dropped to end the attempt.
+    _stop: oneshot::Sender<()>,
+}
+
+/// One notification payload. In ordered delivery the attempt reads the next
+/// one only after `done` fires, so a slow callback holds the rest in the
+/// socket, as before.
+struct Note {
+    payload: String,
+    done: Option<oneshot::Sender<()>>,
+}
+
 impl Attempts {
-    /// A fresh pool for the next attempt, or `None` once stop() ran.
-    fn next(&self) -> Option<PgPool> {
+    /// Start the next attempt, or `None` once stop() ran.
+    fn next(&self) -> Option<std::io::Result<Attempt>> {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(HANDSHAKE_TIMEOUT)
-            .max_lifetime(None)
-            .idle_timeout(None)
-            .connect_lazy_with(self.options.clone());
-        *current = Some(pool.clone());
-        Some(pool)
+        let (notes_tx, notes) = mpsc::channel(1);
+        let (stop_tx, stop) = oneshot::channel();
+        let (gone_tx, gone) = oneshot::channel();
+        let options = self.options.clone();
+        let delivery = self.delivery;
+        let spawned = std::thread::Builder::new()
+            .name("ta-notify-listen".into())
+            .spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(attempt(options, delivery, notes_tx, stop));
+                    // Cancels sqlx's detached UNLISTEN and closes its socket.
+                    drop(runtime);
+                }
+                let _ = gone_tx.send(());
+            });
+        Some(spawned.map(|_| {
+            *current = Some(gone);
+            Attempt {
+                notes,
+                _stop: stop_tx,
+            }
+        }))
     }
 
-    /// Mark the listener stopped and hand over the running attempt's pool.
-    fn stop(&self) -> Option<PgPool> {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Mark the listener stopped and hand over the running attempt's signal.
+    fn stop(&self) -> Option<oneshot::Receiver<()>> {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         self.stopped.store(true, Ordering::Release);
         current.take()
@@ -343,23 +388,16 @@ impl RealtimeListener {
 
     /// Cancel the receive loop, even during connect, retry or a stalled socket
     /// read, then close the listener's connection. Both steps share one 5 s
-    /// deadline; a connection that does not close in time is abandoned.
-    ///
-    /// Known limit: dropping a PgListener always sends UNLISTEN on a detached
-    /// sqlx task, and sqlx gives no way to force that socket closed. A server
-    /// that stalls after LISTEN keeps one socket and this listener's private
-    /// pool alive until it answers or the OS breaks the connection. It never
-    /// holds a connection of the caller's pool.
+    /// deadline. A connection whose UNLISTEN and close take longer than 2 s
+    /// is dropped, so its socket closes. It never holds a connection of the
+    /// caller's pool.
     pub async fn stop(&mut self) {
-        let pool = self.attempts.take().and_then(|attempts| attempts.stop());
+        let gone = self.attempts.take().and_then(|attempts| attempts.stop());
         let _ = timeout(TEARDOWN_TIMEOUT, async {
-            if let Some(pool) = &pool {
-                // Marks the pool closed at once, which also wakes the receive loop.
-                let close = pool.close();
-                self.task.shutdown().await;
-                close.await;
-            } else {
-                self.task.shutdown().await;
+            // Ending the loop drops the attempt's stop handle.
+            self.task.shutdown().await;
+            if let Some(gone) = gone {
+                let _ = gone.await;
             }
         })
         .await;
@@ -373,27 +411,64 @@ async fn listen_loop(
     delivery: Delivery,
 ) {
     let mut tasks = JoinSet::new();
-    while let Some(pool) = attempts.next() {
-        let _ = receive(&pool, &callback, &dropped, &mut tasks, delivery).await;
-        if pool.is_closed() {
+    while let Some(started) = attempts.next() {
+        match started {
+            Ok(mut attempt) => {
+                while let Some(Note { payload, done }) = attempt.notes.recv().await {
+                    match delivery {
+                        Delivery::Concurrent => dispatch(&payload, &callback, &dropped, &mut tasks),
+                        Delivery::Ordered => deliver_inline(&payload, &callback).await,
+                    }
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+            }
+            Err(_) => log::warn!("PostgreSQL listener could not start a thread"),
+        }
+        if attempts.stopped() {
             break;
         }
-        // Give up this attempt's pool: a connection still stuck in its
-        // UNLISTEN closes when that ends, and the next attempt never waits on it.
-        drop(pool.close());
         log::warn!("PostgreSQL listener disconnected, retrying");
         sleep(RETRY_DELAY).await;
     }
 }
 
+/// One connection, from connect to failure or stop, on the attempt's own
+/// runtime. Every socket it opened closes when that runtime is dropped.
+async fn attempt(
+    options: PgConnectOptions,
+    delivery: Delivery,
+    notes: mpsc::Sender<Note>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(HANDSHAKE_TIMEOUT)
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .connect_lazy_with(options);
+    let mut listener = None;
+    let stopped = tokio::select! {
+        biased;
+        _ = &mut stop => true,
+        _ = receive(&pool, &mut listener, delivery, &notes) => false,
+    };
+    // A stopped, subscribed listener says UNLISTEN and closes cleanly if the
+    // server answers in time. Otherwise the runtime's drop closes the socket.
+    if stopped && let Some(listener) = listener {
+        drop(listener);
+        let _ = timeout(CLOSE_GRACE, pool.close()).await;
+    }
+}
+
 async fn receive(
     pool: &PgPool,
-    callback: &Callback,
-    dropped: &AtomicU64,
-    tasks: &mut JoinSet<()>,
+    slot: &mut Option<PgListener>,
     delivery: Delivery,
+    notes: &mpsc::Sender<Note>,
 ) -> Result<(), sqlx::Error> {
-    let mut listener = timeout(HANDSHAKE_TIMEOUT, async {
+    let listener = timeout(HANDSHAKE_TIMEOUT, async {
         let mut listener = PgListener::connect_with(pool).await?;
         listener.eager_reconnect(false);
         listener.listen(CHANNEL).await?;
@@ -401,13 +476,29 @@ async fn receive(
     })
     .await
     .map_err(|_| sqlx::Error::PoolTimedOut)??;
+    let listener = slot.insert(listener);
     while let Some(message) = listener.try_recv().await? {
         if message.channel() != CHANNEL {
             continue;
         }
-        match delivery {
-            Delivery::Concurrent => dispatch(message.payload(), callback, dropped, tasks),
-            Delivery::Ordered => deliver_inline(message.payload(), callback).await,
+        let (done, finished) = match delivery {
+            Delivery::Concurrent => (None, None),
+            Delivery::Ordered => {
+                let (done, finished) = oneshot::channel();
+                (Some(done), Some(finished))
+            }
+        };
+        let note = Note {
+            payload: message.payload().to_owned(),
+            done,
+        };
+        if notes.send(note).await.is_err() {
+            return Ok(());
+        }
+        if let Some(finished) = finished
+            && finished.await.is_err()
+        {
+            return Ok(());
         }
     }
     Ok(())
