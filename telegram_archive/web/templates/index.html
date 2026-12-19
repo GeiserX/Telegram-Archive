@@ -18523,7 +18523,8 @@
                     const currentName = getCurrentSenderName(msg)
                     if (currentName) return currentName
                     if (msg.sender_id) return `User ${msg.sender_id}`
-                    return 'Deleted Account'
+                    if (msg.sender_account_deleted_at) return 'Deleted Account'
+                    return t('Unknown')
                 }
 
                 const getCurrentSenderName = (msg) => {

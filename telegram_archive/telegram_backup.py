@@ -4449,6 +4449,29 @@ class TelegramBackup:
         if sender:
             await self._save_sender(sender)
 
+        # Fall back to the marked peer ID from message.from_id (e.g. channel admin
+        # replies sent as the channel where Telethon leaves message.sender = None)
+        # and reuse any locally stored chat/user display name without extra API calls.
+        sender_id = message.sender_id
+        if sender_id is None and getattr(message, "from_id", None) is not None:
+            try:
+                sender_id = get_peer_id(message.from_id)
+            except TypeError:
+                sender_id = None
+
+        sender_name = sender_display_name(sender)
+        if sender_name is None and sender_id is not None:
+            try:
+                cached_chat = await self.db.get_chat_by_id(sender_id)
+            except Exception:
+                cached_chat = None
+            if cached_chat and cached_chat.get("title"):
+                sender_name = cached_chat["title"]
+        if sender_name is None:
+            post_author = getattr(message, "post_author", None)
+            if isinstance(post_author, str) and post_author.strip():
+                sender_name = post_author.strip()
+
         # Extract message data
         # v6.0.0: media_type, media_id, media_path removed - media stored in separate table
         # v6.2.0: reply_to_top_id added for forum topic threading
@@ -4457,8 +4480,8 @@ class TelegramBackup:
         message_data = {
             "id": message.id,
             "chat_id": chat_id,
-            "sender_id": message.sender_id,
-            "sender_name": sender_display_name(sender),
+            "sender_id": sender_id,
+            "sender_name": sender_name,
             "date": message.date,
             "text": message_plain_text(message),
             "reply_to_msg_id": message.reply_to_msg_id,
