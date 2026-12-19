@@ -606,42 +606,55 @@ impl Pass<'_> {
             match result {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
                 Err(Error::Size) => continue,
-                Err(Error::RefreshFile) if attempt < tries => {
+                Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
                     // side or finds no message keeps the current reference,
                     // and the file is tried again within the same attempts,
                     // as 9.x does (telegram_backup.py:4913-4918, :5004-5019).
-                    let Ok(reply) = tokio::time::timeout(
-                        self.refresh.timeout,
-                        source.lookup(row.chat, &[row.message]),
-                    )
-                    .await
-                    else {
-                        continue;
+                    let refreshed = 'refresh: {
+                        let Ok(reply) = tokio::time::timeout(
+                            self.refresh.timeout,
+                            source.lookup(row.chat, &[row.message]),
+                        )
+                        .await
+                        else {
+                            break 'refresh None;
+                        };
+                        let mut reply = match reply {
+                            Ok(reply) => reply,
+                            Err(e) if ta_capture::refresh_failure_passes(&e) => {
+                                break 'refresh None;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let Some(m) = reply.remove(&row.message).flatten() else {
+                            break 'refresh None;
+                        };
+                        let next = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
+                        if m.id != row.message
+                            || next.file.id != live.file.id
+                            || next.file.kind != live.file.kind
+                            || next.size != live.size
+                            || next.reason.is_some()
+                        {
+                            return Err(Error::RefreshFile);
+                        }
+                        Some(next)
                     };
-                    let mut reply = match reply {
-                        Ok(reply) => reply,
-                        Err(e) if ta_capture::refresh_failure_passes(&e) => continue,
-                        Err(e) => return Err(e),
-                    };
-                    let Some(m) = reply.remove(&row.message).flatten() else {
-                        continue;
-                    };
-                    fresh = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
-                    if m.id != row.message
-                        || fresh.file.id != live.file.id
-                        || fresh.file.kind != live.file.kind
-                        || fresh.size != live.size
-                        || fresh.reason.is_some()
-                    {
-                        return Err(Error::RefreshFile);
+                    if let Some(next) = refreshed {
+                        fresh = next;
+                        request = &fresh.file.download;
                     }
-                    request = &fresh.file.download;
+                    // 9.x waits after a location error, never after an
+                    // expired reference (telegram_backup.py:5064-5065).
+                    if error.is_media_location() {
+                        tokio::time::sleep(self.refresh.location_wait(attempt - 1)).await;
+                    }
                 }
                 // Exhausted retries are a transfer failure, as in 9.x, also
                 // when no refresh found the message. A changed attachment
                 // above is not.
-                Err(Error::RefreshFile) => return Err(Error::Size),
+                Err(error) if ta_capture::refreshable(&error) => return Err(Error::Size),
                 Err(err) => return Err(err),
                 Ok(_) => return Err(Error::Size),
             }

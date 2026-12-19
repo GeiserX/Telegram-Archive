@@ -33,7 +33,7 @@ use ta_db::Database;
 use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 use transport::Source;
-pub use transport::{RefreshPolicy, passing as refresh_failure_passes};
+pub use transport::{RefreshPolicy, passing as refresh_failure_passes, refreshable};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
