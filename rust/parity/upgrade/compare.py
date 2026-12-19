@@ -43,7 +43,7 @@ import sys
 import tempfile
 from collections import Counter
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -67,6 +67,16 @@ TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?")
 SAMPLES = 5
 CLIP = 300
 PUBLISHED_9 = "published-9-start"
+# v10's migrate publishes the database identity in BACKUP_PATH under this name
+# (rust/crates/ta-db/src/identity.rs, MARKER). 9.x never writes it, so only the
+# Rust copy holds it. The name is matched, never the contents: those belong to
+# ta_db::identity and change with it.
+V10_MARKER = ".telegram-archive-database.json"
+# Columns v10 adds to a 9.14.2 table. 9.x has no value to compare with, so every
+# Rust value must be an opaque 22-character reference, unique in its table.
+# chat_folders.ref: the account-qualified folder reference of issue #719 (#882),
+# filled by v10's migrate (rust/crates/ta-db/src/migrate.rs).
+V10_COLUMNS = (("chat_folders", "ref"),)
 # Lines the 9.14.2 entrypoint prints once it has reached the archive. Without
 # one of them the image never ran against the copy, and an unchanged archive
 # proves nothing.
@@ -761,6 +771,64 @@ def diff(left: Dump, right: Dump, names: tuple[str, str]) -> tuple[list[dict], l
     return findings, notes
 
 
+def expect_v10_marker(found: tuple[list[dict], list[dict]]) -> tuple[list[dict], list[dict]]:
+    """Python against Rust: the identity record Rust alone added at the backup root is a note.
+
+    The record counts only as a regular file at the root, absent on the Python side.
+    Any other extra file, or the record anywhere else or as another kind, stays a finding.
+    """
+    findings, notes = [], list(found[1])
+    for item in found[0]:
+        rust = item.get("rust")
+        if (
+            item["kind"] == "file"
+            and item["path"] == V10_MARKER
+            and item.get("python") is None
+            and isinstance(rust, list)
+            and rust[:1] == ["file"]
+        ):
+            notes.append({"kind": "note", "note": "v10-identity-record", "path": V10_MARKER})
+        else:
+            findings.append(item)
+    return findings, notes
+
+
+def expect_v10_columns(python: Dump, rust: Dump) -> tuple[Dump, list[dict], list[dict]]:
+    """(Rust dump without the v10 columns Python lacks, findings for their values, notes).
+
+    A finding counts NULL, malformed and repeated values; it never carries a value.
+    """
+    findings, notes = [], []
+    tables, rows = dict(rust.tables), dict(rust.rows)
+    for table, column in V10_COLUMNS:
+        if column not in tables.get(table, ()) or column in python.tables.get(table, ()):
+            continue
+        tables[table] = [name for name in tables[table] if name != column]
+        kept, seen, bad = Counter(), Counter(), Counter()
+        for encoded, count in rust.rows[table].items():
+            record = json.loads(encoded)
+            cell = record.pop(column)
+            if cell is None:
+                bad["null"] += count
+            elif cell[0] != "text" or not REF.fullmatch(cell[1]):
+                bad["malformed"] += count
+            else:
+                seen[cell[1]] += count
+            kept[json.dumps(record, sort_keys=True, ensure_ascii=False)] += count
+        bad["repeated"] = sum(count for count in seen.values() if count > 1)
+        rows[table] = kept
+        if +bad:
+            findings.append({"kind": "v10-column", "table": table, "column": column, **+bad})
+        notes.append({"kind": "note", "note": "v10-column", "table": table, "column": column})
+    return replace(rust, tables=tables, rows=rows), findings, notes
+
+
+def expect_v10_schema(found: list[dict], notes: list[dict]) -> list[dict]:
+    """Schema findings without the v10 columns ``expect_v10_columns`` accepted."""
+    accepted = {f"column-only-in-alembic:{n['table']}.{n['column']}" for n in notes if n.get("note") == "v10-column"}
+    return [item for item in found if item.get("key") not in accepted]
+
+
 def own_checks(result: Dump, side: str) -> list[dict]:
     """Findings that hold for a single archive regardless of the other side."""
     findings = []
@@ -1358,9 +1426,12 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
         python = dump(copies["python"], prefixes, (windows["python"],), original=before["python"])
         rust = dump(copies["rust"], prefixes, (windows["rust"],), original=before["rust"])
         compared = section("python-vs-rust")
-        compared.add(diff(python, rust, ("python", "rust")))
+        rust_view, column_findings, column_notes = expect_v10_columns(python, rust)
+        compared.add(expect_v10_marker(diff(python, rust_view, ("python", "rust"))))
+        compared.findings += column_findings
+        compared.notes += column_notes
         compared.findings += own_checks(python, "python") + own_checks(rust, "rust")
-        compared.findings += schema_diff(args.repo, copies["python"], copies["rust"])
+        compared.findings += expect_v10_schema(schema_diff(args.repo, copies["python"], copies["rust"]), column_notes)
         files = section("media-unchanged")
         source_files = {f"media/{name}": entry for name, entry in source_media.items()}
         if media is not None and media.exists():

@@ -207,6 +207,118 @@ def test_ref_bound_to_another_chat_is_reported(tmp_path):
     assert data.checks["chat_ref_errors"] and compare.own_checks(data, "right")
 
 
+def python_vs_rust(python: compare.Target, rust: compare.Target):
+    raw = compare.diff(compare.dump(python, PREFIXES), compare.dump(rust, PREFIXES), ("python", "rust"))
+    return raw, compare.expect_v10_marker(raw)
+
+
+def test_v10_identity_record_on_the_rust_side_is_expected(tmp_path):
+    python = archive(tmp_path, "python", "a" * 22)
+    rust = archive(tmp_path, "rust", "b" * 22)
+    (rust.backups / compare.V10_MARKER).write_text('{"synthetic": true}\n')
+    raw, (findings, notes) = python_vs_rust(python, rust)
+    # The plain diff sees the record; only the Python-against-Rust expectation accepts it.
+    assert [(f["kind"], f["path"]) for f in raw[0]] == [("file", compare.V10_MARKER)]
+    assert findings == []
+    assert {"kind": "note", "note": "v10-identity-record", "path": compare.V10_MARKER} in notes
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        "stray",  # any other new file at the backup root
+        "stray-and-marker",  # the record does not hide a second extra file
+        "python-side",  # 9.x never writes the record
+        "directory",  # the record is a file
+        "nested",  # the record lives at the backup root only
+    ],
+)
+def test_other_extra_files_still_fail(tmp_path, plant):
+    python = archive(tmp_path, "python", "a" * 22)
+    rust = archive(tmp_path, "rust", "b" * 22)
+    expected = {
+        "stray": ".telegram-archive-extra.json",
+        "stray-and-marker": ".telegram-archive-extra.json",
+        "python-side": compare.V10_MARKER,
+        "directory": compare.V10_MARKER,
+        "nested": f"media/{compare.V10_MARKER}",
+    }[plant]
+    if plant == "stray-and-marker":
+        (rust.backups / compare.V10_MARKER).write_text("{}\n")
+    if plant == "python-side":
+        (python.backups / compare.V10_MARKER).write_text("{}\n")
+    elif plant == "directory":
+        (rust.backups / compare.V10_MARKER).mkdir()
+    else:
+        (rust.backups / expected).write_text("{}\n")
+    _, (findings, _) = python_vs_rust(python, rust)
+    assert [(f["kind"], f["path"]) for f in findings] == [("file", expected)], findings
+
+
+FOLDER_REFS = ("F" * 21 + "1", "F" * 21 + "2")
+
+
+def folder_archive(tmp_path, name, refs, *, column="ref"):
+    """Two folders; with refs, the v10 column holds them."""
+    extra = (
+        f"CREATE TABLE chat_folders (account_id INTEGER, id INTEGER, title TEXT{f', {column} TEXT' if refs else ''});"
+    )
+    target = archive(tmp_path, name, "a" * 22 if name == "python" else "b" * 22, extra=extra)
+    with closing(sqlite3.connect(target.sqlite_file)) as conn:
+        for number in (1, 2):
+            values = (1, number, f"Folder {number}") + ((refs[number - 1],) if refs else ())
+            conn.execute(f"INSERT INTO chat_folders VALUES ({', '.join('?' * len(values))})", values)
+        conn.commit()
+    return target
+
+
+def v10_python_vs_rust(python, rust):
+    left, right = compare.dump(python, PREFIXES), compare.dump(rust, PREFIXES)
+    view, findings, notes = compare.expect_v10_columns(left, right)
+    found, _ = compare.diff(left, view, ("python", "rust"))
+    return found + findings, notes
+
+
+@pytest.mark.parametrize(
+    ("refs", "problem"),
+    [
+        (FOLDER_REFS, None),  # #882: v10 adds chat_folders.ref, one opaque ref per folder
+        ((None, FOLDER_REFS[1]), {"null": 1}),  # a folder migrate left without a ref
+        (("short", FOLDER_REFS[1]), {"malformed": 1}),
+        ((FOLDER_REFS[0], FOLDER_REFS[0]), {"repeated": 2}),
+    ],
+)
+def test_v10_folder_ref_column_is_expected_on_the_rust_side(tmp_path, refs, problem):
+    python = folder_archive(tmp_path, "python", None)
+    rust = folder_archive(tmp_path, "rust", refs)
+    raw, _ = compare.diff(compare.dump(python, PREFIXES), compare.dump(rust, PREFIXES), ("python", "rust"))
+    assert [(f["kind"], f["only_rust"]) for f in raw] == [("columns", ["ref"])]  # the plain diff sees it
+    findings, notes = v10_python_vs_rust(python, rust)
+    expected = [] if problem is None else [{"kind": "v10-column", "table": "chat_folders", "column": "ref", **problem}]
+    assert findings == expected
+    assert "F" * 21 not in json.dumps(findings)
+    assert [n["note"] for n in notes] == ["v10-column"]
+    schema = [{"kind": "schema", "key": "column-only-in-alembic:chat_folders.ref"}]
+    other = [{"kind": "schema", "key": "column-only-in-alembic:chat_folders.label"}]
+    assert compare.expect_v10_schema(schema + other, notes) == other
+
+
+def test_other_new_columns_and_shared_refs_still_fail(tmp_path):
+    # A column v10 does not list stays a finding.
+    findings, notes = v10_python_vs_rust(
+        folder_archive(tmp_path / "a", "python", None),
+        folder_archive(tmp_path / "a", "rust", FOLDER_REFS, column="label"),
+    )
+    assert [f["kind"] for f in findings] == ["columns"] and notes == []
+    # When Python has the column too, its values are compared as usual.
+    findings, notes = v10_python_vs_rust(
+        folder_archive(tmp_path / "b", "python", FOLDER_REFS),
+        folder_archive(tmp_path / "b", "rust", FOLDER_REFS[::-1]),
+    )
+    assert [f["kind"] for f in findings] == ["rows"] and notes == []
+    assert compare.expect_v10_schema([{"kind": "schema", "key": "column-only-in-alembic:chat_folders.ref"}], notes)
+
+
 def test_seed_uses_the_live_columns(tmp_path):
     with closing(sqlite3.connect(tmp_path / "s.db")) as conn:
         conn.executescript(
@@ -295,6 +407,10 @@ with sqlite3.connect(db) as conn:
         conn.execute("UPDATE viewer_accounts SET allowed_chat_refs='[]' WHERE username='reader'")
     if plant == "not-idempotent" and repeat:
         conn.execute("INSERT INTO metadata (key, value) VALUES ('second', 'run')")
+if plant in ("v10-marker", "stray-file"):
+    # v10 writes its identity record beside the database; any other new file must still fail.
+    name = ".telegram-archive-database.json" if plant == "v10-marker" else ".telegram-archive-extra.json"
+    open(os.path.join(os.environ["BACKUP_PATH"], name), "w").write('{{"synthetic": true}}\\n')
 if plant == "media":
     path = os.path.join(media, "1001", "photo_1.jpg")
     data = bytearray(open(path, "rb").read())
@@ -319,6 +435,8 @@ def project_ready():
     ("plant", "section", "kind"),
     [
         (None, None, None),  # positive control: identical engines agree
+        ("v10-marker", None, None),  # the v10 identity record is expected on the Rust side
+        ("stray-file", "python-vs-rust", "file"),
         ("share-link", "python-vs-rust", "rows"),
         ("acl", "python-vs-rust", "rows"),
         ("media", "media-unchanged", "file"),
@@ -351,9 +469,11 @@ def test_end_to_end_sqlite(tmp_path, monkeypatch, plant, section, kind):
     result = json.loads(report.read_text())
     assert "error" not in result, result.get("error")
     sections = result["backends"]["sqlite"]["sections"]
-    if plant is None:
+    if section is None:
         assert code == 0, {name: part["findings"] for name, part in sections.items()}
         assert result["backends"]["sqlite"]["orm"]["rust"]["rows"]["viewer_tokens"] == 4
+        marked = [n for n in sections["python-vs-rust"]["notes"] if n.get("note") == "v10-identity-record"]
+        assert bool(marked) == (plant == "v10-marker"), sections["python-vs-rust"]["notes"]
         return
     assert code == 1
     assert kind in {f["kind"] for f in sections[section]["findings"]}, sections[section]
