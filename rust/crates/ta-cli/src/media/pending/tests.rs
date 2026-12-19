@@ -773,7 +773,7 @@ impl Transfer for Unrefreshed {
 // last failure records the file as not downloaded and spends an attempt.
 #[tokio::test]
 async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
-    let cases: [(&str, Refresh); 5] = [
+    let cases: [(&str, Refresh); 4] = [
         ("missing", Refresh::Missing),
         ("deleted", Refresh::Deleted),
         (
@@ -785,13 +785,6 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
             }),
         ),
         ("disconnected", Refresh::Fails(|| Error::Disconnected)),
-        (
-            "flood",
-            Refresh::Fails(|| Error::Flood {
-                seconds: 4000,
-                premium: false,
-            }),
-        ),
     ];
     for (name, refresh) in cases {
         let (dir, db) = fixture().await;
@@ -814,6 +807,33 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "{name}");
     }
+}
+
+// A FloodWait is an account-level stop on every other path (`stop`). A
+// refresh that meets one stops the pass too, before another save, and the
+// file keeps its attempts.
+#[tokio::test]
+async fn a_flood_during_a_refresh_stops_the_retry_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let source = Unrefreshed {
+        refresh: Refresh::Fails(|| Error::Flood {
+            seconds: 4000,
+            premium: false,
+        }),
+        saves: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    };
+    assert!(p.drain(&source, 1).await.is_err());
+    let seen = (
+        source.saves.load(Ordering::Relaxed),
+        source.lookups.load(Ordering::Relaxed),
+    );
+    assert_eq!(seen, (1, 2));
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!(work[0].attempts, 0);
 }
 
 // Any other refresh failure still ends the transfer at once.
@@ -933,6 +953,87 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
         let second = check_media(&db, root, options(false)).await.unwrap();
         assert_eq!((second.exit_code(false), second.present), (0, 1));
     }
+}
+
+// A retained version of another attachment names the same short file, as a
+// complete file. The repair leaves its bytes alone and publishes the new
+// download under the live name.
+#[tokio::test]
+async fn repair_keeps_a_short_file_that_another_attachment_records_as_complete() {
+    use std::fs;
+    use ta_media_db::{CheckOptions, check_media};
+
+    struct Movie(Vec<u8>);
+    impl Source for Movie {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            Ok([(1, Some(document(41, self.0.len() as i64)))].into())
+        }
+    }
+    impl Transfer for Movie {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            fs::write(path, &self.0)?;
+            Ok(FileOutcome::Saved {
+                bytes: self.0.len() as u64,
+            })
+        }
+    }
+
+    // A cut MP4: its first box is whole, and the moov box is missing.
+    let mut cut = vec![0; 128 * 1024];
+    cut[..4].copy_from_slice(&131072_u32.to_be_bytes());
+    cut[4..8].copy_from_slice(b"ftyp");
+    let mut full = cut.clone();
+    full.extend_from_slice(b"\0\0\0\x08moov");
+    let movie = Movie(full);
+    let (dir, db) = fixture().await;
+    let cfg = config(&dir);
+    let root = &cfg.media_path;
+    let old = root.join("7/41_old.mp4");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(&old, &cut).unwrap();
+    sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
+    let hash = hex::encode(Sha256::digest(&cut));
+    execute!(
+        &db,
+        "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
+         file_size=$1,content_hash=$2",
+        cut.len() as i64,
+        &hash
+    )
+    .unwrap();
+    execute!(
+        &db,
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
+         file_path,file_name,file_size,content_hash,downloaded,date,captured_at)
+         VALUES(1,7,1,'kept','document','99','7/41_old.mp4','41_old.mp4',$1,$2,1,
+         CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        cut.len() as i64,
+        &hash
+    )
+    .unwrap();
+    let options = CheckOptions {
+        repair: true,
+        chat_id: None,
+    };
+    let checked = check_media(&db, root, options).await.unwrap();
+    assert_eq!((checked.truncated, checked.refetch), (1, 1));
+    let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(fs::read(&old).unwrap(), cut);
+    let (downloaded, path): (i32, String) = rows!(
+        &db,
+        fetch_one,
+        "SELECT downloaded,file_path FROM media WHERE id='v'"
+    )
+    .unwrap();
+    assert_eq!(downloaded, 1);
+    assert_ne!(path, "7/41_old.mp4");
+    assert_eq!(fs::read(root.join(&path)).unwrap(), movie.0);
 }
 
 #[tokio::test]
