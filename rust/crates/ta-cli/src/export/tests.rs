@@ -89,6 +89,181 @@ fn read_zip(zip: &Path, entry: &str) -> Vec<u8> {
     panic!("{entry}")
 }
 
+async fn assert_changed_since_flat_paging(url: &str, f: &mut Fixture, root: &Path) {
+    use super::source::Source;
+    use jiff::civil::date;
+    use ta_export::{
+        ChatQuery, ChatSource,
+        backup::{BackupQuery, BackupSource},
+    };
+
+    let db = Database::connect(url).await.unwrap();
+
+    // 1. Recovery backup export: 261 qualifying rows span 3 pages (128 + 128 + 5).
+    let mut source = Source::begin(&db).await.unwrap();
+    let (backup_rows, backup_queries) = tokio::task::spawn_blocking(move || {
+        let rows = BackupSource::messages(
+            &mut source,
+            BackupQuery {
+                chat_id: None,
+                start: None,
+                end: None,
+                changed_since: Some(date(2025, 2, 2).at(0, 0, 0, 0)),
+            },
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let queries = source.recorded_sql();
+        (rows, queries)
+    })
+    .await
+    .unwrap();
+    assert_eq!(backup_rows.len(), 261);
+    assert!(
+        backup_queries.iter().all(|sql| !sql.contains("OFFSET")),
+        "export paging must not use OFFSET"
+    );
+    assert_eq!(
+        backup_queries
+            .iter()
+            .filter(|sql| sql.contains("captured_at>="))
+            .count(),
+        1,
+        "change-key subqueries must run once per snapshot, not once per page"
+    );
+    let backup_parent_pages: Vec<_> = backup_queries
+        .iter()
+        .filter(|sql| sql.contains("FROM messages m") && !sql.contains("captured_at>="))
+        .collect();
+    assert_eq!(backup_parent_pages.len(), 3);
+    for sql in backup_parent_pages {
+        assert!(
+            sql.contains("(m.account_id,m.chat_id,m.id) IN (VALUES "),
+            "per-page parent query must look up bounded keys: {sql}"
+        );
+    }
+
+    // 2. Chat export: 259 qualifying rows span 3 pages (128 + 128 + 3), skipping id=2.
+    let mut source = Source::begin(&db).await.unwrap();
+    let (chat_rows, chat_queries) = tokio::task::spawn_blocking(move || {
+        let rows = ChatSource::messages(
+            &mut source,
+            ChatQuery {
+                account_id: 2,
+                chat_id: -7,
+                from: None,
+                to: None,
+                changed_since: Some(date(2025, 2, 2).at(0, 0, 0, 0)),
+            },
+            false,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let queries = source.recorded_sql();
+        (rows, queries)
+    })
+    .await
+    .unwrap();
+    let chat_ids: Vec<_> = chat_rows
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    let mut expected_ids = vec![1];
+    expected_ids.extend(3..=260);
+    assert_eq!(chat_ids, expected_ids);
+    assert!(chat_queries.iter().all(|sql| !sql.contains("OFFSET")));
+    assert_eq!(
+        chat_queries
+            .iter()
+            .filter(|sql| sql.contains("captured_at>="))
+            .count(),
+        1
+    );
+    let chat_parent_pages: Vec<_> = chat_queries
+        .iter()
+        .filter(|sql| sql.contains("FROM messages m") && !sql.contains("captured_at>="))
+        .collect();
+    assert_eq!(chat_parent_pages.len(), 3);
+    for sql in chat_parent_pages {
+        assert!(sql.contains("(m.account_id,m.chat_id,m.id) IN (VALUES "));
+    }
+
+    // 3. Empty change set runs only the key query and zero page/child queries.
+    let mut source = Source::begin(&db).await.unwrap();
+    let (empty_len, empty_queries) = tokio::task::spawn_blocking(move || {
+        let len = ChatSource::messages(
+            &mut source,
+            ChatQuery {
+                account_id: 2,
+                chat_id: -7,
+                from: None,
+                to: None,
+                changed_since: Some(date(2099, 1, 1).at(0, 0, 0, 0)),
+            },
+            false,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .len();
+        (len, source.recorded_sql())
+    })
+    .await
+    .unwrap();
+    assert_eq!(empty_len, 0);
+    assert_eq!(empty_queries.len(), 1);
+    db.close().await;
+
+    // 4. Full export equality across multiple pages when every row qualifies.
+    let full_backup = root.join("nested/full-backup.json");
+    let changed_backup = root.join("nested/changed-backup.json");
+    f.run(&["export", "-o", full_backup.to_str().unwrap()], 0)
+        .await;
+    f.run(
+        &[
+            "export",
+            "-o",
+            changed_backup.to_str().unwrap(),
+            "--changed-since",
+            "2025-01-01",
+        ],
+        0,
+    )
+    .await;
+    let full_json: Value = serde_json::from_slice(&fs::read(&full_backup).unwrap()).unwrap();
+    let changed_json: Value = serde_json::from_slice(&fs::read(&changed_backup).unwrap()).unwrap();
+    assert_eq!(changed_json["statistics"], full_json["statistics"]);
+    assert_eq!(changed_json["chats"], full_json["chats"]);
+    assert_eq!(changed_json["messages"], full_json["messages"]);
+
+    let (full_chat, _) = f
+        .run(
+            &["export-chat", "--chat=-7", "--account", "2", "-o", "-"],
+            0,
+        )
+        .await;
+    let (changed_chat, _) = f
+        .run(
+            &[
+                "export-chat",
+                "--chat=-7",
+                "--account",
+                "2",
+                "--changed-since",
+                "2025-01-01",
+                "-o",
+                "-",
+            ],
+            0,
+        )
+        .await;
+    let full_messages = full_chat.split_once("\n  \"messages\": ").unwrap().1;
+    let changed_messages = changed_chat.split_once("\n  \"messages\": ").unwrap().1;
+    assert_eq!(changed_messages, full_messages);
+}
+
 async fn exercise(root: &Path, url: &str) {
     let db = Database::connect(url).await.unwrap();
     db.migrate().await.unwrap();
@@ -392,6 +567,7 @@ async fn exercise(root: &Path, url: &str) {
     .await;
     let html = String::from_utf8(read_zip(&zip, "messages.html")).unwrap();
     assert!(html.contains("Larger than the 1 MB limit") && !html.contains("video_files/"));
+    assert_changed_since_flat_paging(url, &mut f, root).await;
 }
 
 #[tokio::test]
