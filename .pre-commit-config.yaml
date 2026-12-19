@@ -10,6 +10,8 @@ repos:
       - id: check-yaml
       - id: check-toml
       - id: end-of-file-fixer
+        # The viewer OpenAPI document must stay byte-identical for viewer parity.
+        exclude: ^rust/crates/ta-viewer/api/openapi\.json$
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
       - id: check-merge-conflict
