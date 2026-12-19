@@ -622,9 +622,8 @@ class Viewers:
                             stage, side, viewer, copies[side], home, plan, fixture, secret
                         )
                     except Exception as error:  # a viewer that cannot serve the archive is the finding
-                        finding(
-                            "viewer-failed", side=side, viewer=viewer, detail=clip(f"{type(error).__name__}: {error}")
-                        )
+                        # The type only: an error's text can carry a response body or message text.
+                        finding("viewer-failed", side=side, viewer=viewer, detail=type(error).__name__)
                         continue
                     if dropped:
                         notes.append(
