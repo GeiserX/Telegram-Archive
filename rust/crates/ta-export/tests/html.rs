@@ -296,13 +296,17 @@ fn names_and_containment() {
     }
     fs::create_dir_all(root.join("5")).unwrap();
     fs::write(root.join("5/old"), "data").unwrap();
-    // The shared old folder `5` serves only a file a row of the chat names.
+    fs::write(root.join("5/unnamed"), "user chat 5").unwrap();
+    // The shared old folder `5` serves only the row's own file, when a row of
+    // the chat names it in the current folder (migration 013 rewrote it there).
     for (path, chat) in [("-5/old", -5), ("-1000000000005/old", -1_000_000_000_005)] {
         assert!(media_source(path, &root, chat, |_| false).is_none());
         assert_eq!(
-            media_source(path, &root, chat, |relative| relative == "5/old").unwrap(),
+            media_source(path, &root, chat, |relative| relative == path).unwrap(),
             root.join("5/old").canonicalize().unwrap()
         );
+        let unnamed = path.replace("old", "unnamed");
+        assert!(media_source(&unnamed, &root, chat, |relative| relative == path).is_none());
     }
     assert!(media_source("-6/old", &root, -6, |_| true).is_none());
     assert!(media_source("-5/old", &root, -6, |_| true).is_none());
@@ -392,12 +396,13 @@ fn legacy_folder_fallback_stays_inside_the_exported_chat() {
         fs::write(root.join(folder).join(name), data).unwrap();
     }
     // The export is of chat -3 in account 1. Its old folder `3` is also user
-    // chat 3's folder: `3/1_doc.bin` is named by an earlier row of -3, while
-    // `3/2_doc.bin` is named only by user chat 3 and by -3 in another account.
+    // chat 3's folder. Migration 013 rewrote -3's row to `-3/1_doc.bin` and
+    // left the file in `3/`, while `-3/2_doc.bin` is named only by -3 in
+    // another account, and `3/2_doc.bin` only by user chat 3.
     let rows = [
-        (1, -3, "/old/media/3/1_doc.bin"),
+        (1, -3, "/old/media/-3/1_doc.bin"),
         (1, 3, "3/2_doc.bin"),
-        (2, -3, "3/2_doc.bin"),
+        (2, -3, "-3/2_doc.bin"),
     ];
     let (result, sink) = write(
         vec![

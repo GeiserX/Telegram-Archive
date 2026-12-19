@@ -594,60 +594,72 @@ async fn transcript_twins_stay_inside_the_served_chat() {
 }
 
 #[tokio::test]
-async fn the_old_group_folder_serves_only_files_the_group_names() {
-    // Group -19's old folder `19/` is also user chat 19's folder. Its photo row
-    // lost its file, and user chat 19 has a file with the same name there.
+async fn a_row_migration_013_moved_serves_its_file_from_the_old_folder() {
+    // Started before v4.0.5: group -19 and channel -(10^12 + 20) wrote their
+    // files under `19/` and `20/`. Migration 013 pointed their rows at `-19/`
+    // and `-1000000000020/` and moved no file. `19/` is also the folder of
+    // user chat 19.
     let db = sqlite(
         "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
-         VALUES (1,-19,'group','group',0),(1,19,'user','private',0);
+         VALUES (1,-19,'group','group',0),(1,-1000000000020,'broadcast','channel',0),
+         (1,-21,'third','group',0),(1,19,'user','private',0);
         INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
-         VALUES (1,-19,1,9,'2024-01-02 12:00:00','g',0,0),(1,19,1,19,'2024-01-02 12:00:00','u',0,0);
-        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
-         VALUES (1,-19,1,'g','photo','-19/1_x.jpg',1),(1,19,1,'u','photo','19/1_x.jpg',1);",
+         VALUES (1,-19,1,9,'2024-01-02 12:00:00','g',0,0),(1,-19,2,9,'2024-01-02 12:01:00','t',0,0),
+         (1,-1000000000020,100,9,'2024-01-02 12:00:00','c',0,0),
+         (1,-21,1,9,'2024-01-02 12:00:00','o',0,0),(1,19,1,19,'2024-01-02 12:00:00','u',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,downloaded)
+         VALUES (1,-19,1,'g','photo','-19/1_x.png','1_x.png',1),
+         (1,-19,2,'t','photo','-19/../19/2_user.png',NULL,1),
+         (1,-1000000000020,100,'c','photo','/old/media/-1000000000020/100_photo.png',NULL,1),
+         (1,-21,1,'o','photo','-19/1_x.png',NULL,1),
+         (1,19,1,'u','photo','19/2_user.png',NULL,1);",
     )
     .await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("media");
     fs::create_dir_all(root.join("19")).unwrap();
-    fs::write(root.join("19/1_x.jpg"), "user chat").unwrap();
+    fs::create_dir_all(root.join("20")).unwrap();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([11, 90, 123]));
+    img.save(root.join("19/1_x.png")).unwrap();
+    img.save(root.join("20/100_photo.png")).unwrap();
+    fs::write(root.join("19/2_user.png"), "user chat").unwrap();
     let router = router_with_options(
-        db.clone(),
+        db,
         Options {
             media_root: root.clone(),
             open_path: Some("true %PATH%".into()),
             ..Options::default()
         },
     );
-    let app = client(&router, "master", false, r#"["group"]"#);
-    request(&app, "/media/group/1_photo", &[], 404).await;
-    request(&app, "/media/thumb/200/group/1_photo", &[], 404).await;
-    assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 404);
-    // Group -19 of another account naming that file is no claim of this one.
-    run(
-        &db,
-        "INSERT INTO accounts (id,label) VALUES (2,'other');
-        INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
-         VALUES (2,-19,'other-group','group',0);
-        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
-         VALUES (2,-19,1,9,'2024-01-02 12:00:00','g',0,0);
-        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
-         VALUES (2,-19,1,'g','photo','19/1_x.jpg',1);
-        INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
-         VALUES (2,-19,1,'g','19/1_x.jpg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
-    )
-    .await;
-    request(&app, "/media/group/1_photo", &[], 404).await;
-    assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 404);
-    // A row of the group that names the old path, in any stored form, is the
-    // group's own claim on that file.
-    run(
-        &db,
-        "INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
-         VALUES (1,-19,1,'g','/old/media/19/1_x.jpg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
-    )
-    .await;
-    assert_eq!(get(&app, "/media/group/1_photo").await, "user chat");
+    let app = client(
+        &router,
+        "master",
+        false,
+        r#"["group","broadcast","third","user"]"#,
+    );
+    let photo = fs::read(root.join("19/1_x.png")).unwrap();
+    assert_eq!(get(&app, "/media/group/1_photo").await, photo);
+    let (headers, body) = request(&app, "/media/group/1_photo?download=1", &[], 200).await;
+    assert_eq!(body, photo);
+    assert_eq!(
+        headers["content-disposition"],
+        "attachment; filename=\"x.png\""
+    );
+    let (headers, _) = request(&app, "/media/thumb/200/group/1_photo", &[], 200).await;
+    assert_eq!(headers["content-type"], "image/webp");
     assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 200);
+    assert_eq!(get(&app, "/media/broadcast/100_photo").await, photo);
+    request(&app, "/media/thumb/320/broadcast/100_photo", &[], 200).await;
+    // A path that climbs out of `-19/` never reaches the old folder.
+    request(&app, "/media/group/2_photo", &[], 404).await;
+    request(&app, "/media/thumb/200/group/2_photo", &[], 404).await;
+    assert_eq!(post(&app, "/media/open-path/group/2_photo").await.0, 404);
+    // Another chat's row naming `-19/1_x.png` is no way into `19/`.
+    request(&app, "/media/third/1_photo", &[], 404).await;
+    request(&app, "/media/thumb/200/third/1_photo", &[], 404).await;
+    assert_eq!(post(&app, "/media/open-path/third/1_photo").await.0, 404);
+    // User chat 19 keeps its own folder.
+    assert_eq!(get(&app, "/media/user/1_photo").await, "user chat");
 }
 
 #[tokio::test]
