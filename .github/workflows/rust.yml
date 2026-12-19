@@ -40,6 +40,8 @@ jobs:
       - run: cargo check --locked --workspace --all-targets
       # Run, not only compile, the settings tests that have Windows-only cases.
       - run: cargo test --locked -p ta-config --no-fail-fast
+      - name: Run workspace tests on Windows
+        run: cargo test --locked --workspace --no-fail-fast
       # Code behind #[cfg(unix)] leaves warnings that only a Windows build sees.
       - run: cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings
 
