@@ -266,7 +266,38 @@ async fn check_archive(db: &Database) {
 
 #[tokio::test]
 async fn sqlite_archive() {
-    check_archive(&sqlite().await).await;
+    let db = sqlite().await;
+    check_archive(&db).await;
+    check_composite_jump_cursor(&db).await;
+}
+
+async fn check_composite_jump_cursor(db: &Database) {
+    let sql = "INSERT INTO messages(account_id,chat_id,id,date,is_pinned,is_outgoing) VALUES
+        (1,7,20,'2024-03-10 05:00:00',0,0),
+        (1,7,21,'2024-03-10 03:00:00',0,0),
+        (1,7,22,'2024-03-10 04:00:00',0,0),
+        (1,7,23,'2024-03-10 06:00:00',0,0)";
+    match db {
+        Database::Sqlite(pool) => {
+            sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        }
+        Database::Postgres(pool) => {
+            sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        }
+    }
+    let viewer = app(db, false);
+    let older = read(
+        &viewer,
+        "?before_date=2024-03-10T05:00:00&before_id=21&limit=10",
+    )
+    .await;
+    assert_eq!(ids(&older), [20, 3, 2, 1, 22, 21]);
+    let newer = read(
+        &viewer,
+        "?after_date=2024-03-10T05:00:00&after_id=20&limit=10",
+    )
+    .await;
+    assert_eq!(ids(&newer), [4, 23]);
 }
 
 #[tokio::test]
@@ -393,6 +424,7 @@ async fn postgres_archive() {
     db.migrate().await.unwrap();
     sqlx::raw_sql(DATA).execute(&pool).await.unwrap();
     check_archive(&db).await;
+    check_composite_jump_cursor(&db).await;
 }
 
 #[tokio::test]

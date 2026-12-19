@@ -235,10 +235,16 @@ pub async fn messages(mut chat: Chat) -> Result<Response> {
     let offset = p.int("offset").unwrap_or(0);
     let before = p.string("before_date");
     let before_id = p.int("before_id");
+    let after = p.string("after_date");
     let after_id = p.int("after_id");
     let filters = Filters::read(p, false);
     p.finish()?;
     let date = before
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(calendar::cursor)
+        .transpose()?;
+    let after_date = after
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(calendar::cursor)
@@ -248,6 +254,7 @@ pub async fn messages(mut chat: Chat) -> Result<Response> {
         offset,
         date,
         before_id,
+        after_date,
         after_id,
     };
     let mut response = Json(read(&chat, &filters, window).await?).into_response();
@@ -295,6 +302,7 @@ pub(crate) enum Window {
         offset: i64,
         date: Option<NaiveDateTime>,
         before_id: Option<i64>,
+        after_date: Option<NaiveDateTime>,
         after_id: Option<i64>,
     },
     Pinned,
@@ -341,6 +349,28 @@ fn sqlite_page(
     )
 }
 
+fn sqlite_after_page(
+    args: &mut Args,
+    predicate: &str,
+    limit: i64,
+    offset: i64,
+    date: NaiveDateTime,
+    after_id: Option<i64>,
+) -> String {
+    let normalized = "substr(replace(m.date,'T',' '),1,19) || '.' || substr(substr(replace(m.date,'T',' '),21) || '000000',1,6)";
+    let cursor = args.text(date.format("%F %T%.6f").to_string());
+    let bound = if let Some(id) = after_id {
+        format!(" AND ({normalized},m.id)>({cursor},{})", args.id(id))
+    } else {
+        format!(" AND {normalized}>{cursor}")
+    };
+    format!(
+        " AND {predicate}{bound} ORDER BY {normalized} ASC,m.id ASC LIMIT {} OFFSET {}",
+        args.id(limit),
+        args.id(offset)
+    )
+}
+
 impl Window {
     fn clause(self, args: &mut Args, db: &Database, predicate: &str) -> String {
         match self {
@@ -361,8 +391,14 @@ impl Window {
                 offset,
                 date,
                 before_id,
+                after_date,
                 after_id,
             } => {
+                if matches!(db, Database::Sqlite(_))
+                    && let Some(date) = after_date
+                {
+                    return sqlite_after_page(args, predicate, limit, offset, date, after_id);
+                }
                 if matches!(db, Database::Sqlite(_))
                     && after_id.is_none()
                     && (date.is_some() || before_id.is_none())
@@ -370,7 +406,15 @@ impl Window {
                     return sqlite_page(args, predicate, limit, offset, date, before_id);
                 }
                 let limit = args.id(limit);
-                if let Some(id) = after_id {
+                if let Some(date) = after_date {
+                    let date = args.date(date);
+                    let bound = if let Some(id) = after_id {
+                        format!("(m.date,m.id)>({date},{})", args.id(id))
+                    } else {
+                        format!("m.date>{date}")
+                    };
+                    format!(" AND {bound} ORDER BY m.date ASC,m.id ASC LIMIT {limit}")
+                } else if let Some(id) = after_id {
                     format!(" AND m.id>{} ORDER BY m.id ASC LIMIT {limit}", args.id(id))
                 } else if let Some(date) = date {
                     let date = args.date(date);
