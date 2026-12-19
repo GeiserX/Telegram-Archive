@@ -3626,3 +3626,67 @@ async fn a_failed_still_leaves_the_download_and_its_row() {
     assert_eq!(std::fs::read(path).unwrap(), b"not a jpeg");
     assert!(stills(dir.path()).is_empty());
 }
+
+/// Sweep one attachment into a media folder, twice, with `link` making the
+/// media folder or chat 44's folder a link to another disk. 9.14.2 follows
+/// both (telegram_backup.py:5401-5406); it confines only links into _shared.
+#[cfg(unix)]
+async fn linked(linked_root: bool, dedup: bool) {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let media = dir.path().join("media");
+    if linked_root {
+        std::os::unix::fs::symlink(&disk, &media).unwrap();
+    } else {
+        std::fs::create_dir(&media).unwrap();
+        std::os::unix::fs::symlink(&disk, media.join("44")).unwrap();
+    }
+    let a = Archive::open(db.clone(), media.clone(), 33, 1, "Synthetic")
+        .await
+        .unwrap()
+        .deduplicate_media(dedup);
+    let case = format!("linked root {linked_root}, dedup {dedup}");
+    let mut client = Transport::new(vec![attached("note.txt", "text/plain", b"abc")]);
+    client.downloads.push_back(Ok(b"abc".to_vec()));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT file_name,file_path FROM media WHERE chat_id=44 AND downloaded=1")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1, "{case}");
+    let (name, path) = &rows[0];
+    assert_eq!(std::fs::read(path).unwrap(), b"abc", "{case}");
+    assert_eq!(
+        std::fs::read(media.join("44").join(name)).unwrap(),
+        b"abc",
+        "{case}"
+    );
+    // The next sweep adopts the stored file and downloads nothing.
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 1, "{case}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_media_folder_takes_the_download() {
+    linked(true, true).await;
+    linked(true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_chat_folder_takes_the_download() {
+    linked(false, true).await;
+    linked(false, false).await;
+}
