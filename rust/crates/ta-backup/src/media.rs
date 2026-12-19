@@ -145,16 +145,28 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Hash a file under `base`. With an expected size the file must have
-/// exactly that size, which can be 0. Without one any size is taken, and the
-/// caller compares the hash.
-fn inspect(path: &Path, base: &Path, expected: Option<u64>) -> Result<Option<(String, i64)>> {
+/// The media folder or a chat folder, which may be a link to another disk:
+/// 9.x writes through either (telegram_backup.py:5401-5406). Only _shared
+/// and its buckets must be real folders, as 9.x confines links into it
+/// (message_utils.py:330-338).
+fn dir_or_link(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    if !path.is_dir() {
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
+
+/// Hash a file under one of `bases`. With an expected size the file must
+/// have exactly that size, which can be 0. Without one any size is taken,
+/// and the caller compares the hash.
+fn inspect(path: &Path, bases: &[&Path], expected: Option<u64>) -> Result<Option<(String, i64)>> {
     let target = match path.canonicalize() {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if !target.starts_with(base) || !target.is_file() {
+    if !bases.iter().any(|base| target.starts_with(base)) || !target.is_file() {
         return Err(Error::Storage);
     }
     let mut file = fs::File::open(target)?;
@@ -304,8 +316,15 @@ fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
     if let Some(old) = short_file(path, shared) {
         return complete(&old, target);
     }
-    // Join by parts: Windows cannot follow a link target that holds `/`.
-    let relative = Path::new("..").join("_shared").join(suffix);
+    // Join by parts: Windows cannot follow a link target that holds `/`. A
+    // chat folder linked to another disk names the file by its whole path:
+    // `..` would leave that disk, and 9.x's relative link breaks there.
+    let real_folder = path.parent().and_then(|p| p.canonicalize().ok());
+    let relative = if real_folder.as_deref().and_then(Path::parent) == shared.parent() {
+        Path::new("..").join("_shared").join(suffix)
+    } else {
+        target.to_owned()
+    };
     // Restore the old name without touching any chat's link. Other chats
     // and historical versions may still refer to that exact name.
     if let Some(old) = missing_target(path, shared)? {
@@ -393,8 +412,8 @@ impl Stage {
             if !path.symlink_metadata()?.is_file() {
                 return Err(Error::Storage);
             }
-            inspect(&path, path.parent().ok_or(Error::Storage)?, Some(expected))?
-                .ok_or(Error::ShortDownload)
+            let staging = path.parent().ok_or(Error::Storage)?.canonicalize()?;
+            inspect(&path, &[&staging], Some(expected))?.ok_or(Error::ShortDownload)
         })
         .await
         .map_err(|_| Error::Storage)??;
@@ -436,10 +455,12 @@ impl Destination {
         prior: Option<(String, Option<String>)>,
         deduplicate: bool,
     ) -> Result<(Self, Option<Missing>)> {
-        directory(root)?;
+        dir_or_link(root)?;
         let named = std::path::absolute(root)?.join(chat.to_string());
         let root = root.canonicalize()?;
         let folder = root.join(chat.to_string());
+        // The chat folder as it resolves, if it is there yet.
+        let real_folder = folder.canonicalize().ok();
         let shared = root.join("_shared");
         if deduplicate {
             directory(&shared)?;
@@ -453,7 +474,8 @@ impl Destination {
             let old = root.join(&stored);
             // Check the parent before creating it. A vanished mount is
             // insufficient evidence to demote a previously complete row.
-            if old.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&folder)
+            if real_folder.is_some()
+                && old.parent().and_then(|p| p.canonicalize().ok()) == real_folder
                 && let Some(file) = old.file_name()
             {
                 let old = folder.join(file);
@@ -475,7 +497,7 @@ impl Destination {
                 }
             }
         }
-        directory(&folder)?;
+        dir_or_link(&folder)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -510,7 +532,8 @@ impl Destination {
 
     fn whole(&self, size: u64) -> Result<Option<FileRecord>> {
         let root = self.shared.parent().ok_or(Error::Storage)?;
-        Ok(inspect(&self.path, root, Some(size))?
+        let folder = self.path.parent().ok_or(Error::Storage)?.canonicalize()?;
+        Ok(inspect(&self.path, &[root, &folder], Some(size))?
             .filter(|(hash, _)| self.accepts(hash))
             .map(|(hash, size)| FileRecord {
                 path: self.stored.clone(),
@@ -539,7 +562,7 @@ impl Destination {
         folders.push(self.shared.clone());
         for folder in folders {
             let candidate = folder.join(&self.name);
-            if let Some((hash, size)) = inspect(&candidate, &self.shared, Some(size))?
+            if let Some((hash, size)) = inspect(&candidate, &[&self.shared], Some(size))?
                 && self.accepts(&hash)
             {
                 link(&self.path, &self.shared, &candidate.canonicalize()?)?;
@@ -597,7 +620,7 @@ impl Destination {
         let reuse = duplicate
             .and_then(|p| fs::canonicalize(p).ok())
             .filter(|p| p.starts_with(&self.shared))
-            .filter(|p| matches!(inspect(p,&self.shared,None),Ok(Some((h,_))) if h==hash));
+            .filter(|p| matches!(inspect(p,&[&self.shared],None),Ok(Some((h,_))) if h==hash));
         let target = if let Some(target) = reuse {
             target
         } else {
@@ -606,7 +629,7 @@ impl Destination {
             let target = folder.join(&self.name);
             // Never replace an unrelated blob in a conflicting archive.
             if stage.publish(&target).is_err()
-                && !matches!(inspect(&target,&self.shared,None)?,Some((h,_)) if h==hash)
+                && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
             {
                 return Err(Error::Storage);
             }

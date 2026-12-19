@@ -136,7 +136,8 @@ impl Attachment {
         }
         let dir = listener.config.base.media_path.join(chat.to_string());
         fs::create_dir_all(&dir).await.ok()?;
-        if !fs::symlink_metadata(&dir).await.ok()?.is_dir() {
+        // The chat folder may be a link to another disk, as 9.x allows.
+        if !fs::metadata(&dir).await.ok()?.is_dir() {
             return None;
         }
         let path = dir.join(&self.name);
