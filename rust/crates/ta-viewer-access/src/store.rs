@@ -267,55 +267,40 @@ pub(super) async fn session(
     Ok((user, created))
 }
 
-/// Best-effort update of `last_accessed` that never blocks a request behind a
-/// SQLite write lock or a slow database.
-pub(super) async fn touch_last_accessed(db: &Database, stored_key: &str, timestamp: f64) {
+/// The database for session lookups. On a SQLite file it is a small pool of
+/// its own that never waits for a lock another process holds: a cached
+/// session answers at once and an uncached one fails with 503. Every other
+/// query keeps the archive's long busy timeout, which the backup writer needs.
+pub(super) fn reader(db: &Database) -> Database {
     match db {
-        Database::Sqlite(pool) => {
-            let Some(mut conn) = pool.try_acquire() else {
-                return;
-            };
-            let Ok(prev) = sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
-                .fetch_one(&mut *conn)
-                .await
-            else {
-                return;
-            };
-            if sqlx::query("PRAGMA busy_timeout = 0")
-                .execute(&mut *conn)
-                .await
-                .is_err()
-            {
-                let _ = conn.close().await;
-                return;
-            }
-            let _ = sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
-                .bind(timestamp)
-                .bind(stored_key)
-                .execute(&mut *conn)
-                .await;
-            if sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA busy_timeout = {prev}")))
-                .execute(&mut *conn)
-                .await
-                .is_err()
-            {
-                let _ = conn.close().await;
-            }
-        }
-        Database::Postgres(pool) => {
-            let Some(mut conn) = pool.try_acquire() else {
-                return;
-            };
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
-                    .bind(timestamp)
-                    .bind(stored_key)
-                    .execute(&mut *conn),
+        Database::Sqlite(pool)
+            if !ta_db::sqlite_in_memory(&pool.connect_options())
+                && tokio::runtime::Handle::try_current().is_ok() =>
+        {
+            let options = (*pool.connect_options())
+                .clone()
+                .busy_timeout(Duration::ZERO);
+            Database::Sqlite(
+                sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect_lazy_with(options),
             )
-            .await;
         }
+        _ => db.clone(),
     }
+}
+
+/// Best-effort update of `last_accessed` through the session reader, so it
+/// never waits for a lock. A failure is ignored.
+pub(super) async fn touch_last_accessed(db: &Database, stored_key: &str, timestamp: f64) {
+    on_pool!(db, pool, {
+        let update = sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
+            .bind(timestamp)
+            .bind(stored_key)
+            .execute(pool);
+        let _ = tokio::time::timeout(Duration::from_secs(2), update).await;
+    })
 }
 
 pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {

@@ -427,10 +427,9 @@ pub(super) async fn end_all(
         .await
         .map_err(|_| Failure::DB.into_response())?;
     {
-        auth.sessions
-            .lock()
-            .unwrap()
-            .retain(|k, _| kept && Some(k.as_str()) == retained);
+        for (key, entry) in auth.sessions.lock().unwrap().iter_mut() {
+            entry.revoked |= !(kept && Some(key.as_str()) == retained);
+        }
         let mut temporary = auth.temporary.lock().unwrap();
         for key in memory {
             if temporary.remove(&key).is_some() {

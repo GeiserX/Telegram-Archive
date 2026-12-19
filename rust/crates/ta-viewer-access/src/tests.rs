@@ -787,8 +787,10 @@ async fn display_filter_failure_is_not_cached_and_never_blocks_a_session() {
 
 #[tokio::test]
 async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
+    let db = memory().await;
     let auth = Auth {
-        db: memory().await,
+        reader: db.clone(),
+        db,
         cfg: config(),
         attempts: Mutex::default(),
         temporary: Mutex::default(),
@@ -1466,81 +1468,121 @@ async fn failed_conversion_keeps_all_rows_at_their_original_revision() {
     assert_eq!(protect_sessions(&db).await.unwrap(), 0);
 }
 
-#[tokio::test]
-async fn sqlite_exclusive_write_lock_does_not_block_or_sign_out_session() {
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+/// Another process holds the SQLite write lock (#884). The pool waits 60 s for
+/// a lock, as a real archive does, so a request that waits on the lock runs
+/// into the 5 s limit here instead of answering at once.
+async fn held_write_lock(mode: sqlx::sqlite::SqliteJournalMode, wal: bool) {
+    use sqlx::sqlite::SqliteConnectOptions;
     use std::time::{Duration, Instant};
 
+    async fn quick(app: &Router, path: &str, cookie: &str, status: u16) -> Reply {
+        let start = Instant::now();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            request(app, path, "", &[("cookie", cookie)], status),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} waited for the write lock"));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(1), "{path} took {took:?}");
+        reply
+    }
+
     let path = std::env::temp_dir().join(format!(
-        "ta-access-884-{}-{}.db",
-        std::process::id(),
-        ta_clock::now().timestamp_nanos_opt().unwrap_or_default()
+        "ta-access-lock-{}-{}.db",
+        if wal { "wal" } else { "delete" },
+        std::process::id()
     ));
+    let _ = std::fs::remove_file(&path);
     let opts = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(3));
+        .journal_mode(mode)
+        .busy_timeout(Duration::from_secs(60));
     let pool = SqlitePoolOptions::new()
-        .max_connections(2)
+        .max_connections(4)
         .connect_with(opts.clone())
         .await
         .unwrap();
-    let db = Database::Sqlite(pool);
+    let db = Database::Sqlite(pool.clone());
     db.migrate().await.unwrap();
-
     let a = app(&db, config());
     let cold = app(&db, config());
-    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
-    let headers = [("cookie", cookie.as_str())];
-    assert_eq!(
-        request(&a, CHECK, "", &headers, 200).await.body["authenticated"],
-        true
-    );
 
-    // Hold an exclusive SQLite write lock from another connection.
-    let locker_pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
+    let cached = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let ended = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let deleted = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert_eq!(quick(&a, "/private", &cached, 200).await.body[0], "master");
+    request(&a, "/api/logout", "", &[("cookie", ended.as_str())], 200).await;
+    // Another process ends a session. This viewer sees it on the next request.
+    let raw = deleted.trim_start_matches("viewer_auth=");
+    sqlx::query("DELETE FROM viewer_sessions WHERE token=$1")
+        .bind(ta_scope::viewer_session_id(raw))
+        .execute(&pool)
         .await
         .unwrap();
-    let lock_tx = locker_pool.begin_with("BEGIN EXCLUSIVE").await.unwrap();
+    quick(&a, "/private", &deleted, 401).await;
 
-    let start = Instant::now();
-    let check = request(&a, CHECK, "", &headers, 200).await;
-    assert_eq!(check.body["authenticated"], true);
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "auth/check waited on SQLite write lock: {:?}",
-        start.elapsed()
+    let locker = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts.busy_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let lock = locker.begin_with("BEGIN EXCLUSIVE").await.unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(
+            quick(&a, CHECK, &cached, 200).await.body["authenticated"],
+            true
+        );
+        assert_eq!(quick(&a, "/private", &cached, 200).await.body[0], "master");
+    }
+    for revoked in [&ended, &deleted] {
+        assert_eq!(
+            quick(&a, CHECK, revoked, 200).await.body["authenticated"],
+            false
+        );
+        quick(&a, "/private", revoked, 401).await;
+    }
+    if wal {
+        // WAL readers never wait for the writer, so the database still answers.
+        assert_eq!(
+            quick(&cold, CHECK, &cached, 200).await.body["authenticated"],
+            true
+        );
+        assert_eq!(
+            quick(&cold, "/private", &cached, 200).await.body[0],
+            "master"
+        );
+        quick(&cold, "/private", &ended, 401).await;
+    } else {
+        // Nothing can be read: a session this viewer never saw fails closed.
+        quick(&cold, CHECK, &cached, 503).await;
+        quick(&cold, "/private", &cached, 503).await;
+        quick(&cold, "/private", &ended, 503).await;
+    }
+
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    assert_eq!(
+        quick(&cold, "/private", &cached, 200).await.body[0],
+        "master"
     );
-
-    let start = Instant::now();
-    let data = request(&a, "/private", "", &headers, 200).await;
-    assert_eq!(data.body[0], "master");
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "data request waited on SQLite write lock: {:?}",
-        start.elapsed()
-    );
-
-    // A cold-cache app instance triggers a last_accessed touch on the first
-    // data request; it must also answer fast without waiting on the write lock.
-    let start = Instant::now();
-    let cold_data = request(&cold, "/private", "", &headers, 200).await;
-    assert_eq!(cold_data.body[0], "master");
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "cold-cache data request waited on SQLite write lock: {:?}",
-        start.elapsed()
-    );
-
-    lock_tx.rollback().await.unwrap();
-    locker_pool.close().await;
+    quick(&cold, "/private", &ended, 401).await;
     db.close().await;
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[tokio::test]
+async fn wal_write_lock_neither_blocks_nor_signs_out_a_session() {
+    held_write_lock(sqlx::sqlite::SqliteJournalMode::Wal, true).await;
+}
+
+#[tokio::test]
+async fn rollback_journal_write_lock_neither_blocks_nor_signs_out_a_session() {
+    held_write_lock(sqlx::sqlite::SqliteJournalMode::Delete, false).await;
 }
 
 #[tokio::test]
@@ -1619,7 +1661,7 @@ async fn deleted_session_row_returns_401_immediately() {
     );
     request(&a, "/ws/updates", "", &headers, 403).await;
 
-    // A subsequent DB outage must not resurrect the evicted session.
+    // A later database outage keeps the ended session refused.
     db.close().await;
-    request(&a, "/private", "", &headers, 503).await;
+    request(&a, "/private", "", &headers, 401).await;
 }
