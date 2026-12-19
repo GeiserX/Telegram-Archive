@@ -74,6 +74,7 @@ from .message_utils import (
     _photo_size_bytes,
     _text_with_entities_to_string,
     account_deleted,
+    archived_sender,
     bare_peer_id,
     broken_shared_link_target,
     build_media_filename,
@@ -110,7 +111,6 @@ from .message_utils import (
     replace_short_file_or_keep_beside,
     resolve_shared_file_path,
     rich_message_of,
-    sender_display_name,
     service_action_type,
     service_message_text,
     short_file_behind,
@@ -4449,28 +4449,8 @@ class TelegramBackup:
         if sender:
             await self._save_sender(sender)
 
-        # Fall back to the marked peer ID from message.from_id (e.g. channel admin
-        # replies sent as the channel where Telethon leaves message.sender = None)
-        # and reuse any locally stored chat/user display name without extra API calls.
-        sender_id = message.sender_id
-        if sender_id is None and getattr(message, "from_id", None) is not None:
-            try:
-                sender_id = get_peer_id(message.from_id)
-            except TypeError:
-                sender_id = None
-
-        sender_name = sender_display_name(sender)
-        if sender_name is None and sender_id is not None:
-            try:
-                cached_chat = await self.db.get_chat_by_id(sender_id)
-            except Exception:
-                cached_chat = None
-            if cached_chat and cached_chat.get("title"):
-                sender_name = cached_chat["title"]
-        if sender_name is None:
-            post_author = getattr(message, "post_author", None)
-            if isinstance(post_author, str) and post_author.strip():
-                sender_name = post_author.strip()
+        # An anonymous group admin posts as the group, so the group is the sender (#862).
+        sender_id, sender_name = archived_sender(message, chat_id, sender)
 
         # Extract message data
         # v6.0.0: media_type, media_id, media_path removed - media stored in separate table

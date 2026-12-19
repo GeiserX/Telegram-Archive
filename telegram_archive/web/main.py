@@ -2095,6 +2095,15 @@ async def serve_thumbnail(
     return GatedFileResponse(thumb_path, media_type="image/webp")
 
 
+def _sender_avatar_kind(sender_id: int) -> str:
+    """The avatar folder kind for a sender: a user, or a group or channel.
+
+    A marked id is negative for a group or a channel. A channel posts as itself,
+    and an anonymous group admin posts as the group (#862).
+    """
+    return "private" if sender_id > 0 else "chat"
+
+
 @app.get("/media/avatar/{chat_ref}/{message_id}")
 async def serve_sender_avatar(message_id: int, chat: ChatContext = Depends(require_chat)):
     """Serve the avatar of the sender of one message in an entitled chat.
@@ -2109,14 +2118,15 @@ async def serve_sender_avatar(message_id: int, chat: ChatContext = Depends(requi
         raise HTTPException(status_code=404, detail="Media directory not configured")
 
     sender_id = await _message_sender_id(chat, message_id)
-    if not sender_id or sender_id <= 0:
+    if not sender_id:
         raise HTTPException(status_code=404, detail="File not found")
     # The photo this chat's account sees for the sender, when it holds a DM
-    # with them; any other sender keeps the newest-file fallback.
+    # with them (or the sender's chat, for a group or channel sender); any
+    # other sender keeps the newest-file fallback.
     photo_id = await db.get_avatar_photo_id(sender_id, account_id=chat.account_id)
     if photo_id is None and await _avatar_seen_removed(sender_id, chat.account_id):
         raise HTTPException(status_code=404, detail="File not found")
-    avatar_path = _get_cached_avatar_path(sender_id, "private", photo_id)
+    avatar_path = _get_cached_avatar_path(sender_id, _sender_avatar_kind(sender_id), photo_id)
     if not avatar_path:
         raise HTTPException(status_code=404, detail="File not found")
     return _avatar_file_response(avatar_path)
@@ -3449,7 +3459,8 @@ def _attach_message_payload_urls(messages: list, chat: ChatContext) -> None:
       ``{message_id}_{type}`` (the ref in the route scopes it), and ``media.url``
       is added — the viewer must build no /media/ URL from file_path anymore.
     - ``sender_avatar_url`` becomes ``/media/avatar/{ref}/{message_id}``, present
-      only when the sender's avatar file is already on disk. A member avatar
+      only when the sender's avatar file is already on disk. A group or channel
+      sender takes its chat avatar. A member avatar
       exists only when a prior backup happened to download it (proactive
       download stays deferred — flood-sensitive); the initials circle is the
       always-available render, a served file is a bonus.
@@ -3462,7 +3473,7 @@ def _attach_message_payload_urls(messages: list, chat: ChatContext) -> None:
         sender_id = message.get("sender_id")
         message["sender_avatar_url"] = (
             f"/media/avatar/{chat.ref}/{message.get('id')}"
-            if sender_id and sender_id > 0 and _get_cached_avatar_path(sender_id, "private")
+            if sender_id and _get_cached_avatar_path(sender_id, _sender_avatar_kind(sender_id))
             else None
         )
         media = message.get("media")

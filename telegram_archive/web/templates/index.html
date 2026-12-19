@@ -18524,6 +18524,13 @@
                     if (currentName) return currentName
                     if (msg.sender_id) return `User ${msg.sender_id}`
                     if (msg.sender_account_deleted_at) return 'Deleted Account'
+                    // A group message with no sender came from an anonymous admin,
+                    // who posts as the group (#862). Rows archived before the fix
+                    // kept no sender, so name the group here as Telegram does.
+                    const chat = selectedChat.value
+                    if (chat && chat.type !== 'private' && (msg.chat_id == null || msg.chat_id === chat.id)) {
+                        return getChatName(chat)
+                    }
                     return t('Unknown')
                 }
 

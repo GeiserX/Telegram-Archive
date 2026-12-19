@@ -47,6 +47,7 @@ from .message_utils import (
     METADATA_ONLY_MEDIA_TYPES,
     _photo_size_bytes,
     account_deleted,
+    archived_sender,
     build_media_filename,
     check_complete_download,
     classify_media_type,
@@ -77,7 +78,6 @@ from .message_utils import (
     message_seen_at,
     replace_short_file_or_keep_beside,
     sanitize_media_filename,
-    sender_display_name,
     service_action_type,
     service_message_text,
     short_file_behind,
@@ -1946,11 +1946,13 @@ class TelegramListener:
                     sender_user = user_data
 
                 whole = await complete_rich_message(self.client, message)
+                # An anonymous group admin posts as the group, so the group is the sender (#862).
+                sender_id, sender_name = archived_sender(message, chat_id, sender)
                 message_data = {
                     "id": message.id,
                     "chat_id": chat_id,
-                    "sender_id": message.sender_id,
-                    "sender_name": sender_display_name(sender),
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
                     "date": message.date,
                     "text": message_plain_text(message),
                     "reply_to_msg_id": message.reply_to_msg_id if hasattr(message, "reply_to_msg_id") else None,
@@ -2001,6 +2003,12 @@ class TelegramListener:
                 rich_payload = message_rich_payload(message)
                 if rich_payload is not None:
                     message_data["raw_data"]["rich_message"] = rich_payload
+
+                # The signature of a channel post or of an anonymous group admin,
+                # under the same raw_data key the sweep writes.
+                post_author = getattr(message, "post_author", None)
+                if isinstance(post_author, str) and post_author:
+                    message_data["raw_data"]["post_author"] = post_author
 
                 # v6.0.0: Detect media type for logging (download happens after message insert)
                 media_type = self._capturable_media_type(message)
@@ -2167,11 +2175,13 @@ class TelegramListener:
                 # MessageService, so this handler is the only real-time source of
                 # service rows. raw_data mirrors the sweep shape (service_type /
                 # action_type / new_title).
+                # An anonymous group admin acts as the group (#862).
+                sender_id, sender_name = archived_sender(msg, chat_id, sender)
                 message_data = {
                     "id": msg.id,
                     "chat_id": chat_id,
-                    "sender_id": msg.sender_id,
-                    "sender_name": sender_display_name(sender),
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
                     "date": msg.date,
                     "text": service_text or "",
                     "reply_to_msg_id": msg.reply_to_msg_id,

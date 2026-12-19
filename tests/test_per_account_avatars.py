@@ -326,6 +326,37 @@ class TestViewer:
         resp = await _get(f"/media/avatar/{await _ref(viewer, GROUP, 2)}/8")
         assert resp.status_code == 200 and resp.content == BYTES_B
 
+    async def test_a_group_sender_gets_the_groups_avatar(self, viewer, tmp_path):
+        """An anonymous admin's message names the group as its sender (#862).
+
+        Its avatar is the group's own, from the chats folder.
+        """
+        chats = tmp_path / "avatars" / "chats"
+        chats.mkdir(parents=True)
+        (chats / f"{GROUP}_{PHOTO_SEEN_BY_A}.jpg").write_bytes(b"group photo")
+        await viewer.upsert_chat(
+            {"id": GROUP, "type": "group", "title": "Test Group", "avatar_photo_id": PHOTO_SEEN_BY_A}, account_id=1
+        )
+        await viewer.insert_message(
+            {
+                "id": 11,
+                "chat_id": GROUP,
+                "sender_id": GROUP,
+                "date": datetime(2026, 4, 1, 12, 0, 0),
+                "text": "hi",
+                "raw_data": {},
+            },
+            account_id=1,
+        )
+        ref = await _ref(viewer, GROUP, 1)
+        resp = await _get(f"/media/avatar/{ref}/11")
+        assert resp.status_code == 200 and resp.content == b"group photo"
+
+        chat = web_main.ChatContext(account_id=1, chat_id=GROUP, ref=ref, type="group")
+        message = {"id": 11, "sender_id": GROUP}
+        web_main._attach_message_payload_urls([message], chat)
+        assert message["sender_avatar_url"] == f"/media/avatar/{ref}/11"
+
     async def test_photo_recorded_before_its_file_lands_is_served_once_downloaded(self, viewer, tmp_path):
         """The backup upserts the row before it downloads the file. A request in
         that window falls back to the newest file; the fallback must not be cached
