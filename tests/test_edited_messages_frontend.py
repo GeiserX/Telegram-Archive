@@ -1106,6 +1106,7 @@ const CALLS = []
 const closePinnedView = () => CALLS.push('closePinned')
 const searchMessages = async () => CALLS.push(`search:${deletedOnly.value}:${editedOnly.value}`)
 const openChatSearch = async () => { chatSearchOpen.value = true; CALLS.push('openSearch') }
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async (id) => CALLS.push(`jump:${id}:${editedOnly.value}:${messageSearchQuery.value}`)
 const nextTick = () => Promise.resolve()
 const chatSearchInput = { value: { focus: () => CALLS.push('focusSearch') } }

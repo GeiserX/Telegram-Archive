@@ -1182,6 +1182,8 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
                 _optional(html, "const JUMP_HOLD_MS = ", "let stopHoldingJumpTarget = () => {}"),
                 _optional(html, "const holdJumpTarget = (msgId) =>", "const holdJumpTarget = () => {}"),
                 _setup_slice(html, _first(html, *_SCROLL_DECLARATION)),
+                _optional(html, "const jumpDateById = new Map()", ""),
+                _optional(html, "const loadMessagesAroundDate = (", ""),
                 _setup_function(html, _first(html, *_WINDOW_DECLARATION)),
                 _optional(html, "const asLinkPick = (open) =>", ""),
                 _optional(html, "let jumpPicking = false", ""),
