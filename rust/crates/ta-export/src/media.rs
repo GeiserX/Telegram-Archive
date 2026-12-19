@@ -459,6 +459,7 @@ pub fn readable_in(root: &Path, candidate: &Path, resolved: &Path) -> bool {
     folder
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
+        && candidate.symlink_metadata().is_ok_and(|m| m.is_file())
         && folder
             .canonicalize()
             .is_ok_and(|real| resolved.parent() == Some(real.as_path()))
