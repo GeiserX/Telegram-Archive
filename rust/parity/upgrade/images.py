@@ -670,6 +670,8 @@ def exercise(tag: str, digest: str | None, args, context: dict) -> dict:
             str(args.rust),
             "--viewer",
             str(args.viewer),
+            "--viewer-fixture",
+            "seed",
             "--backend",
             "both",
             "--sqlite",

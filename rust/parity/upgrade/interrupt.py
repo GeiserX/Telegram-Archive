@@ -86,19 +86,23 @@ def entry_of(line: str) -> tuple[str, str] | None:
     return {"sha256": "file", "symlink": "link"}.get(entry[0], entry[0]), entry[1]
 
 
+V10_MARKER_PATHS = frozenset({(*DB.parent.parts, V10_MARKER), ("backup", V10_MARKER)})
+THUMBNAIL_CACHE_ROOTS = ((*MEDIA.parts, ".thumbs"), ("backup", "media", ".thumbs"))
+
+
 def is_v10_marker(line: str) -> bool:
-    """A file line for the identity record."""
+    """A file line for the identity record at the backup root."""
     entry = entry_of(line)
-    return entry is not None and entry[0] == "file" and Path(entry[1]).name == V10_MARKER
+    return entry is not None and entry[0] == "file" and Path(entry[1]).parts in V10_MARKER_PATHS
 
 
 def is_thumbnail_cache(line: str) -> bool:
-    """An entry under media/.thumbs: a cache 9.x fills after each download and v10 on first view."""
+    """An entry under the configured media/.thumbs cache directory."""
     entry = entry_of(line)
     if entry is None:
         return False
     parts = Path(entry[1]).parts
-    return any(parts[i : i + 2] == ("media", ".thumbs") for i in range(len(parts) - 1))
+    return any(parts[: len(root)] == root for root in THUMBNAIL_CACHE_ROOTS)
 
 
 def without_v10_indexes(state: list[str]) -> list[str]:

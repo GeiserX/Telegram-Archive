@@ -454,3 +454,125 @@ def test_published_9_start_must_refuse_or_change_nothing(tmp_path, monkeypatch, 
 def test_published_9_command_needs_the_image(cli):
     with pytest.raises(SystemExit):
         compare.parse(cli + ["--published-9-command", "true"])
+
+
+def test_copy_sqlite_refuses_hot_rollback_journal(tmp_path):
+    live = tmp_path / "live.db"
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('committed')")
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO t VALUES ('uncommitted')")
+        # Copy the main file and active rollback journal while the transaction is open.
+        src = tmp_path / "hot.db"
+        journal = tmp_path / "hot.db-journal"
+        src.write_bytes(live.read_bytes())
+        live_journal = tmp_path / "live.db-journal"
+        assert live_journal.exists() and live_journal.stat().st_size > 0
+        journal.write_bytes(live_journal.read_bytes())
+        conn.rollback()
+    before_db = src.read_bytes()
+    before_journal = journal.read_bytes()
+    dst = tmp_path / "copy" / "telegram_backup.db"
+    with pytest.raises(compare.SetupError, match="journal"):
+        compare.copy_sqlite(src, dst)
+    assert not dst.exists()
+    assert src.read_bytes() == before_db
+    assert journal.read_bytes() == before_journal
+
+
+def test_overlong_or_colliding_postgres_names_are_refused(cli, tmp_path):
+    socket = tmp_path / "socket"
+    socket.mkdir()
+    (socket / ".s.PGSQL.5432").touch()
+    viewer = tmp_path / "viewer"
+    viewer.write_text("#!/bin/sh\nexit 0\n")
+    viewer.chmod(0o755)
+    base = cli + ["--backend", "postgres", "--pg-socket", str(socket)]
+    # 55 chars + "_fixture" (8) = 63 bytes: accepted.
+    assert compare.parse(base + ["--pg-prefix", "p" * 55]).pg_prefix == "p" * 55
+    for extra in (
+        ["--pg-prefix", "p" * 56],  # _fixture is 64 bytes
+        ["--pg-prefix", "p" * 57, "--pg-template", "old_archive"],  # _python is 64 bytes
+        ["--pg-prefix", "p" * 54, "--pg-template", "old_archive", "--published-9", "img"],  # _published is 64 bytes
+        ["--pg-prefix", "p" * 58, "--pg-template", "old_archive", "--viewer", str(viewer)],  # _vm_pp is 64 bytes
+        ["--pg-prefix", "p", "--pg-template", "p_python"],
+        ["--pg-prefix", "p", "--pg-template", "p_vm_pp", "--viewer", str(viewer)],
+    ):
+        with pytest.raises(SystemExit):
+            compare.parse(base + extra)
+
+
+def test_passed_in_archive_has_no_seed_expectations_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    version = project_ready()
+    if version is None:
+        pytest.skip("needs the project checkout around rust/parity/upgrade")
+    rust = tmp_path / "fake-rust"
+    rust.write_text(FAKE.format(python=sys.executable, repo=str(compare.ROOT), plant=None))
+    rust.chmod(0o755)
+    viewer = tmp_path / "fake-viewer"
+    viewer.write_text("#!/bin/sh\nexit 0\n")
+    viewer.chmod(0o755)
+    # Build a minimal valid old SQLite archive using the comparator itself, then pass it via --sqlite.
+    source_db = tmp_path / "arbitrary.db"
+    runner = compare.Runner(compare.ROOT, rust, 300.0)
+    target = compare.Target("sqlite", tmp_path / "seed_build", database=source_db)
+    target.backups.mkdir(parents=True)
+    runner.helper("alembic", target, "alembic", "044")
+
+    seen = []
+    from rust.parity.upgrade import answers
+
+    def fake_check(self, stage, copies, windows, work, fixture_name):
+        seen.append((stage, fixture_name))
+        return [], []
+
+    monkeypatch.setattr(answers.Viewers, "check", fake_check)
+
+    # Default for --sqlite: no synthetic seed expectations (fixture_name is None).
+    report = tmp_path / "report-default.json"
+    code = compare.main(
+        [
+            "--rust",
+            str(rust),
+            "--viewer",
+            str(viewer),
+            "--sqlite",
+            str(source_db),
+            "--expect-version",
+            version,
+            "--workdir",
+            str(tmp_path / "work-default"),
+            "--report",
+            str(report),
+        ]
+    )
+    assert code == 0, report.read_text()
+    assert seen == [("migrated", None), ("reopened", None)]
+
+    # Explicit --viewer-fixture seed selects seed expectations.
+    seen.clear()
+    report_seed = tmp_path / "report-seed.json"
+    code = compare.main(
+        [
+            "--rust",
+            str(rust),
+            "--viewer",
+            str(viewer),
+            "--viewer-fixture",
+            "seed",
+            "--sqlite",
+            str(source_db),
+            "--expect-version",
+            version,
+            "--workdir",
+            str(tmp_path / "work-seed"),
+            "--report",
+            str(report_seed),
+        ]
+    )
+    assert code == 0, report_seed.read_text()
+    assert seen == [("migrated", "seed"), ("reopened", "seed")]
