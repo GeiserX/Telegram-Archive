@@ -3581,6 +3581,7 @@ async fn a_stored_photo_gets_its_still_in_the_viewers_cache() {
 
 // The stored path comes from the canonical media root. A media folder
 // below a symlinked folder must still get the still, below the real path.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_media_folder_below_a_symlink_still_gets_the_still() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
