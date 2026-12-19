@@ -213,6 +213,8 @@ def test_identity_record_is_recognised_under_any_state_label():
         assert is_v10_marker(f"{label} {record}")
     assert not is_v10_marker('resume ["directory", "backup/.telegram-archive-database.json"]')
     assert not is_v10_marker("python status | " + record)
+    assert not is_v10_marker("tree file data/backups/media/.telegram-archive-database.json 172 " + "a" * 64)
+    assert not is_v10_marker('tree ["sha256", "backup/media/.telegram-archive-database.json", "' + "b" * 64 + '"]')
 
 
 def test_only_the_media_thumbnail_cache_is_ignored():
@@ -224,3 +226,5 @@ def test_only_the_media_thumbnail_cache_is_ignored():
     assert not is_thumbnail_cache('tree ["directory", "backup/.thumbs"]')
     assert not is_thumbnail_cache('tree ["directory", "backup/media/7/.thumbs.d"]')
     assert not is_thumbnail_cache("after-reopen media/.thumbs row")
+    assert not is_thumbnail_cache('tree ["directory", "backup/media/7/media/.thumbs"]')
+    assert not is_thumbnail_cache("tree file other/media/.thumbs/320/7/a.webp 9 " + "f" * 64)

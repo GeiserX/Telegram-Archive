@@ -41,7 +41,6 @@ from rust.parity.viewer import __main__ as driver
 from rust.parity.viewer.scenarios import EPOCH, get, post
 from rust.parity.viewer.v10_shapes import expected_response
 from rust.parity.viewer.wire import Peer
-from rust.parity.viewer.wire import compare as identical
 
 ADMIN = "sample-admin"
 SIDES = ("python", "rust")  # archive copies, named by the engine that migrated them
@@ -176,6 +175,31 @@ def normalize(value, refs: dict[str, str], windows=()):
 
 def clip(text: str) -> str:
     return text if len(text) <= CLIP else text[:CLIP] + "..."
+
+
+def first_diff(left, right, path: str = "$") -> str | None:
+    """First difference as response path and mismatch kind, never carrying values."""
+    if type(left) is not type(right):
+        return f"{path}: {type(left).__name__} != {type(right).__name__}"
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return f"{path}: different fields {sorted(left.keys() ^ right.keys())}"
+        for key in left:
+            diff = first_diff(left[key], right[key], f"{path}.{key}")
+            if diff is not None:
+                return diff
+        return None
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return f"{path}: length {len(left)} != {len(right)}"
+        for index, (a, b) in enumerate(zip(left, right, strict=True)):
+            diff = first_diff(a, b, f"{path}[{index}]")
+            if diff is not None:
+                return diff
+        return None
+    if left != right:
+        return f"{path}: different {type(left).__name__} values"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -621,11 +645,10 @@ class Viewers:
                     right = sets[side, "native"][1]
                     refs, _ = bind(chats_of(left.get(DISCOVERY)))
                     for url in [LOGIN, *plan]:
-                        try:
-                            expected = left[url] if url == LOGIN else expected_response("GET", url, left[url])
-                            identical(expected, right[url])
-                        except AssertionError as error:
-                            finding("viewer-differs", side=side, url=unref(url, refs), detail=clip(str(error)))
+                        expected = left[url] if url == LOGIN else expected_response("GET", url, left[url])
+                        detail = first_diff(expected, right[url])
+                        if detail is not None:
+                            finding("viewer-differs", side=side, url=unref(url, refs), detail=clip(detail))
             for viewer in VIEWERS:
                 if all((side, viewer) in sets for side in SIDES):
                     for item in across(viewer, sets, windows):
@@ -687,8 +710,7 @@ def across(viewer: str, sets: dict, windows: dict) -> list[dict]:
         found.append({"url": None, "detail": "different questions", **{f"only_{s}": u[:5] for s, u in only.items()}})
     for url in left:
         if url in right:
-            try:
-                identical(*align_stamps(left[url], right[url], windows))
-            except AssertionError as error:
-                found.append({"url": url, "detail": clip(str(error))})
+            detail = first_diff(*align_stamps(left[url], right[url], windows))
+            if detail is not None:
+                found.append({"url": url, "detail": clip(detail)})
     return found

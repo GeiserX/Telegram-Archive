@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -415,7 +416,9 @@ def test_clone_keeps_links_and_never_touches_the_copy(tmp_path):
         lambda t: (t.backups / "media/7/orchard.txt").write_bytes(b"sample archivE\n"),
         lambda t: (t.backups / "telegram_backup.db-wal").write_bytes(b"x"),
         lambda t: (t.backups / "media/link.txt").unlink() or (t.backups / "media/link.txt").symlink_to("x"),
-        lambda t: (t.backups / "media/7/orchard.txt").chmod(0o600),
+        lambda t: (p := t.backups / "media/7/orchard.txt").chmod(
+            0o640 if stat.S_IMODE(p.stat().st_mode) == 0o600 else 0o600
+        ),
     ],
 )
 def test_fingerprint_sees_every_write_to_the_copy(tmp_path, change):
@@ -601,3 +604,29 @@ def test_a_viewer_that_dies_after_it_is_ready_fails_the_comparison(tmp_path, mon
     monkeypatch.setattr(answers.driver, "ready", lambda child, port: child.wait(timeout=30))
     with pytest.raises(RuntimeError, match="exited before teardown \\(3\\)"), answers.ExitStack() as stack:
         answers.launch(stack, ["sh", "-c", "exit 3"], tmp_path, tmp_path, tmp_path, {}, ("pw", b"k"))
+
+
+def test_viewer_diff_findings_omit_response_values(tmp_path):
+    canary_native = "canary-native-message-do-not-leak"
+    canary_rust = "canary-rust-copy-do-not-leak"
+
+    def plant(side, viewer, target, found):
+        ref = REF_A if side == "python" else REF_B
+        url = answers.chat_url(ref) + "/messages?limit=500"
+        if viewer == "native" and side == "python":
+            found[url]["body"][0]["text"] = canary_native
+            return found
+        if side == "rust":
+            found[url]["body"][0]["text"] = canary_rust
+            return found
+        return None
+
+    findings, _ = stage(tmp_path, Stub(plant))
+    differs = [item for item in findings if item["kind"] == "viewer-differs"]
+    copies = [item for item in findings if item["kind"] == "viewer-copies-differ"]
+    assert differs and copies
+    assert any("$.body[0].text" in item["detail"] and "different str values" in item["detail"] for item in differs)
+    assert any("$.body[0].text" in item["detail"] and "different str values" in item["detail"] for item in copies)
+    serialized = json.dumps(findings)
+    assert canary_native not in serialized
+    assert canary_rust not in serialized
