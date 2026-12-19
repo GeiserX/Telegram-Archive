@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Explicit request recipes, independent of the app's route table."""
 
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
@@ -292,6 +293,10 @@ def scenarios(password):
     )
 
 
+def unpadded(raw):
+    return urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
 def full_scenarios(password):
     """Replay the smoke suite, then probe each applicable route with valid path parameters."""
     smoke = list(scenarios(password))
@@ -317,8 +322,23 @@ def full_scenarios(password):
     yield Scenario("invalid", [login, Case("PUT", TOKENS + "/{token_id}", 400, {}, {"token_id": "1"})])
 
     # A numeric, globally classified address avoids DNS. We never trigger delivery.
+    # Valid Web Push client keys, derived here so no key-shaped literal sits in
+    # the source: p256dh is the uncompressed P-256 point for private scalar 1
+    # (the curve's public generator), auth is 16 fixed bytes. Neither is secret.
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    point = (
+        ec.derive_private_key(1, ec.SECP256R1())
+        .public_key()
+        .public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    )
     endpoint = "https://[2001:3::1]/sample"
-    subscription = {"endpoint": endpoint, "keys": {"auth": "sample", "p256dh": "sample"}, "chat_ref": "sample-room"}
+    subscription = {
+        "endpoint": endpoint,
+        "keys": {"auth": unpadded(b"sample-push-auth"), "p256dh": unpadded(point)},
+        "chat_ref": "sample-room",
+    }
     yield Scenario(
         "push",
         [
