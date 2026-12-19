@@ -171,7 +171,9 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     .0;
     assert!(out.contains("up to date"), "{out}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
-    assert_eq!(viewer_check(&settings), Some(true));
+    // The offline check cannot read the schema without connecting, so it
+    // never confirms a PostgreSQL marker.
+    assert_eq!(viewer_check(&settings), None);
     // Control: another database on the same server still mismatches.
     let other = format!("postgresql://fixture@localhost/postgres?host={socket}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", other.as_str())];
@@ -230,6 +232,56 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
         Some(true)
     );
     alt.close().await;
+    // The schema is the one that holds alembic_version, not the first schema
+    // on the search path.
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    for statement in [
+        "CREATE SCHEMA IF NOT EXISTS split_scratch",
+        "CREATE ROLE split_identity LOGIN SUPERUSER",
+        "ALTER ROLE split_identity SET search_path = split_scratch, public",
+    ] {
+        sqlx::query(statement).execute(&admin).await.unwrap();
+    }
+    admin.close().await;
+    let split_url = format!("postgresql://split_identity@localhost/identity_test?host={socket}");
+    let split = Database::connect(&split_url).await.unwrap();
+    assert_eq!(
+        split.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    let split_root = tempfile::tempdir().unwrap();
+    split
+        .record_backup_database(split_root.path())
+        .await
+        .unwrap();
+    let split_marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(split_root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(split_marker["schema"], "public");
+    split.close().await;
+    // A marker written before markers had a schema is upgraded by `migrate`.
+    let marker_path = root.path().join(".telegram-archive-database.json");
+    let mut legacy = marker.clone();
+    legacy.as_object_mut().unwrap().remove("schema");
+    legacy["revision"] = "001".into();
+    fs::write(&marker_path, legacy.to_string()).unwrap();
+    invoke(
+        f.base_command()
+            .env("DATABASE_URL", &url)
+            .env("BACKUP_PATH", backups)
+            .arg("migrate"),
+        0,
+    );
+    let upgraded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(upgraded, marker);
+    let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    primary.close().await;
 }
 
 #[test]

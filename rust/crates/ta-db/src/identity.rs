@@ -90,11 +90,11 @@ fn file_id(path: &Path) -> Option<FileId> {
     })
 }
 
+/// The file behind an open Windows handle.
 #[cfg(windows)]
-fn file_id(path: &Path) -> Option<FileId> {
+fn handle_id(handle: *mut std::ffi::c_void) -> Option<FileId> {
     use std::ffi::c_void;
     use std::mem::MaybeUninit;
-    use std::os::windows::io::AsRawHandle;
 
     #[repr(C)]
     struct FileTime {
@@ -122,15 +122,15 @@ fn file_id(path: &Path) -> Option<FileId> {
         -> i32;
     }
 
-    let file = fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    // INVALID_HANDLE_VALUE is -1.
+    if handle.is_null() || handle as isize == -1 {
         return None;
     }
     let mut info = MaybeUninit::<ByHandleFileInformation>::uninit();
-    // SAFETY: `file` is a valid open handle for the duration of the call, and
+    // SAFETY: the caller keeps `handle` open for the duration of the call, and
     // `info` points to aligned writable storage matching Win32
     // BY_HANDLE_FILE_INFORMATION.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
     if ok == 0 {
         return None;
     }
@@ -142,60 +142,95 @@ fn file_id(path: &Path) -> Option<FileId> {
     })
 }
 
+/// The file the path names now. Only the offline check uses this: it has no
+/// connection, so the path is all it can compare.
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    handle_id(file.as_raw_handle())
+}
+
 #[cfg(not(any(unix, windows)))]
 fn file_id(_path: &Path) -> Option<FileId> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn process_holds_file(id: FileId) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let FileId::Unix { device, inode } = id else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        fs::metadata(entry.path())
-            .ok()
-            .is_some_and(|m| m.is_file() && m.dev() == device && m.ino() == inode)
-    })
+/// What SQLite's own handle says about the main database file.
+enum Opened {
+    /// The connection reads this file. `None` when the platform or the VFS
+    /// cannot say which file it is.
+    File(Option<FileId>),
+    /// The path now names another file than the one the connection reads.
+    /// Only unix compares the path: elsewhere the ID is the handle's own.
+    #[cfg_attr(not(unix), expect(dead_code))]
+    Replaced,
 }
 
-#[cfg(target_os = "macos")]
-fn process_holds_file(id: FileId) -> bool {
-    use std::mem::ManuallyDrop;
-    use std::os::fd::{FromRawFd, RawFd};
-    use std::os::unix::fs::MetadataExt;
-    let FileId::Unix { device, inode } = id else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir("/dev/fd") else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<RawFd>().ok())
-            .filter(|&fd| fd >= 0)
-        else {
-            return false;
-        };
-        // SAFETY: `ManuallyDrop` prevents closing a descriptor we do not own.
-        // Calling `fstat` through `metadata()` on an arbitrary fd number is
-        // memory-safe and returns Err if closed concurrently.
-        let file = ManuallyDrop::new(unsafe { fs::File::from_raw_fd(fd) });
-        file.metadata()
-            .ok()
-            .is_some_and(|m| m.is_file() && m.dev() == device && m.ino() == inode)
-    })
+/// Ask the connection itself, never the path and never the process's other
+/// descriptors: another connection may hold a different file.
+async fn opened_file(conn: &mut sqlx::SqliteConnection, path: &Path) -> Result<Opened> {
+    let mut handle = conn.lock_handle().await?;
+    Ok(handle_file(handle.as_raw_handle().as_ptr(), path))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_holds_file(_id: FileId) -> bool {
-    true
+/// SQLite's unix VFS answers SQLITE_FCNTL_HAS_MOVED by comparing the inode it
+/// holds open with a fresh stat of its path. The path's (device, inode) read
+/// before and after that answer is then the open file's.
+#[cfg(unix)]
+fn handle_file(db: *mut libsqlite3_sys::sqlite3, path: &Path) -> Opened {
+    use libsqlite3_sys::{SQLITE_FCNTL_HAS_MOVED, SQLITE_OK, sqlite3_file_control};
+    let before = file_id(path);
+    let mut moved: std::ffi::c_int = 0;
+    // SAFETY: `db` is a live connection this task holds locked for the call,
+    // "main" is NUL-terminated, and SQLITE_FCNTL_HAS_MOVED writes one int.
+    let rc = unsafe {
+        sqlite3_file_control(
+            db,
+            c"main".as_ptr(),
+            SQLITE_FCNTL_HAS_MOVED,
+            (&raw mut moved).cast(),
+        )
+    };
+    let after = file_id(path);
+    if rc != SQLITE_OK {
+        return Opened::File(None);
+    }
+    match before {
+        Some(id) if moved == 0 && after == Some(id) => Opened::File(Some(id)),
+        _ => Opened::Replaced,
+    }
+}
+
+/// SQLITE_FCNTL_WIN32_GET_HANDLE returns the handle SQLite reads through, so
+/// the file ID is the open file's, whatever the path resolves to now.
+#[cfg(windows)]
+fn handle_file(db: *mut libsqlite3_sys::sqlite3, _path: &Path) -> Opened {
+    use libsqlite3_sys::{SQLITE_FCNTL_WIN32_GET_HANDLE, SQLITE_OK, sqlite3_file_control};
+    let mut file: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `db` is a live connection this task holds locked for the call,
+    // "main" is NUL-terminated, and SQLITE_FCNTL_WIN32_GET_HANDLE writes one
+    // HANDLE. SQLite owns that handle; it stays open while the lock is held.
+    let rc = unsafe {
+        sqlite3_file_control(
+            db,
+            c"main".as_ptr(),
+            SQLITE_FCNTL_WIN32_GET_HANDLE,
+            (&raw mut file).cast(),
+        )
+    };
+    if rc != SQLITE_OK {
+        return Opened::File(None);
+    }
+    Opened::File(handle_id(file))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn handle_file(_db: *mut libsqlite3_sys::sqlite3, _path: &Path) -> Opened {
+    Opened::File(None)
 }
 
 fn sqlite_value(path: &Path, revision: &str, id: Option<FileId>) -> Result<Value> {
@@ -256,15 +291,38 @@ fn same(saved: &Value, actual: &Value) -> Option<bool> {
             }
             match (saved.get("schema"), actual.get("schema")) {
                 (Some(a), Some(b)) => Some(a == b),
-                // Offline configuration checks do not connect to PostgreSQL and
-                // cannot query current_schema().
-                (Some(_), None) | (None, None) => Some(true),
-                // A legacy marker without a schema cannot confirm a live schema.
-                (None, Some(_)) => None,
+                // The offline check does not connect, so it cannot read the
+                // schema, and a marker without one cannot confirm a schema.
+                _ => None,
             }
         }
         _ => Some(saved == actual),
     }
+}
+
+/// Whether `saved` names the database of `actual`, at any revision. A
+/// marker written before markers had a file ID or a schema names it when
+/// every field it has agrees, so `migrate` can upgrade it.
+fn names_database(saved: &Value, actual: &Value) -> bool {
+    let mut saved = saved.clone();
+    saved["revision"] = actual["revision"].clone();
+    if same(&saved, actual) == Some(true) {
+        return true;
+    }
+    let mut current = actual.clone();
+    match saved["kind"].as_str() {
+        Some("sqlite") if FileId::from_json(&saved).is_none() => {
+            saved["identity"] = Value::Null;
+            current["identity"] = Value::Null;
+        }
+        Some("postgres") if saved.get("schema").is_none() => {
+            if let Some(fields) = current.as_object_mut() {
+                fields.remove("schema");
+            }
+        }
+        _ => return false,
+    }
+    saved == current
 }
 
 /// The reader refuses a larger marker.
@@ -312,6 +370,37 @@ fn read(root: &Path) -> Option<Value> {
     Some(value)
 }
 
+fn publish(root: &Path, value: &Value) -> Result<()> {
+    #[cfg(unix)]
+    let readable = {
+        use std::os::unix::fs::PermissionsExt;
+        root.join(MARKER)
+            .symlink_metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o644)
+    };
+    #[cfg(not(unix))]
+    let readable = true;
+    if readable && read(root).as_ref() == Some(value) {
+        return Ok(());
+    }
+    let bytes = marker_bytes(value)?;
+    let mut staged = tempfile::NamedTempFile::new_in(root).map_err(|_| Error::Open)?;
+    staged.write_all(&bytes).map_err(|_| Error::Open)?;
+    // The marker contains no credentials. A separately run viewer may
+    // mount the archive read-only under another UID.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|_| Error::Open)?;
+    }
+    staged.as_file().sync_all().map_err(|_| Error::Open)?;
+    staged.persist(root.join(MARKER)).map_err(|_| Error::Open)?;
+    Ok(())
+}
+
 impl Database {
     async fn location(&self) -> Result<Location> {
         match self {
@@ -325,26 +414,31 @@ impl Database {
                     return Err(Error::InvalidUrl);
                 }
                 let path = canonical_sqlite_path(Path::new(&file))?;
-                let before = file_id(&path);
                 let Some(rev) = Session::Sqlite(&mut conn).stamp().await? else {
                     return Ok(Location::Unstamped);
                 };
-                let after = file_id(&path);
-                let Some(id) = before.filter(|b| after == Some(*b) && process_holds_file(*b))
-                else {
-                    return Ok(Location::Unverified);
-                };
-                Ok(Location::Known(sqlite_value(&path, &rev, Some(id))?))
+                // The revision and the file ID both come from this
+                // connection's open file. A later swap of the path cannot
+                // change either.
+                match opened_file(&mut conn, &path).await? {
+                    Opened::File(id) => Ok(Location::Known(sqlite_value(&path, &rev, id)?)),
+                    Opened::Replaced => Ok(Location::Unverified),
+                }
             }
             Self::Postgres(pool) => {
                 let mut conn = pool.acquire().await?;
-                let (name, schema): (String, Option<String>) =
-                    sqlx::query_as("SELECT current_database()::text, current_schema()::text")
-                        .fetch_one(&mut *conn)
-                        .await?;
                 let Some(rev) = Session::Postgres(&mut conn).stamp().await? else {
                     return Ok(Location::Unstamped);
                 };
+                // The schema of the alembic_version table the stamp was read
+                // from, on the same connection and search path.
+                let (name, schema): (String, Option<String>) = sqlx::query_as(
+                    "SELECT current_database()::text, (SELECT n.nspname::text \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE c.oid = to_regclass('alembic_version'))",
+                )
+                .fetch_one(&mut *conn)
+                .await?;
                 let Some(schema) = schema else {
                     return Ok(Location::Unverified);
                 };
@@ -363,57 +457,29 @@ impl Database {
         let Location::Known(value) = self.location().await? else {
             return Err(Error::Open);
         };
-        #[cfg(unix)]
-        let readable = {
-            use std::os::unix::fs::PermissionsExt;
-            root.join(MARKER)
-                .symlink_metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o644)
-        };
-        #[cfg(not(unix))]
-        let readable = true;
-        if readable && read(root).as_ref() == Some(&value) {
-            return Ok(());
-        }
-        let bytes = marker_bytes(&value)?;
-        let mut staged = tempfile::NamedTempFile::new_in(root).map_err(|_| Error::Open)?;
-        staged.write_all(&bytes).map_err(|_| Error::Open)?;
-        // The marker contains no credentials. A separately run viewer may
-        // mount the archive read-only under another UID.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            staged
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o644))
-                .map_err(|_| Error::Open)?;
-        }
-        staged.as_file().sync_all().map_err(|_| Error::Open)?;
-        staged.persist(root.join(MARKER)).map_err(|_| Error::Open)?;
-        Ok(())
+        publish(root, &value)
     }
 
     /// `migrate` may run against another database than the running backup.
     /// Record this database only when the root has no marker yet, or when
-    /// the marker names this database at another revision. Never replace the
-    /// record of another database.
+    /// the marker names this database at another revision or without the
+    /// fields later markers carry. Never replace the record of another
+    /// database.
     pub async fn record_migrated_database(&self, root: &Path) -> Result<()> {
-        if let Some(mut saved) = read(root) {
-            let Location::Known(actual) = self.location().await? else {
-                return Err(Error::Open);
-            };
-            saved["revision"] = actual["revision"].clone();
-            if same(&saved, &actual) != Some(true) {
-                return Ok(());
-            }
+        let Location::Known(actual) = self.location().await? else {
+            return Err(Error::Open);
+        };
+        if let Some(saved) = read(root)
+            && !names_database(&saved, &actual)
+        {
+            return Ok(());
         }
-        self.record_backup_database(root).await
+        publish(root, &actual)
     }
 
     /// Whether this connection's database is the one the backup last recorded.
-    /// For SQLite, the file identity is checked before and after reading the
-    /// schema stamp and verified against the process's open file descriptors
-    /// on Linux and macOS; an unverified or swapped path returns `Ok(None)`.
+    /// For SQLite, the file ID is the one this connection's own handle reads.
+    /// A connection whose file the path no longer names returns `Ok(None)`.
     pub async fn backup_database_matches(&self, root: &Path) -> Result<Option<bool>> {
         let Some(saved) = read(root) else {
             return Ok(None);
@@ -628,9 +694,10 @@ mod tests {
             None
         );
         fs::write(&file, identity.to_string()).unwrap();
+        // Without connecting there is no schema to compare: no answer.
         assert_eq!(
             Database::configured_backup_matches(&cfg(url)).unwrap(),
-            Some(true)
+            None
         );
         assert_eq!(
             Database::configured_backup_matches(&cfg("postgresql://db.invalid/different")).unwrap(),
@@ -726,7 +793,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn swapped_sqlite_file_is_never_published_or_matched() {
         let dir = tempfile::tempdir().unwrap();
@@ -775,6 +842,147 @@ mod tests {
         db.close().await;
     }
 
+    /// Wait until the pool's connection is idle again, so the next call
+    /// reuses the connection the pool already has.
+    async fn wait_idle(pool: &sqlx::SqlitePool) {
+        for _ in 0..100 {
+            if pool.num_idle() > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("pool did not return its connection to the idle queue");
+    }
+
+    /// The pool's connection keeps the original file. A copy now sits at the
+    /// path and this process holds the copy open, as a second connection
+    /// would. The check must look at the connection that read the revision,
+    /// not at whatever this process has open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stale_connection_is_never_published_while_another_holds_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let moved = dir.path().join("moved.db");
+        let db = Database::connect(&format!("sqlite:///{}", path.display()))
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!();
+        };
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(pool)
+            .await
+            .unwrap();
+        wait_idle(pool).await;
+        fs::rename(&path, &moved).unwrap();
+        fs::copy(&moved, &path).unwrap();
+        let _replacement = fs::File::open(&path).unwrap();
+        assert!(db.record_backup_database(dir.path()).await.is_err());
+        wait_idle(pool).await;
+        assert!(!dir.path().join(MARKER).exists());
+        fs::write(
+            dir.path().join(MARKER),
+            sqlite(&path, HEAD).unwrap().to_string(),
+        )
+        .unwrap();
+        assert_eq!(db.backup_database_matches(dir.path()).await.unwrap(), None);
+        db.close().await;
+    }
+
+    /// A marker written before file IDs existed (no `identity`, or `null` as
+    /// native Windows wrote) is upgraded by `migrate` when it names the same
+    /// file, so the viewer can confirm the match before the next backup.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn a_migration_upgrades_a_legacy_marker_of_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("backup.db");
+        let db = Database::connect(&format!("sqlite:///{}", path.display()))
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        db.record_backup_database(root).await.unwrap();
+        let current = read(root).unwrap();
+        assert!(!current["identity"].is_null());
+        let mut null = current.clone();
+        null["identity"] = Value::Null;
+        let mut absent = current.clone();
+        absent.as_object_mut().unwrap().remove("identity");
+        for mut legacy in [null, absent] {
+            legacy["revision"] = "001".into();
+            fs::write(root.join(MARKER), legacy.to_string()).unwrap();
+            assert_eq!(db.backup_database_matches(root).await.unwrap(), Some(false));
+            db.record_migrated_database(root).await.unwrap();
+            assert_eq!(read(root).as_ref(), Some(&current));
+            assert_eq!(db.backup_database_matches(root).await.unwrap(), Some(true));
+        }
+        // Control: a legacy marker of another file is never replaced.
+        let mut other = current.clone();
+        other["file"] = root.join("other.db").to_str().unwrap().into();
+        other["identity"] = Value::Null;
+        fs::write(root.join(MARKER), other.to_string()).unwrap();
+        db.record_migrated_database(root).await.unwrap();
+        assert_eq!(read(root), Some(other));
+        db.close().await;
+    }
+
+    /// SQLite's own handle names the file it reads. Reopening the path would
+    /// follow a junction that now points at another folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_identity_follows_the_open_handle_through_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let (a, b, link) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("link"),
+        );
+        for folder in [&root, &a, &b] {
+            fs::create_dir(folder).unwrap();
+        }
+        let junction = |target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        junction(&a);
+        let url = format!("sqlite:///{}", link.join("archive.db").display());
+        let db = Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!();
+        };
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(pool)
+            .await
+            .unwrap();
+        db.record_backup_database(&root).await.unwrap();
+        assert_eq!(db.backup_database_matches(&root).await.unwrap(), Some(true));
+        wait_idle(pool).await;
+        // `db` still holds the file in `a`. Point the junction at a copy in `b`.
+        fs::copy(a.join("archive.db"), b.join("archive.db")).unwrap();
+        fs::remove_dir(&link).unwrap();
+        junction(&b);
+        db.record_backup_database(&root).await.unwrap();
+        let viewer = Database::connect(&url).await.unwrap();
+        assert_eq!(
+            viewer.backup_database_matches(&root).await.unwrap(),
+            Some(false)
+        );
+        viewer.close().await;
+        db.close().await;
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_sqlite_marker_records_volume_and_file_index() {
@@ -817,8 +1025,9 @@ mod tests {
         let pg_offline = json!({"kind":"postgres","host":"db.invalid","port":5432,"database":"demo","revision":HEAD});
         assert_eq!(same(&pg_a, &pg_a), Some(true));
         assert_eq!(same(&pg_a, &pg_b), Some(false));
-        // Offline config check has no schema and still confirms host/port/db/rev.
-        assert_eq!(same(&pg_a, &pg_offline), Some(true));
+        // The offline check has no schema, so it cannot confirm one.
+        assert_eq!(same(&pg_a, &pg_offline), None);
+        assert_eq!(same(&pg_offline, &pg_offline), None);
         // Legacy marker without schema cannot confirm a live schema.
         assert_eq!(same(&pg_offline, &pg_a), None);
 
