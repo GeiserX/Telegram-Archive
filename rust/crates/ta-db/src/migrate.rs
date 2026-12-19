@@ -329,6 +329,11 @@ fn read_only(error: &sqlx::Error) -> bool {
         if e.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == 8 && c != DBMOVED))
 }
 
+// PostgreSQL insufficient_privilege: the role does not own the table.
+fn not_owner(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(e) if e.code().as_deref() == Some("42501"))
+}
+
 // columns.txt is the ORM's table, ordered primary key and non-key columns.
 // Extra columns and private rollback tables can survive Python upgrades.
 // V10_COLUMNS are v10's own: a 9.x archive at the head lacks them until
@@ -383,6 +388,7 @@ impl Session<'_> {
                     match added {
                         Ok(()) => true,
                         Err(error) if read_only(&error) => false,
+                        Err(error) if not_owner(&error) => return Err(Error::FolderRefNotOwner),
                         Err(error) => return Err(error.into()),
                     }
                 };
@@ -638,8 +644,10 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Give every chat folder a ref. With `allow_read_only`, a read-only
-    /// SQLite archive stops filling instead of failing.
+    /// Give every chat folder a well-formed ref of its own. A NULL, malformed
+    /// or repeated ref is replaced; the first row in (account_id, id) order
+    /// keeps a repeated one. With `allow_read_only`, a read-only SQLite
+    /// archive stops filling instead of failing.
     async fn fill_folder_refs(&mut self, allow_read_only: bool) -> Result<()> {
         let rows: Vec<(i32, i32, Option<String>)> = match self {
             Self::Sqlite(c) => {
@@ -669,7 +677,7 @@ impl Session<'_> {
                 }
             };
             const UPDATE: &str =
-                "UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3 AND ref IS NULL";
+                "UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3";
             let updated = match self {
                 Self::Sqlite(c) => sqlx::query(UPDATE)
                     .bind(&reference)

@@ -593,6 +593,60 @@ async fn head_archive_from_9x_gains_folder_refs_and_opens_read_only_without_them
 }
 
 #[tokio::test]
+async fn migrate_repairs_null_malformed_and_repeated_folder_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_folder_refs(&path).await;
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
+    let db = connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Account 1 gets folders 3 and 4 as well; plant a repeated pair, a
+    // malformed ref, a good ref and a NULL.
+    let good = "g".repeat(22);
+    let pair = "p".repeat(22);
+    sqlx::raw_sql(
+        "INSERT INTO chat_folders (account_id,id,title) VALUES (1,3,'c'),(1,4,'d'),(1,5,'e')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (account, id, value) in [
+        (1, 2, Some(pair.as_str())),
+        (2, 2, Some(pair.as_str())),
+        (1, 3, Some("bad!")),
+        (1, 4, Some(good.as_str())),
+        (1, 5, None),
+    ] {
+        sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3")
+            .bind(value)
+            .bind(account)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    db.close().await;
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
+    let refs = folder_refs(&url).await;
+    // Order: (1,2) (1,3) (1,4) (1,5) (2,2).
+    assert_eq!(refs[0].as_deref(), Some(pair.as_str()), "the first of a pair keeps it");
+    assert_eq!(refs[2].as_deref(), Some(good.as_str()), "a good ref stays");
+    let distinct: std::collections::HashSet<_> = refs.iter().collect();
+    assert_eq!(distinct.len(), refs.len(), "{refs:?}");
+    for reference in &refs {
+        let reference = reference.as_deref().unwrap();
+        assert_eq!(reference.len(), 22, "{refs:?}");
+        assert!(
+            reference
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_failure_other_than_read_only_still_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.db");
