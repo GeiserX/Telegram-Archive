@@ -538,6 +538,20 @@ def test_failed_reference_is_a_finding_not_a_pass(tmp_path):
     assert next(note for note in notes if note["note"] == "viewer-answers")["answers"] == {}
 
 
+def test_failed_viewer_finding_omits_the_error_text(tmp_path):
+    canary = "canary-failed-viewer-message-do-not-leak"
+
+    def broken(side, viewer, target, found):
+        if viewer == "python":
+            raise RuntimeError(canary)
+        return None
+
+    findings, _ = stage(tmp_path, Stub(broken))
+    failed = [item for item in findings if item["kind"] == "viewer-failed"]
+    assert failed and all(item["detail"] == "RuntimeError" for item in failed)
+    assert canary not in json.dumps(findings)
+
+
 def test_answers_without_fixture_rows_fail(tmp_path):
     def empty(side, viewer, target, found):
         return {
