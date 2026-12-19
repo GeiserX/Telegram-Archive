@@ -37,6 +37,7 @@ A few results differ on unusual archives.
 - [Media retries](../configuration/media.md#within-a-run). 10.0 uses `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` as 9.x does, while it archives messages, in the retry pass at the end of the run and when `VERIFY_MEDIA` downloads a file again. A timeout or a short file is retried at once within those attempts.
 - [Database selection](../configuration/database.md#how-the-database-location-is-resolved). If `DATABASE_URL` is empty and `DB_TYPE` is unknown, the program warns and uses SQLite. Set `DB_TYPE=sqlite` or `DB_TYPE=postgresql` explicitly. Run `config show` in both services to see which setting selected the database.
 - [Viewer login](../viewer/access.md#the-viewer-starts-closed). Review non-default login settings and their sources with `viewer config show`. Password or proxy login disables anonymous access even when `ALLOW_ANONYMOUS_VIEWER=true`.
+- [Backup health check](troubleshooting.md#backup-container). The first start migrates before the scheduler runs and can take many minutes on a large SQLite archive. The container stays healthy while the migration makes progress and turns unhealthy if it stops. The stock compose file needs no change, and a 9.x health check that runs `python3 /app/scripts/healthcheck_backup.py` still runs `archive-tg check-health`. If your compose file replaces the backup health check with another test, switch it to `archive-tg check-health`. Otherwise it cannot see the migration, and `docker compose up --wait` or a tool that restarts unhealthy containers stops a long migration, which then starts again from the beginning.
 - [Viewer health check](troubleshooting.md#viewer-container). The default URL now follows the viewer's `VIEWER_PORT`. Keep an explicit `HEALTHCHECK_URL` to check a fixed address, such as `http://127.0.0.1:8000/api/health`.
 - [Notifications](../viewer/live-updates.md#notification-modes). `ENABLE_NOTIFICATIONS=true` still makes the viewer report notifications as enabled even with `PUSH_NOTIFICATIONS=off`. Remove the old switch and set `PUSH_NOTIFICATIONS` to `off`, `basic` or `full` to keep your preferred mode.
 - [Secrets in diagnostics](troubleshooting.md#secrets-in-diagnostics). `config show` can expose credentials in webhook templates, shell commands and transcription URLs. Remove them from any output you share.
@@ -182,7 +183,7 @@ Do not leave `VERIFY_MEDIA` on in `.env`. It checks every file on every run.
 
 Check that each Telegram identity maps to its existing archive account, even if labels or account positions changed. Stop on an unexpected account, lost grants, missing history or an unexplained change of sync position. Review unresolved items and download failures. Check the integrations you depend on, including login providers, live updates, transcription, notifications, webhooks and exports.
 
-Then start the backup and wait for its startup migration to finish before you start the viewer.
+Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. It prints `Building index` for each one. Do not stop it. If it is stopped anyway, the archive stays unchanged and the next start builds the indexes again. The container is healthy while the migration works, so `--wait` can return before the migration ends. If the log check below finds neither line yet, follow the log with `docker compose logs -f telegram-backup` until both appear.
 
 ```bash
 docker compose up -d --wait telegram-backup
@@ -248,7 +249,7 @@ Check account access, history, search, media and sync positions. If you used the
     docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
     ```
 
-    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log.
+    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. The container is healthy while a long migration works, so `--wait` can return before it ends. Until both lines appear, follow the log with `docker compose logs -f telegram-backup`.
 
     ```bash
     docker compose up -d telegram-viewer
