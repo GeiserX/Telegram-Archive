@@ -71,6 +71,11 @@ class TestArchivedSender(unittest.TestCase):
     def test_without_the_chat_entity_only_the_id_is_known(self):
         self.assertEqual(archived_sender(_message(GROUP), GROUP_ID, None), (GROUP_ID, None))
 
+    def test_a_chat_entity_the_caller_holds_names_the_group(self):
+        message = _message(GROUP)
+        group = SimpleNamespace(title="Test Group")
+        self.assertEqual(archived_sender(message, GROUP_ID, None, group), (GROUP_ID, "Test Group"))
+
     def test_a_known_sender_is_kept(self):
         member = SimpleNamespace(first_name="Sample", last_name="Member")
         message = _message(GROUP, from_id=PeerUser(777), chat=SimpleNamespace(title="Test Group"))
@@ -115,7 +120,8 @@ class TestListenerStoresTheGroup:
         group = SimpleNamespace(title="Test Group")
         event = MagicMock()
         event.chat_id = GROUP_ID
-        event.message = _message(GROUP, post_author="Admin Title", chat=group)
+        # Telethon attached no chat here; the handler's own lookup names the group.
+        event.message = _message(GROUP, post_author="Admin Title")
         event.get_chat = AsyncMock(return_value=group)
         event.get_sender = AsyncMock(return_value=None)
 
@@ -139,9 +145,7 @@ const getCurrentSenderName = (msg) => msg.first_name || msg.username || null;
 def _viewer_script(body: str) -> str:
     html = INDEX_HTML.read_text(encoding="utf-8")
     parts = [VIEWER_PRELUDE]
-    parts.extend(
-        _extract_const_arrow_function(html, name, asynchronous=False) for name in ("getChatName", "getSenderName")
-    )
+    parts.extend(_extract_const_arrow_function(html, name, asynchronous=False) for name in ("getSenderName",))
     parts.append(body)
     return "\n".join(parts)
 
@@ -156,6 +160,14 @@ selectedChat.value = group;
 assert.equal(getSenderName({{ chat_id: {GROUP_ID}, sender_id: null, sender_name: null }}), 'Test Group');
 // The admin's signature still comes first, as for a channel post.
 assert.equal(getSenderName({{ chat_id: {GROUP_ID}, sender_id: null, raw_data: {{ post_author: 'Admin Title' }} }}), 'Admin Title');
+// A row stored with the group as sender but no name.
+assert.equal(getSenderName({{ chat_id: {GROUP_ID}, sender_id: {GROUP_ID}, sender_name: null }}), 'Test Group');
+// A member posting as another channel keeps that channel's id.
+assert.equal(getSenderName({{ chat_id: {GROUP_ID}, sender_id: -100999 }}), 'User -100999');
+// A group with no title never reads "Deleted Account".
+selectedChat.value = {{ id: {GROUP_ID}, type: 'supergroup', title: null }};
+assert.equal(getSenderName({{ chat_id: {GROUP_ID}, sender_id: null }}), 'Unknown');
+selectedChat.value = group;
 // A row from another chat is not given this chat's name.
 assert.equal(getSenderName({{ chat_id: -100999, sender_id: null }}), 'Unknown');
 // A private chat with no sender says it does not know.

@@ -357,6 +357,37 @@ class TestViewer:
         web_main._attach_message_payload_urls([message], chat)
         assert message["sender_avatar_url"] == f"/media/avatar/{ref}/11"
 
+    async def test_another_channel_as_sender_gets_no_avatar(self, viewer, tmp_path):
+        """A member who posts as another channel keeps initials.
+
+        The reader is entitled to the group, not to that channel, so its
+        avatar file is not served through the group.
+        """
+        other = GROUP - 1
+        chats = tmp_path / "avatars" / "chats"
+        chats.mkdir(parents=True)
+        (chats / f"{other}_{PHOTO_SEEN_BY_A}.jpg").write_bytes(b"other channel photo")
+        await viewer.upsert_chat({"id": GROUP, "type": "group", "title": "Test Group"}, account_id=1)
+        await viewer.insert_message(
+            {
+                "id": 12,
+                "chat_id": GROUP,
+                "sender_id": other,
+                "date": datetime(2026, 4, 1, 12, 0, 0),
+                "text": "hi",
+                "raw_data": {},
+            },
+            account_id=1,
+        )
+        ref = await _ref(viewer, GROUP, 1)
+        resp = await _get(f"/media/avatar/{ref}/12")
+        assert resp.status_code == 404
+
+        chat = web_main.ChatContext(account_id=1, chat_id=GROUP, ref=ref, type="group")
+        message = {"id": 12, "sender_id": other}
+        web_main._attach_message_payload_urls([message], chat)
+        assert message["sender_avatar_url"] is None
+
     async def test_photo_recorded_before_its_file_lands_is_served_once_downloaded(self, viewer, tmp_path):
         """The backup upserts the row before it downloads the file. A request in
         that window falls back to the newest file; the fallback must not be cached

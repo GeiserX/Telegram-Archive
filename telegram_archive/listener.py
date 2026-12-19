@@ -1947,7 +1947,7 @@ class TelegramListener:
 
                 whole = await complete_rich_message(self.client, message)
                 # An anonymous group admin posts as the group, so the group is the sender (#862).
-                sender_id, sender_name = archived_sender(message, chat_id, sender)
+                sender_id, sender_name = archived_sender(message, chat_id, sender, chat_entity)
                 message_data = {
                     "id": message.id,
                     "chat_id": chat_id,
