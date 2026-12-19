@@ -146,6 +146,11 @@ jobs:
             tar -x -C "$reference"
           mkdir "$reference/rust"
           cp -R rust/parity "$reference/rust/"
+          # rust/parity/viewer/v10_shapes.py reads these when compare.py imports it.
+          mkdir -p "$reference/rust/crates/ta-viewer/api" "$reference/rust/crates/ta-viewer/src"
+          cp rust/crates/ta-viewer/api/generate_openapi.py rust/crates/ta-viewer/api/swagger.html \
+            "$reference/rust/crates/ta-viewer/api/"
+          cp rust/crates/ta-viewer/src/docs.rs "$reference/rust/crates/ta-viewer/src/"
       - name: Seed in each released image and compare the upgrades
         run: |
           read -ra tags <<< "$SHARD_TAGS"

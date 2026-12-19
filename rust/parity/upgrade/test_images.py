@@ -18,6 +18,10 @@ def test_reference_must_use_the_current_comparison(tmp_path):
     (archive / "alembic.ini").touch()
     dest = oracle / "rust/parity"
     shutil.copytree(images.ROOT / "rust/parity", dest)
+    for relative in images.REFERENCE_FILES:
+        if not (oracle / relative).exists():
+            (oracle / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(images.ROOT / relative, oracle / relative)
     args = [
         "v9.14.2",
         "--reference",
@@ -33,6 +37,13 @@ def test_reference_must_use_the_current_comparison(tmp_path):
     assert selected.reference == oracle.resolve()
     assert selected.repo == images.ROOT
     (dest / "viewer/v10_shapes.py").write_text("# stale response expectations\n")
+    with pytest.raises(SystemExit) as error:
+        images.parse(args)
+    assert error.value.code == 2
+    shutil.copyfile(images.ROOT / "rust/parity/viewer/v10_shapes.py", dest / "viewer/v10_shapes.py")
+    images.parse(args)
+    # v10_shapes.py reads ta-viewer files on import; a reference without them cannot compare.
+    (oracle / "rust/crates/ta-viewer/src/docs.rs").unlink()
     with pytest.raises(SystemExit) as error:
         images.parse(args)
     assert error.value.code == 2
