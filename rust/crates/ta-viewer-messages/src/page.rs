@@ -330,16 +330,22 @@ fn sqlite_page(
     let edge = args.id(offset.saturating_add(limit - 1));
     let limit = args.id(limit);
     let offset = args.id(offset);
+    // Only ids go through that sort. The caller's row, with its sender and
+    // version lookups, is read for the page alone, not for every row the
+    // offset skips (#880).
     format!(
-        "{bound} AND m.date >= COALESCE((
-            SELECT substr(m.date,1,19) FROM messages m WHERE {predicate}{bound}
-            ORDER BY m.date DESC LIMIT 1 OFFSET {edge}
-        ), '')
-        ORDER BY substr(m.date,1,19) DESC,
-                 substr(substr(m.date,21) || '000000',1,6) DESC, m.id DESC
-        LIMIT {limit} OFFSET {offset}"
+        " AND m.id IN (
+            SELECT m.id FROM messages m WHERE {predicate}{bound} AND m.date >= COALESCE((
+                SELECT substr(m.date,1,19) FROM messages m WHERE {predicate}{bound}
+                ORDER BY m.date DESC LIMIT 1 OFFSET {edge}
+            ), '')
+            ORDER BY {SQLITE_ORDER} LIMIT {limit} OFFSET {offset}
+        ) ORDER BY {SQLITE_ORDER}"
     )
 }
+
+const SQLITE_ORDER: &str = "substr(m.date,1,19) DESC,
+    substr(substr(m.date,21) || '000000',1,6) DESC, m.id DESC";
 
 impl Window {
     fn clause(self, args: &mut Args, db: &Database, predicate: &str) -> String {
@@ -465,6 +471,136 @@ pub(crate) async fn read(chat: &Chat, filters: &Filters, window: Window) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The SQLite offset window as it was before #880: the caller's full row,
+    // with every correlated lookup, went through the sort.
+    fn legacy_sqlite_page(
+        args: &mut Args,
+        predicate: &str,
+        limit: i64,
+        offset: i64,
+        date: Option<NaiveDateTime>,
+        before_id: Option<i64>,
+    ) -> String {
+        let offset = if date.is_some() { 0 } else { offset };
+        let mut bound = String::new();
+        if let Some(date) = date {
+            let first = args.date(date);
+            bound = if let Some(id) = before_id {
+                let last = args.text(date.format("%F %T%.6f999").to_string());
+                let id = args.id(id);
+                format!(" AND m.date<={last} AND (m.date<{first} OR m.id<{id})")
+            } else {
+                format!(" AND m.date<{first}")
+            };
+        }
+        let edge = args.id(offset.saturating_add(limit - 1));
+        let limit = args.id(limit);
+        let offset = args.id(offset);
+        format!(
+            "{bound} AND m.date >= COALESCE((
+                SELECT substr(m.date,1,19) FROM messages m WHERE {predicate}{bound}
+                ORDER BY m.date DESC LIMIT 1 OFFSET {edge}
+            ), '')
+            ORDER BY {SQLITE_ORDER} LIMIT {limit} OFFSET {offset}"
+        )
+    }
+
+    // Six spellings per second, ids running against the dates, so ties
+    // cross page edges: ".1" and ".100000" are one instant, "" and
+    // ".000000" another. Other chats and accounts interleave.
+    const TIED: &str = "
+INSERT INTO accounts(id,label) VALUES(2,'second');
+INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+ (1,10,'a','group',0),(1,11,'b','group',0),(2,10,'c','group',0),(2,11,'d','group',0);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<90)
+INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+SELECT CASE WHEN i%9=0 THEN 2 ELSE 1 END, CASE WHEN i%7=0 THEN 11 ELSE 10 END, 1000-i,
+  '2025-01-01 00:00:' || printf('%02d', i/6) ||
+  CASE i%6 WHEN 0 THEN '' WHEN 1 THEN '.1' WHEN 2 THEN '.100000' WHEN 3 THEN '.05'
+           WHEN 4 THEN '.000000' ELSE '.999999' END, 0, 0
+FROM n;
+INSERT INTO message_versions(account_id,chat_id,message_id,date,change_hash,text,captured_at)
+SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM messages WHERE id%5=0;";
+
+    async fn tied() -> Database {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(TIED).execute(pool).await.unwrap();
+        db
+    }
+
+    async fn ids(
+        db: &Database,
+        legacy: bool,
+        window: (i64, i64, Option<NaiveDateTime>, Option<i64>),
+    ) -> Vec<Value> {
+        let (limit, offset, date, before_id) = window;
+        let mut args = Args::default();
+        let predicate = format!("m.account_id={} AND m.chat_id={}", args.id(1), args.id(10));
+        let clause = if legacy {
+            legacy_sqlite_page(&mut args, &predicate, limit, offset, date, before_id)
+        } else {
+            sqlite_page(&mut args, &predicate, limit, offset, date, before_id)
+        };
+        let sql = format!("SELECT m.id FROM messages m WHERE {predicate}{clause}");
+        args.rows(db, sql).await.ok().unwrap()
+    }
+
+    #[tokio::test]
+    async fn sqlite_offset_page_matches_the_legacy_window() {
+        let db = tied().await;
+        let cursor = NaiveDateTime::parse_from_str("2025-01-01 00:00:07.1", "%F %T%.f").unwrap();
+        let mut compared = 0;
+        for limit in [1, 4, 50] {
+            for offset in 0..=80 {
+                for (date, before_id) in [
+                    (None, None),
+                    (Some(cursor), None),
+                    (Some(cursor), Some(955)),
+                ] {
+                    let window = (limit, offset, date, before_id);
+                    let expected = ids(&db, true, window).await;
+                    assert_eq!(ids(&db, false, window).await, expected, "{window:?}");
+                    compared += usize::from(!expected.is_empty());
+                }
+            }
+        }
+        // The deepest pages are empty; the others must have compared rows.
+        assert!(compared > 150, "{compared}");
+    }
+
+    #[tokio::test]
+    async fn sqlite_offset_page_reads_full_rows_for_the_page_only() {
+        let db = tied().await;
+        let mut args = Args::default();
+        let predicate = format!("m.account_id={} AND m.chat_id={}", args.id(1), args.id(10));
+        let clause = sqlite_page(&mut args, &predicate, 50, 50_000, None, None);
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT m.id, (SELECT COUNT(*) FROM message_versions v
+                WHERE v.account_id=m.account_id AND v.chat_id=m.chat_id AND v.message_id=m.id)
+            FROM messages m WHERE {predicate}{clause}"
+        );
+        let plan = args.rows(&db, sql).await.ok().unwrap();
+        // The outer row, the one carrying the lookups, is read by primary
+        // key for the ids of the page. A date range here means every
+        // skipped row is read and sorted with its lookups.
+        let outer = plan
+            .iter()
+            .filter(|row| row["parent"] == 0)
+            .map(|row| row["detail"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert!(
+            outer
+                .first()
+                .is_some_and(|line| line.starts_with("SEARCH m USING")
+                    && line.ends_with("(account_id=? AND chat_id=? AND id=?)")),
+            "{plan:?}"
+        );
+    }
 
     #[test]
     fn pending_media_filter_binds_every_dynamic_value() {
