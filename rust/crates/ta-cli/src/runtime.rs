@@ -51,6 +51,12 @@ fn options(cfg: &Config, index: usize) -> JobResult<Options> {
 /// no longer share a session.
 pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using this account's session. Two processes on one Telegram session can lose the login, so this one stops. Stop the other process first. A standalone listener cannot run beside a backup or the schedule command: for backups and live updates together, run the schedule command alone.";
 
+/// What a rejected session tells the user, the same for every command and
+/// for the scheduler: 9.14.2's sign-in sentence and login page, by account.
+pub(crate) fn signed_out(index: usize) -> String {
+    format!("Account {index}: {}", ta_backup::SIGN_IN)
+}
+
 pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
     resume_until(cfg, index, std::future::pending()).await
 }
@@ -89,11 +95,17 @@ async fn try_resume(
     .map_err(|e| {
         // Best effort: a closed stderr must not panic a run that still holds
         // other accounts' clients.
-        if matches!(e, ta_telegram::Error::StoreHeld(_)) {
-            ta_say::err!("Account {index}: {STORE_HELD}");
-            Unresumed::Held
-        } else {
-            Unresumed::Failed
+        match e {
+            ta_telegram::Error::StoreHeld(_) => {
+                ta_say::err!("Account {index}: {STORE_HELD}");
+                Unresumed::Held
+            }
+            // As 9.14.2's connect() says before it gives up on the account.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                ta_say::err!("{}", signed_out(index));
+                Unresumed::Failed
+            }
+            _ => Unresumed::Failed,
         }
     })
 }
@@ -560,6 +572,10 @@ impl BackupJobs for Jobs<'_> {
                     slot.defer(seconds);
                     return Err(JobError);
                 }
+                Err(ta_capture::CaptureError::Unauthorized) => {
+                    ta_say::err!("{}", signed_out(i));
+                    return Err(JobError);
+                }
                 // Retry once, on a fresh client, only when the sender pool
                 // itself stopped mid-sweep. Other failures wait for a tick.
                 Err(ta_capture::CaptureError::Telegram) if !healed => {
@@ -671,7 +687,12 @@ impl BackupJobs for Jobs<'_> {
         let summary =
             crate::gaps::scan_account(self.db, client.as_ref().ok_or(JobError)?, scope, None)
                 .await
-                .map_err(|_| JobError)?;
+                .map_err(|e| {
+                    if matches!(e, ta_backup::Error::Unauthorized) {
+                        ta_say::err!("{}", signed_out(account.index));
+                    }
+                    JobError
+                })?;
         Ok(summary.errors as u64)
     }
 

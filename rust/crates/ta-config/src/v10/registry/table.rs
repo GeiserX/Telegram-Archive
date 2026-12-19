@@ -109,7 +109,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "CHECKPOINT_INTERVAL",
         Some("1"),
-        "Accepted for 9.x compatibility. A value must still be an integer, but 10.0 saves a chat's progress after every batch.",
+        "Batches the backup writes before it saves a chat's position, as in 9.x. A finished chat always saves the rest. Values below 1 mean 1.",
     )
     .backup(),
     row(
@@ -196,7 +196,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "DOWNLOAD_TIMEOUT_SECONDS",
         Some("3600"),
-        "Time limit for one download attempt. 0 turns the limit off.",
+        "Time limit for one download attempt by the backup. 0 turns the limit off. Live listener downloads have no time limit, as in 9.x.",
     )
     .backup(),
     row(
@@ -245,7 +245,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "EVENT_WEBHOOK_HEADERS",
         Some(""),
-        "Extra request headers as a JSON object.",
+        "Extra request headers as a JSON object. They travel in cleartext unless EVENT_WEBHOOK_URL is https://. See [Settings](../configuration/event-webhook.md#settings).",
     )
     .hidden()
     .backup(),

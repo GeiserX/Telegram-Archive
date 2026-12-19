@@ -35,7 +35,6 @@ A few results differ on unusual archives.
 - [Chat selection by account](../configuration/choosing-chats.md#check-each-account). Run `config check` for validation errors and warnings. Review the `TG_ACCOUNT_<N>_*` overrides and their sources in `config show` before capture.
 - [Deletion settings](../configuration/schedule.md#settings-that-can-delete-data). Check the settings directly. At `INFO`, `DEBUG` or `NOTSET`, startup lists enabled `*_DELETE_EXISTING` switches separately. Only `schedule` and `listener` show `DELETION_MODE`, and only with `ENABLE_LISTENER=true` and `LISTEN_DELETIONS=true`. To keep the 9.x defaults, use `DELETION_MODE=soft` and leave all three `*_DELETE_EXISTING` switches off.
 - [Media retries](../configuration/media.md#within-a-run). 10.0 uses `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` as 9.x does, while it archives messages, in the retry pass at the end of the run and when `VERIFY_MEDIA` downloads a file again. A timeout or a short file is retried at once within those attempts.
-- [Saved progress](../configuration/schedule.md#where-a-run-picks-up). 10.0 accepts `CHECKPOINT_INTERVAL` but ignores its value, and it logs no warning. The backup saves after every batch, as it did with the 9.x default `CHECKPOINT_INTERVAL=1`.
 - [Database selection](../configuration/database.md#how-the-database-location-is-resolved). If `DATABASE_URL` is empty and `DB_TYPE` is unknown, the program warns and uses SQLite. Set `DB_TYPE=sqlite` or `DB_TYPE=postgresql` explicitly. Run `config show` in both services to see which setting selected the database.
 - [Viewer login](../viewer/access.md#the-viewer-starts-closed). Review non-default login settings and their sources with `viewer config show`. Password or proxy login disables anonymous access even when `ALLOW_ANONYMOUS_VIEWER=true`.
 - [Viewer health check](troubleshooting.md#viewer-container). The default URL now follows the viewer's `VIEWER_PORT`. Keep an explicit `HEALTHCHECK_URL` to check a fixed address, such as `http://127.0.0.1:8000/api/health`.
@@ -64,7 +63,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 #### 1. Stop 9.x and verify a backup { #record-100 }
 
-**Stop 9.x by hand.** No released 9.x, up to 9.14.2, takes a session lock, so 10.0 cannot detect a running 9.x. 10.0 takes `.tg-archive.lock`, the lock file 9.x development builds take, only while it imports a 9.x login. The import stops while another process holds it. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
+**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 takes `.tg-archive.lock` in the session folder while it runs. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while 9.15.0 runs. After the import, 10.0 cannot detect a 9.15.0 that starts. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 

@@ -118,7 +118,10 @@ pub(super) async fn run(ctx: Context<'_>, chat_id: Option<i64>) -> HandlerResult
             match result {
                 Ok(summary) if accounts.len() == 1 => return summary.print(ctx.out, ctx.err),
                 Ok(summary) => total.add_account(summary),
-                Err(_) => {
+                Err(e) => {
+                    if matches!(e, Error::Unauthorized) {
+                        writeln!(ctx.err, "{}", runtime::signed_out(i))?;
+                    }
                     failed += 1;
                     writeln!(ctx.err, "Account {i}: gap-fill failed.")?;
                 }
@@ -207,8 +210,11 @@ impl<S: Source> Scan<'_, S> {
         let mut summary = Summary::default();
         for chat in self.chats(requested).await? {
             summary.chats_scanned += 1;
-            if self.scan_chat(chat, &mut summary).await.is_err() {
-                summary.errors += 1;
+            match self.scan_chat(chat, &mut summary).await {
+                Ok(()) => {}
+                // Every later request would be rejected too.
+                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                Err(_) => summary.errors += 1,
             }
         }
         if summary.total_recovered > 0 {
@@ -279,6 +285,7 @@ impl<S: Source> Scan<'_, S> {
                 .await
             {
                 Ok(count) => detail.recovered += count,
+                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
                 Err(_) => summary.errors += 1,
             }
         }
@@ -333,6 +340,7 @@ impl<S: Source> Scan<'_, S> {
                     .await;
                 match prepared {
                     Ok(row) => batch.rows.push(row),
+                    Err(Error::Unauthorized) => return Err(Error::Unauthorized),
                     Err(_) => {
                         *skipped += 1;
                         continue;

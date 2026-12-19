@@ -39,7 +39,7 @@ impl Source for Backup<'_> {
         let peer = self
             .peer(id)
             .await
-            .map_err(|_| Error::Client)?
+            .map_err(rejected)?
             .ok_or(Error::Client)?;
         let e::messages::PeerDialogs::Dialogs(reply) = match self.peer_dialogs(&[peer]).await {
             Ok(reply) => reply,
@@ -51,7 +51,7 @@ impl Source for Backup<'_> {
             {
                 return Ok(None);
             }
-            Err(_) => return Err(Error::Client),
+            Err(e) => return Err(rejected(e)),
         };
         for user in reply.users {
             if let e::User::User(u) = user
@@ -96,7 +96,7 @@ impl Source for Backup<'_> {
         let history = self
             .history(peer, after, Some(before), 100)
             .await
-            .map_err(|_| Error::Client)?;
+            .map_err(rejected)?;
         let received = chrono::Utc::now().naive_utc();
         let (users, chats) = match history.raw() {
             Messages::Messages(p) => (&p.users, &p.chats),
@@ -121,6 +121,16 @@ impl Source for Backup<'_> {
         path: &Path,
     ) -> Result<()> {
         ta_capture::download_attachment_to(*self, peer, id, file, config, path).await
+    }
+}
+
+/// A rejected session ends the gap fill, as it ends the sweep: no later chat
+/// can succeed, so the caller stops and reports a sign-in problem. Any other
+/// Telegram error costs only the chat or range it hit.
+pub(super) fn rejected(error: ta_telegram::Error) -> Error {
+    match error {
+        ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => Error::Unauthorized,
+        _ => Error::Client,
     }
 }
 
