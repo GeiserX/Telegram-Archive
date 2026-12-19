@@ -113,16 +113,18 @@ pub async fn attach(chat: &Chat, rows: &mut [Value], ids: &[i64]) -> Result<()> 
     let mut args = Args::scoped(chat);
     let list = args.ids(ids);
     let mut attachments = args.rows(chat.db(), format!("SELECT message_id,id,type,file_path,file_name,file_size,
-        mime_type,width,height,duration,skip_reason,downloaded FROM media WHERE account_id=$1 AND chat_id=$2
+        mime_type,width,height,duration,skip_reason,downloaded,content_hash FROM media WHERE account_id=$1 AND chat_id=$2
         AND message_id IN ({list}) ORDER BY message_id,downloaded DESC,id")).await?;
     if !chat.principal.no_download && chat.viewer.transcripts && !attachments.is_empty() {
         // Transcript storage is optional. A failure must not hide the page.
-        let _ = transcripts(chat, &mut attachments, ids).await;
+        let _ = transcripts(chat, &mut attachments).await;
     }
     let mut by_message: HashMap<i64, Vec<Value>> = HashMap::new();
     for mut a in attachments.drain(..) {
         let id = number(&a, "message_id")?;
-        a.as_object_mut().unwrap().remove("message_id");
+        let object = a.as_object_mut().unwrap();
+        object.remove("message_id");
+        object.remove("content_hash");
         by_message.entry(id).or_default().push(a);
     }
     for (row, &id) in rows.iter_mut().zip(ids) {
@@ -327,39 +329,140 @@ fn turns(segments: Value) -> Value {
     }
 }
 
-async fn transcripts(chat: &Chat, attachments: &mut [Value], ids: &[i64]) -> Result<()> {
-    let mut args = Args::scoped(chat);
-    let list = args.ids(ids);
-    // Only a media item without direct transcripts falls back to identical
-    // audio in this account. This includes rows left behind by twin cleanup.
-    // A known owner must be in this chat. After twin cleanup only the storage
-    // id remains, so match the literal chat_message_ prefix (escape both underscores).
-    let sql = format!("SELECT a.id AS owner_id,t.id,t.status,t.error,t.text,t.language,t.source,
+fn direct_transcripts_sql(media_ids: &str) -> String {
+    format!(
+        "SELECT t.media_id AS owner_id,t.id,t.status,t.error,t.text,t.language,t.source,
         t.engine_name,t.engine_version,t.preset,t.models,t.confidence,t.duration_s,t.requested_at,
-        t.completed_at,t.segments FROM media a JOIN media_transcripts t ON t.account_id=a.account_id
-        AND (a.id=t.media_id OR (t.status='done' AND t.idempotency_key=a.content_hash
-            AND NOT EXISTS (SELECT 1 FROM media_transcripts d WHERE d.account_id=a.account_id AND d.media_id=a.id)
-            AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id
-                    AND o.chat_id=a.chat_id)
-                OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
-                    AND v.media_id=t.media_id AND v.chat_id=a.chat_id)
-                OR (t.media_id LIKE (a.chat_id || '!_' || a.message_id || '!_%') ESCAPE '!'
-                    AND NOT EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id)
-                    AND NOT EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
-                        AND v.media_id=t.media_id)))))
-        WHERE a.account_id=$1 AND a.chat_id=$2 AND a.message_id IN ({list}) ORDER BY t.id DESC");
+        t.completed_at,t.segments FROM media_transcripts t
+        WHERE t.account_id=$1 AND t.media_id IN ({media_ids}) ORDER BY t.id DESC"
+    )
+}
+
+fn twin_transcripts_sql(hashes: &str) -> String {
+    // Materialize the idempotency_key lookup so SQLite uses
+    // ix_media_transcripts_idempotency_key instead of scanning every
+    // status='done' or account_id row, then check ownership on the small
+    // candidate set.
+    format!(
+        "WITH candidates AS MATERIALIZED (
+            SELECT t.id,t.account_id,t.media_id,t.idempotency_key,t.status,t.error,t.text,
+                t.language,t.source,t.engine_name,t.engine_version,t.preset,t.models,
+                t.confidence,t.duration_s,t.requested_at,t.completed_at,t.segments
+            FROM media_transcripts t WHERE t.idempotency_key IN ({hashes})
+        )
+        SELECT c.id,c.media_id,c.idempotency_key,c.status,c.error,c.text,c.language,c.source,
+            c.engine_name,c.engine_version,c.preset,c.models,c.confidence,c.duration_s,
+            c.requested_at,c.completed_at,c.segments,
+            CASE WHEN EXISTS (SELECT 1 FROM media o WHERE o.account_id=$1 AND o.id=c.media_id
+                    AND o.chat_id=$2)
+                OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=$1
+                    AND v.media_id=c.media_id AND v.chat_id=$2)
+                THEN 1 ELSE 0 END AS owned_in_chat,
+            CASE WHEN NOT EXISTS (SELECT 1 FROM media o WHERE o.account_id=$1 AND o.id=c.media_id)
+                AND NOT EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=$1
+                    AND v.media_id=c.media_id)
+                THEN 1 ELSE 0 END AS orphan_owner
+        FROM candidates c WHERE c.account_id=$1 AND c.status='done' ORDER BY c.id DESC"
+    )
+}
+
+fn shape_transcript(t: &mut Value) {
+    let segments = t
+        .as_object_mut()
+        .unwrap()
+        .remove("segments")
+        .unwrap_or_default();
+    t["turns"] = turns(decode(&segments));
+    let models = decode(&t["models"]);
+    t["models"] = if models.is_array() { models } else { json!([]) };
+}
+
+async fn transcripts(chat: &Chat, attachments: &mut [Value]) -> Result<()> {
+    let media_ids: Vec<&str> = attachments
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    if media_ids.is_empty() {
+        return Ok(());
+    }
+    let mut direct_args = Args::default();
+    direct_args.id(chat.account);
+    let list = direct_args.texts(&media_ids);
     let mut views: HashMap<String, Vec<Value>> = HashMap::new();
-    for mut t in args.rows(chat.db(), sql).await? {
-        let object = t.as_object_mut().unwrap();
-        let owner = object.remove("owner_id").unwrap_or_default();
-        let segments = object.remove("segments").unwrap_or_default();
-        t["turns"] = turns(decode(&segments));
-        let models = decode(&t["models"]);
-        t["models"] = if models.is_array() { models } else { json!([]) };
+    for mut t in direct_args
+        .rows(chat.db(), direct_transcripts_sql(&list))
+        .await?
+    {
+        let owner = t
+            .as_object_mut()
+            .unwrap()
+            .remove("owner_id")
+            .unwrap_or_default();
+        shape_transcript(&mut t);
         views
             .entry(owner.as_str().unwrap_or_default().to_owned())
             .or_default()
             .push(t);
+    }
+
+    // Only a media item without direct transcripts falls back to identical
+    // audio in this account. This includes rows left behind by twin cleanup.
+    // A known owner must be in this chat. After twin cleanup only the storage
+    // id remains, so match the literal chat_message_ prefix.
+    let mut missing_by_hash: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
+    for a in attachments.iter() {
+        let Some(id) = a["id"].as_str() else {
+            continue;
+        };
+        if views.contains_key(id) {
+            continue;
+        }
+        let Some(hash) = a["content_hash"].as_str() else {
+            continue;
+        };
+        let message_id = number(a, "message_id")?;
+        missing_by_hash
+            .entry(hash)
+            .or_default()
+            .push((id, message_id));
+    }
+    if !missing_by_hash.is_empty() {
+        let hashes: Vec<&str> = missing_by_hash.keys().copied().collect();
+        let mut twin_args = Args::scoped(chat);
+        let hash_list = twin_args.texts(&hashes);
+        for mut t in twin_args
+            .rows(chat.db(), twin_transcripts_sql(&hash_list))
+            .await?
+        {
+            let object = t.as_object_mut().unwrap();
+            let media_id = object.remove("media_id").unwrap_or_default();
+            let media_id = media_id.as_str().unwrap_or_default();
+            let key = object.remove("idempotency_key").unwrap_or_default();
+            let key = key.as_str().unwrap_or_default();
+            let owned_in_chat = object
+                .remove("owned_in_chat")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|n| n != 0);
+            let orphan_owner = object
+                .remove("orphan_owner")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|n| n != 0);
+            shape_transcript(&mut t);
+            let Some(owners) = missing_by_hash.get(key) else {
+                continue;
+            };
+            for &(owner_id, message_id) in owners {
+                let allowed = owned_in_chat
+                    || (orphan_owner
+                        && media_id.starts_with(&format!("{}_{}_", chat.id, message_id)));
+                if allowed {
+                    views
+                        .entry(owner_id.to_owned())
+                        .or_default()
+                        .push(t.clone());
+                }
+            }
+        }
     }
     for a in attachments {
         let rows = views
@@ -383,4 +486,79 @@ async fn transcripts(chat: &Chat, attachments: &mut [Value], ids: &[i64]) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{direct_transcripts_sql, twin_transcripts_sql};
+    use sqlx::{AssertSqlSafe, Row};
+    use ta_db::Database;
+
+    #[tokio::test]
+    async fn sqlite_transcript_queries_use_indexes_without_scanning_all_transcripts() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+
+        let direct_sql = format!("EXPLAIN QUERY PLAN {}", direct_transcripts_sql("$2,$3,$4"));
+        let direct_plan: Vec<String> = sqlx::query(AssertSqlSafe(direct_sql))
+            .bind(1_i64)
+            .bind("m1")
+            .bind("m2")
+            .bind("m3")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect();
+        assert!(
+            direct_plan.iter().any(|line| {
+                line.contains("ix_media_transcripts_account_media")
+                    && line.contains("account_id=? AND media_id=?")
+            }),
+            "direct query must use (account_id, media_id) index, got: {direct_plan:?}"
+        );
+        assert!(
+            !direct_plan.iter().any(|line| line.starts_with("SCAN t")),
+            "direct query must not scan media_transcripts, got: {direct_plan:?}"
+        );
+
+        let twin_sql = format!("EXPLAIN QUERY PLAN {}", twin_transcripts_sql("$3,$4,$5"));
+        let twin_plan: Vec<String> = sqlx::query(AssertSqlSafe(twin_sql))
+            .bind(1_i64)
+            .bind(8_i64)
+            .bind("h1")
+            .bind("h2")
+            .bind("h3")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect();
+        assert!(
+            twin_plan.iter().any(|line| {
+                line.contains("ix_media_transcripts_idempotency_key")
+                    && line.contains("idempotency_key=?")
+            }),
+            "twin query must use ix_media_transcripts_idempotency_key, got: {twin_plan:?}"
+        );
+        assert!(
+            !twin_plan
+                .iter()
+                .any(|line| line.contains("ix_media_transcripts_status")
+                    || line.contains("(account_id=?)")
+                    || line.starts_with("SCAN t")),
+            "twin query must not scan by status or account_id alone, got: {twin_plan:?}"
+        );
+        assert!(
+            !twin_plan
+                .iter()
+                .any(|line| line.starts_with("SCAN o") || line.starts_with("SCAN v")),
+            "ownership checks must use indexes on media and media_versions, got: {twin_plan:?}"
+        );
+    }
 }
