@@ -3016,10 +3016,8 @@ async fn an_unproven_row_whose_file_is_gone_or_short_downloads_this_file() {
             .await
             .unwrap();
         assert_eq!(client.transfers, 1, "{name}");
-        let new = root
-            .canonicalize()
-            .unwrap()
-            .join(format!("44/{current}_scan.bin"));
+        // Recorded below the media folder as configured, as 9.x does.
+        let new = root.join("44").join(format!("{current}_scan.bin"));
         let row = legacy_state(&pool).await;
         let id = current.to_string();
         assert_eq!(
@@ -3075,7 +3073,7 @@ async fn an_unproven_link_into_a_lost_shared_folder_downloads_this_file() {
         .await
         .unwrap();
     assert_eq!(client.transfers, 1);
-    let new = root.canonicalize().unwrap().join("44/123_scan.bin");
+    let new = root.join("44").join("123_scan.bin");
     let row = legacy_state(&pool).await;
     assert_eq!(
         (row.0.as_deref(), row.5, row.6.as_deref()),
