@@ -71,6 +71,10 @@ pub struct RefreshPolicy {
     pub max_attempts: u64,
     /// Deadline for fetching the message again.
     pub timeout: Duration,
+    /// The first pause after a media location error, doubled per attempt.
+    pub backoff_min: f64,
+    /// The longest such pause, before the jitter.
+    pub backoff_max: f64,
 }
 
 impl RefreshPolicy {
@@ -94,11 +98,49 @@ impl RefreshPolicy {
                 }
             }
         };
+        // As 9.x's `_get_float_env` (telegram_backup.py:142-150, defaults
+        // at :155-156).
+        let float = |key: &str, default: f64| {
+            let Some(raw) = lookup(key) else {
+                return default;
+            };
+            match raw.trim().parse::<f64>() {
+                Ok(value) if !value.is_nan() => value,
+                _ => {
+                    let _ = writeln!(io::stderr(), "Invalid {key}, using default={default:.1}");
+                    default
+                }
+            }
+        };
         Self {
             max_attempts: integer("MEDIA_REFRESH_MAX_ATTEMPTS", 3),
             timeout: Duration::from_secs(integer("MEDIA_REFRESH_TIMEOUT_SECONDS", 120)),
+            backoff_min: float("BACKOFF_MIN_SECONDS", 2.0),
+            backoff_max: float("BACKOFF_MAX_SECONDS", 300.0),
         }
     }
+
+    /// The pause before the next attempt after a media location error, as
+    /// 9.x's `_media_retry_backoff_seconds` (telegram_backup.py:197-204):
+    /// the doubled pause up to its cap, plus 0.5 to 1.5 s. `attempt` counts
+    /// from 0, as there.
+    pub fn location_wait(&self, attempt: u64) -> Duration {
+        use std::hash::{BuildHasher, Hasher};
+        let exponent = attempt.min(1024) as i32;
+        let base = (self.backoff_min * 2.0_f64.powi(exponent)).min(self.backoff_max);
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let jitter = 0.5 + random as f64 / u64::MAX as f64;
+        Duration::try_from_secs_f64((base.max(0.0) + jitter).min(1e9)).unwrap_or(Duration::ZERO)
+    }
+}
+
+/// A download error that a fresh message can fix: an expired reference, or
+/// a media location Telegram reports unavailable or invalid
+/// (telegram_backup.py:5039-5041).
+pub fn refreshable(error: &Error) -> bool {
+    matches!(error, Error::RefreshFile) || error.is_media_location()
 }
 
 pub(crate) fn inaccessible(error: &Error) -> bool {
@@ -350,42 +392,54 @@ pub(crate) async fn transfer(
             None if more => timed_out = true,
             Some(Err(Error::Short)) if more => {}
             None => return Err(Error::Disconnected),
-            Some(Err(Error::RefreshFile)) if more => {
+            Some(Err(error)) if more && refreshable(&error) => {
                 // A refresh that misses its deadline, or fails on Telegram's
                 // side, keeps the current reference and tries the file again,
                 // as 9.x does (telegram_backup.py:4913-4915 and :5004-5018).
-                let Ok(fresh) =
-                    tokio::time::timeout(policy.timeout, source.refresh(peer, id)).await
-                else {
-                    continue;
+                let fresh = 'refresh: {
+                    let Ok(fresh) =
+                        tokio::time::timeout(policy.timeout, source.refresh(peer, id)).await
+                    else {
+                        break 'refresh None;
+                    };
+                    // A refresh that finds no message keeps the current
+                    // reference too: 9.x's refresh returns None and the file
+                    // is tried again (telegram_backup.py:4916-4917 and
+                    // :5004-5018).
+                    let fresh = match fresh {
+                        Ok(fresh) => fresh,
+                        Err(Error::RefreshFile) => break 'refresh None,
+                        Err(e) if passing(&e) => break 'refresh None,
+                        Err(e) => return Err(e),
+                    };
+                    let m = match fresh {
+                        e::Message::Message(m) => m,
+                        e::Message::Empty(_) => break 'refresh None,
+                        e::Message::Service(_) => return Err(Error::RefreshFile),
+                    };
+                    if m.id != id || PeerId::from(&m.peer_id) != peer.id {
+                        return Err(Error::RefreshFile);
+                    }
+                    let (_, file) =
+                        mapping::attachment(m.media.as_ref(), config).ok_or(Error::RefreshFile)?;
+                    if file.id != original.id
+                        || file.kind != original.kind
+                        || file.download.expected_bytes != Some(size)
+                    {
+                        return Err(Error::RefreshFile);
+                    }
+                    Some(file)
                 };
-                // A refresh that finds no message keeps the current reference
-                // too: 9.x's refresh returns None and the file is tried again
-                // (telegram_backup.py:4916-4917 and :5004-5018).
-                let fresh = match fresh {
-                    Ok(fresh) => fresh,
-                    Err(Error::RefreshFile) => continue,
-                    Err(e) if passing(&e) => continue,
-                    Err(e) => return Err(e),
-                };
-                let m = match fresh {
-                    e::Message::Message(m) => m,
-                    e::Message::Empty(_) => continue,
-                    e::Message::Service(_) => return Err(Error::RefreshFile),
-                };
-                if m.id != id || PeerId::from(&m.peer_id) != peer.id {
-                    return Err(Error::RefreshFile);
+                if let Some(file) = fresh {
+                    refreshed = file;
+                    current = &refreshed;
                 }
-                let (_, file) =
-                    mapping::attachment(m.media.as_ref(), config).ok_or(Error::RefreshFile)?;
-                if file.id != original.id
-                    || file.kind != original.kind
-                    || file.download.expected_bytes != Some(size)
-                {
-                    return Err(Error::RefreshFile);
+                // A location error is Telegram's own state, so 9.x waits
+                // before the next attempt. An expired reference is retried
+                // at once (telegram_backup.py:5064-5065).
+                if error.is_media_location() {
+                    tokio::time::sleep(policy.location_wait(attempt - 1)).await;
                 }
-                refreshed = file;
-                current = &refreshed;
             }
             Some(Err(e)) => return Err(e),
         }

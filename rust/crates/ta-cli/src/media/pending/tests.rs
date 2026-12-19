@@ -687,6 +687,99 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
     }
 }
 
+// The first `failures` saves fail with a media location error.
+struct Located {
+    name: &'static str,
+    failures: usize,
+    saves: AtomicUsize,
+    lookups: AtomicUsize,
+}
+impl Source for Located {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+impl Transfer for Located {
+    async fn save(
+        &self,
+        _: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        if self.saves.fetch_add(1, Ordering::Relaxed) < self.failures {
+            return Err(Error::Rpc {
+                code: 400,
+                name: self.name.into(),
+                value: None,
+            });
+        }
+        std::fs::write(path, b"abc")?;
+        Ok(FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+fn located(name: &'static str, failures: usize) -> Located {
+    Located {
+        name,
+        failures,
+        saves: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    }
+}
+
+fn no_backoff() -> RefreshPolicy {
+    refresh_policy("BACKOFF_MIN_SECONDS", Some("0"))
+}
+
+// The retry pass reaches 9.x's download loop through `_process_media`
+// (telegram_backup.py:3052), so a media location error refreshes the
+// message, waits and tries the file again (:5039-5065).
+#[tokio::test]
+async fn a_media_location_error_in_the_retry_pass_refreshes_and_tries_again() {
+    for name in ["LOCATION_NOT_AVAILABLE", "LOCATION_INVALID"] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let refresh = no_backoff();
+        let p = refreshing(&db, &cfg, &refresh);
+        let source = located(name, 1);
+        let started = std::time::Instant::now();
+        let report = p.drain(&source, 1).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(500), "{name}");
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+            report.downloaded,
+            report.failed,
+        );
+        assert_eq!(seen, (2, 2, 1, 0), "{name}");
+    }
+}
+
+// A location error on every attempt fails the file and charges one
+// attempt, as 9.x raises it after MEDIA_REFRESH_MAX_ATTEMPTS
+// (telegram_backup.py:5043-5049, :3052-3100).
+#[tokio::test]
+async fn a_media_location_error_on_every_attempt_fails_the_file_once() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let refresh = no_backoff();
+    let p = refreshing(&db, &cfg, &refresh);
+    let source = located("LOCATION_INVALID", usize::MAX);
+    let report = p.drain(&source, 1).await.unwrap();
+    let seen = (
+        source.saves.load(Ordering::Relaxed),
+        source.lookups.load(Ordering::Relaxed),
+        report.downloaded,
+        report.failed,
+    );
+    assert_eq!(seen, (3, 3, 0, 1));
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!(work[0].attempts, 1);
+}
+
 // A refresh in the retry pass stops at MEDIA_REFRESH_TIMEOUT_SECONDS, as
 // 9.x's `_refresh_message_for_media` does (telegram_backup.py:4898-4902).
 // The file is then tried again with the reference it has (:4913-4915,

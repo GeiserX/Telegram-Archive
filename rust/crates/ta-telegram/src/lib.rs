@@ -98,6 +98,18 @@ pub enum Error {
     File(#[from] io::Error),
 }
 
+impl Error {
+    /// Telegram reports the stored location of a media file as unavailable or
+    /// invalid. A fresh message gives a new location, so the download loops
+    /// refresh and try again, as 9.x does (media_errors.py:27-41). Map
+    /// previews get the same name from another request and keep it as an
+    /// RPC error, so it is not mapped to [Error::RefreshFile].
+    pub fn is_media_location(&self) -> bool {
+        matches!(self, Self::Rpc { name, .. }
+            if matches!(name.as_str(), "LOCATION_NOT_AVAILABLE" | "LOCATION_INVALID"))
+    }
+}
+
 impl From<InvocationError> for Error {
     fn from(error: InvocationError) -> Self {
         match error {
