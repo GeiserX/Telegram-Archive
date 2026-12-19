@@ -631,7 +631,11 @@ async fn migrate_repairs_null_malformed_and_repeated_folder_refs() {
     assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
     let refs = folder_refs(&url).await;
     // Order: (1,2) (1,3) (1,4) (1,5) (2,2).
-    assert_eq!(refs[0].as_deref(), Some(pair.as_str()), "the first of a pair keeps it");
+    assert_eq!(
+        refs[0].as_deref(),
+        Some(pair.as_str()),
+        "the first of a pair keeps it"
+    );
     assert_eq!(refs[2].as_deref(), Some(good.as_str()), "a good ref stays");
     let distinct: std::collections::HashSet<_> = refs.iter().collect();
     assert_eq!(distinct.len(), refs.len(), "{refs:?}");

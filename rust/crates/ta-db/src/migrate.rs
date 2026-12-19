@@ -676,8 +676,7 @@ impl Session<'_> {
                     break candidate;
                 }
             };
-            const UPDATE: &str =
-                "UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3";
+            const UPDATE: &str = "UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3";
             let updated = match self {
                 Self::Sqlite(c) => sqlx::query(UPDATE)
                     .bind(&reference)

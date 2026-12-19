@@ -194,7 +194,12 @@ async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
     // Plant a repeated pair, a malformed ref and a good one.
     let good = "g".repeat(22);
     let pair = "p".repeat(22);
-    for (account, id, value) in [(1, 2, &pair), (2, 2, &pair), (1, 3, &"bad!".to_string()), (1, 4, &good)] {
+    for (account, id, value) in [
+        (1, 2, &pair),
+        (2, 2, &pair),
+        (1, 3, &"bad!".to_string()),
+        (1, 4, &good),
+    ] {
         sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3")
             .bind(value)
             .bind(account)
@@ -209,13 +214,21 @@ async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(refs[0], (1, 2, pair.clone()), "the first of a pair keeps it");
+    assert_eq!(
+        refs[0],
+        (1, 2, pair.clone()),
+        "the first of a pair keeps it"
+    );
     assert_eq!(refs[2], (1, 4, good), "a good ref stays");
     let distinct: std::collections::HashSet<_> = refs.iter().map(|r| r.2.clone()).collect();
     assert_eq!(distinct.len(), refs.len(), "{refs:?}");
     for (_, _, value) in &refs {
         assert_eq!(value.len(), 22, "{refs:?}");
-        assert!(value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
     }
     owner.close().await;
 }
