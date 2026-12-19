@@ -31,14 +31,34 @@ use tokio::sync::Semaphore;
 
 type Access = Arc<Auth>;
 
+const TOUCH_INTERVAL_SECS: f64 = 60.0;
+const MAX_CACHED_SESSIONS: usize = 1024;
+/// How many times, 50 ms apart, an uncached session is read again while SQLite is
+/// locked, so a short write does not answer 503.
+const COLD_RETRIES: u32 = 5;
+
+#[derive(Clone)]
+struct CachedSession {
+    user: Identity,
+    created_at: f64,
+    last_touched: f64,
+    // Ended by this process. Stays refused while the database is unreadable.
+    revoked: bool,
+}
+
 struct Auth {
     db: Database,
+    // Session lookups only. See store::reader.
+    reader: Database,
     cfg: Config,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     hashing: Arc<Semaphore>,
     // A configured master can still sign in when the database is offline.
     // Unpersisted credentials are never written back after recovery.
     temporary: Mutex<HashMap<String, f64>>,
+    // Recently validated persisted sessions, kept so a transient database
+    // error never signs the user out, and used to throttle last_accessed writes.
+    sessions: Mutex<HashMap<String, CachedSession>>,
 }
 
 fn now() -> f64 {
@@ -76,6 +96,7 @@ impl IntoResponse for Failure {
     }
 }
 
+#[derive(Clone)]
 struct Identity {
     username: String,
     role: &'static str,
@@ -197,14 +218,140 @@ impl Auth {
                 return Ok(Identity::new(&self.cfg.master, "master"));
             }
         }
-        let result = store::session(&self.db, key, &self.cfg, touch).await;
+        let mut result = store::session(&self.reader, key, &self.cfg).await;
+        let mut retries = 0;
+        while matches!(result, Err(Failure::DB))
+            && retries < COLD_RETRIES
+            && matches!(self.reader, Database::Sqlite(_))
+            && !self.sessions.lock().unwrap().contains_key(key)
+        {
+            retries += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            result = store::session(&self.reader, key, &self.cfg).await;
+        }
         if temporary.is_some() {
             if matches!(result, Err(Failure::DB)) {
                 return self.offline_master(key, now());
             }
             self.temporary.lock().unwrap().remove(key);
         }
-        result.map_err(|e| if e == Failure::DB { Failure::DENIED } else { e })
+        match result {
+            Ok((user, created_at)) => {
+                let at = now();
+                if self.cache_session(key, &user, created_at, at, touch) {
+                    let db = self.reader.clone();
+                    let stored_key = ta_scope::viewer_session_id(key);
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            store::touch_last_accessed(&db, &stored_key, at).await;
+                        });
+                    }
+                }
+                Ok(user)
+            }
+            Err(Failure::DB) => self.cached_session(key, now()),
+            Err(err) => {
+                self.forget_session(key);
+                Err(err)
+            }
+        }
+    }
+
+    fn evict_sessions(&self, sessions: &mut HashMap<String, CachedSession>, at: f64) {
+        if sessions.len() < MAX_CACHED_SESSIONS {
+            return;
+        }
+        sessions.retain(|_, v| temporary_live(v.created_at, self.cfg.lifetime, at));
+        if sessions.len() >= MAX_CACHED_SESSIONS
+            && let Some(oldest) = sessions
+                .iter()
+                .min_by(|a, b| a.1.last_touched.total_cmp(&b.1.last_touched))
+                .map(|(k, _)| k.clone())
+        {
+            sessions.remove(&oldest);
+        }
+    }
+
+    fn remember_session(&self, key: &str, user: &Identity, created_at: f64) {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.evict_sessions(&mut sessions, created_at);
+        sessions.insert(
+            key.to_owned(),
+            CachedSession {
+                user: user.clone(),
+                created_at,
+                last_touched: created_at,
+                revoked: false,
+            },
+        );
+    }
+
+    fn cache_session(
+        &self,
+        key: &str,
+        user: &Identity,
+        created_at: f64,
+        at: f64,
+        touch: bool,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(entry) = sessions.get_mut(key) {
+            if entry.revoked {
+                return false;
+            }
+            entry.user = user.clone();
+            entry.created_at = created_at;
+            if touch && at - entry.last_touched >= TOUCH_INTERVAL_SECS {
+                entry.last_touched = at;
+                return true;
+            }
+            return false;
+        }
+        self.evict_sessions(&mut sessions, at);
+        sessions.insert(
+            key.to_owned(),
+            CachedSession {
+                user: user.clone(),
+                created_at,
+                last_touched: if touch { at } else { 0.0 },
+                revoked: false,
+            },
+        );
+        touch
+    }
+
+    fn cached_session(&self, key: &str, at: f64) -> Result<Identity, Failure> {
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get(key) {
+            Some(entry) if entry.revoked => Err(Failure::DENIED),
+            Some(entry) if temporary_live(entry.created_at, self.cfg.lifetime, at) => {
+                Ok(entry.user.clone())
+            }
+            Some(_) => {
+                sessions.remove(key);
+                Err(Failure(401, "Session expired"))
+            }
+            None => Err(Failure::DB),
+        }
+    }
+
+    /// Refuse a session this process saw end, also while the database is
+    /// unreadable.
+    fn forget_session(&self, key: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let at = now();
+        if !sessions.contains_key(key) {
+            self.evict_sessions(&mut sessions, at);
+        }
+        sessions.insert(
+            key.to_owned(),
+            CachedSession {
+                user: Identity::new("", "viewer"),
+                created_at: at,
+                last_touched: at,
+                revoked: true,
+            },
+        );
     }
 }
 
@@ -221,6 +368,7 @@ async fn enforce(
         return Ok(next.run(request).await);
     }
     let user = match auth.resolve(&meta, true).await {
+        Err(Failure::DB) => return Err(Failure::DB),
         Err(_) if request.uri().path() == "/ws/updates" => {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
@@ -259,10 +407,12 @@ pub fn router(db: Database, protected: Router) -> Router {
 
 fn build(db: Database, protected: Router, cfg: Config) -> Router {
     let auth = Arc::new(Auth {
+        reader: store::reader(&db),
         db,
         cfg,
         attempts: Mutex::default(),
         temporary: Mutex::default(),
+        sessions: Mutex::default(),
         hashing: Arc::new(Semaphore::new(4)),
     });
     let weak = Arc::downgrade(&auth);
@@ -278,6 +428,10 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
                 if auth.cfg.lifetime > 0 {
                     let cutoff = now() - auth.cfg.lifetime as f64;
                     auth.temporary.lock().unwrap().retain(|_, v| *v >= cutoff);
+                    auth.sessions
+                        .lock()
+                        .unwrap()
+                        .retain(|_, v| v.created_at >= cutoff);
                     store::sweep(&auth.db, cutoff).await;
                 }
             }

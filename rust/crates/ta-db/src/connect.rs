@@ -689,6 +689,12 @@ pub(crate) fn sqlite_file(opts: &SqliteConnectOptions) -> Result<Option<std::pat
         .map_err(|error| open_failed(opts.get_filename().display(), error))
 }
 
+/// Whether SQLite options open a memory database, which a second pool cannot
+/// share.
+pub fn sqlite_in_memory(opts: &SqliteConnectOptions) -> bool {
+    matches!(sqlite_file(opts), Ok(None))
+}
+
 /// Report the Alembic stamp without creating a database or running the
 /// startup migration. Never infer a stamp from an unstamped schema.
 pub async fn read_stamp(url: &str) -> Result<Option<String>> {
