@@ -255,6 +255,16 @@ impl Previews {
             return Outcome::Unavailable;
         };
         let stem = stem(point);
+        // The row names the picture below the media folder as configured,
+        // as 9.x's os.path.join(MEDIA_PATH, chat) does. The checks use the
+        // resolved folder.
+        let Ok(named) = std::path::absolute(root).map(|r| r.join(loc.chat.to_string())) else {
+            return Outcome::Deferred;
+        };
+        let stored = move |image: Image| Image {
+            path: named.join(&image.name),
+            ..image
+        };
         let Ok(root) = fs::create_dir_all(root).and_then(|_| root.canonicalize()) else {
             return Outcome::Deferred;
         };
@@ -262,7 +272,7 @@ impl Previews {
             return Outcome::Deferred;
         };
         if let Some(image) = existing(&dir, &stem) {
-            return Outcome::Saved(image);
+            return Outcome::Saved(stored(image));
         }
         let Some(source) = source else {
             return Outcome::Deferred;
@@ -289,7 +299,7 @@ impl Previews {
             .await
             .ok()
             .flatten()
-            .map_or(Outcome::Deferred, Outcome::Saved)
+            .map_or(Outcome::Deferred, |image| Outcome::Saved(stored(image)))
     }
 }
 
