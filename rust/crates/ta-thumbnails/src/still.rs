@@ -130,7 +130,13 @@ async fn pregenerate_with<V, F>(
     // Telegram's own thumbnail is the frame the sender saw, and cheaper
     // than decoding the video.
     if let Ok(Some(bytes)) = tokio::time::timeout(TELEGRAM_LIMIT, telegram).await {
-        match blocking(move || render(&bytes)).await.flatten() {
+        let decoded = {
+            let Ok(_permit) = crate::IMAGE_DECODES.acquire().await else {
+                return;
+            };
+            blocking(move || render(&bytes)).await.flatten()
+        };
+        match decoded {
             Some(webp) => {
                 if save(webp).await.unwrap_or(true) {
                     return;
@@ -141,10 +147,18 @@ async fn pregenerate_with<V, F>(
     }
     let made = match kind(&rel) {
         Kind::Image => {
+            let Ok(_permit) = crate::IMAGE_DECODES.acquire().await else {
+                return;
+            };
             let path = source.to_owned();
             blocking(move || image(&path)).await.flatten()
         }
-        Kind::Video => frame(source.to_owned()).await,
+        Kind::Video => {
+            let Ok(_permit) = crate::VIDEO_DECODES.acquire().await else {
+                return;
+            };
+            frame(source.to_owned()).await
+        }
         Kind::Other => return,
     };
     match made {

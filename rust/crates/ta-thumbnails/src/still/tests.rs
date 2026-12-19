@@ -353,3 +353,19 @@ async fn a_linked_folder_in_the_cache_is_not_followed() {
     run(tmp.path(), &source).await;
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
+
+// The backup and the listener decode under the viewer's limit: a video
+// frame runs only while it holds one of the process's video decodes.
+#[tokio::test]
+async fn a_video_frame_holds_one_of_the_shared_video_decodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("chat1/video.mp4");
+    write(&source, b"video");
+    let held = Cell::new(None);
+    let frame = |_| {
+        held.set(Some(crate::VIDEO_DECODES.available_permits()));
+        ready(None)
+    };
+    pregenerate_with(tmp.path(), None, &source, none(), frame).await;
+    assert!(held.get().is_some_and(|free| free < 2), "{:?}", held.get());
+}
