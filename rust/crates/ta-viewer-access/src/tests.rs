@@ -63,6 +63,7 @@ fn app(db: &Database, cfg: Config) -> Router {
         db.clone(),
         Router::new()
             .route("/private", get(who))
+            .route("/ws/updates", get(who))
             .route("/api/admin/test", get(who)),
         cfg,
     )
@@ -116,7 +117,7 @@ async fn request(
     let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
     Reply {
         headers,
-        body: if status == 302 {
+        body: if status == 302 || (path == "/ws/updates" && status == 403) {
             assert!(bytes.is_empty());
             Value::Null
         } else {
@@ -791,6 +792,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
         cfg: config(),
         attempts: Mutex::default(),
         temporary: Mutex::default(),
+        sessions: Mutex::default(),
         hashing: Arc::new(Semaphore::new(1)),
     };
     let lifetime = auth.cfg.lifetime as f64;
@@ -1462,4 +1464,162 @@ async fn failed_conversion_keeps_all_rows_at_their_original_revision() {
     execute!(&db, "DROP TRIGGER refuse_second");
     assert_eq!(protect_sessions(&db).await.unwrap(), 2);
     assert_eq!(protect_sessions(&db).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn sqlite_exclusive_write_lock_does_not_block_or_sign_out_session() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::time::{Duration, Instant};
+
+    let path = std::env::temp_dir().join(format!(
+        "ta-access-884-{}-{}.db",
+        std::process::id(),
+        ta_clock::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(3));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts.clone())
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool);
+    db.migrate().await.unwrap();
+
+    let a = app(&db, config());
+    let cold = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let headers = [("cookie", cookie.as_str())];
+    assert_eq!(
+        request(&a, CHECK, "", &headers, 200).await.body["authenticated"],
+        true
+    );
+
+    // Hold an exclusive SQLite write lock from another connection.
+    let locker_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let lock_tx = locker_pool.begin_with("BEGIN EXCLUSIVE").await.unwrap();
+
+    let start = Instant::now();
+    let check = request(&a, CHECK, "", &headers, 200).await;
+    assert_eq!(check.body["authenticated"], true);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "auth/check waited on SQLite write lock: {:?}",
+        start.elapsed()
+    );
+
+    let start = Instant::now();
+    let data = request(&a, "/private", "", &headers, 200).await;
+    assert_eq!(data.body[0], "master");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "data request waited on SQLite write lock: {:?}",
+        start.elapsed()
+    );
+
+    // A cold-cache app instance triggers a last_accessed touch on the first
+    // data request; it must also answer fast without waiting on the write lock.
+    let start = Instant::now();
+    let cold_data = request(&cold, "/private", "", &headers, 200).await;
+    assert_eq!(cold_data.body[0], "master");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "cold-cache data request waited on SQLite write lock: {:?}",
+        start.elapsed()
+    );
+
+    lock_tx.rollback().await.unwrap();
+    locker_pool.close().await;
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
+#[tokio::test]
+async fn database_error_keeps_cached_session_and_returns_503_when_uncached() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs,no_download)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[2]','[\"room\"]',1)"
+    );
+    let a = app(&db, config());
+    let cold = app(&db, config());
+
+    let master_cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let viewer_cookie = request(&a, "/api/login", VIEWER, &[], 200).await.cookie();
+    let m = [("cookie", master_cookie.as_str())];
+    let v = [("cookie", viewer_cookie.as_str())];
+
+    assert_eq!(request(&a, "/private", "", &m, 200).await.body[0], "master");
+    assert_eq!(request(&a, "/private", "", &v, 200).await.body[0], "viewer");
+
+    // Simulate a database outage (e.g., PostgreSQL stopped).
+    db.close().await;
+
+    // Cached sessions stay authenticated on both /api/auth/check and data routes.
+    let check_m = request(&a, CHECK, "", &m, 200).await;
+    assert_eq!(check_m.body["authenticated"], true);
+    assert_eq!(check_m.body["role"], "master");
+    assert_eq!(request(&a, "/private", "", &m, 200).await.body[0], "master");
+
+    let check_v = request(&a, CHECK, "", &v, 200).await;
+    assert_eq!(check_v.body["authenticated"], true);
+    assert_eq!(check_v.body["role"], "viewer");
+    assert_eq!(
+        request(&a, "/private", "", &v, 200).await.body,
+        json!(["viewer", "reader", true, false, false, false, true])
+    );
+
+    // With no cached session, a database error returns 503, never 401/403 or authenticated:false.
+    request(&cold, CHECK, "", &m, 503).await;
+    request(&cold, "/private", "", &m, 503).await;
+    request(&cold, "/ws/updates", "", &m, 503).await;
+
+    // An unauthenticated visitor with no cookie still gets authenticated:false.
+    assert_eq!(
+        request(&cold, CHECK, "", &[], 200).await.body["authenticated"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn deleted_session_row_returns_401_immediately() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let headers = [("cookie", cookie.as_str())];
+
+    // Warm the cache.
+    assert_eq!(
+        request(&a, "/private", "", &headers, 200).await.body[0],
+        "master"
+    );
+    assert_eq!(
+        request(&a, CHECK, "", &headers, 200).await.body["authenticated"],
+        true
+    );
+
+    // Delete the session row directly (revocation / another process).
+    execute!(&db, "DELETE FROM viewer_sessions");
+
+    // Revocation takes effect immediately (0 s bound).
+    request(&a, "/private", "", &headers, 401).await;
+    assert_eq!(
+        request(&a, CHECK, "", &headers, 200).await.body["authenticated"],
+        false
+    );
+    request(&a, "/ws/updates", "", &headers, 403).await;
+
+    // A subsequent DB outage must not resurrect the evicted session.
+    db.close().await;
+    request(&a, "/private", "", &headers, 503).await;
 }

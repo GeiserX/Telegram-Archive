@@ -3,6 +3,7 @@
 use super::{Config, Failure, Identity, RequestInfo, now};
 
 use sqlx::Error;
+use std::time::Duration;
 use ta_db::Database;
 
 macro_rules! on_pool {
@@ -104,7 +105,11 @@ pub(super) enum Login<'a> {
 
 // Keep the final credential check and the grant snapshot in the same
 // transaction as the session insert. No connection is held while hashing.
-pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<Identity, Failure> {
+pub(super) async fn issue(
+    db: &Database,
+    key: &str,
+    login: Login<'_>,
+) -> Result<(Identity, f64), Failure> {
     let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
         ($tx:ident, $row_lock:literal, $lock:ident) => {{
@@ -173,7 +178,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                  ORDER BY created_at DESC,token DESC LIMIT 9)")
                 .bind(&user.username).bind(key).execute(&mut *$tx).await?;
             $tx.commit().await?;
-            Ok(user)
+            Ok((user, timestamp))
         }};
     }
     // The SQLite writer already owns the lock. On Postgres serialize only
@@ -215,8 +220,7 @@ pub(super) async fn session(
     db: &Database,
     key: &str,
     cfg: &Config,
-    touch: bool,
-) -> Result<Identity, Failure> {
+) -> Result<(Identity, f64), Failure> {
     // The session is the grant snapshot. Expiry of a share link prevents
     // further exchanges only. Explicit revocation ends its sessions too.
     let stored_key = ta_scope::viewer_session_id(key);
@@ -260,22 +264,58 @@ pub(super) async fn session(
             return Err(Failure::DENIED);
         }
     };
-    if touch {
-        let changed = on_pool!(
-            db,
-            pool,
-            sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
+    Ok((user, created))
+}
+
+/// Best-effort update of `last_accessed` that never blocks a request behind a
+/// SQLite write lock or a slow database.
+pub(super) async fn touch_last_accessed(db: &Database, stored_key: &str, timestamp: f64) {
+    match db {
+        Database::Sqlite(pool) => {
+            let Some(mut conn) = pool.try_acquire() else {
+                return;
+            };
+            let Ok(prev) = sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
+                .fetch_one(&mut *conn)
+                .await
+            else {
+                return;
+            };
+            if sqlx::query("PRAGMA busy_timeout = 0")
+                .execute(&mut *conn)
+                .await
+                .is_err()
+            {
+                let _ = conn.close().await;
+                return;
+            }
+            let _ = sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
                 .bind(timestamp)
-                .bind(&stored_key)
-                .execute(pool)
-                .await?
-                .rows_affected()
-        );
-        if changed == 0 {
-            return Err(Failure::DENIED);
+                .bind(stored_key)
+                .execute(&mut *conn)
+                .await;
+            if sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA busy_timeout = {prev}")))
+                .execute(&mut *conn)
+                .await
+                .is_err()
+            {
+                let _ = conn.close().await;
+            }
+        }
+        Database::Postgres(pool) => {
+            let Some(mut conn) = pool.try_acquire() else {
+                return;
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
+                    .bind(timestamp)
+                    .bind(stored_key)
+                    .execute(&mut *conn),
+            )
+            .await;
         }
     }
-    Ok(user)
 }
 
 pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {

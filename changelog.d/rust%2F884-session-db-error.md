@@ -1,0 +1,1 @@
+- Keep viewer sessions authenticated during transient SQLite write locks or database outages instead of signing users out with 401; return 503 when an uncached session cannot be checked, and update session `last_accessed` asynchronously at most once a minute without waiting on the SQLite write lock.
