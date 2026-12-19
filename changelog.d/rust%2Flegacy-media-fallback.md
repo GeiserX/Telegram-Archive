@@ -1,0 +1,1 @@
+- Media of groups and channels from archives started before v4.0.5 shows again in the viewer, downloads, thumbnails and HTML exports. The files stay where they are.

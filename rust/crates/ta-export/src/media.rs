@@ -408,10 +408,13 @@ pub fn media_source_in(
     )
 }
 
-// The old positive folder `X` of group `-X` (or channel `-(10^12 + X)`) is also
-// the folder of user chat `X` and of the other of those two chats, so a
-// fallback into it needs `owns`: a row of the exported chat naming the file.
-// The chat's current folder `-X` is its alone and needs none.
+// Archives started before v4.0.5 stored group `-X` and channel `-(10^12 + X)`
+// under the old positive folder `X`. Migration 013 rewrote their rows to the
+// current folder and moved no file, so a row naming `-X/<name>` may have its
+// file at `X/<name>`. That folder is also the folder of user chat `X`, so the
+// fallback takes only the row's own `<name>`, and only when `owns` confirms a
+// row of the exported chat naming `-X/<name>`. The chat's current folder `-X`
+// is its alone and needs none.
 fn resolve_relative(
     relative: &str,
     root: &Path,
@@ -421,10 +424,10 @@ fn resolve_relative(
     let resolved = root.join(relative).canonicalize().ok().or_else(|| {
         let (folder, file) = relative.split_once('/')?;
         let other = legacy_folder(folder, chat_id)?;
-        let fallback = format!("{other}/{file}");
-        if !other.starts_with('-') && !owns(&fallback) {
+        if !other.starts_with('-') && !owns(relative) {
             return None;
         }
+        let fallback = format!("{other}/{file}");
         root.join(fallback).canonicalize().ok()
     })?;
     (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
