@@ -83,14 +83,14 @@ def test_custom_services(tmp_path):
     assert steps == ["ps", "config", "run", "up"]
 
 
-@pytest.mark.parametrize("tag", ["v9.14.2", "9.15.0", "v9.15.0"])
+@pytest.mark.parametrize("tag", ["v9.14.2", "9.15.0", "v9.15.0", "9.15.1", "v9.15.1"])
 def test_other_release_tags(tmp_path, tag):
     result, steps = rollback(tmp_path, "--revoke-all", tag=tag)
     assert result.returncode == 0, result.stderr
     assert steps == ["ps", "config", "run", "up"]
 
 
-@pytest.mark.parametrize("tag", ["9", "9.14", "9.15", "9.14.1", "v9.14.20", "9.15.1", "latest"])
+@pytest.mark.parametrize("tag", ["9", "9.14", "9.15", "9.14.1", "v9.14.20", "9.15.2", "latest"])
 def test_require_pinned_release(tmp_path, tag):
     result, steps = rollback(tmp_path, "--revoke-all", tag=tag)
     assert result.returncode == 1
