@@ -524,6 +524,71 @@ async fn read_only_folder_at_head_skips_the_optional_indexes() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
+/// A file archive at the head as 9.x writes it: no optional indexes and no
+/// folder ref, with two accounts that both have folder 2 (#719).
+async fn head_archive_without_folder_refs(path: &std::path::Path) -> String {
+    let url = head_archive_without_indexes(path).await;
+    let db = connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "ALTER TABLE chat_folders DROP COLUMN ref;
+         INSERT INTO accounts (id,label) VALUES (2,'second') ON CONFLICT(id) DO NOTHING;
+         INSERT INTO chat_folders (account_id,id,title) VALUES (1,2,'Work'),(2,2,'Family');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    db.close().await;
+    url
+}
+
+async fn folder_refs(url: &str) -> Vec<Option<String>> {
+    let db = Database::connect(&format!("{url}?mode=ro")).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let refs = sqlx::query_scalar("SELECT ref FROM chat_folders ORDER BY account_id,id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    db.close().await;
+    refs
+}
+
+#[tokio::test]
+async fn head_archive_from_9x_gains_folder_refs_and_opens_read_only_without_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_folder_refs(&path).await;
+    let before = std::fs::read(&path).unwrap();
+    // Read-only by its URL and as a file: v10 opens it, as 9.x does, and
+    // writes nothing.
+    let mut seen = warnings(&format!("{url}?mode=ro")).await.unwrap();
+    set_read_only(&path, true);
+    seen.extend(warnings(&url).await.unwrap());
+    set_read_only(&path, false);
+    assert_eq!(seen, [SKIPPED, SKIPPED]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Writable: every folder gets its own well-formed ref, and they stay.
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
+    let refs = folder_refs(&url).await;
+    assert_eq!(refs.len(), 2);
+    assert_ne!(refs[0], refs[1]);
+    for reference in &refs {
+        let reference = reference.as_deref().unwrap();
+        assert_eq!(reference.len(), 22);
+        assert!(
+            reference
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+    }
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
+    assert_eq!(folder_refs(&url).await, refs);
+}
+
 #[tokio::test]
 async fn a_failure_other_than_read_only_still_fails() {
     let dir = tempfile::tempdir().unwrap();

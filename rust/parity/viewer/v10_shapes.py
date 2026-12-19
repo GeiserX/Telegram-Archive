@@ -375,7 +375,7 @@ def manifest() -> list[tuple[str, str, str, str]]:
     return rows
 
 
-def _load_openapi_request_bodies() -> dict[tuple[str, str], dict]:
+def _load_openapi_generator():
     import importlib.util
     from pathlib import Path
 
@@ -383,10 +383,20 @@ def _load_openapi_request_bodies() -> dict[tuple[str, str], dict]:
     spec = importlib.util.spec_from_file_location("_ta_generate_openapi", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.REQUEST_BODIES
+    return module
 
 
-OPENAPI_REQUEST_BODIES = _load_openapi_request_bodies()
+_OPENAPI_GENERATOR = _load_openapi_generator()
+OPENAPI_REQUEST_BODIES = _OPENAPI_GENERATOR.REQUEST_BODIES
+# The v10 viewer contracts the generator documents on top of the 9.x routes
+# (the opaque folder reference). Its size change depends on the 9.x document,
+# so the GET case measures it and the HEAD case reuses that measurement.
+OPENAPI_V10_CONTRACTS = _OPENAPI_GENERATOR.apply_v10_viewer_contracts
+_openapi_contracts_delta = None
+
+
+def _json_size(data) -> int:
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 _OPENAPI_BODY_DELTA = sum(
     len(',"requestBody":' + json.dumps(body, ensure_ascii=False, separators=(",", ":")))
     for body in OPENAPI_REQUEST_BODIES.values()
@@ -440,7 +450,12 @@ def expected_response(method, path, original):
                 if isinstance(op, dict) and "requestBody" not in op:
                     op["requestBody"] = copy.deepcopy(req_body)
                     delta += len(',"requestBody":' + json.dumps(req_body, ensure_ascii=False, separators=(",", ":")))
-            if delta:
+            global _openapi_contracts_delta
+            before = _json_size(updated)
+            OPENAPI_V10_CONTRACTS(updated)
+            _openapi_contracts_delta = _json_size(updated) - before
+            delta += _openapi_contracts_delta
+            if updated != body:
                 result["body"] = updated
                 headers = original.get("headers", {})
                 if "content-length" in headers:
@@ -453,10 +468,12 @@ def expected_response(method, path, original):
         if method.upper() == "HEAD":
             headers = original.get("headers", {})
             if "content-length" in headers:
+                if _openapi_contracts_delta is None:
+                    raise ShapeError("HEAD /openapi.json: no GET /openapi.json measured the v10 contracts yet")
                 (old_length,) = headers["content-length"]
                 result["headers"] = {
                     **headers,
-                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA)],
+                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA + _openapi_contracts_delta)],
                 }
             return result
     if isinstance(original.get("body"), (dict, list)):
