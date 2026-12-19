@@ -319,6 +319,14 @@ def test_other_new_columns_and_shared_refs_still_fail(tmp_path):
     assert compare.expect_v10_schema([{"kind": "schema", "key": "column-only-in-alembic:chat_folders.ref"}], notes)
 
 
+def test_only_a_fixture_seeded_before_013_expects_the_old_folder_refusal():
+    from rust.parity.upgrade import answers
+
+    picked = {revision: compare.builtin_viewer_fixture(revision) for revision in compare.FIXTURE_REVISIONS}
+    assert {r for r, name in picked.items() if name == "builtin-before-013"} == {"010", "011", "012"}
+    assert answers.FIXTURES["builtin-before-013"].old_folder and not answers.FIXTURES["builtin"].old_folder
+
+
 def test_seed_uses_the_live_columns(tmp_path):
     with closing(sqlite3.connect(tmp_path / "s.db")) as conn:
         conn.executescript(

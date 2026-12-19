@@ -33,7 +33,7 @@ import socket
 import stat
 import subprocess
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -75,7 +75,7 @@ class Fixture:
     attachments: dict[str, bytes]  # media key in that chat -> exact bytes
     absent: str  # a media key in that chat with no row
     # (chat, media key) whose file 9.14.2 finds in the chat's old positive folder
-    # and v10 refuses with the uniform 404 (ledger row 101).
+    # and v10 refuses with the uniform 404 (ledger row 101, fixtures before revision 013).
     old_folder: tuple[tuple[tuple[int, int], str], ...] = ()
 
 
@@ -106,11 +106,13 @@ BUILTIN = Fixture(
     chats=None,
     attachments={f"{BIG_ID}_document": b"synthetic photo one\n"},
     absent="3_photo",
-    # m-legacy: the broadcast's photo sits in the old folder 4004. Migration 013
-    # points its row at -1000000004004, so no row of the chat names the old file.
-    old_folder=(((1, -1000000004004), "100_photo"),),
 )
-FIXTURES = {fixture.name: fixture for fixture in (SEED, BUILTIN)}
+# The same rows seeded before revision 013. m-legacy's photo sits in the old folder
+# 4004; migration 013 points its row at -1000000004004, so no row of the chat names
+# the old file and v10 refuses it (ledger row 101). Seeded at 013 or later, the row
+# keeps naming 4004/legacy.jpg and v10 serves it.
+BUILTIN_BEFORE_013 = replace(BUILTIN, name="builtin-before-013", old_folder=(((1, -1000000004004), "100_photo"),))
+FIXTURES = {fixture.name: fixture for fixture in (SEED, BUILTIN, BUILTIN_BEFORE_013)}
 
 
 # ---------------------------------------------------------------------------
