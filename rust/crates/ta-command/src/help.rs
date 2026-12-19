@@ -35,6 +35,8 @@ positional arguments:
                         before 8.5.0
     backfill-details    Fill from Telegram what older releases did not keep:
                         old locations, contacts, polls and edit flags
+    config              Check, show or migrate the environment settings
+    viewer              Run the web viewer, or run config for the viewer role
 
 options:
   -h, --help            show this help message and exit
@@ -285,7 +287,7 @@ options:
 "#
         }
         (false, "migrate") => {
-            r#"usage: archive-tg migrate [-h]
+            r#"usage: archive-tg migrate [-h] [--status]
 
 Apply every database migration the archive has not seen yet. Run it once
 before the first backup and again after each upgrade when installed with pip.
@@ -293,6 +295,7 @@ The Docker image does this itself on start.
 
 options:
   -h, --help  show this help message and exit
+  --status    Print the current schema revision without starting a migration
 "#
         }
         (false, "merge") => {
