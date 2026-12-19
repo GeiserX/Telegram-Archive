@@ -120,21 +120,43 @@ fn stored(name: &str, doc: &Document) -> bool {
         && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
 }
 
+/// The identity of a file or directory already counted. On Unix it is the
+/// device and inode, so a hard link counts once. Windows has no cheap inode in
+/// std, so only directories get one (their real path), which stops repeated
+/// links to one folder; files there count per path.
 #[cfg(unix)]
-type FileId = (u64, u64);
+type Seen = (u64, u64);
 
 #[cfg(unix)]
-fn file_id(_path: &Path, meta: &fs::Metadata) -> Option<FileId> {
+fn id_of(_path: &Path, meta: &fs::Metadata) -> Option<Seen> {
     use std::os::unix::fs::MetadataExt;
     Some((meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
-type FileId = PathBuf;
+#[cfg(unix)]
+fn first_sight(seen: &mut HashSet<Seen>, path: &Path, meta: &fs::Metadata) -> bool {
+    id_of(path, meta).is_some_and(|id| seen.insert(id))
+}
 
 #[cfg(not(unix))]
-fn file_id(path: &Path, _meta: &fs::Metadata) -> Option<FileId> {
+type Seen = PathBuf;
+
+#[cfg(not(unix))]
+fn id_of(path: &Path, _meta: &fs::Metadata) -> Option<Seen> {
     fs::canonicalize(path).ok()
+}
+
+#[cfg(not(unix))]
+fn first_sight(_seen: &mut HashSet<Seen>, _path: &Path, _meta: &fs::Metadata) -> bool {
+    true
+}
+
+/// Whether a link named `name` directly in the media root is a chat folder.
+/// It mirrors the rule of `ta_export::media::readable_in`: only a link whose
+/// name is a chat id, directly in the root, may lead to another disk. Every
+/// other link stays unread, so a link to `/` or a nested one is never walked.
+fn chat_folder_link(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.parse::<i64>().is_ok())
 }
 
 pub(super) fn disk_size(root: &Path) -> u64 {
@@ -145,13 +167,13 @@ pub(super) fn disk_size(root: &Path) -> u64 {
     if !meta.is_dir() {
         return 0;
     }
-    if let Some(id) = file_id(root, &meta) {
+    if let Some(id) = id_of(root, &meta) {
         seen.insert(id);
     }
-    walk_disk_size(root, &mut seen)
+    walk_disk_size(root, true, &mut seen)
 }
 
-fn walk_disk_size(dir: &Path, seen: &mut HashSet<FileId>) -> u64 {
+fn walk_disk_size(dir: &Path, top: bool, seen: &mut HashSet<Seen>) -> u64 {
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -161,18 +183,15 @@ fn walk_disk_size(dir: &Path, seen: &mut HashSet<FileId>) -> u64 {
             let path = entry.path();
             if kind.is_file() {
                 let meta = entry.metadata().ok()?;
-                seen.insert(file_id(&path, &meta)?).then_some(meta.len())
+                first_sight(seen, &path, &meta).then_some(meta.len())
             } else if kind.is_dir() {
                 let meta = entry.metadata().ok()?;
-                seen.insert(file_id(&path, &meta)?)
-                    .then(|| walk_disk_size(&path, seen))
-            } else if kind.is_symlink() {
+                seen.insert(id_of(&path, &meta)?)
+                    .then(|| walk_disk_size(&path, false, seen))
+            } else if kind.is_symlink() && top && chat_folder_link(&entry.file_name()) {
                 let meta = fs::metadata(&path).ok()?;
-                if meta.is_dir() && seen.insert(file_id(&path, &meta)?) {
-                    Some(walk_disk_size(&path, seen))
-                } else {
-                    None
-                }
+                (meta.is_dir() && seen.insert(id_of(&path, &meta)?))
+                    .then(|| walk_disk_size(&path, false, seen))
             } else {
                 None
             }
@@ -954,5 +973,88 @@ mod tests {
         std::os::unix::fs::symlink(&target, target.join("self_loop")).unwrap();
         std::os::unix::fs::symlink(&media, target.join("root_loop")).unwrap();
         assert_eq!(disk_size(&media), MIB as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_size_follows_only_chat_folder_links_in_the_root() {
+        const MIB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let outside = dir.path().join("outside");
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(media.join("10")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(media.join("10").join("a.bin"), vec![1u8; MIB]).unwrap();
+        fs::write(outside.join("big.bin"), vec![2u8; 4 * MIB]).unwrap();
+        fs::write(linked.join("b.bin"), vec![3u8; MIB]).unwrap();
+        // A nested directory link and a non-numeric root link are not chat
+        // folders, so the sweep never walks them.
+        std::os::unix::fs::symlink(&outside, media.join("10").join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, media.join("avatars")).unwrap();
+        // A numeric link in the root is a linked chat folder and still counts.
+        std::os::unix::fs::symlink(&linked, media.join("-1001")).unwrap();
+        assert_eq!(disk_size(&media), (2 * MIB) as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_size_skips_a_broken_chat_folder_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir_all(media.join("10")).unwrap();
+        fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), media.join("44")).unwrap();
+        assert_eq!(disk_size(&media), 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_size_counts_a_hard_linked_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir_all(media.join("10")).unwrap();
+        fs::create_dir_all(media.join("11")).unwrap();
+        fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
+        fs::hard_link(
+            media.join("10").join("a.bin"),
+            media.join("11").join("a.bin"),
+        )
+        .unwrap();
+        assert_eq!(disk_size(&media), 100);
+    }
+
+    // A directory junction needs no privilege, unlike a directory symlink, so
+    // the Windows CI job always runs this.
+    #[cfg(windows)]
+    #[test]
+    fn disk_size_counts_a_junctioned_chat_folder_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let linked = dir.path().join("linked");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(media.join("10")).unwrap();
+        fs::create_dir_all(&linked).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
+        fs::write(linked.join("b.bin"), [2u8; 200]).unwrap();
+        fs::write(outside.join("c.bin"), [3u8; 400]).unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J {}", link.display());
+        };
+        junction(&media.join("44"), &linked);
+        junction(&media.join("45"), &linked);
+        junction(&media.join("avatars"), &outside);
+        junction(&media.join("10").join("sub"), &outside);
+        assert_eq!(disk_size(&media), 300);
     }
 }

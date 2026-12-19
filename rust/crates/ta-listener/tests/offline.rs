@@ -2913,7 +2913,8 @@ async fn a_live_download_into_a_chat_folder_on_another_filesystem() {
     .find(|p| device(p).is_some() && device(p) != device(&base));
     let Some(other) = other else {
         let msg = format!("skipped: no second filesystem beside {}", base.display());
-        if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
+        let ci = std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "false" | "0"));
+        if ci {
             panic!("{msg}");
         }
         eprintln!("{msg}");
