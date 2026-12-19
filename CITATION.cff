@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/GeiserX/Telegram-Archive"
 url: "https://geiserx.github.io/Telegram-Archive/"
 license: GPL-3.0-or-later
-version: 9.15.0
-date-released: 2026-12-17
+version: 9.15.1
+date-released: 2026-12-19
 keywords:
   - telegram
   - backup

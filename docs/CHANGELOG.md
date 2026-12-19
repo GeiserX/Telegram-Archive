@@ -6,6 +6,17 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.15.1] - 2026-12-19
+
+A message from an anonymous group admin shows the group as its sender, not "Deleted Account". Shared links and jumps in the viewer no longer act on a view the reader has left. No database migration is needed.
+
+### Fixed
+- **An anonymous admin's message shows the group as its sender.** Telegram sends such a message without a sender, and the archive used to store none, so the viewer called it "Deleted Account". The backup and the listener now store the group's id and title as the sender, with no extra request to Telegram. The listener now also keeps the admin's signature, as the backup already did. For messages archived before this release, the viewer names the group. The message shows the group's picture beside it when the archive has that picture. A message with no sender outside a group now reads "Unknown", and "Deleted Account" now needs a recorded deletion. Thanks to @vebocharov for the report and @ashishdhillon for the first fix. (#862, #863)
+- **A shared link no longer overrides the view the reader picked.** The Back guard is armed as soon as a shared link shows its chat or topic list, so the first Back closes it. The viewer takes the link out of the address bar as the page loads, so a reload never reopens a link that opened or that the reader left. Signing out drops a link the tab still holds. Closing a chat discards its in-flight loads, so a late page no longer shows an error toast on a closed chat. (#726)
+- **Jumps stop once the reader changes the view.** A shared link, a notification, a tag result, a search hit, a pasted t.me link, a forwarded message's origin, a date pick and the playbar each stop after any wait once the reader moves on. They no longer open a chat, scroll, outline a message or show a toast for a view the reader left. Typing in the chat search counts as a change at the first key. A jump made while a chat search, a deleted-only or an edited-only search waits out its 300 ms pause drops that search. A message page that fails after the reader changed the view no longer shows a "Failed to load messages" toast. (#726, #729)
+- **In-chat jumps and pane loaders respect the reader's view.** A jump inside the open chat (a reply, or "Show in chat" from the gallery, the lightbox or a deleted or edited row) counts as a view change. Picking a chat or topic, clearing a search, going back to the newest messages and a viewer switch no longer scroll the pane to the bottom after the reader has jumped, searched or picked a date while they load. Tags, hit-list rows and Show as Chat no longer search or move the hit counter after the reader has moved on. (#729)
+- Fix the Spanish thousands separator in the search truncation text. (#726)
+
 ## [9.15.0] - 2026-12-17
 
 The viewer comes in Arabic, laid out right to left, and can hide service events or messages that wait for a download. Only one process can use a Telegram session folder at a time. No database migration is needed.
