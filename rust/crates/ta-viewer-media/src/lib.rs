@@ -189,18 +189,14 @@ impl App {
             .ok_or_else(|| missing("Chat not found"))?;
         Ok(Chat { account, id, kind })
     }
-    fn resolved_root(&self) -> Option<PathBuf> {
-        self.options
-            .media_root
-            .canonicalize()
-            .ok()
-            .filter(|p| p.is_dir())
+    fn resolved_root(&self) -> Option<files::Root> {
+        files::Root::new(&self.options.media_root)
     }
-    fn root(&self) -> Result<PathBuf> {
+    fn root(&self) -> Result<files::Root> {
         self.resolved_root()
             .ok_or_else(|| missing("Media directory not configured"))
     }
-    fn download_root(&self, user: &Principal) -> Result<PathBuf> {
+    fn download_root(&self, user: &Principal) -> Result<files::Root> {
         let root = self.root()?;
         if user.no_download {
             return Err(forbidden("Downloads disabled for this account"));
@@ -209,7 +205,7 @@ impl App {
     }
     /// Whether a media or media_versions row of `chat` names `relative`
     /// under `root`. A failed read confirms nothing.
-    async fn owns(&self, chat: &Chat, root: &Path, relative: &Path) -> bool {
+    async fn owns(&self, chat: &Chat, root: &files::Root, relative: &Path) -> bool {
         let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
             return false;
         };

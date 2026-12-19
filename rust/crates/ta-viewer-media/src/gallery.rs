@@ -55,7 +55,7 @@ impl Item {
         self,
         chat: i64,
         reference: &str,
-        root: Option<&Path>,
+        root: Option<&files::Root>,
         transcripts: Option<Vec<Value>>,
     ) -> Value {
         let name = format!(
@@ -252,7 +252,7 @@ pub(super) async fn page(
             let transcript = views
                 .as_mut()
                 .map(|map| map.remove(&row.id).unwrap_or_default());
-            row.wire(chat.id, &reference, root.as_deref(), transcript)
+            row.wire(chat.id, &reference, root.as_ref(), transcript)
         })
         .collect();
     Ok(Json(json!({"items":items,"has_more":more})))
