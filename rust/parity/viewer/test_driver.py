@@ -293,6 +293,38 @@ class DriverTests(unittest.TestCase):
         self.assertIn("FAIL setup", output.getvalue())
         exercise.assert_not_called()
 
+    def test_redirect_location_compares_by_resolved_url(self):
+        case = get("/api/health/", 307)
+        absolute = self.capture(httpx.Response(307, headers={"location": "http://viewer.invalid/api/health"}), case)
+        relative = self.capture(httpx.Response(307, headers={"location": "/api/health"}), case)
+        compare(absolute, relative)
+
+        other_path = self.capture(httpx.Response(307, headers={"location": "/api/other"}), case)
+        with self.assertRaisesRegex(AssertionError, r"location"):
+            compare(absolute, other_path)
+
+        other_origin = self.capture(httpx.Response(307, headers={"location": "http://other.invalid/api/health"}), case)
+        with self.assertRaisesRegex(AssertionError, r"location"):
+            compare(absolute, other_origin)
+
+        other_scheme = self.capture(
+            httpx.Response(307, headers={"location": "https://viewer.invalid/api/health"}), case
+        )
+        with self.assertRaisesRegex(AssertionError, r"location"):
+            compare(absolute, other_scheme)
+
+    def test_push_subscription_keys_decode_to_p256_and_auth(self):
+        push = next(item for item in full_scenarios("sample") if item.name == "push")
+        subscribe = next(
+            step for step in push.steps if step.operation == ("POST", "/api/push/subscribe") and step.status == 200
+        )
+        keys = subscribe.body["keys"]
+        p256dh = base64.urlsafe_b64decode(keys["p256dh"] + "=" * (-len(keys["p256dh"]) % 4))
+        auth = base64.urlsafe_b64decode(keys["auth"] + "=" * (-len(keys["auth"]) % 4))
+        self.assertEqual(len(p256dh), 65)
+        self.assertEqual(p256dh[0], 0x04)
+        self.assertEqual(len(auth), 16)
+
 
 if __name__ == "__main__":
     unittest.main()
