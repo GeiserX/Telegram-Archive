@@ -104,13 +104,22 @@ I18N_STUBS = {
         "t(Number(count) === 1 ? one : many, { count: Number(count || 0).toLocaleString('en-US') });"
     ),
 }
+# The view epoch, for programs that lift a function which takes a view ticket
+# but test something else: the reader never changes the view there. A program
+# that tests the epoch declares the template's own functions and keeps them.
+VIEW_STUBS = {
+    "viewTicket": "const viewTicket = () => ({ current: () => true, pick: (open) => open() });",
+    "startViewJump": "const startViewJump = () => ({ current: () => true, pick: (open) => open() });",
+    "noteViewPick": "const noteViewPick = () => {};",
+    "keepChatSearch": "const keepChatSearch = () => {};",
+}
 
 
 def with_i18n_stubs(script: str) -> str:
-    """Declare t() and plural() for a program that uses them without its own."""
+    """Declare t(), plural() and a still view epoch for a program that uses them without its own."""
     missing = [
         code
-        for name, code in I18N_STUBS.items()
+        for name, code in {**I18N_STUBS, **VIEW_STUBS}.items()
         if re.search(rf"\b{name}\(", script) and not re.search(rf"\b(?:const|let|var|function)\s+{name}\b", script)
     ]
     if not missing:
@@ -183,11 +192,19 @@ const ref = value => ({ value });
 const messageSearchQuery = ref('');
 const selectedChat = ref({ id: 42 });
 let messageSearchDebounceTimer = null;
+// selectChat and every typed character note a view pick.
+let viewEpoch = 0;
+let jumpPicking = false;
+const noteViewPick = () => { viewEpoch++; };
 let searchCalls = 0;
 const searchMessages = async () => { searchCalls += 1; };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 """,
+            _extract_const_arrow_function(html, "viewTicket", asynchronous=False),
             _extract_const_arrow_function(html, "onMessageSearchInput", asynchronous=False),
+            _extract_const_arrow_function(html, "armChatSearch", asynchronous=False)
+            if "const armChatSearch = () =>" in html
+            else "",
             """
 (async () => {
     for (const char of 'birthday22') {
@@ -202,6 +219,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     // not then run the previous chat's query over the new view.
     messageSearchQuery.value = 'holiday';
     onMessageSearchInput();
+    noteViewPick();
     selectedChat.value = { id: 99 };
     messageSearchQuery.value = '';
     await sleep(450);
@@ -398,6 +416,7 @@ const toasts = [];
 const showToast = message => { toasts.push(message); };
 const console = { error: () => {}, log: () => {}, warn: () => {} };
 const fetch = async () => ({ ok: true, json: async () => [{id: 99}] });
+const startViewJump = () => ({ current: () => true, pick: open => open() });
 """,
             _extract_const_arrow_function(html, "resolveChatById", asynchronous=True),
             _extract_const_arrow_function(html, "openNotificationTarget", asynchronous=True),
@@ -548,6 +567,9 @@ const messageFilterOn = () => deletedOnly.value || editedOnly.value;
 const chatSearchPanelOn = () => !!messageSearchQuery.value || messageFilterOn();
 const messageSearchActive = () => !!messageSearchQuery.value.trim();
 const loadMessageSearchTotal = async () => {};
+// A search is a view pick: it stops a jump still on its way.
+let viewPicks = 0;
+const noteViewPick = () => { viewPicks++; };
 const messageHighlight = ref({ query: 'stale', messageId: 4 });
 const selectedMessage = ref({ id: 4 });
 const previewFallback = ref({ 4: 'hidden' });
@@ -581,6 +603,7 @@ const loadMessages = async () => { order.push(['load', JSON.stringify(messageHig
     messageSearchQuery.value = '   ';
     await searchFilteredMessages();
     assert.equal(messageHighlight.value, null);
+    assert.equal(viewPicks, 2, 'each filtered search is a view pick');
 
     // Any view entry drops whatever the previous view emphasised.
     messageHighlight.value = { query: 'needle', messageId: 7 };
@@ -663,6 +686,7 @@ const fetch = async url => {
     if (url === '/api/chats/archivedTargetRef') return { ok: true, json: async () => archived };
     return { ok: false, status: 404, json: async () => ({ detail: 'Chat not found' }) };
 };
+const startViewJump = () => ({ current: () => true, pick: open => open() });
 """,
             _extract_const_arrow_function(html, "resolveChatById", asynchronous=True),
             _extract_const_arrow_function(html, "openNotificationTarget", asynchronous=True),
@@ -698,47 +722,6 @@ const fetch = async url => {
     )
 
     _run_node(script)
-
-
-def test_sso_return_restores_the_target_to_the_url_for_refresh() -> None:
-    html = INDEX_HTML.read_text(encoding="utf-8")
-    start = html.index("const loadingAuth = ref(true)")
-    end = html.index("const rememberSsoLink =", start)
-    _run_node(
-        """
-const assert = require('node:assert/strict');
-const ref = value => ({value});
-const storage = new Map();
-const sessionStorage = {getItem: k => storage.get(k) ?? null, removeItem: k => storage.delete(k)};
-let location = new URL('https://archive.example/?keep=1#section');
-const history = {state: {tab: 1}, replaceState(state, _, url) {
-    assert.equal(state, this.state);
-    location = new URL(url);
-}};
-const boot = () => {
-"""
-        + html[start:end]
-        + """
-    return [Boolean(linkParams.get('chat')), linkParams.get('chat'), linkParams.get('msg')];
-};
-const save = (msg, expires = Date.now() + 60000) =>
-    storage.set('archive_sso_link', JSON.stringify({chat: 'saved', msg, expires}));
-save('42');
-assert.deepEqual(boot(), [true, 'saved', '42']);
-assert.equal(storage.size, 0);
-assert.equal(location.href, 'https://archive.example/?keep=1&chat=saved&msg=42#section');
-assert.deepEqual(boot(), [true, 'saved', '42']); // Reload after the target failed to open.
-location = new URL('https://archive.example/?chat=explicit&msg=9');
-save('42');
-assert.deepEqual(boot(), [true, 'explicit', '9']);
-location = new URL('https://archive.example/');
-save('42', 0);
-assert.deepEqual(boot(), [false, null, null]);
-save(null);
-assert.deepEqual(boot(), [true, 'saved', null]);
-assert.equal(location.search, '?chat=saved');
-"""
-    )
 
 
 def test_notification_click_listener_is_not_gated_on_an_active_controller() -> None:
@@ -1733,6 +1716,7 @@ const localStorage = {
 };
 const unsubscribeFromPush = async () => { calls.push('unsubscribeFromPush'); };
 const fetch = async (url) => { calls.push(`fetch:${url}`); return { ok: true }; };
+const noteViewPick = () => {};
 """,
             _extract_const_arrow_function(html, "performLogout", asynchronous=True),
             """

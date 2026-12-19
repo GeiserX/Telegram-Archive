@@ -30,7 +30,7 @@ The OIDC case runs a temporary HTTPS provider on loopback. Both processes receiv
 
 ## Coverage and comparison
 
-The Python app's live route table supplies 63 HTTP operations, one optional callback, one WebSocket, eight framework operations and two static mount verbs. The independent recipes in `scenarios.py` expand the mount over 23 files. Preflights, slash redirects, wrong methods and absent routes are extra probes. Use `--inventory` to print both tables. A new method or path requires an explicit recipe.
+The Python app's live route table supplies 63 HTTP operations, one optional callback, one WebSocket, eight framework operations and two static mount verbs. The independent recipes in `scenarios.py` expand the mount over 24 files. Preflights, slash redirects, wrong methods and absent routes are extra probes. Use `--inventory` to print both tables. A new method or path requires an explicit recipe.
 
 * HTTP requests use a common Host header and never follow redirects. Compare status, headers including repeated cookie fields, and response bodies. Ignore transport-specific Date, Server, Connection and Transfer-Encoding. HTTP header names are case-insensitive.
 * Redirect Location headers compare by URL resolved against the common request base.

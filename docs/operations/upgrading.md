@@ -321,6 +321,8 @@ Every release needs the routine upgrade, except 10.0.0, which has its own steps.
 | Release | What to do |
 |---------|------------|
 | 10.0.0 | Back up 9.x before upgrading in place. Check each account and review the settings. Follow [Upgrading to 10.0](#upgrading-to-100). |
+| 9.15.1 | Follow the routine upgrade. No database migration is needed. |
+| 9.15.0 | Follow the routine upgrade. No database migration is needed. A second process that uses the same session folder now stops at start, so a standalone listener can no longer run next to `schedule`. Stop the other process first. |
 | 9.14.2 | Follow the routine upgrade. No database migration is needed. |
 | 9.14.1 | Follow the routine upgrade. No database migration is needed. |
 | 9.14.0 | Follow the routine upgrade. No database migration is needed. Video thumbnails use one 320 px cache; the viewer makes 320 px copies of existing 400 px stills on demand and keeps the old files, and the old `/media/thumb/200` and `/400` URLs keep working. |

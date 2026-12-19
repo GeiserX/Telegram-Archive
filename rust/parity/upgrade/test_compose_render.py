@@ -137,7 +137,12 @@ class ComposeUpgradeTest(unittest.TestCase):
         self.assertEqual(backup["EXCLUDE_DELETE_EXISTING"], "true")
 
     def test_capture_overrides(self):
-        settings = {"SESSION_NAME": "alt", "GLOBAL_EXCLUDE_CHAT_IDS": "7", "ENABLE_LISTENER": "false", "BATCH_SIZE": "32"}
+        settings = {
+            "SESSION_NAME": "alt",
+            "GLOBAL_EXCLUDE_CHAT_IDS": "7",
+            "ENABLE_LISTENER": "false",
+            "BATCH_SIZE": "32",
+        }
         backup = render("GLOBAL_EXCLUDE_CHAT_IDS=12\n", shell=settings)["telegram-backup"]
         for key, value in settings.items():
             with self.subTest(setting=key):

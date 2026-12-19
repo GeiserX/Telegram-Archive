@@ -23,6 +23,7 @@ ASSETS = [
     "manifest.json",
     "sw.js",
     "export/style.css",
+    "i18n/ar.json",
     "i18n/en.json",
     "i18n/es.json",
     "i18n/languages.json",
