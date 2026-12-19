@@ -70,8 +70,12 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     f.migrate();
     let backups = f.0.path().join("backups");
     let backups = backups.to_str().unwrap();
-    // Without file IDs (non-unix) the marker cannot prove identity.
-    let verified = if cfg!(unix) { Some(true) } else { None };
+    // Without file IDs (neither unix nor Windows) the marker cannot prove identity.
+    let verified = if cfg!(any(unix, windows)) {
+        Some(true)
+    } else {
+        None
+    };
     assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), verified);
     // Control: a viewer set to another database still gets the mismatch.
     let other = f.0.path().join("other.db");
@@ -100,11 +104,11 @@ fn migration_creates_a_missing_backup_root_for_the_marker() {
             ("BACKUP_PATH", backups.to_str().unwrap()),
             ("DB_PATH", db.to_str().unwrap()),
         ]),
-        cfg!(unix).then_some(true)
+        cfg!(any(unix, windows)).then_some(true)
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn migrating_another_database_keeps_the_backup_record() {
     let f = Fixture::new();
@@ -167,11 +171,117 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     .0;
     assert!(out.contains("up to date"), "{out}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
-    assert_eq!(viewer_check(&settings), Some(true));
+    // The offline check cannot read the schema without connecting, so it
+    // never confirms a PostgreSQL marker.
+    assert_eq!(viewer_check(&settings), None);
     // Control: another database on the same server still mismatches.
     let other = format!("postgresql://fixture@localhost/postgres?host={socket}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", other.as_str())];
     assert_eq!(viewer_check(&settings), Some(false));
+    // Live PostgreSQL identity includes current_schema(), so another schema in
+    // the same database mismatches.
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["schema"], "public");
+    let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    primary.close().await;
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS alt_identity")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE ROLE alt_identity LOGIN SUPERUSER")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("ALTER ROLE alt_identity SET search_path = alt_identity")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE alt_identity.alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO alt_identity.alembic_version (version_num) VALUES ($1)")
+        .bind(ta_db::HEAD)
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let alt_url = format!("postgresql://alt_identity@localhost/identity_test?host={socket}");
+    let alt = Database::connect(&alt_url).await.unwrap();
+    assert_eq!(
+        alt.backup_database_matches(root.path()).await.unwrap(),
+        Some(false)
+    );
+    let alt_root = tempfile::tempdir().unwrap();
+    alt.record_backup_database(alt_root.path()).await.unwrap();
+    let alt_marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(alt_root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alt_marker["schema"], "alt_identity");
+    assert_eq!(
+        alt.backup_database_matches(alt_root.path()).await.unwrap(),
+        Some(true)
+    );
+    alt.close().await;
+    // The schema is the one that holds alembic_version, not the first schema
+    // on the search path.
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    for statement in [
+        "CREATE SCHEMA IF NOT EXISTS split_scratch",
+        "CREATE ROLE split_identity LOGIN SUPERUSER",
+        "ALTER ROLE split_identity SET search_path = split_scratch, public",
+    ] {
+        sqlx::query(statement).execute(&admin).await.unwrap();
+    }
+    admin.close().await;
+    let split_url = format!("postgresql://split_identity@localhost/identity_test?host={socket}");
+    let split = Database::connect(&split_url).await.unwrap();
+    assert_eq!(
+        split.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    let split_root = tempfile::tempdir().unwrap();
+    split
+        .record_backup_database(split_root.path())
+        .await
+        .unwrap();
+    let split_marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(split_root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(split_marker["schema"], "public");
+    split.close().await;
+    // A marker written before markers had a schema is upgraded by `migrate`.
+    let marker_path = root.path().join(".telegram-archive-database.json");
+    let mut legacy = marker.clone();
+    legacy.as_object_mut().unwrap().remove("schema");
+    legacy["revision"] = "001".into();
+    fs::write(&marker_path, legacy.to_string()).unwrap();
+    invoke(
+        f.base_command()
+            .env("DATABASE_URL", &url)
+            .env("BACKUP_PATH", backups)
+            .arg("migrate"),
+        0,
+    );
+    let upgraded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(upgraded, marker);
+    let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    primary.close().await;
 }
 
 #[test]
