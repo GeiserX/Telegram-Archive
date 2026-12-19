@@ -2397,3 +2397,42 @@ fn only_videos_carry_telegrams_thumbnail() {
     assert_eq!(file.kind, "document");
     assert!(file.thumb.is_none());
 }
+
+// #862, as 9.15.1 `archived_sender`: a group or channel message without
+// from_id comes from the chat itself, an anonymous admin or a channel post,
+// outgoing or not, and takes the chat's title. A private chat keeps the peer
+// for an incoming message and the owner for an outgoing one.
+#[test]
+fn a_shared_chat_message_without_from_id_is_sent_by_the_chat() {
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let scoped = config.for_account(1).unwrap();
+    let basic = PeerId::chat(9).unwrap();
+    let user = PeerId::user(5).unwrap();
+    let cases = [
+        (e::Peer::from(peer().id), CHAT, false, CHAT),
+        (e::Peer::from(peer().id), CHAT, true, CHAT),
+        (e::Peer::from(basic), -9, false, -9),
+        (e::Peer::from(basic), -9, true, -9),
+        (e::Peer::from(user), 5, false, 5),
+        (e::Peer::from(user), 5, true, OWNER),
+    ];
+    let names = Names::from([
+        (CHAT, "Test Group".to_owned()),
+        (-9, "Basic Group".to_owned()),
+        (5, "Sample".to_owned()),
+        (OWNER, "Owner".to_owned()),
+    ]);
+    for (wire, chat, out, sender) in cases {
+        let mut m = raw(3);
+        m.peer_id = wire;
+        m.from_id = None;
+        m.out = out;
+        m.post_author = Some("Admin Title".into());
+        let (mapped, meta) = mapping::map_history(m.into(), &names, &scoped, OWNER, chat)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.message.sender.id, sender, "{chat} out={out}");
+        assert_eq!(mapped.message.sender.first_name, names[&sender]);
+        assert_eq!(meta.raw["post_author"], "Admin Title");
+    }
+}
