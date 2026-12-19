@@ -2912,7 +2912,11 @@ async fn a_live_download_into_a_chat_folder_on_another_filesystem() {
     .flatten()
     .find(|p| device(p).is_some() && device(p) != device(&base));
     let Some(other) = other else {
-        eprintln!("skipped: no second filesystem beside {}", base.display());
+        let msg = format!("skipped: no second filesystem beside {}", base.display());
+        if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
+            panic!("{msg}");
+        }
+        eprintln!("{msg}");
         return;
     };
     for deduplicate in ["true", "false"] {
