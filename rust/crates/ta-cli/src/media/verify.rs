@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Reader, e, pending::Transfer, rows};
+use super::{Reader, Source, e, pending::Transfer, rows};
 use std::{fs::File, io, time::Duration};
 use ta_capture::RefreshPolicy;
 use ta_config::{Config, Ids};
@@ -159,6 +159,8 @@ struct Telegram<'a> {
     reader: &'a Reader<'a>,
     refresh: &'a RefreshPolicy,
     failure: Option<Error>,
+    /// Rows whose file was downloaded again, for their 320 px stills.
+    fetched: Vec<(MediaRow, i64)>,
 }
 
 #[async_trait::async_trait]
@@ -167,18 +169,61 @@ impl Fetcher for Telegram<'_> {
         if self.failure.is_some() {
             return Err(Fetch::Unavailable);
         }
-        match transfer(self.db, self.reader, self.cfg, self.refresh, row, message).await {
-            Ok(result) => result,
-            Err(
-                e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
-            ) => {
-                self.failure = Some(e);
-                Err(Fetch::Unavailable)
-            }
-            Err(Error::Rpc { .. } | Error::Invalid(_)) => Err(Fetch::Unavailable),
-            Err(_) => Err(Fetch::Failed),
+        let fetched =
+            match transfer(self.db, self.reader, self.cfg, self.refresh, row, message).await {
+                Ok(result) => result,
+                Err(
+                    e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
+                ) => {
+                    self.failure = Some(e);
+                    Err(Fetch::Unavailable)
+                }
+                Err(Error::Rpc { .. } | Error::Invalid(_)) => Err(Fetch::Unavailable),
+                Err(_) => Err(Fetch::Failed),
+            };
+        if fetched.is_ok() {
+            self.fetched.push((row.clone(), message));
         }
+        fetched
     }
+}
+
+/// The 320 px still of a file verification downloaded again, as 9.x saves
+/// it through _process_media (telegram_backup.py:2844 and :5537-5549).
+/// Telegram's own thumbnail comes first for a video. Best effort.
+async fn still(reader: &Reader<'_>, cfg: &Config, row: &MediaRow, message: i64) {
+    let Ok(root) = std::path::absolute(&cfg.media_path) else {
+        return;
+    };
+    let Some(path) = row
+        .file_path
+        .as_deref()
+        .and_then(|p| ta_media::layout::resolve_stored_media_path(&root, p))
+    else {
+        return;
+    };
+    let telegram = async {
+        if !matches!(row.kind.as_str(), "video" | "animation" | "video_note") {
+            return None;
+        }
+        let id = i32::try_from(message).ok()?;
+        let ids = [id];
+        let lookup = reader.lookup(row.chat_id, &ids);
+        let mut replies = tokio::time::timeout(Duration::from_secs(120), lookup)
+            .await
+            .ok()?
+            .ok()?;
+        let media = replies.remove(&id).flatten()?.media?;
+        let e::MessageMedia::Document(m) = media else {
+            return None;
+        };
+        let Some(e::Document::Document(d)) = &m.document else {
+            return None;
+        };
+        reader.source.read_small(&Download::video_thumb(d)?).await
+    };
+    let cache = cfg.thumbnail_cache.as_deref();
+    ta_thumbnails::still::pregenerate(&root, cache, &path, telegram).await;
 }
 
 // The scanner owns its blocking worker and staging file. Hand only the
@@ -246,12 +291,16 @@ pub(super) async fn run(
         reader,
         refresh: RefreshPolicy::from_env(),
         failure: None,
+        fetched: Vec::new(),
     };
     let report = scan(db, cfg, account, skip, &mut fetcher)
         .await
         .map_err(|_| ta_backup::Error::Storage)?;
     if let Some(e) = fetcher.failure {
         return Err(e.into());
+    }
+    for (row, message) in &fetcher.fetched {
+        still(reader, cfg, row, *message).await;
     }
     Ok(report)
 }

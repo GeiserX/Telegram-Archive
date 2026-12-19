@@ -178,7 +178,7 @@ pub struct ArchiveMedia<G> {
     cache: PathBuf,
     configured: bool,
     readable: Option<PathBuf>,
-    writable: Option<Option<PathBuf>>,
+    writable: Option<Option<StillCache>>,
     generate: G,
 }
 
@@ -196,58 +196,119 @@ impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
         }
     }
 
-    fn writable(&mut self) -> Option<&Path> {
+    fn writable(&mut self) -> Option<&StillCache> {
         if self.writable.is_none() {
-            // Create the cache the way the viewer does; an existing one errors here.
-            let _ = if self.configured {
-                fs::create_dir_all(&self.cache)
-            } else {
-                fs::create_dir(&self.cache)
-            };
-            let dir = self.cache.canonicalize().ok().filter(|dir| {
-                dir.is_dir()
-                    && (self.configured
-                        || self.canonical.as_ref().is_some_and(|r| dir.starts_with(r)))
-            });
+            let cache = StillCache::create(&self.cache, self.configured, self.canonical.as_deref());
             if self.readable.is_none() {
-                self.readable.clone_from(&dir);
+                self.readable = cache.as_ref().map(|c| c.0.clone());
             }
-            self.writable = Some(dir);
+            self.writable = Some(cache);
         }
-        self.writable.as_ref()?.as_deref()
+        self.writable.as_ref()?.as_ref()
     }
 
     fn store(&mut self, relative: &str, bytes: &[u8]) {
-        let Some((folder, name)) = relative.rsplit_once('/') else {
-            return;
-        };
         let Some(cache) = self.writable() else { return };
-        let mut dir = cache.to_owned();
+        if cache.save(relative, bytes).is_err() {
+            self.writable = Some(None);
+        }
+    }
+}
+
+/// The viewer's thumbnail cache, opened for writing 320 px stills. The
+/// backup saves a downloaded file's still here, and an export its posters.
+/// A configured dir may be anywhere; `<root>/.thumbs` must resolve inside
+/// the root. Saving never follows a link below the cache and never
+/// replaces an entry.
+pub struct StillCache(PathBuf);
+
+impl StillCache {
+    /// Create the cache as the viewer does. Pass `configured` from
+    /// `THUMBNAIL_CACHE_DIR`, trimmed, `None` when unset or empty.
+    pub fn open(root: &Path, configured: Option<&Path>) -> Option<Self> {
+        let cache = thumbnail_cache_dir(root, configured);
+        let root = root.canonicalize().ok();
+        Self::create(&cache, configured.is_some(), root.as_deref())
+    }
+
+    /// The cache when it is already there. Creates nothing.
+    pub fn find(root: &Path, configured: Option<&Path>) -> Option<Self> {
+        let cache = thumbnail_cache_dir(root, configured);
+        let root = root.canonicalize().ok();
+        Self::checked(&cache, configured.is_some(), root.as_deref())
+    }
+
+    fn create(cache: &Path, configured: bool, root: Option<&Path>) -> Option<Self> {
+        // An existing cache errors here.
+        let _ = if configured {
+            fs::create_dir_all(cache)
+        } else {
+            fs::create_dir(cache)
+        };
+        Self::checked(cache, configured, root)
+    }
+
+    fn checked(cache: &Path, configured: bool, root: Option<&Path>) -> Option<Self> {
+        let dir = cache.canonicalize().ok()?;
+        (dir.is_dir() && (configured || root.is_some_and(|r| dir.starts_with(r))))
+            .then_some(Self(dir))
+    }
+
+    /// The canonical cache directory.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Whether the still for the file at `relative`, a `/`-separated path
+    /// below the media root with at least one folder, is already there.
+    pub fn has(&self, relative: &str) -> bool {
+        let Some((folder, name)) = relative.rsplit_once('/') else {
+            return false;
+        };
+        let dest = self
+            .0
+            .join("320")
+            .join(folder)
+            .join(format!("{}.webp", poster_key(name)));
+        fs::symlink_metadata(dest).is_ok()
+    }
+
+    /// Save the still for the file at `relative`. `Ok(false)` means nothing
+    /// was written: the path has no folder, a folder below the cache is not
+    /// a real directory, or the entry is already there. An error means the
+    /// cache refused the write.
+    pub fn save(&self, relative: &str, bytes: &[u8]) -> io::Result<bool> {
+        let Some((folder, name)) = relative.rsplit_once('/') else {
+            return Ok(false);
+        };
+        let mut dir = self.0.clone();
         for part in Path::new("320").join(folder).components() {
             let Component::Normal(part) = part else {
-                return;
+                return Ok(false);
             };
             dir.push(part);
             if let Err(e) = fs::create_dir(&dir)
                 && e.kind() != io::ErrorKind::AlreadyExists
             {
-                return;
+                return Ok(false);
             }
             if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                return;
+                return Ok(false);
             }
         }
         let dest = dir.join(format!("{}.webp", poster_key(name)));
         if fs::symlink_metadata(&dest).is_ok() {
-            return;
+            return Ok(false);
         }
         let published = tempfile::NamedTempFile::new_in(&dir).and_then(|mut temp| {
             temp.write_all(bytes)?;
             temp.persist_noclobber(&dest).map(drop).map_err(|e| e.error)
         });
-        // Another writer that published the same entry first is no refusal.
-        if published.is_err_and(|e| e.kind() != io::ErrorKind::AlreadyExists) {
-            self.writable = Some(None);
+        match published {
+            Ok(()) => Ok(true),
+            // Another writer that published the same entry first is no refusal.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
         }
     }
 }
