@@ -110,6 +110,9 @@ struct Pass<'a> {
     account: i32,
     apply: bool,
     root: Option<PathBuf>,
+    // MEDIA_PATH as configured. Rows name a picture below it, as 9.x's
+    // os.path.join(MEDIA_PATH, chat) does; `root` is the resolved folder.
+    media: PathBuf,
     download: bool,
     skip: Ids,
     attempts: usize,
@@ -472,12 +475,17 @@ impl Pass<'_> {
             };
             match maps::fetch(source, root, chat, point).await {
                 Ok(pic) => {
+                    let stored = pic
+                        .path
+                        .file_name()
+                        .map(|name| self.media.join(chat.to_string()).join(name));
+                    let stored = stored.as_deref().and_then(|p| p.to_str());
                     let changed = execute!(self.db,
                         "UPDATE media SET file_name=$6,file_path=$7,file_size=$8,mime_type=$9,width=640,height=480,
                          downloaded=1,download_date=CURRENT_TIMESTAMP,skip_reason=NULL WHERE account_id=$1 AND chat_id=$2
                          AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($10,'')",
                         self.account, chat, &item.id, &item.kind, &item.name, pic.path.file_name().and_then(|s|s.to_str()),
-                        pic.path.to_str().ok_or_else(||Failure::failed("Invalid map path."))?, pic.size, pic.mime, &item.path)
+                        stored.ok_or_else(||Failure::failed("Invalid map path."))?, pic.size, pic.mime, &item.path)
                         .map_err(database_error)?;
                     self.report.saved += changed as usize;
                     return Ok(changed == 1);
@@ -532,6 +540,8 @@ pub(super) async fn run(
         account,
         apply,
         root: root.clone(),
+        media: std::path::absolute(&cfg.media_path)
+            .map_err(|_| Failure::failed("Invalid media path."))?,
         download: cfg.media.download_media,
         skip,
         attempts: 0,

@@ -864,6 +864,26 @@ fn dedup_reuses_only_verified_same_account_downloads() {
     assert_eq!(deduplicate_shared_file(&shared, 2, &digest, &twin), None);
 }
 
+// A reused blob is named as the caller names the media folder, as a new
+// blob is, and not by its resolved path.
+#[cfg(unix)]
+#[test]
+fn dedup_names_the_blob_below_a_linked_media_folder() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    put(&real, "_shared/saved", b"abcdef");
+    let root = dir.path().join("media");
+    symlink(&real, &root).unwrap();
+    let shared = root.join("_shared");
+    let mut twin = row("8/saved");
+    let digest = compute_file_hash(&shared.join("saved")).unwrap();
+    twin.content_hash = Some(digest.clone());
+    assert_eq!(
+        deduplicate_shared_file(&shared, 2, &digest, &twin),
+        Some(shared.join("saved"))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn dedup_refuses_an_external_hash_match_and_a_redirected_bucket() {
@@ -1957,6 +1977,50 @@ mod overlapping_links {
         assert_eq!(
             fs::read_link(nested).unwrap(),
             Path::new("../../_shared/aa/photo.jpg")
+        );
+    }
+}
+
+// 9.14.2 downloads through a media folder or a chat folder that is a link:
+// os.makedirs and the write follow it (telegram_backup.py:5401-5406), and
+// only links into _shared are confined (message_utils.py:330-338, 418-421).
+#[cfg(unix)]
+#[test]
+fn a_linked_media_or_chat_folder_takes_the_download() {
+    for (linked_root, dedup) in [(true, false), (true, true), (false, false), (false, true)] {
+        let dir = tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        fs::create_dir(&disk).unwrap();
+        let root = dir.path().join("media");
+        if linked_root {
+            symlink(&disk, &root).unwrap();
+        } else {
+            fs::create_dir(&root).unwrap();
+            symlink(&disk, root.join("7")).unwrap();
+        }
+        let file = store(&root, dedup, b"abcdef");
+        let case = format!("linked root {linked_root}, dedup {dedup}");
+        assert_eq!(file.path, root.join("7").join("doc.bin"), "{case}");
+        assert_eq!(
+            fs::read(root.join("7/doc.bin")).unwrap(),
+            b"abcdef",
+            "{case}"
+        );
+        // A second download of the same file finds it in place.
+        assert!(
+            matches!(
+                store_download(
+                    &root,
+                    request(dedup),
+                    |_| panic!("downloaded twice: {case}"),
+                    |_, _| None
+                ),
+                Ok(DownloadOutcome::Stored(StoredFile {
+                    publication: Publication::Existing,
+                    ..
+                }))
+            ),
+            "{case}"
         );
     }
 }

@@ -102,6 +102,7 @@ async fn details_preserve_ambiguous_files_and_edits_and_resume_without_overwrite
             account: 1,
             apply,
             root: Some(root.clone()),
+            media: root.clone(),
             download: true,
             skip: Ids::new(),
             attempts: 0,
@@ -192,6 +193,7 @@ async fn an_upgraded_location_with_an_empty_path_links_its_map() {
         account: 1,
         apply: true,
         root: Some(root.clone()),
+        media: root.clone(),
         download: true,
         skip: Ids::new(),
         attempts: 0,
@@ -232,6 +234,7 @@ async fn a_refused_chat_leaves_its_maps_pending() {
         account: 1,
         apply: true,
         root: Some(root.clone()),
+        media: root.clone(),
         download: true,
         skip: Ids::new(),
         attempts: 0,
@@ -249,4 +252,50 @@ async fn a_refused_chat_leaves_its_maps_pending() {
     )
     .unwrap();
     assert_eq!(reason, None);
+}
+
+/// 9.14.2 names the picture os.path.join(MEDIA_PATH, chat, stem)
+/// (listener.py:1216-1220, map_preview.py:229), with MEDIA_PATH as
+/// configured. A linked media folder keeps its own spelling in the row.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_map_is_recorded_below_the_media_folder_as_configured() {
+    let (dir, db) = fixture().await;
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("7")).unwrap();
+    let configured = tempfile::tempdir().unwrap();
+    let media = configured.path().join("media");
+    std::os::unix::fs::symlink(&root, &media).unwrap();
+    sql(
+        &db,
+        r#"INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
+        (1,7,3,CURRENT_TIMESTAMP,0,0);
+        INSERT INTO media(chat_id,message_id,id,type,file_path,downloaded) VALUES
+          (7,3,'map','geo','',0);"#,
+    )
+    .await;
+    let mut report = Report::default();
+    Pass {
+        db: &db,
+        account: 1,
+        apply: true,
+        root: Some(root.clone()),
+        media: media.clone(),
+        download: true,
+        skip: Ids::new(),
+        attempts: 0,
+        requested: false,
+        report: &mut report,
+    }
+    .scan(Some(7), &Read::default())
+    .await
+    .unwrap();
+    let (name, path): (String, String) = rows!(
+        &db,
+        fetch_one,
+        "SELECT file_name,file_path FROM media WHERE id='map'"
+    )
+    .unwrap();
+    assert_eq!(path, media.join("7").join(&name).to_str().unwrap());
+    assert!(fs::metadata(&path).unwrap().is_file());
 }

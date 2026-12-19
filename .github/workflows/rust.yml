@@ -41,7 +41,6 @@ jobs:
       # Run, not only compile, the settings tests that have Windows-only cases.
       - run: cargo test --locked -p ta-config --no-fail-fast
       - name: Run workspace tests on Windows
-        continue-on-error: true # See the PR body tracking list until the Windows-fix lane lands.
         # Tracked ledger row 78 gap E. Windows currently allows the directory
         # rename this product test expects the OS to reject. Keep the failure
         # visible in the ledger until the product behavior is fixed.

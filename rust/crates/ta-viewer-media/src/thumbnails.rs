@@ -284,7 +284,7 @@ pub(super) async fn thumbnail(
         .await
         .ok_or_else(unavailable)?;
     let job = Job {
-        media: root,
+        media: root.to_path_buf(),
         source,
         entry,
         dest,
