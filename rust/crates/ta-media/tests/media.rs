@@ -1960,3 +1960,72 @@ mod overlapping_links {
         );
     }
 }
+
+// 9.14.2's repair restores into the row's chat folder wherever that folder
+// links (media_integrity.py:391-413: os.makedirs and a link or a copy, with
+// no check on the folder). Only links into _shared are confined.
+#[cfg(unix)]
+#[test]
+fn repair_restores_into_a_chat_folder_linked_to_another_disk() {
+    for from_shared in [true, false] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("media");
+        let disk = dir.path().join("disk");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&disk).unwrap();
+        symlink(&disk, root.join("7")).unwrap();
+        let mut item = row("7/doc.bin");
+        item.file_size = Some(6);
+        let source = if from_shared {
+            let blob = put(&root, "_shared/aa/doc.bin", b"abcdef");
+            item.content_hash = Some(compute_file_hash(&blob).unwrap());
+            blob
+        } else {
+            let copy = put(&root, "-7/doc.bin", b"abcdef");
+            item.content_hash = Some(compute_file_hash(&copy).unwrap());
+            copy
+        };
+        let Inspection::Restorable(copy) = inspect_media_row(&root, &item, |_| panic!()) else {
+            panic!("not restorable, from _shared {from_shared}")
+        };
+        assert_eq!(copy.source, source);
+        assert_eq!(
+            restore_from_copy(&root, &copy).unwrap(),
+            RestoreOutcome::Restored,
+            "from _shared {from_shared}"
+        );
+        assert_eq!(fs::read(root.join("7/doc.bin")).unwrap(), b"abcdef");
+        assert_eq!(fs::read(disk.join("doc.bin")).unwrap(), b"abcdef");
+        assert_eq!(root.join("7/doc.bin").is_symlink(), from_shared);
+    }
+}
+
+// A row that names a folder outside the media folder is never written, even
+// with a copy at hand.
+#[test]
+fn repair_never_restores_outside_the_media_folder() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("media");
+    fs::create_dir_all(&root).unwrap();
+    let outside = dir.path().join("outside").join("7").join("doc.bin");
+    let mut item = row("7/doc.bin");
+    item.file_path = Some(outside.clone());
+    item.file_size = Some(6);
+    put(&root, "-7/doc.bin", b"abcdef");
+    if let Inspection::Restorable(copy) = inspect_media_row(&root, &item, |_| panic!()) {
+        assert!(restore_from_copy(&root, &copy).is_err());
+    }
+    assert!(!outside.exists());
+    // Nor through `..` below the media folder.
+    item.file_path = Some(
+        root.join("7")
+            .join("..")
+            .join("..")
+            .join("escape")
+            .join("doc.bin"),
+    );
+    if let Inspection::Restorable(copy) = inspect_media_row(&root, &item, |_| panic!()) {
+        assert!(restore_from_copy(&root, &copy).is_err());
+    }
+    assert!(!dir.path().join("escape").exists());
+}
