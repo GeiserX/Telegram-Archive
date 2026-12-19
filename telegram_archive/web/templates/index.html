@@ -13312,12 +13312,14 @@
                 const openChangeCard = async (card, withHistory = false) => {
                     if (window.getSelection?.()?.toString()) return  // the click that ends a text selection
                     closeChangesFeed(false)
-                    const opened = await openNotificationTarget(card.chatRef, card.messageId)
-                    if (!opened || !withHistory) return
+                    const jump = startViewJump()
+                    const opened = await openNotificationTarget(card.chatRef, card.messageId, { jump })
+                    if (!opened || !withHistory || !jump.current()) return
                     const msg = messages.value.find(m => m.id === card.messageId)
                     if (msg) {
                         await toggleMessageVersions(msg)
-                        versionsFromFeed.value = true
+                        // The history the reader still has open, opened from this card.
+                        if (jump.current() && versionsMessage.value === msg) versionsFromFeed.value = true
                     }
                 }
                 const openChangeChat = async (card) => {
@@ -13663,6 +13665,7 @@
 
                 const selectTopic = async (chat, topic, options = {}) => {
                     noteViewPick()
+                    const view = viewTicket()
                     // Invalidate any in-flight loads from previous chat/topic
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
@@ -13693,7 +13696,7 @@
                         await nextTick()
                         if (chatVersion !== myVersion) return
 
-                        scrollToBottom()
+                        if (view.current()) scrollToBottom()
                         setupMessagesScrollObserver()
                         startMessageRefresh()
                     } else {
@@ -14419,17 +14422,21 @@
                             editedOnly.value = false
                             void clearChatSearchView()
                         }
+                        // The tag search runs only in the view it was asked in.
+                        const view = viewTicket()
                         messageSearchQuery.value = tag
                         chatSearchTagTab.value = 'chat'
                         chatSearchOpen.value = true
                         chatSearchListOpen.value = true
                         await nextTick()
+                        if (!view.current()) return
                         await searchMessages()
                         return
                     }
+                    const view = viewTicket()
                     searchQuery.value = tag
                     await nextTick()
-                    searchInput.value?.focus()
+                    if (view.current()) searchInput.value?.focus()
                 }
                 // One delegated listener: tag anchors are injected via v-html, so
                 // they cannot carry Vue handlers themselves.
@@ -16641,7 +16648,11 @@
                     }
                 }
 
-                const jumpToMessage = async (item) => {
+                // A jump like any other: it ends a jump or a link on its way and a
+                // search still waiting out its pause. A caller that is a jump itself
+                // passes its ticket.
+                const jumpToMessage = async (item, ticket = null) => {
+                    if (!ticket) startViewJump()
                     galleryReturnState = null  // the jump repositions the view itself
                     showMediaGallery.value = false
                     await loadMessagesAroundId(item.message_id)
@@ -17356,6 +17367,9 @@
                         return
                     }
 
+                    // The pick's own view: a jump, a search or a date pick made while
+                    // the chat loads keeps the place it chose.
+                    const view = viewTicket()
                     // Invalidate any in-flight loads from previous chat
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
@@ -17382,7 +17396,7 @@
                         await loadPinnedMessages(chat.ref)  // Load pinned messages for this chat
                         await nextTick()
                         if (chatVersion !== myVersion) return
-                        scrollToBottom()
+                        if (view.current()) scrollToBottom()
                         // Setup observer for auto-loading older messages
                         setupMessagesScrollObserver()
                         // Start auto-refresh for new messages
@@ -17792,6 +17806,9 @@
                         return
                     }
                     const myVersion = ++chatVersion
+                    // The rebuild keeps the view; a view change while it loads owns
+                    // the scroll, and a newer search or jump is not restarted.
+                    const view = viewTicket()
                     const wasPinned = showPinnedOnly.value
                     // Keep the query and tag tab. In-flight searches must stop
                     // before they can replace the new page with an old hit.
@@ -17807,11 +17824,11 @@
                     if (chatVersion !== myVersion) return
                     await nextTick()
                     if (chatVersion !== myVersion) return
-                    if (!wasPinned) scrollToBottom()
+                    if (!wasPinned && view.current()) scrollToBottom()
                     setupMessagesScrollObserver()
                     startMessageRefresh()
                     if (messageFilterOn()) await loadMessageSearchTotal()
-                    else if (messageSearchActive()) await startChatSearch()
+                    else if (messageSearchActive() && view.current()) await startChatSearch()
                 }
 
                 // Both switches write their own key and share one reload, so
@@ -18088,6 +18105,7 @@
                     // A closed pane has no timeline to rebuild, poll or scroll.
                     if (!selectedChat.value) return
                     noteViewPick()
+                    const view = viewTicket()
                     const myVersion = ++chatVersion
                     resetChatSearchState()
                     messageHighlight.value = null
@@ -18100,7 +18118,7 @@
                     if (chatVersion !== myVersion) return
                     setupMessagesScrollObserver()
                     startMessageRefresh()
-                    if (toBottom) scrollToBottom()
+                    if (toBottom && view.current()) scrollToBottom()
                 }
 
                 const searchMessages = async () => {
@@ -18405,10 +18423,13 @@
                     if (chatSearchScopeIsCrossChat()) return
                     if (!chatSearchListOpen.value && !messageSearchTotal.value && !chatSearchHitsError.value) return
                     const opening = !chatSearchListOpen.value
+                    // The list's step runs under the view it was asked in.
+                    const view = viewTicket()
                     chatSearchListOpen.value = opening
                     if (opening) {
                         chatSearchOpen.value = true
                         await nextTick()
+                        if (!view.current()) return
                         const results = chatSearchResults.value
                         results?.scrollTo?.({ top: 0 })
                         const firstControl = results?.querySelector('button:not([disabled])')
@@ -18421,7 +18442,8 @@
                         // This Chat's context has not been loaded while the list
                         // was up; Show as Chat loads the current hit in it.
                         await nextTick()
-                        await goToSearchResult(messageSearchIndex.value)
+                        if (!view.current()) return
+                        await goToSearchResult(messageSearchIndex.value, view)
                     }
                 }
                 const openTagResultInChat = async (row) => {
@@ -18456,9 +18478,11 @@
                         if (row) await openTagResultInChat(row)
                         return
                     }
+                    const view = viewTicket()
                     chatSearchListOpen.value = false
                     await nextTick()
-                    await goToSearchResult(index)
+                    if (!view.current()) return
+                    await goToSearchResult(index, view)
                 }
                 const loadChatSearchListMore = () => {
                     return messageFilterOn() ? loadMoreMessages() : loadChatSearchHitsPage()
@@ -18562,7 +18586,12 @@
                     }
                 }
 
+                // Back to the newest messages is a view change: it ends a jump's
+                // outline and a link on its way, and keeps a search being typed.
                 const scrollToLatest = async () => {
+                    noteViewPick()
+                    keepChatSearch()
+                    const view = viewTicket()
                     showScrollToBottom.value = false
                     unseenMessageCount.value = 0
                     // From a detached jump-to-message window, scrolling alone only reaches the
@@ -18584,7 +18613,7 @@
                         setupMessagesScrollObserver()
                         startMessageRefresh()
                     }
-                    scrollToBottom(true)
+                    if (view.current()) scrollToBottom(true)
                 }
 
                 const isOwnMessage = (msg) => {
@@ -19712,8 +19741,12 @@
                     closePinnedView()
                     editedOnly.value = false
                     deletedOnly.value = true
-                    await searchMessages()
-                    await openChatSearch()
+                    // The list is a view change of its own (searchMessages notes it):
+                    // the field opens and takes focus only while it is still the view.
+                    const search = searchMessages()
+                    const view = viewTicket()
+                    await search
+                    if (view.current()) await openChatSearch()
                 }
                 // From the info panel, which covers the chat on a narrow screen.
                 const openDeletedOnlyFromInfo = () => {
@@ -19743,8 +19776,12 @@
                     closePinnedView()
                     deletedOnly.value = false
                     editedOnly.value = true
-                    await searchMessages()
-                    await openChatSearch()
+                    // The list is a view change of its own (searchMessages notes it):
+                    // the field opens and takes focus only while it is still the view.
+                    const search = searchMessages()
+                    const view = viewTicket()
+                    await search
+                    if (view.current()) await openChatSearch()
                 }
                 const openEditedOnlyFromInfo = () => {
                     if (infoPanelCoversChat()) closeInfoPanel()
@@ -19764,6 +19801,8 @@
                         clearTimeout(messageSearchDebounceTimer)
                         messageSearchDebounceTimer = null
                     }
+                    // A jump: a jump or a link still on its way stops here.
+                    startViewJump()
                     deletedOnly.value = false
                     editedOnly.value = false
                     messageSearchQuery.value = ''
@@ -21102,8 +21141,10 @@
                     if (!media || media.isAvatar || media.id == null) return
                     const messageId = media.id
                     closeLightbox(false)
+                    // A jump: after its waits it focuses the row only in its own view.
+                    const jump = startViewJump()
                     if (showMediaGallery.value) {
-                        await jumpToMessage({ message_id: messageId })
+                        await jumpToMessage({ message_id: messageId }, jump)
                     } else if (showPinnedOnly.value || messageFilterOn()) {
                         closePinnedView()
                         if (messageSearchDebounceTimer) {
@@ -21116,9 +21157,10 @@
                         chatSearchOpen.value = false
                         await loadMessagesAroundId(messageId)
                     } else {
-                        await jumpToReply(messageId)
+                        await jumpToReply(messageId, jump)
                     }
                     await nextTick()
+                    if (!jump.current()) return
                     const row = findMessageElement(messageId)
                     const target = row?.querySelector('.media-open') || row
                     if (!target) return
@@ -21465,8 +21507,12 @@
                     })
                 }
 
-                const jumpToReply = async (msgId) => {
-                    if (findMessageElement(msgId)) {
+                // A jump: it ends a jump or a link on its way and a search still
+                // waiting out its pause. Only a row the pane still holds is scrolled
+                // to: a search the jump ended can take its rows with it.
+                const jumpToReply = async (msgId, ticket = null) => {
+                    if (!ticket) startViewJump()
+                    if (messages.value.some(m => Number(m.id) === Number(msgId)) && findMessageElement(msgId)) {
                         scrollToMessage(msgId)
                         return
                     }
