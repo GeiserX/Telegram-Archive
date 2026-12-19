@@ -191,14 +191,18 @@ impl Snapshot {
             FROM message_snapshots WHERE {scope} ORDER BY id"
             )
         );
-        attach!(transcripts, format!("SELECT t.id,t.account_id,t.media_id,t.content_hash,t.idempotency_key,t.source,
-            t.engine_name,t.engine_version,t.preset,t.models,t.language,t.language_confidence,t.text,t.words,t.segments,
-            t.confidence,t.duration_s,t.job_id,t.status,t.error,t.requested_at,t.completed_at,t.created_at,
-            t.job_stored_at,t.diarize,t.options_tag,o.chat_id,o.message_id
-            FROM media_transcripts t JOIN (
-              SELECT account_id,chat_id,message_id,id AS media_id FROM media WHERE {scope}
-              UNION ALL SELECT account_id,chat_id,message_id,media_id FROM media_versions WHERE {scope}
-            ) o ON o.account_id=t.account_id AND o.media_id=t.media_id ORDER BY t.id DESC"));
+        for mut row in self
+            .transcripts(query.account_id, query.chat_id, &parts)
+            .await?
+        {
+            let id = number(&row, "message_id")?;
+            row.as_object_mut().unwrap().shift_remove("message_id");
+            parts
+                .get_mut(&id)
+                .ok_or(sqlx::Error::RowNotFound)?
+                .transcripts
+                .push(row);
+        }
         if render {
             attach!(reactions, format!("SELECT message_id,emoji,SUM(COALESCE(count,1)) AS count
                 FROM reactions WHERE {scope} AND removed_at IS NULL GROUP BY message_id,emoji ORDER BY emoji"));
@@ -213,12 +217,63 @@ impl Snapshot {
             .collect()
     }
 
+    // Each owning media row, current or earlier, gets its own copy, as the
+    // old join of media_transcripts to the page's media did. Looking them up
+    // by the media ids already read keeps SQLite on the (account_id,
+    // media_id) index instead of every transcript of the account on every
+    // page (#879).
+    async fn transcripts(
+        &mut self,
+        account: i64,
+        chat: i64,
+        parts: &HashMap<i64, Parts>,
+    ) -> sqlx::Result<Vec<Value>> {
+        let mut owners: HashMap<String, Vec<i64>> = HashMap::new();
+        for (&message, items) in parts {
+            for item in items.media.iter().chain(&items.earlier) {
+                let media = item["media_id"].as_str().ok_or(sqlx::Error::RowNotFound)?;
+                owners.entry(media.to_owned()).or_default().push(message);
+            }
+        }
+        if owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut keys = vec![Param::Number(account)];
+        keys.extend(owners.keys().map(|media| Param::Text(media.clone())));
+        let mut out = Vec::new();
+        for row in self.rows(&transcript_sql(keys.len()), &keys).await? {
+            let found = row["media_id"].as_str().and_then(|media| owners.get(media));
+            for &message in found.ok_or(sqlx::Error::RowNotFound)? {
+                let mut row = row.clone();
+                row["chat_id"] = json!(chat);
+                row["message_id"] = json!(message);
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
     async fn finish(self) -> sqlx::Result<()> {
         match self {
             Self::Sqlite(tx) => tx.commit().await,
             Self::Postgres(tx) => tx.commit().await,
         }
     }
+}
+
+/// Every transcript of account `$1` whose media id is one of `$2..=$last`,
+/// newest first. Both columns lead ix_media_transcripts_account_media.
+fn transcript_sql(last: usize) -> String {
+    let slots = (2..=last).map(|n| format!("${n}")).collect::<Vec<_>>();
+    format!(
+        "SELECT t.id,t.account_id,t.media_id,t.content_hash,t.idempotency_key,t.source,
+            t.engine_name,t.engine_version,t.preset,t.models,t.language,t.language_confidence,t.text,t.words,t.segments,
+            t.confidence,t.duration_s,t.job_id,t.status,t.error,t.requested_at,t.completed_at,t.created_at,
+            t.job_stored_at,t.diarize,t.options_tag
+            FROM media_transcripts t WHERE t.account_id=$1 AND t.media_id IN ({})
+            ORDER BY t.id DESC",
+        slots.join(",")
+    )
 }
 
 fn number(row: &Value, key: &str) -> sqlx::Result<i64> {
@@ -325,5 +380,136 @@ impl ChatSource for Source {
                 Err(_) => Some(Err(io::Error::other("Archive read failed"))),
             }
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    // Page: messages 1-4 of account 2, chat -7. Message 1 has two media and
+    // an earlier one; message 2 has media "c" both current and earlier;
+    // "shared" is current on 3 and earlier on 4. Off-page, other-chat,
+    // other-account and ownerless transcripts must stay out.
+    const SEED: &str = "
+INSERT INTO accounts(id,label) VALUES(2,'second');
+INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+ (1,-7,'one','group',0),(2,-7,'two','group',0),(2,-8,'three','group',0);
+INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
+ (1,-7,1,'2025-01-01 00:00:00',0,0),(2,-8,1,'2025-01-01 00:00:00',0,0),
+ (2,-7,1,'2025-01-01 00:00:01',0,0),(2,-7,2,'2025-01-01 00:00:02',0,0),
+ (2,-7,3,'2025-01-01 00:00:03',0,0),(2,-7,4,'2025-01-01 00:00:04',0,0),
+ (2,-7,5,'2025-01-01 00:00:05',0,0);
+INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded) VALUES
+ (2,-7,1,'a','voice',1),(2,-7,1,'b','voice',0),(2,-7,2,'c','voice',1),
+ (2,-7,3,'shared','voice',1),(2,-7,5,'off','voice',1),(1,-7,1,'a','voice',1),
+ (2,-8,1,'z','voice',1);
+INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at) VALUES
+ (2,-7,1,'old',1,'2025-01-01 00:00:01','2025-01-02 00:00:00'),
+ (2,-7,2,'c',1,'2025-01-01 00:00:02','2025-01-02 00:00:00'),
+ (2,-7,4,'shared',1,'2025-01-01 00:00:04','2025-01-02 00:00:00');
+INSERT INTO media_transcripts(account_id,media_id,job_id,status,requested_at,created_at,text,words,diarize) VALUES
+ (2,'a','j1','done','2025-01-03 00:00:00','2025-01-03 00:00:00','a first','[1]',TRUE),
+ (2,'old','j2','failed','2025-01-03 00:00:00','2025-01-03 00:00:00',NULL,NULL,NULL),
+ (2,'c','j3','done','2025-01-03 00:00:00','2025-01-03 00:00:00','c','[]',FALSE),
+ (2,'shared','j4','done','2025-01-03 00:00:00','2025-01-03 00:00:00','shared',NULL,NULL),
+ (2,'off','j5','done','2025-01-03 00:00:00','2025-01-03 00:00:00','off',NULL,NULL),
+ (1,'a','j6','done','2025-01-03 00:00:00','2025-01-03 00:00:00','other account',NULL,NULL),
+ (2,'z','j7','done','2025-01-03 00:00:00','2025-01-03 00:00:00','other chat',NULL,NULL),
+ (2,'gone','j8','done','2025-01-03 00:00:00','2025-01-03 00:00:00','no owner',NULL,NULL),
+ (2,'a','j9','done','2025-01-04 00:00:00','2025-01-04 00:00:00','a second','[2]',NULL);";
+
+    // The lookup this crate used before #879.
+    const LEGACY: &str = "SELECT t.id,t.account_id,t.media_id,t.content_hash,t.idempotency_key,t.source,
+        t.engine_name,t.engine_version,t.preset,t.models,t.language,t.language_confidence,t.text,t.words,t.segments,
+        t.confidence,t.duration_s,t.job_id,t.status,t.error,t.requested_at,t.completed_at,t.created_at,
+        t.job_stored_at,t.diarize,t.options_tag,o.chat_id,o.message_id
+        FROM media_transcripts t JOIN (
+          SELECT account_id,chat_id,message_id,id AS media_id FROM media WHERE {scope}
+          UNION ALL SELECT account_id,chat_id,message_id,media_id FROM media_versions WHERE {scope}
+        ) o ON o.account_id=t.account_id AND o.media_id=t.media_id ORDER BY t.id DESC";
+    const SCOPE: &str = "account_id=$1 AND chat_id=$2 AND message_id IN ($3,$4,$5,$6)";
+
+    async fn sqlite() -> Database {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(SEED).execute(pool).await.unwrap();
+        db
+    }
+
+    // Per message, in page order, as exact JSON text so key order counts.
+    fn by_message(rows: Vec<Value>) -> BTreeMap<i64, Vec<String>> {
+        let mut out = BTreeMap::<i64, Vec<String>>::new();
+        for row in rows {
+            let id = number(&row, "message_id").unwrap();
+            out.entry(id).or_default().push(row.to_string());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn transcript_lookup_matches_the_legacy_join() {
+        let db = sqlite().await;
+        let mut snapshot = Snapshot::begin(&db).await.unwrap();
+        let mut args = vec![Param::Number(2), Param::Number(-7)];
+        args.extend((1..=4).map(Param::Number));
+        let mut parts = HashMap::<i64, Parts>::new();
+        for id in 1..=4 {
+            parts.insert(id, Parts::default());
+        }
+        let current = format!("SELECT message_id,id AS media_id FROM media WHERE {SCOPE}");
+        for row in snapshot.rows(&current, &args).await.unwrap() {
+            let id = number(&row, "message_id").unwrap();
+            parts.get_mut(&id).unwrap().media.push(row);
+        }
+        let earlier = format!("SELECT message_id,media_id FROM media_versions WHERE {SCOPE}");
+        for row in snapshot.rows(&earlier, &args).await.unwrap() {
+            let id = number(&row, "message_id").unwrap();
+            parts.get_mut(&id).unwrap().earlier.push(row);
+        }
+
+        let legacy = LEGACY.replace("{scope}", SCOPE);
+        let expected = by_message(snapshot.rows(&legacy, &args).await.unwrap());
+        let actual = by_message(snapshot.transcripts(2, -7, &parts).await.unwrap());
+        assert_eq!(actual, expected);
+        // Every shape is present: two jobs, an earlier media, one media id
+        // both current and earlier, and one id owned by two messages.
+        let count = |id: i64| expected.get(&id).map_or(0, Vec::len);
+        assert_eq!([count(1), count(2), count(3), count(4)], [3, 2, 1, 1]);
+        assert!(expected[&1][0].contains("\"a second\""));
+    }
+
+    #[tokio::test]
+    async fn sqlite_transcript_lookup_seeks_account_and_media() {
+        let db = sqlite().await;
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let sql = format!("EXPLAIN QUERY PLAN {}", transcript_sql(3));
+        let plan = sqlx::query(AssertSqlSafe(sql))
+            .bind(2_i64)
+            .bind("a")
+            .bind("c")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>();
+        // Either index that leads with (account_id, media_id) seeks the
+        // page's own transcripts; account_id alone walks them all.
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH t USING")
+                && line.contains("(account_id=? AND media_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.starts_with("SCAN")),
+            "{plan:?}"
+        );
     }
 }
