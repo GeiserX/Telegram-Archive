@@ -83,30 +83,48 @@ async fn transfer(
         return Ok(Err(Fetch::Unavailable));
     };
     let policy = &cfg.media;
+    let limit = policy.get_max_media_size_bytes() as u64;
+    // The reference of the last message read. A later refresh that misses its
+    // deadline, fails on Telegram's side or finds no message keeps it, and the
+    // file is tried again within the same attempts, as 9.x does
+    // (telegram_backup.py:4913-4918, :5004-5019).
+    let mut current: Option<Download> = None;
     for _ in 0..refresh.max_attempts {
-        let mut replies =
-            match tokio::time::timeout(refresh.timeout, reader.lookup(row.chat_id, &[id])).await {
-                Ok(result) => result?,
-                Err(_) => continue,
-            };
-        let Some(media) = replies.remove(&id).flatten().and_then(|m| m.media) else {
-            return Ok(Err(Fetch::Unavailable));
+        let read = tokio::time::timeout(refresh.timeout, reader.lookup(row.chat_id, &[id])).await;
+        let found = match read {
+            Ok(Ok(mut replies)) => Some(replies.remove(&id).flatten()),
+            Ok(Err(e)) if current.is_some() && ta_capture::refresh_failure_passes(&e) => None,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => None,
         };
-        let limit = policy.get_max_media_size_bytes() as u64;
-        let Some((file_id, download)) = attachment(&media, limit) else {
-            return Ok(Err(Fetch::Unavailable));
+        let download = match (found, current.take()) {
+            (Some(Some(m)), _) => {
+                let Some(media) = m.media else {
+                    return Ok(Err(Fetch::Unavailable));
+                };
+                let Some((file_id, download)) = attachment(&media, limit) else {
+                    return Ok(Err(Fetch::Unavailable));
+                };
+                if download.expected_bytes.is_some_and(|n| n > limit)
+                    || !matches_current(db, row, message, file_id)
+                        .await
+                        .map_err(|_| Error::Store)?
+                {
+                    return Ok(Err(Fetch::Unavailable));
+                }
+                download
+            }
+            // The first read found no message: nothing to verify against.
+            (Some(None), None) => return Ok(Err(Fetch::Unavailable)),
+            // The first read missed its deadline.
+            (None, None) => continue,
+            (_, Some(old)) => old,
         };
-        if download.expected_bytes.is_some_and(|n| n > limit)
-            || !matches_current(db, row, message, file_id)
-                .await
-                .map_err(|_| Error::Store)?
-        {
-            return Ok(Err(Fetch::Unavailable));
-        }
+        let download = &*current.insert(download);
         let dir = tempfile::tempdir_in(&cfg.media_path)?;
         let path = dir.path().join("media");
         let options = DownloadOptions::default();
-        let download = reader.save(&download, &path, &options);
+        let download = reader.save(download, &path, &options);
         let result = if policy.download_timeout_seconds > 0 {
             let Ok(r) = tokio::time::timeout(
                 Duration::from_secs(policy.download_timeout_seconds as u64),
@@ -408,6 +426,7 @@ mod tests {
         let start = std::time::Instant::now();
         // The first attempt reads the message and fails. The 2 refreshes after
         // it hang, and each stops at 1 second. With 120 seconds, the bound fails.
+        // Each stopped refresh keeps the old reference, so every attempt saves.
         let result = tokio::time::timeout(
             Duration::from_secs(30),
             transfer(&db, &source, &cfg, &refresh, &video(), 1),
@@ -421,6 +440,94 @@ mod tests {
             source.saves.load(Ordering::Relaxed),
             source.lookups.load(Ordering::Relaxed),
         );
-        assert_eq!(seen, (1, 3));
+        assert_eq!(seen, (3, 3));
+    }
+
+    // What every lookup after the first one returns.
+    enum Refresh {
+        Deleted,
+        Fails(fn() -> Error),
+    }
+    struct Unrefreshed {
+        refresh: Refresh,
+        saves: AtomicUsize,
+        lookups: AtomicUsize,
+    }
+    impl Source for Unrefreshed {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            if self.lookups.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Ok([(1, Some(document(41, 3)))].into());
+            }
+            match &self.refresh {
+                Refresh::Deleted => Ok([(1, None)].into()),
+                Refresh::Fails(error) => Err(error()),
+            }
+        }
+    }
+    impl Transfer for Unrefreshed {
+        async fn save(
+            &self,
+            _: &Download,
+            _: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            self.saves.fetch_add(1, Ordering::Relaxed);
+            Err(Error::RefreshFile)
+        }
+    }
+
+    async fn verify_with(refresh: Refresh) -> (ta_telegram::Result<Fetch>, usize, usize) {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        let policy = refresh_policy("MEDIA_REFRESH_MAX_ATTEMPTS", None);
+        let source = Unrefreshed {
+            refresh,
+            saves: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
+        };
+        let result = transfer(&db, &source, &cfg, &policy, &video(), 1)
+            .await
+            .map(|r| r.map(|_| Fetch::Complete).unwrap_or_else(|state| state));
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+        );
+        (result, seen.0, seen.1)
+    }
+
+    // 9.x's refresh returns None when it finds no message (telegram_backup.py:
+    // 4916-4918), and the file is tried again with the old reference until
+    // MEDIA_REFRESH_MAX_ATTEMPTS runs out (:5004-5019).
+    #[tokio::test]
+    async fn a_refresh_without_a_message_keeps_the_reference_in_verification() {
+        let (result, saves, lookups) = verify_with(Refresh::Deleted).await;
+        assert!(matches!(result, Ok(Fetch::Failed)), "{result:?}");
+        assert_eq!((saves, lookups), (3, 3));
+    }
+
+    // A refresh that Telegram fails also returns None in 9.x
+    // (telegram_backup.py:4913-4915). A protocol failure is not in that list
+    // and still stops the transfer.
+    #[tokio::test]
+    async fn a_refresh_that_telegram_fails_keeps_the_reference_in_verification() {
+        for (name, error) in [
+            (
+                "rpc",
+                (|| Error::Rpc {
+                    code: 400,
+                    name: "MSG_ID_INVALID".into(),
+                    value: None,
+                }) as fn() -> Error,
+            ),
+            ("disconnected", || Error::Disconnected),
+        ] {
+            let (result, saves, lookups) = verify_with(Refresh::Fails(error)).await;
+            assert!(matches!(result, Ok(Fetch::Failed)), "{name}: {result:?}");
+            assert_eq!((saves, lookups), (3, 3), "{name}");
+        }
+        let (result, saves, _) = verify_with(Refresh::Fails(|| Error::Invalid("protocol"))).await;
+        assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+        assert_eq!(saves, 1);
     }
 }
