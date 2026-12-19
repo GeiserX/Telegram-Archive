@@ -1171,8 +1171,8 @@ async fn missing_index_with_rows(f: &Fixture) {
 
 /// The image's health check reads only the scheduler heartbeat, and the
 /// container migrates before the scheduler starts. While it works, the
-/// container migrate keeps that file fresh. Outside a container start, the
-/// heartbeat belongs to the scheduler alone.
+/// launcher's migrate keeps that file fresh. An explicit `migrate` leaves
+/// the heartbeat to the scheduler.
 #[tokio::test]
 async fn a_container_migrate_writes_the_heartbeat_while_it_works() {
     let f = Fixture::new();
@@ -1184,9 +1184,13 @@ async fn a_container_migrate_writes_the_heartbeat_while_it_works() {
 
     drop_event_index(&f).await;
     let before = SystemTime::now() - Duration::from_secs(1);
+    // The launcher migrates before the command, which then fails on the
+    // missing login, as the image's first start does without settings.
     let (_, err) = invoke(
-        f.command().env("TA_CONTAINER_MIGRATE", "1").arg("migrate"),
-        0,
+        f.command()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .args(["status", "--json"]),
+        1,
     );
     assert!(
         err.contains("Built index ix_message_versions_event_at"),
@@ -1226,7 +1230,7 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
         .command()
         .env("TA_CONTAINER_MIGRATE", "1")
         .env("DATABASE_TIMEOUT", "120")
-        .arg("migrate")
+        .args(["status", "--json"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1240,6 +1244,6 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
     drop(writer);
     db.close().await;
-    assert!(child.wait().unwrap().success());
+    child.wait().unwrap();
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
