@@ -26,7 +26,7 @@ V10_COLUMNS = (("chat_folders", "ref"),)
 
 
 def schema_diff(parity, reference, url):
-    """The schema differences of a Rust result, after it showed every v10 column."""
+    """The schema differences of a Rust result from a Python reference, after it showed every v10 column."""
     diff = parity["_diff"](reference, parity["_snapshot"](url))
     for table, column in V10_COLUMNS:
         key = f"column-only-in-alembic:{table}.{column}"
@@ -224,9 +224,13 @@ def exercise(directory, sqlite_only):
             verify(url, carried=carried)
             added_indexes(url, reference)
             upgrade(url)
+        # Rust upgraded the Alembic archive too, so it holds the v10 columns
+        # and the Rust results below compare with it unchanged.
+        for table, column in V10_COLUMNS:
+            assert column in expected[table]["columns"], (urls["alembic"], f"no v10 column {table}.{column}")
         for name in NAMES:
             url = urls[name]
-            diff = schema_diff(parity, expected, url)
+            diff = parity["_diff"](expected, parity["_snapshot"](url))
             assert not diff, (name, diff)
             if name == "orm":
                 engine = sa.create_engine(url)
