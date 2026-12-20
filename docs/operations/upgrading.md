@@ -196,7 +196,7 @@ docker compose up -d --wait telegram-backup
 docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
 ```
 
-If you start both services together, the viewer waits for database locks and logs `Waiting for the backup to finish the database migration…`. During a long migration, Compose can mark the viewer unhealthy and `docker compose up -d --wait` can exit with status 1. Leave both services running. The viewer starts serving automatically when its checks finish. If the wait continues after migration, check for another process holding a database lock.
+If you start both services together, the viewer logs `Waiting for the backup to finish the database migration…` while it waits for a database lock. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
 
 Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log.
 

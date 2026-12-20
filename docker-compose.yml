@@ -142,7 +142,9 @@ services:
     #       memory: 512M
 
   # On upgrade, start telegram-backup first and wait for its migration to finish.
-  # While the viewer waits for a database lock, up -d --wait can report it unhealthy.
+  # If both start together, up -d --wait allows 10 minutes for the first migration
+  # before failed viewer checks count. Larger archives can take longer. Compose,
+  # autoheal tools and Kubernetes liveness probes may then see the viewer as unready.
   telegram-viewer:
     <<: *hardening
     image: drumsergio/archive-tg-viewer:10.0.0
