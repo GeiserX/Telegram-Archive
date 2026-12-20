@@ -206,9 +206,27 @@ fn confirm_existing(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The row's folder lies in the media folder: as it resolves, or as it is
+/// named there with no `..`. A chat folder in the media folder may be a link
+/// to another disk; 9.x restores through it (media_integrity.py:391-413).
+fn chat_folder_inside(root: &Path, folder: &Path) -> io::Result<()> {
+    if require_inside(root, folder).is_ok() {
+        return Ok(());
+    }
+    let named = std::path::absolute(folder)?;
+    if named.starts_with(std::path::absolute(root)?)
+        && !named
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Ok(());
+    }
+    Err(io::ErrorKind::PermissionDenied.into())
+}
+
 pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutcome> {
     let shared = root.join(SHARED);
-    require_inside(root, parent(&copy.path)?)?;
+    chat_folder_inside(root, parent(&copy.path)?)?;
     if copy.broken_link {
         require_inside(&shared, parent(&copy.target)?)?;
         if crate::layout::shared_link_target(&copy.path, &shared).as_ref() != Some(&copy.target) {

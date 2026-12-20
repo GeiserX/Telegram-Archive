@@ -262,6 +262,10 @@ pub async fn push_owner<C: PushStore + ?Sized>(
 /// Hold the name until the caller's transaction ends, so a registration
 /// that checked [push_owner] cannot interleave with a change that removes
 /// the name's channels. [purge_channels] takes the same lock.
+///
+/// Lock order on PostgreSQL: a purge may hold `viewer_sessions` and
+/// `viewer_tokens` rows when it takes the name, so a caller that takes the
+/// name first must not lock or write those rows afterwards.
 pub async fn lock_name<C: PushStore + ?Sized>(conn: &mut C, name: &str) -> sqlx::Result<()> {
     conn.lock_name(name).await
 }

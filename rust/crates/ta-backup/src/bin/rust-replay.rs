@@ -78,6 +78,10 @@ struct Record {
     text: String,
     #[serde(default)]
     out: bool,
+    /// An anonymous group admin: no from_id, so the group is the sender (#862).
+    #[serde(default)]
+    anonymous: bool,
+    post_author: Option<String>,
     sender: Option<i64>,
     edit_date: Option<DateTime<Utc>>,
     reply_to: Option<i64>,
@@ -265,7 +269,18 @@ impl Replay {
         } else {
             None
         };
-        let (sender, profile) = if item.out {
+        let (sender, profile) = if item.anonymous {
+            // Match the capture transport: a group message without from_id
+            // comes from the group, under its title, also when outgoing.
+            let title = self.dialog.as_ref().ok_or(Error::Invalid)?.title.clone();
+            (
+                User {
+                    id: self.peer.id,
+                    first_name: title,
+                },
+                None,
+            )
+        } else if item.out {
             (
                 self.owner.clone(),
                 Some(SenderProfile {
@@ -302,8 +317,13 @@ impl Replay {
         // cannot distinguish incoming from outgoing in that case.
         self.metadata =
             (self.dialog.is_some() || sender.id == self.owner.id && !item.out).then(|| {
+                let mut raw = self.formatting.raw();
+                // The capture transport keeps the signature after the formatting keys.
+                if let Some(author) = item.post_author.as_deref().filter(|a| !a.is_empty()) {
+                    raw["post_author"] = author.into();
+                }
                 HistoryMetadata {
-                    raw: self.formatting.raw(),
+                    raw,
                     sender: profile.or_else(|| {
                         self.dialog.is_none().then(|| SenderProfile {
                             first: Some(sender.first_name.clone()),

@@ -1111,3 +1111,37 @@ async fn a_linked_media_or_chat_folder_serves_its_files() {
         request(&app, "/media/room/2_photo", &[], 404).await;
     }
 }
+
+// #862, as 9.15.1: an anonymous admin posts as the group, and the reader is
+// entitled to that chat, so the group's avatar is served as the sender's.
+// A member posting as another channel keeps initials: that chat is not served.
+#[tokio::test]
+async fn a_group_sender_gets_the_groups_avatar_and_no_other_chat_does() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
+         VALUES (1,-1000000000009,'group','group',0,5),(1,-1000000000008,'channel','channel',0,6);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,-1000000000009,1,-1000000000009,'2024-01-02 12:00:00','hi',0,0),
+         (1,-1000000000009,2,-1000000000008,'2024-01-02 12:01:00','as a channel',0,0),
+         (1,-1000000000009,3,NULL,'2024-01-02 12:02:00','no sender',0,0);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    let chats = root.join("avatars/chats");
+    fs::create_dir_all(&chats).unwrap();
+    fs::write(chats.join("-1000000000009_5.jpg"), "group photo").unwrap();
+    fs::write(chats.join("-1000000000008_6.jpg"), "channel photo").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "viewer", false, r#"["group","channel"]"#);
+    assert_eq!(get(&app, "/media/avatar/group/1").await, "group photo");
+    for url in ["/media/avatar/group/2", "/media/avatar/group/3"] {
+        request(&app, url, &[], 404).await;
+    }
+}

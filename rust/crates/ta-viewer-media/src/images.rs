@@ -155,20 +155,23 @@ pub(super) async fn sender(
         .senders
         .lookup(&app.db, &chat, message)
         .await?
-        .filter(|id| *id > 0)
         .ok_or_else(no_file)?;
-    avatar_file(
-        &app,
+    // A user's avatar comes from the users folder. A negative id is a group or
+    // a channel. Only the open chat itself is served as a sender: an anonymous
+    // admin posts as the group (#862), and the reader is entitled to that
+    // chat. Another channel a member posts as is not served through it.
+    let sender = if id > 0 {
         Chat {
             account: chat.account,
             id,
             kind: "private".into(),
-        },
-        None,
-        method == Method::HEAD,
-        &headers,
-    )
-    .await
+        }
+    } else if id == chat.id {
+        chat
+    } else {
+        return Err(no_file());
+    };
+    avatar_file(&app, sender, None, method == Method::HEAD, &headers).await
 }
 
 // Emoji are shared UI assets. Restricted principals must still have a visible chat.

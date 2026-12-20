@@ -1041,7 +1041,7 @@ impl Pass<'_> {
 
 pub(super) async fn run(
     db: &Database,
-    reader: &Reader<'_>,
+    reader: &impl Transfer,
     cfg: &Config,
     index: usize,
     account: i32,

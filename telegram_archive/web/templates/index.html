@@ -4848,9 +4848,10 @@
             font-weight: 600;
             color: rgb(var(--tg-ink));
         }
-        /* The back arrow and every menu chevron point the other way in RTL. */
+        /* The back arrows and the row chevrons point the other way in RTL. */
         html[dir="rtl"] .menu-page-head .tg-icon-btn svg,
-        html[dir="rtl"] .tg-row-chevron {
+        html[dir="rtl"] .tg-row-chevron,
+        html[dir="rtl"] .rtl-flip {
             transform: scaleX(-1);
         }
         .menu-footer {
@@ -5082,6 +5083,33 @@
         .message-row.run-end > .message-bubble.bubble-out::after {
             right: -8.5px;
             --tail-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 17'%3E%3Cpath d='M0 0v17h7.4c1.2 0 1.9-1.4 1.1-2.3C5.3 11 .7 6.6 0 0z'/%3E%3C/svg%3E");
+        }
+        /* In RTL the rows mirror: incoming bubbles sit on the right and
+           outgoing ones on the left. The corners, the squared tail corner and
+           the tail itself mirror with them, so every tail stays on the
+           sender's side. */
+        html[dir="rtl"] .message-bubble {
+            border-radius: var(--r-tr) var(--r-tl) var(--r-bl) var(--r-br);
+        }
+        /* A picture that fills the top of a bubble takes the same swapped
+           corners, or a joined corner shows the fill beside the picture. */
+        html[dir="rtl"] .message-bubble:not(.bubble-media-only) .media-block.is-edge:first-child {
+            border-radius: var(--r-tr) var(--r-tl) 0 0;
+        }
+        html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after,
+        html[dir="rtl"] .change-row > .change-bubble::after {
+            left: auto;
+            right: -8.5px;
+            transform: scaleX(-1);
+        }
+        html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-out::after {
+            right: auto;
+            left: -8.5px;
+            transform: scaleX(-1);
+        }
+        html[dir="rtl"] .change-row {
+            padding-left: 0;
+            padding-right: 9px;
         }
         /* A kept deleted message: the tail takes the same wash as its bubble. */
         .message-row.run-end > .message-bubble.is-deleted::after {
@@ -6661,8 +6689,8 @@
             user-select: none;
             touch-action: none;
         }
-        .chat-list-pane > .pane-resize-handle { right: -5px; }
-        .info-panel > .pane-resize-handle { left: -5px; }
+        .chat-list-pane > .pane-resize-handle { inset-inline-end: -5px; }
+        .info-panel > .pane-resize-handle { inset-inline-start: -5px; }
         .pane-resize-handle:focus-visible,
         body.pane-resizing .pane-resize-handle {
             background: rgb(var(--tg-accent) / 0.25);
@@ -7071,7 +7099,7 @@
                         class="w-full bg-tg-accent-strong text-tg-on-accent hover:bg-tg-accent-hover disabled:opacity-60 disabled:cursor-not-allowed rounded-xl py-3 font-semibold transition">
                         {{ t('Sign in') }}
                     </button>
-                    <a v-if="oidcEnabled" href="/api/oidc/login" @click="rememberSsoLink"
+                    <a v-if="oidcEnabled" href="/api/oidc/login"
                         class="block w-full text-center bg-tg-field text-tg-ink hover:bg-tg-field-border rounded-xl py-3 font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus">
                         {{ t('Sign in with single sign-on') }}
                     </a>
@@ -7487,7 +7515,7 @@
                         <div class="list-back-row">
                             <button type="button" @click="navigateBackToChats()" :aria-label="t('Back')"
                                 class="tg-icon-btn">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                             </button>
                             <div class="min-w-0 flex-1">
                                 <h3 class="list-back-title truncate">{{ topicsNavEntry.chatName }}</h3>
@@ -7559,7 +7587,7 @@
                         <!-- v6.2.0: Back button for archived/folder views -->
                         <div v-if="canGoBack && currentNav.type === 'chatList'" class="list-back-row">
                             <button type="button" @click="navigateBack()" :aria-label="t('Back')" class="tg-icon-btn">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                             </button>
                             <div class="min-w-0 flex-1">
                                 <h3 class="list-back-title truncate">{{ currentNav.filter === 'archived' ? t('Archived Chats') : t('Back') }}</h3>
@@ -7620,7 +7648,7 @@
                                     <h3 class="chat-row-title truncate text-tg-ink">{{ t('Archived Chats') }}</h3>
                                     <p class="chat-row-sub text-tg-muted truncate">{{ plural(archivedCount, '{count} chat', '{count} chats') }}</p>
                                 </div>
-                                <svg class="w-5 h-5 text-tg-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <svg class="w-5 h-5 text-tg-muted rtl-flip" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path>
                                 </svg>
                             </div>
@@ -7800,7 +7828,7 @@
                     <div class="chat-header relative bg-tg-header border-b border-tg-border flex items-center gap-2 z-10">
                         <button type="button" @click="closeChangesFeed()" :aria-label="t('Back')"
                             class="tap-target md:hidden p-2 -ml-2 text-tg-bar-icon hover:text-tg-ink">
-                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
+                            <svg class="rtl-flip w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
                         </button>
                         <div class="min-w-0 flex-1">
                             <h2 id="changes-feed-title" ref="changesTitle" tabindex="-1" class="chat-header-title truncate focus:outline-none">{{ t('What changed') }}</h2>
@@ -7971,7 +7999,7 @@
                             <!-- Back Button (mobile only) -->
                             <button type="button" :aria-label="t('Back')" @click="closeChatFromHeader()"
                                 class="tap-target md:hidden p-2 -ml-2 text-tg-bar-icon hover:text-tg-ink">
-                                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <svg class="w-6 h-6 rtl-flip" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                         d="M15 19l-7-7 7-7"></path>
                                 </svg>
@@ -8270,7 +8298,7 @@
                     <div v-if="showPinnedOnly"
                         class="chat-header bg-tg-header border-b border-tg-border flex items-center gap-2">
                         <button type="button" @click="closePinnedView" :aria-label="t('Back to the chat')" class="tg-icon-btn -ml-2">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                            <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                         </button>
                         <h2 class="chat-header-title truncate flex-1">{{ plural(pinnedMessages.length, '{count} pinned message', '{count} pinned messages') }}</h2>
                     </div>
@@ -8285,7 +8313,7 @@
                         <div class="chat-header md:!px-2 bg-tg-header border-b border-tg-border flex items-center shrink-0">
                             <div class="flex items-center gap-3 w-full max-w-[760px] mx-auto">
                                 <button type="button" @click="showMediaGallery = false" :aria-label="t('Back to the chat')" class="tg-icon-btn -ml-2">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                    <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                                 </button>
                                 <h3 class="chat-header-title">{{ t('Shared Media') }}</h3>
                             </div>
@@ -9669,7 +9697,7 @@
                     <button ref="infoPanelCloseBtn" type="button" @click="closeInfoPanel"
                         class="tg-icon-btn -ml-2" :aria-label="t('Close chat information')" :title="t('Close')">
                         <!-- A back arrow where the panel is a page (phones), a cross where it is a column -->
-                        <svg class="md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                        <svg class="rtl-flip md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                         <svg class="hidden md:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                     </button>
                     <h2 class="chat-header-title flex-1 text-tg-ink truncate">{{ infoPanelTitle }}</h2>
@@ -9721,7 +9749,7 @@
                         <div v-if="selectedChat.description" class="tg-fact !items-start">
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
                             <div class="tg-fact-text">
-                                <span class="tg-fact-value whitespace-pre-wrap" :class="descriptionExpanded ? '' : 'line-clamp-4'">{{ selectedChat.description }}</span>
+                                <span dir="auto" class="tg-fact-value whitespace-pre-wrap" :class="descriptionExpanded ? '' : 'line-clamp-4'">{{ selectedChat.description }}</span>
                                 <button v-if="descriptionIsLong && !descriptionExpanded" type="button" @click="descriptionExpanded = true"
                                     class="hit-40 text-[15px] text-tg-accent-soft hover:underline">{{ t('Show more') }}</button>
                                 <span class="tg-fact-label">{{ selectedChat.type === 'private' ? t('Bio') : t('Description') }}</span>
@@ -9731,14 +9759,14 @@
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
                             <div class="tg-fact-text">
                                 <button type="button" @click="copyText('@' + selectedChat.username, t('Username copied'))"
-                                    class="tg-fact-value hit-40 text-left break-all text-tg-accent-soft hover:underline" :title="t('Copy username')">@{{ selectedChat.username }}</button>
+                                    class="tg-fact-value hit-40 text-start break-all text-tg-accent-soft hover:underline" :title="t('Copy username')"><bdi dir="ltr">@{{ selectedChat.username }}</bdi></button>
                                 <span class="tg-fact-label">{{ t('Username') }}</span>
                             </div>
                         </div>
                         <div class="tg-fact">
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h16"/><path d="M4 15h16"/><path d="M10 3 8 21"/><path d="m16 3-2 18"/></svg>
                             <div class="tg-fact-text">
-                                <span class="tg-fact-value info-id">{{ selectedChat.id }}</span>
+                                <span class="tg-fact-value info-id"><bdi dir="ltr">{{ selectedChat.id }}</bdi></span>
                                 <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                             </div>
                             <button type="button" @click="copyText(String(selectedChat.id), t('Telegram ID copied'))"
@@ -10205,7 +10233,7 @@
                     </div>
                     <div class="tg-fact">
                         <div class="tg-fact-text">
-                            <span class="tg-fact-value tabular-nums">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</span>
+                            <span class="tg-fact-value tabular-nums"><bdi dir="ltr">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</bdi></span>
                             <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                         </div>
                         <button v-if="senderInfoMessage.sender_id != null" type="button" class="tg-icon-btn -mr-2"
@@ -10400,7 +10428,7 @@
                 <!-- Header -->
                 <div class="flex items-center gap-2 px-3 pt-3 md:px-5 md:pt-4 shrink-0">
                     <button type="button" @click="showAdminPanel = false" class="tg-icon-btn md:hidden" :aria-label="t('Back')">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                        <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                     </button>
                     <h2 id="admin-title" ref="adminHeading" tabindex="-1" class="tg-dialog-title focus:outline-none">{{ t('Admin settings') }}</h2>
                     <button type="button" @click="showAdminPanel = false" class="tg-icon-btn hidden md:inline-flex -mr-2" :aria-label="t('Close admin settings')" :title="t('Close')">
@@ -11082,12 +11110,15 @@
                         localStorage.setItem(PANE_LIMITS[pane].key, String(paneWidthRef(pane).value))
                     } catch (e) { /* storage blocked: keep the width for this page only */ }
                 }
+                const isRtlLayout = () => document.documentElement?.dir === 'rtl'
                 const startPaneResize = (pane, event) => {
                     if (event.button !== 0) return
                     event.preventDefault()
                     const startX = event.clientX
                     const startWidth = paneWidthRef(pane).value
-                    const direction = pane === 'info' ? -1 : 1  // the info panel grows to the left
+                    // The info panel grows toward the messages pane, the chat list away from it;
+                    // in a right-to-left layout both sides are mirrored.
+                    const direction = (pane === 'info' ? -1 : 1) * (isRtlLayout() ? -1 : 1)
                     document.body.classList.add('pane-resizing')
                     const onMove = (moveEvent) => setPaneWidth(pane, startWidth + direction * (moveEvent.clientX - startX))
                     const stop = () => {
@@ -11105,7 +11136,8 @@
                     const step = event.key === 'ArrowRight' ? 16 : event.key === 'ArrowLeft' ? -16 : 0
                     if (!step) return
                     event.preventDefault()
-                    setPaneWidth(pane, paneWidthRef(pane).value + (pane === 'info' ? -step : step))
+                    const outward = (pane === 'info' ? -step : step) * (isRtlLayout() ? -1 : 1)
+                    setPaneWidth(pane, paneWidthRef(pane).value + outward)
                     persistPaneWidth(pane)
                 }
 
@@ -11580,33 +11612,46 @@
                 // loading screen: loadingAuth is also a sign-in attempt in flight,
                 // and that must keep the form mounted.
                 const checkingSession = ref(true)
-                const linkUrl = new URL(location.href)
-                const linkParams = linkUrl.searchParams
-                const ssoLinkKey = 'archive_sso_link'
-                // SSO returns to the site root. Only carry the two route fields
-                // in this tab, and consume them once on return.
-                try {
-                    const saved = JSON.parse(sessionStorage.getItem(ssoLinkKey))
-                    if (!linkParams.has('chat') && saved?.expires > Date.now()) {
-                        linkParams.set('chat', saved.chat)
-                        if (saved.msg !== null) linkParams.set('msg', saved.msg)
-                        else linkParams.delete('msg')
-                        // Keep the target retryable on refresh until the jump succeeds.
-                        history.replaceState(history.state, '', linkUrl)
-                    }
-                    sessionStorage.removeItem(ssoLinkKey)
-                } catch { /* Session storage is optional. */ }
-                // Carries the link this page holds now, so a link that already
-                // opened (and left the URL) is not carried again.
-                const rememberSsoLink = () => {
-                    const params = new URL(location.href).searchParams
-                    if (!params.get('chat')) return
+                // A shared link (/?chat=<ref>&msg=<id>) has one record: heldLink,
+                // kept in this tab's session storage and written only by holdLink.
+                // The page takes the link out of the address bar as it loads, so
+                // no history entry holds it after that: Back, Forward and a reload
+                // of any entry cannot bring it back. A reload retries the record
+                // until the link opens, the archive says it has no such message,
+                // or the reader leaves the link. The record also carries the link
+                // through a single sign-on, which returns to the site root.
+                const heldLinkKey = 'archive_link'
+                let heldLink = null
+                const holdLink = (link) => {
+                    heldLink = link
                     try {
-                        sessionStorage.setItem(ssoLinkKey, JSON.stringify({
-                            chat: params.get('chat'), msg: params.get('msg'), expires: Date.now() + 600000
-                        }))
-                    } catch { /* The provider can still authenticate this tab. */ }
+                        if (link) sessionStorage.setItem(heldLinkKey, JSON.stringify(link))
+                        else sessionStorage.removeItem(heldLinkKey)
+                    } catch { /* Without session storage a reload does not retry the link. */ }
                 }
+                const takeLinkFromUrl = () => {
+                    const url = new URL(location.href)
+                    const chat = url.searchParams.get('chat')
+                    if (chat) {
+                        holdLink({ chat, msg: url.searchParams.get('msg') })
+                        url.searchParams.delete('chat')
+                        url.searchParams.delete('msg')
+                        history.replaceState(history.state, '', url)
+                        return
+                    }
+                    let saved
+                    try {
+                        saved = JSON.parse(sessionStorage.getItem(heldLinkKey))
+                    } catch { /* Session storage is optional; an unreadable record is dropped below. */ }
+                    if (saved === null) return
+                    // The record must name a chat the way the address bar must.
+                    if (typeof saved?.chat === 'string' && saved.chat) {
+                        heldLink = { chat: saved.chat, msg: typeof saved.msg === 'string' ? saved.msg : null }
+                    } else {
+                        holdLink(null)
+                    }
+                }
+                takeLinkFromUrl()
                 const loginForm = ref({ username: '', password: '' })
                 const loginError = ref('')
                 const userRole = ref('')
@@ -11848,8 +11893,24 @@
                 // while a bare capture (`const myVersion = chatVersion`) is a passive read
                 // used by background polls so they never cancel a user-initiated action.
                 // This asymmetry is deliberate — polls follow, they don't preempt.
+                // chatVersion guards the pane's messages only: the newest load that
+                // replaced them owns them. viewEpoch (below) guards everything a view
+                // change ends. The two differ on purpose: a forum's topic list or a
+                // chat search with no hits changes the view but keeps the pane, so a
+                // window still loading for that pane may fill it, but may not scroll
+                // or outline it. And one load can replace another (a newer jump
+                // window, a viewer filter rebuild) without the reader changing view.
                 let chatVersion = 0  // Incremented on each selectChat to invalidate stale requests
-                let viewPickSeq = 0  // Updated by noteViewPick when the reader changes views
+                // The one view epoch. Every view change the reader makes moves it
+                // (noteViewPick): a chat or topic pick, close, Back, a chat search
+                // as it is typed, started or cleared, a new jump, sign-out. Every
+                // async view writer captures it when it starts and checks it before
+                // each side effect: picking a chat, clearing a query, scrolling,
+                // outlining, centering. A jump's own picks keep its ticket (viewTicket).
+                // The rule: every async function that can change what the reader sees
+                // holds a ticket from before its first wait, and checks it before every
+                // visible side effect, error toasts included.
+                let viewEpoch = 0
 
                 // Minimal toast for surfacing background failures that would otherwise be
                 // console-only (and thus invisible to the user, who just sees a stalled UI).
@@ -11968,6 +12029,7 @@
                 const loadingNewer = ref(false)
                 const newerLoadError = ref('')
                 let newestMessageId = null
+                let newestMessageCursor = null
                 let newerLoadRequestSeq = 0
                 // True while the view is a detached jump-to-message window (loadMessagesAroundId)
                 // that does NOT contain the live tail. The realtime poll fetches the latest page
@@ -12038,14 +12100,16 @@
                     }
                 }
 
-                const newestLoadedMessageId = () => {
-                    let newestId = null
+                const newestLoadedMessage = () => {
+                    let newest = null
                     for (const msg of messages.value) {
-                        const id = Number(msg?.id)
-                        if (Number.isFinite(id) && (newestId === null || id > newestId)) newestId = id
+                        if (!messageCursor(msg)) continue
+                        if (newest === null || compareMessagesDesc(msg, newest) < 0) newest = msg
                     }
-                    return newestId
+                    return newest
                 }
+
+                const newestLoadedMessageId = () => newestLoadedMessage()?.id ?? null
 
                 const resetCalendarAvailability = () => {
                     calendarAvailabilityRequestSeq++
@@ -12070,6 +12134,7 @@
                     loadingNewer.value = false
                     newerLoadError.value = ''
                     newestMessageId = null
+                    if (typeof newestMessageCursor !== 'undefined') newestMessageCursor = null
                     newerLoadRequestSeq++
                     resetCalendarAvailability()
                     // Every openChat/openTopic/search entry loads a tail-inclusive view through
@@ -12603,10 +12668,12 @@
                     state.index = target
                     searchActiveIndex.value = filteredChats.value.length + target
                     const seq = ++globalSearchNavSeq
-                    // A new query (or a cleared search) ends this walk: it must not
-                    // page the new results or open their hit at the old position.
+                    // The step is a jump from here: a view change while its page
+                    // loads ends it, as a new query (or a cleared search) does. It
+                    // must not page the new results or open their hit at the old position.
+                    const jump = startViewJump()
                     const query = searchQuery.value.trim()
-                    const current = () => seq === globalSearchNavSeq && messageSearch.value === state &&
+                    const current = () => jump.current() && seq === globalSearchNavSeq && messageSearch.value === state &&
                         searchQuery.value.trim() === query
                     let guard = 0
                     while (target >= state.results.length && state.hasMore && current() && guard++ < 300) {
@@ -12626,18 +12693,22 @@
                         searchActiveIndex.value = filteredChats.value.length + state.index
                         return
                     }
-                    await openMessageSearchResult(row, current)
+                    await openMessageSearchResult(row, current, jump)
                 }
                 const globalSearchPrev = () => openGlobalMessageAt(messageSearch.value.index - 1)
                 const globalSearchNext = () => openGlobalMessageAt(messageSearch.value.index + 1)
 
                 // The results stay in the sidebar while the message opens, so the next
                 // hit is one click away — the official clients keep them too.
-                const openMessageSearchResult = async (row, externalGuard = null) => {
+                // A caller that waited first (a step to a hit not loaded yet) passes
+                // the ticket it took before that wait.
+                const openMessageSearchResult = async (row, externalGuard = null, ticket = null) => {
                     if (!row?.chat?.ref || row.id == null) return
                     const query = searchQuery.value.trim()
-                    const current = () => searchQuery.value.trim() === query && (!externalGuard || externalGuard())
-                    const opened = await openNotificationTarget(row.chat.ref, row.id, current, { guardWindow: true })
+                    const jump = ticket || startViewJump()
+                    const current = () => jump.current() && searchQuery.value.trim() === query &&
+                        (!externalGuard || externalGuard())
+                    const opened = await openNotificationTarget(row.chat.ref, row.id, { jump, guard: current })
                     if (!opened || !query || !current()) return
                     if (selectedChat.value?.ref !== row.chat.ref) return
                     // A hit found only in a voice transcript opens that bubble so its
@@ -12853,6 +12924,11 @@
 
                 // v6.2.0: Navigate back from topics view to parent chat list (pops all topic-related entries)
                 const navigateBackToChats = () => {
+                    // Leaving a forum's topic list is a view change: a link or a tag
+                    // jump still looking up its topic must not reopen it, and a
+                    // refresh must not reopen a link kept for a retry.
+                    noteViewPick()
+                    keepChatSearch()
                     while (navStack.value.length > 1) {
                         const top = navStack.value[navStack.value.length - 1]
                         if (top.type === 'topics' || (top.type === 'chat' && top.topicId)) {
@@ -13250,12 +13326,14 @@
                 const openChangeCard = async (card, withHistory = false) => {
                     if (window.getSelection?.()?.toString()) return  // the click that ends a text selection
                     closeChangesFeed(false)
-                    const opened = await openNotificationTarget(card.chatRef, card.messageId)
-                    if (!opened || !withHistory) return
+                    const jump = startViewJump()
+                    const opened = await openNotificationTarget(card.chatRef, card.messageId, { jump })
+                    if (!opened || !withHistory || !jump.current()) return
                     const msg = messages.value.find(m => m.id === card.messageId)
                     if (msg) {
                         await toggleMessageVersions(msg)
-                        versionsFromFeed.value = true
+                        // The history the reader still has open, opened from this card.
+                        if (jump.current() && versionsMessage.value === msg) versionsFromFeed.value = true
                     }
                 }
                 const openChangeChat = async (card) => {
@@ -13601,6 +13679,7 @@
 
                 const selectTopic = async (chat, topic, options = {}) => {
                     noteViewPick()
+                    const view = viewTicket()
                     // Invalidate any in-flight loads from previous chat/topic
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
@@ -13631,7 +13710,7 @@
                         await nextTick()
                         if (chatVersion !== myVersion) return
 
-                        scrollToBottom()
+                        if (view.current()) scrollToBottom()
                         setupMessagesScrollObserver()
                         startMessageRefresh()
                     } else {
@@ -14198,15 +14277,17 @@
 
                 // Open what a notification points at, or say so instead of doing nothing.
                 // Returns whether the chat was opened, so the caller can decide to keep a
-                // deep link in the URL and let a refresh retry it. A shared link passes
-                // its guard: the open stops after a wait once the reader has picked
-                // another view, and the picks it makes itself are not the reader's.
-                // A sidebar search also guards the message window because a newer
-                // result can still be resolving its chat while the old window loads.
-                // A link's window survives opening the topic drawer in the same pane.
-                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null } = {}) => {
-                    const current = () => !externalGuard || externalGuard()
-                    const pick = pickView || (externalGuard && !guardWindow ? asLinkPick : (open) => open())
+                // shared link held and let a refresh retry it. The open is a jump: it
+                // runs under its ticket (jump, else a new view change) and stops
+                // after any wait once the reader has changed the view. The chat and
+                // topic picks it makes itself keep the ticket. A caller's guard adds
+                // its own condition (a sidebar search: its query is unchanged), and it
+                // also guards the message window. hold keeps the target centered as
+                // late content settles (a shared link).
+                const openNotificationTarget = async (chatRef, messageId, { jump = null, guard = null, hold = false } = {}) => {
+                    const ticket = jump || startViewJump()
+                    const current = () => ticket.current() && (!guard || guard())
+                    const pick = ticket.pick
                     const targetChat = await resolveChatById(chatRef)
                     if (!current()) return false
                     if (!targetChat) {
@@ -14217,8 +14298,8 @@
                     // pane needs — the normal tail page would race it (its deferred
                     // scroll-to-bottom fires after the jump has positioned the view).
                     await pick(() => selectChat(targetChat, { skipInitialLoad: Boolean(messageId) }))
-                    if (!messageId) return true
                     if (!current()) return false
+                    if (!messageId) return true
                     if (targetChat.is_forum) {
                         // selectChat short-circuits a forum into its topics list
                         // without setting the pane — the jump needs the message's
@@ -14262,8 +14343,9 @@
                     // message is far outside the loaded page. scrollToMessage only
                     // worked for already-rendered rows — fine for a fresh push
                     // notification, silently a no-op for a shared link to history.
-                    if (guardWindow && !current()) return false
-                    const jumped = await loadMessagesAroundId(messageId, guardWindow ? current : null)
+                    // The window takes the epoch from here, which is the jump's.
+                    if (!current()) return false
+                    const jumped = await loadMessagesAroundId(messageId, guard, false, hold)
                     // Once the reader has left, a failed window must not reopen the chat.
                     if (!current()) return false
                     if (jumped === false) await pick(() => reloadViewAfterFailedJump(targetChat))
@@ -14319,13 +14401,16 @@
                     }
                 }
 
+                // A jump from its first wait: the chat lookup runs under its ticket.
                 const openTelegramLink = async (parsed) => {
+                    const jump = startViewJump()
                     const chat = await resolveChatForLink(parsed)
+                    if (!jump.current()) return false
                     if (!chat) {
                         showToast(t('That link points at a chat this archive does not hold'))
                         return false
                     }
-                    return openNotificationTarget(chat.ref, parsed.messageId)
+                    return openNotificationTarget(chat.ref, parsed.messageId, { jump })
                 }
 
                 const copyMessageLink = async (msg) => {
@@ -14351,17 +14436,21 @@
                             editedOnly.value = false
                             void clearChatSearchView()
                         }
+                        // The tag search runs only in the view it was asked in.
+                        const view = viewTicket()
                         messageSearchQuery.value = tag
                         chatSearchTagTab.value = 'chat'
                         chatSearchOpen.value = true
                         chatSearchListOpen.value = true
                         await nextTick()
+                        if (!view.current()) return
                         await searchMessages()
                         return
                     }
+                    const view = viewTicket()
                     searchQuery.value = tag
                     await nextTick()
-                    searchInput.value?.focus()
+                    if (view.current()) searchInput.value?.focus()
                 }
                 // One delegated listener: tag anchors are injected via v-html, so
                 // they cannot carry Vue handlers themselves.
@@ -14399,50 +14488,65 @@
                     await openNotificationTarget(chatRef, messageId)
                 }
 
-                // Remove link fields from the address bar, keeping everything else.
-                const dropLinkParams = (...names) => {
-                    if (names.includes('chat')) linkParamsDropped = true
-                    const url = new URL(location.href)
-                    for (const name of names) url.searchParams.delete(name)
-                    history.replaceState(history.state, '', url)
-                }
-                // The shared link being opened ({ chatRef, messageId }), or null. The
-                // reader picking a chat or a topic abandons it at once.
-                let pendingLink = null
-                // Set once the link left the address bar: popstate keeps it out of
-                // every entry after that, the one under the Back guard included.
-                let linkParamsDropped = false
-                // True only while the link itself calls selectChat or selectTopic.
-                let linkPicking = false
+                // True only while a jump runs a view pick of its own.
+                let jumpPicking = false
 
-                // Run one view pick on behalf of the link. The pick notes itself in
-                // its synchronous start, so the flag only needs to cover the call.
-                const asLinkPick = (open) => {
-                    linkPicking = true
-                    try {
-                        return open()
-                    } finally {
-                        linkPicking = false
-                    }
-                }
-
-                // selectChat, selectTopic and closeChat call this first. Any view pick
-                // ends the outline and the centering of the previous jump. A pick by
-                // the reader also abandons the link, and drops it from the address
-                // bar, so a refresh does not reopen a link the reader left.
+                // Every view change calls this first: selectChat, selectTopic, closeChat,
+                // the topic list's Back, every chat search (as it is typed, and in
+                // startChatSearch, searchFilteredMessages, clearChatSearchView), a new
+                // jump (startViewJump) and sign-out. It moves viewEpoch, so every async
+                // view writer still on its way stops, and it ends the outline and the
+                // centering of the previous jump. A change by the reader also drops the
+                // held link's record, so a refresh does not reopen a link the reader left.
                 const noteViewPick = () => {
-                    viewPickSeq++
+                    viewEpoch++
                     jumpTarget.value = null
                     stopHoldingJumpTarget()
-                    if (linkPicking) return
-                    pendingLink = null
-                    const params = new URL(location.href).searchParams
-                    if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
-                    // The link left the URL, so the Back guard no longer waits for it.
-                    if (appGuardSuppressed) {
-                        appGuardSuppressed = false
-                        syncAppGuard()
+                    if (jumpPicking) return
+                    if (heldLink) holdLink(null)
+                }
+
+                // The epoch a jump runs under. current() is false once the view changed
+                // after the jump started. pick(open) runs one view pick the jump makes
+                // itself (selectChat, selectTopic) and keeps the ticket: the pick moves
+                // the epoch in its synchronous start, and the ticket takes the new one.
+                const viewTicket = () => {
+                    let epoch = viewEpoch
+                    return {
+                        current: () => epoch === viewEpoch,
+                        pick: (open) => {
+                            jumpPicking = true
+                            try {
+                                return open()
+                            } finally {
+                                jumpPicking = false
+                                epoch = viewEpoch
+                            }
+                        },
                     }
+                }
+
+                // A jump is a view change of its own: it ends the previous jump and
+                // anything else in flight, then runs under a new ticket. Only the shared
+                // link keeps the held record as it starts, since the record is its own.
+                // A chat search still waiting out its debounce is abandoned with the
+                // view: its query and the previous query's hits go with it, so the
+                // field never shows one query over another's results. A deleted or
+                // edited filter goes too, and its rows with it: the pane goes back to
+                // its timeline, as clearing the filter does, so a jump to a row the
+                // filter showed never lands in that list without its filter named.
+                // The jump's own window, when it loads one, replaces that timeline.
+                const startViewJump = ({ keepLink = false } = {}) => {
+                    let filtered = false
+                    if (messageSearchDebounceTimer) {
+                        filtered = messageFilterOn()
+                        dropChatSearch()
+                    }
+                    if (!keepLink) noteViewPick()
+                    const jump = viewTicket()
+                    if (keepLink) jump.pick(noteViewPick)
+                    if (filtered) jump.pick(() => clearChatSearchView(false))
+                    return jump
                 }
 
                 // Whether the archive answers that this chat has no message with this id.
@@ -14462,45 +14566,39 @@
                     }
                 }
 
-                // Open /?chat=<ref>&msg=<id>. The URL is cleaned once the link has done
-                // all it can: it opened, or the archive has no such message. It stays
-                // after a failure on the way (network, server, a chat not visible yet),
-                // so a refresh retries it. The reader picking another view abandons the
-                // link: every step after a wait checks that it is still the current one.
+                // Open the held link (heldLink). Its record is dropped once the link
+                // has done all it can: it opened, or the archive has no such message.
+                // It stays after a failure on the way (network, server, a chat not
+                // visible yet), so a refresh retries it. The reader picking another
+                // view abandons the link: every step after a wait checks that it is
+                // still the current one.
                 const openLinkedMessage = async () => {
-                    const params = new URL(location.href).searchParams
-                    const chatRef = params.get('chat')
-                    if (!chatRef) return
-                    const raw = params.get('msg')
+                    if (!heldLink) return
+                    const chatRef = heldLink.chat
+                    const raw = heldLink.msg
                     let messageId = raw === null ? null : Number(raw)
                     if (raw !== null && !(/^\d+$/.test(raw) && Number.isSafeInteger(messageId) && messageId > 0)) {
                         // No message can match: open the chat at its newest page.
                         messageId = null
-                        dropLinkParams('msg')
+                        holdLink({ chat: chatRef, msg: null })
                     }
                     // No identifiers in the log line: message ids are PII.
                     console.log('[Link] Opening a linked chat')
-                    const link = { chatRef, messageId }
-                    pendingLink = link
-                    const current = () => pendingLink === link
-                    try {
-                        const opened = await openNotificationTarget(chatRef, messageId, current)
-                        if (!current()) return
-                        if (opened) {
-                            dropLinkParams('chat', 'msg')
-                            return
-                        }
-                        // Ask only when the chat did open: its pane, or a forum's topic list.
-                        const onChat = selectedChat.value?.ref === chatRef || currentNav.value?.chatRef === chatRef
-                        if (messageId === null || !onChat) return
-                        const missing = await linkedMessageMissing(chatRef, messageId)
-                        if (!current()) return
-                        if (missing) {
-                            showToast(t('Linked message unavailable'))
-                            dropLinkParams('chat', 'msg')
-                        }
-                    } finally {
-                        pendingLink = null
+                    const jump = startViewJump({ keepLink: true })
+                    const opened = await openNotificationTarget(chatRef, messageId, { jump, hold: true })
+                    if (!jump.current()) return
+                    if (opened) {
+                        holdLink(null)
+                        return
+                    }
+                    // Ask only when the chat did open: its pane, or a forum's topic list.
+                    const onChat = selectedChat.value?.ref === chatRef || currentNav.value?.chatRef === chatRef
+                    if (messageId === null || !onChat) return
+                    const missing = await linkedMessageMissing(chatRef, messageId)
+                    if (!jump.current()) return
+                    if (missing) {
+                        showToast(t('Linked message unavailable'))
+                        holdLink(null)
                     }
                 }
 
@@ -14510,15 +14608,9 @@
                     await Promise.all([loadAccounts(), loadTranscriptionState(), loadStats()])
                     // A shared link opens beside the sidebar. Neither waits for the
                     // other, and the sidebar loaders never touch the open chat.
-                    // The app's Back guard waits for the link alone: a guard armed
-                    // while the link is in the URL would copy ?chat=... into its
-                    // entry and make Back reload it. A slow sidebar must not hold
-                    // it, or the first Back leaves the archive.
-                    appGuardSuppressed = true
-                    const link = openLinkedMessage().finally(() => {
-                        appGuardSuppressed = false
-                        syncAppGuard()
-                    })
+                    // No URL holds the link any more, so the Back guard arms as
+                    // soon as the linked chat shows, like for any other view.
+                    const link = openLinkedMessage()
                     await Promise.all([loadChats(), loadFolders()])
                     checkNewChanges()
                     setupInfiniteScroll()
@@ -16356,6 +16448,11 @@
                 }
 
                 const performLogout = async () => {
+                    // Signing out is a view change: a jump on its way stops. A held link
+                    // belongs to this session, so it goes too, and the next sign-in on
+                    // this tab does not open it. A session that ends on its own keeps
+                    // it: the link opens after the new sign-in.
+                    noteViewPick()
                     // Drop this browser's push channel first: /api/push/unsubscribe
                     // is session-authenticated, so it has to run while the cookie is
                     // still valid, and push_enabled must go or the next load
@@ -16572,10 +16669,14 @@
                     }
                 }
 
-                const jumpToMessage = async (item) => {
+                // A jump like any other: it ends a jump or a link on its way and a
+                // search still waiting out its pause. A caller that is a jump itself
+                // passes its ticket.
+                const jumpToMessage = async (item, ticket = null) => {
+                    if (!ticket) startViewJump()
                     galleryReturnState = null  // the jump repositions the view itself
                     showMediaGallery.value = false
-                    await loadMessagesAroundId(item.message_id)
+                    await loadMessagesAroundDate(item.message_id, item.message_date)
                 }
 
                 // A gallery row's day: "Sep 29" this year, "Sep 29, 2025" before.
@@ -16594,10 +16695,16 @@
                 // panels that show the chat close with it, and its 3 s refresh stops.
                 const closeChat = () => {
                     noteViewPick()
+                    // In-flight loads of the closed chat discard themselves: a late
+                    // message window must not fill or toast on a closed pane.
+                    chatVersion++
+                    loading.value = false
                     if (showMediaGallery.value) showMediaGallery.value = false
                     if (showInfoPanel.value) closeInfoPanel()
                     if (showPinnedOnly.value) closePinnedView()
-                    if (chatSearchOpen.value || chatSearchPanelOn()) closeChatSearch()
+                    // The chat's search ends with it, and runs no search of its own:
+                    // a cleared query would reload, poll and scroll a closed pane.
+                    if (chatSearchOpen.value || chatSearchPanelOn() || messageSearchDebounceTimer) dropChatSearch()
                     selectedChat.value = null
                     selectedPaneTopic.value = null
                     selectedMessage.value = null
@@ -16605,13 +16712,24 @@
                     stopMessageRefresh()
                 }
 
-                const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) => {
+                const jumpDateById = new Map()
+                const loadMessagesAroundDate = (messageId, date, externalGuard = null, instant = false, hold = false) => {
+                    if (date) jumpDateById.set(messageId, date)
+                    return loadMessagesAroundId(messageId, externalGuard, instant, hold)
+                }
+
+                const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) => {
+                    const messageDate = typeof jumpDateById !== 'undefined' ? (jumpDateById.get(messageId) || null) : null
+                    if (typeof jumpDateById !== 'undefined') jumpDateById.delete(messageId)
                     if (!selectedChat.value) return false
                     // Same stale-response idiom as selectChat/selectTopic: bump chatVersion so
                     // in-flight polls/loads for the previous view discard themselves, and re-check
                     // after every await so a stale jump can never overwrite another view's pane or
                     // wipe its pagination state. loading also gates concurrent sentinel loads.
+                    // The window fills the pane while it is still the pane's newest load. The
+                    // jump into it (scroll, outline) also needs the view epoch it started under.
                     const myVersion = ++chatVersion
+                    const epoch = viewEpoch
                     const isCurrentIntent = () => {
                         return chatVersion === myVersion && (!externalGuard || externalGuard())
                     }
@@ -16632,10 +16750,16 @@
                             const data = await response.json()
                             return data.messages || data
                         }
+                        // A date+id cursor has one ordering in both directions. The
+                        // numeric fallback remains for old links that carry only an id.
+                        const cursorDate = messageDate ? `&before_date=${encodeURIComponent(messageDate)}` : ''
+                        const afterCursor = messageDate
+                            ? `after_date=${encodeURIComponent(messageDate)}&after_id=${messageId}`
+                            : `after_id=${messageId}`
                         // The history page includes the target. Newer context is optional.
                         const [windowRows, newer] = await Promise.all([
-                            fetchWindow(`before_id=${messageId + 1}`),
-                            fetchWindow(`after_id=${messageId}`).catch(() => null)
+                            fetchWindow(`before_id=${messageId + 1}${cursorDate}`),
+                            fetchWindow(afterCursor).catch(() => null)
                         ])
                         if (!isCurrentIntent()) return
                         const afterFetchComplete = newer !== null
@@ -16656,6 +16780,10 @@
                         // resetMessagePagination, which clears the flag by design.
                         messageWindowIsContiguous.value = topicId == null && !searchFilters
                         newestMessageId = newestLoadedMessageId()
+                        if (typeof newestMessageCursor !== 'undefined') {
+                            newestMessageCursor = typeof newestLoadedMessage === 'function'
+                                ? messageCursor(newestLoadedMessage()) : null
+                        }
                         hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit
                         // A short after-page proves the window already reaches the newest
                         // message — stay live. Otherwise (full page, or the after-fetch
@@ -16669,11 +16797,15 @@
                         await nextTick()
                         if (!isCurrentIntent()) return
                         setupMessagesScrollObserver()
-                        const found = await scrollToMessage(messageId, instant)
+                        // The reader changed the view (a search, a forum's topic list) but
+                        // kept this pane: it keeps the messages, and the jump ends here.
+                        if (epoch !== viewEpoch) return
+                        const found = await scrollToMessage(messageId, instant, hold)
                         if (!isCurrentIntent()) return
                         return found
                     } catch (e) {
-                        if (!isCurrentIntent()) return
+                        // A view change ends the jump's toast too, even one that kept the pane.
+                        if (!isCurrentIntent() || epoch !== viewEpoch) return
                         console.error('[Jump] Failed to load messages around id', e)
                         showToast(t('Could not load messages around that message'))
                         return false
@@ -17268,10 +17400,15 @@
                     noteViewPick()
                     // v6.2.0: If forum chat, open topics list instead
                     if (chat.is_forum) {
+                        // The pane stays, and so does the search being typed in it.
+                        keepChatSearch()
                         await openForumTopics(chat)
                         return
                     }
 
+                    // The pick's own view: a jump, a search or a date pick made while
+                    // the chat loads keeps the place it chose.
+                    const view = viewTicket()
                     // Invalidate any in-flight loads from previous chat
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
@@ -17298,7 +17435,7 @@
                         await loadPinnedMessages(chat.ref)  // Load pinned messages for this chat
                         await nextTick()
                         if (chatVersion !== myVersion) return
-                        scrollToBottom()
+                        if (view.current()) scrollToBottom()
                         // Setup observer for auto-loading older messages
                         setupMessagesScrollObserver()
                         // Start auto-refresh for new messages
@@ -17509,6 +17646,8 @@
                     if (loading.value || !hasMore.value || !selectedChat.value) return
 
                     const myVersion = chatVersion
+                    // The page's error toast belongs to the view that asked for it.
+                    const view = viewTicket()
                     loading.value = true
                     try {
                         const limit = 50
@@ -17614,7 +17753,10 @@
                     } catch (e) {
                         console.error("Failed to load messages", e)
                         if (chatVersion === myVersion) messagesLoadError.value = true
-                        showToast(t('Failed to load messages'))
+                        // A newer load, a chat switch, a close or any other view change
+                        // since the request silences the toast: it would name a view the
+                        // reader left. The pane's own error state stays with its load.
+                        if (chatVersion === myVersion && view.current()) showToast(t('Failed to load messages'))
                     } finally {
                         // Only reset loading if this is still the current chat
                         if (chatVersion === myVersion) {
@@ -17640,8 +17782,12 @@
                     loadingNewer.value = true
                     try {
                         const limit = 50
+                        const cursor = newestMessageCursor || messageCursor(newestLoadedMessage())
+                        const cursorParams = cursor
+                            ? `after_date=${encodeURIComponent(cursor.date)}&after_id=${cursor.id}`
+                            : `after_id=${newestMessageId}`
                         const res = await fetch(
-                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}${viewerFilterParams()}`,
+                            `/api/chats/${encodeURIComponent(chatRef)}/messages?${cursorParams}&limit=${limit}${topicParam}${viewerFilterParams()}`,
                             { credentials: 'include' }
                         )
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
@@ -17667,6 +17813,10 @@
                         }, null)
                         if (newest) {
                             newestMessageId = newest.id
+                            const newestRow = newMessages.find(msg => Number(msg?.id) === newest.id)
+                            if (typeof newestMessageCursor !== 'undefined') {
+                                newestMessageCursor = messageCursor(newestRow) || newestMessageCursor
+                            }
                         }
 
                         if (newMessages.length < limit) {
@@ -17703,6 +17853,9 @@
                         return
                     }
                     const myVersion = ++chatVersion
+                    // The rebuild keeps the view; a view change while it loads owns
+                    // the scroll, and a newer search or jump is not restarted.
+                    const view = viewTicket()
                     const wasPinned = showPinnedOnly.value
                     // Keep the query and tag tab. In-flight searches must stop
                     // before they can replace the new page with an old hit.
@@ -17718,11 +17871,11 @@
                     if (chatVersion !== myVersion) return
                     await nextTick()
                     if (chatVersion !== myVersion) return
-                    if (!wasPinned) scrollToBottom()
+                    if (!wasPinned && view.current()) scrollToBottom()
                     setupMessagesScrollObserver()
                     startMessageRefresh()
                     if (messageFilterOn()) await loadMessageSearchTotal()
-                    else if (messageSearchActive()) await startChatSearch()
+                    else if (messageSearchActive() && view.current()) await startChatSearch()
                 }
 
                 // Both switches write their own key and share one reload, so
@@ -17754,6 +17907,7 @@
                 // A plain text search does not: that is the Android chat mode, handled by
                 // startChatSearch below.
                 const searchFilteredMessages = async () => {
+                    noteViewPick()
                     // Invalidate in-flight polls/loads: their post-await guards check chatVersion,
                     // so bumping it here keeps unfiltered rows out of fresh search results.
                     chatVersion++
@@ -17905,6 +18059,10 @@
                     const chat = selectedChat.value
                     const query = messageSearchQuery.value.trim()
                     if (!chat || !query) return
+                    noteViewPick()
+                    // The search's own epoch: a jump, a topic list or a sign-out while
+                    // the hits load ends it before it marks or scrolls a hit.
+                    const search = viewTicket()
                     const seq = ++chatSearchHitsSeq
                     const wasTag = !!chatSearchTag.value
                     messageSearchNavSeq++
@@ -17949,7 +18107,7 @@
                             }
                         }
                     }
-                    if (seq !== chatSearchHitsSeq || !messageSearchActive() ||
+                    if (!search.current() || seq !== chatSearchHitsSeq || !messageSearchActive() ||
                         messageSearchQuery.value.trim() !== query) return
                     if (tag) {
                         // The list is the destination; Show as Chat loads context.
@@ -17961,7 +18119,7 @@
                         messageHighlight.value = null
                         return
                     }
-                    await goToSearchResult(0)
+                    await goToSearchResult(0, search)
                 }
 
                 // Everything a chat search holds besides its query: the hits, the
@@ -17988,7 +18146,13 @@
                     messageSearchTotalLoading.value = false
                 }
 
-                const clearChatSearchView = async () => {
+                // A jump that ends a filter rebuilds the timeline under it, but the
+                // jump places the view (toBottom false), so the rebuild never scrolls it.
+                const clearChatSearchView = async (toBottom = true) => {
+                    // A closed pane has no timeline to rebuild, poll or scroll.
+                    if (!selectedChat.value) return
+                    noteViewPick()
+                    const view = viewTicket()
                     const myVersion = ++chatVersion
                     resetChatSearchState()
                     messageHighlight.value = null
@@ -18001,7 +18165,7 @@
                     if (chatVersion !== myVersion) return
                     setupMessagesScrollObserver()
                     startMessageRefresh()
-                    scrollToBottom()
+                    if (toBottom && view.current()) scrollToBottom()
                 }
 
                 const searchMessages = async () => {
@@ -18075,7 +18239,7 @@
                     }
                 }
 
-                const goToSearchResult = async (index) => {
+                const goToSearchResult = async (index, ticket = null) => {
                     if (messageSearchTotalLoading.value) return
                     if (!chatSearchPanelOn() || !messageSearchTotal.value) return
                     const target = Math.max(0, Math.min(index, messageSearchLastIndex()))
@@ -18084,17 +18248,23 @@
                     const previousIndex = messageSearchIndex.value
                     messageSearchIndex.value = target
                     const seq = ++messageSearchNavSeq
+                    // The step runs under the view it started in: startChatSearch passes
+                    // the ticket it took before its own waits. live() is false once a
+                    // newer step or any view change (a chat or topic pick, a jump, a
+                    // forum's topic list, sign-out) came.
+                    const view = ticket || viewTicket()
+                    const live = () => seq === messageSearchNavSeq && view.current()
                     if (messageFilterOn()) {
                         // Deleted/edited lists ARE the result list; the old paging walk.
                         let guard = 0
                         while (target >= messages.value.length && hasMore.value &&
-                            seq === messageSearchNavSeq && guard++ < 300) {
+                            live() && guard++ < 300) {
                             await loadMoreMessages()
                             await waitForMessagesIdle()
-                            if (seq !== messageSearchNavSeq) return
+                            if (!live()) return
                             if (target >= messages.value.length && !loading.value && !hasMore.value) break
                         }
-                        if (seq !== messageSearchNavSeq) return
+                        if (!live()) return
                         const msg = messages.value[target]
                         if (!msg) {
                             if (messages.value.length) messageSearchIndex.value = messages.value.length - 1
@@ -18110,7 +18280,7 @@
                     if (!messageSearchActive()) return
                     let guard = 0
                     while (target >= chatSearchHits.value.length && chatSearchHitsHasMore.value &&
-                        seq === messageSearchNavSeq && guard++ < 300) {
+                        live() && guard++ < 300) {
                         if (chatSearchHitsLoading.value) {
                             await new Promise((resolve) => setTimeout(resolve, 50))
                         } else if (!(await loadChatSearchHitsPage())) {
@@ -18118,9 +18288,9 @@
                             // never retry it here in a loop.
                             break
                         }
-                        if (seq !== messageSearchNavSeq) return
+                        if (!live()) return
                     }
-                    if (seq !== messageSearchNavSeq) return
+                    if (!live()) return
                     const hit = chatSearchHits.value[target]
                     if (!hit) {
                         if (chatSearchHits.value.length) messageSearchIndex.value = chatSearchHits.value.length - 1
@@ -18131,7 +18301,7 @@
                         return
                     }
                     const query = messageSearchQuery.value.trim()
-                    const current = () => seq === messageSearchNavSeq && messageSearchActive() &&
+                    const current = () => live() && messageSearchActive() &&
                         messageSearchQuery.value.trim() === query
                     messageHighlight.value = hit.matched_in === 'transcript'
                         ? { query, messageId: null, transcriptMessageId: hit.id }
@@ -18146,17 +18316,17 @@
                         let guard = 0
                         if (older) {
                             while (!messages.value.some(item => item.id === hit.id) &&
-                                hasMore.value && seq === messageSearchNavSeq && guard++ < 3) {
+                                hasMore.value && live() && guard++ < 3) {
                                 await loadMoreMessages()
                                 await waitForMessagesIdle()
-                                if (seq !== messageSearchNavSeq) return
+                                if (!live()) return
                             }
                         } else {
                             while (!messages.value.some(item => item.id === hit.id) &&
-                                hasMoreNewer.value && seq === messageSearchNavSeq && guard++ < 3) {
+                                hasMoreNewer.value && live() && guard++ < 3) {
                                 await loadNewerMessages()
                                 await waitForNewerIdle()
-                                if (seq !== messageSearchNavSeq) return
+                                if (!live()) return
                             }
                         }
                         loadedHit = messages.value.some(item => item.id === hit.id)
@@ -18164,7 +18334,7 @@
                     if (!loadedHit) {
                         // The hit is beyond the pages worth walking in one step: load
                         // its window and land instantly, without a visible sweep.
-                        await loadMessagesAroundId(hit.id, current, true)
+                        await loadMessagesAroundDate(hit.id, hit.date, current, true)
                         if (!current()) return
                         await scrollToMessage(hit.id, true)
                         return
@@ -18208,6 +18378,20 @@
                     }
                     await nextTick()
                     chatSearchButton.value?.focus()
+                }
+                // Closing the chat ends its search without running one: no pending
+                // keystroke, no query, no filter, no hits stay behind.
+                const dropChatSearch = () => {
+                    if (messageSearchDebounceTimer) {
+                        clearTimeout(messageSearchDebounceTimer)
+                        messageSearchDebounceTimer = null
+                    }
+                    chatSearchOpen.value = false
+                    messageSearchQuery.value = ''
+                    deletedOnly.value = false
+                    editedOnly.value = false
+                    messageHighlight.value = null
+                    resetChatSearchState()
                 }
                 // An empty field folds back to its icon when focus leaves the search
                 // (the field and its close button); one holding a query stays open, so
@@ -18286,10 +18470,13 @@
                     if (chatSearchScopeIsCrossChat()) return
                     if (!chatSearchListOpen.value && !messageSearchTotal.value && !chatSearchHitsError.value) return
                     const opening = !chatSearchListOpen.value
+                    // The list's step runs under the view it was asked in.
+                    const view = viewTicket()
                     chatSearchListOpen.value = opening
                     if (opening) {
                         chatSearchOpen.value = true
                         await nextTick()
+                        if (!view.current()) return
                         const results = chatSearchResults.value
                         results?.scrollTo?.({ top: 0 })
                         const firstControl = results?.querySelector('button:not([disabled])')
@@ -18302,20 +18489,15 @@
                         // This Chat's context has not been loaded while the list
                         // was up; Show as Chat loads the current hit in it.
                         await nextTick()
-                        await goToSearchResult(messageSearchIndex.value)
+                        if (!view.current()) return
+                        await goToSearchResult(messageSearchIndex.value, view)
                     }
                 }
                 const openTagResultInChat = async (row) => {
                     if (!row?.chat_ref || row.id == null) return
                     const query = chatSearchTag.value
-                    let pickSeq = ++viewPickSeq
-                    const current = () => pickSeq === viewPickSeq
-                    const pickView = (open) => {
-                        // A jump owns the view picks it starts synchronously.
-                        const pending = open()
-                        pickSeq = viewPickSeq
-                        return pending
-                    }
+                    // A new view change: the tag search it leaves stops here too.
+                    const jump = startViewJump()
                     chatSearchListOpen.value = false
                     chatSearchOpen.value = false
                     messageSearchQuery.value = ''
@@ -18331,8 +18513,8 @@
                     messageSearchTotalFromHits.value = false
                     messageHighlight.value = null
                     chatSearchHitsError.value = false
-                    const opened = await openNotificationTarget(row.chat_ref, row.id, current, { guardWindow: true, pickView })
-                    if (opened && current() && query && selectedChat.value?.ref === row.chat_ref) {
+                    const opened = await openNotificationTarget(row.chat_ref, row.id, { jump })
+                    if (opened && jump.current() && query && selectedChat.value?.ref === row.chat_ref) {
                         messageHighlight.value = { query, messageId: row.id }
                     }
                 }
@@ -18343,26 +18525,44 @@
                         if (row) await openTagResultInChat(row)
                         return
                     }
+                    const view = viewTicket()
                     chatSearchListOpen.value = false
                     await nextTick()
-                    await goToSearchResult(index)
+                    if (!view.current()) return
+                    await goToSearchResult(index, view)
                 }
                 const loadChatSearchListMore = () => {
                     return messageFilterOn() ? loadMoreMessages() : loadChatSearchHitsPage()
                 }
 
                 const onMessageSearchInput = () => {
+                    // Typing is the view change, not the request after the debounce: a
+                    // jump or a link still on its way stops now, before it can switch
+                    // the chat or clear what is being typed.
+                    noteViewPick()
+                    armChatSearch()
+                }
+                // A view change that keeps the pane (a forum's topic list, the topics'
+                // Back) keeps the search being typed in it too: the search runs under
+                // the new view, so the query never stays over the previous hits.
+                const keepChatSearch = () => {
+                    if (messageSearchDebounceTimer) armChatSearch()
+                }
+                // Run the typed search after the debounce, under the current view.
+                const armChatSearch = () => {
                     if (messageSearchDebounceTimer) {
                         clearTimeout(messageSearchDebounceTimer)
                     }
-                    const queryAtInput = messageSearchQuery.value
-                    const chatRefAtInput = selectedChat.value?.ref ?? null
+                    const search = viewTicket()
+                    const chat = selectedChat.value
                     messageSearchDebounceTimer = setTimeout(() => {
                         messageSearchDebounceTimer = null
                         // A chat/topic switch clears the box and rebuilds the pane while the
-                        // timer is pending; running the old query then would wipe the new view.
-                        if ((selectedChat.value?.ref ?? null) !== chatRefAtInput) return
-                        if (messageSearchQuery.value !== queryAtInput) return
+                        // timer is pending, and a jump clears the query: either one is a
+                        // newer view change, and the old query would wipe the new view.
+                        // A search runs only in the chat it was typed in, never on a
+                        // closed pane.
+                        if (!search.current() || !chat || selectedChat.value?.ref !== chat.ref) return
                         searchMessages()
                     }, 300) // 300ms debounce, same as the sidebar search
                 }
@@ -18433,7 +18633,12 @@
                     }
                 }
 
+                // Back to the newest messages is a view change: it ends a jump's
+                // outline and a link on its way, and keeps a search being typed.
                 const scrollToLatest = async () => {
+                    noteViewPick()
+                    keepChatSearch()
+                    const view = viewTicket()
                     showScrollToBottom.value = false
                     unseenMessageCount.value = 0
                     // From a detached jump-to-message window, scrolling alone only reaches the
@@ -18455,7 +18660,7 @@
                         setupMessagesScrollObserver()
                         startMessageRefresh()
                     }
-                    scrollToBottom(true)
+                    if (view.current()) scrollToBottom(true)
                 }
 
                 const isOwnMessage = (msg) => {
@@ -18507,8 +18712,18 @@
                     if (msg.sender_name) return msg.sender_name
                     const currentName = getCurrentSenderName(msg)
                     if (currentName) return currentName
+                    // An anonymous admin posts as the group (#862). The archive
+                    // stores the group as the sender, sometimes with no name, and
+                    // rows archived before the fix kept no sender at all. Name the
+                    // group, as Telegram does.
+                    const chat = selectedChat.value
+                    if (chat?.title && chat.type !== 'private' && (msg.chat_id == null || msg.chat_id === chat.id) &&
+                        (msg.sender_id == null || msg.sender_id === chat.id)) {
+                        return chat.title
+                    }
                     if (msg.sender_id) return `User ${msg.sender_id}`
-                    return 'Deleted Account'
+                    if (msg.sender_account_deleted_at) return 'Deleted Account'
+                    return t('Unknown')
                 }
 
                 const getCurrentSenderName = (msg) => {
@@ -18741,16 +18956,19 @@
                     return cached || null
                 }
 
+                // A jump from its first wait: the origin lookup runs under its ticket.
                 const openForwardOrigin = async (msg) => {
                     const origin = msg.raw_data?.forward_origin
                     if (!origin) return
+                    const jump = startViewJump()
                     let chat = getForwardOriginChat(msg)
                     if (!chat) {
                         await _resolveForwardOrigin(origin.chat_id)
+                        if (!jump.current()) return
                         chat = forwardOriginChats.value[origin.chat_id] || null
                     }
                     if (!chat) return
-                    await openNotificationTarget(chat.ref, origin.message_id)
+                    await openNotificationTarget(chat.ref, origin.message_id, { jump })
                 }
 
                 // The bubble shows a "Forwarded from" header.
@@ -19570,8 +19788,12 @@
                     closePinnedView()
                     editedOnly.value = false
                     deletedOnly.value = true
-                    await searchMessages()
-                    await openChatSearch()
+                    // The list is a view change of its own (searchMessages notes it):
+                    // the field opens and takes focus only while it is still the view.
+                    const search = searchMessages()
+                    const view = viewTicket()
+                    await search
+                    if (view.current()) await openChatSearch()
                 }
                 // From the info panel, which covers the chat on a narrow screen.
                 const openDeletedOnlyFromInfo = () => {
@@ -19601,8 +19823,12 @@
                     closePinnedView()
                     deletedOnly.value = false
                     editedOnly.value = true
-                    await searchMessages()
-                    await openChatSearch()
+                    // The list is a view change of its own (searchMessages notes it):
+                    // the field opens and takes focus only while it is still the view.
+                    const search = searchMessages()
+                    const view = viewTicket()
+                    await search
+                    if (view.current()) await openChatSearch()
                 }
                 const openEditedOnlyFromInfo = () => {
                     if (infoPanelCoversChat()) closeInfoPanel()
@@ -19622,11 +19848,13 @@
                         clearTimeout(messageSearchDebounceTimer)
                         messageSearchDebounceTimer = null
                     }
+                    // A jump: a jump or a link still on its way stops here.
+                    startViewJump()
                     deletedOnly.value = false
                     editedOnly.value = false
                     messageSearchQuery.value = ''
                     chatSearchOpen.value = false
-                    await loadMessagesAroundId(msg.id)
+                    await loadMessagesAroundDate(msg.id, msg.date)
                 }
                 // The pencil in the meta row. A message counts as edited when Telegram
                 // marks it or the archive kept an earlier version, the same rule as the
@@ -20960,8 +21188,10 @@
                     if (!media || media.isAvatar || media.id == null) return
                     const messageId = media.id
                     closeLightbox(false)
+                    // A jump: after its waits it focuses the row only in its own view.
+                    const jump = startViewJump()
                     if (showMediaGallery.value) {
-                        await jumpToMessage({ message_id: messageId })
+                        await jumpToMessage({ message_id: messageId }, jump)
                     } else if (showPinnedOnly.value || messageFilterOn()) {
                         closePinnedView()
                         if (messageSearchDebounceTimer) {
@@ -20974,9 +21204,10 @@
                         chatSearchOpen.value = false
                         await loadMessagesAroundId(messageId)
                     } else {
-                        await jumpToReply(messageId)
+                        await jumpToReply(messageId, jump)
                     }
                     await nextTick()
+                    if (!jump.current()) return
                     const row = findMessageElement(messageId)
                     const target = row?.querySelector('.media-open') || row
                     if (!target) return
@@ -21265,13 +21496,17 @@
                 let stopHoldingJumpTarget = () => {}
                 const holdJumpTarget = (msgId) => {
                     const pane = messagesContainer.value
-                    const center = () => centerJumpTarget(msgId)
+                    const epoch = viewEpoch
+                    const input = new AbortController()
+                    const stop = () => input.abort()
+                    const center = () => {
+                        if (epoch === viewEpoch) centerJumpTarget(msgId)
+                        else stop()
+                    }
                     center()
                     const layout = new ResizeObserver(center)
                     layout.observe(pane)
                     for (const row of pane.children) layout.observe(row)
-                    const input = new AbortController()
-                    const stop = () => input.abort()
                     for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
                         window.addEventListener(name, stop, { capture: true, passive: true, signal: input.signal })
                     }
@@ -21280,8 +21515,13 @@
                     stopHoldingJumpTarget = stop
                 }
 
-                const scrollToMessage = (msgId, instant = false) => {
+                // A jump to a rendered row. It runs after the next render, and only if
+                // the view has not changed since the call: a late one must not outline
+                // or scroll a view the reader has left.
+                const scrollToMessage = (msgId, instant = false, hold = false) => {
+                    const epoch = viewEpoch
                     return nextTick(async () => {
+                        if (epoch !== viewEpoch) return false
                         let el = findMessageElement(msgId)
                         if (!el) {
                             return false
@@ -21293,13 +21533,14 @@
                         if (landed && isDeletedFolded(landed)) {
                             openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(landed)]: true }
                             await nextTick()
+                            if (epoch !== viewEpoch) return false
                             el = findMessageElement(msgId) || el
                         }
                         markJumpTarget(msgId)
-                        // A shared link lands at once, with no smooth scroll, and holds
-                        // its target centered while the page settles. Other jumps keep
-                        // their smooth scroll.
-                        if (pendingLink !== null && pendingLink.messageId === Number(msgId)) {
+                        // A shared link (hold) lands at once, with no smooth scroll, and
+                        // holds its target centered while the page settles. Other jumps
+                        // keep their smooth scroll.
+                        if (hold) {
                             holdJumpTarget(msgId)
                             return true
                         }
@@ -21313,8 +21554,12 @@
                     })
                 }
 
-                const jumpToReply = async (msgId) => {
-                    if (findMessageElement(msgId)) {
+                // A jump: it ends a jump or a link on its way and a search still
+                // waiting out its pause. Only a row the pane still holds is scrolled
+                // to: a search the jump ended can take its rows with it.
+                const jumpToReply = async (msgId, ticket = null) => {
+                    if (!ticket) startViewJump()
+                    if (messages.value.some(m => Number(m.id) === Number(msgId)) && findMessageElement(msgId)) {
                         scrollToMessage(msgId)
                         return
                     }
@@ -22417,6 +22662,8 @@
                 const focusAudioTrackMessage = async () => {
                     const track = audioTrack.value
                     if (!track) return
+                    // A jump like any other: it stops once the reader changes the view.
+                    const jump = startViewJump()
                     const trackTopicId = Number(track.topicId ?? GENERAL_TOPIC_ID)
                     // Re-navigate when the pane is another chat, or the same forum
                     // chat's pane is scoped to a different topic — the window fetch
@@ -22431,7 +22678,8 @@
                             audioError.value = t("This track's chat is not in the archive view")
                             return
                         }
-                        await selectChat(chat, { skipInitialLoad: true })
+                        await jump.pick(() => selectChat(chat, { skipInitialLoad: true }))
+                        if (!jump.current()) return
                         // A forum chat short-circuits selectChat into its topics list
                         // without touching selectedChat (that is what selectTopic is
                         // for) — continue into the track's own topic. selectChat just
@@ -22451,19 +22699,23 @@
                                 audioError.value = t("The track's topic is no longer in the archive")
                                 return
                             }
-                            await selectTopic(chat, topic, { skipInitialLoad: true })
+                            await jump.pick(() => selectTopic(chat, topic, { skipInitialLoad: true }))
+                            if (!jump.current()) return
                         }
                     }
                     // The pane must be the track's chat before loading a window by id.
                     if (track.chatId != null && (selectedChat.value?.id ?? null) !== track.chatId) return
                     await nextTick()
+                    if (!jump.current()) return
                     // #257: the queue reaches far past the loaded message window, so the
                     // track's row is usually NOT in the DOM — scrollToMessage alone just
                     // logged "Message not loaded yet" and did nothing. Mirror jumpToReply:
                     // fetch the window around the message first, which scrolls to it.
                     if (!findMessageElement(track.id)) {
                         const jumped = await loadMessagesAroundId(track.id)
-                        if (jumped === false && selectedChat.value) await reloadViewAfterFailedJump(selectedChat.value)
+                        if (jumped === false && selectedChat.value && jump.current()) {
+                            await jump.pick(() => reloadViewAfterFailedJump(selectedChat.value))
+                        }
                         return
                     }
                     scrollToMessage(track.id)
@@ -22968,10 +23220,17 @@
                     // Capture the chat's ref to detect if user switches chats during async operations
                     const chatRefAtStart = selectedChat.value.ref
                     const topicIdAtStart = activeTopicId()
-                    const dateRequestVersion = chatVersion
                     const selectedDateAtStart = selectedDate.value
                     const selectedDateHadAvailability = calendarAvailableDates.value?.has(selectedDateAtStart) === true
                     const jumpRequestSeq = ++dateJumpRequestSeq
+                    // A date jump is a jump: it ends the previous one (and a shared link
+                    // still opening), and any view change after this ends it. It reads
+                    // the pane's version after its start, which can rebuild the pane.
+                    const jump = startViewJump()
+                    const dateRequestVersion = chatVersion
+                    const stale = () => !jump.current() || jumpRequestSeq !== dateJumpRequestSeq ||
+                        chatVersion !== dateRequestVersion || selectedChat.value?.ref !== chatRefAtStart ||
+                        activeTopicId() !== topicIdAtStart
 
                     try {
                         // Fetch message for the selected date
@@ -22982,9 +23241,7 @@
                             dateUrl += `&topic_id=${topicIdAtStart}`
                         }
                         const res = await fetch(dateUrl, { credentials: 'include' })
-                        if (jumpRequestSeq !== dateJumpRequestSeq || chatVersion !== dateRequestVersion ||
-                            selectedChat.value?.ref !== chatRefAtStart ||
-                            activeTopicId() !== topicIdAtStart) return
+                        if (stale()) return
 
                         if (!res.ok) {
                             if (res.status === 404) {
@@ -22996,9 +23253,7 @@
                         }
 
                         const message = await res.json()
-                        if (jumpRequestSeq !== dateJumpRequestSeq || chatVersion !== dateRequestVersion ||
-                            selectedChat.value?.ref !== chatRefAtStart ||
-                            activeTopicId() !== topicIdAtStart) return
+                        if (stale()) return
                         const messageLocalDate = moment.utc(message.date).tz(viewerTimezone.value).locale('en').format('YYYY-MM-DD')
                         if (!selectedDateHadAvailability && messageLocalDate !== selectedDateAtStart) {
                             showToast(t('No messages on {date}; showing nearest message on {nearest}.', {
@@ -23017,8 +23272,7 @@
                         const existingIndex = sortedMessages.value.findIndex(m => m.id === message.id)
                         if (existingIndex !== -1) {
                             await nextTick()
-                            if (jumpRequestSeq !== dateJumpRequestSeq || chatVersion !== dateRequestVersion ||
-                                selectedChat.value?.ref !== chatRefAtStart || activeTopicId() !== topicIdAtStart) return
+                            if (stale()) return
                             scrollToMessage(message.id)
                             return
                         }
@@ -23029,12 +23283,13 @@
                         // than ~1000 messages never got their gap filled, and the realtime
                         // poll's near-bottom autoscroll could snap the view back to the
                         // tail mid-fill.
+                        jumpDateById.set(message.id, message.date)
                         await loadMessagesAroundId(
                             message.id,
-                            () => jumpRequestSeq === dateJumpRequestSeq
+                            () => jump.current() && jumpRequestSeq === dateJumpRequestSeq
                         )
                     } catch (e) {
-                        if (jumpRequestSeq !== dateJumpRequestSeq) return
+                        if (!jump.current() || jumpRequestSeq !== dateJumpRequestSeq) return
                         console.error('Error jumping to date:', e)
                         closeDatePicker(false)
                         showToast(t('Failed to jump to date. Please try again.'))
@@ -23488,10 +23743,9 @@
                 // from gaining a dead entry per chat, gallery, panel or modal.
                 let appGuardActive = false
                 let appGuardClosing = false
-                let appGuardSuppressed = false
 
                 const ensureAppGuard = () => {
-                    if (appGuardSuppressed || appGuardActive || !hasAppBack.value) return
+                    if (appGuardActive || !hasAppBack.value) return
                     try {
                         window.history.pushState(
                             Object.assign({}, window.history.state, { tgAppGuard: true }),
@@ -23656,13 +23910,6 @@
                 // by the time popstate fires: close exactly one view, then arm
                 // a new guard if more remain.
                 window.addEventListener('popstate', (event) => {
-                    // A shared link the reader left stays out of the address bar.
-                    // The entry under the guard still holds ?chat= when the link
-                    // was left on the guard entry, and a re-armed guard copies it.
-                    if (linkParamsDropped) {
-                        const params = new URL(location.href).searchParams
-                        if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
-                    }
                     if (appGuardClosing) {
                         // Our own history.back() arriving. A view can open while
                         // it is on its way, and the browser still leaves the
@@ -24040,7 +24287,7 @@
                     authRequired,
                     oidcEnabled,
                     authCheckFailed,
-                    loadingAuth, checkingSession, rememberSsoLink, isJumpTarget,
+                    loadingAuth, checkingSession, isJumpTarget,
                     loginForm,
                     loginError,
                     performLogin,
