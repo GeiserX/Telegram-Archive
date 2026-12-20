@@ -1746,7 +1746,7 @@ async fn admin_revocations_end_cached_sessions() {
     let second = request(
         &a,
         "/api/login",
-        r#"{"username":"second","password":" fixture-viewer-token-0000 "}"#,
+        &VIEWER.replacen("\"reader\"", "\"second\"", 1),
         &[],
         200,
     )
@@ -1852,6 +1852,96 @@ async fn a_database_error_honours_a_cached_session_for_30_seconds_only() {
     {
         // A clock that steps back confirms nothing either.
         let _clock = ta_clock::fix(at + chrono::Duration::seconds(10));
+        request(&a, "/private", "", &c, 503).await;
+    }
+}
+
+// A lookup that read a live session before its logout must not cache it
+// after the logout tombstone is evicted, or a database error would let the
+// ended cookie through.
+#[tokio::test]
+async fn a_lookup_older_than_a_logout_never_revives_the_session() {
+    let db = memory().await;
+    let a = app(&db, config());
+    // Signed in on another viewer, so this one has no entry for it yet.
+    let other = app(&db, config());
+    let target = request(&other, "/api/login", MASTER, &[], 200)
+        .await
+        .cookie();
+    let t = [("cookie", target.as_str())];
+
+    let (logout_app, cookie) = (a.clone(), target.clone());
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            request(
+                &logout_app,
+                "/api/logout",
+                "",
+                &[("cookie", cookie.as_str())],
+                200,
+            )
+            .await;
+            // Unknown cookies fill the cache and evict the logout tombstone.
+            for n in 0..MAX_CACHED_SESSIONS + 16 {
+                let unknown = format!("viewer_auth=unknown-{n:032}");
+                request(
+                    &logout_app,
+                    "/private",
+                    "",
+                    &[("cookie", unknown.as_str())],
+                    401,
+                )
+                .await;
+            }
+        })
+    });
+    // Its read came before the logout, so this request itself still passes.
+    AFTER_LOOKUP
+        .scope(
+            std::cell::RefCell::new(Some(hook)),
+            request(&a, "/private", "", &t, 200),
+        )
+        .await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+
+    db.close().await;
+    request(&a, "/private", "", &t, 503).await;
+    request(&a, CHECK, "", &t, 503).await;
+}
+
+// A lookup that cannot reach the database gives up after LOOKUP_DEADLINE,
+// so a cached session still answers within STALE_SECS. The wait confirms
+// nothing: the session stays bound to its last successful read.
+#[tokio::test]
+async fn a_stalled_lookup_falls_back_to_the_cache_before_it_goes_stale() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let at = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    let cookie = {
+        let _clock = ta_clock::fix(at);
+        let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+        request(&a, "/private", "", &[("cookie", cookie.as_str())], 200).await;
+        cookie
+    };
+    let c = [("cookie", cookie.as_str())];
+    db.close().await;
+    {
+        let _clock = ta_clock::fix(at + chrono::Duration::seconds(20));
+        let stall: store::AfterReadHook = Box::new(|| Box::pin(std::future::pending::<()>()));
+        let started = Instant::now();
+        let answered = tokio::time::timeout(
+            LOOKUP_DEADLINE + Duration::from_secs(10),
+            BEFORE_LOOKUP.scope(
+                std::cell::RefCell::new(Some(stall)),
+                request(&a, "/private", "", &c, 200),
+            ),
+        )
+        .await;
+        assert!(answered.is_ok(), "the stalled lookup was not bounded");
+        assert!(started.elapsed() >= LOOKUP_DEADLINE);
+    }
+    {
+        let _clock = ta_clock::fix(at + chrono::Duration::milliseconds(30_001));
         request(&a, "/private", "", &c, 503).await;
     }
 }

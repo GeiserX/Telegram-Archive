@@ -1050,16 +1050,30 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
 
 // A retained version of another attachment names the same short file, as a
 // complete file. The repair leaves its bytes alone and publishes the new
-// download under the live name.
+// download beside it, also when Telegram's name for the file is still the
+// name of that shared file.
 #[tokio::test]
 async fn repair_keeps_a_short_file_that_another_attachment_records_as_complete() {
     use std::fs;
     use ta_media_db::{CheckOptions, check_media};
 
-    struct Movie(Vec<u8>);
+    struct Movie(Vec<u8>, bool);
     impl Source for Movie {
         async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
-            Ok([(1, Some(document(41, self.0.len() as i64)))].into())
+            let mut m = document(41, self.0.len() as i64);
+            // With its file name, the live name is 41_old.mp4 again.
+            if self.1
+                && let Some(e::MessageMedia::Document(d)) = &mut m.media
+                && let Some(e::Document::Document(doc)) = &mut d.document
+            {
+                doc.attributes.push(
+                    t::DocumentAttributeFilename {
+                        file_name: "old.mp4".into(),
+                    }
+                    .into(),
+                );
+            }
+            Ok([(1, Some(m))].into())
         }
     }
     impl Transfer for Movie {
@@ -1082,51 +1096,55 @@ async fn repair_keeps_a_short_file_that_another_attachment_records_as_complete()
     cut[4..8].copy_from_slice(b"ftyp");
     let mut full = cut.clone();
     full.extend_from_slice(b"\0\0\0\x08moov");
-    let movie = Movie(full);
-    let (dir, db) = fixture().await;
-    let cfg = config(&dir);
-    let root = &cfg.media_path;
-    let old = root.join("7/41_old.mp4");
-    fs::create_dir_all(root.join("7")).unwrap();
-    fs::write(&old, &cut).unwrap();
-    sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
-    let hash = hex::encode(Sha256::digest(&cut));
-    execute!(
-        &db,
-        "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
-         file_size=$1,content_hash=$2",
-        cut.len() as i64,
-        &hash
-    )
-    .unwrap();
-    execute!(
-        &db,
-        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
-         file_path,file_name,file_size,content_hash,downloaded,date,captured_at)
-         VALUES(1,7,1,'kept','document','99','7/41_old.mp4','41_old.mp4',$1,$2,1,
-         CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
-        cut.len() as i64,
-        &hash
-    )
-    .unwrap();
-    let options = CheckOptions {
-        repair: true,
-        chat_id: None,
-    };
-    let checked = check_media(&db, root, options).await.unwrap();
-    assert_eq!((checked.truncated, checked.refetch), (1, 1));
-    let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
-    assert_eq!(report.downloaded, 1);
-    assert_eq!(fs::read(&old).unwrap(), cut);
-    let (downloaded, path): (i32, String) = rows!(
-        &db,
-        fetch_one,
-        "SELECT downloaded,file_path FROM media WHERE id='v'"
-    )
-    .unwrap();
-    assert_eq!(downloaded, 1);
-    assert_ne!(path, "7/41_old.mp4");
-    assert_eq!(fs::read(root.join(&path)).unwrap(), movie.0);
+    for same_name in [false, true] {
+        let movie = Movie(full.clone(), same_name);
+        let (dir, db) = fixture().await;
+        let cfg = config(&dir);
+        let root = &cfg.media_path;
+        let old = root.join("7/41_old.mp4");
+        fs::create_dir_all(root.join("7")).unwrap();
+        fs::write(&old, &cut).unwrap();
+        sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
+        let hash = hex::encode(Sha256::digest(&cut));
+        execute!(
+            &db,
+            "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
+             file_size=$1,content_hash=$2",
+            cut.len() as i64,
+            &hash
+        )
+        .unwrap();
+        execute!(
+            &db,
+            "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
+             file_path,file_name,file_size,content_hash,downloaded,date,captured_at)
+             VALUES(1,7,1,'kept','document','99','7/41_old.mp4','41_old.mp4',$1,$2,1,
+             CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+            cut.len() as i64,
+            &hash
+        )
+        .unwrap();
+        let options = CheckOptions {
+            repair: true,
+            chat_id: None,
+        };
+        let checked = check_media(&db, root, options).await.unwrap();
+        assert_eq!((checked.truncated, checked.refetch), (1, 1));
+        let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+        assert_eq!(report.downloaded, 1, "same name: {same_name}");
+        assert_eq!(fs::read(&old).unwrap(), cut, "same name: {same_name}");
+        let (downloaded, path, name): (i32, String, String) = rows!(
+            &db,
+            fetch_one,
+            "SELECT downloaded,file_path,file_name FROM media WHERE id='v'"
+        )
+        .unwrap();
+        assert_eq!(downloaded, 1);
+        assert_ne!(path, "7/41_old.mp4");
+        assert_eq!(Path::new(&path).file_name().unwrap().to_str(), Some(&*name));
+        assert_eq!(name.starts_with("41_old."), same_name, "{name}");
+        assert_eq!(fs::read(root.join(&path)).unwrap(), movie.0);
+    }
 }
 
 #[tokio::test]

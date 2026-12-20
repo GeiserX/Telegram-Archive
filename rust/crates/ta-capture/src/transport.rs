@@ -320,6 +320,28 @@ pub(crate) async fn transfer(
     config: &MediaConfig,
     cdn: Option<&Options>,
 ) -> Result<()> {
+    transfer_with_stop(
+        source, peer, message, original, path, config, cdn, &mut false,
+    )
+    .await
+}
+
+/// [transfer], and set `stop` when it ends on a FloodWait that stops the
+/// account: one from the message refresh. The sweep must not leave the file
+/// pending and go on (9x-port-ledger row 16). A FloodWait from the download
+/// itself costs only the file, as 9.x records any failed download
+/// (telegram_backup.py:5604-5606).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transfer_with_stop(
+    source: &impl Source,
+    peer: PeerRef,
+    message: i64,
+    original: &Attachment,
+    path: &Path,
+    config: &MediaConfig,
+    cdn: Option<&Options>,
+    stop: &mut bool,
+) -> Result<()> {
     let id = i32::try_from(message).map_err(|_| Error::Invalid("message"))?;
     let size = original.download.expected_bytes.ok_or(Error::Size)?;
     let options = DownloadOptions {
@@ -413,7 +435,10 @@ pub(crate) async fn transfer(
                         // the retry pass and verification do (ta-cli
                         // media.rs refresh_passes). Swallowing it here would
                         // let the location wait start another download.
-                        Err(e @ Error::Flood { .. }) => return Err(e),
+                        Err(e @ Error::Flood { .. }) => {
+                            *stop = true;
+                            return Err(e);
+                        }
                         Err(e) if passing(&e) => break 'refresh None,
                         Err(e) => return Err(e),
                     };

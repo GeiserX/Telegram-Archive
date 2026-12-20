@@ -46,6 +46,11 @@ const COLD_RETRIES: u32 = 5;
 /// working within this many seconds, well inside the documented 60 s for a
 /// second viewer. Past it, the session answers 503 and keeps its cookie.
 const STALE_SECS: f64 = 30.0;
+/// How long a session lookup waits for the database. A PostgreSQL reader
+/// shares the main pool, whose acquire timeout is 30 s, so without this
+/// bound a lookup during an outage would fail only after STALE_SECS and the
+/// cached session could no longer answer.
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct CachedSession {
@@ -72,7 +77,7 @@ struct Auth {
     // error never signs the user out, and used to throttle last_accessed writes.
     sessions: Mutex<HashMap<String, CachedSession>>,
     // Bumped, under the sessions lock, by every revocation of cached
-    // sessions. A lookup or login that started before a bump caches
+    // sessions and every session this process forgets. A lookup or login that started before a bump caches
     // nothing, so a session ended while it ran never gets a live entry.
     generation: AtomicU64,
 }
@@ -238,7 +243,7 @@ impl Auth {
             }
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        let mut result = store::session(&self.reader, key, &self.cfg).await;
+        let mut result = self.lookup(key).await;
         #[cfg(test)]
         after_lookup().await;
         let mut retries = 0;
@@ -249,7 +254,7 @@ impl Auth {
         {
             retries += 1;
             tokio::time::sleep(Duration::from_millis(50)).await;
-            result = store::session(&self.reader, key, &self.cfg).await;
+            result = self.lookup(key).await;
         }
         if temporary.is_some() {
             if matches!(result, Err(Failure::DB)) {
@@ -277,6 +282,18 @@ impl Auth {
                 Err(err)
             }
         }
+    }
+
+    /// Read a session, giving up with `Failure::DB` after LOOKUP_DEADLINE.
+    async fn lookup(&self, key: &str) -> Result<(Identity, f64), Failure> {
+        let read = async {
+            #[cfg(test)]
+            before_lookup().await;
+            store::session(&self.reader, key, &self.cfg).await
+        };
+        tokio::time::timeout(LOOKUP_DEADLINE, read)
+            .await
+            .unwrap_or(Err(Failure::DB))
     }
 
     fn evict_sessions(&self, sessions: &mut HashMap<String, CachedSession>, at: f64) {
@@ -410,9 +427,11 @@ impl Auth {
     }
 
     /// Refuse a session this process saw end, also while the database is
-    /// unreadable.
+    /// unreadable. A lookup that started earlier caches nothing, so it cannot
+    /// bring the session back once this entry is evicted.
     fn forget_session(&self, key: &str) {
         let mut sessions = self.sessions.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let at = now();
         if !sessions.contains_key(key) {
             self.evict_sessions(&mut sessions, at);
@@ -461,6 +480,20 @@ tokio::task_local! {
     /// Runs once inside the next session lookup of the task that set it,
     /// after its first database read.
     static AFTER_LOOKUP: std::cell::RefCell<Option<store::AfterReadHook>>;
+    /// Runs once inside the next session lookup of the task that set it,
+    /// before its database read and within LOOKUP_DEADLINE.
+    static BEFORE_LOOKUP: std::cell::RefCell<Option<store::AfterReadHook>>;
+}
+
+#[cfg(test)]
+async fn before_lookup() {
+    let hook = BEFORE_LOOKUP
+        .try_with(|hook| hook.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some(hook) = hook {
+        hook().await;
+    }
 }
 
 #[cfg(test)]

@@ -727,19 +727,29 @@ impl Pass<'_> {
                 && (broken_shared_link_target(&path, &root.join(SHARED)).is_some()
                     || path.metadata().is_ok_and(|m| m.is_file() && m.len() < size))
                 && let Some(original) = path.file_name().and_then(|n| n.to_str())
+            {
                 // A record of another attachment can name the same file. Its
-                // bytes stay as they are, and this one publishes under its
-                // live name instead.
-                && !tokio::runtime::Handle::current().block_on(shared_with_another(
+                // bytes stay as they are, and this one publishes beside it.
+                if !tokio::runtime::Handle::current().block_on(shared_with_another(
                     &db,
                     account_id,
                     &id,
                     file.as_deref(),
                     old.as_deref(),
-                    [hash.clone(), ta_media::atomic::compute_file_hash(&path).ok()],
-                ))
-            {
-                name = original.to_owned();
+                    [
+                        hash.clone(),
+                        ta_media::atomic::compute_file_hash(&path).ok(),
+                    ],
+                )) {
+                    name = original.to_owned();
+                } else if path.with_file_name(&name).symlink_metadata().is_ok() {
+                    // The live name is taken, often by that shared file, and
+                    // the publisher would extend a short file found there. The
+                    // alternate depends only on this record, so a retry finds
+                    // its own file again.
+                    let tag = hex::encode(Sha256::digest(format!("{account_id}:{id}")));
+                    name = download::kept_beside_name(&name, &tag).ok_or(Error::Size)?;
+                }
             }
             let request = download::Download {
                 account_id: account,

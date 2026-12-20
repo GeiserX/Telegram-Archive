@@ -2129,6 +2129,82 @@ async fn a_stop_during_a_download_commits_nothing() {
     assert_eq!(stored, 0);
 }
 
+// A FloodWait from the refresh after a location error stops the account
+// (9x-port-ledger row 16). The sweep must not leave the file pending and go
+// on: the second attachment is never asked for, nothing commits and the
+// caller gets the FloodWait. The control has the same two files and a
+// refresh that only loses its connection: the first file stays pending and
+// the sweep stores the second one.
+#[tokio::test]
+async fn a_flood_wait_in_a_location_refresh_stops_the_sweep() {
+    for flood in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+        let rows = [(4, 12), (5, 13)].map(|(id, file)| {
+            let mut m = raw(id);
+            m.media = Some(media(file));
+            e::Message::from(m)
+        });
+        let (failures, refresh_errors) = if flood {
+            let flood = RpcError::Flood {
+                seconds: 120,
+                premium: false,
+            };
+            (1, vec![flood])
+        } else {
+            (3, vec![RpcError::Disconnected, RpcError::Disconnected])
+        };
+        let mut capture = client(
+            Fake {
+                script: Some(rows.to_vec()),
+                location: Some(("LOCATION_INVALID", failures)),
+                refresh_errors: Mutex::new(refresh_errors),
+                policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+                ..Default::default()
+            },
+            &db,
+            archive.account_id(),
+            &config,
+        );
+        let result = capture.run(&archive).await;
+        let calls = (
+            *capture.source.saves.lock().unwrap(),
+            *capture.source.refreshes.lock().unwrap(),
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let media: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT message_id, downloaded FROM media ORDER BY message_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        if flood {
+            assert!(
+                matches!(result, Err(CaptureError::Flood { seconds: 120 })),
+                "{result:?}"
+            );
+            assert_eq!(calls, (1, 1));
+            assert_eq!(stored, 0);
+            assert!(media.is_empty(), "{media:?}");
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(calls, (4, 2));
+            assert_eq!(stored, 2);
+            assert_eq!(media, [(4, 0), (5, 1)]);
+        }
+    }
+}
+
 // 9.x skips the pin sync when the request fails and writes nothing
 // (telegram_backup.py:4254-4271). Writing back the local pins instead could
 // undo an unpin the listener stored in the meantime.

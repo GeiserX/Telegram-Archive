@@ -474,12 +474,14 @@ mod tests {
     #[tokio::test]
     async fn missing_path_falls_back_to_the_chats_own_legacy_folder() {
         let (_dir, root) = archive(&["7/own.bin", "7/chan.bin"]);
+        // Compare as paths: on Windows the fallback joins with a backslash.
         async fn mine(stored: &Path, fallback: &Path, _: &Path) -> bool {
             [
                 ("-7/own.bin", "7/own.bin"),
                 ("-1000000000007/chan.bin", "7/chan.bin"),
             ]
-            .contains(&(stored.to_str().unwrap(), fallback.to_str().unwrap()))
+            .iter()
+            .any(|&(s, f)| stored == Path::new(s) && fallback == Path::new(f))
         }
         assert_eq!(
             resolve(&root, Some("-7/own.bin"), -7, mine).await,

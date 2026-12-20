@@ -238,10 +238,20 @@ impl Snapshot {
         if owners.is_empty() {
             return Ok(Vec::new());
         }
-        let mut keys = vec![Param::Number(account)];
-        keys.extend(owners.keys().map(|media| Param::Text(media.clone())));
+        // PAGE caps messages, not their media history. Each query binds the
+        // account and a bounded share of media ids, well below SQLite's
+        // 32766 and PostgreSQL's 65535 binds, and the shares merge newest
+        // first. A transcript has one media id, so no row comes back twice.
+        let media = owners.keys().collect::<Vec<_>>();
+        let mut found = Vec::new();
+        for share in media.chunks(MEDIA_PER_QUERY) {
+            let mut keys = vec![Param::Number(account)];
+            keys.extend(share.iter().map(|media| Param::Text((*media).clone())));
+            found.extend(self.rows(&transcript_sql(keys.len()), &keys).await?);
+        }
+        found.sort_by_key(|row| std::cmp::Reverse(row["id"].as_i64()));
         let mut out = Vec::new();
-        for row in self.rows(&transcript_sql(keys.len()), &keys).await? {
+        for row in found {
             let found = row["media_id"].as_str().and_then(|media| owners.get(media));
             for &message in found.ok_or(sqlx::Error::RowNotFound)? {
                 let mut row = row.clone();
@@ -260,6 +270,10 @@ impl Snapshot {
         }
     }
 }
+
+/// The media ids one transcript query binds. Tests use 2, so the shapes of a
+/// page already span several queries.
+const MEDIA_PER_QUERY: usize = if cfg!(test) { 2 } else { 1000 };
 
 /// Every transcript of account `$1` whose media id is one of `$2..=$last`,
 /// newest first. Both columns lead ix_media_transcripts_account_media.
@@ -451,10 +465,10 @@ INSERT INTO media_transcripts(account_id,media_id,job_id,status,requested_at,cre
         out
     }
 
-    #[tokio::test]
-    async fn transcript_lookup_matches_the_legacy_join() {
-        let db = sqlite().await;
-        let mut snapshot = Snapshot::begin(&db).await.unwrap();
+    // The transcripts of messages 1-4 by the legacy join, per message, after
+    // checking that the lookup returns the same rows in the same order.
+    async fn legacy_matches(db: &Database) -> BTreeMap<i64, Vec<String>> {
+        let mut snapshot = Snapshot::begin(db).await.unwrap();
         let mut args = vec![Param::Number(2), Param::Number(-7)];
         args.extend((1..=4).map(Param::Number));
         let mut parts = HashMap::<i64, Parts>::new();
@@ -476,11 +490,58 @@ INSERT INTO media_transcripts(account_id,media_id,job_id,status,requested_at,cre
         let expected = by_message(snapshot.rows(&legacy, &args).await.unwrap());
         let actual = by_message(snapshot.transcripts(2, -7, &parts).await.unwrap());
         assert_eq!(actual, expected);
+        expected
+    }
+
+    #[tokio::test]
+    async fn transcript_lookup_matches_the_legacy_join() {
+        let expected = legacy_matches(&sqlite().await).await;
         // Every shape is present: two jobs, an earlier media, one media id
         // both current and earlier, and one id owned by two messages.
         let count = |id: i64| expected.get(&id).map_or(0, Vec::len);
         assert_eq!([count(1), count(2), count(3), count(4)], [3, 2, 1, 1]);
         assert!(expected[&1][0].contains("\"a second\""));
+    }
+
+    // PAGE caps messages, not media history. Message 1's earlier media alone
+    // pass SQLite's 32766 binds, which one statement for every id exceeded
+    // ("too many SQL variables"). The shares still merge newest first and
+    // keep the account binding.
+    #[tokio::test]
+    async fn transcript_lookup_bounds_the_media_ids_of_a_history_heavy_page() {
+        let db = sqlite().await;
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<33000)
+            INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+            SELECT 2,-7,1,'h'||i,1,'2025-01-01 00:00:01','2025-01-02 00:00:00' FROM n;
+            INSERT INTO media_transcripts(account_id,media_id,job_id,status,requested_at,created_at,text) VALUES
+             (2,'h32999','h1','done','2025-01-05 00:00:00','2025-01-05 00:00:00','last'),
+             (2,'h1','h2','done','2025-01-05 00:00:00','2025-01-05 00:00:00','first'),
+             (1,'h2','h3','done','2025-01-05 00:00:00','2025-01-05 00:00:00','other account'),
+             (2,'h16500','h4','done','2025-01-05 00:00:00','2025-01-05 00:00:00','middle');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let expected = legacy_matches(&db).await;
+        let texts = expected[&1]
+            .iter()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap()["text"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [
+                json!("middle"),
+                json!("first"),
+                json!("last"),
+                json!("a second"),
+                Value::Null,
+                json!("a first")
+            ]
+        );
     }
 
     #[tokio::test]
