@@ -273,7 +273,8 @@ def hard_link_stats(state: list[str], media: Path) -> list[str]:
     resume hard-links the complete download over a short file at the chat path,
     so both trees hold the same two names for one file. A candidate total equal
     to exactly the 9.x total minus the extra names' bytes is written back as the
-    9.x total. Any other total stays as it is, and the comparison fails.
+    9.x total. An unchanged 9.x total already matches. Any other total stays
+    as it is, and the comparison fails.
     """
     total, extra = storage_bytes(media)
     if not extra:
