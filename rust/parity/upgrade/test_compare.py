@@ -13,8 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from rust.parity.upgrade import compare
-from rust.parity.upgrade import answers
+from rust.parity.upgrade import answers, compare
 
 # ---------------------------------------------------------------------------
 # Pure pieces
@@ -742,3 +741,73 @@ def test_python_migrated_viewer_allows_only_empty_native_folders():
     different_native = _folder_answer([{"id": 9, "title": "Different folder"}])
     expected = answers.expect_unmigrated_folders(python, different_native)
     assert answers.first_diff(expected, different_native) is not None
+
+
+FOLDER_PLAN = ["/api/folders"]
+
+
+def _viewer_sets(*, python_native, rust_native):
+    python_folders = _folder_answer([{"id": 3, "title": "Synthetic folder"}])
+    return {
+        ("python", "python"): (FOLDER_PLAN, {answers.LOGIN: {"status": 200}, "/api/folders": python_folders}),
+        ("python", "native"): (FOLDER_PLAN, {answers.LOGIN: {"status": 200}, "/api/folders": python_native}),
+        ("rust", "python"): (FOLDER_PLAN, {answers.LOGIN: {"status": 200}, "/api/folders": python_folders}),
+        ("rust", "native"): (FOLDER_PLAN, {answers.LOGIN: {"status": 200}, "/api/folders": rust_native}),
+    }
+
+
+def _run_viewer_check(monkeypatch, tmp_path, sets, *, python_ref_missing, stage="migrated"):
+    copies = {"python": object(), "rust": object()}
+    schema = {copies["python"]: python_ref_missing, copies["rust"]: False}
+
+    def collect(self, stage, side, viewer, target, home, plan, fixture, secret):
+        return sets[side, viewer][0], sets[side, viewer][1], 0
+
+    monkeypatch.setattr(answers.Viewers, "collect", collect)
+    monkeypatch.setattr(answers, "fingerprint", lambda target: {})
+    monkeypatch.setattr(answers, "verify", lambda fixture, answer_set: [])
+    monkeypatch.setattr(answers, "folder_ref_missing", lambda target: schema[target], raising=False)
+    return answers.Viewers(Path("/viewer"), tmp_path).check(stage, copies, {}, tmp_path / "work", None)[0]
+
+
+@pytest.mark.parametrize("stage", ["migrated", "reopened"])
+def test_unmigrated_folders_issue_shapes_are_accepted_on_python_side(monkeypatch, tmp_path, stage):
+    sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}]))
+    assert _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=True, stage=stage) == []
+
+
+def test_unmigrated_folders_with_ref_still_reports_both_findings(monkeypatch, tmp_path):
+    sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}]))
+    findings = _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=False)
+    assert {finding["kind"] for finding in findings} == {"viewer-differs", "viewer-copies-differ"}
+
+
+def test_nonempty_python_native_folders_still_report_a_finding(monkeypatch, tmp_path):
+    sets = _viewer_sets(
+        python_native=_folder_answer([{"id": 9, "title": "Different folder"}]),
+        rust_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}]),
+    )
+    findings = _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=True)
+    assert any(finding["kind"] == "viewer-differs" and finding["side"] == "python" for finding in findings)
+
+
+def test_empty_rust_native_folders_still_report_a_finding(monkeypatch, tmp_path):
+    sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([]))
+    findings = _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=True)
+    assert any(finding["kind"] == "viewer-differs" and finding["side"] == "rust" for finding in findings)
+
+
+def test_across_does_not_relax_a_no_ref_rust_copy():
+    sets = _viewer_sets(python_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}]), rust_native=_folder_answer([]))
+    findings = answers.across("native", sets, {}, python_folder_ref_missing=False)
+    assert findings and findings[0]["url"] == "/api/folders"
+
+
+def test_across_keeps_the_rust_side_strict_when_both_copies_lack_ref():
+    sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([]))
+    findings = answers.across("native", sets, {}, python_folder_ref_missing=True)
+    assert findings == []
+    rust_sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([]))
+    rust_sets[("rust", "python")] = (FOLDER_PLAN, {answers.LOGIN: {"status": 200}, "/api/folders": _folder_answer([{"id": 3, "title": "Synthetic folder"}])})
+    findings = answers.across("python", rust_sets, {}, python_folder_ref_missing=True)
+    assert findings and findings[0]["url"] == "/api/folders"
