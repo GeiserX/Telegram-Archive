@@ -87,6 +87,15 @@ pub(crate) struct Bridge {
     task: JoinHandle<()>,
 }
 
+impl Bridge {
+    /// Stop the accept loop and wait until it has ended, so no stream it ran
+    /// still holds the store.
+    pub(crate) async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
 impl Drop for Bridge {
     fn drop(&mut self) {
         // Dropping the accept loop's JoinSet also cancels all its streams.

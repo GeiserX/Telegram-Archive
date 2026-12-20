@@ -165,3 +165,28 @@ async fn configured_socks_keeps_literal_delimiters_and_unicode() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn closing_an_account_behind_a_proxy_releases_its_store_folder() {
+    let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("staged");
+    let port = endpoint.local_addr().unwrap().port().to_string();
+    let key = format!("dd{}", "ab".repeat(16));
+    let cfg = ta_config::Config::from_map([
+        ("TELEGRAM_PROXY_TYPE", "mtproxy"),
+        ("TELEGRAM_PROXY_ADDR", "127.0.0.1"),
+        ("TELEGRAM_PROXY_PORT", &port),
+        ("TELEGRAM_PROXY_SECRET", &key),
+    ])
+    .unwrap();
+    let options = Options::new(1)
+        .with_proxy(cfg.telegram_proxy.as_ref().unwrap())
+        .unwrap();
+    let account = Account::start(&dir, &options, true).await.unwrap();
+    assert!(account.bridge.is_some());
+    account.shutdown_and_close().await.unwrap();
+    let moved = root.path().join("published");
+    std::fs::rename(&dir, &moved).unwrap();
+    std::fs::remove_dir_all(&moved).unwrap();
+}

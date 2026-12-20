@@ -28,7 +28,7 @@ async fn private_store_rejects_links_and_widened_permissions() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
-    drop(open(&dir, true).await.unwrap());
+    open(&dir, true).await.unwrap().close().await.unwrap();
     let link = root.path().join("link");
     symlink(&dir, &link).unwrap();
     assert!(matches!(open(&link, false).await, Err(Error::Store)));
@@ -56,7 +56,7 @@ async fn private_store_rejects_links_and_widened_permissions() {
 async fn resume_never_creates_or_repairs_a_store() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
-    drop(open(&dir, true).await.unwrap());
+    open(&dir, true).await.unwrap().close().await.unwrap();
     let db = dir.join(DATABASE);
     fs::remove_file(&db).unwrap();
     assert!(open(&dir, false).await.is_err());
@@ -232,4 +232,19 @@ async fn a_lock_held_by_another_handle_reports_store_held() {
         Err(Error::Store) | Err(Error::File(_))
     ));
     let _reopened = open(&dir, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_closed_store_folder_can_be_moved_and_deleted() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("staged");
+    let store = open(&dir, true).await.unwrap();
+    store.set_home_dc_id(4).await.unwrap();
+    store.close().await.unwrap();
+    let moved = root.path().join("published");
+    fs::rename(&dir, &moved).unwrap();
+    let store = open(&moved, false).await.unwrap();
+    assert_eq!(store.home_dc_id().unwrap(), 4);
+    store.close().await.unwrap();
+    fs::remove_dir_all(&moved).unwrap();
 }

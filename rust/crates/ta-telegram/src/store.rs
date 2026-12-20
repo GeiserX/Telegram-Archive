@@ -211,6 +211,19 @@ impl Store {
         matches.next().is_none().then_some(id)
     }
 
+    /// Close the database, wait until SQLite has let go of its file, then
+    /// release the lease. A dropped store closes its file later, on the
+    /// driver's worker thread, and Windows refuses to delete or move a file
+    /// that is still open.
+    pub(crate) async fn close(self) -> Result<()> {
+        let Self {
+            db, _lock: lease, ..
+        } = self;
+        db.into_inner().close().await?;
+        drop(lease);
+        Ok(())
+    }
+
     async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
         let mut db = SqliteConnectOptions::new()
             .filename(path)
