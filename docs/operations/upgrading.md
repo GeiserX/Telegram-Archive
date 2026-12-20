@@ -101,11 +101,13 @@ cd ../telegram-archive-10
 
 Keep the original stopped for the entire rehearsal. Use the same Compose file you will use for the real upgrade. Make private copies of the settings and secrets here. Check `COMPOSE_PROJECT_NAME`, absolute mounts, custom database paths and `SESSION_DIR`. Copy any external files separately. Keep every path and volume independent of the original. For SQLite, check that the database and its sidecars are in the copy.
 
-For bundled PostgreSQL, [enable the service and volume](../configuration/database.md#postgresql-with-the-stock-compose-file) without starting the applications. Clear any `DATABASE_URL` override. Set `DB_TYPE=postgresql`, `POSTGRES_DB=telegram_backup` and the database credentials in `.env`. Compose defaults to `postgres` for `POSTGRES_HOST`. Remove any override that points to the original server. The new project has its own `telegram-network` and empty `postgres_data` volume. Restore the verified dump there before migration. Adjust the role, database and dump path if needed. If the restore stops on a missing role, create it with `CREATE ROLE name NOLOGIN` and run the restore again, or take the dump with `pg_dump --no-owner --no-privileges`.
+For bundled PostgreSQL, [enable the service and volume](../configuration/database.md#postgresql-with-the-stock-compose-file) without starting the applications. Clear any `DATABASE_URL` override. Set `DB_TYPE=postgresql`, `POSTGRES_DB=telegram_backup` and the database credentials in `.env`. Compose defaults to `postgres` for `POSTGRES_HOST`. Remove any override that points to the original server. The new project has its own `telegram-network` and empty `postgres_data` volume. Restore the verified dump there before migration. Adjust the role, database and dump path if needed. If the restore stops on a missing role, create it with `CREATE ROLE name NOLOGIN`. The failed restore has already created some tables, so recreate the empty rehearsal database before you run the restore again. You can also take the dump with `pg_dump --no-owner --no-privileges` and restore it into the empty database.
 
 ```bash
 docker compose up -d --wait postgres
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup < /path/to/backup/telegram_backup.sql
+# Only after a failed restore, in this rehearsal copy: recreate the empty database, then run the restore again.
+# docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d postgres -c 'DROP DATABASE telegram_backup' -c 'CREATE DATABASE telegram_backup'
 docker compose exec -T postgres psql -U telegram -d telegram_backup -c "SELECT current_database(), current_schema(), current_setting('search_path');"
 ```
 

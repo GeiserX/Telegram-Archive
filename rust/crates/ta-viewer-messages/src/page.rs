@@ -472,10 +472,14 @@ pub(crate) async fn read(chat: &Chat, filters: &Filters, window: Window) -> Resu
             ),
         )
         .await?;
+    // A forward page reads oldest first; serve it newest first like the rest.
     if matches!(
         window,
         Window::Page {
             after_id: Some(_),
+            ..
+        } | Window::Page {
+            after_date: Some(_),
             ..
         }
     ) {

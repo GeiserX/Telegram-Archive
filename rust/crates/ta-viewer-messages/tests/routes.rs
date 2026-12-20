@@ -298,6 +298,9 @@ async fn check_composite_jump_cursor(db: &Database) {
     )
     .await;
     assert_eq!(ids(&newer), [4, 23]);
+    // A date alone pages forward in the same order.
+    let dated = read(&viewer, "?after_date=2024-03-10T05:00:00&limit=10").await;
+    assert_eq!(ids(&dated), [4, 23]);
 }
 
 #[tokio::test]
