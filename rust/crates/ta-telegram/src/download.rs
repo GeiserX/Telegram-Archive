@@ -679,6 +679,33 @@ fn windows_publication_does_not_need_hard_links() {
     assert_eq!(std::fs::read(&src).unwrap(), b"later");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_publication_preserves_the_winner_beyond_max_path() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("archive".repeat(6));
+    std::fs::create_dir(&parent).unwrap();
+    let dest = parent.join("d".repeat(230));
+    assert!(dest.as_os_str().encode_wide().count() > 260);
+
+    for (data, expected) in [
+        (b"first", FileOutcome::Saved { bytes: 5 }),
+        (b"later", FileOutcome::Exists),
+    ] {
+        let temp = NamedTempFile::new_in(&parent).unwrap().into_temp_path();
+        std::fs::write(&temp, data).unwrap();
+        let staging = temp.to_path_buf();
+        let outcome = publish(temp, &dest, 5, rename_new, unlink_temp, sync_directory)
+            .await
+            .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        assert!(!staging.exists());
+    }
+}
+
 #[tokio::test]
 async fn publication_saves_once_and_preserves_the_winner() {
     for force_link in [false, true] {
