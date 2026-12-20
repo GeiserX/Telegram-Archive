@@ -38,6 +38,8 @@ const previewFallback = ref({});
 const selectedChat = ref(null);
 let openOutcome = true;
 const selectChat = async chat => { opened.push(['chat', chat.ref]); };
+// The reader changes no view here: every jump stays current.
+const startViewJump = () => ({ current: () => true, pick: open => open() });
 const openNotificationTarget = async (chatRef, messageId) => { opened.push(['message', chatRef, messageId]); await new Promise(r => setTimeout(r, 5)); selectedChat.value = { ref: chatRef }; return openOutcome; };
 const selectGlobalMessageResult = async (row, index) => {
     messageSearch.value.index = index;

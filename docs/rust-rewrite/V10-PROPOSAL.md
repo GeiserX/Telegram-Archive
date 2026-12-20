@@ -179,7 +179,7 @@ error: configuration has 2 problems; nothing was started
 Fix .env, run `telegram-archive config check`, then `docker compose up -d`.
 ```
 
-Secret values never appear in a message. Phone numbers are masked (`+34•••••994`).
+Secret values never appear in a message. Phone numbers are masked (`+1•••••100`).
 
 **Same database check.** A viewer can open a different database and display an empty archive ([#144](https://github.com/GeiserX/Archive-TG/issues/144)). The backup publishes its database identity independently in `BACKUP_PATH/.telegram-archive-database.json`, on the archive mount both containers share. After checking the schema it atomically replaces that file with the database kind and schema revision. For SQLite, include the absolute path and, where available, the filesystem device and inode. For PostgreSQL, include the host, port and database name. Never write a URL, user, password or connection options. A failed publication warns and leaves capture running.
 
@@ -211,7 +211,7 @@ None of these creates a directory, connects to a database, opens a session, cont
 SETTING              VALUE                                SOURCE
 DB_PATH              /data/backups/telegram_backup.db     DATABASE_DIR (renamed, see report)
 SCHEDULE             0 3 * * *                            derived (listener on)
-accounts             1: phone +34•••••994, api hash <set>  telegram.env
+accounts             1: phone +1•••••100, api hash <set>  telegram.env
 VIEWER_PASSWORD      <set>                                file /run/secrets/viewer_password
 GROUPS_INCLUDE_CHAT_IDS  3 ids                            .env
 ```

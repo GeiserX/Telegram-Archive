@@ -18,6 +18,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - If you installed the viewer as a web app, Chrome may ask once to approve the new name, Archive-TG. On iOS, remove the old Home Screen icon and add the viewer again to see the new name.
 - Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer when you keep the 10.0 database.
 - API clients must accept [UTC timestamps and JSON booleans](../rust-rewrite/API-10.md). In particular, `edit_hide` is now `true`, `false` or `null`. Update clients that expect an integer before updating the server. For Archive TG on iOS, install 0.2.6 or later first.
+- For message windows, pair `before_date` with `before_id`, and `after_date` with `after_id`. v10 uses the same date-and-id ordering around a jump target, so imported messages whose ids and dates are out of order are not skipped.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
 - MTProxy works with standard secrets and the `dd` prefix. FakeTLS secrets and SOCKS5 credentials that need URL escaping do not work. SOCKS5 has no separate remote DNS setting.
@@ -63,7 +64,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 #### 1. Stop 9.x and verify a backup { #record-100 }
 
-**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 takes `.tg-archive.lock` in the session folder while it runs. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while 9.15.0 runs. After the import, 10.0 cannot detect a 9.15.0 that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
+**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 and 9.15.1 take `.tg-archive.lock` in the session folder while they run. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while one of them runs. After the import, 10.0 cannot detect a 9.15.x that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
@@ -100,11 +101,13 @@ cd ../telegram-archive-10
 
 Keep the original stopped for the entire rehearsal. Use the same Compose file you will use for the real upgrade. Make private copies of the settings and secrets here. Check `COMPOSE_PROJECT_NAME`, absolute mounts, custom database paths and `SESSION_DIR`. Copy any external files separately. Keep every path and volume independent of the original. For SQLite, check that the database and its sidecars are in the copy.
 
-For bundled PostgreSQL, [enable the service and volume](../configuration/database.md#postgresql-with-the-stock-compose-file) without starting the applications. Clear any `DATABASE_URL` override. Set `DB_TYPE=postgresql`, `POSTGRES_DB=telegram_backup` and the database credentials in `.env`. Compose defaults to `postgres` for `POSTGRES_HOST`. Remove any override that points to the original server. The new project has its own `telegram-network` and empty `postgres_data` volume. Restore the verified dump there before migration. Adjust the role, database and dump path if needed.
+For bundled PostgreSQL, [enable the service and volume](../configuration/database.md#postgresql-with-the-stock-compose-file) without starting the applications. Clear any `DATABASE_URL` override. Set `DB_TYPE=postgresql`, `POSTGRES_DB=telegram_backup` and the database credentials in `.env`. Compose defaults to `postgres` for `POSTGRES_HOST`. Remove any override that points to the original server. The new project has its own `telegram-network` and empty `postgres_data` volume. Restore the verified dump there before migration. Adjust the role, database and dump path if needed. If the restore stops on a missing role, create it with `CREATE ROLE name NOLOGIN`. The failed restore has already created some tables, so recreate the empty rehearsal database before you run the restore again. You can also take the dump with `pg_dump --no-owner --no-privileges` and restore it into the empty database.
 
 ```bash
 docker compose up -d --wait postgres
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup < /path/to/backup/telegram_backup.sql
+# Only after a failed restore, in this rehearsal copy: recreate the empty database, then run the restore again.
+# docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d postgres -c 'DROP DATABASE telegram_backup' -c 'CREATE DATABASE telegram_backup'
 docker compose exec -T postgres psql -U telegram -d telegram_backup -c "SELECT current_database(), current_schema(), current_setting('search_path');"
 ```
 
@@ -147,11 +150,12 @@ Fix every error. Review all warnings, including settings absent from 9.x. `confi
 
 #### 4. Check the database { #check-the-copy }
 
-1. Check both services before migration. Compare `DB_PATH`, `DATABASE_URL` or the PostgreSQL server and database with the intended archive. For PostgreSQL, also check the schema and search path. A wrong path can create an empty database that passes health checks.
+1. Check both services before migration. Compare `DB_PATH`, `DATABASE_URL` or the PostgreSQL server and database with the intended archive. For PostgreSQL, also check the schema and search path with the `psql` query below. A wrong path can create an empty database that passes health checks.
 
     ```bash
     docker compose run --rm --no-deps telegram-backup config show --all
     docker compose run --rm --no-deps telegram-viewer config show --all
+    docker compose exec -T postgres psql -U telegram -d telegram_backup -c "SELECT current_database(), current_schema(), current_setting('search_path');"
     ```
 
 2. Run `docker compose run --rm telegram-backup migrate --status`. For a 9.14.2 archive it must print `044 (head)`. With exclusive access, run `docker compose run --rm telegram-backup migrate` twice. After each pass, compare `docker compose run --rm telegram-backup status --json` and `docker compose run --rm telegram-backup stats` with your record. Stop on an unknown revision, a migration error or an unexpected difference. Never edit the schema stamp to proceed.
@@ -206,7 +210,7 @@ Disable restarts and stop all jobs and viewers. Run `docker compose down` in the
 
 #### Revoke viewer logins
 
-Pin the restored viewer image to `9.14.2`, `v9.14.2`, `9.15.0` or `v9.15.0`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
+Pin the restored viewer image to `9.14.2`, `9.15.0` or `9.15.1`, with or without a leading `v`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
 
 ```sh
 mkdir -p ../ta-rollback
@@ -225,6 +229,8 @@ The script revokes viewer logins, checks the session table is empty and starts o
 For a native rollback, supply the restored viewer settings in the 9.14.2 Python environment and run `python - --revoke-all < ../ta-rollback/prepare_viewer_rollback.py` before launching the viewer.
 
 Check account access, history, search, media and sync positions. If you used the script, resume capture with `docker compose up -d telegram-backup`. Confirm the next backup for each account.
+
+To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). If 9.x changed viewer accounts, share links or push subscriptions, the first 10.0 viewer start clears every stored push subscription, including the ones 9.x added. Browsers subscribe again when the app is opened.
 
 ## The routine upgrade
 
@@ -321,6 +327,8 @@ Every release needs the routine upgrade, except 10.0.0, which has its own steps.
 | Release | What to do |
 |---------|------------|
 | 10.0.0 | Back up 9.x before upgrading in place. Check each account and review the settings. Follow [Upgrading to 10.0](#upgrading-to-100). |
+| 9.15.1 | Follow the routine upgrade. No database migration is needed. |
+| 9.15.0 | Follow the routine upgrade. No database migration is needed. A second process that uses the same session folder now stops at start, so a standalone listener can no longer run next to `schedule`. Stop the other process first. |
 | 9.14.2 | Follow the routine upgrade. No database migration is needed. |
 | 9.14.1 | Follow the routine upgrade. No database migration is needed. |
 | 9.14.0 | Follow the routine upgrade. No database migration is needed. Video thumbnails use one 320 px cache; the viewer makes 320 px copies of existing 400 px stills on demand and keeps the old files, and the old `/media/thumb/200` and `/400` URLs keep working. |

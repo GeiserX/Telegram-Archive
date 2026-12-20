@@ -33,6 +33,7 @@ struct Viewer {
     indexes: OnceCell<(bool, bool)>,
     json_input_check: OnceCell<bool>,
     avatars: media::Avatars,
+    chat_avatars: media::Avatars,
 }
 
 /// The process settings the message routes read. Tests pass fixed values;
@@ -92,6 +93,7 @@ pub fn router_with(db: Database, settings: ViewerSettings) -> Router {
         indexes: OnceCell::new(),
         json_input_check: OnceCell::new(),
         avatars: media::Avatars::default(),
+        chat_avatars: media::Avatars::default(),
     };
     Router::new()
         .route("/api/chats/{chat_ref}/messages", get(page::messages))

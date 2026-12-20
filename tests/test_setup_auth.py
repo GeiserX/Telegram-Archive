@@ -36,27 +36,27 @@ class TestSamePhoneNumber(unittest.TestCase):
     """
 
     def test_a_leading_plus_does_not_make_it_a_different_number(self) -> None:
-        self.assertTrue(_same_phone_number("+34687016994", "34687016994"))
+        self.assertTrue(_same_phone_number("+15555550100", "15555550100"))
 
     def test_the_00_international_prefix_is_the_same_number(self) -> None:
         """Both forms are in common use; the caller fails closed, so this matters."""
-        self.assertTrue(_same_phone_number("0034687016994", "+34687016994"))
+        self.assertTrue(_same_phone_number("0015555550100", "+15555550100"))
 
     def test_separators_are_ignored(self) -> None:
-        self.assertTrue(_same_phone_number("+34 687 01 69 94", "+34-687-016-994"))
+        self.assertTrue(_same_phone_number("+1 555 555 0100", "+1-555-555-0100"))
 
     def test_a_genuinely_different_number_is_reported(self) -> None:
-        self.assertFalse(_same_phone_number("+34687016994", "+34665238495"))
+        self.assertFalse(_same_phone_number("+15555550100", "+15555550101"))
 
     def test_a_missing_value_is_never_a_match(self) -> None:
         """An unauthorized client yields no phone; that must not read as success."""
-        self.assertFalse(_same_phone_number(None, "+34687016994"))
-        self.assertFalse(_same_phone_number("+34687016994", None))
+        self.assertFalse(_same_phone_number(None, "+15555550100"))
+        self.assertFalse(_same_phone_number("+15555550100", None))
         self.assertFalse(_same_phone_number("", ""))
 
     def test_a_substring_is_not_a_match(self) -> None:
         """Loose matching would hide the stale-session case this exists to catch."""
-        self.assertFalse(_same_phone_number("+34687016994", "687016994"))
+        self.assertFalse(_same_phone_number("+15555550100", "5555550100"))
 
 
 @pytest.mark.asyncio
@@ -72,7 +72,7 @@ async def test_setup_fails_closed_when_the_session_belongs_to_another_account():
     config.session_path = "/tmp/test-session-mismatch"
     config.api_id = 12345
     config.api_hash = "hash"
-    config.phone = "+34687016994"
+    config.phone = "+15555550100"
     config.get_telegram_client_kwargs.return_value = {}
     config._indexed_accounts = False
     config.accounts = [
@@ -83,7 +83,7 @@ async def test_setup_fails_closed_when_the_session_belongs_to_another_account():
     client = AsyncMock()
     client.is_user_authorized.return_value = True
     # Authorized, but a different number than the one configured.
-    client.get_me.return_value = MagicMock(phone="34665238495")
+    client.get_me.return_value = MagicMock(phone="15555550101")
 
     with (
         patch("telegram_archive.config.Config", return_value=config),
@@ -106,7 +106,7 @@ async def test_setup_succeeds_when_the_session_matches_the_configured_number():
     config.session_path = "/tmp/test-session-match"
     config.api_id = 12345
     config.api_hash = "hash"
-    config.phone = "+34687016994"
+    config.phone = "+15555550100"
     config.get_telegram_client_kwargs.return_value = {}
     config._indexed_accounts = False
     config.accounts = [
@@ -117,7 +117,7 @@ async def test_setup_succeeds_when_the_session_matches_the_configured_number():
     client = AsyncMock()
     client.is_user_authorized.return_value = True
     # Telegram returns the number without the leading "+".
-    client.get_me.return_value = MagicMock(phone="34687016994")
+    client.get_me.return_value = MagicMock(phone="15555550100")
 
     with (
         patch("telegram_archive.config.Config", return_value=config),

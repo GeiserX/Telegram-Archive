@@ -118,6 +118,21 @@ def _load_v10_root_help() -> bytes:
 
 _V10_ROOT_HELP = _load_v10_root_help()
 
+_REFERENCE_MIGRATE_HELP_SHA256 = "af486dd358640715cf656c6a2bb6337463cc2460c4904c73b15033c9539a32f5"
+
+
+def _load_v10_migrate_help() -> bytes:
+    """Read the migrate help from ta-command/src/help.rs; v10 adds --status to it."""
+    rust = (ROOT / "rust/crates/ta-command/src/help.rs").read_text(encoding="utf-8")
+    entry = rust.split('(false, "migrate") => {', 1)[1]
+    body = entry.split('r#"', 1)[1].split('"#', 1)[0].encode("utf-8")
+    if b"usage: archive-tg migrate" not in body or b"--status" not in body:
+        raise RuntimeError("cannot read the v10 migrate help from ta-command/src/help.rs")
+    return body
+
+
+_V10_MIGRATE_HELP = _load_v10_migrate_help()
+
 
 def expected_native(case: Case, reference: Result) -> Result:
     """Require the approved migration notices without discarding any candidate diagnostics."""
@@ -131,6 +146,10 @@ def expected_native(case: Case, reference: Result) -> Result:
         if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_ROOT_HELP_SHA256:
             raise AssertionError("9.x top-level help changed")
         return replace(reference, stdout=_V10_ROOT_HELP)
+    if case.name == "help-migrate":
+        if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_MIGRATE_HELP_SHA256:
+            raise AssertionError("9.x migrate help changed")
+        return replace(reference, stdout=_V10_MIGRATE_HELP)
     if case.name == "bad-config":
         original = (
             b"Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps "

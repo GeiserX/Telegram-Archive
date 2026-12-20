@@ -375,7 +375,7 @@ def manifest() -> list[tuple[str, str, str, str]]:
     return rows
 
 
-def _load_openapi_request_bodies() -> dict[tuple[str, str], dict]:
+def _load_openapi_generator():
     import importlib.util
     from pathlib import Path
 
@@ -383,13 +383,32 @@ def _load_openapi_request_bodies() -> dict[tuple[str, str], dict]:
     spec = importlib.util.spec_from_file_location("_ta_generate_openapi", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.REQUEST_BODIES
+    return module
 
 
-OPENAPI_REQUEST_BODIES = _load_openapi_request_bodies()
+_OPENAPI_GENERATOR = _load_openapi_generator()
+OPENAPI_REQUEST_BODIES = _OPENAPI_GENERATOR.REQUEST_BODIES
 _OPENAPI_BODY_DELTA = sum(
     len(',"requestBody":' + json.dumps(body, ensure_ascii=False, separators=(",", ":")))
     for body in OPENAPI_REQUEST_BODIES.values()
+)
+
+
+def _compact_size(data) -> int:
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _apply_v10_contracts(spec: dict) -> int:
+    """Apply the generator's v10 route notes to a 9.x spec and return the byte growth."""
+    before = _compact_size(spec)
+    _OPENAPI_GENERATOR.apply_v10_viewer_contracts(spec)
+    return _compact_size(spec) - before
+
+
+# The same growth for a HEAD, which has no body to apply it to. The notes add
+# a fixed suffix and one parameter, so a stand-in route measures them.
+_OPENAPI_CONTRACT_DELTA = _apply_v10_contracts(
+    {"paths": {"/api/chats/{chat_ref}/messages": {"get": {"description": "", "parameters": [{"name": "after_id"}]}}}}
 )
 
 
@@ -404,9 +423,7 @@ def _load_v10_docs_html() -> dict[str, bytes]:
     pieces = rust.split("const REDOC: &str = concat!(", 1)[1].split("\n);", 1)[0]
     redoc = "".join(
         raw if raw is not None else cooked.encode().decode("unicode_escape")
-        for raw, cooked in (
-            match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S)
-        )
+        for raw, cooked in (match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S))
     ).encode()
     if b"<title>" not in redoc or not redoc.endswith(b"</html>\n    "):
         raise RuntimeError("cannot read the ReDoc page from ta-viewer/src/docs.rs")
@@ -440,6 +457,7 @@ def expected_response(method, path, original):
                 if isinstance(op, dict) and "requestBody" not in op:
                     op["requestBody"] = copy.deepcopy(req_body)
                     delta += len(',"requestBody":' + json.dumps(req_body, ensure_ascii=False, separators=(",", ":")))
+            delta += _apply_v10_contracts(updated)
             if delta:
                 result["body"] = updated
                 headers = original.get("headers", {})
@@ -456,7 +474,7 @@ def expected_response(method, path, original):
                 (old_length,) = headers["content-length"]
                 result["headers"] = {
                     **headers,
-                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA)],
+                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA + _OPENAPI_CONTRACT_DELTA)],
                 }
             return result
     if isinstance(original.get("body"), (dict, list)):

@@ -83,9 +83,9 @@ fn reactions(event: &Value) -> e::MessageReactions {
 }
 
 impl Traffic {
-    fn update(&mut self, chat: i64, event: &Value, pts: i32) -> e::Update {
+    fn update(&mut self, chat: i64, peer: &e::Peer, event: &Value, pts: i32) -> e::Update {
         let id: i32 = event["id"].as_i64().unwrap().try_into().unwrap();
-        let peer: e::Peer = t::PeerUser { user_id: chat }.into();
+        let peer = peer.clone();
         match event["kind"].as_str().unwrap() {
             "reaction" => t::UpdateMessageReactions {
                 peer,
@@ -117,7 +117,10 @@ impl Traffic {
                 bytes.extend(timestamp(&event["date"]).to_bytes());
                 bytes.extend(event["text"].as_str().unwrap().to_owned().to_bytes());
                 let mut m = t::Message::from_bytes(&bytes).unwrap();
-                m.from_id = Some(peer);
+                // An anonymous group admin sends without from_id (#862).
+                m.from_id = (event["anonymous"] != true).then_some(peer);
+                m.out = event["out"] == true;
+                m.post_author = event["post_author"].as_str().map(str::to_owned);
                 m.edit_date = event.get("edit_date").map(timestamp);
                 m.reactions = event.get("reactions").map(|_| reactions(event));
                 if let Some(doc) = event.get("document") {
@@ -178,13 +181,45 @@ impl Traffic {
     }
 
     fn batch(&mut self, input: &Value) -> UpdateAndPeers {
-        let chat = input["peer"].as_i64().unwrap();
-        // Synthetic user with just first_name present, matching the Python peer.
-        let mut bytes = 2_i32.to_bytes();
-        bytes.extend(0_i32.to_bytes());
-        bytes.extend(chat.to_bytes());
-        bytes.extend("Peer".to_owned().to_bytes());
-        let user = t::User::from_bytes(&bytes).unwrap();
+        let bare = input["peer"].as_i64().unwrap();
+        let (chat, peer, users, chats): (i64, e::Peer, Vec<e::User>, Vec<e::Chat>) =
+            match input["dialog"]["kind"].as_str() {
+                None => {
+                    // Synthetic user with just first_name present, matching the Python peer.
+                    let mut bytes = 2_i32.to_bytes();
+                    bytes.extend(0_i32.to_bytes());
+                    bytes.extend(bare.to_bytes());
+                    bytes.extend("Peer".to_owned().to_bytes());
+                    let user = t::User::from_bytes(&bytes).unwrap();
+                    let peer = t::PeerUser { user_id: bare }.into();
+                    (bare, peer, vec![user.into()], vec![])
+                }
+                Some("supergroup") => {
+                    // Synthetic megagroup: flags (megagroup), flags2, id, title,
+                    // chatPhotoEmpty and date, matching the Python dialog.
+                    let mut bytes = (1_i32 << 8).to_bytes();
+                    bytes.extend(0_i32.to_bytes());
+                    bytes.extend(bare.to_bytes());
+                    bytes.extend(
+                        input["dialog"]["title"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                            .to_bytes(),
+                    );
+                    bytes.extend(0x37c1_011c_u32.to_bytes());
+                    bytes.extend(0_i32.to_bytes());
+                    let channel = t::Channel::from_bytes(&bytes).unwrap();
+                    let peer = t::PeerChannel { channel_id: bare }.into();
+                    (
+                        -1_000_000_000_000 - bare,
+                        peer,
+                        vec![],
+                        vec![channel.into()],
+                    )
+                }
+                Some(other) => panic!("unsupported synthetic dialog {other}"),
+            };
         let updates = input["updates"]
             .as_array()
             .unwrap()
@@ -193,7 +228,7 @@ impl Traffic {
             .map(|(i, event)| {
                 let seq = i32::try_from(i + 1).unwrap();
                 (
-                    self.update(chat, event, seq),
+                    self.update(chat, &peer, event, seq),
                     State {
                         date: 1,
                         seq,
@@ -202,7 +237,7 @@ impl Traffic {
                 )
             })
             .collect();
-        (updates, vec![user.into()], vec![])
+        (updates, users, chats)
     }
 }
 

@@ -86,6 +86,8 @@ jobs:
           grep -Fx 'test sqlite_to_postgres_to_postgres_to_sqlite ... ok' "$RUNNER_TEMP/integration.log"
           # The ta-thumbnails anamorphic video test must have run.
           grep -Fx 'test video::tests::anamorphic_video_keeps_display_aspect ... ok' "$RUNNER_TEMP/integration.log"
+          # The ta-cli export test against PostgreSQL must have run.
+          grep -Fx 'test export::tests::postgres_commands ... ok' "$RUNNER_TEMP/integration.log"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
