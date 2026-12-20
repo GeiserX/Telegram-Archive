@@ -1869,6 +1869,24 @@ async fn a_lookup_older_than_a_logout_never_revives_the_session() {
         .await
         .cookie();
     let t = [("cookie", target.as_str())];
+    // Live sessions that will fill the cache. Denied cookies take no cache
+    // room, so only verified sessions can evict the logout tombstone.
+    let fillers: Vec<String> = (0..MAX_CACHED_SESSIONS + 16)
+        .map(|n| format!("filler-{n:032}"))
+        .collect();
+    for key in &fillers {
+        match &db {
+            Database::Sqlite(pool) => sqlx::query(
+                "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                VALUES ($1,'operator','master',unixepoch(),unixepoch())",
+            )
+            .bind(ta_scope::viewer_session_id(key))
+            .execute(pool)
+            .await
+            .unwrap(),
+            Database::Postgres(_) => unreachable!(),
+        };
+    }
 
     let (logout_app, cookie) = (a.clone(), target.clone());
     let hook: store::AfterReadHook = Box::new(move || {
@@ -1881,15 +1899,15 @@ async fn a_lookup_older_than_a_logout_never_revives_the_session() {
                 200,
             )
             .await;
-            // Unknown cookies fill the cache and evict the logout tombstone.
-            for n in 0..MAX_CACHED_SESSIONS + 16 {
-                let unknown = format!("viewer_auth=unknown-{n:032}");
+            // Verified sessions fill the cache and evict the logout tombstone.
+            for key in &fillers {
+                let filler = format!("viewer_auth={key}");
                 request(
                     &logout_app,
                     "/private",
                     "",
-                    &[("cookie", unknown.as_str())],
-                    401,
+                    &[("cookie", filler.as_str())],
+                    200,
                 )
                 .await;
             }
@@ -1902,11 +1920,66 @@ async fn a_lookup_older_than_a_logout_never_revives_the_session() {
             request(&a, "/private", "", &t, 200),
         )
         .await;
-    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+    assert_eq!(
+        count!(&db, "SELECT COUNT(*) FROM viewer_sessions"),
+        (MAX_CACHED_SESSIONS + 16) as i64
+    );
 
     db.close().await;
     request(&a, "/private", "", &t, 503).await;
     request(&a, CHECK, "", &t, 503).await;
+}
+
+// Denied cookies change nothing for other viewers: they take no cache room
+// from a verified session, and a lookup that overlaps them still caches.
+#[tokio::test]
+async fn denied_cookies_never_evict_or_block_a_verified_session() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let live = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let l = [("cookie", live.as_str())];
+    request(&a, "/private", "", &l, 200).await;
+    for n in 0..MAX_CACHED_SESSIONS + 16 {
+        let unknown = format!("viewer_auth=unknown-{n:032}");
+        request(&a, CHECK, "", &[("cookie", unknown.as_str())], 200).await;
+    }
+
+    // Signed in on another viewer, so this one has no entry for it yet.
+    let other = app(&db, config());
+    let fresh = request(&other, "/api/login", MASTER, &[], 200)
+        .await
+        .cookie();
+    let f = [("cookie", fresh.as_str())];
+    let denials = a.clone();
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            for n in 0..4 {
+                let unknown = format!("viewer_auth=unknown-{n:032}");
+                request(
+                    &denials,
+                    "/private",
+                    "",
+                    &[("cookie", unknown.as_str())],
+                    401,
+                )
+                .await;
+            }
+        })
+    });
+    AFTER_LOOKUP
+        .scope(
+            std::cell::RefCell::new(Some(hook)),
+            request(&a, "/private", "", &f, 200),
+        )
+        .await;
+
+    // Within the freshness window, both verified sessions answer from the
+    // cache. A denied cookie was never cached, so it cannot answer.
+    db.close().await;
+    request(&a, "/private", "", &l, 200).await;
+    request(&a, "/private", "", &f, 200).await;
+    let denied = format!("viewer_auth=unknown-{:032}", 0);
+    request(&a, "/private", "", &[("cookie", denied.as_str())], 503).await;
 }
 
 // A lookup that cannot reach the database gives up after LOOKUP_DEADLINE,

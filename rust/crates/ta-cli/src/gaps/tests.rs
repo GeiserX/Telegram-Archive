@@ -40,6 +40,10 @@ struct Fake {
     requests: Mutex<VecDeque<Request>>,
     /// A listener confirmation committed while the attachment downloads.
     confirmation: Mutex<Option<(sqlx::SqlitePool, String, String)>>,
+    /// Every attachment requested, by message ID.
+    downloads: Mutex<Vec<i64>>,
+    /// The first downloads fail with these errors, in order.
+    download_errors: Mutex<VecDeque<Error>>,
 }
 
 impl Source for Fake {
@@ -75,8 +79,14 @@ impl Source for Fake {
         _: &MediaConfig,
         path: &std::path::Path,
     ) -> Result<()> {
-        assert_eq!((peer.id, id, file.id), (PeerId::user(CHAT).unwrap(), 2, 91));
+        // Message N carries document 89 + N.
+        assert_eq!((peer.id, file.id), (PeerId::user(CHAT).unwrap(), 89 + id));
         assert!(!path.exists());
+        self.downloads.lock().unwrap().push(id);
+        let failure = self.download_errors.lock().unwrap().pop_front();
+        if let Some(error) = failure {
+            return Err(error);
+        }
         let confirmation = self.confirmation.lock().unwrap().take();
         if let Some((pool, key, value)) = confirmation {
             sqlx::query("INSERT INTO metadata(key,value) VALUES($1,$2)")
@@ -333,9 +343,9 @@ async fn skips_excluded_topics_and_bad_rows_but_flushes_good_tail() {
     assert_eq!(row, ("recovered 5".into(), "Fixture".into(), 9, 1));
 }
 
-/// Message 2 with a three-byte document and four paid reactions.
-fn document_with_reactions() -> t::Message {
-    let mut item = message(2);
+/// Message `id` with three-byte document 89 + `id`.
+fn document(id: i32) -> t::Message {
+    let mut item = message(id);
     item.media = Some(
         t::MessageMediaDocument {
             nopremium: false,
@@ -345,7 +355,7 @@ fn document_with_reactions() -> t::Message {
             voice: false,
             document: Some(
                 t::Document {
-                    id: 91,
+                    id: 89 + i64::from(id),
                     access_hash: 0,
                     file_reference: vec![],
                     date: 1,
@@ -370,6 +380,12 @@ fn document_with_reactions() -> t::Message {
         }
         .into(),
     );
+    item
+}
+
+/// Message 2 with a three-byte document and four paid reactions.
+fn document_with_reactions() -> t::Message {
+    let mut item = document(2);
     item.reactions = Some(
         t::MessageReactions {
             min: false,
@@ -468,6 +484,44 @@ async fn page_receipt_time_is_taken_before_media_downloads() {
     .await
     .unwrap();
     assert_eq!(left, (0, 0, newer));
+}
+
+// A FloodWait from a media refresh reaches the gap fill as Error::Interrupted
+// (ta-capture gap_transfer). It ends the range as a FloodWait on its history
+// page does (9x-port-ledger row 16): the next attachment in the range is
+// never requested, the range counts one error, and the scan goes on to the
+// next range. The control is any other download failure: it costs only the
+// file, so the next attachment is still requested and both rows commit.
+#[tokio::test]
+async fn a_flood_wait_in_a_media_refresh_ends_the_range() {
+    for (error, flood) in [(Error::Interrupted, true), (Error::Client, false)] {
+        let f = Fixture::new(&[1, 5, 8]).await;
+        let mut first = page(&[], None).unwrap();
+        first.messages.push(document(2).into());
+        first.messages.push(document(3).into());
+        let mut scan = f.scan([(1, 5, Ok(first)), (5, 8, page(&[6], None))]);
+        scan.source.download_errors = Mutex::new([error].into());
+        let report = scan.run(None).await.unwrap();
+        assert!(scan.source.requests.lock().unwrap().is_empty());
+        let asked = scan.source.downloads.lock().unwrap().clone();
+        let media: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT message_id,downloaded FROM media WHERE account_id=1 AND chat_id=17 ORDER BY message_id",
+        )
+        .fetch_all(f.pool())
+        .await
+        .unwrap();
+        if flood {
+            assert_eq!(asked, [2]);
+            assert_eq!((report.total_recovered, report.errors), (1, 1));
+            assert_eq!(f.ids(1).await, [1, 5, 6, 8]);
+            assert!(media.is_empty(), "{media:?}");
+        } else {
+            assert_eq!(asked, [2, 3]);
+            assert_eq!((report.total_recovered, report.errors), (3, 0));
+            assert_eq!(f.ids(1).await, [1, 2, 3, 5, 6, 8]);
+            assert_eq!(media, [(2, 0), (3, 1)]);
+        }
+    }
 }
 
 // A rejected session ends the scan at once, as it ends the sweep: the next

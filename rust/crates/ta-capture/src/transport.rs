@@ -311,6 +311,9 @@ pub(crate) fn cdn_options(config: &AccountScopedConfig<'_>) -> Option<Options> {
     Some(opts)
 }
 
+/// Tests only. Every production caller passes a live `stop` to
+/// [transfer_with_stop], so no path can drop a refresh FloodWait.
+#[cfg(test)]
 pub(crate) async fn transfer(
     source: &impl Source,
     peer: PeerRef,
@@ -326,11 +329,12 @@ pub(crate) async fn transfer(
     .await
 }
 
-/// [transfer], and set `stop` when it ends on a FloodWait that stops the
-/// account: one from the message refresh. The sweep must not leave the file
-/// pending and go on (9x-port-ledger row 16). A FloodWait from the download
-/// itself costs only the file, as 9.x records any failed download
-/// (telegram_backup.py:5604-5606).
+/// Transfer one attachment, and set `stop` when it ends on a FloodWait from
+/// the message refresh. The caller must then make no further request for
+/// this pass: the sweep stops the account, and gap fill ends the range, as a
+/// FloodWait on a history page does there (9x-port-ledger row 16). A
+/// FloodWait from the download itself costs only the file, as 9.x records
+/// any failed download (telegram_backup.py:5604-5606).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn transfer_with_stop(
     source: &impl Source,
@@ -431,10 +435,12 @@ pub(crate) async fn transfer_with_stop(
                     let fresh = match fresh {
                         Ok(fresh) => fresh,
                         Err(Error::RefreshFile) => break 'refresh None,
-                        // A FloodWait stops the account on every path, as
-                        // the retry pass and verification do (ta-cli
-                        // media.rs refresh_passes). Swallowing it here would
-                        // let the location wait start another download.
+                        // A FloodWait ends the transfer and sets `stop` on
+                        // every path. The sweep, the retry pass and
+                        // verification (ta-cli media.rs refresh_passes) then
+                        // stop the account; gap fill ends the range.
+                        // Swallowing it here would let the location wait
+                        // start another download.
                         Err(e @ Error::Flood { .. }) => {
                             *stop = true;
                             return Err(e);

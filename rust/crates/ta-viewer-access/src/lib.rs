@@ -77,8 +77,10 @@ struct Auth {
     // error never signs the user out, and used to throttle last_accessed writes.
     sessions: Mutex<HashMap<String, CachedSession>>,
     // Bumped, under the sessions lock, by every revocation of cached
-    // sessions and every session this process forgets. A lookup or login that started before a bump caches
-    // nothing, so a session ended while it ran never gets a live entry.
+    // sessions and every logout. A lookup or login that started before a
+    // bump caches nothing, so a session ended while it ran never gets a live
+    // entry. A denied lookup never bumps it: unknown cookies must not change
+    // what other viewers can cache.
     generation: AtomicU64,
 }
 
@@ -278,7 +280,7 @@ impl Auth {
             }
             Err(Failure::DB) => self.cached_session(key, now()),
             Err(err) => {
-                self.forget_session(key);
+                self.deny_session(key);
                 Err(err)
             }
         }
@@ -423,6 +425,15 @@ impl Auth {
                 Ok(entry.user.clone())
             }
             _ => Err(Failure::DB),
+        }
+    }
+
+    /// The database denied this session. Refuse a cached entry for it also
+    /// while the database is unreadable. An uncached key gets no entry, so
+    /// unknown cookies never take cache room from verified sessions.
+    fn deny_session(&self, key: &str) {
+        if let Some(entry) = self.sessions.lock().unwrap().get_mut(key) {
+            entry.revoked = true;
         }
     }
 

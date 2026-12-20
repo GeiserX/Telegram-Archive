@@ -159,6 +159,8 @@ struct Fake {
     refresh_error: Option<fn() -> RpcError>,
     /// The refresh answers with an empty message.
     refresh_empty: bool,
+    /// The first save fails with this error.
+    save_error: Option<fn() -> RpcError>,
     /// This many first saves fail with this media location error.
     location: Option<(&'static str, usize)>,
     policy: Option<RefreshPolicy>,
@@ -333,6 +335,11 @@ impl Source for Fake {
                 .await;
         }
         assert_eq!(file.expected_bytes, Some(3));
+        if let Some(error) = self.save_error
+            && attempt == 1
+        {
+            return Err(error());
+        }
         if let Some(bytes) = self.late {
             if attempt > 1 {
                 return Ok(FileOutcome::Exists);
@@ -1148,6 +1155,50 @@ async fn a_gap_transfer_reports_an_auth_failure_in_a_refresh() {
         assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
         assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
         assert!(!path.exists(), "{shown}");
+    }
+}
+
+// Gap fill gets a FloodWait from the refresh as Error::Interrupted, which
+// ends the range in ta-cli fill_range, as a FloodWait on a history page does
+// there (9x-port-ledger row 16). The control is a FloodWait from the
+// download itself: it costs only the file, so it comes back as Error::Client.
+#[tokio::test]
+async fn a_flood_wait_in_a_gap_refresh_ends_the_range() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let flood: fn() -> RpcError = || RpcError::Flood {
+        seconds: 120,
+        premium: false,
+    };
+    for in_refresh in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = if in_refresh {
+            Fake {
+                location: Some(("LOCATION_INVALID", 1)),
+                refresh_errors: Mutex::new(vec![flood()]),
+                policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+                ..Default::default()
+            }
+        } else {
+            Fake {
+                save_error: Some(flood),
+                ..Default::default()
+            }
+        };
+        let result = gap_transfer(&source, peer(), 4, &file, &config.media, &path).await;
+        let seen = (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap(),
+        );
+        if in_refresh {
+            assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+            assert_eq!(seen, (1, 1));
+        } else {
+            assert!(matches!(result, Err(Error::Client)), "{result:?}");
+            assert_eq!(seen, (1, 0));
+        }
+        assert!(!path.exists());
     }
 }
 

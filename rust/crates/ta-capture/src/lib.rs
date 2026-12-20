@@ -164,13 +164,19 @@ async fn gap_transfer(
     config: &ta_config::MediaConfig,
     path: &Path,
 ) -> Result<()> {
-    transport::transfer(source, peer, message, file, path, config, None)
+    let mut stop = false;
+    transport::transfer_with_stop(source, peer, message, file, path, config, None, &mut stop)
         .await
         .map_err(|err| match err {
             // As in the sweep: the session is rejected, so the fill ends.
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 Error::Unauthorized
             }
+            // A FloodWait from the message refresh ends the range, as a
+            // FloodWait on a gap-fill history page does: the range counts one
+            // error and no later message in it is requested. A FloodWait from
+            // the download itself costs only the file, as in the sweep.
+            ta_telegram::Error::Flood { .. } if stop => Error::Interrupted,
             _ => Error::Client,
         })
 }
