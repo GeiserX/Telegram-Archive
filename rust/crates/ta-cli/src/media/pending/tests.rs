@@ -687,6 +687,99 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
     }
 }
 
+// The first `failures` saves fail with a media location error.
+struct Located {
+    name: &'static str,
+    failures: usize,
+    saves: AtomicUsize,
+    lookups: AtomicUsize,
+}
+impl Source for Located {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+impl Transfer for Located {
+    async fn save(
+        &self,
+        _: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        if self.saves.fetch_add(1, Ordering::Relaxed) < self.failures {
+            return Err(Error::Rpc {
+                code: 400,
+                name: self.name.into(),
+                value: None,
+            });
+        }
+        std::fs::write(path, b"abc")?;
+        Ok(FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+fn located(name: &'static str, failures: usize) -> Located {
+    Located {
+        name,
+        failures,
+        saves: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    }
+}
+
+fn no_backoff() -> RefreshPolicy {
+    refresh_policy("BACKOFF_MIN_SECONDS", Some("0"))
+}
+
+// The retry pass reaches 9.x's download loop through `_process_media`
+// (telegram_backup.py:3052), so a media location error refreshes the
+// message, waits and tries the file again (:5039-5065).
+#[tokio::test]
+async fn a_media_location_error_in_the_retry_pass_refreshes_and_tries_again() {
+    for name in ["LOCATION_NOT_AVAILABLE", "LOCATION_INVALID"] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let refresh = no_backoff();
+        let p = refreshing(&db, &cfg, &refresh);
+        let source = located(name, 1);
+        let started = std::time::Instant::now();
+        let report = p.drain(&source, 1).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(500), "{name}");
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+            report.downloaded,
+            report.failed,
+        );
+        assert_eq!(seen, (2, 2, 1, 0), "{name}");
+    }
+}
+
+// A location error on every attempt fails the file and charges one
+// attempt, as 9.x raises it after MEDIA_REFRESH_MAX_ATTEMPTS
+// (telegram_backup.py:5043-5049, :3052-3100).
+#[tokio::test]
+async fn a_media_location_error_on_every_attempt_fails_the_file_once() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let refresh = no_backoff();
+    let p = refreshing(&db, &cfg, &refresh);
+    let source = located("LOCATION_INVALID", usize::MAX);
+    let report = p.drain(&source, 1).await.unwrap();
+    let seen = (
+        source.saves.load(Ordering::Relaxed),
+        source.lookups.load(Ordering::Relaxed),
+        report.downloaded,
+        report.failed,
+    );
+    assert_eq!(seen, (3, 3, 0, 1));
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!(work[0].attempts, 1);
+}
+
 // A refresh in the retry pass stops at MEDIA_REFRESH_TIMEOUT_SECONDS, as
 // 9.x's `_refresh_message_for_media` does (telegram_backup.py:4898-4902).
 // The file is then tried again with the reference it has (:4913-4915,
@@ -773,7 +866,7 @@ impl Transfer for Unrefreshed {
 // last failure records the file as not downloaded and spends an attempt.
 #[tokio::test]
 async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
-    let cases: [(&str, Refresh); 5] = [
+    let cases: [(&str, Refresh); 4] = [
         ("missing", Refresh::Missing),
         ("deleted", Refresh::Deleted),
         (
@@ -785,13 +878,6 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
             }),
         ),
         ("disconnected", Refresh::Fails(|| Error::Disconnected)),
-        (
-            "flood",
-            Refresh::Fails(|| Error::Flood {
-                seconds: 4000,
-                premium: false,
-            }),
-        ),
     ];
     for (name, refresh) in cases {
         let (dir, db) = fixture().await;
@@ -814,6 +900,33 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "{name}");
     }
+}
+
+// A FloodWait is an account-level stop on every other path (`stop`). A
+// refresh that meets one stops the pass too, before another save, and the
+// file keeps its attempts.
+#[tokio::test]
+async fn a_flood_during_a_refresh_stops_the_retry_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let source = Unrefreshed {
+        refresh: Refresh::Fails(|| Error::Flood {
+            seconds: 4000,
+            premium: false,
+        }),
+        saves: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    };
+    assert!(p.drain(&source, 1).await.is_err());
+    let seen = (
+        source.saves.load(Ordering::Relaxed),
+        source.lookups.load(Ordering::Relaxed),
+    );
+    assert_eq!(seen, (1, 2));
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!(work[0].attempts, 0);
 }
 
 // Any other refresh failure still ends the transfer at once.
@@ -935,6 +1048,105 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
     }
 }
 
+// A retained version of another attachment names the same short file, as a
+// complete file. The repair leaves its bytes alone and publishes the new
+// download beside it, also when Telegram's name for the file is still the
+// name of that shared file.
+#[tokio::test]
+async fn repair_keeps_a_short_file_that_another_attachment_records_as_complete() {
+    use std::fs;
+    use ta_media_db::{CheckOptions, check_media};
+
+    struct Movie(Vec<u8>, bool);
+    impl Source for Movie {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let mut m = document(41, self.0.len() as i64);
+            // With its file name, the live name is 41_old.mp4 again.
+            if self.1
+                && let Some(e::MessageMedia::Document(d)) = &mut m.media
+                && let Some(e::Document::Document(doc)) = &mut d.document
+            {
+                doc.attributes.push(
+                    t::DocumentAttributeFilename {
+                        file_name: "old.mp4".into(),
+                    }
+                    .into(),
+                );
+            }
+            Ok([(1, Some(m))].into())
+        }
+    }
+    impl Transfer for Movie {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            fs::write(path, &self.0)?;
+            Ok(FileOutcome::Saved {
+                bytes: self.0.len() as u64,
+            })
+        }
+    }
+
+    // A cut MP4: its first box is whole, and the moov box is missing.
+    let mut cut = vec![0; 128 * 1024];
+    cut[..4].copy_from_slice(&131072_u32.to_be_bytes());
+    cut[4..8].copy_from_slice(b"ftyp");
+    let mut full = cut.clone();
+    full.extend_from_slice(b"\0\0\0\x08moov");
+    for same_name in [false, true] {
+        let movie = Movie(full.clone(), same_name);
+        let (dir, db) = fixture().await;
+        let cfg = config(&dir);
+        let root = &cfg.media_path;
+        let old = root.join("7/41_old.mp4");
+        fs::create_dir_all(root.join("7")).unwrap();
+        fs::write(&old, &cut).unwrap();
+        sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
+        let hash = hex::encode(Sha256::digest(&cut));
+        execute!(
+            &db,
+            "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
+             file_size=$1,content_hash=$2",
+            cut.len() as i64,
+            &hash
+        )
+        .unwrap();
+        execute!(
+            &db,
+            "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
+             file_path,file_name,file_size,content_hash,downloaded,date,captured_at)
+             VALUES(1,7,1,'kept','document','99','7/41_old.mp4','41_old.mp4',$1,$2,1,
+             CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+            cut.len() as i64,
+            &hash
+        )
+        .unwrap();
+        let options = CheckOptions {
+            repair: true,
+            chat_id: None,
+        };
+        let checked = check_media(&db, root, options).await.unwrap();
+        assert_eq!((checked.truncated, checked.refetch), (1, 1));
+        let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+        assert_eq!(report.downloaded, 1, "same name: {same_name}");
+        assert_eq!(fs::read(&old).unwrap(), cut, "same name: {same_name}");
+        let (downloaded, path, name): (i32, String, String) = rows!(
+            &db,
+            fetch_one,
+            "SELECT downloaded,file_path,file_name FROM media WHERE id='v'"
+        )
+        .unwrap();
+        assert_eq!(downloaded, 1);
+        assert_ne!(path, "7/41_old.mp4");
+        assert_eq!(Path::new(&path).file_name().unwrap().to_str(), Some(&*name));
+        assert_eq!(name.starts_with("41_old."), same_name, "{name}");
+        assert_eq!(fs::read(root.join(&path)).unwrap(), movie.0);
+    }
+}
+
 #[tokio::test]
 async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
     let (dir, db) = fixture().await;
@@ -951,4 +1163,208 @@ async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
         .await
         .unwrap();
     assert_eq!((report.downloaded, report.failed), (0, 1));
+}
+
+/// The state #839 names: a backup kept message 7's file, then an edit
+/// replaced the attachment. The real archive writer moves the old row to
+/// media_versions and leaves the new current row pending, and its transfer
+/// fails, so the row waits for the next run while the cursor has moved on.
+/// The retry pass, run once per backup as 9.14.2 runs
+/// `_retry_pending_media_downloads` (telegram_backup.py:1954), must fetch
+/// that file and keep the old version and its bytes.
+struct Replaced {
+    transfer: Option<ta_backup::Result<Vec<u8>>>,
+    sent: bool,
+}
+
+fn sender() -> ta_backup::User {
+    ta_backup::User {
+        id: 44,
+        first_name: "Synthetic".into(),
+    }
+}
+
+fn start() -> NaiveDateTime {
+    DateTime::from_timestamp(1_700_000_000, 0)
+        .unwrap()
+        .naive_utc()
+}
+
+impl ta_backup::Client for Replaced {
+    fn history_observed_at(&self) -> NaiveDateTime {
+        start()
+    }
+    async fn dialogs(&mut self, archived: bool) -> ta_backup::Result<Vec<ta_backup::User>> {
+        Ok(if archived { vec![] } else { vec![sender()] })
+    }
+    async fn history(&mut self, _: i64, _: i64) -> ta_backup::Result<()> {
+        Ok(())
+    }
+    async fn next_message(&mut self) -> ta_backup::Result<Option<ta_backup::Message>> {
+        Ok((!std::mem::replace(&mut self.sent, true)).then(|| attachment(60, None)))
+    }
+    async fn download(
+        &mut self,
+        _: i64,
+        _: i64,
+        _: &ta_backup::Document,
+    ) -> ta_backup::Result<Vec<u8>> {
+        self.transfer
+            .take()
+            .unwrap_or(Err(ta_backup::Error::Client))
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> ta_backup::Result<Vec<i64>> {
+        Ok(vec![])
+    }
+    async fn folders(&mut self) -> ta_backup::Result<Vec<ta_backup::Folder>> {
+        Ok(vec![])
+    }
+}
+
+fn attachment(id: i64, edited: Option<NaiveDateTime>) -> ta_backup::Message {
+    ta_backup::Message {
+        id: 7,
+        date: start(),
+        sender: sender(),
+        text: String::new(),
+        reply_to: None,
+        edit_date: edited,
+        document: Some(ta_backup::Document {
+            id,
+            name: "attachment.bin".into(),
+            size: 3,
+            mime_type: "application/octet-stream".into(),
+        }),
+        reactions: None,
+    }
+}
+
+struct Live(t::Message);
+impl Source for Live {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+        assert_eq!((chat, ids), (44, &[7][..]));
+        Ok([(7, Some(self.0.clone()))].into())
+    }
+}
+impl Transfer for Live {
+    async fn save(
+        &self,
+        file: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        assert_eq!(file.expected_bytes, Some(3));
+        std::fs::write(path, b"new").unwrap();
+        Ok(FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+#[tokio::test]
+async fn the_retry_pass_downloads_a_row_an_edit_replacement_left_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let cfg = config(&dir);
+    let archive = ta_backup::Archive::open(db.clone(), cfg.media_path.clone(), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let account = archive.account_id();
+    let mut client = Replaced {
+        transfer: Some(Ok(b"old".to_vec())),
+        sent: false,
+    };
+    archive
+        .sweep(&mut client, start(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let edited = start() + chrono::TimeDelta::seconds(10);
+    archive
+        .listener()
+        .dispatch(
+            &mut client,
+            &sender(),
+            ta_backup::Update::Edit(attachment(61, Some(edited))),
+            start() + chrono::TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+    type Row = (String, String, i32, Option<String>);
+    let current = "SELECT id,telegram_file_id,downloaded,file_path FROM media
+        WHERE account_id=$1 AND chat_id=44 AND message_id=7";
+    let left: Row = rows!(&db, fetch_one, current, account).unwrap();
+    assert_eq!(left, ("44_7_document_v1".into(), "61".into(), 0, None));
+    let version = "SELECT media_id,telegram_file_id,downloaded,file_path FROM media_versions
+        WHERE account_id=$1 AND chat_id=44 AND message_id=7";
+    let old: Row = rows!(&db, fetch_one, version, account).unwrap();
+    assert_eq!((&old.0[..], &old.1[..], old.2), ("44_7_document", "60", 1));
+
+    let mut live = document(61, 3);
+    live.id = 7;
+    live.peer_id = PeerId::user(44).unwrap().into();
+    live.edit_date = Some(i32::try_from(edited.and_utc().timestamp()).unwrap());
+    let refresh = RefreshPolicy::from_lookup(|_| None);
+    let pass = Pass {
+        db: &db,
+        account,
+        cfg: &cfg,
+        skip: &cfg.accounts[0].filters.skip_media_chat_ids,
+        refresh: &refresh,
+    };
+    let report = pass.drain(&Live(live), 1).await.unwrap();
+    assert_eq!((report.downloaded, report.failed), (1, 0));
+    let done: Row = rows!(&db, fetch_one, current, account).unwrap();
+    assert_eq!(
+        (&done.0[..], &done.1[..], done.2),
+        ("44_7_document_v1", "61", 1)
+    );
+    let path = done.3.expect("a downloaded row names its file");
+    assert!(Path::new(&path).starts_with(&cfg.media_path), "{path}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    // The old version and its file are untouched.
+    let kept: Row = rows!(&db, fetch_one, version, account).unwrap();
+    assert_eq!(kept, old);
+    assert_eq!(std::fs::read(old.3.unwrap()).unwrap(), b"old");
+    // Nothing is left for the next run.
+    assert!(pass.queue(&mut Report::default()).await.unwrap().is_empty());
+}
+
+/// The backup's own step after the walk: with a dialog backed up it runs the
+/// retry pass, which downloads a row an earlier run left pending; with none,
+/// as 9.14.2 returns before `_retry_pending_media_downloads`
+/// (telegram_backup.py:1777), it asks Telegram for nothing.
+#[tokio::test]
+async fn the_backup_retries_pending_media_only_after_backing_up_a_dialog() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let skip = Ids::default();
+    let state = "SELECT downloaded,file_path FROM media WHERE account_id=1 AND id='v'";
+
+    let mut none = ta_capture::Report {
+        account_id: 1,
+        ..Default::default()
+    };
+    let src = Fake(document(41, 3), Action::Unexpected);
+    let ran = super::super::retry_pending(&db, &src, &cfg, 1, &mut none, &skip)
+        .await
+        .unwrap();
+    assert!(!ran);
+    assert_eq!(none.downloads, 0);
+    let left: (i32, Option<String>) = rows!(&db, fetch_one, state).unwrap();
+    assert_eq!(left, (0, None));
+
+    let mut one = ta_capture::Report {
+        account_id: 1,
+        dialogs: 1,
+        ..Default::default()
+    };
+    let src = Fake(document(41, 3), Action::Save);
+    let ran = super::super::retry_pending(&db, &src, &cfg, 1, &mut one, &skip)
+        .await
+        .unwrap();
+    assert!(ran);
+    assert_eq!(one.downloads, 1);
+    let (saved, path): (i32, Option<String>) = rows!(&db, fetch_one, state).unwrap();
+    assert_eq!(saved, 1);
+    assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
 }

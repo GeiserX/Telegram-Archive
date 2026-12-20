@@ -42,6 +42,24 @@ impl Migrated {
 
 /// [migrate], and report what it had to leave undone.
 pub async fn migrate_report(db: &Database) -> Result<Migrated> {
+    migrate_report_with_progress(db, None).await
+}
+
+/// Called every [PROGRESS_STEPS] SQLite virtual machine steps while a
+/// migration of a SQLite file runs.
+pub type Progress = Box<dyn FnMut() + Send>;
+
+/// SQLite virtual machine steps between two [Progress] calls.
+const PROGRESS_STEPS: i32 = 10_000;
+
+/// [migrate_report], and call `progress` while SQLite works on the file.
+/// SQLite calls it only while it executes, so a migration that waits on a
+/// lock or hangs stops calling it. PostgreSQL and in-memory archives never
+/// call it.
+pub async fn migrate_report_with_progress(
+    db: &Database,
+    progress: Option<Progress>,
+) -> Result<Migrated> {
     let skipped_indexes = match db {
         Database::Sqlite(pool) => {
             let mut conn = pool.acquire().await?;
@@ -75,6 +93,15 @@ pub async fn migrate_report(db: &Database) -> Result<Migrated> {
                 // foreign key enforcement, to the pool. That includes
                 // cancellation and a failed lock. The pool reopens files.
                 conn.close_on_drop();
+                // The handler goes with the connection, which is closed.
+                if let Some(mut progress) = progress {
+                    conn.lock_handle()
+                        .await?
+                        .set_progress_handler(PROGRESS_STEPS, move || {
+                            progress();
+                            true
+                        });
+                }
             }
             // Python never enforces foreign keys on SQLite, so its archives
             // can hold orphan rows that its migrations carry forward. Match
@@ -721,8 +748,19 @@ impl Session<'_> {
                     skipped.push(*name);
                     continue;
                 }
+                // On a large archive one index takes minutes, and the step
+                // prints nothing else. Say what runs, so nobody stops it as
+                // a hang. Stopping it is safe: the migration's transaction
+                // rolls back and the next start builds the index again.
+                ta_say::err!(
+                    "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
+                );
+                let started = std::time::Instant::now();
                 match sqlx::raw_sql(*sql).execute(&mut **c).await {
-                    Ok(_) => {}
+                    Ok(_) => ta_say::err!(
+                        "Built index {name} in {:.1} s.",
+                        started.elapsed().as_secs_f64()
+                    ),
                     Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
                     Err(error) => return Err(error.into()),
                 }

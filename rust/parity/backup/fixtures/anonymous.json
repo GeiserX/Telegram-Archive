@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "owner": 101,
+  "peer": 808,
+  "dialog": {"kind": "supergroup", "title": "Commons"},
+  "senders": [
+    {"id": 606, "first_name": "Member"}
+  ],
+  "history": [
+    {"id": 3, "date": "2025-07-02T09:00:00Z", "text": "Question", "sender": 606},
+    {"id": 5, "date": "2025-07-02T09:01:00Z", "text": "Answer", "anonymous": true, "post_author": "Moderator", "reply_to": 3},
+    {"id": 8, "date": "2025-07-02T09:02:00Z", "text": "Unsigned notice", "anonymous": true, "out": true},
+    {"id": 10, "date": "2025-07-02T09:03:00Z", "text": "Live notice", "anonymous": true, "post_author": "Moderator"}
+  ],
+  "steps": [
+    {"name": "anonymous-history", "now": "2025-07-02T09:02:30Z", "through": 8},
+    {"name": "anonymous-live", "now": "2025-07-02T09:04:00Z", "updates": [
+      {"kind": "new", "id": 10},
+      {"kind": "edit", "id": 5, "text": "Answer, revised", "edit_date": "2025-07-02T09:04:00Z"}
+    ]},
+    {"name": "anonymous-resume", "now": "2025-07-02T09:05:00Z", "through": 10}
+  ]
+}

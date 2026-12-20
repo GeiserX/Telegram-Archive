@@ -27,6 +27,13 @@ mod pending;
 mod tests;
 mod verify;
 
+/// A failed message refresh that keeps the old reference, as 9.x does
+/// (telegram_backup.py:4913-4918). A FloodWait is not one: it stops the
+/// account on every path, so the retry pass and verification stop too.
+fn refresh_passes(error: &ta_telegram::Error) -> bool {
+    !matches!(error, ta_telegram::Error::Flood { .. }) && ta_capture::refresh_failure_passes(error)
+}
+
 fn database_error(_: sqlx::Error) -> Failure {
     Failure::failed("Media database operation failed.")
 }
@@ -194,9 +201,7 @@ pub async fn sweep(
         ..Retry::from_env()
     });
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
-    if report.dialogs != 0 {
-        report.downloads +=
-            pending::run(&db, &reader, cfg, index, report.account_id, &skip).await?;
+    if retry_pending(&db, &reader, cfg, index, &mut report, &skip).await? {
         let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
             .await;
     }
@@ -217,6 +222,25 @@ pub async fn sweep(
         }
     }
     Ok(report)
+}
+
+/// Every backup retries the media rows still pending, once, after its walk,
+/// as 9.14.2 runs `_retry_pending_media_downloads` (telegram_backup.py:1954).
+/// 9.14.2 returns before it when no dialog passed the filter (:1777), so a
+/// sweep that backed up no dialog retries nothing. Returns whether it ran.
+async fn retry_pending(
+    db: &Database,
+    source: &impl pending::Transfer,
+    cfg: &ta_config::Config,
+    index: usize,
+    report: &mut ta_capture::Report,
+    skip: &Ids,
+) -> Result<bool, ta_capture::CaptureError> {
+    if report.dialogs == 0 {
+        return Ok(false);
+    }
+    report.downloads += pending::run(db, source, cfg, index, report.account_id, skip).await?;
+    Ok(true)
 }
 
 async fn owner(db: &Database, user: i64) -> Result<Option<i32>, sqlx::Error> {

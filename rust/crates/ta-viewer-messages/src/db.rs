@@ -38,6 +38,13 @@ impl Args {
             .collect::<Vec<_>>()
             .join(",")
     }
+    pub fn texts(&mut self, values: &[&str]) -> String {
+        values
+            .iter()
+            .map(|&value| self.text(value))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
     pub async fn rows(self, db: &Database, sql: impl Into<String>) -> Result<Vec<Value>> {
         let sql = AssertSqlSafe(sql.into());
         match db {

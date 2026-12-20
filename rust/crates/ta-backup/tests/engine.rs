@@ -3609,6 +3609,58 @@ async fn a_stored_photo_gets_its_still_in_the_viewers_cache() {
     assert_eq!(stills(dir.path()), [(format!("{name}.webp"), (320, 240))]);
 }
 
+// The stored path comes from the canonical media root. A media folder
+// below a symlinked folder must still get the still, below the real path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_media_folder_below_a_symlink_still_gets_the_still() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("media")).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let a = Archive::open(db, link.join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let bytes = jpeg(640, 480);
+    let mut client = Transport::new(vec![attached("photo.jpg", "image/jpeg", &bytes)]);
+    client.downloads.push_back(Ok(bytes));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stills(&real.join("media")).len(), 1);
+}
+
+// A chat folder may be a link: to another disk, or to another chat's
+// folder. The still keeps the chat's own cache key, which the viewer asks
+// for, whatever the link points at.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_chat_folder_keeps_the_chats_cache_key() {
+    for target in ["elsewhere/44", "media/55"] {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::create_dir_all(dir.path().join(target)).unwrap();
+        std::os::unix::fs::symlink(dir.path().join(target), media.join("44")).unwrap();
+        let a = Archive::open(db, media.clone(), 33, 1, "Synthetic")
+            .await
+            .unwrap();
+        let bytes = jpeg(640, 480);
+        let mut client = Transport::new(vec![attached("photo.jpg", "image/jpeg", &bytes)]);
+        client.downloads.push_back(Ok(bytes));
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stills(&media).len(), 1, "{target}");
+        assert!(!media.join(".thumbs/320/55").exists(), "{target}");
+    }
+}
+
 // Telegram's own thumbnail comes first for a video (telegram_backup.py:282).
 // Once a still is there, a later sweep neither asks again nor replaces it.
 #[tokio::test]

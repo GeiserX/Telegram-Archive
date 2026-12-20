@@ -3,6 +3,35 @@ use std::{ffi::OsString, fs, process::Command};
 use tempfile::tempdir;
 
 #[test]
+fn help_lists_config_viewer_and_migrate_status() {
+    let dir = tempdir().unwrap();
+    let help = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(dir.path())
+            .env_clear()
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(0), "{args:?}: {result:?}");
+        assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let root = help(&["--help"]);
+    for command in ["config", "viewer"] {
+        assert!(
+            root.lines()
+                .any(|line| line.split_whitespace().next() == Some(command)),
+            "missing {command} in top-level help:\n{root}"
+        );
+    }
+    let migrate = help(&["migrate", "--help"]);
+    assert!(migrate.contains("--status"), "{migrate}");
+    assert!(help(&["config", "--help"]).contains("usage: archive-tg config"));
+    assert!(help(&["viewer", "--help"]).contains("Usage: archive-tg viewer"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn container_diagnostics_do_not_prepare_storage_or_disclose_file_contents() {
     let dir = tempdir().unwrap();
     let root = dir.path();

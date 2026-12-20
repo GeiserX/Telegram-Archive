@@ -2951,3 +2951,79 @@ async fn a_live_download_into_a_chat_folder_on_another_filesystem() {
         );
     }
 }
+
+// #862, as the 9.15.1 listener: a group or channel message without from_id
+// comes from the chat itself (an anonymous admin), outgoing or not. It keeps
+// the admin's signature and takes the chat's title when the update names it.
+#[tokio::test]
+async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    // A synthetic basic group: flags, id, title, chatPhotoEmpty, participants, date, version.
+    let mut bytes = Vec::new();
+    bytes.extend(0i32.to_bytes());
+    bytes.extend(9i64.to_bytes());
+    bytes.extend("Test Group".to_owned().to_bytes());
+    bytes.extend(0x37c1_011c_u32.to_bytes());
+    for n in [3i32, 1, 1] {
+        bytes.extend(n.to_bytes());
+    }
+    let group = t::Chat::from_bytes(&bytes).unwrap();
+    // A synthetic megagroup: flags (megagroup), flags2, id, title, chatPhotoEmpty, date.
+    let mut bytes = Vec::new();
+    bytes.extend(256i32.to_bytes());
+    bytes.extend(0i32.to_bytes());
+    bytes.extend(12i64.to_bytes());
+    bytes.extend("Test Megagroup".to_owned().to_bytes());
+    bytes.extend(0x37c1_011c_u32.to_bytes());
+    bytes.extend(1i32.to_bytes());
+    let megagroup = t::Channel::from_bytes(&bytes).unwrap();
+    let mut anonymous = msg(-9, 2, "hello");
+    anonymous.post_author = Some("Admin Title".into());
+    let mut own = msg(-9, 3, "mine");
+    own.out = true;
+    let mut post = msg(-1_000_000_000_012, 4, "post");
+    post.out = true;
+    let mut envelope = batch(vec![new(anonymous), new(own), new(post)]);
+    envelope.2.push(group.into());
+    envelope.2.push(megagroup.into());
+    l.apply(&mut Offline, &envelope).await.unwrap();
+    // chat_id, id, sender_id, sender_name, raw_data
+    type Row = (i64, i64, Option<i64>, Option<String>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT chat_id,id,sender_id,sender_name,raw_data FROM messages ORDER BY id",
+    )
+    .fetch_all(&p)
+    .await
+    .unwrap();
+    let author = |raw: &Option<String>| {
+        raw.as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v["post_author"].as_str().map(str::to_owned))
+    };
+    let got: Vec<_> = rows
+        .iter()
+        .map(|(chat, id, sender, name, raw)| (*chat, *id, *sender, name.clone(), author(raw)))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                -9,
+                2,
+                Some(-9),
+                Some("Test Group".into()),
+                Some("Admin Title".into())
+            ),
+            (-9, 3, Some(-9), Some("Test Group".into()), None),
+            (
+                -1_000_000_000_012,
+                4,
+                Some(-1_000_000_000_012),
+                Some("Test Megagroup".into()),
+                None
+            ),
+        ]
+    );
+}

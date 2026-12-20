@@ -344,14 +344,19 @@ async fn html_export_reads_only_the_chats_own_legacy_folder() {
               VALUES (2,7,'user','private','User',0);
              INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned) VALUES
               (2,-7,10,'2025-02-01 12:00:00','own',0,0),(2,-7,11,'2025-02-01 12:00:00','foreign',0,0),
-              (2,-7,12,'2025-02-01 12:00:00','same name',0,0),(2,7,1,'2025-02-01 12:00:00','user',0,0);
-             INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,downloaded) VALUES
-              (2,-7,10,'own','document','own.bin','-7/own.bin',1),
-              (2,-7,11,'foreign','document','other.bin','-8/other.bin',1),
-              (2,-7,12,'same','document','same.bin','-7/same.bin',1),
-              (2,7,1,'user','document','same.bin','7/same.bin',1);
-             INSERT INTO media_versions(account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at) VALUES
-              (2,-7,10,'own','/old/media/7/own.bin',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+              (2,-7,12,'2025-02-01 12:00:00','climb',0,0),(2,-7,13,'2025-02-01 12:00:00','same',0,0),
+              (2,-7,14,'2025-02-01 12:00:00','size',0,0),(2,-7,15,'2025-02-01 12:00:00','hash',0,0),
+              (2,7,1,'2025-02-01 12:00:00','user',0,0),(2,7,2,'2025-02-01 12:00:00','user',0,0);
+             INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,file_size,content_hash,downloaded) VALUES
+              (2,-7,10,'own','document','own.bin','-7/512345678901_own.bin',3,NULL,1),
+              (2,-7,11,'foreign','document','other.bin','-8/other.bin',5,NULL,1),
+              (2,-7,12,'climb','document','user.bin','-7/../7/user.bin',NULL,NULL,1),
+              (2,-7,13,'same','document','same.bin','-7/512345678902_same.bin',11,NULL,1),
+              (2,-7,14,'size','document','size.bin','-7/512345678903_size.bin',99,NULL,1),
+              (2,-7,15,'hash','document','legacy.bin','-7/legacy.bin',NULL,
+               'c49fea7425fa7f8699897a97c159c6690267d9003bb78c53fafa8fc15c325d84',1),
+              (2,7,1,'user','document','user.bin','7/user.bin',NULL,NULL,1),
+              (2,7,2,'user_same','document','same.bin','7/512345678902_same.bin',11,NULL,1);",
         )
         .execute(pool)
         .await
@@ -360,9 +365,12 @@ async fn html_export_reads_only_the_chats_own_legacy_folder() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for (name, data) in [
-        ("media/7/own.bin", "own"),
+        ("media/7/512345678901_own.bin", "own"),
         ("media/8/other.bin", "other"),
-        ("media/7/same.bin", "user chat 7"),
+        ("media/7/user.bin", "user chat 7"),
+        ("media/7/512345678902_same.bin", "user chat 7"),
+        ("media/7/512345678903_size.bin", "own"),
+        ("media/7/legacy.bin", "legacy"),
     ] {
         fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
         fs::write(root.join(name), data).unwrap();
@@ -373,17 +381,25 @@ async fn html_export_reads_only_the_chats_own_legacy_folder() {
     let archive = root.join("archive.zip");
     fs::write(&archive, bytes(response).await).unwrap();
     let read = |entry: &str| zip_entry(&archive, entry);
-    // Chat -7 was once stored under `7/`; an earlier row of -7 names
-    // `7/own.bin`, so its own file is found there.
+    // Chat -7 was once stored under `7/`. Migration 013 points its rows at
+    // `-7/` and moved no file, so a file in `7/` that is bound to the row is
+    // found there: by a Telegram file id name and the recorded size, or by
+    // the recorded content hash.
     assert_eq!(read("files/10_1.bin").unwrap(), b"own");
+    assert_eq!(read("files/15_1.bin").unwrap(), b"legacy");
     // `8/` belongs to another chat and must never fill a missing `-8/` row.
     assert!(read("files/11_1.bin").is_none());
-    // `7/` is also user chat 7's folder: a same-named file only that chat
-    // names is not exported for -7.
+    // A path that climbs out of `-7/` never reaches user chat 7's file.
     assert!(read("files/12_1.bin").is_none());
+    // User chat 7 names a file of that name in `7/`, so it may be its own.
+    assert!(read("files/13_1.bin").is_none());
+    // A file of another size is not the row's file.
+    assert!(read("files/14_1.bin").is_none());
     let html = String::from_utf8(read("messages.html").unwrap()).unwrap();
     assert!(html.contains("Missing from the archive") && !html.contains("files/11_1"));
-    assert!(!html.contains("files/12_1"));
+    for entry in ["files/12_1", "files/13_1", "files/14_1"] {
+        assert!(!html.contains(entry), "{entry}");
+    }
     db.close().await;
 }
 

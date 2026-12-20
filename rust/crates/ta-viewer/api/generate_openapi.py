@@ -186,7 +186,7 @@ def apply_request_bodies(spec: dict) -> None:
 
 
 def apply_v10_viewer_contracts(spec: dict) -> None:
-    """Document the Rust v10 viewer additions alongside the 9.x routes."""
+    """Document the Rust v10 viewer additions (folder references, symmetric cursors) alongside the 9.x routes."""
     paths = spec.get("paths", {})
     chats = paths.get("/api/chats", {}).get("get", {})
     params = chats.setdefault("parameters", [])
@@ -246,6 +246,24 @@ def apply_v10_viewer_contracts(spec: dict) -> None:
                 },
             },
         }
+    messages = paths.get("/api/chats/{chat_ref}/messages", {}).get("get", {})
+    params = messages.setdefault("parameters", [])
+    if not any(p.get("name") == "after_date" for p in params):
+        index = next((i for i, p in enumerate(params) if p.get("name") == "after_id"), len(params))
+        params.insert(
+            index,
+            {
+                "name": "after_date",
+                "in": "query",
+                "required": False,
+                "description": "UTC date paired with after_id for a symmetric date-and-id cursor.",
+                "schema": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "After Date"},
+            },
+        )
+    messages["description"] = (
+        messages.get("description", "")
+        + "\n\nv10 clients should pair before_date with before_id and after_date with after_id. Jump windows use the same date-and-id ordering in both directions."
+    )
 
 
 def main() -> None:

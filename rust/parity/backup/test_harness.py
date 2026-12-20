@@ -36,6 +36,7 @@ def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
     # Freeze the required stories independently of the directory scan. Losing
     # the final step of a fixture must fail even if the remaining rows match.
     stories = {
+        "anonymous": ["anonymous-history", "anonymous-live", "anonymous-resume"],
         "accounts": ["first-owner", "second-owner", "second-only", "first-resumes", "second-resumes"],
         "channel": ["broadcast", "channel-updates"],
         "forum": ["thread-history", "live-reply", "thread-overlap"],
@@ -66,7 +67,7 @@ def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
             for pg in (False, True):
                 expected[story, step, pg, "reference", True] += 1
                 expected[story, step, pg, "candidate", False] += 1
-                if story in {"channel", "forum", "group"}:
+                if story in {"anonymous", "channel", "forum", "group"}:
                     expected[story, step, pg, "reference", True] += 1
                     expected[story, step, pg, "candidate", True] += 1
     assert calls == expected
@@ -401,6 +402,30 @@ def test_shared_dialog_controls(tmp_path, name, chat, kind, title, username, par
                 assert db.execute("SELECT chat_id, message_id, emoji, count FROM reactions").fetchall() == (
                     [(chat, 6, "👍", 3)] if index else []
                 )
+
+
+def test_anonymous_admin_is_archived_as_the_group(tmp_path):
+    """9.15.1 stores an anonymous admin's message with the group as its sender (#862)."""
+    fixture = harness.DEFAULT_FIXTURE.with_name("anonymous.json")
+    root = tmp_path.resolve() / "reference"
+    root.mkdir()
+    refs = {}
+    chat = -1000000000808
+    history = [
+        (3, 606, "Member", 0, None),
+        (5, chat, "Commons", 0, "Moderator"),
+        (8, chat, "Commons", 1, None),
+    ]
+    live = (10, chat, "Commons", 0, "Moderator")
+    for index, _ in enumerate(json.loads(fixture.read_bytes())["steps"]):
+        harness.run(harness.REFERENCE, fixture, index, root, refs)
+        with closing(sqlite3.connect(root / harness.DATABASE)) as db:
+            rows = db.execute(
+                "SELECT id, sender_id, sender_name, is_outgoing, json_extract(raw_data, '$.post_author') "
+                "FROM messages ORDER BY id"
+            ).fetchall()
+            assert db.execute("SELECT id FROM users").fetchall() == [(606,)]
+        assert rows == history + ([live] if index else [])
 
 
 def test_unstable_shared_dialog_stops_before_candidate(monkeypatch):

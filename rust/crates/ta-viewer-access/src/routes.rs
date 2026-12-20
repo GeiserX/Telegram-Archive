@@ -89,7 +89,10 @@ pub(super) fn session_key() -> Result<String, Failure> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub(super) async fn check(State(auth): State<Access>, req: Request) -> Json<Value> {
+pub(super) async fn check(
+    State(auth): State<Access>,
+    req: Request,
+) -> Result<Json<Value>, Failure> {
     let meta = RequestInfo::read(&req, &auth.cfg);
     let mut body = json!({"authenticated":false,"auth_required":true});
     match auth.resolve(&meta, false).await {
@@ -100,13 +103,14 @@ pub(super) async fn check(State(auth): State<Access>, req: Request) -> Json<Valu
                 body["proxy_auth"] = json!(true)
             }
         }
+        Err(Failure::DB) => return Err(Failure::DB),
         Err(Failure::SETUP) => body["setup_required"] = json!(true),
         Err(_) if meta.proxy.is_none() && auth.cfg.passwords() => {
             body["oidc_enabled"] = json!(auth.cfg.oidc.is_some())
         }
         Err(_) => {}
     }
-    Json(body)
+    Ok(Json(body))
 }
 
 impl Auth {
@@ -226,8 +230,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     }
     let key = session_key()?;
     let user = if let Some((hash, salt)) = verified {
-        store::issue(
-            db,
+        auth.issue(
             &key,
             Login::Viewer {
                 username,
@@ -240,7 +243,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
         if meta.viewer_only {
             return Err(Failure::INVALID);
         }
-        match store::issue(db, &key, Login::Master(username)).await {
+        match auth.issue(&key, Login::Master(username)).await {
             Ok(user) => user,
             Err(Failure::DB) => {
                 auth.remember_master(key.clone());
@@ -290,7 +293,7 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
         .await?;
     let key = session_key()?;
     let result = match matched {
-        Some(candidate) => store::issue(db, &key, Login::Share(candidate)).await,
+        Some(candidate) => auth.issue(&key, Login::Share(candidate)).await,
         None => Err(Failure::TOKEN),
     };
     match result {
@@ -326,7 +329,9 @@ pub(super) async fn logout(State(auth): State<Access>, req: Request) -> Result<R
             auth.temporary.lock().unwrap().remove(key);
             Some((auth.cfg.master.clone(), "master".into()))
         } else {
-            store::end_session(&auth.db, key).await?
+            let ended = store::end_session(&auth.db, key).await?;
+            auth.forget_session(key);
+            ended
         };
         if let Some((username, role)) = owner {
             store::audit(&auth.db, &meta, &username, &role, "logout", LOGOUT).await;
@@ -415,6 +420,7 @@ pub(super) async fn end_all(
         .await
         .map_err(|_| Failure::DB.into_response())?;
     {
+        auth.revoke_cached(|key, _| !(kept && Some(key) == retained));
         let mut temporary = auth.temporary.lock().unwrap();
         for key in memory {
             if temporary.remove(&key).is_some() {

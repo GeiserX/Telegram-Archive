@@ -266,7 +266,41 @@ async fn check_archive(db: &Database) {
 
 #[tokio::test]
 async fn sqlite_archive() {
-    check_archive(&sqlite().await).await;
+    let db = sqlite().await;
+    check_archive(&db).await;
+    check_composite_jump_cursor(&db).await;
+}
+
+async fn check_composite_jump_cursor(db: &Database) {
+    let sql = "INSERT INTO messages(account_id,chat_id,id,date,is_pinned,is_outgoing) VALUES
+        (1,7,20,'2024-03-10 05:00:00',0,0),
+        (1,7,21,'2024-03-10 03:00:00',0,0),
+        (1,7,22,'2024-03-10 04:00:00',0,0),
+        (1,7,23,'2024-03-10 06:00:00',0,0)";
+    match db {
+        Database::Sqlite(pool) => {
+            sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        }
+        Database::Postgres(pool) => {
+            sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        }
+    }
+    let viewer = app(db, false);
+    let older = read(
+        &viewer,
+        "?before_date=2024-03-10T05:00:00&before_id=21&limit=10",
+    )
+    .await;
+    assert_eq!(ids(&older), [20, 3, 2, 1, 22, 21]);
+    let newer = read(
+        &viewer,
+        "?after_date=2024-03-10T05:00:00&after_id=20&limit=10",
+    )
+    .await;
+    assert_eq!(ids(&newer), [4, 23]);
+    // A date alone pages forward in the same order.
+    let dated = read(&viewer, "?after_date=2024-03-10T05:00:00&limit=10").await;
+    assert_eq!(ids(&dated), [4, 23]);
 }
 
 #[tokio::test]
@@ -393,6 +427,7 @@ async fn postgres_archive() {
     db.migrate().await.unwrap();
     sqlx::raw_sql(DATA).execute(&pool).await.unwrap();
     check_archive(&db).await;
+    check_composite_jump_cursor(&db).await;
 }
 
 #[tokio::test]
@@ -1191,4 +1226,192 @@ fn router_with_root(db: &Database, root: &std::path::Path) -> Router {
         scope: ChatScope::from_columns([], None, Some(r#"["sample-room"]"#), false),
         no_download: false,
     }))
+}
+
+// #862, as 9.15.1: an anonymous admin posts as the group, so the group's own
+// avatar stands for that sender, under the same account rule as a user's.
+// Another chat as sender, or no sender, gets no URL.
+#[tokio::test]
+async fn a_group_sender_takes_the_groups_avatar_and_no_other_chat_does() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id,avatar_photo_id)
+         VALUES (1,-1000000000009,'sample-group','group','Test Group',0,5);
+         INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,is_pinned,is_outgoing,is_deleted)
+         VALUES (1,-1000000000009,1,-1000000000009,'Test Group','2024-03-10 05:00:00','hi',0,0,0),
+                (1,-1000000000009,2,-1000000000008,NULL,'2024-03-10 05:01:00','as a channel',0,0,0),
+                (1,-1000000000009,3,NULL,NULL,'2024-03-10 05:02:00','before the fix',0,0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("ta-group-sender-{}", std::process::id()));
+    let chats = root.join("avatars/chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    std::fs::write(chats.join("-1000000000008_6.jpg"), b"other channel").unwrap();
+    let viewer = ta_viewer_messages::router_with(
+        db.clone(),
+        ViewerSettings {
+            media_root: root.clone(),
+            ..settings()
+        },
+    )
+    .layer(Extension(Principal {
+        username: "viewer".into(),
+        role: "viewer".into(),
+        scope: ChatScope::from_columns([], None, Some(r#"["sample-group"]"#), false),
+        no_download: false,
+    }));
+    let urls = |page: Value| {
+        page.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_i64().unwrap(),
+                    row["sender_avatar_url"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let page = get(&viewer, "sample-group/messages", 200).await;
+    assert_eq!(
+        urls(page),
+        [(3, Value::Null), (2, Value::Null), (1, Value::Null)]
+    );
+    // Only the photo the account recorded for the group counts.
+    std::fs::write(chats.join("-1000000000009_4.jpg"), b"older").unwrap();
+    let page = get(&viewer, "sample-group/messages", 200).await;
+    assert_eq!(
+        urls(page),
+        [(3, Value::Null), (2, Value::Null), (1, Value::Null)]
+    );
+    std::fs::write(chats.join("-1000000000009_5.jpg"), b"group").unwrap();
+    let page = get(&viewer, "sample-group/messages", 200).await;
+    assert_eq!(
+        urls(page),
+        [
+            (3, Value::Null),
+            (2, Value::Null),
+            (1, json!("/media/avatar/sample-group/1"))
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn transcript_page_lookup_matches_legacy_or_query_on_every_branch() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    for id in [1, 2, 3, 4, 5, 6, 7, 9] {
+        filter_message(&db, id, None).await;
+    }
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash)
+         VALUES
+           (1,8,1,'8_1_voice','voice',1,'8/1.ogg','h-direct'),
+           (1,8,2,'8_2_voice','voice',1,'8/2.ogg','h-pending'),
+           (1,8,3,'8_3_voice','voice',1,'8/3.ogg','h-media'),
+           (1,8,4,'8_4_voice','voice',1,'8/4.ogg','h-ver'),
+           (1,8,5,'8_5_voice','voice',1,'8/5.ogg','h-legacy'),
+           (1,8,6,'8_6_voice','voice',1,'8/6.ogg','h-other'),
+           (1,8,7,'8_7_voice','voice',1,'8/7.ogg',NULL),
+           (1,8,9,'8_9_voice','voice',1,'8/9.ogg','h-media'),
+           (1,8,9,'8_9_direct','voice',1,'8/9d.ogg','h-direct'),
+           (1,8,9,'8_9_pending','voice',1,'8/9p.ogg','h-pending'),
+           (1,7,1,'8_5_audio_v3','voice',1,'7/5.ogg','h-legacy'),
+           (1,7,1,'7_6_voice','voice',1,'7/6.ogg','h-other');
+         INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,type,downloaded)
+         VALUES
+           (1,8,4,'8_4_old',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'voice',1),
+           (1,7,1,'8_5_audio_v4',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'audio',1),
+           (1,7,1,'7_6_old',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'voice',1);
+         INSERT INTO media_transcripts(id,account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES
+           (101,1,'8_1_voice','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'direct-old','h-direct'),
+           (102,1,'8_1_voice','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'direct-new','h-direct'),
+           (103,1,'8_9_direct','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'twin-blocked-by-done','h-direct'),
+           (104,1,'8_2_voice','queued',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL,'h-pending'),
+           (105,1,'8_9_pending','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'twin-blocked-by-queued','h-pending'),
+           (106,1,'8_9_voice','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'media-twin-old','h-media'),
+           (107,1,'8_9_voice','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'media-twin-new','h-media'),
+           (108,1,'8_9_voice','failed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL,'h-media'),
+           (109,1,'8_4_old','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'version-twin','h-ver'),
+           (110,1,'8_5_audio_v2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'legacy-orphan','h-legacy'),
+           (111,1,'7_5_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'wrong-chat-prefix','h-legacy'),
+           (112,1,'8_50_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'wrong-msg-prefix','h-legacy'),
+           (113,1,'805_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'wrong-delim-prefix','h-legacy'),
+           (114,1,'8_5_audio_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other-chat-media-owner','h-legacy'),
+           (115,1,'8_5_audio_v4','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other-chat-version-owner','h-legacy'),
+           (116,1,'7_6_voice','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other-chat-media','h-other'),
+           (117,1,'7_6_old','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other-chat-ver','h-other'),
+           (118,2,'8_6_voice','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other-account','h-other');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Run the legacy OR query directly as the oracle for messages 1..=7.
+    let oracle_rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT a.message_id, t.id FROM media a JOIN media_transcripts t ON t.account_id=a.account_id
+         AND (a.id=t.media_id OR (t.status='done' AND t.idempotency_key=a.content_hash
+             AND NOT EXISTS (SELECT 1 FROM media_transcripts d WHERE d.account_id=a.account_id AND d.media_id=a.id)
+             AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id
+                     AND o.chat_id=a.chat_id)
+                 OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
+                     AND v.media_id=t.media_id AND v.chat_id=a.chat_id)
+                 OR (t.media_id LIKE (a.chat_id || '!_' || a.message_id || '!_%') ESCAPE '!'
+                     AND NOT EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id)
+                     AND NOT EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
+                         AND v.media_id=t.media_id)))))
+         WHERE a.account_id=1 AND a.chat_id=8 AND a.message_id IN (1,2,3,4,5,6,7)
+         ORDER BY t.id DESC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut oracle: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
+    for (msg_id, tid) in oracle_rows {
+        oracle.entry(msg_id).or_default().push(tid);
+    }
+
+    let page = get(&app(&db, false), "empty/messages?limit=20", 200).await;
+    let mut actual: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
+    let mut by_msg: std::collections::BTreeMap<i64, Value> = std::collections::BTreeMap::new();
+    for row in page.as_array().unwrap() {
+        let msg_id = row["id"].as_i64().unwrap();
+        if (1..=7).contains(&msg_id) {
+            let tids: Vec<i64> = row["media"]["transcripts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_i64().unwrap())
+                .collect();
+            if !tids.is_empty() {
+                actual.insert(msg_id, tids);
+            }
+            by_msg.insert(msg_id, row.clone());
+        }
+    }
+
+    assert_eq!(
+        actual, oracle,
+        "two-step lookup must match legacy OR query exactly"
+    );
+    assert_eq!(actual.get(&1), Some(&vec![102, 101]));
+    assert_eq!(by_msg[&1]["media"]["transcript"]["id"], 102);
+    assert_eq!(actual.get(&2), Some(&vec![104]));
+    assert_eq!(by_msg[&2]["media"]["transcript"], Value::Null);
+    assert_eq!(actual.get(&3), Some(&vec![107, 106]));
+    assert_eq!(by_msg[&3]["media"]["transcript"]["id"], 107);
+    assert_eq!(actual.get(&4), Some(&vec![109]));
+    assert_eq!(actual.get(&5), Some(&vec![110]));
+    assert_eq!(actual.get(&6), None);
+    assert_eq!(actual.get(&7), None);
+    assert!(by_msg[&1]["media"].get("content_hash").is_none());
 }

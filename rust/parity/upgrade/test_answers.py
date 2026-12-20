@@ -644,3 +644,55 @@ def test_viewer_diff_findings_omit_response_values(tmp_path):
     serialized = json.dumps(findings)
     assert canary_native not in serialized
     assert canary_rust not in serialized
+
+
+def folders_answer(viewer, account, key="account_id"):
+    """/api/folders as 9.14.2 (no account) and as v10 (each folder names its account)."""
+    row = {"id": 3, "title": "Synthetic folder", "emoticon": None, "sort_order": 1, "chat_count": 2}
+    if viewer == "native":
+        row[key] = account
+    body = {"folders": [row]}
+    answer = ok(body)
+    answer["headers"]["content-length"] = [
+        str(len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()))
+    ]
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("key", "account", "differs"),
+    [
+        ("account_id", 1, False),  # F047: v10 names the folder's account, one /api/accounts lists
+        ("account_id", 2, True),  # an account the answer set does not list
+        ("account_id", True, True),  # a boolean is not an account id
+        ("ref", REF_C, False),  # #882: an opaque, account-qualified folder ref
+        ("ref", "short", True),  # not a ref
+        ("label", "x", True),  # a key v10 does not add
+    ],
+)
+def test_v10_folder_account_is_expected_only_for_a_listed_account(tmp_path, key, account, differs):
+    def plant(side, viewer, target, found):
+        found["/api/accounts"] = ok({"accounts": [{"id": 1, "label": "account 1"}]})
+        found["/api/folders"] = folders_answer(viewer, account, key)
+        return found
+
+    findings, _ = stage(tmp_path, Stub(plant))
+    urls = {item["url"] for item in findings if item["kind"] == "viewer-differs"}
+    assert urls == ({"/api/folders"} if differs else set()), findings
+    assert kinds(findings) <= {"viewer-differs"}
+
+
+def test_v10_folder_account_differing_between_copies_is_reported(tmp_path):
+    def plant(side, viewer, target, found):
+        found["/api/accounts"] = ok({"accounts": [{"id": 1, "label": "account 1"}]})
+        found["/api/folders"] = folders_answer(viewer, 1)
+        if side == "rust" and viewer == "native":
+            found["/api/accounts"]["body"]["accounts"].append({"id": 2, "label": "account 2"})
+            found["/api/folders"]["body"]["folders"][0]["account_id"] = 2
+        return found
+
+    findings, _ = stage(tmp_path, Stub(plant))
+    assert any(
+        item["kind"] == "viewer-copies-differ" and item["viewer"] == "native" and item["url"] == "/api/folders"
+        for item in findings
+    ), findings

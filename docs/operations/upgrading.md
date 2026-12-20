@@ -20,6 +20,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - API clients must accept [UTC timestamps and JSON booleans](../rust-rewrite/API-10.md). In particular, `edit_hide` is now `true`, `false` or `null`. Update clients that expect an integer before updating the server. For Archive TG on iOS, install 0.2.6 or later first.
 - The v10 viewer returns an opaque `ref` for every folder. Use `GET /api/chats?folder=<ref>` for folder tabs. Keep `folder_id` for older clients, and send `folder_account_id` only when a legacy numeric id needs disambiguation.
 - On first start, the backup adds a `ref` column to `chat_folders`, as a 9.x migration would. On PostgreSQL, only the role that owns the table can do that. This is the role that ran the 9.x migrations. If the backup connects with another role, it stops and names the table. Start it once with the owner role, or run `ALTER TABLE chat_folders OWNER TO <backup role>`. 9.x ignores the new column, so rollback still works.
+- For message windows, pair `before_date` with `before_id`, and `after_date` with `after_id`. v10 uses the same date-and-id ordering around a jump target, so imported messages whose ids and dates are out of order are not skipped.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
 - MTProxy works with standard secrets and the `dd` prefix. FakeTLS secrets and SOCKS5 credentials that need URL escaping do not work. SOCKS5 has no separate remote DNS setting.
@@ -39,6 +40,7 @@ A few results differ on unusual archives.
 - [Media retries](../configuration/media.md#within-a-run). 10.0 uses `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` as 9.x does, while it archives messages, in the retry pass at the end of the run and when `VERIFY_MEDIA` downloads a file again. A timeout or a short file is retried at once within those attempts.
 - [Database selection](../configuration/database.md#how-the-database-location-is-resolved). If `DATABASE_URL` is empty and `DB_TYPE` is unknown, the program warns and uses SQLite. Set `DB_TYPE=sqlite` or `DB_TYPE=postgresql` explicitly. Run `config show` in both services to see which setting selected the database.
 - [Viewer login](../viewer/access.md#the-viewer-starts-closed). Review non-default login settings and their sources with `viewer config show`. Password or proxy login disables anonymous access even when `ALLOW_ANONYMOUS_VIEWER=true`.
+- [Backup health check](troubleshooting.md#backup-container). The first start migrates before the scheduler runs and can take many minutes on a large SQLite archive. The container stays healthy while the migration makes progress and turns unhealthy if it stops. The stock compose file needs no change, and a 9.x health check that runs `python3 /app/scripts/healthcheck_backup.py` still runs `archive-tg check-health`. If your compose file replaces the backup health check with another test, switch it to `archive-tg check-health`. Otherwise it cannot see the migration, and `docker compose up --wait` or a tool that restarts unhealthy containers stops a long migration, which then starts again from the beginning.
 - [Viewer health check](troubleshooting.md#viewer-container). The default URL now follows the viewer's `VIEWER_PORT`. Keep an explicit `HEALTHCHECK_URL` to check a fixed address, such as `http://127.0.0.1:8000/api/health`.
 - [Notifications](../viewer/live-updates.md#notification-modes). `ENABLE_NOTIFICATIONS=true` still makes the viewer report notifications as enabled even with `PUSH_NOTIFICATIONS=off`. Remove the old switch and set `PUSH_NOTIFICATIONS` to `off`, `basic` or `full` to keep your preferred mode.
 - [Secrets in diagnostics](troubleshooting.md#secrets-in-diagnostics). `config show` can expose credentials in webhook templates, shell commands and transcription URLs. Remove them from any output you share.
@@ -65,7 +67,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 #### 1. Stop 9.x and verify a backup { #record-100 }
 
-**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 takes `.tg-archive.lock` in the session folder while it runs. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while 9.15.0 runs. After the import, 10.0 cannot detect a 9.15.0 that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
+**Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 and 9.15.1 take `.tg-archive.lock` in the session folder while they run. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while one of them runs. After the import, 10.0 cannot detect a 9.15.x that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
@@ -102,11 +104,13 @@ cd ../telegram-archive-10
 
 Keep the original stopped for the entire rehearsal. Use the same Compose file you will use for the real upgrade. Make private copies of the settings and secrets here. Check `COMPOSE_PROJECT_NAME`, absolute mounts, custom database paths and `SESSION_DIR`. Copy any external files separately. Keep every path and volume independent of the original. For SQLite, check that the database and its sidecars are in the copy.
 
-For bundled PostgreSQL, [enable the service and volume](../configuration/database.md#postgresql-with-the-stock-compose-file) without starting the applications. Clear any `DATABASE_URL` override. Set `DB_TYPE=postgresql`, `POSTGRES_DB=telegram_backup` and the database credentials in `.env`. Compose defaults to `postgres` for `POSTGRES_HOST`. Remove any override that points to the original server. The new project has its own `telegram-network` and empty `postgres_data` volume. Restore the verified dump there before migration. Adjust the role, database and dump path if needed.
+For bundled PostgreSQL, [enable the service and volume](../configuration/database.md#postgresql-with-the-stock-compose-file) without starting the applications. Clear any `DATABASE_URL` override. Set `DB_TYPE=postgresql`, `POSTGRES_DB=telegram_backup` and the database credentials in `.env`. Compose defaults to `postgres` for `POSTGRES_HOST`. Remove any override that points to the original server. The new project has its own `telegram-network` and empty `postgres_data` volume. Restore the verified dump there before migration. Adjust the role, database and dump path if needed. If the restore stops on a missing role, create it with `CREATE ROLE name NOLOGIN`. The failed restore has already created some tables, so recreate the empty rehearsal database before you run the restore again. You can also take the dump with `pg_dump --no-owner --no-privileges` and restore it into the empty database.
 
 ```bash
 docker compose up -d --wait postgres
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup < /path/to/backup/telegram_backup.sql
+# Only after a failed restore, in this rehearsal copy: recreate the empty database, then run the restore again.
+# docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d postgres -c 'DROP DATABASE telegram_backup' -c 'CREATE DATABASE telegram_backup'
 docker compose exec -T postgres psql -U telegram -d telegram_backup -c "SELECT current_database(), current_schema(), current_setting('search_path');"
 ```
 
@@ -145,15 +149,16 @@ docker compose run --rm --no-deps telegram-backup config check --for 9
 docker compose run --rm --no-deps telegram-viewer config check
 ```
 
-Fix every error. Review all warnings, including settings absent from 9.x. `config show --all` identifies the source of each setting. The viewer may have no database identity to compare until the backup has opened the archive. Run the viewer check again after migration and investigate any mismatch before starting it.
+Fix every error. Review all warnings, including settings absent from 9.x. `config show --all` identifies the source of each setting. The viewer may have no database identity to compare until the backup has opened the archive. Run the viewer check again after migration and investigate any mismatch before starting it. With PostgreSQL, this check cannot read the schema without connecting, so it never confirms a match. It still reports a mismatch when the host, port, database or revision differs. The viewer compares the schema when it starts.
 
 #### 4. Check the database { #check-the-copy }
 
-1. Check both services before migration. Compare `DB_PATH`, `DATABASE_URL` or the PostgreSQL server and database with the intended archive. For PostgreSQL, also check the schema and search path. A wrong path can create an empty database that passes health checks.
+1. Check both services before migration. Compare `DB_PATH`, `DATABASE_URL` or the PostgreSQL server and database with the intended archive. For PostgreSQL, also check the schema and search path with the `psql` query below. A wrong path can create an empty database that passes health checks.
 
     ```bash
     docker compose run --rm --no-deps telegram-backup config show --all
     docker compose run --rm --no-deps telegram-viewer config show --all
+    docker compose exec -T postgres psql -U telegram -d telegram_backup -c "SELECT current_database(), current_schema(), current_setting('search_path');"
     ```
 
 2. Run `docker compose run --rm telegram-backup migrate --status`. For a 9.14.2 archive it must print `044 (head)`. With exclusive access, run `docker compose run --rm telegram-backup migrate` twice. After each pass, compare `docker compose run --rm telegram-backup status --json` and `docker compose run --rm telegram-backup stats` with your record. Stop on an unknown revision, a migration error or an unexpected difference. Never edit the schema stamp to proceed.
@@ -184,7 +189,7 @@ Do not leave `VERIFY_MEDIA` on in `.env`. It checks every file on every run.
 
 Check that each Telegram identity maps to its existing archive account, even if labels or account positions changed. Stop on an unexpected account, lost grants, missing history or an unexplained change of sync position. Review unresolved items and download failures. Check the integrations you depend on, including login providers, live updates, transcription, notifications, webhooks and exports.
 
-Then start the backup and wait for its startup migration to finish before you start the viewer.
+Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. It prints `Building index` for each one. Do not stop it. If it is stopped anyway, the archive stays unchanged and the next start builds the indexes again. The container is healthy while the migration works, so `--wait` can return before the migration ends. If the log check below finds neither line yet, follow the log with `docker compose logs -f telegram-backup` until both appear.
 
 ```bash
 docker compose up -d --wait telegram-backup
@@ -208,7 +213,7 @@ Disable restarts and stop all jobs and viewers. Run `docker compose down` in the
 
 #### Revoke viewer logins
 
-Pin the restored viewer image to `9.14.2`, `v9.14.2`, `9.15.0` or `v9.15.0`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
+Pin the restored viewer image to `9.14.2`, `9.15.0` or `9.15.1`, with or without a leading `v`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
 
 ```sh
 mkdir -p ../ta-rollback
@@ -227,6 +232,8 @@ The script revokes viewer logins, checks the session table is empty and starts o
 For a native rollback, supply the restored viewer settings in the 9.14.2 Python environment and run `python - --revoke-all < ../ta-rollback/prepare_viewer_rollback.py` before launching the viewer.
 
 Check account access, history, search, media and sync positions. If you used the script, resume capture with `docker compose up -d telegram-backup`. Confirm the next backup for each account.
+
+To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). If 9.x changed viewer accounts, share links or push subscriptions, the first 10.0 viewer start clears every stored push subscription, including the ones 9.x added. Browsers subscribe again when the app is opened.
 
 ## The routine upgrade
 
@@ -250,7 +257,7 @@ Check account access, history, search, media and sync positions. If you used the
     docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
     ```
 
-    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log.
+    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. The container is healthy while a long migration works, so `--wait` can return before it ends. Until both lines appear, follow the log with `docker compose logs -f telegram-backup`.
 
     ```bash
     docker compose up -d telegram-viewer
@@ -323,6 +330,8 @@ Every release needs the routine upgrade, except 10.0.0, which has its own steps.
 | Release | What to do |
 |---------|------------|
 | 10.0.0 | Back up 9.x before upgrading in place. Check each account and review the settings. Follow [Upgrading to 10.0](#upgrading-to-100). |
+| 9.15.1 | Follow the routine upgrade. No database migration is needed. |
+| 9.15.0 | Follow the routine upgrade. No database migration is needed. A second process that uses the same session folder now stops at start, so a standalone listener can no longer run next to `schedule`. Stop the other process first. |
 | 9.14.2 | Follow the routine upgrade. No database migration is needed. |
 | 9.14.1 | Follow the routine upgrade. No database migration is needed. |
 | 9.14.0 | Follow the routine upgrade. No database migration is needed. Video thumbnails use one 320 px cache; the viewer makes 320 px copies of existing 400 px stills on demand and keeps the old files, and the old `/media/thumb/200` and `/400` URLs keep working. |

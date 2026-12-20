@@ -404,7 +404,9 @@ class RoleDifferences(Case):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
                 self.assertEqual(result.code, 1, f"{name}={value!r}: {result.text}")
                 shown = value if value == value.strip() else f'"{value}"'
-                self.assertIn(f"{name}={shown}: 9.x read this value as false; set true or false explicitly.", result.out)
+                self.assertIn(
+                    f"{name}={shown}: 9.x read this value as false; set true or false explicitly.", result.out
+                )
             for value in ("true", "TRUE", "false", "0", "no", ""):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
                 self.assertNotIn("9.x read this value as false", result.out, f"{name}={value!r}")
@@ -1112,11 +1114,15 @@ class DatabaseIdentity(Case):
         same = self.check(dict(base, POSTGRES_DB="archive_a"))
         self.assertEqual(same.code, 0, same.text)
         self.assertNotIn(MISMATCH, same.out)
-        self.assertNotIn(UNVERIFIED, same.out)
+        # Offline, the schema cannot be read, so the same database stays unverified.
+        self.assertIn(UNVERIFIED, same.out)
         other = self.check(dict(base, POSTGRES_DB="archive_b"))
         self.assertIn(MISMATCH, other.out)
         url = self.viewer_env(DATABASE_URL=f"postgresql://synthetic:{CANARY}@db.invalid:5432/archive_a")
-        self.assertNotIn(MISMATCH, self.check(url).out)
+        by_url = self.check(url)
+        self.assertEqual(by_url.code, 0, by_url.text)
+        self.assertNotIn(MISMATCH, by_url.out)
+        self.assertIn(UNVERIFIED, by_url.out)
         for result in (same, other):
             self.assertNotIn(CANARY, result.text)
 

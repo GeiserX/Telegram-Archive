@@ -14,6 +14,8 @@ from telegram_archive.db.models import Account, Base, Chat, CustomEmoji, Media, 
 
 from .postgres import url
 
+GROUP = -1000000000808
+
 
 def populate(db, root, legacy):
     stamp = datetime(2024, 1, 2, 12)
@@ -53,9 +55,45 @@ def populate(db, root, legacy):
                 source="sync",
             )
         )
+    # An anonymous admin posts as the group (#862): the group is the sender and
+    # gets the group's avatar. Another channel as sender, and a row stored with
+    # no sender before 9.15.1, get none.
+    db.add(
+        Chat(
+            account_id=1,
+            id=GROUP,
+            ref="sample-group",
+            type="group",
+            title="Commons",
+            avatar_photo_id=5,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+    )
+    for message_id, sender, name in [(1, GROUP, "Commons"), (2, GROUP - 1, None), (3, None, None)]:
+        db.add(
+            Message(
+                account_id=1,
+                chat_id=GROUP,
+                id=message_id,
+                date=stamp,
+                created_at=stamp,
+                sender_id=sender,
+                sender_name=name,
+                text=f"notice {message_id}",
+                raw_data='{"post_author": "Moderator"}' if message_id == 1 else None,
+            )
+        )
     db.flush()
     image = Image.new("RGB", (32, 24), "teal")
-    for name in ("7/picture.png", "avatars/users/7_1.jpg", "_emoji/8.webp", ".thumbs/320/7/picture.png.webp"):
+    for name in (
+        "7/picture.png",
+        "avatars/users/7_1.jpg",
+        f"avatars/chats/{GROUP}_5.jpg",
+        f"avatars/chats/{GROUP - 1}_6.jpg",
+        "_emoji/8.webp",
+        ".thumbs/320/7/picture.png.webp",
+    ):
         path = root / "media" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         image.save(path)
@@ -132,7 +170,7 @@ def build(root: Path, database_url):
             counts = conn.exec_driver_sql(
                 "SELECT (SELECT count(*) FROM chats), (SELECT count(*) FROM messages), (SELECT count(*) FROM media)"
             ).one()
-            expected = (0, 0, 0) if root.name == "empty" else (2, 3, 3)
+            expected = (0, 0, 0) if root.name == "empty" else (3, 6, 3)
             if counts != expected:
                 raise ValueError(f"invalid fixture {root.name}: expected {expected}, got {counts}")
     finally:

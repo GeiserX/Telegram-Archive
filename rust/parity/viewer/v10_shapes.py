@@ -389,18 +389,31 @@ def _load_openapi_generator():
 _OPENAPI_GENERATOR = _load_openapi_generator()
 OPENAPI_REQUEST_BODIES = _OPENAPI_GENERATOR.REQUEST_BODIES
 # The v10 viewer contracts the generator documents on top of the 9.x routes
-# (the opaque folder reference). Its size change depends on the 9.x document,
-# so the GET case measures it and the HEAD case reuses that measurement.
-OPENAPI_V10_CONTRACTS = _OPENAPI_GENERATOR.apply_v10_viewer_contracts
+# (folder references, symmetric cursors). Their size change depends on the
+# 9.x document, so the GET case measures it and the HEAD case reuses it.
 _openapi_contracts_delta = None
 
 
 def _json_size(data) -> int:
     return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 _OPENAPI_BODY_DELTA = sum(
     len(',"requestBody":' + json.dumps(body, ensure_ascii=False, separators=(",", ":")))
     for body in OPENAPI_REQUEST_BODIES.values()
 )
+
+
+def _apply_v10_contracts(spec: dict) -> int:
+    """Apply the generator's v10 route notes to a 9.x spec and return the byte growth.
+
+    The growth is kept for HEAD /openapi.json, which has no body to measure.
+    """
+    global _openapi_contracts_delta
+    before = _json_size(spec)
+    _OPENAPI_GENERATOR.apply_v10_viewer_contracts(spec)
+    _openapi_contracts_delta = _json_size(spec) - before
+    return _openapi_contracts_delta
 
 
 def _load_v10_docs_html() -> dict[str, bytes]:
@@ -414,9 +427,7 @@ def _load_v10_docs_html() -> dict[str, bytes]:
     pieces = rust.split("const REDOC: &str = concat!(", 1)[1].split("\n);", 1)[0]
     redoc = "".join(
         raw if raw is not None else cooked.encode().decode("unicode_escape")
-        for raw, cooked in (
-            match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S)
-        )
+        for raw, cooked in (match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S))
     ).encode()
     if b"<title>" not in redoc or not redoc.endswith(b"</html>\n    "):
         raise RuntimeError("cannot read the ReDoc page from ta-viewer/src/docs.rs")
@@ -450,11 +461,7 @@ def expected_response(method, path, original):
                 if isinstance(op, dict) and "requestBody" not in op:
                     op["requestBody"] = copy.deepcopy(req_body)
                     delta += len(',"requestBody":' + json.dumps(req_body, ensure_ascii=False, separators=(",", ":")))
-            global _openapi_contracts_delta
-            before = _json_size(updated)
-            OPENAPI_V10_CONTRACTS(updated)
-            _openapi_contracts_delta = _json_size(updated) - before
-            delta += _openapi_contracts_delta
+            delta += _apply_v10_contracts(updated)
             if updated != body:
                 result["body"] = updated
                 headers = original.get("headers", {})

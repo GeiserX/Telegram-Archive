@@ -359,6 +359,10 @@ impl<S: Source> Scan<'_, S> {
                 match prepared {
                     Ok(row) => batch.rows.push(row),
                     Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                    // A FloodWait from a media refresh ends the range like a
+                    // FloodWait on its history page: the uncommitted batch
+                    // is dropped and no later message here is requested.
+                    Err(Error::Interrupted) => return Err(Error::Interrupted),
                     Err(_) => {
                         *skipped += 1;
                         continue;

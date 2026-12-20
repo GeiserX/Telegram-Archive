@@ -1907,6 +1907,10 @@ async fn a_start_after_another_write_to_the_sign_in_tables_clears_push() {
         // A subscription and nothing else.
         "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_chat_refs)
          VALUES ('endpoint-2','k','a','token:team','[\"one\"]');",
+        // #793: after a rollback, 9.x stores a channel under a name 10.0 had
+        // renamed away. 10.0 purges only current names, so the start must.
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_chat_refs)
+         VALUES ('endpoint-3','k','a','token:before-rename','[\"one\"]');",
     ] {
         let (app, pool) = fixture().await;
         let db = Database::Sqlite(pool.clone());
@@ -2110,4 +2114,180 @@ async fn postgres_and_sqlite_digest_the_same_rows_alike() {
         );
     }
     postgres.close().await;
+}
+
+/// Wait until the backend `pid` waits on a lock. Fails after 5 s, so a test
+/// never goes on believing an interleaving ran when it did not.
+async fn waits_on_a_lock(pool: &sqlx::PgPool, pid: i32, what: &str) {
+    for _ in 0..500 {
+        let event: Option<String> =
+            sqlx::query_scalar("SELECT wait_event_type FROM pg_stat_activity WHERE pid=$1")
+                .bind(pid)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if event.as_deref() == Some("Lock") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} never waited on a lock");
+}
+
+fn sqlstate(error: &sqlx::Error) -> String {
+    error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+        .unwrap_or_default()
+}
+
+// The purge paths take row locks first and the name lock last: end_session
+// deletes the session row (and, for a share session, locks the link row
+// through share_link_name) before purge_channels. Subscribe takes the name
+// lock first and then only reads rows. This runs the interleaving where each
+// holds its first lock: the session end has its rows, subscribe holds the
+// name and has stored its channel, and the purge then waits for the name.
+// Subscribe never waits on a row, so it commits, the purge goes on and
+// removes the channel, and nothing deadlocks. The control makes subscribe
+// also lock the row the session end holds, as a later change might.
+// PostgreSQL must then abort one of the two with deadlock_detected (40P01),
+// which proves the test sees a lock cycle when there is one.
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_purge_holding_rows_and_subscribe_holding_the_name_do_not_deadlock() {
+    for control in [false, true] {
+        for (key, owner, principal, source) in [
+            ("viewer-sess", "reader", user("reader"), None::<i32>),
+            ("share-sess", "token:share", share("token:share"), Some(1)),
+        ] {
+            let case = format!("{owner}, control {control}");
+            let db = events_postgres().await;
+            let Database::Postgres(pool) = &db else {
+                unreachable!()
+            };
+            let stored = ta_scope::viewer_session_id(key);
+            sqlx::raw_sql(
+                "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id)
+                 VALUES(1,7,'one','private','Room',0);
+                 INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,is_active)
+                 VALUES('reader','x','x','[1]',1);
+                 INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_chat_refs)
+                 VALUES(1,'share','h','s','operator','[]','[\"one\"]');",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let now = ta_clock::now().timestamp_millis() as f64 / 1000.0;
+            sqlx::query(
+                "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+                 VALUES($1,$2,$3,$4,$5,$5)",
+            )
+            .bind(&stored)
+            .bind(owner)
+            .bind(&principal.role)
+            .bind(source)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+            let app = App::new(db.clone(), settings());
+            let mut headers = HeaderMap::new();
+            headers.insert("cookie", format!("viewer_auth={key}").parse().unwrap());
+            let identity = access::Identity::new(&app, principal, &headers);
+            let pid = "SELECT pg_backend_pid()";
+
+            // The session end, as end_session runs it, up to its purge.
+            let mut ender = pool.begin().await.unwrap();
+            let ender_pid: i32 = sqlx::query_scalar(pid)
+                .fetch_one(&mut *ender)
+                .await
+                .unwrap();
+            if let Some(id) = source {
+                let name = ta_db::share_link_name(&mut *ender, id.into())
+                    .await
+                    .unwrap();
+                assert_eq!(name.as_deref(), Some(owner), "{case}");
+            }
+            let ended: Option<String> =
+                sqlx::query_scalar("DELETE FROM viewer_sessions WHERE token=$1 RETURNING username")
+                    .bind(&stored)
+                    .fetch_optional(&mut *ender)
+                    .await
+                    .unwrap();
+            assert_eq!(ended.as_deref(), Some(owner), "{case}");
+
+            // Subscribe, in its order: the name first.
+            let mut subscriber = pool.begin().await.unwrap();
+            let subscriber_pid: i32 = sqlx::query_scalar(pid)
+                .fetch_one(&mut *subscriber)
+                .await
+                .unwrap();
+            ta_db::lock_name(&mut *subscriber, owner).await.unwrap();
+
+            if !control {
+                // The end is not committed, so the session still reads as live.
+                let access = identity
+                    .refresh_postgres(&app, &mut subscriber)
+                    .await
+                    .unwrap();
+                assert!(access.is_some(), "{case}: the session must still be live");
+                sqlx::query(
+                    "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username) VALUES($1,'k','a',$2)",
+                )
+                .bind(ENDPOINT)
+                .bind(owner)
+                .execute(&mut *subscriber)
+                .await
+                .unwrap();
+                let owner_name = owner.to_owned();
+                let purge = tokio::spawn(async move {
+                    ta_db::purge_channels(&mut *ender, &owner_name)
+                        .await
+                        .map(|()| ender)
+                });
+                waits_on_a_lock(pool, ender_pid, "the purge").await;
+                subscriber.commit().await.unwrap();
+                purge.await.unwrap().unwrap().commit().await.unwrap();
+                assert_eq!(
+                    channels_pg(pool).await,
+                    0,
+                    "{case}: the purge must remove the channel"
+                );
+            } else {
+                let lock = if source.is_some() {
+                    "SELECT id FROM viewer_tokens WHERE id=1 FOR UPDATE"
+                } else {
+                    "SELECT 1 FROM viewer_sessions WHERE token=$1 FOR UPDATE"
+                };
+                let token = stored.clone();
+                let row = tokio::spawn(async move {
+                    let result = sqlx::query(lock)
+                        .bind(token)
+                        .fetch_optional(&mut *subscriber)
+                        .await;
+                    subscriber.rollback().await.unwrap();
+                    result.map(|_| ())
+                });
+                waits_on_a_lock(pool, subscriber_pid, "the subscriber's row lock").await;
+                let purged = ta_db::purge_channels(&mut *ender, owner).await;
+                ender.rollback().await.unwrap();
+                let locked = row.await.unwrap();
+                let aborted: Vec<String> = [purged.err(), locked.err()]
+                    .iter()
+                    .flatten()
+                    .map(sqlstate)
+                    .collect();
+                assert_eq!(aborted, ["40P01"], "{case}: one side must hit the deadlock");
+            }
+            db.close().await;
+        }
+    }
+}
+
+async fn channels_pg(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }

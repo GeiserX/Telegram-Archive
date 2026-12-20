@@ -256,20 +256,20 @@ impl Message<'_> {
             Self::Regular(m) => (&m.from_id, m.out),
             Self::Service(m) => (&m.from_id, m.out),
         };
-        let sender = from.as_ref().map(marked).or({
-            if out {
-                Some(owner)
-            } else if !(-1_000_000_000_000..=0).contains(&chat) {
-                Some(chat)
-            } else {
-                None
-            }
-        });
+        // Without from_id, a group or channel message comes from the chat
+        // itself: a channel post, or an anonymous admin posting as the group
+        // (#862). As in 9.15.1, that holds for the account's own messages too.
+        let sender = Some(
+            from.as_ref()
+                .map_or(if out && chat > 0 { owner } else { chat }, marked),
+        );
         let mut input = json!({"id":self.id(),"chat_id":chat,"sender_id":sender,"sender":sender.map(|id|peers.identity(id)),
             "out":out,"date":self.date().format("%FT%T").to_string(),"reply_to":self.reply()});
         match self {
             Self::Regular(m) => {
                 input["message"] = json!(m.message);
+                // The signature of a channel post or an anonymous admin, as the sweep keeps it.
+                input["post_author"] = json!(m.post_author);
                 input["edit_date"] = json!(self.edit_date().map(|d| d.format("%FT%T").to_string()));
                 input["edit_hide"] = m.edit_hide.into();
                 input["entities"] = m.entities.iter().flatten().map(entity).collect();

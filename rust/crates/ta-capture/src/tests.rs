@@ -159,6 +159,10 @@ struct Fake {
     refresh_error: Option<fn() -> RpcError>,
     /// The refresh answers with an empty message.
     refresh_empty: bool,
+    /// The first save fails with this error.
+    save_error: Option<fn() -> RpcError>,
+    /// This many first saves fail with this media location error.
+    location: Option<(&'static str, usize)>,
     policy: Option<RefreshPolicy>,
     /// The followed lookup of this peer fails: with a flood when `flood` is
     /// set, otherwise with a lost connection.
@@ -331,6 +335,11 @@ impl Source for Fake {
                 .await;
         }
         assert_eq!(file.expected_bytes, Some(3));
+        if let Some(error) = self.save_error
+            && attempt == 1
+        {
+            return Err(error());
+        }
         if let Some(bytes) = self.late {
             if attempt > 1 {
                 return Ok(FileOutcome::Exists);
@@ -340,6 +349,15 @@ impl Source for Fake {
         }
         if attempt <= self.slow {
             std::future::pending::<()>().await;
+        }
+        if let Some((name, failures)) = self.location
+            && attempt <= failures
+        {
+            return Err(RpcError::Rpc {
+                code: 400,
+                name: name.into(),
+                value: None,
+            });
         }
         if (self.refresh.is_some() && attempt == 1) || attempt <= self.expired {
             return Err(RpcError::RefreshFile);
@@ -722,6 +740,121 @@ async fn a_refresh_that_finds_no_message_tries_the_file_again() {
     }
 }
 
+// 9.x refreshes the message after LOCATION_NOT_AVAILABLE or
+// LOCATION_INVALID, waits, and tries the file again (media_errors.py:27-41,
+// telegram_backup.py:5039-5065). Here the refresh finds no message, so the
+// current reference is tried again, as 9.x does.
+#[tokio::test]
+async fn a_media_location_error_refreshes_waits_and_tries_again() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for name in ["LOCATION_NOT_AVAILABLE", "LOCATION_INVALID"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            location: Some((name, 1)),
+            refresh_empty: true,
+            policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert!(matches!(result, Ok(())), "{name}: {result:?}");
+        // The jitter alone waits at least half a second.
+        assert!(started.elapsed() >= Duration::from_millis(500), "{name}");
+        let seen = (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap(),
+        );
+        assert_eq!(seen, (2, 1), "{name}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc", "{name}");
+    }
+}
+
+// A FloodWait from the refresh after a location error ends the transfer
+// with that FloodWait. It does not wait for the location and try the file
+// again, which could report the download as done after the account hit a
+// FloodWait.
+#[tokio::test]
+async fn a_flood_wait_in_a_location_refresh_ends_the_transfer() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for name in ["LOCATION_NOT_AVAILABLE", "LOCATION_INVALID"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            location: Some((name, 1)),
+            refresh_errors: Mutex::new(vec![RpcError::Flood {
+                seconds: 120,
+                premium: false,
+            }]),
+            policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+            ..Default::default()
+        };
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert!(
+            matches!(result, Err(RpcError::Flood { seconds: 120, .. })),
+            "{name}: {result:?}"
+        );
+        let seen = (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap(),
+        );
+        assert_eq!(seen, (1, 1), "{name}");
+        assert!(!path.exists(), "{name}");
+    }
+}
+
+// A location error on every attempt uses MEDIA_REFRESH_MAX_ATTEMPTS and
+// ends with that error, which leaves the row not downloaded, as 9.x
+// raises it on the last attempt (telegram_backup.py:5043-5049).
+#[tokio::test]
+async fn a_media_location_error_on_every_attempt_stops_after_the_attempts() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        location: Some(("LOCATION_NOT_AVAILABLE", usize::MAX)),
+        refresh_empty: true,
+        policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+        ..Default::default()
+    };
+    let result = transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+    assert!(
+        matches!(&result, Err(e) if e.is_media_location()),
+        "{result:?}"
+    );
+    let seen = (
+        *source.saves.lock().unwrap(),
+        *source.refreshes.lock().unwrap(),
+    );
+    assert_eq!(seen, (3, 2));
+    assert!(!path.exists());
+}
+
+// The pause is 9.x's: BACKOFF_MIN_SECONDS doubled per attempt, capped at
+// BACKOFF_MAX_SECONDS, plus 0.5 to 1.5 s (telegram_backup.py:197-204).
+#[test]
+fn a_media_location_wait_doubles_up_to_its_cap_plus_jitter() {
+    let policy = RefreshPolicy::from_lookup(|key| match key {
+        "BACKOFF_MIN_SECONDS" => Some(" 2 ".into()),
+        "BACKOFF_MAX_SECONDS" => Some("5".into()),
+        _ => None,
+    });
+    for (attempt, base) in [(0, 2.0), (1, 4.0), (2, 5.0), (60, 5.0)] {
+        let wait = policy.location_wait(attempt).as_secs_f64();
+        assert!(
+            (base + 0.5..=base + 1.5).contains(&wait),
+            "{attempt}: {wait}"
+        );
+    }
+    let defaults = RefreshPolicy::from_lookup(|_| None);
+    assert_eq!((defaults.backoff_min, defaults.backoff_max), (2.0, 300.0));
+}
+
 // A message that never comes back uses the attempts and no more.
 #[tokio::test]
 async fn a_refresh_that_never_finds_the_message_stops_after_the_attempts() {
@@ -785,12 +918,8 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     };
     // RPC, connection and I/O errors keep the old reference and use one
     // more attempt (telegram_backup.py:4913-4915, :5004-5018).
-    let caught: [fn() -> RpcError; 4] = [
+    let caught: [fn() -> RpcError; 3] = [
         rpc,
-        || RpcError::Flood {
-            seconds: 4000,
-            premium: false,
-        },
         || RpcError::Disconnected,
         || RpcError::File(std::io::ErrorKind::Other.into()),
     ];
@@ -815,7 +944,12 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     // InvalidBufferError or SecurityError, which the refresh lets through.
     // A refresh that finds no message (RefreshFile) is not here: it tries the
     // file again, see a_refresh_that_finds_no_message_tries_the_file_again.
-    let passed: [fn() -> RpcError; 6] = [
+    // A FloodWait ends the transfer too: it stops the account on every path.
+    let passed: [fn() -> RpcError; 7] = [
+        || RpcError::Flood {
+            seconds: 4000,
+            premium: false,
+        },
         || RpcError::Protocol,
         || RpcError::Unauthorized,
         || RpcError::CodeExpired,
@@ -1021,6 +1155,50 @@ async fn a_gap_transfer_reports_an_auth_failure_in_a_refresh() {
         assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
         assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
         assert!(!path.exists(), "{shown}");
+    }
+}
+
+// Gap fill gets a FloodWait from the refresh as Error::Interrupted, which
+// ends the range in ta-cli fill_range, as a FloodWait on a history page does
+// there (9x-port-ledger row 16). The control is a FloodWait from the
+// download itself: it costs only the file, so it comes back as Error::Client.
+#[tokio::test]
+async fn a_flood_wait_in_a_gap_refresh_ends_the_range() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let flood: fn() -> RpcError = || RpcError::Flood {
+        seconds: 120,
+        premium: false,
+    };
+    for in_refresh in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = if in_refresh {
+            Fake {
+                location: Some(("LOCATION_INVALID", 1)),
+                refresh_errors: Mutex::new(vec![flood()]),
+                policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+                ..Default::default()
+            }
+        } else {
+            Fake {
+                save_error: Some(flood),
+                ..Default::default()
+            }
+        };
+        let result = gap_transfer(&source, peer(), 4, &file, &config.media, &path).await;
+        let seen = (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap(),
+        );
+        if in_refresh {
+            assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+            assert_eq!(seen, (1, 1));
+        } else {
+            assert!(matches!(result, Err(Error::Client)), "{result:?}");
+            assert_eq!(seen, (1, 0));
+        }
+        assert!(!path.exists());
     }
 }
 
@@ -2002,6 +2180,82 @@ async fn a_stop_during_a_download_commits_nothing() {
     assert_eq!(stored, 0);
 }
 
+// A FloodWait from the refresh after a location error stops the account
+// (9x-port-ledger row 16). The sweep must not leave the file pending and go
+// on: the second attachment is never asked for, nothing commits and the
+// caller gets the FloodWait. The control has the same two files and a
+// refresh that only loses its connection: the first file stays pending and
+// the sweep stores the second one.
+#[tokio::test]
+async fn a_flood_wait_in_a_location_refresh_stops_the_sweep() {
+    for flood in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+        let rows = [(4, 12), (5, 13)].map(|(id, file)| {
+            let mut m = raw(id);
+            m.media = Some(media(file));
+            e::Message::from(m)
+        });
+        let (failures, refresh_errors) = if flood {
+            let flood = RpcError::Flood {
+                seconds: 120,
+                premium: false,
+            };
+            (1, vec![flood])
+        } else {
+            (3, vec![RpcError::Disconnected, RpcError::Disconnected])
+        };
+        let mut capture = client(
+            Fake {
+                script: Some(rows.to_vec()),
+                location: Some(("LOCATION_INVALID", failures)),
+                refresh_errors: Mutex::new(refresh_errors),
+                policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+                ..Default::default()
+            },
+            &db,
+            archive.account_id(),
+            &config,
+        );
+        let result = capture.run(&archive).await;
+        let calls = (
+            *capture.source.saves.lock().unwrap(),
+            *capture.source.refreshes.lock().unwrap(),
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let media: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT message_id, downloaded FROM media ORDER BY message_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        if flood {
+            assert!(
+                matches!(result, Err(CaptureError::Flood { seconds: 120 })),
+                "{result:?}"
+            );
+            assert_eq!(calls, (1, 1));
+            assert_eq!(stored, 0);
+            assert!(media.is_empty(), "{media:?}");
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(calls, (4, 2));
+            assert_eq!(stored, 2);
+            assert_eq!(media, [(4, 0), (5, 1)]);
+        }
+    }
+}
+
 // 9.x skips the pin sync when the request fails and writes nothing
 // (telegram_backup.py:4254-4271). Writing back the local pins instead could
 // undo an unpin the listener stored in the meantime.
@@ -2396,4 +2650,43 @@ fn only_videos_carry_telegrams_thumbnail() {
     let (_, file) = mapping::attachment(Some(&with(vec![])), &config.media).unwrap();
     assert_eq!(file.kind, "document");
     assert!(file.thumb.is_none());
+}
+
+// #862, as 9.15.1 `archived_sender`: a group or channel message without
+// from_id comes from the chat itself, an anonymous admin or a channel post,
+// outgoing or not, and takes the chat's title. A private chat keeps the peer
+// for an incoming message and the owner for an outgoing one.
+#[test]
+fn a_shared_chat_message_without_from_id_is_sent_by_the_chat() {
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let scoped = config.for_account(1).unwrap();
+    let basic = PeerId::chat(9).unwrap();
+    let user = PeerId::user(5).unwrap();
+    let cases = [
+        (e::Peer::from(peer().id), CHAT, false, CHAT),
+        (e::Peer::from(peer().id), CHAT, true, CHAT),
+        (e::Peer::from(basic), -9, false, -9),
+        (e::Peer::from(basic), -9, true, -9),
+        (e::Peer::from(user), 5, false, 5),
+        (e::Peer::from(user), 5, true, OWNER),
+    ];
+    let names = Names::from([
+        (CHAT, "Test Group".to_owned()),
+        (-9, "Basic Group".to_owned()),
+        (5, "Sample".to_owned()),
+        (OWNER, "Owner".to_owned()),
+    ]);
+    for (wire, chat, out, sender) in cases {
+        let mut m = raw(3);
+        m.peer_id = wire;
+        m.from_id = None;
+        m.out = out;
+        m.post_author = Some("Admin Title".into());
+        let (mapped, meta) = mapping::map_history(m.into(), &names, &scoped, OWNER, chat)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.message.sender.id, sender, "{chat} out={out}");
+        assert_eq!(mapped.message.sender.first_name, names[&sender]);
+        assert_eq!(meta.raw["post_author"], "Admin Title");
+    }
 }

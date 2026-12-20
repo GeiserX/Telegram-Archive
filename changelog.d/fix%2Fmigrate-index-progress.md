@@ -1,0 +1,1 @@
+- The first start after the upgrade to 10.0 now says when it builds the indexes the change feed needs, and how long each one took. On a large archive this can take several minutes, and before it printed nothing, so it looked like a hang. Stopping it is safe: the archive stays unchanged and the next start builds the indexes again.

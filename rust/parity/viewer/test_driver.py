@@ -148,7 +148,7 @@ class DriverTests(unittest.TestCase):
             self.assertNotIn("{", step.url)
         self.assertEqual(len({step.operation for step in cases if not step.extra}), 75)
         self.assertEqual(
-            len({step.url for step in cases if step.target == "/static/{path}" and step.status == 200}), 23
+            len({step.url for step in cases if step.target == "/static/{path}" and step.status == 200}), 24
         )
 
     def test_shared_errors_are_not_success(self):

@@ -114,6 +114,9 @@ const isAuthenticated = ref(true);
 const viewingPinnedWindow = ref(true);
 const loadNewerSentinel = ref({});
 let newestMessageId = 100;
+let newestMessageCursor = null;
+const messageCursor = () => null;
+const newestLoadedMessage = () => null;
 let newerLoadRequestSeq = 0;
 let chatVersion = 4;
 let refreshStarts = 0;
@@ -200,6 +203,9 @@ const isAuthenticated = ref(true);
 const viewingPinnedWindow = ref(true);
 const loadNewerSentinel = ref({});
 let newestMessageId = 200;
+let newestMessageCursor = null;
+const messageCursor = () => null;
+const newestLoadedMessage = () => null;
 let newerLoadRequestSeq = 0;
 let chatVersion = 5;
 let fetchCalls = 0;
@@ -274,6 +280,7 @@ const showDatePickerModal = ref(true);
 const calendarMonthView = ref(false);
 const calendarCursor = ref(null);
 let dateJumpRequestSeq = 0;
+const jumpDateById = new Map();
 let chatVersion = 8;
 let flatpickrInstance = null;
 let datePickerTrigger = null;
@@ -297,6 +304,8 @@ const fetch = (url, options) => {
     deferredFetches.push({ url, options, resolve });
     return promise;
 };
+// The reader changes no other view here: every date jump's ticket stays current.
+const startViewJump = () => ({ current: () => true, pick: (open) => open() });
 const loaderCalls = [];
 const loadMessagesAroundId = async (messageId, externalGuard) => {
     assert.equal(typeof externalGuard, 'function');
