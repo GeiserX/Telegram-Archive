@@ -645,6 +645,24 @@ mod publication {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_publication_does_not_need_hard_links() {
+    let parent = tempfile::tempdir().unwrap();
+    let src = parent.path().join("staged");
+    let dst = parent.path().join("vídeo");
+    std::fs::write(&src, b"first").unwrap();
+    rename_new(&Directory, &src, &dst).unwrap();
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+
+    std::fs::write(&src, b"later").unwrap();
+    let err = rename_new(&Directory, &src, &dst).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+    assert_eq!(std::fs::read(&src).unwrap(), b"later");
+}
+
 #[tokio::test]
 async fn publication_saves_once_and_preserves_the_winner() {
     for force_link in [false, true] {
