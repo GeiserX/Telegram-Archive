@@ -203,38 +203,75 @@ impl App {
         }
         Ok(root)
     }
-    /// Whether a media or media_versions row of `chat` names `relative`
-    /// under `root`. A failed read confirms nothing.
-    async fn owns(&self, chat: &Chat, root: &files::Root, relative: &Path) -> bool {
-        let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
+    /// Whether `file`, the real file at `fallback` in the old positive folder
+    /// `X`, is the file a row of `chat` names at the missing path `stored`.
+    /// The rows of the chat naming `stored` bind it by content hash, or by a
+    /// Telegram file id name and size (`ta_export::media::legacy_binding`).
+    /// A file bound only by name and size must also be named by no row of
+    /// another chat that writes to `X`, user chat `X` among them. A failed
+    /// read confirms nothing.
+    async fn confirms(
+        &self,
+        chat: &Chat,
+        root: &files::Root,
+        stored: &Path,
+        fallback: &Path,
+        file: &Path,
+    ) -> bool {
+        use ta_export::media::{
+            Binding, LEGACY_CLAIMS, LEGACY_ROWS, LegacyRow, Recorded, folder_chats, legacy_binding,
+            name_pattern,
+        };
+        let Some(name) = stored.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        let pattern = format!(
-            "%{}",
-            name.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        // The LIKE only narrows the chat's rows to this file name; each stored
-        // form (relative, absolute, Windows) is then matched exactly.
-        let paths: std::result::Result<Vec<String>, _> = with_pool!(self.db, |pool| {
-            sqlx::query_scalar(
-                "SELECT file_path FROM media
-                WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'
-                UNION ALL SELECT file_path FROM media_versions
-                WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'",
-            )
-            .bind(chat.account)
-            .bind(chat.id)
-            .bind(&pattern)
-            .fetch_all(pool)
-            .await
+        let pattern = name_pattern(name);
+        let rows: std::result::Result<Vec<LegacyRow>, _> = with_pool!(self.db, |pool| {
+            sqlx::query_as(LEGACY_ROWS)
+                .bind(chat.account)
+                .bind(chat.id)
+                .bind(&pattern)
+                .fetch_all(pool)
+                .await
         });
-        paths.is_ok_and(|paths| {
-            paths
-                .iter()
-                .any(|stored| files::relative(root, stored).as_deref() == Some(relative))
-        })
+        let Ok(rows) = rows else {
+            return false;
+        };
+        let rows: Vec<Recorded> = rows
+            .into_iter()
+            .filter(|(path, ..)| files::relative(root, path).as_deref() == Some(stored))
+            .map(|(_, size, hash)| Recorded { size, hash })
+            .collect();
+        let (name, path) = (name.to_owned(), file.to_owned());
+        let binding = tokio::task::spawn_blocking(move || legacy_binding(&name, &path, &rows))
+            .await
+            .ok()
+            .flatten();
+        match binding {
+            Some(Binding::Hash) => true,
+            Some(Binding::NameAndSize) => {
+                let Some([user, group, channel]) = fallback.to_str().and_then(folder_chats) else {
+                    return false;
+                };
+                let claims: std::result::Result<Vec<String>, _> = with_pool!(self.db, |pool| {
+                    sqlx::query_scalar(LEGACY_CLAIMS)
+                        .bind(chat.account)
+                        .bind(chat.id)
+                        .bind(user)
+                        .bind(group)
+                        .bind(channel)
+                        .bind(&pattern)
+                        .fetch_all(pool)
+                        .await
+                });
+                claims.is_ok_and(|claims| {
+                    !claims
+                        .iter()
+                        .any(|path| files::relative(root, path).as_deref() == Some(fallback))
+                })
+            }
+            None => false,
+        }
     }
     async fn row(&self, chat: &Chat, key: &str) -> Result<Media> {
         let (id, kind) = parse_key(key).ok_or_else(no_file)?;
@@ -287,9 +324,14 @@ async fn media(
         .unwrap_or(0);
     let root = app.download_root(&user)?;
     let row = app.row(&chat, &key).await?;
-    let path = files::resolve(&root, row.path.as_deref(), chat.id, async |path: &Path| {
-        app.owns(&chat, &root, path).await
-    })
+    let path = files::resolve(
+        &root,
+        row.path.as_deref(),
+        chat.id,
+        async |stored: &Path, fallback: &Path, file: &Path| {
+            app.confirms(&chat, &root, stored, fallback, file).await
+        },
+    )
     .await
     .ok_or_else(no_file)?;
     let mime = files::inline(&path);

@@ -660,16 +660,17 @@ impl Archive {
         if let (Download::Stored(file) | Download::Kept(file, _), Some(doc)) =
             (&download, &item.message.document)
         {
-            // Compare in one form, whatever form the path is stored in:
-            // the resolved root and the resolved chat folder. The file name
-            // stays, so a link into _shared keeps the chat's cache key.
-            let resolved = file.path.parent().and_then(|p| p.canonicalize().ok());
+            // Compare in one form, whatever form the root is stored in: the
+            // resolved root. The chat folder and the file name stay as
+            // stored, so a linked chat folder and a link into _shared keep
+            // the chat's cache key, which the viewer asks for.
+            let folder = file.path.parent().and_then(Path::file_name);
             if let (Ok(root), Some(folder), Some(name)) =
-                (self.media.canonicalize(), resolved, file.path.file_name())
+                (self.media.canonicalize(), folder, file.path.file_name())
             {
                 let telegram = client.video_thumb(chat, item.message.id, doc);
                 let cache = self.thumbnail_cache.as_deref();
-                let source = folder.join(name);
+                let source = root.join(folder).join(name);
                 ta_thumbnails::still::pregenerate(&root, cache, &source, telegram).await;
             }
         }

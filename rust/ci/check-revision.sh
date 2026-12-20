@@ -22,7 +22,7 @@ export PGDATABASE=stamps
 mkdir "$socket/archive"
 cd "$socket"
 query(){
-  env -i PATH=/bin:/usr/bin BACKUP_PATH="$socket/archive" TA_CONTAINER_MIGRATE=1 DATABASE_URL="postgresql://fixture@/stamps?host=$socket" "$cli" "$@"
+  env -i PATH=/bin:/usr/bin BACKUP_PATH="$socket/archive" TA_CONTAINER_MIGRATE=1 DATABASE_URL="postgresql://fixture@/${db:-stamps}?host=$socket" "$cli" "$@"
 }
 check(){
   result=$(query migrate --status)
@@ -39,13 +39,17 @@ check "044 (head)"
 test "$(psql -XAtc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 1
 test -z "$(find archive -mindepth 1 -print -quit)"
 pg_ctl -D "$socket/pg" -m fast -w stop
-printf '{"kind":"postgres","host":"%s","port":5432,"database":"stamps","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
+# One marker with a schema serves both checks, so the mismatch below proves
+# the check read this marker and the warning is not a missing one.
+printf '{"kind":"postgres","host":"%s","port":5432,"database":"stamps","schema":"public","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
+cp archive/.telegram-archive-database.json marker
 # Offline, the viewer cannot read the PostgreSQL schema, so a marker of this
 # database stays unverified: a warning, never a mismatch. --strict would fail.
 query viewer config check >out 2>&1
 grep -F 'could not be verified' out
 if grep -F 'locations or revisions differ' out; then exit 1; fi
-printf '{"kind":"postgres","host":"%s","port":5432,"database":"other","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
-if query viewer config check --strict >out 2>&1;then exit 1; fi
+# Only the configured database name changes: the same marker now mismatches.
+if db=other query viewer config check --strict >out 2>&1;then exit 1; fi
 grep -F 'locations or revisions differ' out
+cmp marker archive/.telegram-archive-database.json
 echo "offline comparison passed with database stopped"

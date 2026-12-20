@@ -224,11 +224,8 @@ pub(super) async fn callback(
     let Ok(key) = routes::session_key() else {
         return refuse("unavailable", &identity).await;
     };
-    let user = match store::issue(&auth.db, &key, login).await {
-        Ok((user, created_at)) => {
-            auth.remember_session(&key, &user, created_at);
-            user
-        }
+    let user = match auth.issue(&key, login).await {
+        Ok(user) => user,
         Err(Failure(403, "Account disabled")) => return refuse("disabled", &identity).await,
         Err(Failure::DENIED) => return refuse("refused", &identity).await,
         Err(_) => return refuse("unavailable", &identity).await,

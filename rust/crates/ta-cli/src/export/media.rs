@@ -7,9 +7,23 @@ use ta_command::Context;
 use ta_db::Database;
 use ta_export::{
     Value,
-    media::{ArchiveMedia, MediaSource, media_source_in, names_file},
+    media::{
+        ArchiveMedia, LEGACY_CLAIMS, LEGACY_ROWS, MediaSource, confirm_legacy, media_source_in,
+    },
 };
 use tokio::runtime::Handle;
+
+// Runs `$body` with the archive's pool, blocking this thread.
+macro_rules! blocking {
+    ($db:expr, |$pool:ident| $body:expr) => {
+        Handle::current().block_on(async {
+            match $db {
+                Database::Sqlite($pool) => $body,
+                Database::Postgres($pool) => $body,
+            }
+        })
+    };
+}
 
 type Generate = fn(&Path) -> Option<Vec<u8>>;
 
@@ -59,55 +73,49 @@ impl MediaSource for Files {
             self.canonical.as_deref()?,
             &self.root,
             chat_id,
-            |relative| self.owns(account_id, chat_id, relative),
+            |stored, fallback, file| self.confirms(account_id, chat_id, stored, fallback, file),
         )
     }
 
-    // Runs on the export's blocking worker. A failed read confirms nothing.
-    fn owns(&self, account_id: i64, chat_id: i64, relative: &str) -> bool {
+    // Runs on the export's blocking worker, with the viewer's rule.
+    fn confirms(
+        &self,
+        account_id: i64,
+        chat_id: i64,
+        stored: &str,
+        fallback: &str,
+        file: &Path,
+    ) -> bool {
         let Some(db) = &self.db else {
             return false;
         };
-        let Some(name) = relative.rsplit('/').next().filter(|n| !n.is_empty()) else {
-            return false;
-        };
-        let pattern = format!(
-            "%{}",
-            name.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        // The LIKE only narrows the chat's rows to this file name; each stored
-        // form (relative, absolute, Windows) is then matched exactly.
-        const SQL: &str = "SELECT file_path FROM media
-            WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'
-            UNION ALL SELECT file_path FROM media_versions
-            WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'";
-        let paths: sqlx::Result<Vec<String>> = Handle::current().block_on(async {
-            match db {
-                Database::Sqlite(pool) => {
-                    sqlx::query_scalar(SQL)
-                        .bind(account_id)
-                        .bind(chat_id)
-                        .bind(&pattern)
-                        .fetch_all(pool)
-                        .await
-                }
-                Database::Postgres(pool) => {
-                    sqlx::query_scalar(SQL)
-                        .bind(account_id)
-                        .bind(chat_id)
-                        .bind(&pattern)
-                        .fetch_all(pool)
-                        .await
-                }
-            }
-        });
-        paths.is_ok_and(|paths| {
-            paths
-                .iter()
-                .any(|stored| names_file(stored, &self.root, relative))
-        })
+        confirm_legacy(
+            &self.root,
+            stored,
+            fallback,
+            file,
+            |pattern| {
+                blocking!(db, |pool| sqlx::query_as(LEGACY_ROWS)
+                    .bind(account_id)
+                    .bind(chat_id)
+                    .bind(pattern)
+                    .fetch_all(pool)
+                    .await)
+                .ok()
+            },
+            |[user, group, channel], pattern| {
+                blocking!(db, |pool| sqlx::query_scalar(LEGACY_CLAIMS)
+                    .bind(account_id)
+                    .bind(chat_id)
+                    .bind(user)
+                    .bind(group)
+                    .bind(channel)
+                    .bind(pattern)
+                    .fetch_all(pool)
+                    .await)
+                .ok()
+            },
+        )
     }
 
     fn poster(
@@ -162,10 +170,18 @@ mod tests {
     // current folder `-3/`, as migration 013 left it.
     #[tokio::test(flavor = "multi_thread")]
     async fn legacy_fallback_needs_a_row_of_the_exported_chat() {
+        // Every name is 20 bytes long and is also the file's content.
+        let names = [
+            "111111111111_doc.bin",
+            "222222222222_doc.bin",
+            "333333333333_doc.bin",
+            "444444444444_doc.bin",
+            "555555555555_doc.bin",
+        ];
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("media");
         fs::create_dir_all(root.join("3")).unwrap();
-        for name in ["1_doc.bin", "2_doc.bin", "3_doc.bin"] {
+        for name in names {
             fs::write(root.join("3").join(name), name).unwrap();
         }
         let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -173,18 +189,25 @@ mod tests {
         let Database::Sqlite(pool) = &db else {
             unreachable!()
         };
+        // Migration 013 moved the rows of group -3 to `-3/` and left the files
+        // in `3/`, the folder of user chat 3 too. `2` is named only by group -3
+        // of account 2 (and by user chat 3), `4` by the group and by user chat
+        // 3, and `5` records another size.
         sqlx::raw_sql(
             "INSERT INTO accounts(id,label) VALUES(2,'second');
             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
              (1,-3,'group','group',0),(1,3,'user','private',0),(2,-3,'other','group',0);
             INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
              (1,-3,1,'2025-01-01',0,0),(1,3,1,'2025-01-01',0,0),(2,-3,1,'2025-01-01',0,0);
-            INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded) VALUES
-             (1,-3,1,'own','document','-3/1_doc.bin',1),
-             (1,3,1,'user','document','3/2_doc.bin',1),
-             (2,-3,1,'other','document','-3/2_doc.bin',1);
-            INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,downloaded,file_path)
-             VALUES (1,-3,1,'own','2025-01-01','2025-01-01',1,'-3/3_doc.bin');",
+            INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,file_size,downloaded) VALUES
+             (1,-3,1,'own','document','-3/111111111111_doc.bin',20,1),
+             (1,3,1,'user','document','3/222222222222_doc.bin',20,1),
+             (2,-3,1,'other','document','-3/222222222222_doc.bin',20,1),
+             (1,-3,1,'same','document','-3/444444444444_doc.bin',20,1),
+             (1,3,1,'user_same','document','3/444444444444_doc.bin',20,1),
+             (1,-3,1,'size','document','-3/555555555555_doc.bin',21,1);
+            INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,downloaded,file_path,file_size)
+             VALUES (1,-3,1,'own','2025-01-01','2025-01-01',1,'-3/333333333333_doc.bin',20);",
         )
         .execute(pool)
         .await
@@ -196,22 +219,24 @@ mod tests {
                 root: root.clone(),
                 db: None,
             };
-            let names = ["-3/1_doc.bin", "-3/2_doc.bin", "-3/3_doc.bin"];
-            let detached: Vec<_> = names.iter().map(|n| files.resolve(n, 1, -3)).collect();
+            let stored = names.map(|name| format!("-3/{name}"));
+            let detached: Vec<_> = stored.iter().map(|n| files.resolve(n, 1, -3)).collect();
             files.attach(db);
-            let attached: Vec<_> = names.iter().map(|n| files.resolve(n, 1, -3)).collect();
+            let attached: Vec<_> = stored.iter().map(|n| files.resolve(n, 1, -3)).collect();
             (detached, attached, root.canonicalize().unwrap())
         })
         .await
         .unwrap();
         let (detached, attached, root) = resolved;
-        assert_eq!(detached, [None, None, None]);
+        assert_eq!(detached, [None, None, None, None, None]);
         assert_eq!(
             attached,
             [
-                Some(root.join("3/1_doc.bin")),
+                Some(root.join("3/111111111111_doc.bin")),
                 None,
-                Some(root.join("3/3_doc.bin"))
+                Some(root.join("3/333333333333_doc.bin")),
+                None,
+                None
             ]
         );
     }

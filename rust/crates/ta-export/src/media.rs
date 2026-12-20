@@ -21,11 +21,19 @@ pub const POSTER_BUDGET: Duration = Duration::from_secs(60);
 pub trait MediaSource {
     /// The file a media row of chat `chat_id` in account `account_id` names.
     fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf>;
-    /// Whether a `media` or `media_versions` row of the chat names the file at
-    /// `relative` (forward slashes, under the media root). It decides whether
-    /// a missing file may fall back into the shared old folder `X`; a source
-    /// without the rows answers no.
-    fn owns(&self, _account_id: i64, _chat_id: i64, _relative: &str) -> bool {
+    /// Whether `file`, the real file at `fallback` in the shared old folder
+    /// `X`, is the file a row of the chat names at `stored` (both forward
+    /// slashes, under the media root). It decides whether a missing file may
+    /// fall back into `X`; see [`legacy_binding`]. A source without the rows
+    /// answers no.
+    fn confirms(
+        &self,
+        _account_id: i64,
+        _chat_id: i64,
+        _stored: &str,
+        _fallback: &str,
+        _file: &Path,
+    ) -> bool {
         false
     }
     fn poster(
@@ -40,8 +48,8 @@ pub trait MediaSource {
 pub struct LocalMedia<'a>(pub Option<&'a Path>);
 impl MediaSource for LocalMedia<'_> {
     fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf> {
-        media_source(stored, self.0?, chat_id, |relative| {
-            self.owns(account_id, chat_id, relative)
+        media_source(stored, self.0?, chat_id, |stored, fallback, file| {
+            self.confirms(account_id, chat_id, stored, fallback, file)
         })
     }
     fn poster(
@@ -320,7 +328,7 @@ impl<G: FnMut(&Path) -> Option<Vec<u8>>> MediaSource for ArchiveMedia<G> {
             self.canonical.as_deref()?,
             &self.root,
             chat_id,
-            |relative| self.owns(account_id, chat_id, relative),
+            |stored, fallback, file| self.confirms(account_id, chat_id, stored, fallback, file),
         )
     }
 
@@ -379,18 +387,20 @@ pub fn names_file(stored: &str, root: &Path, relative: &str) -> bool {
     relative_path(stored, root).as_deref() == Some(relative)
 }
 
-/// The file a row of chat `chat_id` names, inside `root`. `owns` confirms a
-/// fallback into the shared old folder: it is asked whether a row of the chat
-/// names the stored path itself; see [`MediaSource::owns`].
+/// The file a row of chat `chat_id` names, inside `root`. `confirm` decides a
+/// fallback into the shared old folder; see [`MediaSource::confirms`].
 pub fn media_source(
     stored: &str,
     root: &Path,
     chat_id: i64,
-    owns: impl FnOnce(&str) -> bool,
+    confirm: impl FnOnce(&str, &str, &Path) -> bool,
 ) -> Option<PathBuf> {
-    let relative = relative_path(stored, root)?;
-    let canonical = root.canonicalize().ok()?;
-    resolve_relative(&relative, &canonical, chat_id, |_| owns(&relative))
+    resolve_relative(
+        &relative_path(stored, root)?,
+        &root.canonicalize().ok()?,
+        chat_id,
+        confirm,
+    )
 }
 
 /// [`media_source`] with the root canonicalized once by the caller. The stored
@@ -400,41 +410,185 @@ pub fn media_source_in(
     canonical_root: &Path,
     configured_root: &Path,
     chat_id: i64,
-    owns: impl FnOnce(&str) -> bool,
+    confirm: impl FnOnce(&str, &str, &Path) -> bool,
 ) -> Option<PathBuf> {
-    let relative = relative_path(stored, configured_root)?;
-    resolve_relative(&relative, canonical_root, chat_id, |_| owns(&relative))
+    resolve_relative(
+        &relative_path(stored, configured_root)?,
+        canonical_root,
+        chat_id,
+        confirm,
+    )
 }
 
 // Archives started before v4.0.5 stored group `-X` and channel `-(10^12 + X)`
 // under the old positive folder `X`. Migration 013 rewrote their rows to the
 // current folder and moved no file, so a row naming `-X/<name>` may have its
-// file at `X/<name>`. That folder is also the folder of user chat `X`, so the
-// fallback takes only the row's own `<name>`, and only when `owns` confirms a
-// row of the exported chat naming `-X/<name>` (the callers ask it about the
-// stored path, not the fallback). The chat's current folder `-X` is its alone
-// and needs none.
+// file at `X/<name>`. That folder is also the folder of user chat `X`, whose
+// file can carry the same `<name>`. So the fallback takes only the row's own
+// `<name>`, and only when `confirm` binds the real file found there to the
+// row (it gets the stored path, the fallback path and the file). The chat's
+// current folder `-X` is its alone and needs no check.
 fn resolve_relative(
     relative: &str,
     root: &Path,
     chat_id: i64,
-    owns: impl FnOnce(&str) -> bool,
+    confirm: impl FnOnce(&str, &str, &Path) -> bool,
 ) -> Option<PathBuf> {
-    let mut candidate = root.join(relative);
-    let resolved = match candidate.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(_) => {
-            let (folder, file) = relative.split_once('/')?;
-            let other = legacy_folder(folder, chat_id)?;
-            let fallback = format!("{other}/{file}");
-            if !other.starts_with('-') && !owns(&fallback) {
-                return None;
-            }
-            candidate = root.join(fallback);
-            candidate.canonicalize().ok()?
+    let candidate = root.join(relative);
+    if let Ok(resolved) = candidate.canonicalize() {
+        return (readable_in(root, &candidate, &resolved) && resolved.is_file())
+            .then_some(resolved);
+    }
+    let (folder, file) = relative.split_once('/')?;
+    let other = legacy_folder(folder, chat_id)?;
+    let fallback = format!("{other}/{file}");
+    let candidate = root.join(&fallback);
+    let resolved = candidate.canonicalize().ok()?;
+    (readable_in(root, &candidate, &resolved)
+        && resolved.is_file()
+        && (other.starts_with('-') || confirm(relative, &fallback, &resolved)))
+    .then_some(resolved)
+}
+
+/// What a `media` or `media_versions` row records about its file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    pub size: Option<i64>,
+    pub hash: Option<String>,
+}
+
+/// How a file in the shared old folder `X` is bound to a row of group `-X` or
+/// channel `-(10^12 + X)` that names the same `<name>` in its current folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// The file's SHA-256 is the content hash the row records. It is the
+    /// row's file, whoever else names it.
+    Hash,
+    /// The row records no hash. The name starts with a Telegram file id (12
+    /// or more digits, as 9.x and the integrity check require) and the size
+    /// is the one the row records. It is the row's file only when no row of
+    /// another chat names it.
+    NameAndSize,
+}
+
+/// The binding of `file`, named `name`, to the strongest of `rows`, the rows
+/// of the chat that name the missing current path. `None` when none binds,
+/// and then the file is not served: user chat `X` can hold another file of
+/// that name.
+pub fn legacy_binding(name: &str, file: &Path, rows: &[Recorded]) -> Option<Binding> {
+    let len = fs::metadata(file).ok().filter(|m| m.is_file())?.len();
+    let mut digest: Option<Option<String>> = None;
+    let mut binding = None;
+    for row in rows {
+        let size = row.size.and_then(|n| u64::try_from(n).ok());
+        // An empty file is damage unless the row records an empty attachment.
+        if len == 0 && size != Some(0) {
+            continue;
         }
+        if let Some(hash) = row.hash.as_deref().filter(|h| !h.is_empty()) {
+            let digest = digest.get_or_insert_with(|| sha256_file(file).ok());
+            if digest
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(hash))
+            {
+                return Some(Binding::Hash);
+            }
+        } else if size.is_some_and(|n| n > 0 && n == len)
+            && name.bytes().take_while(u8::is_ascii_digit).count() >= 12
+        {
+            binding = Some(Binding::NameAndSize);
+        }
+    }
+    binding
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        let read = io::Read::read(&mut file, &mut chunk)?;
+        if read == 0 {
+            return Ok(hex::encode(digest.finalize()));
+        }
+        digest.update(&chunk[..read]);
+    }
+}
+
+/// The `LIKE` pattern (with `ESCAPE '\'`) that narrows rows to paths ending
+/// in `name`. Each stored form is then matched exactly.
+pub fn name_pattern(name: &str) -> String {
+    format!(
+        "%{}",
+        name.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
+/// A row [`LEGACY_ROWS`] reads: its stored path, size and content hash.
+pub type LegacyRow = (String, Option<i64>, Option<String>);
+
+/// The size and hash of each row of chat `$2` in account `$1` whose path ends
+/// in the pattern `$3`.
+pub const LEGACY_ROWS: &str = "SELECT file_path,file_size,content_hash FROM media
+    WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'
+    UNION ALL SELECT file_path,file_size,content_hash FROM media_versions
+    WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'";
+
+/// The paths of the rows of chats `$3`, `$4`, `$5` (any account, except chat
+/// `$2` of account `$1`) that end in the pattern `$6`.
+pub const LEGACY_CLAIMS: &str = "SELECT file_path FROM media
+    WHERE chat_id IN ($3,$4,$5) AND NOT (account_id=$1 AND chat_id=$2)
+    AND file_path LIKE $6 ESCAPE '\\'
+    UNION ALL SELECT file_path FROM media_versions
+    WHERE chat_id IN ($3,$4,$5) AND NOT (account_id=$1 AND chat_id=$2)
+    AND file_path LIKE $6 ESCAPE '\\'";
+
+/// [`MediaSource::confirms`] for a source that reads the archive's rows in
+/// blocking code, with stored paths matched under `root`. `rows` runs
+/// [`LEGACY_ROWS`] for the chat with the given pattern, and `claims` runs
+/// [`LEGACY_CLAIMS`] with the given chats and pattern. A failed read (`None`)
+/// confirms nothing. The viewer runs the same steps in `ta-viewer-media`.
+pub fn confirm_legacy(
+    root: &Path,
+    stored: &str,
+    fallback: &str,
+    file: &Path,
+    rows: impl FnOnce(&str) -> Option<Vec<LegacyRow>>,
+    claims: impl FnOnce([i64; 3], &str) -> Option<Vec<String>>,
+) -> bool {
+    let Some(name) = stored.rsplit('/').next().filter(|n| !n.is_empty()) else {
+        return false;
     };
-    (readable_in(root, &candidate, &resolved) && resolved.is_file()).then_some(resolved)
+    let pattern = name_pattern(name);
+    let Some(rows) = rows(&pattern) else {
+        return false;
+    };
+    let rows: Vec<Recorded> = rows
+        .into_iter()
+        .filter(|(path, ..)| names_file(path, root, stored))
+        .map(|(_, size, hash)| Recorded { size, hash })
+        .collect();
+    match legacy_binding(name, file, &rows) {
+        Some(Binding::Hash) => true,
+        Some(Binding::NameAndSize) => folder_chats(fallback)
+            .and_then(|chats| claims(chats, &pattern))
+            .is_some_and(|claims| !claims.iter().any(|path| names_file(path, root, fallback))),
+        None => false,
+    }
+}
+
+/// The chats that write or once wrote to the old folder of `fallback`
+/// (`X/<name>`): user chat `X`, group `-X` and channel `-(10^12 + X)`. They
+/// are the only chats whose rows name files in `X`.
+pub fn folder_chats(fallback: &str) -> Option<[i64; 3]> {
+    let folder = fallback.split(['/', '\\']).next()?;
+    let id = folder
+        .parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0 && folder.bytes().all(|b| b.is_ascii_digit()))?;
+    Some([id, -id, -(1_000_000_000_000_i64.checked_add(id)?)])
 }
 
 /// Whether `resolved`, the real path of `candidate` below the real media
@@ -902,6 +1056,85 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_legacy_copy_binds_by_hash_or_by_file_id_name_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        fs::write(&file, "bytes").unwrap();
+        let hash = hex::encode(Sha256::digest("bytes"));
+        let row = |size: Option<i64>, hash: Option<&str>| Recorded {
+            size,
+            hash: hash.map(str::to_owned),
+        };
+        let id = "5432109876543_photo.jpg";
+        // The hash decides alone: any name, any recorded size, in any case.
+        for rows in [
+            vec![row(None, Some(&hash))],
+            vec![row(Some(99), Some(&hash.to_uppercase()))],
+            vec![row(Some(5), Some("00")), row(None, Some(&hash))],
+        ] {
+            assert_eq!(legacy_binding("x", &file, &rows), Some(Binding::Hash));
+        }
+        // Without a hash the name must carry a Telegram file id, and the size
+        // must be recorded and match.
+        assert_eq!(
+            legacy_binding(id, &file, &[row(Some(5), None)]),
+            Some(Binding::NameAndSize)
+        );
+        for (name, rows) in [
+            (id, vec![row(Some(5), Some("00"))]),
+            (id, vec![row(Some(4), None)]),
+            (id, vec![row(None, None)]),
+            (id, vec![row(Some(0), None)]),
+            (id, vec![]),
+            ("543210987654", vec![row(Some(4), None)]),
+            ("12345678901_photo.jpg", vec![row(Some(5), None)]),
+            ("100_20200102_030405.jpg", vec![row(Some(5), None)]),
+            ("None.jpg", vec![row(Some(5), None)]),
+        ] {
+            assert_eq!(legacy_binding(name, &file, &rows), None, "{name} {rows:?}");
+        }
+        // A hash row that matches wins over a name and size row.
+        assert_eq!(
+            legacy_binding(id, &file, &[row(Some(5), None), row(None, Some(&hash))]),
+            Some(Binding::Hash)
+        );
+        // An empty file binds only to a row that records an empty attachment.
+        let empty = dir.path().join("empty");
+        fs::write(&empty, "").unwrap();
+        let none = hex::encode(Sha256::digest(""));
+        assert_eq!(legacy_binding(id, &empty, &[row(None, Some(&none))]), None);
+        assert_eq!(
+            legacy_binding(id, &empty, &[row(Some(0), Some(&none))]),
+            Some(Binding::Hash)
+        );
+        assert_eq!(
+            legacy_binding(id, &dir.path().join("gone"), &[row(None, Some(&hash))]),
+            None
+        );
+        assert_eq!(
+            legacy_binding(id, dir.path(), &[row(None, Some(&hash))]),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_three_chats_of_an_old_folder_claim_its_files() {
+        assert_eq!(folder_chats("7/a.jpg"), Some([7, -7, -1_000_000_000_007]));
+        assert_eq!(folder_chats(r"7\a.jpg"), Some([7, -7, -1_000_000_000_007]));
+        for bad in [
+            "-7/a.jpg",
+            "+7/a.jpg",
+            "0/a.jpg",
+            "x/a.jpg",
+            "/7/a.jpg",
+            "99999999999999999999/a",
+        ] {
+            assert_eq!(folder_chats(bad), None, "{bad}");
+        }
+        assert_eq!(folder_chats(&format!("{}/a", i64::MAX)), None);
+    }
+
+    #[test]
     fn exhausted_budget_still_requests_cached_posters() {
         struct Cached(PathBuf);
         impl MediaSource for Cached {
@@ -1143,7 +1376,7 @@ mod tests {
             assert_eq!(fs::read(path).unwrap(), b"one");
         }
         assert_eq!(
-            fs::read(media_source("-7/a.jpg", &root, -7, |_| false).unwrap()).unwrap(),
+            fs::read(media_source("-7/a.jpg", &root, -7, |_, _, _| false).unwrap()).unwrap(),
             b"two"
         );
     }

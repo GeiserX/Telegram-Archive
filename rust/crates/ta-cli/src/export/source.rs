@@ -394,14 +394,24 @@ impl Snapshot {
         if owners.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args = Vec::new();
-        let mut pairs = Vec::new();
-        for (account, media) in owners.keys() {
-            args.extend([Param::Number(*account), Param::Text(media.clone())]);
-            pairs.push(format!("(${},${})", args.len() - 1, args.len()));
+        // Two binds per owner. A page's owners are not capped, so each
+        // query takes a bounded share, well below SQLite's 32766 binds, and
+        // the shares merge newest first. A transcript has one owner key, so
+        // no row comes back from two shares.
+        let keys = owners.keys().collect::<Vec<_>>();
+        let mut found = Vec::new();
+        for share in keys.chunks(OWNERS_PER_QUERY) {
+            let mut args = Vec::new();
+            let mut pairs = Vec::new();
+            for (account, media) in share {
+                args.extend([Param::Number(*account), Param::Text(media.clone())]);
+                pairs.push(format!("(${},${})", args.len() - 1, args.len()));
+            }
+            found.extend(self.rows(&transcript_sql(&pairs), &args, true).await?);
         }
+        found.sort_by_key(|row| std::cmp::Reverse(row["id"].as_i64()));
         let mut out = Vec::new();
-        for row in self.rows(&transcript_sql(&pairs), &args, true).await? {
+        for row in found {
             let account = row["account_id"].as_i64();
             let media = row["media_id"].as_str().map(str::to_owned);
             let found = account.zip(media).and_then(|owner| owners.get(&owner));
@@ -415,6 +425,10 @@ impl Snapshot {
         Ok(out)
     }
 }
+
+/// The owners one transcript query binds. Tests use 2, so the shapes of a
+/// page already span several queries.
+const OWNERS_PER_QUERY: usize = if cfg!(test) { 2 } else { 1000 };
 
 /// Every transcript of the listed `($n,$m)` (account_id, media_id) pairs,
 /// newest first. Both columns lead ix_media_transcripts_account_media.
@@ -760,6 +774,18 @@ INSERT INTO media_transcripts(account_id,media_id,job_id,status,requested_at,cre
         // same media id under two accounts.
         let count = |id: Key| expected.get(&id).map_or(0, Vec::len);
         assert_eq!(PAGE.map(count), [1, 3, 2, 1, 1]);
+        // The six owners span three queries, so the merge is tested too.
+        let owners = parts
+            .iter()
+            .flat_map(|(&(account, ..), p)| {
+                p.media
+                    .iter()
+                    .chain(&p.earlier)
+                    .map(move |m| (account, m["media_id"].to_string()))
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(owners.len(), 6);
+        assert!(owners.len() > 2 * OWNERS_PER_QUERY);
         assert!(expected[&(2, -7, 1)][0].contains("\"a second\""));
         assert!(expected[&(1, -7, 1)][0].contains("\"other account\""));
     }

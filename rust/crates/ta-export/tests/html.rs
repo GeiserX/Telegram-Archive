@@ -277,7 +277,7 @@ fn names_and_containment() {
         "/moved/media/-7/pic",
     ] {
         assert_eq!(
-            media_source(path, &root, -7, |_| false).unwrap(),
+            media_source(path, &root, -7, |_, _, _| false).unwrap(),
             root.join("-7/pic").canonicalize().unwrap()
         );
     }
@@ -290,38 +290,42 @@ fn names_and_containment() {
         ("1000000000007/pic", -7),
     ] {
         assert!(
-            media_source(path, &root, chat, |_| true).is_none(),
+            media_source(path, &root, chat, |_, _, _| true).is_none(),
             "{path} {chat}"
         );
     }
     fs::create_dir_all(root.join("5")).unwrap();
     fs::write(root.join("5/old"), "data").unwrap();
     fs::write(root.join("5/unnamed"), "user chat 5").unwrap();
-    // The shared old folder `5` serves only the row's own file, when a row of
-    // the chat names it in the current folder (migration 013 rewrote it there).
+    // The shared old folder `5` serves only the row's own file, when the check
+    // binds the real file there to the row that names it in the current
+    // folder (migration 013 rewrote it there).
+    let old = root.join("5/old").canonicalize().unwrap();
     for (path, chat) in [("-5/old", -5), ("-1000000000005/old", -1_000_000_000_005)] {
-        assert!(media_source(path, &root, chat, |_| false).is_none());
-        assert_eq!(
-            media_source(path, &root, chat, |relative| relative == path).unwrap(),
-            root.join("5/old").canonicalize().unwrap()
-        );
+        assert!(media_source(path, &root, chat, |_, _, _| false).is_none());
+        let bound = |stored: &str, fallback: &str, file: &Path| {
+            stored == path && fallback == "5/old" && file == old
+        };
+        assert_eq!(media_source(path, &root, chat, bound).unwrap(), old);
         let unnamed = path.replace("old", "unnamed");
-        assert!(media_source(&unnamed, &root, chat, |relative| relative == path).is_none());
+        assert!(media_source(&unnamed, &root, chat, bound).is_none());
     }
-    assert!(media_source("-6/old", &root, -6, |_| true).is_none());
-    assert!(media_source("-5/old", &root, -6, |_| true).is_none());
+    // No check is asked for a file that is not there.
+    assert!(media_source("-5/gone", &root, -5, |_, _, _| panic!("asked")).is_none());
+    assert!(media_source("-6/old", &root, -6, |_, _, _| true).is_none());
+    assert!(media_source("-5/old", &root, -6, |_, _, _| true).is_none());
     for bad in [
         "../outside",
         "/other/outside",
         "-7/../../outside",
         r"..\outside",
     ] {
-        assert!(media_source(bad, &root, -7, |_| true).is_none());
+        assert!(media_source(bad, &root, -7, |_, _, _| true).is_none());
     }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(dir.path().join("outside"), root.join("link")).unwrap();
-        assert!(media_source("link", &root, -7, |_| true).is_none());
+        assert!(media_source("link", &root, -7, |_, _, _| true).is_none());
     }
 }
 
@@ -348,7 +352,7 @@ fn a_linked_chat_folder_exports_its_files() {
     let stored = root.join("7/pic");
     for path in ["7/pic", stored.to_str().unwrap()] {
         assert_eq!(
-            media_source(path, &root, 7, |_| false).unwrap(),
+            media_source(path, &root, 7, |_, _, _| false).unwrap(),
             disk.join("pic").canonicalize().unwrap(),
             "{path}"
         );
@@ -360,26 +364,65 @@ fn a_linked_chat_folder_exports_its_files() {
         "8/sub/pic",
         "avatars/pic",
     ] {
-        assert!(media_source(path, &root, 7, |_| true).is_none(), "{path}");
+        assert!(
+            media_source(path, &root, 7, |_, _, _| true).is_none(),
+            "{path}"
+        );
     }
 }
 
-// Rows the archive holds: (account, chat, stored path), as in media and
-// media_versions.
+// Rows the archive holds: (account, chat, stored path, file size, content
+// hash), as in media and media_versions. The two reads stand in for
+// `LEGACY_ROWS` and `LEGACY_CLAIMS`; the LIKE narrowing is left out, since
+// `confirm_legacy` matches every path exactly.
+type Row<'a> = (i64, i64, &'a str, Option<i64>, Option<&'a str>);
 struct Owned<'a> {
     root: &'a Path,
-    rows: &'a [(i64, i64, &'a str)],
+    rows: &'a [Row<'a>],
 }
 impl MediaSource for Owned<'_> {
     fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf> {
-        media_source(stored, self.root, chat_id, |relative| {
-            self.owns(account_id, chat_id, relative)
+        media_source(stored, self.root, chat_id, |stored, fallback, file| {
+            self.confirms(account_id, chat_id, stored, fallback, file)
         })
     }
-    fn owns(&self, account_id: i64, chat_id: i64, relative: &str) -> bool {
-        self.rows.iter().any(|&(account, chat, stored)| {
-            (account, chat) == (account_id, chat_id) && names_file(stored, self.root, relative)
-        })
+    fn confirms(
+        &self,
+        account_id: i64,
+        chat_id: i64,
+        stored: &str,
+        fallback: &str,
+        file: &Path,
+    ) -> bool {
+        let own = |account, chat| (account, chat) == (account_id, chat_id);
+        confirm_legacy(
+            self.root,
+            stored,
+            fallback,
+            file,
+            |_| {
+                Some(
+                    self.rows
+                        .iter()
+                        .filter(|&&(account, chat, ..)| own(account, chat))
+                        .map(|&(_, _, path, size, hash)| {
+                            (path.to_owned(), size, hash.map(str::to_owned))
+                        })
+                        .collect(),
+                )
+            },
+            |chats, _| {
+                Some(
+                    self.rows
+                        .iter()
+                        .filter(|&&(account, chat, ..)| {
+                            chats.contains(&chat) && !own(account, chat)
+                        })
+                        .map(|&(_, _, path, ..)| path.to_owned())
+                        .collect(),
+                )
+            },
+        )
     }
 }
 
@@ -388,28 +431,82 @@ fn legacy_folder_fallback_stays_inside_the_exported_chat() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("media");
     for (folder, name, data) in [
-        ("3", "1_doc.bin", "own"),
-        ("3", "2_doc.bin", "user chat 3"),
-        ("4", "1_doc.bin", "other"),
+        ("3", "111111111111_own.bin", "own"),
+        ("3", "222222222222_same.bin", "user"),
+        ("3", "333333333333_size.bin", "own"),
+        ("3", "444444444444_hash.bin", "shared"),
+        ("3", "555555555555_bad.bin", "user"),
+        ("3", "legacy.bin", "own"),
+        ("3", "666666666666_alt.bin", "own"),
+        ("4", "111111111111_own.bin", "other"),
     ] {
         fs::create_dir_all(root.join(folder)).unwrap();
         fs::write(root.join(folder).join(name), data).unwrap();
     }
-    // The export is of chat -3 in account 1. Its old folder `3` is also user
-    // chat 3's folder. Migration 013 rewrote -3's row to `-3/1_doc.bin` and
-    // left the file in `3/`, while `-3/2_doc.bin` is named only by -3 in
-    // another account, and `3/2_doc.bin` only by user chat 3.
-    let rows = [
-        (1, -3, "/old/media/-3/1_doc.bin"),
-        (1, 3, "3/2_doc.bin"),
-        (2, -3, "-3/2_doc.bin"),
+    let sha = |data: &str| {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(data))
+    };
+    let (shared, own) = (sha("shared"), sha("own"));
+    // The export is of chat -3 in account 1. Migration 013 rewrote its rows to
+    // `-3/` and left the files in `3/`, which is also user chat 3's folder.
+    let rows: [Row; 13] = [
+        // 1: no other chat names the file, and its name and size match.
+        (1, -3, "/old/media/-3/111111111111_own.bin", Some(3), None),
+        // 2: user chat 3 has its own file of that name and size there.
+        (1, -3, "-3/222222222222_same.bin", Some(4), None),
+        (1, 3, "3/222222222222_same.bin", Some(4), None),
+        // 3: the size differs from the one the row records.
+        (1, -3, "-3/333333333333_size.bin", Some(99), None),
+        // 4: the content hash binds it, even though user chat 3 names it.
+        (
+            1,
+            -3,
+            "-3/444444444444_hash.bin",
+            Some(6),
+            Some(shared.as_str()),
+        ),
+        (
+            1,
+            3,
+            "3/444444444444_hash.bin",
+            Some(6),
+            Some(shared.as_str()),
+        ),
+        // 5: a recorded hash that differs refuses the file, whatever its size.
+        (
+            1,
+            -3,
+            "-3/555555555555_bad.bin",
+            Some(4),
+            Some(own.as_str()),
+        ),
+        // 6: a name without a Telegram file id binds only by hash.
+        (1, -3, "-3/legacy.bin", Some(3), None),
+        // 7: a row of -3 in another account naming the file is a claim too.
+        (1, -3, "-3/666666666666_alt.bin", Some(3), None),
+        (2, -3, "3/666666666666_alt.bin", Some(3), None),
+        // 8: another chat's folder is never reached.
+        (1, -3, "-4/111111111111_own.bin", Some(5), None),
+        // Rows of chats that never wrote to `3/` claim nothing there.
+        (1, -5, "3/111111111111_own.bin", Some(3), None),
+        (1, 7, "3/111111111111_own.bin", Some(3), None),
     ];
     let (result, sink) = write(
-        vec![
-            row(1, "document", "-3/1_doc.bin"),
-            row(2, "document", "-3/2_doc.bin"),
-            row(3, "document", "-4/1_doc.bin"),
-        ],
+        [
+            "-3/111111111111_own.bin",
+            "-3/222222222222_same.bin",
+            "-3/333333333333_size.bin",
+            "-3/444444444444_hash.bin",
+            "-3/555555555555_bad.bin",
+            "-3/legacy.bin",
+            "-3/666666666666_alt.bin",
+            "-4/111111111111_own.bin",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| row(i + 1, "document", path))
+        .collect(),
         false,
         &options(),
         &mut Owned {
@@ -418,8 +515,10 @@ fn legacy_folder_fallback_stays_inside_the_exported_chat() {
         },
     );
     let summary = result.unwrap();
-    assert_eq!((summary.files, summary.skipped[&Skip::Missing]), (1, 2));
-    assert_eq!(Archive::open(sink).read("files/1_1.bin"), b"own");
+    assert_eq!((summary.files, summary.skipped[&Skip::Missing]), (2, 6));
+    let archive = Archive::open(sink);
+    assert_eq!(archive.read("files/1_1.bin"), b"own");
+    assert_eq!(archive.read("files/4_1.bin"), b"shared");
 }
 
 fn row(id: usize, ty: &str, name: &str) -> Value {
@@ -431,7 +530,7 @@ struct Posters<'a> {
 }
 impl MediaSource for Posters<'_> {
     fn resolve(&self, path: &str, _: i64, chat_id: i64) -> Option<PathBuf> {
-        media_source(path, self.root, chat_id, |_| false)
+        media_source(path, self.root, chat_id, |_, _, _| false)
     }
     fn poster(&mut self, _: &Value, _: &Path, may_generate: bool) -> io::Result<Option<Vec<u8>>> {
         assert!(may_generate);

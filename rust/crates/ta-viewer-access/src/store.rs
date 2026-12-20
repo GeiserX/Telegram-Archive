@@ -109,7 +109,7 @@ pub(super) async fn issue(
     db: &Database,
     key: &str,
     login: Login<'_>,
-) -> Result<(Identity, f64), Failure> {
+) -> Result<(Identity, f64, Vec<String>), Failure> {
     let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
         ($tx:ident, $row_lock:literal, $lock:ident) => {{
@@ -157,6 +157,7 @@ pub(super) async fn issue(
                         &ta_db::share_username(id, label.as_deref()), (accounts, refs, Some(legacy), no_download)
                     );
                     user.role = "token";
+                    user.source = Some(id.into());
                     (user, Some(id))
                 }
             };
@@ -172,13 +173,14 @@ pub(super) async fn issue(
                 .bind(source).bind(timestamp).execute(&mut *$tx).await?;
             // Keep the new session and the newest nine others, as Python
             // evicts before it creates. Clock steps or equal times cannot
-            // sort the new session out.
-            sqlx::query("DELETE FROM viewer_sessions WHERE username=$1 AND token<>$2 AND token NOT IN
+            // sort the new session out. The caller ends the pruned ones in
+            // its cache.
+            let pruned: Vec<String> = sqlx::query_scalar("DELETE FROM viewer_sessions WHERE username=$1 AND token<>$2 AND token NOT IN
                 (SELECT token FROM viewer_sessions WHERE username=$1 AND token<>$2
-                 ORDER BY created_at DESC,token DESC LIMIT 9)")
-                .bind(&user.username).bind(key).execute(&mut *$tx).await?;
+                 ORDER BY created_at DESC,token DESC LIMIT 9) RETURNING token")
+                .bind(&user.username).bind(key).fetch_all(&mut *$tx).await?;
             $tx.commit().await?;
-            Ok((user, timestamp))
+            Ok((user, timestamp, pruned))
         }};
     }
     // The SQLite writer already owns the lock. On Postgres serialize only
@@ -264,6 +266,7 @@ pub(super) async fn session(
             return Err(Failure::DENIED);
         }
     };
+    user.source = source.map(i64::from);
     Ok((user, created))
 }
 

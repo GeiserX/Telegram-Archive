@@ -409,6 +409,11 @@ pub(crate) async fn transfer(
                     let fresh = match fresh {
                         Ok(fresh) => fresh,
                         Err(Error::RefreshFile) => break 'refresh None,
+                        // A FloodWait stops the account on every path, as
+                        // the retry pass and verification do (ta-cli
+                        // media.rs refresh_passes). Swallowing it here would
+                        // let the location wait start another download.
+                        Err(e @ Error::Flood { .. }) => return Err(e),
                         Err(e) if passing(&e) => break 'refresh None,
                         Err(e) => return Err(e),
                     };

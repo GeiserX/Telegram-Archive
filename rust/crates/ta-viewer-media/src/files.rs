@@ -105,9 +105,9 @@ pub(super) async fn resolve(
     root: &Root,
     stored: Option<&str>,
     chat_id: i64,
-    owns: impl AsyncFnOnce(&Path) -> bool,
+    confirm: impl AsyncFnOnce(&Path, &Path, &Path) -> bool,
 ) -> Option<PathBuf> {
-    Some(locate(root, stored, chat_id, owns).await?.0)
+    Some(locate(root, stored, chat_id, confirm).await?.0)
 }
 
 /// `resolve`, plus the entry it matched under the chat folder, before links
@@ -118,15 +118,17 @@ pub(super) async fn resolve(
 /// `-(10^12 + X)` under the old positive folder `X`. Migration 013 rewrote
 /// their rows to the current folder and moved no file, so a row naming
 /// `-X/<name>` may have its file at `X/<name>`. That folder is also the folder
-/// of user chat `X`, so the fallback takes only the row's own `<name>`, and
-/// only when `owns` confirms, from the chat's own media or media_versions
-/// rows, that the chat names `-X/<name>`. Any other file in `X` stays out.
-/// The chat's current folder `-X` is its alone and needs no row.
+/// of user chat `X`, and a file of user chat `X` can carry the same `<name>`.
+/// So the fallback takes only the row's own `<name>`, and only when `confirm`
+/// binds the file found there to the row: it is called with the stored path,
+/// the fallback path and the real file (see `App::confirms`). Any other file
+/// in `X` stays out. The chat's current folder `-X` is its alone and needs no
+/// check.
 pub(super) async fn locate(
     root: &Root,
     stored: Option<&str>,
     chat_id: i64,
-    owns: impl AsyncFnOnce(&Path) -> bool,
+    confirm: impl AsyncFnOnce(&Path, &Path, &Path) -> bool,
 ) -> Option<(PathBuf, PathBuf)> {
     let relative = relative(root, stored?)?;
     let candidate = root.join(&relative);
@@ -143,12 +145,13 @@ pub(super) async fn locate(
         return None;
     }
     let other = ta_export::media::legacy_folder(folder, chat_id)?;
-    if !other.starts_with('-') && !owns(&relative).await {
+    let fallback = Path::new(&other).join(tail);
+    let candidate = root.join(&fallback);
+    let file = contained(root, &candidate).await?;
+    if !other.starts_with('-') && !confirm(&relative, &fallback, &file).await {
         return None;
     }
-    let fallback = Path::new(&other).join(tail);
-    let candidate = root.join(fallback);
-    Some((contained(root, &candidate).await?, candidate))
+    Some((file, candidate))
 }
 pub(super) fn inline(path: &Path) -> Option<&'static str> {
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -461,18 +464,22 @@ mod tests {
     }
 
     const CHANNEL: i64 = -1_000_000_000_007;
-    async fn always(_: &Path) -> bool {
+    async fn always(_: &Path, _: &Path, _: &Path) -> bool {
         true
     }
-    async fn never(_: &Path) -> bool {
+    async fn never(_: &Path, _: &Path, _: &Path) -> bool {
         false
     }
 
     #[tokio::test]
     async fn missing_path_falls_back_to_the_chats_own_legacy_folder() {
         let (_dir, root) = archive(&["7/own.bin", "7/chan.bin"]);
-        async fn mine(path: &Path) -> bool {
-            path == Path::new("-7/own.bin") || path == Path::new("-1000000000007/chan.bin")
+        async fn mine(stored: &Path, fallback: &Path, _: &Path) -> bool {
+            [
+                ("-7/own.bin", "7/own.bin"),
+                ("-1000000000007/chan.bin", "7/chan.bin"),
+            ]
+            .contains(&(stored.to_str().unwrap(), fallback.to_str().unwrap()))
         }
         assert_eq!(
             resolve(&root, Some("-7/own.bin"), -7, mine).await,
@@ -485,26 +492,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_shared_old_folder_serves_only_a_file_the_chat_names() {
-        // `7/` is also user chat 7's folder. Group -7 names only `-7/photo.jpg`
-        // (migration 013 rewrote it from `7/photo.jpg`); `7/other.jpg` is a
-        // file no row of the group names.
+    async fn the_shared_old_folder_serves_only_a_file_the_check_binds_to_the_row() {
+        // `7/` is also user chat 7's folder. Group -7 names `-7/photo.jpg`
+        // (migration 013 rewrote it from `7/photo.jpg`), and the check sees the
+        // real file it would get. `7/other.jpg` is a file no row of the group
+        // names.
         let (_dir, root) = archive(&["7/photo.jpg", "7/other.jpg"]);
-        async fn group(path: &Path) -> bool {
-            path == Path::new("-7/photo.jpg")
-        }
-        assert_eq!(resolve(&root, Some("-7/other.jpg"), -7, group).await, None);
-        // Without a row of the chat naming the file, the chat gets nothing.
+        let real = root.join("7/photo.jpg");
+        let group = async |stored: &Path, fallback: &Path, file: &Path| {
+            stored == Path::new("-7/photo.jpg")
+                && fallback == Path::new("7/photo.jpg")
+                && file == real
+        };
         assert_eq!(
-            resolve(&root, Some("-7/photo.jpg"), -7, async |_: &Path| false).await,
+            resolve(&root, Some("-7/photo.jpg"), -7, &group).await,
+            Some(root.join("7/photo.jpg"))
+        );
+        assert_eq!(resolve(&root, Some("-7/other.jpg"), -7, &group).await, None);
+        // A file the check does not bind to the row stays out: it may be user
+        // chat 7's file with the same name.
+        assert_eq!(resolve(&root, Some("-7/photo.jpg"), -7, never).await, None);
+        assert_eq!(
+            resolve(&root, Some("-1000000000007/photo.jpg"), CHANNEL, never).await,
             None
         );
+        // No check is asked for a file that is not there.
         assert_eq!(
             resolve(
                 &root,
-                Some("-1000000000007/photo.jpg"),
-                CHANNEL,
-                async |_: &Path| false
+                Some("-7/gone.jpg"),
+                -7,
+                async |_: &Path, _: &Path, _: &Path| -> bool {
+                    panic!("asked about a missing file")
+                }
             )
             .await,
             None
@@ -525,10 +545,11 @@ mod tests {
                 "{stored} of {chat}"
             );
         }
-        // The chat's own current folder needs no row: no other chat writes there.
+        // The chat's own current folder needs no check: no other chat writes
+        // there.
         let (_dir, root) = archive(&["-7/photo.jpg"]);
         assert_eq!(
-            resolve(&root, Some("7/photo.jpg"), -7, async |_: &Path| false).await,
+            resolve(&root, Some("7/photo.jpg"), -7, never).await,
             Some(root.join("-7/photo.jpg"))
         );
     }
@@ -538,21 +559,14 @@ mod tests {
         // Seeded before v4.0.5: the files sit in `7/`, and 013 points the rows
         // of group -7 and channel -(10^12 + 7) at their current folders.
         let (_dir, root) = archive(&["7/legacy.jpg", "7/100_photo.jpg"]);
-        async fn rows(path: &Path) -> bool {
-            path == Path::new("-7/legacy.jpg") || path == Path::new("-1000000000007/100_photo.jpg")
-        }
-        assert_eq!(
-            resolve(&root, Some("-7/legacy.jpg"), -7, rows).await,
-            Some(root.join("7/legacy.jpg"))
-        );
-        assert_eq!(
-            resolve(&root, Some("-1000000000007/100_photo.jpg"), CHANNEL, rows).await,
-            Some(root.join("7/100_photo.jpg"))
-        );
         // The thumbnail route keys its cache by the entry under the chat folder.
         assert_eq!(
-            locate(&root, Some("-7/legacy.jpg"), -7, rows).await,
+            locate(&root, Some("-7/legacy.jpg"), -7, always).await,
             Some((root.join("7/legacy.jpg"), root.join("7/legacy.jpg")))
+        );
+        assert_eq!(
+            resolve(&root, Some("-1000000000007/100_photo.jpg"), CHANNEL, always).await,
+            Some(root.join("7/100_photo.jpg"))
         );
     }
 

@@ -248,6 +248,10 @@ where
     q
 }
 
+/// How many of a chat's newest rows SQLite reads before it falls back to
+/// the copy's own index entries for its newest date.
+const RECENT: u32 = 64;
+
 // A deleted message still orders its chat, but is never a preview.
 // Only page rows need the preview, sender and media probes.
 fn page_query<D: sqlx::Database>(scope: &ChatScope, filter: &Filter) -> QueryBuilder<D>
@@ -260,20 +264,38 @@ where
         // SQLite: each `+` is a no-op on the value that keeps a lookup off
         // an index (#881). MAX(m.date) on (chat_id, date DESC) read a table
         // row per step to check the account, through every newer row of
-        // another account's copy of the chat; on the covering
-        // idx_messages_topic it reads the copy's own index entries only.
+        // another account's copy of the chat. MAX(date) on the covering
+        // idx_messages_topic reads the copy's own entries only, but all of
+        // them, because reply_to_top_id comes before date. So SQLite first
+        // reads the chat's newest RECENT rows on (chat_id, date DESC): if
+        // this copy has one there, the newest of them is its MAX(date). A
+        // single-account chat and a current copy of a shared chat stop
+        // there. Only a stale or empty copy reads its own index entries.
         // The newest kept message on the primary key sorted the whole chat;
         // (chat_id, date DESC) stops at the first kept row.
-        let (date, account) = if D::NAME == "PostgreSQL" {
-            ("m.date", "latest.account_id")
+        let (last, account) = if D::NAME == "PostgreSQL" {
+            (
+                "(SELECT MAX(m.date) FROM messages m
+                WHERE m.account_id=k.account_id AND m.chat_id=k.id)"
+                    .to_owned(),
+                "latest.account_id",
+            )
         } else {
-            ("+m.date", "+latest.account_id")
+            (
+                format!(
+                    "COALESCE((SELECT MAX(w.date) FROM (SELECT recent.date,recent.account_id
+                    FROM messages recent WHERE recent.chat_id=k.id
+                    ORDER BY recent.date DESC LIMIT {RECENT}) w WHERE w.account_id=k.account_id),
+                (SELECT MAX(+m.date) FROM messages m
+                    WHERE m.account_id=k.account_id AND m.chat_id=k.id))"
+                ),
+                "+latest.account_id",
+            )
         };
         let mut q = matching(scope, filter);
         q.push(format!(
             ", page AS (
-            SELECT k.*, (SELECT MAX({date}) FROM messages m
-                WHERE m.account_id=k.account_id AND m.chat_id=k.id) AS last_message_date
+            SELECT k.*, {last} AS last_message_date
             FROM matching k ORDER BY last_message_date DESC NULLS LAST,k.id DESC,k.account_id DESC
             LIMIT "
         ))
@@ -601,9 +623,24 @@ WHERE NOT (a=1 AND c=10 AND i>40) AND NOT (c=40 AND i<=150) AND NOT (c=50 AND i%
             .as_str()
             .to_owned();
         let plan = listed_plan(pool, format!("EXPLAIN QUERY PLAN {sql}"), &filter).await;
-        // MAX(date) reads the copy's own entries of a covering index; the
-        // preview walks (chat_id, date DESC) from the newest row. Neither
-        // reads table rows of other copies or sorts a whole chat.
+        // The newest rows of the chat come from (chat_id, date DESC) in
+        // index order, with no sort, so the LIMIT stops the walk early.
+        let walk = plan
+            .iter()
+            .position(|line| {
+                line == "SEARCH recent USING INDEX idx_messages_chat_date_desc (chat_id=?)"
+            })
+            .unwrap_or_else(|| panic!("{plan:?}"));
+        assert!(!plan[walk + 1].starts_with("USE TEMP B-TREE"), "{plan:?}");
+        assert!(
+            page_query::<sqlx::Sqlite>(&scope, &filter)
+                .sql()
+                .as_str()
+                .contains(&format!("ORDER BY recent.date DESC LIMIT {RECENT})"))
+        );
+        // A stale copy's MAX(date) reads its own entries of a covering
+        // index; the preview walks (chat_id, date DESC) from the newest row.
+        // Neither reads table rows of other copies or sorts a whole chat.
         assert!(
             plan.iter().any(|line| line
                 == "SEARCH m USING COVERING INDEX idx_messages_topic (chat_id=? AND account_id=?)"),

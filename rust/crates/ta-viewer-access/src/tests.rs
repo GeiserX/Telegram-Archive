@@ -795,6 +795,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
         attempts: Mutex::default(),
         temporary: Mutex::default(),
         sessions: Mutex::default(),
+        generation: AtomicU64::new(0),
         hashing: Arc::new(Semaphore::new(1)),
     };
     let lifetime = auth.cfg.lifetime as f64;
@@ -1664,4 +1665,193 @@ async fn deleted_session_row_returns_401_immediately() {
     // A later database outage keeps the ended session refused.
     db.close().await;
     request(&a, "/private", "", &headers, 401).await;
+}
+
+// An uncached lookup reads a live session, then end-all ends it before the
+// lookup caches it. The lookup must not leave an entry that a later
+// database error would honour.
+#[tokio::test]
+async fn end_all_during_an_uncached_lookup_leaves_no_usable_session() {
+    let db = memory().await;
+    let a = app(&db, config());
+    // Signed in on another viewer, so this one has neither session cached.
+    let other = app(&db, config());
+    let target = request(&other, "/api/login", MASTER, &[], 200)
+        .await
+        .cookie();
+    let caller = request(&other, "/api/login", MASTER, &[], 200)
+        .await
+        .cookie();
+    let t = [("cookie", target.as_str())];
+
+    let (end_app, end_cookie) = (a.clone(), caller.clone());
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            let reply = request(&end_app, END, "", &[("cookie", end_cookie.as_str())], 200).await;
+            assert_eq!(reply.body["ended"], 2);
+        })
+    });
+    // Its read came before end-all, so this request itself still passes.
+    AFTER_LOOKUP
+        .scope(
+            std::cell::RefCell::new(Some(hook)),
+            request(&a, "/private", "", &t, 200),
+        )
+        .await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+
+    db.close().await;
+    request(&a, "/private", "", &t, 503).await;
+    request(&a, CHECK, "", &t, 503).await;
+    request(&a, "/private", "", &[("cookie", caller.as_str())], 401).await;
+}
+
+// Editing or deleting an account and revoking a share link end the cached
+// sessions of this viewer with the commit, so a database error right after
+// never lets them through.
+#[tokio::test]
+async fn admin_revocations_end_cached_sessions() {
+    async fn whoami(Extension(p): Extension<Principal>) -> Json<Value> {
+        Json(json!(p.username))
+    }
+    async fn send(app: &Router, method: &str, path: &str, body: &str, cookie: &str) -> u16 {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(
+                "192.0.2.1:9000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status().as_u16()
+    }
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs,no_download)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[2]','[\"room\"]',1),
+                ('second','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[2]','[\"room\"]',1)"
+    );
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,no_download)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]',1)");
+    let a = build(
+        db.clone(),
+        ta_viewer_admin::management_routes(db.clone()).route("/private", get(whoami)),
+        config(),
+    );
+    let master = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let reader = request(&a, "/api/login", VIEWER, &[], 200).await.cookie();
+    let second = request(
+        &a,
+        "/api/login",
+        r#"{"username":"second","password":" fixture-viewer-token-0000 "}"#,
+        &[],
+        200,
+    )
+    .await
+    .cookie();
+    let share = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    for cookie in [&master, &reader, &second, &share] {
+        request(&a, "/private", "", &[("cookie", cookie.as_str())], 200).await;
+    }
+    let id = count!(
+        &db,
+        "SELECT id FROM viewer_accounts WHERE username='reader'"
+    );
+    let second_id = count!(
+        &db,
+        "SELECT id FROM viewer_accounts WHERE username='second'"
+    );
+    let token = count!(&db, "SELECT id FROM viewer_tokens");
+    let path = format!("/api/admin/viewers/{id}");
+    assert_eq!(
+        send(&a, "PUT", &path, r#"{"is_active":false}"#, &master).await,
+        200
+    );
+    let path = format!("/api/admin/viewers/{second_id}");
+    assert_eq!(send(&a, "DELETE", &path, "", &master).await, 200);
+    let path = format!("/api/admin/tokens/{token}");
+    assert_eq!(send(&a, "DELETE", &path, "", &master).await, 200);
+
+    db.close().await;
+    for cookie in [&reader, &second, &share] {
+        let c = [("cookie", cookie.as_str())];
+        request(&a, "/private", "", &c, 401).await;
+        assert_eq!(
+            request(&a, CHECK, "", &c, 200).await.body["authenticated"],
+            false
+        );
+    }
+    request(&a, "/private", "", &[("cookie", master.as_str())], 200).await;
+}
+
+// A login that ends the user's oldest session also ends it in this cache.
+#[tokio::test]
+async fn a_session_pruned_by_a_login_stays_refused_while_the_database_is_unreadable() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let first = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", first.as_str())], 200).await;
+    // Nine newer sessions, so the next login keeps them and ends the first.
+    for n in 0..9 {
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query(
+            "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+            VALUES ($1,'operator','master',4102444800,4102444800)",
+        )
+        .bind(format!("~{n}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let latest = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 10);
+
+    db.close().await;
+    request(&a, "/private", "", &[("cookie", first.as_str())], 401).await;
+    request(&a, "/private", "", &[("cookie", latest.as_str())], 200).await;
+}
+
+// A session ended in another process is unknown to this cache. A database
+// error honours a cached session only for STALE_SECS after its last
+// successful read, then answers 503 without signing the user out.
+#[tokio::test]
+async fn a_database_error_honours_a_cached_session_for_30_seconds_only() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let at = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    let cookie = {
+        let _clock = ta_clock::fix(at);
+        let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+        request(&a, "/private", "", &[("cookie", cookie.as_str())], 200).await;
+        cookie
+    };
+    let c = [("cookie", cookie.as_str())];
+    {
+        let _clock = ta_clock::fix(at + chrono::Duration::seconds(20));
+        request(&a, "/private", "", &c, 200).await;
+    }
+    db.close().await;
+    {
+        let _clock = ta_clock::fix(at + chrono::Duration::seconds(50));
+        assert_eq!(
+            request(&a, CHECK, "", &c, 200).await.body["authenticated"],
+            true
+        );
+        request(&a, "/private", "", &c, 200).await;
+    }
+    {
+        let _clock = ta_clock::fix(at + chrono::Duration::milliseconds(50_001));
+        request(&a, "/private", "", &c, 503).await;
+        request(&a, CHECK, "", &c, 503).await;
+    }
+    {
+        // A clock that steps back confirms nothing either.
+        let _clock = ta_clock::fix(at + chrono::Duration::seconds(10));
+        request(&a, "/private", "", &c, 503).await;
+    }
 }

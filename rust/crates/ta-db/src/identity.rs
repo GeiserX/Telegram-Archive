@@ -177,12 +177,47 @@ async fn opened_file(conn: &mut sqlx::SqliteConnection, path: &Path) -> Result<O
     Ok(handle_file(handle.as_raw_handle().as_ptr(), path))
 }
 
+/// The name of the VFS the connection's main database uses.
+#[cfg(unix)]
+fn vfs_name(db: *mut libsqlite3_sys::sqlite3) -> Option<String> {
+    use libsqlite3_sys::{SQLITE_FCNTL_VFSNAME, SQLITE_OK, sqlite3_file_control, sqlite3_free};
+    let mut name: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: `db` is a live connection this task holds locked for the call,
+    // "main" is NUL-terminated, and SQLITE_FCNTL_VFSNAME writes one pointer
+    // to a string from sqlite3_malloc, which the caller frees.
+    let rc = unsafe {
+        sqlite3_file_control(
+            db,
+            c"main".as_ptr(),
+            SQLITE_FCNTL_VFSNAME,
+            (&raw mut name).cast(),
+        )
+    };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: SQLite returned a NUL-terminated string that stays valid until
+    // it is freed below.
+    let owned = unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_str()
+        .ok()
+        .map(str::to_owned);
+    // SAFETY: the string came from sqlite3_malloc and is freed once.
+    unsafe { sqlite3_free(name.cast()) };
+    (rc == SQLITE_OK).then_some(owned).flatten()
+}
+
 /// SQLite's unix VFS answers SQLITE_FCNTL_HAS_MOVED by comparing the inode it
 /// holds open with a fresh stat of its path. The path's (device, inode) read
-/// before and after that answer is then the open file's.
+/// before and after that answer is then the open file's. Only `unix` and
+/// `unix-excl` keep that inode: `unix-dotfile` and `unix-none` answer "not
+/// moved" for any file, so they cannot say which file is open.
 #[cfg(unix)]
 fn handle_file(db: *mut libsqlite3_sys::sqlite3, path: &Path) -> Opened {
     use libsqlite3_sys::{SQLITE_FCNTL_HAS_MOVED, SQLITE_OK, sqlite3_file_control};
+    if !matches!(vfs_name(db).as_deref(), Some("unix" | "unix-excl")) {
+        return Opened::File(None);
+    }
     let before = file_id(path);
     let mut moved: std::ffi::c_int = 0;
     // SAFETY: `db` is a live connection this task holds locked for the call,
@@ -300,14 +335,22 @@ fn same(saved: &Value, actual: &Value) -> Option<bool> {
     }
 }
 
-/// Whether `saved` names the database of `actual`, at any revision. A
-/// marker written before markers had a file ID or a schema names it when
-/// every field it has agrees, so `migrate` can upgrade it.
-fn names_database(saved: &Value, actual: &Value) -> bool {
+/// What `saved` says about the database of `actual`, at any revision.
+enum Named {
+    /// Every field agrees, the file ID or the schema too.
+    Same,
+    /// A marker written before markers had a file ID or a schema. Every
+    /// field it has agrees, but the path or the database name alone cannot
+    /// tell a replaced file or another schema apart, so it stays advisory.
+    Legacy,
+    Other,
+}
+
+fn names_database(saved: &Value, actual: &Value) -> Named {
     let mut saved = saved.clone();
     saved["revision"] = actual["revision"].clone();
     if same(&saved, actual) == Some(true) {
-        return true;
+        return Named::Same;
     }
     let mut current = actual.clone();
     match saved["kind"].as_str() {
@@ -320,9 +363,13 @@ fn names_database(saved: &Value, actual: &Value) -> bool {
                 fields.remove("schema");
             }
         }
-        _ => return false,
+        _ => return Named::Other,
     }
-    saved == current
+    if saved == current {
+        Named::Legacy
+    } else {
+        Named::Other
+    }
 }
 
 /// The reader refuses a larger marker.
@@ -426,8 +473,14 @@ impl Database {
                 }
             }
             Self::Postgres(pool) => {
-                let mut conn = pool.acquire().await?;
-                let Some(rev) = Session::Postgres(&mut conn).stamp().await? else {
+                // One snapshot for the stamp and its schema. Under READ
+                // COMMITTED a migration that commits between the two reads
+                // would pair the old revision with the schema.
+                let mut tx = pool.begin().await?;
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .execute(&mut *tx)
+                    .await?;
+                let Some(rev) = Session::Postgres(&mut tx).stamp().await? else {
                     return Ok(Location::Unstamped);
                 };
                 // The schema of the alembic_version table the stamp was read
@@ -437,8 +490,9 @@ impl Database {
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                      WHERE c.oid = to_regclass('alembic_version'))",
                 )
-                .fetch_one(&mut *conn)
+                .fetch_one(&mut *tx)
                 .await?;
+                tx.commit().await?;
                 let Some(schema) = schema else {
                     return Ok(Location::Unverified);
                 };
@@ -462,19 +516,26 @@ impl Database {
 
     /// `migrate` may run against another database than the running backup.
     /// Record this database only when the root has no marker yet, or when
-    /// the marker names this database at another revision or without the
-    /// fields later markers carry. Never replace the record of another
-    /// database.
+    /// the marker names this database at another revision. A marker without
+    /// a file ID or a schema gets only the new revision: the next backup
+    /// adds them, from the database it opened. Never replace the record of
+    /// another database.
     pub async fn record_migrated_database(&self, root: &Path) -> Result<()> {
         let Location::Known(actual) = self.location().await? else {
             return Err(Error::Open);
         };
-        if let Some(saved) = read(root)
-            && !names_database(&saved, &actual)
-        {
-            return Ok(());
+        match read(root) {
+            None => publish(root, &actual),
+            Some(saved) => match names_database(&saved, &actual) {
+                Named::Same => publish(root, &actual),
+                Named::Legacy => {
+                    let mut updated = saved;
+                    updated["revision"] = actual["revision"].clone();
+                    publish(root, &updated)
+                }
+                Named::Other => Ok(()),
+            },
         }
-        publish(root, &actual)
     }
 
     /// Whether this connection's database is the one the backup last recorded.
@@ -842,6 +903,55 @@ mod tests {
         db.close().await;
     }
 
+    /// `unix-dotfile` and `unix-none` keep no inode, so SQLite answers "not
+    /// moved" even after the path names another file. Their markers carry
+    /// no file ID and never confirm a match, even for the replacement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_vfs_without_a_moved_check_records_no_file_id() {
+        for vfs in ["unix-dotfile", "unix-none"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("archive.db");
+            let moved = dir.path().join("moved.db");
+            let db = Database::connect(&format!("sqlite:///{}?vfs={vfs}", path.display()))
+                .await
+                .unwrap();
+            db.migrate().await.unwrap();
+            let Database::Sqlite(pool) = &db else {
+                unreachable!();
+            };
+            let _: i64 = sqlx::query_scalar("SELECT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            wait_idle(pool).await;
+            fs::rename(&path, &moved).unwrap();
+            fs::copy(&moved, &path).unwrap();
+            db.record_backup_database(dir.path()).await.unwrap();
+            let marker = read(dir.path()).unwrap();
+            assert!(marker["identity"].is_null(), "{vfs}: {marker}");
+            wait_idle(pool).await;
+            assert_eq!(
+                db.backup_database_matches(dir.path()).await.unwrap(),
+                None,
+                "{vfs}"
+            );
+            // Even a marker with the replacement's file ID confirms nothing.
+            fs::write(
+                dir.path().join(MARKER),
+                sqlite(&path, HEAD).unwrap().to_string(),
+            )
+            .unwrap();
+            wait_idle(pool).await;
+            assert_eq!(
+                db.backup_database_matches(dir.path()).await.unwrap(),
+                None,
+                "{vfs}"
+            );
+            db.close().await;
+        }
+    }
+
     /// Wait until the pool's connection is idle again, so the next call
     /// reuses the connection the pool already has.
     async fn wait_idle(pool: &sqlx::SqlitePool) {
@@ -892,11 +1002,12 @@ mod tests {
     }
 
     /// A marker written before file IDs existed (no `identity`, or `null` as
-    /// native Windows wrote) is upgraded by `migrate` when it names the same
-    /// file, so the viewer can confirm the match before the next backup.
+    /// native Windows wrote) names only a path, and the file there may have
+    /// been replaced. `migrate` updates its revision and adds no file ID, so
+    /// it stays unverified until a backup records the file it opened.
     #[cfg(any(unix, windows))]
     #[tokio::test]
-    async fn a_migration_upgrades_a_legacy_marker_of_the_same_file() {
+    async fn a_migration_keeps_a_legacy_marker_of_the_same_path_advisory() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let path = root.join("backup.db");
@@ -911,11 +1022,16 @@ mod tests {
         null["identity"] = Value::Null;
         let mut absent = current.clone();
         absent.as_object_mut().unwrap().remove("identity");
-        for mut legacy in [null, absent] {
-            legacy["revision"] = "001".into();
-            fs::write(root.join(MARKER), legacy.to_string()).unwrap();
+        for legacy in [null, absent] {
+            let mut stale = legacy.clone();
+            stale["revision"] = "001".into();
+            fs::write(root.join(MARKER), stale.to_string()).unwrap();
             assert_eq!(db.backup_database_matches(root).await.unwrap(), Some(false));
             db.record_migrated_database(root).await.unwrap();
+            assert_eq!(read(root), Some(legacy));
+            assert_eq!(db.backup_database_matches(root).await.unwrap(), None);
+            // The backup records the file it opened, and then it matches.
+            db.record_backup_database(root).await.unwrap();
             assert_eq!(read(root).as_ref(), Some(&current));
             assert_eq!(db.backup_database_matches(root).await.unwrap(), Some(true));
         }

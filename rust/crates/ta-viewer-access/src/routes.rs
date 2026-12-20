@@ -230,8 +230,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     }
     let key = session_key()?;
     let user = if let Some((hash, salt)) = verified {
-        let (user, created_at) = store::issue(
-            db,
+        auth.issue(
             &key,
             Login::Viewer {
                 username,
@@ -239,18 +238,13 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
                 salt: &salt,
             },
         )
-        .await?;
-        auth.remember_session(&key, &user, created_at);
-        user
+        .await?
     } else if same(username, &auth.cfg.master) & same(password, &auth.cfg.password) {
         if meta.viewer_only {
             return Err(Failure::INVALID);
         }
-        match store::issue(db, &key, Login::Master(username)).await {
-            Ok((user, created_at)) => {
-                auth.remember_session(&key, &user, created_at);
-                user
-            }
+        match auth.issue(&key, Login::Master(username)).await {
+            Ok(user) => user,
             Err(Failure::DB) => {
                 auth.remember_master(key.clone());
                 Identity::new(username, "master")
@@ -299,12 +293,11 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
         .await?;
     let key = session_key()?;
     let result = match matched {
-        Some(candidate) => store::issue(db, &key, Login::Share(candidate)).await,
+        Some(candidate) => auth.issue(&key, Login::Share(candidate)).await,
         None => Err(Failure::TOKEN),
     };
     match result {
-        Ok((user, created_at)) => {
-            auth.remember_session(&key, &user, created_at);
+        Ok(user) => {
             store::audit(
                 db,
                 &meta,
@@ -427,9 +420,7 @@ pub(super) async fn end_all(
         .await
         .map_err(|_| Failure::DB.into_response())?;
     {
-        for (key, entry) in auth.sessions.lock().unwrap().iter_mut() {
-            entry.revoked |= !(kept && Some(key.as_str()) == retained);
-        }
+        auth.revoke_cached(|key, _| !(kept && Some(key) == retained));
         let mut temporary = auth.temporary.lock().unwrap();
         for key in memory {
             if temporary.remove(&key).is_some() {

@@ -4762,6 +4762,7 @@ dependencies = [
  "ta-db",
  "ta-http",
  "ta-scope",
+ "ta-viewer-admin",
  "tokio",
  "tower",
  "unicode-general-category",

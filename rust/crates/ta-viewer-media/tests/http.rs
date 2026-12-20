@@ -33,6 +33,16 @@ INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,dow
  (2,7,1,'import_7_1','photo','7/other.png',NULL,1,NULL),
  (1,9,1,'third','sticker','7/other.png',NULL,1,NULL),
  (1,-19,1,'group_legacy','video_note','19/legacy.mp4',NULL,0,NULL);
+INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
+ VALUES (1,19,'user19','private',0,NULL);
+INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+ VALUES (1,-19,2,9,'2024-01-02 12:05:00','ok',0,0),(1,-19,3,9,'2024-01-02 12:06:00','same',0,0),
+ (1,-19,4,9,'2024-01-02 12:07:00','size',0,0),(1,19,1,19,'2024-01-02 12:08:00','user',0,0);
+INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_size,downloaded)
+ VALUES (1,-19,2,'g_ok','document','-19/512345678901_ok.bin',6,1),
+ (1,-19,3,'g_same','document','-19/512345678902_same.bin',4,1),
+ (1,-19,4,'g_size','document','-19/512345678903_size.bin',99,1),
+ (1,19,1,'u_same','document','19/512345678902_same.bin',4,1);
 INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
  VALUES (2,7,1,'old','7/other.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
  (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
@@ -48,7 +58,14 @@ INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at
 "#;
 
 fn fixtures(root: &Path) {
-    for dir in ["7", "-19", "avatars/users", "_emoji", ".thumbs/400/19"] {
+    for dir in [
+        "7",
+        "-19",
+        "19",
+        "avatars/users",
+        "_emoji",
+        ".thumbs/400/19",
+    ] {
         fs::create_dir_all(root.join(dir)).unwrap()
     }
     let image = image::RgbImage::from_pixel(640, 240, image::Rgb([11, 90, 123]));
@@ -69,6 +86,9 @@ fn fixtures(root: &Path) {
         ("avatars/users/7_8.jpg", "other avatar"),
         ("avatars/users/9.jpg", "removed"),
         ("-19/legacy.mp4", "legacy"),
+        ("19/512345678901_ok.bin", "legacy"),
+        ("19/512345678902_same.bin", "user"),
+        ("19/512345678903_size.bin", "own"),
         ("_emoji/9007199254740993.tgs", "tgs-bytes"),
     ] {
         fs::write(root.join(name), data).unwrap()
@@ -320,6 +340,12 @@ async fn exercise(db: Database) {
     let restricted = client(&router, "viewer", true, refs);
     files(&app, &restricted).await;
     images(&restricted).await;
+    // A row of group -19 that migration 013 moved to `-19/` gets its file from
+    // the old folder `19/` only when the file is bound to it: a Telegram file
+    // id name and the recorded size, with no row of user chat 19 naming it.
+    assert_eq!(get(&app, "/media/group/2_document").await, "legacy");
+    request(&app, "/media/group/3_document", &[], 404).await;
+    request(&app, "/media/group/4_document", &[], 404).await;
     gallery(&app, &restricted).await;
     for url in [
         "/media/other/1_photo",
@@ -599,30 +625,51 @@ async fn a_row_migration_013_moved_serves_its_file_from_the_old_folder() {
     // files under `19/` and `20/`. Migration 013 pointed their rows at `-19/`
     // and `-1000000000020/` and moved no file. `19/` is also the folder of
     // user chat 19.
-    let db = sqlite(
-        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
-         VALUES (1,-19,'group','group',0),(1,-1000000000020,'broadcast','channel',0),
-         (1,-21,'third','group',0),(1,19,'user','private',0);
-        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
-         VALUES (1,-19,1,9,'2024-01-02 12:00:00','g',0,0),(1,-19,2,9,'2024-01-02 12:01:00','t',0,0),
-         (1,-1000000000020,100,9,'2024-01-02 12:00:00','c',0,0),
-         (1,-21,1,9,'2024-01-02 12:00:00','o',0,0),(1,19,1,19,'2024-01-02 12:00:00','u',0,0);
-        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,downloaded)
-         VALUES (1,-19,1,'g','photo','-19/1_x.png','1_x.png',1),
-         (1,-19,2,'t','photo','-19/../19/2_user.png',NULL,1),
-         (1,-1000000000020,100,'c','photo','/old/media/-1000000000020/100_photo.png',NULL,1),
-         (1,-21,1,'o','photo','-19/1_x.png',NULL,1),
-         (1,19,1,'u','photo','19/2_user.png',NULL,1);",
-    )
-    .await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("media");
     fs::create_dir_all(root.join("19")).unwrap();
     fs::create_dir_all(root.join("20")).unwrap();
     let img = image::RgbImage::from_pixel(64, 64, image::Rgb([11, 90, 123]));
-    img.save(root.join("19/1_x.png")).unwrap();
-    img.save(root.join("20/100_photo.png")).unwrap();
+    for name in [
+        "19/1_x.png",
+        "20/512345678904_photo.png",
+        "19/612345678901_same.png",
+        "19/712345678901_size.png",
+    ] {
+        img.save(root.join(name)).unwrap();
+    }
     fs::write(root.join("19/2_user.png"), "user chat").unwrap();
+    let photo = fs::read(root.join("19/1_x.png")).unwrap();
+    let hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&photo))
+    };
+    let size = photo.len();
+    // `g` is bound by its content hash, `c` by its Telegram file id name and
+    // size. `s` has the name and size too, but user chat 19 names a file of
+    // that name in `19/`, and `z` records another size.
+    let seed = format!(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,-19,'group','group',0),(1,-1000000000020,'broadcast','channel',0),
+         (1,-21,'third','group',0),(1,19,'user','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,-19,1,9,'2024-01-02 12:00:00','g',0,0),(1,-19,2,9,'2024-01-02 12:01:00','t',0,0),
+         (1,-19,3,9,'2024-01-02 12:02:00','s',0,0),(1,-19,4,9,'2024-01-02 12:03:00','z',0,0),
+         (1,-1000000000020,100,9,'2024-01-02 12:00:00','c',0,0),
+         (1,-21,1,9,'2024-01-02 12:00:00','o',0,0),(1,19,1,19,'2024-01-02 12:00:00','u',0,0),
+         (1,19,2,19,'2024-01-02 12:01:00','v',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,file_size,content_hash,downloaded)
+         VALUES (1,-19,1,'g','photo','-19/1_x.png','1_x.png',NULL,'{hash}',1),
+         (1,-19,2,'t','photo','-19/../19/2_user.png',NULL,NULL,NULL,1),
+         (1,-19,3,'s','photo','-19/612345678901_same.png',NULL,{size},NULL,1),
+         (1,-19,4,'z','photo','-19/712345678901_size.png',NULL,{wrong},NULL,1),
+         (1,-1000000000020,100,'c','photo','/old/media/-1000000000020/512345678904_photo.png',NULL,{size},NULL,1),
+         (1,-21,1,'o','photo','-19/1_x.png',NULL,NULL,'{hash}',1),
+         (1,19,1,'u','photo','19/2_user.png',NULL,NULL,NULL,1),
+         (1,19,2,'v','photo','/old/media/19/612345678901_same.png',NULL,{size},NULL,1);",
+        wrong = size + 1,
+    );
+    let db = sqlite(Box::leak(seed.into_boxed_str())).await;
     let router = router_with_options(
         db,
         Options {
@@ -637,7 +684,6 @@ async fn a_row_migration_013_moved_serves_its_file_from_the_old_folder() {
         false,
         r#"["group","broadcast","third","user"]"#,
     );
-    let photo = fs::read(root.join("19/1_x.png")).unwrap();
     assert_eq!(get(&app, "/media/group/1_photo").await, photo);
     let (headers, body) = request(&app, "/media/group/1_photo?download=1", &[], 200).await;
     assert_eq!(body, photo);
@@ -650,6 +696,17 @@ async fn a_row_migration_013_moved_serves_its_file_from_the_old_folder() {
     assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 200);
     assert_eq!(get(&app, "/media/broadcast/100_photo").await, photo);
     request(&app, "/media/thumb/320/broadcast/100_photo", &[], 200).await;
+    // A file of user chat 19 with the row's name, and a file of another size,
+    // stay out of every route.
+    for key in ["3_photo", "4_photo"] {
+        request(&app, &format!("/media/group/{key}"), &[], 404).await;
+        request(&app, &format!("/media/thumb/200/group/{key}"), &[], 404).await;
+        assert_eq!(
+            post(&app, &format!("/media/open-path/group/{key}")).await.0,
+            404
+        );
+    }
+    assert_eq!(get(&app, "/media/user/2_photo").await, photo);
     // A path that climbs out of `-19/` never reaches the old folder.
     request(&app, "/media/group/2_photo", &[], 404).await;
     request(&app, "/media/thumb/200/group/2_photo", &[], 404).await;

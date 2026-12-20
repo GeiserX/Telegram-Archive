@@ -260,12 +260,16 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     .unwrap();
     assert_eq!(split_marker["schema"], "public");
     split.close().await;
-    // A marker written before markers had a schema is upgraded by `migrate`.
+    // A marker written before markers had a schema names only the
+    // database, which may hold several schemas. `migrate` updates its
+    // revision and adds no schema, so it stays unverified until a backup
+    // records the schema it opened.
     let marker_path = root.path().join(".telegram-archive-database.json");
     let mut legacy = marker.clone();
     legacy.as_object_mut().unwrap().remove("schema");
-    legacy["revision"] = "001".into();
-    fs::write(&marker_path, legacy.to_string()).unwrap();
+    let mut stale = legacy.clone();
+    stale["revision"] = "001".into();
+    fs::write(&marker_path, stale.to_string()).unwrap();
     invoke(
         f.base_command()
             .env("DATABASE_URL", &url)
@@ -273,10 +277,18 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
             .arg("migrate"),
         0,
     );
-    let upgraded: serde_json::Value =
+    let updated: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
-    assert_eq!(upgraded, marker);
+    assert_eq!(updated, legacy);
     let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        None
+    );
+    primary.record_backup_database(root.path()).await.unwrap();
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(recorded, marker);
     assert_eq!(
         primary.backup_database_matches(root.path()).await.unwrap(),
         Some(true)

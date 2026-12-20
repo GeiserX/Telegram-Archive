@@ -765,6 +765,41 @@ async fn a_media_location_error_refreshes_waits_and_tries_again() {
     }
 }
 
+// A FloodWait from the refresh after a location error ends the transfer
+// with that FloodWait. It does not wait for the location and try the file
+// again, which could report the download as done after the account hit a
+// FloodWait.
+#[tokio::test]
+async fn a_flood_wait_in_a_location_refresh_ends_the_transfer() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for name in ["LOCATION_NOT_AVAILABLE", "LOCATION_INVALID"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            location: Some((name, 1)),
+            refresh_errors: Mutex::new(vec![RpcError::Flood {
+                seconds: 120,
+                premium: false,
+            }]),
+            policy: Some(policy("BACKOFF_MIN_SECONDS", Some("0"))),
+            ..Default::default()
+        };
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert!(
+            matches!(result, Err(RpcError::Flood { seconds: 120, .. })),
+            "{name}: {result:?}"
+        );
+        let seen = (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap(),
+        );
+        assert_eq!(seen, (1, 1), "{name}");
+        assert!(!path.exists(), "{name}");
+    }
+}
+
 // A location error on every attempt uses MEDIA_REFRESH_MAX_ATTEMPTS and
 // ends with that error, which leaves the row not downloaded, as 9.x
 // raises it on the last attempt (telegram_backup.py:5043-5049).
@@ -876,12 +911,8 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     };
     // RPC, connection and I/O errors keep the old reference and use one
     // more attempt (telegram_backup.py:4913-4915, :5004-5018).
-    let caught: [fn() -> RpcError; 4] = [
+    let caught: [fn() -> RpcError; 3] = [
         rpc,
-        || RpcError::Flood {
-            seconds: 4000,
-            premium: false,
-        },
         || RpcError::Disconnected,
         || RpcError::File(std::io::ErrorKind::Other.into()),
     ];
@@ -906,7 +937,12 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     // InvalidBufferError or SecurityError, which the refresh lets through.
     // A refresh that finds no message (RefreshFile) is not here: it tries the
     // file again, see a_refresh_that_finds_no_message_tries_the_file_again.
-    let passed: [fn() -> RpcError; 6] = [
+    // A FloodWait ends the transfer too: it stops the account on every path.
+    let passed: [fn() -> RpcError; 7] = [
+        || RpcError::Flood {
+            seconds: 4000,
+            premium: false,
+        },
         || RpcError::Protocol,
         || RpcError::Unauthorized,
         || RpcError::CodeExpired,
