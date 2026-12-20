@@ -27,6 +27,13 @@ mod pending;
 mod tests;
 mod verify;
 
+/// A failed message refresh that keeps the old reference, as 9.x does
+/// (telegram_backup.py:4913-4918). A FloodWait is not one: it stops the
+/// account on every path, so the retry pass and verification stop too.
+fn refresh_passes(error: &ta_telegram::Error) -> bool {
+    !matches!(error, ta_telegram::Error::Flood { .. }) && ta_capture::refresh_failure_passes(error)
+}
+
 fn database_error(_: sqlx::Error) -> Failure {
     Failure::failed("Media database operation failed.")
 }

@@ -33,7 +33,7 @@ use ta_db::Database;
 use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 use transport::Source;
-pub use transport::{RefreshPolicy, passing as refresh_failure_passes};
+pub use transport::{RefreshPolicy, passing as refresh_failure_passes, refreshable};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -164,13 +164,19 @@ async fn gap_transfer(
     config: &ta_config::MediaConfig,
     path: &Path,
 ) -> Result<()> {
-    transport::transfer(source, peer, message, file, path, config, None)
+    let mut stop = false;
+    transport::transfer_with_stop(source, peer, message, file, path, config, None, &mut stop)
         .await
         .map_err(|err| match err {
             // As in the sweep: the session is rejected, so the fill ends.
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 Error::Unauthorized
             }
+            // A FloodWait from the message refresh ends the range, as a
+            // FloodWait on a gap-fill history page does: the range counts one
+            // error and no later message in it is requested. A FloodWait from
+            // the download itself costs only the file, as in the sweep.
+            ta_telegram::Error::Flood { .. } if stop => Error::Interrupted,
             _ => Error::Client,
         })
 }
@@ -203,6 +209,9 @@ struct TelegramClient<'a, S> {
     live_migrations: BTreeMap<i64, i64>,
     has_primary: bool,
     failure: Option<CaptureError>,
+    /// A FloodWait that stopped the sweep inside a file transfer. Only
+    /// `download_to` sets it, right before it returns Error::Interrupted.
+    flood: Option<u32>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
     previews: Previews,
@@ -237,6 +246,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             live_migrations: BTreeMap::new(),
             has_primary: false,
             failure: None,
+            flood: None,
             rich_paused: None,
             descriptions_paused: false,
             previews: Previews::history(),
@@ -275,8 +285,14 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         // A swallowed pin, topic or folder failure records an error too.
         // Never let one pass report the previous pass's failure.
         self.failure = None;
+        self.flood = None;
         let batch = self.batch;
         let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
+        if let Err(Error::Interrupted) = result
+            && let Some(seconds) = self.flood.take()
+        {
+            return Err(CaptureError::Flood { seconds });
+        }
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
@@ -696,7 +712,8 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         {
             return Err(Error::Invalid);
         }
-        transport::transfer(
+        let mut stop = false;
+        transport::transfer_with_stop(
             &self.source,
             h.peer,
             message,
@@ -704,6 +721,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             path,
             &self.config.base.media,
             self.cdn.as_ref(),
+            &mut stop,
         )
         .await
         .map_err(|err| match err {
@@ -716,6 +734,15 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             // the sweep before the batch commits.
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 Error::Unauthorized
+            }
+            // A FloodWait from the message refresh stops the account, as in
+            // the retry pass and VERIFY_MEDIA (9x-port-ledger row 16). It ends
+            // the sweep before the batch commits, like a FloodWait on a
+            // history page, so the file is not left pending and no later
+            // request is made. capture reports the FloodWait.
+            ta_telegram::Error::Flood { seconds, .. } if stop => {
+                self.flood = Some(seconds);
+                Error::Interrupted
             }
             err => failed(&mut self.failure, err),
         })?;

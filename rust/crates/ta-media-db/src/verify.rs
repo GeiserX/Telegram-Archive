@@ -8,7 +8,7 @@ use std::{
 };
 use ta_db::Database;
 use ta_media::{
-    MediaRow, WriteOutcome,
+    MediaKey, MediaRow, WriteOutcome,
     atomic::{Replaced, compute_file_hash, ensure_dir, publish_new, replace_committed, sync_dir},
     integrity::{RepairOutcome, missing_under_root, repair_media_row, visible_media_root},
     layout::{
@@ -40,6 +40,9 @@ pub struct VerifyReport {
     pub failed: usize,
     pub refetch: usize,
     pub refetch_failed: usize,
+    /// Rows whose file a download replaced and the archive accepted, by
+    /// digest or size, in the order they were repaired.
+    pub repaired: Vec<MediaKey>,
 }
 
 /// SHA-256 of zero bytes. No complete attachment has this digest.
@@ -135,7 +138,10 @@ pub async fn verify_media(
                 fetch(row, message, file)
             });
             match result {
-                Ok(Fetch::Complete) => report.redownloaded += 1,
+                Ok(Fetch::Complete) => {
+                    report.redownloaded += 1;
+                    report.repaired.push(row.key.clone());
+                }
                 Ok(Fetch::Unavailable) => report.failed += 1,
                 _ => {
                     report.failed += 1;

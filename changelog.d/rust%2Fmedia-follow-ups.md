@@ -1,0 +1,7 @@
+- A FloodWait during a link refresh now stops the account, as every other FloodWait does: in a download, in the media retry pass and in `VERIFY_MEDIA`. Before, the backup kept trying the old link.
+- The backup saves a still under the chat's own folder name when that folder is a link to another disk or to another chat's folder, so the viewer finds it.
+- `VERIFY_MEDIA` saves a still only for a file it accepted, and takes it from the attachment it downloaded. A still no longer comes from a rejected download or from a newer attachment on the same message.
+- A still from Telegram's thumbnail is one request. The backup no longer retries it like a file download.
+- The backup saves stills when the media folder is below a symlinked folder.
+- Stills from the backup and the listener decode under the viewer's limit: 8 images and 2 videos at once in one process.
+- The media retry pass keeps the old file name of a cut file only when no record of another attachment uses that file. Otherwise the old file stays as it is, and the new download gets its own name.

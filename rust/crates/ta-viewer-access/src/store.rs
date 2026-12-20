@@ -3,6 +3,7 @@
 use super::{Config, Failure, Identity, RequestInfo, now};
 
 use sqlx::Error;
+use std::time::Duration;
 use ta_db::Database;
 
 macro_rules! on_pool {
@@ -104,7 +105,11 @@ pub(super) enum Login<'a> {
 
 // Keep the final credential check and the grant snapshot in the same
 // transaction as the session insert. No connection is held while hashing.
-pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<Identity, Failure> {
+pub(super) async fn issue(
+    db: &Database,
+    key: &str,
+    login: Login<'_>,
+) -> Result<(Identity, f64, Vec<String>), Failure> {
     let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
         ($tx:ident, $row_lock:literal, $lock:ident) => {{
@@ -152,6 +157,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                         &ta_db::share_username(id, label.as_deref()), (accounts, refs, Some(legacy), no_download)
                     );
                     user.role = "token";
+                    user.source = Some(id.into());
                     (user, Some(id))
                 }
             };
@@ -167,13 +173,14 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                 .bind(source).bind(timestamp).execute(&mut *$tx).await?;
             // Keep the new session and the newest nine others, as Python
             // evicts before it creates. Clock steps or equal times cannot
-            // sort the new session out.
-            sqlx::query("DELETE FROM viewer_sessions WHERE username=$1 AND token<>$2 AND token NOT IN
+            // sort the new session out. The caller ends the pruned ones in
+            // its cache.
+            let pruned: Vec<String> = sqlx::query_scalar("DELETE FROM viewer_sessions WHERE username=$1 AND token<>$2 AND token NOT IN
                 (SELECT token FROM viewer_sessions WHERE username=$1 AND token<>$2
-                 ORDER BY created_at DESC,token DESC LIMIT 9)")
-                .bind(&user.username).bind(key).execute(&mut *$tx).await?;
+                 ORDER BY created_at DESC,token DESC LIMIT 9) RETURNING token")
+                .bind(&user.username).bind(key).fetch_all(&mut *$tx).await?;
             $tx.commit().await?;
-            Ok(user)
+            Ok((user, timestamp, pruned))
         }};
     }
     // The SQLite writer already owns the lock. On Postgres serialize only
@@ -215,8 +222,7 @@ pub(super) async fn session(
     db: &Database,
     key: &str,
     cfg: &Config,
-    touch: bool,
-) -> Result<Identity, Failure> {
+) -> Result<(Identity, f64), Failure> {
     // The session is the grant snapshot. Expiry of a share link prevents
     // further exchanges only. Explicit revocation ends its sessions too.
     let stored_key = ta_scope::viewer_session_id(key);
@@ -260,22 +266,44 @@ pub(super) async fn session(
             return Err(Failure::DENIED);
         }
     };
-    if touch {
-        let changed = on_pool!(
-            db,
-            pool,
-            sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
-                .bind(timestamp)
-                .bind(&stored_key)
-                .execute(pool)
-                .await?
-                .rows_affected()
-        );
-        if changed == 0 {
-            return Err(Failure::DENIED);
+    user.source = source.map(i64::from);
+    Ok((user, created))
+}
+
+/// The database for session lookups. On a SQLite file it is a small pool of
+/// its own that never waits for a lock another process holds: a cached
+/// session answers at once and an uncached one fails with 503. Every other
+/// query keeps the archive's long busy timeout, which the backup writer needs.
+pub(super) fn reader(db: &Database) -> Database {
+    match db {
+        Database::Sqlite(pool)
+            if !ta_db::sqlite_in_memory(&pool.connect_options())
+                && tokio::runtime::Handle::try_current().is_ok() =>
+        {
+            let options = (*pool.connect_options())
+                .clone()
+                .busy_timeout(Duration::ZERO);
+            Database::Sqlite(
+                sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect_lazy_with(options),
+            )
         }
+        _ => db.clone(),
     }
-    Ok(user)
+}
+
+/// Best-effort update of `last_accessed` through the session reader, so it
+/// never waits for a lock. A failure is ignored.
+pub(super) async fn touch_last_accessed(db: &Database, stored_key: &str, timestamp: f64) {
+    on_pool!(db, pool, {
+        let update = sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
+            .bind(timestamp)
+            .bind(stored_key)
+            .execute(pool);
+        let _ = tokio::time::timeout(Duration::from_secs(2), update).await;
+    })
 }
 
 pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {

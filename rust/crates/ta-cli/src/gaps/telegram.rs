@@ -126,7 +126,9 @@ impl Source for Backup<'_> {
 
 /// A rejected session ends the gap fill, as it ends the sweep: no later chat
 /// can succeed, so the caller stops and reports a sign-in problem. Any other
-/// Telegram error costs only the chat or range it hit.
+/// Telegram error costs only the chat or range it hit. That includes a
+/// FloodWait, on a history page here or on a media refresh (ta-capture
+/// `gap_transfer`), as 9.14.2 counts any failed range as one error.
 pub(super) fn rejected(error: ta_telegram::Error) -> Error {
     match error {
         ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => Error::Unauthorized,

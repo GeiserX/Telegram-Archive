@@ -6,9 +6,21 @@ use std::{
 use ta_db::Database;
 use ta_export::{
     Value, export_timezone,
-    media::{MediaSource, cached_poster, media_source, names_file},
+    media::{LEGACY_CLAIMS, LEGACY_ROWS, MediaSource, cached_poster, confirm_legacy, media_source},
 };
 use tokio::runtime::Handle;
+
+// Runs `$body` with the archive's pool, blocking this thread.
+macro_rules! blocking {
+    ($db:expr, |$pool:ident| $body:expr) => {
+        Handle::current().block_on(async {
+            match $db {
+                Database::Sqlite($pool) => $body,
+                Database::Postgres($pool) => $body,
+            }
+        })
+    };
+}
 
 pub(super) struct Settings {
     pub root: PathBuf,
@@ -41,54 +53,47 @@ pub(super) struct Files<'a>(pub &'a Settings, pub &'a Database);
 
 impl MediaSource for Files<'_> {
     fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf> {
-        media_source(stored, &self.0.root, chat_id, |relative| {
-            self.owns(account_id, chat_id, relative)
+        media_source(stored, &self.0.root, chat_id, |stored, fallback, file| {
+            self.confirms(account_id, chat_id, stored, fallback, file)
         })
     }
 
-    // Runs on the blocking writer thread, as `poster` does. A failed read
-    // confirms nothing.
-    fn owns(&self, account_id: i64, chat_id: i64, relative: &str) -> bool {
-        let Some(name) = relative.rsplit('/').next().filter(|n| !n.is_empty()) else {
-            return false;
-        };
-        let pattern = format!(
-            "%{}",
-            name.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        // The LIKE only narrows the chat's rows to this file name; each stored
-        // form (relative, absolute, Windows) is then matched exactly.
-        const SQL: &str = "SELECT file_path FROM media
-            WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'
-            UNION ALL SELECT file_path FROM media_versions
-            WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'";
-        let paths: sqlx::Result<Vec<String>> = Handle::current().block_on(async {
-            match self.1 {
-                Database::Sqlite(pool) => {
-                    sqlx::query_scalar(SQL)
-                        .bind(account_id)
-                        .bind(chat_id)
-                        .bind(&pattern)
-                        .fetch_all(pool)
-                        .await
-                }
-                Database::Postgres(pool) => {
-                    sqlx::query_scalar(SQL)
-                        .bind(account_id)
-                        .bind(chat_id)
-                        .bind(&pattern)
-                        .fetch_all(pool)
-                        .await
-                }
-            }
-        });
-        paths.is_ok_and(|paths| {
-            paths
-                .iter()
-                .any(|stored| names_file(stored, &self.0.root, relative))
-        })
+    // Runs on the blocking writer thread, as `poster` does.
+    fn confirms(
+        &self,
+        account_id: i64,
+        chat_id: i64,
+        stored: &str,
+        fallback: &str,
+        file: &Path,
+    ) -> bool {
+        confirm_legacy(
+            &self.0.root,
+            stored,
+            fallback,
+            file,
+            |pattern| {
+                blocking!(self.1, |pool| sqlx::query_as(LEGACY_ROWS)
+                    .bind(account_id)
+                    .bind(chat_id)
+                    .bind(pattern)
+                    .fetch_all(pool)
+                    .await)
+                .ok()
+            },
+            |[user, group, channel], pattern| {
+                blocking!(self.1, |pool| sqlx::query_scalar(LEGACY_CLAIMS)
+                    .bind(account_id)
+                    .bind(chat_id)
+                    .bind(user)
+                    .bind(group)
+                    .bind(channel)
+                    .bind(pattern)
+                    .fetch_all(pool)
+                    .await)
+                .ok()
+            },
+        )
     }
 
     fn poster(

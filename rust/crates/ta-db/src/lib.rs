@@ -11,8 +11,11 @@ mod share;
 mod stamp;
 mod viewer;
 
-pub use connect::{connect, postgres_options, read_stamp};
-pub use migrate::{HEAD, Migrated, OPTIONAL_INDEXES, migrate, migrate_report};
+pub use connect::{connect, postgres_options, read_stamp, sqlite_in_memory};
+pub use migrate::{
+    HEAD, Migrated, OPTIONAL_INDEXES, Progress, migrate, migrate_report,
+    migrate_report_with_progress,
+};
 pub use schema::Capabilities;
 pub use settings::{literal_sqlite_name, sqlite_url};
 pub use share::{
@@ -46,6 +49,15 @@ impl Database {
     /// [Database::migrate], and report what it had to leave undone.
     pub async fn migrate_report(&self) -> Result<Migrated> {
         migrate_report(self).await
+    }
+
+    /// [Database::migrate_report], calling `progress` while SQLite works.
+    /// See [migrate_report_with_progress].
+    pub async fn migrate_report_with_progress(
+        &self,
+        progress: impl FnMut() + Send + 'static,
+    ) -> Result<Migrated> {
+        migrate_report_with_progress(self, Some(Box::new(progress))).await
     }
 
     pub async fn close(&self) {

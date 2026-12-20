@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Reader, Source, e, pending::Transfer, rows};
+use super::{Reader, e, pending::Transfer, rows};
 use std::{fs::File, io, time::Duration};
 use ta_capture::RefreshPolicy;
 use ta_config::{Config, Ids};
@@ -78,7 +78,7 @@ async fn transfer(
     refresh: &RefreshPolicy,
     row: &MediaRow,
     message: i64,
-) -> ta_telegram::Result<Result<TempDir, Fetch>> {
+) -> ta_telegram::Result<Result<Fetched, Fetch>> {
     let Ok(id) = i32::try_from(message) else {
         return Ok(Err(Fetch::Unavailable));
     };
@@ -89,11 +89,13 @@ async fn transfer(
     // file is tried again within the same attempts, as 9.x does
     // (telegram_backup.py:4913-4918, :5004-5019).
     let mut current: Option<Download> = None;
-    for _ in 0..refresh.max_attempts {
+    // Telegram's own thumbnail of that same message's attachment.
+    let mut thumb = None;
+    for attempt in 0..refresh.max_attempts {
         let read = tokio::time::timeout(refresh.timeout, reader.lookup(row.chat_id, &[id])).await;
         let found = match read {
             Ok(Ok(mut replies)) => Some(replies.remove(&id).flatten()),
-            Ok(Err(e)) if current.is_some() && ta_capture::refresh_failure_passes(&e) => None,
+            Ok(Err(e)) if current.is_some() && super::refresh_passes(&e) => None,
             Ok(Err(e)) => return Err(e),
             Err(_) => None,
         };
@@ -112,6 +114,7 @@ async fn transfer(
                 {
                     return Ok(Err(Fetch::Unavailable));
                 }
+                thumb = video_thumb(&row.kind, &media);
                 download
             }
             // The first read found no message: nothing to verify against.
@@ -139,18 +142,44 @@ async fn transfer(
             download.await
         };
         match result {
-            Ok(FileOutcome::Saved { .. }) => return Ok(Ok(dir)),
+            Ok(FileOutcome::Saved { .. }) => return Ok(Ok((dir, thumb))),
             Ok(FileOutcome::Exists) => return Ok(Err(Fetch::Failed)),
             Err(Error::RefreshFile | Error::Size) => continue,
+            // The next attempt reads the message again for a new location.
+            // 9.x waits before it, never after the last attempt
+            // (telegram_backup.py:5043-5065).
+            Err(e) if e.is_media_location() => {
+                if attempt + 1 < refresh.max_attempts {
+                    tokio::time::sleep(refresh.location_wait(attempt)).await;
+                }
+            }
             Err(e) => return Err(e),
         }
     }
     Ok(Err(Fetch::Failed))
 }
 
+/// The staged download, and Telegram's own thumbnail of the attachment that
+/// passed verification, for a video.
+type Fetched = (TempDir, Option<Download>);
+
+/// Telegram's thumbnail of a video, an animation or a round video.
+fn video_thumb(kind: &str, media: &e::MessageMedia) -> Option<Download> {
+    if !matches!(kind, "video" | "animation" | "video_note") {
+        return None;
+    }
+    let e::MessageMedia::Document(m) = media else {
+        return None;
+    };
+    let Some(e::Document::Document(d)) = &m.document else {
+        return None;
+    };
+    Download::video_thumb(d)
+}
+
 #[async_trait::async_trait]
 trait Fetcher: Send {
-    async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<TempDir, Fetch>;
+    async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<Fetched, Fetch>;
 }
 
 struct Telegram<'a> {
@@ -159,39 +188,33 @@ struct Telegram<'a> {
     reader: &'a Reader<'a>,
     refresh: &'a RefreshPolicy,
     failure: Option<Error>,
-    /// Rows whose file was downloaded again, for their 320 px stills.
-    fetched: Vec<(MediaRow, i64)>,
 }
 
 #[async_trait::async_trait]
 impl Fetcher for Telegram<'_> {
-    async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<TempDir, Fetch> {
+    async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<Fetched, Fetch> {
         if self.failure.is_some() {
             return Err(Fetch::Unavailable);
         }
-        let fetched =
-            match transfer(self.db, self.reader, self.cfg, self.refresh, row, message).await {
-                Ok(result) => result,
-                Err(
-                    e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
-                ) => {
-                    self.failure = Some(e);
-                    Err(Fetch::Unavailable)
-                }
-                Err(Error::Rpc { .. } | Error::Invalid(_)) => Err(Fetch::Unavailable),
-                Err(_) => Err(Fetch::Failed),
-            };
-        if fetched.is_ok() {
-            self.fetched.push((row.clone(), message));
+        match transfer(self.db, self.reader, self.cfg, self.refresh, row, message).await {
+            Ok(result) => result,
+            Err(
+                e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
+            ) => {
+                self.failure = Some(e);
+                Err(Fetch::Unavailable)
+            }
+            Err(Error::Rpc { .. } | Error::Invalid(_)) => Err(Fetch::Unavailable),
+            Err(_) => Err(Fetch::Failed),
         }
-        fetched
     }
 }
 
 /// The 320 px still of a file verification downloaded again, as 9.x saves
 /// it through _process_media (telegram_backup.py:2844 and :5537-5549).
-/// Telegram's own thumbnail comes first for a video. Best effort.
-async fn still(reader: &Reader<'_>, cfg: &Config, row: &MediaRow, message: i64) {
+/// Telegram's own thumbnail of the verified attachment comes first for a
+/// video. Best effort.
+async fn still(reader: &Reader<'_>, cfg: &Config, row: &MediaRow, thumb: Option<Download>) {
     let Ok(root) = std::path::absolute(&cfg.media_path) else {
         return;
     };
@@ -202,26 +225,7 @@ async fn still(reader: &Reader<'_>, cfg: &Config, row: &MediaRow, message: i64) 
     else {
         return;
     };
-    let telegram = async {
-        if !matches!(row.kind.as_str(), "video" | "animation" | "video_note") {
-            return None;
-        }
-        let id = i32::try_from(message).ok()?;
-        let ids = [id];
-        let lookup = reader.lookup(row.chat_id, &ids);
-        let mut replies = tokio::time::timeout(Duration::from_secs(120), lookup)
-            .await
-            .ok()?
-            .ok()?;
-        let media = replies.remove(&id).flatten()?.media?;
-        let e::MessageMedia::Document(m) = media else {
-            return None;
-        };
-        let Some(e::Document::Document(d)) = &m.document else {
-            return None;
-        };
-        reader.source.read_small(&Download::video_thumb(d)?).await
-    };
+    let telegram = async { reader.source.read_small(thumb.as_ref()?).await };
     let cache = cfg.thumbnail_cache.as_deref();
     ta_thumbnails::still::pregenerate(&root, cache, &path, telegram).await;
 }
@@ -234,7 +238,7 @@ async fn scan(
     account: i32,
     skip: Ids,
     fetcher: &mut impl Fetcher,
-) -> ta_media_db::Result<VerifyReport> {
+) -> ta_media_db::Result<(VerifyReport, Vec<(MediaRow, Option<Download>)>)> {
     let (tx, mut rx) = mpsc::channel::<Request>(1);
     let worker = ta_media_db::verify_media(
         db,
@@ -268,14 +272,24 @@ async fn scan(
             }
         },
     );
+    // Each download's thumbnail waits here, in memory. Only a repair the
+    // archive accepted, by digest or size, gets a still in the cache.
+    let mut fetched = Vec::new();
     let requests = async {
         while let Some(request) = rx.recv().await {
-            let _ = request
-                .reply
-                .send(fetcher.fetch(&request.row, request.message).await);
+            let reply = fetcher
+                .fetch(&request.row, request.message)
+                .await
+                .map(|(dir, thumb)| {
+                    fetched.push((request.row, thumb));
+                    dir
+                });
+            let _ = request.reply.send(reply);
         }
     };
-    tokio::join!(worker, requests).0
+    let report = tokio::join!(worker, requests).0?;
+    fetched.retain(|(row, _)| report.repaired.contains(&row.key));
+    Ok((report, fetched))
 }
 
 pub(super) async fn run(
@@ -291,16 +305,15 @@ pub(super) async fn run(
         reader,
         refresh: RefreshPolicy::from_env(),
         failure: None,
-        fetched: Vec::new(),
     };
-    let report = scan(db, cfg, account, skip, &mut fetcher)
+    let (report, repaired) = scan(db, cfg, account, skip, &mut fetcher)
         .await
         .map_err(|_| ta_backup::Error::Storage)?;
     if let Some(e) = fetcher.failure {
         return Err(e.into());
     }
-    for (row, message) in &fetcher.fetched {
-        still(reader, cfg, row, *message).await;
+    for (row, thumb) in repaired {
+        still(reader, cfg, &row, thumb).await;
     }
     Ok(report)
 }
@@ -321,13 +334,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Fetcher for Synthetic<'_> {
-        async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<TempDir, Fetch> {
+        async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<Fetched, Fetch> {
             self.calls += 1;
             assert!(matches_current(self.db, row, message, 41).await.unwrap());
             assert!(!matches_current(self.db, row, message, 42).await.unwrap());
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("media"), b"abc").unwrap();
-            Ok(dir)
+            Ok((dir, None))
         }
     }
 
@@ -339,18 +352,74 @@ mod tests {
         let path = cfg.media_path.join("7/video");
         std::fs::write(&path, b"x").unwrap();
         let mut fetcher = Synthetic { db: &db, calls: 0 };
-        let r = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
+        let (r, _) = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
         assert_eq!(r.redownloaded, 1);
         assert_eq!(std::fs::read(path).unwrap(), b"abc");
-        let r = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
+        let (r, _) = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
         assert_eq!(r.corrupted, 0);
         assert_eq!(fetcher.calls, 1);
+    }
+
+    // Each download carries the thumbnail of the attachment it fetched. Its
+    // id says which download a still would come from.
+    struct Swapped(Vec<&'static [u8]>);
+    fn thumb(id: i64) -> Download {
+        Download {
+            location: ta_telegram::tl::types::InputDocumentFileLocation {
+                id,
+                access_hash: 0,
+                file_reference: vec![],
+                thumb_size: "m".into(),
+            }
+            .into(),
+            dc: None,
+            expected_bytes: None,
+            max_bytes: 1024,
+        }
+    }
+    fn thumb_id(download: &Download) -> i64 {
+        match &download.location {
+            e::InputFileLocation::InputDocumentFileLocation(l) => l.id,
+            _ => unreachable!(),
+        }
+    }
+    #[async_trait::async_trait]
+    impl Fetcher for Swapped {
+        async fn fetch(&mut self, _: &MediaRow, _: i64) -> Result<Fetched, Fetch> {
+            let bytes = self.0.remove(0);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("media"), bytes).unwrap();
+            Ok((dir, Some(thumb(bytes.len() as i64))))
+        }
+    }
+
+    // The still comes from the attachment whose bytes the archive accepted,
+    // never from a download it rejected or a fresh lookup of the message.
+    #[tokio::test]
+    async fn only_an_accepted_repair_gets_a_still_from_its_verified_attachment() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+        let path = cfg.media_path.join("7/video");
+        std::fs::write(&path, b"x").unwrap();
+        let mut fetcher = Swapped(vec![b"swapped", b"abc"]);
+        let (r, stills) = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
+        assert_eq!(r.redownloaded, 0);
+        assert!(stills.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        let (r, stills) = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
+        assert_eq!(r.redownloaded, 1);
+        let ids: Vec<i64> = stills
+            .iter()
+            .map(|(_, t)| thumb_id(t.as_ref().unwrap()))
+            .collect();
+        assert_eq!(ids, [3]);
     }
 
     struct Reject(Fetch);
     #[async_trait::async_trait]
     impl Fetcher for Reject {
-        async fn fetch(&mut self, _: &MediaRow, _: i64) -> Result<TempDir, Fetch> {
+        async fn fetch(&mut self, _: &MediaRow, _: i64) -> Result<Fetched, Fetch> {
             Err(self.0)
         }
     }
@@ -364,11 +433,11 @@ mod tests {
         }
         let original = cfg.media_path.join("8/other");
         std::fs::write(&original, b"x").unwrap();
-        let result = scan(&db, &cfg, 1, Ids::new(), &mut Reject(Fetch::Unavailable))
+        let (result, _) = scan(&db, &cfg, 1, Ids::new(), &mut Reject(Fetch::Unavailable))
             .await
             .unwrap();
         assert_eq!((result.failed, result.refetch), (2, 0));
-        let result = scan(&db, &cfg, 1, Ids::new(), &mut Reject(Fetch::Failed))
+        let (result, _) = scan(&db, &cfg, 1, Ids::new(), &mut Reject(Fetch::Failed))
             .await
             .unwrap();
         assert_eq!((result.failed, result.refetch), (2, 1));
@@ -439,6 +508,76 @@ mod tests {
 
     fn refresh_policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
         RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
+    }
+
+    // The first `failures` saves fail with a media location error.
+    struct Located {
+        name: &'static str,
+        failures: usize,
+        saves: AtomicUsize,
+        lookups: AtomicUsize,
+    }
+    impl Source for Located {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            Ok([(1, Some(document(41, 3)))].into())
+        }
+    }
+    impl Transfer for Located {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            if self.saves.fetch_add(1, Ordering::Relaxed) < self.failures {
+                return Err(Error::Rpc {
+                    code: 400,
+                    name: self.name.into(),
+                    value: None,
+                });
+            }
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+
+    // Verification re-downloads through 9.x's download loop
+    // (telegram_backup.py:2844, :5039-5065): a media location error reads
+    // the message again, waits and tries the file again. On every attempt
+    // it ends as a failed repair, as an expired reference does.
+    #[tokio::test]
+    async fn a_media_location_error_in_verification_reads_the_message_again() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        let refresh = refresh_policy("BACKOFF_MIN_SECONDS", Some("0"));
+        for (name, failures, repaired, seen) in [
+            ("LOCATION_NOT_AVAILABLE", 1, true, (2, 2)),
+            ("LOCATION_INVALID", 1, true, (2, 2)),
+            ("LOCATION_INVALID", usize::MAX, false, (3, 3)),
+        ] {
+            let source = Located {
+                name,
+                failures,
+                saves: AtomicUsize::new(0),
+                lookups: AtomicUsize::new(0),
+            };
+            let started = std::time::Instant::now();
+            let result = transfer(&db, &source, &cfg, &refresh, &video(), 1)
+                .await
+                .unwrap();
+            assert!(started.elapsed() >= Duration::from_millis(500), "{name}");
+            assert_eq!(result.is_ok(), repaired, "{name} {failures}");
+            if !repaired {
+                assert!(matches!(result, Err(Fetch::Failed)), "{name}");
+            }
+            let counts = (
+                source.saves.load(Ordering::Relaxed),
+                source.lookups.load(Ordering::Relaxed),
+            );
+            assert_eq!(counts, seen, "{name} {failures}");
+        }
     }
 
     // Verification tries a file MEDIA_REFRESH_MAX_ATTEMPTS times, as 9.x
@@ -578,5 +717,18 @@ mod tests {
         let (result, saves, _) = verify_with(Refresh::Fails(|| Error::Invalid("protocol"))).await;
         assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
         assert_eq!(saves, 1);
+    }
+
+    // A FloodWait stops verification for the account, as on every other path.
+    // A refresh that meets one does not try the old reference again.
+    #[tokio::test]
+    async fn a_flood_during_a_refresh_stops_verification() {
+        let flood = || Error::Flood {
+            seconds: 4000,
+            premium: false,
+        };
+        let (result, saves, lookups) = verify_with(Refresh::Fails(flood)).await;
+        assert!(matches!(result, Err(Error::Flood { .. })), "{result:?}");
+        assert_eq!((saves, lookups), (1, 2));
     }
 }
