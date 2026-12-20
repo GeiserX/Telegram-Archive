@@ -869,7 +869,7 @@ FILES = {
     "1001/photo_1.jpg": b"synthetic photo one\n",
     "-2002/report.bin": bytes(range(256)),
     "-1000000003003/a_sticker.webm": b"synthetic webm sticker",
-    "4004/legacy.jpg": b"synthetic file in a stale positive folder",
+    "4004/123456789012_legacy.jpg": b"synthetic file in a stale positive folder",
     "avatars/chats/-2002_55.jpg": b"synthetic avatar without a row",
 }
 LINKS = {"shared/photo_1.jpg": "../1001/photo_1.jpg", "shared/dangling.jpg": "../gone/none.jpg"}
@@ -972,7 +972,7 @@ def fixture_rows(media: Path, *, orphans: bool) -> list[tuple[str, dict]]:
         media_row("m-photo", PRIVATE, 1, "photo", "1001/photo_1.jpg", "photo_1.jpg", "image/jpeg", width=4, height=3),
         media_row("m-doc", GROUP, 1, "document", "-2002/report.bin", "report.bin", "application/octet-stream"),
         media_row("m-sticker", FORUM, 10, "video", "-1000000003003/a_sticker.webm", "a_sticker.webm", "video/webm"),
-        media_row("m-legacy", BROADCAST, 100, "photo", "4004/legacy.jpg", "legacy.jpg", "image/jpeg"),
+        media_row("m-legacy", BROADCAST, 100, "photo", "4004/123456789012_legacy.jpg", "legacy.jpg", "image/jpeg"),
         media_row("m-shared", PRIVATE, 2, "photo", "shared/photo_1.jpg", "photo_1.jpg", "image/jpeg"),
         media_row("m-dangling", GROUP, 2, "photo", "shared/dangling.jpg", "dangling.jpg", "image/jpeg"),
         media_row("m-relative", PRIVATE, BIG_ID, "document", "rel:1001/photo_1.jpg", "photo_1.jpg"),
