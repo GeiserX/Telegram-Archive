@@ -605,7 +605,11 @@ type SessionStamps = (Stamp, Stamp, Stamp);
 type Stamps = Vec<SessionStamps>;
 
 fn session_stamps(path: &Path) -> Result<SessionStamps> {
-    let journal = stamp(&sidecar(path, "-journal"))?;
+    // A session and its WAL can fit even when the longer journal name cannot.
+    let journal = match stamp(&sidecar(path, "-journal")) {
+        Err(Error::File(e)) if e.kind() == std::io::ErrorKind::InvalidFilename => None,
+        result => result?,
+    };
     // SQLite may need the journal to roll back an interrupted transaction.
     // A zero-length journal after a clean commit needs no recovery.
     if journal.is_some_and(|(size, ..)| size > 0) {

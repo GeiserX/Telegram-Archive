@@ -633,7 +633,14 @@ mod publication {
         // Keep cleanup with publish, including when the destination exists.
         let mut staged = tempfile::TempPath::try_from_path(src)?;
         staged.disable_cleanup(true);
-        staged.persist_noclobber(dst).map_err(|e| e.error)
+        // tempfile passes long paths to Win32 as-is. Let std's hard-link
+        // fallback retry with extended paths when the move cannot publish.
+        staged
+            .persist_noclobber(dst)
+            .map_err(|e| match e.error.kind() {
+                ErrorKind::AlreadyExists => e.error,
+                _ => ErrorKind::Unsupported.into(),
+            })
     }
 
     #[cfg(not(windows))]
@@ -676,6 +683,13 @@ fn windows_publication_does_not_need_hard_links() {
     let err = rename_new(&Directory, &src, &dst).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+    assert_eq!(std::fs::read(&src).unwrap(), b"later");
+
+    // Force a failed move even where the OS accepts long paths. The
+    // publisher still needs the staged bytes for its hard-link fallback.
+    let missing = parent.path().join("missing").join("file");
+    let err = rename_new(&Directory, &src, &missing).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
     assert_eq!(std::fs::read(&src).unwrap(), b"later");
 }
 

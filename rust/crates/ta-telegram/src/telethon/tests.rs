@@ -3118,6 +3118,24 @@ async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_liv
 
 #[cfg(unix)]
 #[tokio::test]
+async fn imports_when_only_the_rollback_journal_name_is_too_long() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("n".repeat(241));
+    let [live, _, _] = telethon_files(&dir);
+    // The session and its WAL fit in 255 bytes, but its rollback journal cannot.
+    assert!(sidecar(&live, "-wal").file_name().unwrap().len() <= 255);
+    assert!(sidecar(&live, "-journal").file_name().unwrap().len() > 255);
+    let key = random_key();
+    let short = root.path().join("short.session");
+    fs81_session(&short, &key).await;
+    fs::rename(short, live).unwrap();
+
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn firststart81_an_explicit_import_reports_an_existing_store_even_while_9x_runs() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("exists81");
