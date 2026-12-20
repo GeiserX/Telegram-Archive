@@ -29,6 +29,8 @@ export TA_MEDIA_TEST_SOCKET="$socket"
 createdb jobs_test
 export TA_JOBS_TEST_SOCKET="$socket"
 createdb events_test
+createdb viewer_start_test
+export TA_VIEWER_START_TEST_SOCKET="$socket"
 export TA_EVENTS_TEST_SOCKET="$socket"
 createdb admin_test
 export TA_ADMIN_TEST_SOCKET="$socket"
