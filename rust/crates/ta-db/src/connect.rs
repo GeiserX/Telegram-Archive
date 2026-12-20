@@ -566,17 +566,27 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Re
             .idle_timeout(None)
             .max_lifetime(None);
     }
-    let target = options.get_filename().display().to_string();
+    let target = options.get_filename().to_path_buf();
     pool.connect_with(options)
         .await
         .map(Database::Sqlite)
         .map_err(|error| {
             // SQLITE_NOTADB stays its own error: status reports such a file
             // with the 9.x diagnostic.
-            if crate::sqlite_code(&error).map(|code| code & 0xff) == Some(26) {
-                Error::NotDatabase
-            } else {
-                open_failed(target, sqlx_cause(&error), error.into())
+            match crate::sqlite_code(&error) {
+                Some(code) if code & 0xff == 26 => Error::NotDatabase,
+                // A non-creating open also reports CANTOPEN for a missing
+                // archive. A failed permission check must not look missing.
+                Some(code)
+                    if code & 0xff == 14
+                        && !create
+                        && !memory
+                        && matches!(target.try_exists(), Ok(false)) =>
+                {
+                    let kind = Error::SqliteNotFound(code);
+                    open_failed(target.display(), kind.to_string(), kind)
+                }
+                _ => open_failed(target.display(), sqlx_cause(&error), error.into()),
             }
         })
 }

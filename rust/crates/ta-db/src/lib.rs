@@ -104,6 +104,8 @@ pub enum Error {
     Postgres(String),
     #[error("archive database operation failed")]
     SqliteAccess(i32),
+    #[error("file not found")]
+    SqliteNotFound(i32),
     #[error("archive database operation failed")]
     PermissionDenied,
     #[error("archive database operation failed")]
@@ -162,10 +164,7 @@ pub enum Error {
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
         if let Some(code) = sqlite_code(&error) {
-            return match code & 0xff {
-                3 | 14 => Self::SqliteAccess(code),
-                _ => Self::sqlite(code).unwrap_or(Self::Sql),
-            };
+            return Self::sqlite_failure(code);
         }
         match error {
             sqlx::Error::PoolTimedOut => Self::PoolTimedOut,
@@ -184,6 +183,13 @@ impl From<sqlx::Error> for Error {
 }
 
 impl Error {
+    fn sqlite_failure(code: i32) -> Self {
+        match code & 0xff {
+            3 | 14 => Self::SqliteAccess(code),
+            _ => Self::sqlite(code).unwrap_or(Self::Sql),
+        }
+    }
+
     /// The advice for a SQLite result code, extended or primary.
     fn sqlite(code: i32) -> Option<Self> {
         match code & 0xff {
