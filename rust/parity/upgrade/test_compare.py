@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from rust.parity.upgrade import compare
+from rust.parity.upgrade import answers
 
 # ---------------------------------------------------------------------------
 # Pure pieces
@@ -718,3 +719,26 @@ def test_v10_columns_come_from_the_ta_db_list(tmp_path):
     listed.write_text("OTHER = ()\n", encoding="utf-8")
     with pytest.raises(ValueError):
         compare.v10_columns(listed)
+
+
+def _folder_answer(rows):
+    body = {"folders": rows}
+    return {
+        "status": 200,
+        "body": body,
+        "headers": {"content-length": [str(len(json.dumps(body, separators=(",", ":"))))]},
+    }
+
+
+def test_python_migrated_viewer_allows_only_empty_native_folders():
+    """A Python-migrated archive has folders in 9.x but none in the v10 viewer until backup migrate."""
+    python = _folder_answer([{"id": 3, "title": "Synthetic folder"}])
+    empty_native = _folder_answer([])
+
+    expected = answers.expect_unmigrated_folders(python, empty_native)
+
+    assert answers.first_diff(expected, empty_native) is None
+
+    different_native = _folder_answer([{"id": 9, "title": "Different folder"}])
+    expected = answers.expect_unmigrated_folders(python, different_native)
+    assert answers.first_diff(expected, different_native) is not None
