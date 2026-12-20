@@ -165,20 +165,33 @@ fn routes(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// Resolve the last fallible settings before consuming the clean-stop record.
+pub struct Prepared {
+    app: Arc<App>,
+    enabled: bool,
+}
+
+pub async fn prepare(db: Database) -> Result<Prepared, String> {
+    let app = App::new(db, Settings::from_env());
+    let enabled = ta_db::optional_viewer_startup("Viewer push keys unavailable", || app.try_keys())
+        .await?
+        .flatten()
+        .is_some();
+    Ok(Prepared { app, enabled })
+}
+
 /// Share one subscription registry with the authenticated socket routes and
 /// the independently authenticated SQLite notification receiver. In full
 /// mode each live `new_message` notification also queues one Web Push.
-pub async fn split_routes(
-    db: Database,
+pub fn split_routes(
+    Prepared { app, enabled }: Prepared,
     file: &std::path::Path,
 ) -> (Router, Router, bool, Updates, Delivery) {
-    let app = App::new(db, Settings::from_env());
     let task = if app.settings.mode == "full" {
         push::start(&app)
     } else {
         None
     };
-    let enabled = app.keys().await.is_some();
     let updates = Updates(Arc::downgrade(&app));
     let delivery = Delivery {
         app: Arc::downgrade(&app),

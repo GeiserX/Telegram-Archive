@@ -141,6 +141,8 @@ services:
     #       cpus: '0.5'
     #       memory: 512M
 
+  # On upgrade, start telegram-backup first and wait for its migration to finish.
+  # While the viewer waits for a database lock, up -d --wait can report it unhealthy.
   telegram-viewer:
     <<: *hardening
     image: drumsergio/archive-tg-viewer:10.0.0
