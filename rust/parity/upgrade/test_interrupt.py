@@ -207,6 +207,27 @@ def test_only_the_v10_identity_record_is_allowed_as_an_extra_file():
     assert without_v10_indexes(state) == state[3:]
 
 
+def test_only_a_well_formed_v10_folder_ref_is_allowed():
+    sql = "CREATE TABLE chat_folders (\n\tid INTEGER NOT NULL, \n\taccount_id INTEGER, \n\tPRIMARY KEY (account_id, id)\n)"
+    added = sql.replace("account_id INTEGER, ", "account_id INTEGER, ref VARCHAR(22), ")
+    python = [
+        f"after-migrate schema {('table', 'chat_folders', 'chat_folders', sql)!r}",
+        "after-migrate chat_folders columns ['id', 'account_id']",
+        "after-migrate chat_folders {'id': 2, 'account_id': 1}",
+    ]
+    candidate = [
+        f"after-migrate schema {('table', 'chat_folders', 'chat_folders', added)!r}",
+        "after-migrate chat_folders columns ['id', 'account_id', 'ref']",
+        "after-migrate chat_folders {'id': 2, 'account_id': 1, 'ref': '" + "A" * 21 + "_'}",
+    ]
+    assert without_v10_indexes(candidate) == python
+    for bad in (None, "short", "A" * 21 + "!"):
+        row = f"after-migrate chat_folders {{'id': 2, 'account_id': 1, 'ref': {bad!r}}}"
+        assert without_v10_indexes([row]) == [row]
+    other = "after-migrate chats {'id': 2, 'ref': '" + "A" * 22 + "'}"
+    assert without_v10_indexes([other]) == [other]
+
+
 def test_identity_record_is_recognised_under_any_state_label():
     record = '["sha256", "backup/.telegram-archive-database.json", "' + "e" * 64 + '"]'
     for label in ("resume", "no-repeats", "tree"):

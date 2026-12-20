@@ -15,11 +15,13 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ..upgrade.interrupt import V10_COLUMNS
 from . import postgres
 
 REFERENCE = [sys.executable, "-B", "-m", "rust.parity.backup.reference"]
 DEFAULT_FIXTURE = Path(__file__).with_name("fixtures") / "history.json"
 DATABASE = "archive.sqlite"
+REF = re.compile(r"[A-Za-z0-9_-]{22}")
 
 
 def encode(value):
@@ -57,22 +59,33 @@ def sqlite_tables(root):
         yield read()
 
 
-def rows(root, refs, socket=None):
+def bind(refs, identity, token, name):
+    """Bind a generated reference once per archive, across all restarts."""
+    if not isinstance(token, str) or not REF.fullmatch(token):
+        raise ValueError(f"malformed {name}")
+    if refs.setdefault(identity, token) != token or len(set(refs.values())) != len(refs):
+        raise ValueError(f"changed or reused {name}")
+
+
+def rows(root, refs, socket=None, *, rust=False):
+    """The archive's rows. A column v10 adds to a 9.x table (V10_COLUMNS) is
+    left out, once its value is a bound reference. Only a row 9.x wrote since
+    v10 last ran may hold NULL there, so NULL fails after a Rust step."""
     with postgres.tables(socket, root.name) if socket else sqlite_tables(root) as tables:
         for table, cursor in tables:
             columns = [field[0] for field in cursor.description]
-            yield encode(["columns", table, sorted(columns)])
+            v10 = {column for name, column in V10_COLUMNS if name == table} & set(columns)
+            yield encode(["columns", table, sorted(set(columns) - v10)])
             for row in cursor:
                 record = {key: cell(key, value, root) for key, value in zip(columns, row, strict=True)}
                 if table == "chats":
-                    # Bind a generated reference once per archive, across all restarts.
                     identity = record["account_id"], record["id"]
-                    token = record["ref"]
-                    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", token):
-                        raise ValueError("malformed chats.ref")
-                    if refs.setdefault(identity, token) != token or len(set(refs.values())) != len(refs):
-                        raise ValueError("changed or reused chats.ref")
+                    bind(refs, identity, record["ref"], "chats.ref")
                     record["ref"] = identity
+                for column in sorted(v10):
+                    token = record.pop(column)
+                    if token is not None or rust:
+                        bind(refs, (table, record["account_id"], record["id"]), token, f"{table}.{column}")
                 yield encode(["row", table, record])
 
 
@@ -98,9 +111,9 @@ def disk(root, socket=None):
                 yield encode(["sha256", name, hashlib.file_digest(stream, "sha256").hexdigest()])
 
 
-def snapshot(root, trace, refs, socket=None):
+def snapshot(root, trace, refs, socket=None, *, rust=False):
     return (
-        sorted(rows(root, refs, socket))
+        sorted(rows(root, refs, socket, rust=rust))
         + sorted(disk(root, socket))
         + [encode(["traffic", request]) for request in trace]
     )
@@ -121,7 +134,7 @@ def run(command, fixture, index, root, refs, socket=None):
     trace = json.loads(result.stdout)
     if not isinstance(trace, list):
         raise ValueError("expected a JSON request array on stdout")
-    return snapshot(root, trace, refs, socket)
+    return snapshot(root, trace, refs, socket, rust=command != REFERENCE)
 
 
 def compare(fixture, candidate, backend="sqlite", *, first=None):

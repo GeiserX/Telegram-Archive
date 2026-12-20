@@ -185,6 +185,69 @@ def apply_request_bodies(spec: dict) -> None:
             op["requestBody"] = body
 
 
+def apply_v10_viewer_contracts(spec: dict) -> None:
+    """Document the Rust v10 viewer additions alongside the 9.x routes."""
+    paths = spec.get("paths", {})
+    chats = paths.get("/api/chats", {}).get("get", {})
+    params = chats.setdefault("parameters", [])
+    if not any(p.get("name") == "folder" for p in params):
+        params.insert(
+            next((i for i, p in enumerate(params) if p.get("name") == "viewer_auth"), len(params)),
+            {
+                "name": "folder",
+                "in": "query",
+                "required": False,
+                "description": "Opaque account-qualified folder reference. Prefer this over folder_id.",
+                "schema": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "Folder"},
+            },
+        )
+    if not any(p.get("name") == "folder_account_id" for p in params):
+        index = next((i for i, p in enumerate(params) if p.get("name") == "folder"), len(params))
+        params.insert(
+            index,
+            {
+                "name": "folder_account_id",
+                "in": "query",
+                "required": False,
+                "description": "Legacy account id paired with folder_id.",
+                "schema": {"anyOf": [{"type": "integer"}, {"type": "null"}], "title": "Folder Account Id"},
+            },
+        )
+    chats["description"] = (
+        chats.get("description", "")
+        + "\n\nv10 also accepts the opaque folder reference `folder`; `folder_id` remains for legacy clients."
+    )
+    folders = paths.get("/api/folders", {}).get("get", {})
+    folders["description"] = (
+        folders.get("description", "")
+        + "\n\nv10 returns an opaque `ref` for each account-qualified folder. The numeric `id` is retained for legacy clients."
+    )
+    folder_response = folders.get("responses", {}).get("200", {})
+    folder_schema = folder_response.get("content", {}).get("application/json", {}).get("schema")
+    if folder_schema == {}:
+        folder_response.setdefault("content", {}).setdefault("application/json", {})["schema"] = {
+            "type": "object",
+            "required": ["folders"],
+            "properties": {
+                "folders": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["ref", "id", "title", "sort_order", "chat_count"],
+                        "properties": {
+                            "ref": {"type": "string", "description": "Opaque account-qualified folder reference."},
+                            "id": {"type": "integer"},
+                            "title": {"type": "string"},
+                            "emoticon": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "sort_order": {"type": "integer"},
+                            "chat_count": {"type": "integer"},
+                        },
+                    },
+                },
+            },
+        }
+
+
 def main() -> None:
     sys.path.insert(0, str(ROOT))
     with tempfile.TemporaryDirectory() as tmp:
@@ -196,6 +259,7 @@ def main() -> None:
 
         spec = app.openapi()
     apply_request_bodies(spec)
+    apply_v10_viewer_contracts(spec)
     OUT.write_text(
         json.dumps(spec, separators=(",", ":"), ensure_ascii=False),
         encoding="utf-8",

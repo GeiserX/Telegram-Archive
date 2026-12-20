@@ -1,9 +1,17 @@
 use crate::{Capabilities, Database, Error, Result, schema::Session};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const HEAD: &str = "044";
+
+fn folder_ref_is_well_formed(value: &str) -> bool {
+    value.len() == 22
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
 
 /// Create an empty archive or upgrade a supported archive. All
 /// DDL, backfills and bookkeeping share a single transaction and lock.
@@ -321,15 +329,25 @@ fn read_only(error: &sqlx::Error) -> bool {
         if e.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == 8 && c != DBMOVED))
 }
 
+// PostgreSQL insufficient_privilege: the role does not own the table.
+fn not_owner(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(e) if e.code().as_deref() == Some("42501"))
+}
+
 // columns.txt is the ORM's table, ordered primary key and non-key columns.
 // Extra columns and private rollback tables can survive Python upgrades.
+// V10_COLUMNS are v10's own: a 9.x archive at the head lacks them until
+// v10 adds them.
+const V10_COLUMNS: &[(&str, &str)] = &[("chat_folders", "ref")];
+
 fn validate(schema: &Capabilities) -> Result<()> {
     for row in include_str!("../sql/columns.txt").lines() {
         let mut fields = row.split_ascii_whitespace();
         let table = fields.next().unwrap();
         let key = fields.next().unwrap().split(',');
         if !schema.primary_key(table).iter().map(String::as_str).eq(key)
-            || !fields.all(|name| schema.has_column(table, name))
+            || !fields
+                .all(|name| schema.has_column(table, name) || V10_COLUMNS.contains(&(table, name)))
         {
             return Err(Error::Incompatible);
         }
@@ -357,6 +375,27 @@ impl Session<'_> {
         if stamp.as_deref() == Some(HEAD) {
             // Refuse a broken archive before any DDL or backfill touches it.
             validate(&before)?;
+            // 9.x never writes a folder ref. Add the column and fill the refs
+            // 9.x left empty. A read-only archive keeps working without them:
+            // the viewer lists no folder that has no ref.
+            if before.has_table("chat_folders") {
+                let has_ref = before.has_column("chat_folders", "ref") || {
+                    const SQL: &str = "ALTER TABLE chat_folders ADD COLUMN ref VARCHAR(22)";
+                    let added = match self {
+                        Self::Sqlite(c) => sqlx::raw_sql(SQL).execute(&mut **c).await.map(|_| ()),
+                        Self::Postgres(c) => sqlx::raw_sql(SQL).execute(&mut **c).await.map(|_| ()),
+                    };
+                    match added {
+                        Ok(()) => true,
+                        Err(error) if read_only(&error) => false,
+                        Err(error) if not_owner(&error) => return Err(Error::FolderRefNotOwner),
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                if has_ref {
+                    self.fill_folder_refs(true).await?;
+                }
+            }
             // At the head only the optional indexes can be missing, so a
             // read-only archive keeps working without them, as on 9.x.
             return self.extend(true).await;
@@ -565,6 +604,16 @@ impl Session<'_> {
             };
         }
         add!("chats", "avatar_photo_id", "BIGINT");
+        add!("chat_folders", "ref", "VARCHAR(22)");
+        // A pre-022 SQLite archive is rebuilt from sqlite_core.sql, which
+        // already has this column. Inspect after the additive DDL so the
+        // rebuild path gets the same backfill as a stamped archive.
+        if before.has_table("chat_folders") {
+            let schema = self.inspect().await?;
+            if schema.has_column("chat_folders", "ref") {
+                self.fill_folder_refs(false).await?;
+            }
+        }
         add!("media", "skip_reason", "VARCHAR(16)");
         add!("media_transcripts", "options_tag", "VARCHAR(16)");
         add!("messages", "edit_hide", "INTEGER");
@@ -590,6 +639,64 @@ impl Session<'_> {
             }
             Self::Postgres(_) => {
                 dates!("TIMESTAMP WITHOUT TIME ZONE");
+            }
+        }
+        Ok(())
+    }
+
+    /// Give every chat folder a well-formed ref of its own. A NULL, malformed
+    /// or repeated ref is replaced; the first row in (account_id, id) order
+    /// keeps a repeated one. With `allow_read_only`, a read-only SQLite
+    /// archive stops filling instead of failing.
+    async fn fill_folder_refs(&mut self, allow_read_only: bool) -> Result<()> {
+        let rows: Vec<(i32, i32, Option<String>)> = match self {
+            Self::Sqlite(c) => {
+                sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+                    .fetch_all(&mut **c)
+                    .await?
+            }
+            Self::Postgres(c) => {
+                sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+                    .fetch_all(&mut **c)
+                    .await?
+            }
+        };
+        let mut used = HashSet::new();
+        for (account, id, reference) in rows {
+            if reference.as_deref().is_some_and(|value| {
+                folder_ref_is_well_formed(value) && used.insert(value.to_owned())
+            }) {
+                continue;
+            }
+            let reference = loop {
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|_| Error::Sql)?;
+                let candidate = URL_SAFE_NO_PAD.encode(bytes);
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            const UPDATE: &str = "UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3";
+            let updated = match self {
+                Self::Sqlite(c) => sqlx::query(UPDATE)
+                    .bind(&reference)
+                    .bind(account)
+                    .bind(id)
+                    .execute(&mut **c)
+                    .await
+                    .map(|_| ()),
+                Self::Postgres(c) => sqlx::query(UPDATE)
+                    .bind(&reference)
+                    .bind(account)
+                    .bind(id)
+                    .execute(&mut **c)
+                    .await
+                    .map(|_| ()),
+            };
+            match updated {
+                Ok(()) => {}
+                Err(error) if allow_read_only && read_only(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
