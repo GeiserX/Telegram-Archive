@@ -17,6 +17,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - The backup imports existing Telegram logins on first start. Keep a verified 9.x snapshot for rollback. Owners can still approve a new sign-in by QR or phone.
 - If you installed the viewer as a web app, Chrome may ask once to approve the new name, Archive-TG. On iOS, remove the old Home Screen icon and add the viewer again to see the new name.
 - Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer when you keep the 10.0 database.
+- The first 10.0 viewer start clears every stored push subscription, and so does any start after a stop that was not clean. Each browser subscribes again the next time it opens the viewer, so notifications stop on that device until then.
 - API clients must accept [UTC timestamps and JSON booleans](../rust-rewrite/API-10.md). In particular, `edit_hide` is now `true`, `false` or `null`. Update clients that expect an integer before updating the server. For Archive TG on iOS, install 0.2.6 or later first.
 - The v10 viewer returns an opaque `ref` for every folder. Use `GET /api/chats?folder=<ref>` for folder tabs. Keep `folder_id` for older clients, and send `folder_account_id` only when a legacy numeric id needs disambiguation.
 - On first start, the backup adds a `ref` column to `chat_folders`, as a 9.x migration would. On PostgreSQL, only the role that owns the table can do that. This is the role that ran the 9.x migrations. If the backup connects with another role, it stops and names the table. Start it once with the owner role, or run `ALTER TABLE chat_folders OWNER TO <backup role>`. 9.x ignores the new column, so rollback still works.
@@ -229,11 +230,11 @@ sh ../ta-rollback/rollback-viewer.sh --revoke-all
 
 The script revokes viewer logins, checks the session table is empty and starts only the selected viewer. Share links and messages stay intact. If the check fails, leave both applications stopped. Start any extra 9.14.2 viewers only after it succeeds.
 
-For a native rollback, supply the restored viewer settings in the 9.14.2 Python environment and run `python - --revoke-all < ../ta-rollback/prepare_viewer_rollback.py` before launching the viewer.
+For a native rollback, supply the restored viewer settings in the 9.14.2 Python environment and run `python ../ta-rollback/prepare_viewer_rollback.py --revoke-all` before launching the viewer. This command works in bash, cmd.exe and PowerShell.
 
 Check account access, history, search, media and sync positions. If you used the script, resume capture with `docker compose up -d telegram-backup`. Confirm the next backup for each account.
 
-To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). If 9.x changed viewer accounts, share links or push subscriptions, the first 10.0 viewer start clears every stored push subscription, including the ones 9.x added. Browsers subscribe again when the app is opened.
+To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). Returning to 10.0 always clears every stored push subscription on the first viewer start, including subscriptions added by 9.x. Browsers subscribe again the next time they open the viewer.
 
 ## The routine upgrade
 

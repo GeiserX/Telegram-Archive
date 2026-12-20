@@ -507,6 +507,9 @@ async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, ca
     status = await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{database}"})
 
     assert status == 1
-    assert "hot rollback journal: open the database read-write once with 9.x (or sqlite3) and retry" in capsys.readouterr().err
+    assert (
+        "hot rollback journal: open the database read-write once with 9.x (or sqlite3) and retry"
+        in capsys.readouterr().err
+    )
     assert database.read_bytes() == database_before
     assert journal.read_bytes() == journal_before
