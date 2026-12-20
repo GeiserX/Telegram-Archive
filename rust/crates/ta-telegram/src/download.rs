@@ -621,6 +621,22 @@ mod publication {
 mod publication {
     use super::{Directory, ErrorKind, Path};
 
+    #[cfg(windows)]
+    pub(super) fn rename_new(_: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        // tempfile passes NUL-terminated paths to MoveFileExW on Windows.
+        if src.as_os_str().as_encoded_bytes().contains(&0)
+            || dst.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // On Windows persist_noclobber uses MoveFileExW with flags zero.
+        // Keep cleanup with publish, including when the destination exists.
+        let mut staged = tempfile::TempPath::try_from_path(src)?;
+        staged.disable_cleanup(true);
+        staged.persist_noclobber(dst).map_err(|e| e.error)
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn rename_new(_: &Directory, _: &Path, _: &Path) -> std::io::Result<()> {
         Err(ErrorKind::Unsupported.into())
     }
