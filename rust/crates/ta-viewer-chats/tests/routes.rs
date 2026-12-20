@@ -32,7 +32,7 @@ const FIXTURE: &str = r#"
     VALUES (2,7,9,'2024-01-01 00:00:00'),(2,7,NULL,'2024-01-01 00:00:00');
     INSERT INTO forum_topics (account_id,id,chat_id,title,is_pinned)
     VALUES (1,1,7,'General',0),(1,2,7,'Pinned',1),(2,1,7,'Other',0);
-    INSERT INTO chat_folders (account_id,id,title,sort_order) VALUES (1,2,'First',2),(2,2,'Second',1),(1,3,'Empty',0);
+    INSERT INTO chat_folders (account_id,id,ref,title,sort_order) VALUES (1,2,'folder-first-ref','First',2),(2,2,'folder-second-ref','Second',1),(1,3,'folder-empty-ref','Empty',0);
     INSERT INTO chat_folder_members (account_id,folder_id,chat_id) VALUES (1,2,7),(2,2,7),(2,2,-4);
 "#;
 
@@ -138,11 +138,11 @@ async fn check_routes(db: Database) {
     assert_eq!(
         get(&all, "/api/folders").await["folders"],
         json!([
-        {"id":2,"account_id":2,"title":"Second","sort_order":1,"chat_count":2,"emoticon":null},
-        {"id":2,"account_id":1,"title":"First","sort_order":2,"chat_count":1,"emoticon":null}])
+        {"ref":"folder-second-ref","id":2,"title":"Second","sort_order":1,"chat_count":2,"emoticon":null},
+        {"ref":"folder-first-ref","id":2,"title":"First","sort_order":2,"chat_count":1,"emoticon":null}])
     );
-    // F047: both accounts have folder 2. With its account, each tab lists
-    // only its own members; the bare folder_id keeps the merged answer.
+    // #719: both accounts have folder 2, and each opaque ref selects only
+    // its own members. The numeric form remains for older clients.
     let refs = |page: Value| {
         page["chats"]
             .as_array()
@@ -152,17 +152,21 @@ async fn check_routes(db: Database) {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        refs(get(&all, "/api/chats?folder_id=2&folder_account_id=1").await),
+        refs(get(&all, "/api/chats?folder=folder-first-ref").await),
         ["sample-room"]
     );
-    // F013: account 2's folder holds its copy of the shared group too. The
-    // tab lists that copy, so it shows the two chats its count names.
-    let second_folder = get(&all, "/api/chats?folder_id=2&folder_account_id=2").await;
+    // Account 2's folder holds its copy of the shared group too. The opaque
+    // tab reference lists that copy, so it shows the two chats its count names.
+    let second_folder = get(&all, "/api/chats?folder=folder-second-ref").await;
     assert_eq!(second_folder["total"], 2);
     assert_eq!(refs(second_folder), ["two", "other-room"]);
     assert_eq!(
-        get(&all, "/api/chats?folder_id=2&folder_account_id=1").await["total"],
+        get(&all, "/api/chats?folder=folder-first-ref").await["total"],
         1
+    );
+    assert_eq!(
+        refs(get(&all, "/api/chats?folder_id=2&folder_account_id=1").await),
+        ["sample-room"]
     );
     let bad = request(&all, "/api/chats?folder_id=2&folder_account_id=x", 422).await;
     assert_eq!(
@@ -203,7 +207,7 @@ async fn check_routes(db: Database) {
     assert_eq!(shared["chats"][0]["preview"]["text"], "second copy");
     assert_eq!(
         get(&second, "/api/folders").await["folders"],
-        json!([{"id":2,"account_id":2,"title":"Second","sort_order":1,"chat_count":1,"emoticon":null}])
+        json!([{"ref":"folder-second-ref","id":2,"title":"Second","sort_order":1,"chat_count":1,"emoticon":null}])
     );
     // The SQL grant predicates and fold must agree with the shared in-memory
     // policy for every combination, including an empty intersection.
@@ -449,4 +453,68 @@ async fn stats_cache_does_not_outlive_the_chat_ref() {
     .await
     .unwrap();
     assert_eq!(get(&app, "/api/chats/after/stats").await["messages"], 1);
+}
+
+#[tokio::test]
+async fn pre022_folder_refs_are_backfilled_and_listed() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(include_str!("../../ta-db/tests/021.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats (id,type,title,last_synced_message_id)
+             VALUES (-42,'group','folder chat',0);
+         INSERT INTO messages (id,chat_id,date,is_outgoing,is_pinned)
+             VALUES (1,-42,'2024-01-01 00:00:00',0,0);
+         INSERT INTO chat_folders (id,title) VALUES (3,'folder');
+         INSERT INTO chat_folder_members (folder_id,chat_id) VALUES (3,-42);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let app = as_user(
+        &router_with_media_path(db, media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    let folders = get(&app, "/api/folders").await["folders"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(folders.len(), 1);
+    let reference = folders[0]["ref"].as_str().unwrap();
+    assert_eq!(reference.len(), 22);
+    assert!(
+        reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    );
+}
+
+#[tokio::test]
+async fn folder_routes_tolerate_a_python_schema_without_ref() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("ALTER TABLE chat_folders DROP COLUMN ref")
+        .execute(pool)
+        .await
+        .unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let app = as_user(
+        &router_with_media_path(db, media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    assert_eq!(get(&app, "/api/folders").await["folders"], json!([]));
+    assert_eq!(
+        get(&app, "/api/chats?folder=legacy-folder-ref").await,
+        json!({"chats":[],"total":0,"offset":0,"limit":50,"has_more":false})
+    );
 }

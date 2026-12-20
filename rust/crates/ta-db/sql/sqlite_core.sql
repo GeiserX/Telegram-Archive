@@ -15,6 +15,7 @@ CREATE TABLE app_settings (
 CREATE TABLE chat_folders (
     account_id INTEGER DEFAULT '1' NOT NULL,
     id INTEGER NOT NULL,
+    ref VARCHAR(22),
     title VARCHAR(255) NOT NULL,
     emoticon VARCHAR(50),
     sort_order INTEGER DEFAULT '0' NOT NULL,

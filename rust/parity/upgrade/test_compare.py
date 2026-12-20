@@ -705,3 +705,16 @@ def test_passed_in_archive_has_no_seed_expectations_by_default(tmp_path, monkeyp
     )
     assert code == 0, report_seed.read_text()
     assert seen == [("migrated", "seed"), ("reopened", "seed")]
+
+
+def test_v10_columns_come_from_the_ta_db_list(tmp_path):
+    from rust.parity.upgrade import interrupt
+
+    assert ("chat_folders", "ref") in compare.V10_COLUMNS
+    assert compare.V10_COLUMNS == interrupt.V10_COLUMNS
+    listed = tmp_path / "parity.py"
+    listed.write_text('V10_COLUMNS = (("chat_folders", "ref"), ("chats", "extra"))\n', encoding="utf-8")
+    assert compare.v10_columns(listed) == (("chat_folders", "ref"), ("chats", "extra"))
+    listed.write_text("OTHER = ()\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        compare.v10_columns(listed)

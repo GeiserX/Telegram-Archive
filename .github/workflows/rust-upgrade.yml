@@ -151,6 +151,9 @@ jobs:
           cp rust/crates/ta-viewer/api/generate_openapi.py rust/crates/ta-viewer/api/swagger.html \
             "$reference/rust/crates/ta-viewer/api/"
           cp rust/crates/ta-viewer/src/docs.rs "$reference/rust/crates/ta-viewer/src/"
+          # compare.py reads V10_COLUMNS from the ta-db list when it imports.
+          mkdir -p "$reference/rust/crates/ta-db/tests"
+          cp rust/crates/ta-db/tests/parity.py "$reference/rust/crates/ta-db/tests/"
       - name: Seed in each released image and compare the upgrades
         run: |
           read -ra tags <<< "$SHARD_TAGS"

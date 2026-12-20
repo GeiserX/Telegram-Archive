@@ -31,6 +31,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -69,6 +70,10 @@ TARGET = 5  # the message whose download is stopped
 LAST = 6
 FIRST, KILLED, RESUME, AGAIN = range(4)
 CUT = CLIP[:GRAIN]
+MIB = 1024 * 1024
+# ``total_size_mb`` inside a cached_stats value, as JSON in a row line or as
+# the escaped JSON of a traffic line.
+STATS_SIZE = re.compile(r'(total_size_mb\\?": )([0-9.]+)')
 
 CASES = {
     "partial": "SIGKILL during a download: the cut-short bytes sit in the killed process's private .part file",
@@ -240,6 +245,49 @@ def cut_short_files(root: Path) -> list[str]:
     return found
 
 
+def storage_bytes(media: Path) -> tuple[int, int]:
+    """9.x's storage total under ``media`` and the bytes of extra hard-link names in it.
+
+    The total is ``telegram_archive.message_utils.compute_directory_size``: the
+    lstat size of every regular file, links not followed, so a file with two
+    names counts twice. The second number is what those extra names add.
+    """
+    total = extra = 0
+    seen = set()
+    for folder, _dirs, files in os.walk(media, followlinks=False):
+        for name in files:
+            info = os.lstat(os.path.join(folder, name))
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            total += info.st_size
+            if (info.st_dev, info.st_ino) in seen:
+                extra += info.st_size
+            seen.add((info.st_dev, info.st_ino))
+    return total, extra
+
+
+def hard_link_stats(state: list[str], media: Path) -> list[str]:
+    """Accept the one storage total v10 reports differently: hard links count once (#891).
+
+    9.x counts a hard-linked file once per name, and v10 counts it once. The
+    resume hard-links the complete download over a short file at the chat path,
+    so both trees hold the same two names for one file. A candidate total equal
+    to exactly the 9.x total minus the extra names' bytes is written back as the
+    9.x total. An unchanged 9.x total already matches. Any other total stays
+    as it is, and the comparison fails.
+    """
+    total, extra = storage_bytes(media)
+    if not extra:
+        return state
+    v10 = round((total - extra) / MIB, 2)
+    python = json.dumps(float(round(total / MIB, 2)))
+
+    def accept(match: re.Match) -> str:
+        return match[1] + python if float(match[2]) == v10 else match[0]
+
+    return [STATS_SIZE.sub(accept, line) if "cached_stats" in line else line for line in state]
+
+
 def final_entry(base: Path, blank: Path, replay: Path) -> str:
     """The chat entry an uninterrupted Python run gives the clip, relative to the archive root."""
     control = base / "control"
@@ -401,6 +449,8 @@ def run_case(
             state.extend(f"resume {line}" for line in resume)
             state.extend(f"no-repeats {line}" for line in again)
             state.extend(reopen(work, label))
+            if label != "python":
+                state = hard_link_stats(state, work / "backup/media")
             problems = check_recovered(work, traffic(resume), traffic(again), state, allowed)
         finally:
             work.rename(base / label)

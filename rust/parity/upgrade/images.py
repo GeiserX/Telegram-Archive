@@ -76,6 +76,7 @@ REFERENCE_FILES = tuple(
     for name in (
         "rust/parity/upgrade/compare.py",
         "rust/parity/upgrade/answers.py",
+        "rust/crates/ta-db/tests/parity.py",
         "rust/parity/viewer/reference.py",
         "rust/parity/viewer/v10_shapes.py",
         "rust/crates/ta-viewer/api/generate_openapi.py",

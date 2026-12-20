@@ -44,4 +44,11 @@ async fn reopens_an_archive_python_wrote_after_a_rollback() {
         let found: i64 = sqlx::query_scalar(rows).fetch_one(pool).await.unwrap();
         assert_eq!(found, 1, "{index}");
     }
+    // The folder Python wrote without a ref gets one.
+    let refs: Vec<Option<String>> = sqlx::query_scalar("SELECT ref FROM chat_folders")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].as_deref().map(str::len), Some(22));
 }

@@ -876,7 +876,8 @@ async fn write(session: &Telethon, staged: &Path) -> Result<Imported> {
             .map_err(fail)?;
         store.initialize(state, &[]).await.map_err(fail)?;
     }
-    drop(store);
+    // The staged folder is renamed next: SQLite must have closed the file.
+    store.close().await.map_err(fail)?;
     Ok(Imported {
         dc_id: session.dc_id,
         auth_key_id: u64::from_le_bytes(
