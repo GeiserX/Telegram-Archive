@@ -123,3 +123,98 @@ async fn run_step<T, E: Into<Error>>(
         delay = (delay * 2).min(Duration::from_secs(5));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_startup_classifies_extended_codes_and_sqlstates() {
+        for code in [261, 517, 773, 262, 518] {
+            let error = Error::sqlite(code).unwrap();
+            assert!(error.contention() && !error.permissions(), "{code}");
+        }
+        for code in [264, 520, 776, 1032, 1544] {
+            let error = Error::sqlite(code).unwrap();
+            assert!(!error.contention() && error.permissions(), "{code}");
+        }
+        for code in [3, 14] {
+            let error = Error::SqliteAccess(code);
+            assert!(!error.contention() && error.permissions(), "{code}");
+        }
+        for code in ["55P03", "57014", "40P01"] {
+            let error = Error::Postgres(code.into());
+            assert!(error.contention() && !error.permissions(), "{code}");
+        }
+        for code in ["42501", "25006"] {
+            let error = Error::Postgres(code.into());
+            assert!(!error.contention() && error.permissions(), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_statement_timeout_is_a_warning_after_one_attempt() {
+        let mut calls = 0;
+        let value = optional_viewer_startup("Initial statistics unavailable", async || {
+            calls += 1;
+            assert_eq!(calls, 1, "optional query retried after statement timeout");
+            Err::<(), _>(Error::Postgres("57014".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, None);
+    }
+
+    #[tokio::test]
+    async fn viewer_open_keeps_the_safe_postgres_target_and_cause() {
+        let url = format!(
+            "postgresql://archive:pw-{}@127.0.0.1:1/telegram",
+            std::process::id()
+        );
+        let error = crate::read_stamp(&url).await.unwrap_err();
+        let display = error.to_string();
+        let mut error = Some(error);
+        let message = viewer_startup("Cannot open archive database", async || {
+            Err::<(), _>(error.take().unwrap())
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            message.contains("archive@127.0.0.1:1/telegram"),
+            "{message}"
+        );
+        assert!(message.contains(&display), "{message}");
+        assert!(!message.contains("pw-"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn cantopen_distinguishes_missing_files_from_existing_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("archive.db");
+        for mode in ["ro", "rw"] {
+            let url = format!("{}?mode={mode}", crate::sqlite_url(&path).unwrap());
+            let open = || {
+                viewer_startup("Cannot open archive database", || {
+                    crate::Database::connect(&url)
+                })
+            };
+            let missing = open().await.unwrap_err();
+            assert!(
+                missing.contains("file not found") && !missing.contains("permissions"),
+                "{missing}"
+            );
+            assert!(
+                missing.contains("SQLITE_CANTOPEN") && missing.contains("archive.db"),
+                "{missing}"
+            );
+            assert!(!path.exists());
+            std::fs::create_dir(&path).unwrap();
+            let existing = open().await.unwrap_err();
+            assert!(
+                existing.contains("permissions") && existing.contains("SQLITE_CANTOPEN"),
+                "{existing}"
+            );
+            std::fs::remove_dir(&path).unwrap();
+        }
+    }
+}

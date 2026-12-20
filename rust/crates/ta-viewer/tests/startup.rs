@@ -133,4 +133,64 @@ async fn postgres_startup_waits_for_table_locks() {
         tx.rollback().await.unwrap();
         viewer.ready().await;
     }
+
+    // A role that can read the revision but cannot lock viewer_sessions
+    // needs a permissions error immediately, even with a lock timeout.
+    sqlx::raw_sql(
+        "CREATE ROLE viewer_start_limited LOGIN;
+        GRANT USAGE ON SCHEMA public TO viewer_start_limited;
+        GRANT SELECT ON alembic_version TO viewer_start_limited;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut denied = Viewer::start(
+        root.path(),
+        &url.replace("fixture@", "viewer_start_limited@"),
+    );
+    let output = denied.until("permissions").await;
+    assert!(
+        output.contains("42501") && !output.contains("Waiting"),
+        "{output}"
+    );
+    assert!(
+        !timeout(Duration::from_secs(5), denied.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    sqlx::raw_sql("DROP OWNED BY viewer_start_limited; DROP ROLE viewer_start_limited;")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Force the initial statistics query to exceed statement_timeout on
+    // every attempt. Keep the lock until this same viewer starts serving.
+    sqlx::query("ALTER DATABASE viewer_start_test RESET lock_timeout")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER DATABASE viewer_start_test SET statement_timeout = '250ms'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM metadata WHERE key='cached_stats'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut viewer = Viewer::start(root.path(), &url);
+    let output = viewer.until("Viewer listening on").await;
+    assert!(
+        output.contains("warning: Initial statistics unavailable (PostgreSQL 57014)")
+            && !output.contains("Waiting for the backup"),
+        "{output}"
+    );
+    viewer.child.kill().await.unwrap();
+    tx.rollback().await.unwrap();
 }
