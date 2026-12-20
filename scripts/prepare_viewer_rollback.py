@@ -43,7 +43,7 @@ from urllib.parse import quote, quote_plus, urlsplit
 EXPECTED_REVISION = "044"
 COMMAND = "--revoke-all"
 CLEAN_STOP_KEY = "viewer_clean_stop"
-USAGE = f"usage: python - {COMMAND} < scripts/prepare_viewer_rollback.py"
+USAGE = f"usage: python scripts/prepare_viewer_rollback.py {COMMAND}"
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -173,12 +173,15 @@ def _identity(path: str) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
-_HOT_ROLLBACK_MESSAGE = "hot rollback journal: open the database read-write once with 9.x (or sqlite3) and retry"
+_HOT_ROLLBACK_MESSAGE = "a hot rollback journal is present: with the backup and viewer stopped, open the database read-write once with sqlite3, then run this script again"
 
 
 def _sqlite_open_error_message(error) -> str:
     """Classify SQLite's read-only hot-journal error without exposing driver details."""
-    if getattr(error, "sqlite_errorcode", None) == 776 or "attempt to write a readonly database" in str(error).lower():
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return _HOT_ROLLBACK_MESSAGE if code == 776 else "the SQLite database file does not exist"
+    if "attempt to write a readonly database" in str(error).lower():
         return _HOT_ROLLBACK_MESSAGE
     return "the SQLite database file does not exist"
 

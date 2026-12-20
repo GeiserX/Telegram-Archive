@@ -449,12 +449,28 @@ async def test_viewer_accepts_its_own_rows(archive, real_adapter):
         (r"C:/x/y.db", "file:///C:/x/y.db"),
         (r"\\server\share\x.db", "file:////server/share/x.db"),
         (r"\\?\C:\x.db", "file:///C:/x.db"),
+        (r"\\?\UNC\server\share\x.db", "file:////server/share/x.db"),
+        (r"c:\x\y.db", "file:///c:/x/y.db"),
+        (r"C:\a b\#?%\ñ.db", "file:///C:/a%20b/%23%3F%25/%C3%B1.db"),
     ],
 )
 def test_file_uri_normalizes_native_windows_paths(path, expected):
     import ntpath
 
     assert rollback._file_uri(path, path_module=ntpath, windows=True) == expected
+
+
+async def test_missing_file_reports_the_generic_message(tmp_path, capsys):
+    status = await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{tmp_path / 'missing.db'}"})
+    assert status == 1
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_sqlite_error_code_eight_is_not_a_hot_journal():
+    from types import SimpleNamespace
+
+    error = SimpleNamespace(sqlite_errorcode=8)
+    assert "hot rollback journal" not in rollback._sqlite_open_error_message(error)
 
 
 def test_file_uri_opens_a_real_temp_sqlite_file(tmp_path):
@@ -499,6 +515,7 @@ def _make_hot_journal(tmp_path):
     return database, journal
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="hot-journal test requires os.fork")
 async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, capsys):
     database, journal = _make_hot_journal(tmp_path)
     database_before = database.read_bytes()
@@ -508,7 +525,7 @@ async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, ca
 
     assert status == 1
     assert (
-        "hot rollback journal: open the database read-write once with 9.x (or sqlite3) and retry"
+        "a hot rollback journal is present: with the backup and viewer stopped, open the database read-write once with sqlite3, then run this script again"
         in capsys.readouterr().err
     )
     assert database.read_bytes() == database_before
