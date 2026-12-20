@@ -53,6 +53,29 @@ async fn preserve_account_rows_refs_and_grants() {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     );
+    let folder_refs: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT ref FROM chat_folders ORDER BY account_id,id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(folder_refs.len(), 1);
+    let folder_ref = folder_refs[0].as_deref().unwrap();
+    assert_eq!(folder_ref.len(), 22);
+    assert!(
+        folder_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM chat_folders WHERE ref IS NOT NULL
+             AND ref IN (SELECT ref FROM chat_folders GROUP BY ref HAVING COUNT(*) > 1)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
     db.migrate().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT ref FROM chats WHERE id=-42")

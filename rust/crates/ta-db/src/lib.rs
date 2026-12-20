@@ -130,6 +130,12 @@ pub enum Error {
     RebuildSpace,
     #[error("database does not have the expected archive schema")]
     Incompatible,
+    /// PostgreSQL 42501 when v10 adds `chat_folders.ref` at the head. Only
+    /// the table's owner can alter it, as 9.x's own Alembic migrations needed.
+    #[error(
+        "cannot add the folder reference column to chat_folders: the PostgreSQL role is not the table's owner. Run the upgrade once as the role that owns the tables (the one 9.x migrations used), or run ALTER TABLE chat_folders OWNER TO <this role>"
+    )]
+    FolderRefNotOwner,
     /// A PostgreSQL archive below the head, with tables from other schemas
     /// on its search_path. v10 never spreads an upgrade over two schemas.
     #[error(

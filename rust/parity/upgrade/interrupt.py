@@ -60,6 +60,47 @@ V10_INDEXES = v10_indexes()
 V10_INDEX_LINE = re.compile(r"^(?:[a-z-]+ )?schema \('index', '([^']+)'")
 
 
+# The columns v10 adds to a 9.x table. Read from the same ta-db list as the
+# indexes, so this allowance cannot drift from it.
+def v10_columns(path: Path = V10_INDEX_LIST) -> tuple[tuple[str, str], ...]:
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["V10_COLUMNS"]:
+            return tuple(ast.literal_eval(node.value))
+    raise ValueError(f"{path}: no V10_COLUMNS list")
+
+
+V10_COLUMNS = v10_columns()
+# v10 adds each column as ALTER TABLE ... ADD COLUMN <name> VARCHAR(22).
+V10_COLUMN_TYPE = "VARCHAR(22)"
+V10_REF = re.compile(r"[A-Za-z0-9_-]{22}")
+TABLE_LINE = re.compile(r"^(?P<label>(?:[a-z-]+ )?)(?P<table>[a-z_]+) (?P<rest>.*)$")
+SCHEMA_LINE = re.compile(r"^(?P<label>(?:[a-z-]+ )?)schema (?P<row>\(.*\))$")
+
+
+def without_v10_column(line: str) -> str:
+    """The line without a v10 column; a row keeps one that is not a well-formed ref."""
+    if (m := SCHEMA_LINE.match(line)) is not None:
+        kind, name, table, sql = ast.literal_eval(m["row"])
+        for v10_table, column in V10_COLUMNS:
+            if kind == "table" and name == v10_table:
+                sql = sql.replace(f", {column} {V10_COLUMN_TYPE}", "", 1)
+        return f"{m['label']}schema {(kind, name, table, sql)!r}"
+    if (m := TABLE_LINE.match(line)) is None:
+        return line
+    for v10_table, column in V10_COLUMNS:
+        if m["table"] != v10_table:
+            continue
+        if m["rest"].startswith("columns "):
+            columns = [name for name in ast.literal_eval(m["rest"].removeprefix("columns ")) if name != column]
+            return f"{m['label']}{v10_table} columns {columns!r}"
+        if m["rest"].startswith("{"):
+            row = ast.literal_eval(m["rest"])
+            if isinstance(row.get(column), str) and V10_REF.fullmatch(row[column]):
+                del row[column]
+                return f"{m['label']}{v10_table} {row!r}"
+    return line
+
+
 # v10's migrate publishes the database identity in BACKUP_PATH under this
 # name (ta_db::identity MARKER). 9.x never writes it.
 V10_MARKER = ".telegram-archive-database.json"
@@ -106,9 +147,9 @@ def is_thumbnail_cache(line: str) -> bool:
 
 
 def without_v10_indexes(state: list[str]) -> list[str]:
-    """The candidate's state without the v10 indexes and identity record it may add; anything else still differs."""
+    """The candidate's state without the v10 indexes, columns and identity record it may add; anything else still differs."""
     return [
-        line
+        without_v10_column(line)
         for line in state
         if ((m := V10_INDEX_LINE.match(line)) is None or m[1] not in V10_INDEXES) and not is_v10_marker(line)
     ]

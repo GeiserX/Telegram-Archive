@@ -29,6 +29,7 @@ Usage and the meaning of each check: see ``main`` and the notes beside this file
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -74,9 +75,21 @@ PUBLISHED_9 = "published-9-start"
 V10_MARKER = ".telegram-archive-database.json"
 # Columns v10 adds to a 9.14.2 table. 9.x has no value to compare with, so every
 # Rust value must be an opaque 22-character reference, unique in its table.
-# chat_folders.ref: the account-qualified folder reference of issue #719 (#882),
-# filled by v10's migrate (rust/crates/ta-db/src/migrate.rs).
-V10_COLUMNS = (("chat_folders", "ref"),)
+# chat_folders.ref is the account-qualified folder reference of issue #719,
+# filled by v10's migrate (rust/crates/ta-db/src/migrate.rs). The list is read
+# from the one ta-db's schema test keeps, as rust.parity.upgrade.interrupt does,
+# so it cannot drift. images.py ships that file with this one (REFERENCE_FILES).
+V10_COLUMN_LIST = ROOT / "rust/crates/ta-db/tests/parity.py"
+
+
+def v10_columns(path: Path = V10_COLUMN_LIST) -> tuple[tuple[str, str], ...]:
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["V10_COLUMNS"]:
+            return tuple(ast.literal_eval(node.value))
+    raise ValueError(f"{path}: no V10_COLUMNS list")
+
+
+V10_COLUMNS = v10_columns()
 # Lines the 9.14.2 entrypoint prints once it has reached the archive. Without
 # one of them the image never ran against the copy, and an unchanged archive
 # proves nothing.

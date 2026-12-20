@@ -67,6 +67,7 @@ async fn postgres_legacy_keys() {
     external_user_table(&dir).await;
     other_schemas_on_search_path(&dir).await;
     caller_timezone(&dir).await;
+    folder_refs_need_the_owner_and_bad_refs_are_repaired(&dir).await;
     // Control: a 020 archive without the reaction FK still drops orphans.
     let name = "pgkeys_020_absent";
     let (db, pool) = copy(&dir, "legacy020", name, "020").await;
@@ -157,6 +158,79 @@ async fn postgres_legacy_keys() {
         );
         db.close().await;
     }
+}
+
+/// A 9.x archive at the head: v10 adds chat_folders.ref, which only the
+/// table's owner may do, and repairs NULL, malformed and repeated refs.
+async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
+    let name = "pgkeys_folder_ref";
+    let (owner, pool) = copy(dir, "alembic", name, HEAD).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO accounts (id,label) VALUES (2,'second') ON CONFLICT (id) DO NOTHING;
+           INSERT INTO chat_folders (account_id,id,title) VALUES (1,2,'a'),(1,3,'b'),(1,4,'c'),(2,2,'d');
+           CREATE ROLE folder_dml LOGIN;
+           GRANT CONNECT ON DATABASE "{name}" TO folder_dml;
+           GRANT USAGE ON SCHEMA public TO folder_dml;
+           GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO folder_dml;
+           GRANT USAGE,SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA public TO folder_dml"#
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dml = Database::connect(&format!(
+        "postgresql+asyncpg:///{name}?host={dir}&user=folder_dml"
+    ))
+    .await
+    .unwrap();
+    let error = dml.migrate().await.unwrap_err();
+    assert_eq!(error, Error::FolderRefNotOwner);
+    assert!(error.to_string().contains("OWNER TO"), "{error}");
+    dml.close().await;
+    let has_ref = "SELECT count(*) FROM information_schema.columns
+        WHERE table_name='chat_folders' AND column_name='ref'";
+    assert_eq!(count(&pool, has_ref).await, 0);
+    owner.migrate().await.unwrap();
+    assert_eq!(count(&pool, has_ref).await, 1);
+    // Plant a repeated pair, a malformed ref and a good one.
+    let good = "g".repeat(22);
+    let pair = "p".repeat(22);
+    for (account, id, value) in [
+        (1, 2, &pair),
+        (2, 2, &pair),
+        (1, 3, &"bad!".to_string()),
+        (1, 4, &good),
+    ] {
+        sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3")
+            .bind(value)
+            .bind(account)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    owner.migrate().await.unwrap();
+    let refs: Vec<(i32, i32, String)> =
+        sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        refs[0],
+        (1, 2, pair.clone()),
+        "the first of a pair keeps it"
+    );
+    assert_eq!(refs[2], (1, 4, good), "a good ref stays");
+    let distinct: std::collections::HashSet<_> = refs.iter().map(|r| r.2.clone()).collect();
+    assert_eq!(distinct.len(), refs.len(), "{refs:?}");
+    for (_, _, value) in &refs {
+        assert_eq!(value.len(), 22, "{refs:?}");
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+    }
+    owner.close().await;
 }
 
 async fn external_user_table(dir: &str) {

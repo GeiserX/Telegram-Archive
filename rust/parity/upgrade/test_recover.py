@@ -18,6 +18,8 @@ from rust.parity.upgrade.recover import (
     check_killed,
     compare,
     fixture,
+    hard_link_stats,
+    storage_bytes,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -133,3 +135,77 @@ def test_killed_check_rejects_an_archive_without_a_stopped_download(tmp_path, bl
     shutil.copyfile(blank, copy / DATABASE)
     with pytest.raises(ValueError, match="first sweep is not committed"):
         check_killed(copy, {"message": TARGET, "partial": "x.part"}, "x.part")
+
+
+MIB_HALF = 512 * 1024
+
+# Sets the total in the cached_stats each sweep writes, as if the candidate had
+# computed it. The rest of the value is what the Python reference wrote.
+PLANT_SIZE = """\
+if step in (2, 3):
+    import json
+    import sqlite3
+
+    db = sqlite3.connect(root / {database!r})
+    value = json.loads(db.execute("SELECT value FROM metadata WHERE key='cached_stats'").fetchone()[0])
+    value["total_size_mb"] = {size!r}
+    db.execute("UPDATE metadata SET value=? WHERE key='cached_stats'", (json.dumps(value),))
+    db.commit()
+    db.close()
+"""
+
+
+def plant_size(tmp_path, size):
+    return transport(tmp_path, post=PLANT_SIZE.format(database=DATABASE, size=size))
+
+
+def test_short_at_path_hard_links_the_clip_into_two_names(base, blank):
+    # The 9.x resume puts the complete download at the chat path as a hard link
+    # to its _shared copy: the only reason the two storage totals differ.
+    assert compare(base, blank, "short-at-path", PYTHON, REFERENCE) == 0
+    total, extra = storage_bytes(base.resolve() / "python/backup/media")
+    assert extra == len(CLIP)
+    assert total == 2 * len(CLIP)
+
+
+def test_accepts_the_v10_total_that_counts_a_hard_link_once(tmp_path, base, blank):
+    # 200 040 bytes once is 0.19 MiB; the 9.x walk counts them twice, 0.38.
+    assert compare(base, blank, "short-at-path", PYTHON, plant_size(tmp_path, 0.19)) == 0
+
+
+@pytest.mark.parametrize("size", [0.2, 0.18, 0.0, 0.57])
+def test_detects_any_other_storage_total(tmp_path, base, blank, capsys, size):
+    assert compare(base, blank, "short-at-path", PYTHON, plant_size(tmp_path, size)) > 0
+    output = capsys.readouterr().out
+    assert '+resume ["row", "metadata", {"key": "cached_stats", "value": "{\\"chats\\": 1' in output
+    assert f'total_size_mb\\": {size}' in output
+
+
+def test_hard_link_stats_rewrites_only_the_v10_total(tmp_path):
+    media = tmp_path / "media"
+    (media / "7").mkdir(parents=True)
+    (media / "_shared").mkdir()
+    (media / "_shared/a.bin").write_bytes(bytes(MIB_HALF))
+    os.link(media / "_shared/a.bin", media / "7/a.bin")
+    (media / "7/b.bin").symlink_to(media / "_shared/a.bin")
+    assert storage_bytes(media) == (2 * MIB_HALF, MIB_HALF)
+    lines = [
+        "after-reopen metadata {'key': 'cached_stats', 'value': '{\"total_size_mb\": 0.5}'}",
+        "after-reopen metadata {'key': 'cached_stats', 'value': '{\"total_size_mb\": 0.51}'}",
+        'resume ["row", "metadata", {"key": "cached_stats", "value": "{\\"total_size_mb\\": 0.5}"}]',
+        'tree ["sha256", "total_size_mb": 0.5"]',
+    ]
+    assert hard_link_stats(lines, media) == [
+        "after-reopen metadata {'key': 'cached_stats', 'value': '{\"total_size_mb\": 1.0}'}",
+        lines[1],
+        'resume ["row", "metadata", {"key": "cached_stats", "value": "{\\"total_size_mb\\": 1.0}"}]',
+        lines[3],
+    ]
+
+
+def test_hard_link_stats_leaves_a_tree_without_hard_links(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    (media / "a.bin").write_bytes(bytes(MIB_HALF))
+    lines = ["after-reopen metadata {'key': 'cached_stats', 'value': '{\"total_size_mb\": 0.25}'}"]
+    assert hard_link_stats(lines, media) == lines

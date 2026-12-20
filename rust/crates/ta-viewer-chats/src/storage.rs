@@ -91,25 +91,31 @@ pub(crate) async fn accounts(db: &Database, scope: &ChatScope) -> Result<Vec<Val
 }
 
 pub(crate) async fn folders(db: &Database, scope: &ChatScope) -> Result<Vec<Value>, Error> {
+    // The viewer is intentionally read-only and does not migrate a Python
+    // archive. A 9.x schema has no folder ref, so there is no safe opaque
+    // value to return until the backup process upgrades it.
+    if !has_folder_ref(db).await? {
+        return Ok(Vec::new());
+    }
     let rows = with_pool!(db, pool, {
         let mut q = QueryBuilder::new(
-            "SELECT f.account_id,f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
+            "SELECT f.ref,f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
              FROM chat_folders f JOIN chat_folder_members fm
              ON fm.account_id=f.account_id AND fm.folder_id=f.id
              JOIN chats c ON c.account_id=fm.account_id AND c.id=fm.chat_id WHERE 1=1",
         );
         restrict(&mut q, scope);
-        q.push(" GROUP BY f.account_id,f.id,f.title,f.emoticon,f.sort_order ORDER BY f.sort_order,f.title")
-            .build_query_as::<(i32,i32,String,Option<String>,i32,i64)>().fetch_all(pool).await?
+        q.push(" GROUP BY f.account_id,f.id,f.ref,f.title,f.emoticon,f.sort_order ORDER BY f.sort_order,f.title")
+            .build_query_as::<(Option<String>,i32,String,Option<String>,i32,i64)>().fetch_all(pool).await?
     });
-    // Folder ids are per account, so two accounts can both have folder 2.
-    // account_id lets a tab ask for its own folder (folder_account_id).
     Ok(rows
         .into_iter()
-        .map(|(account, id, title, emoticon, sort_order, count)| {
-            json!({
-                "id":id,"account_id":account,"title":title,"emoticon":emoticon,
-                "sort_order":sort_order,"chat_count":count
+        .filter_map(|(reference, id, title, emoticon, sort_order, count)| {
+            reference.map(|reference| {
+                json!({
+                    "ref":reference,"id":id,"title":title,"emoticon":emoticon,
+                    "sort_order":sort_order,"chat_count":count
+                })
             })
         })
         .collect())
@@ -131,14 +137,21 @@ where
     // A folder tab lists the folder's own copies. Its membership applies
     // before a shared chat's copy is chosen, so the list shows the chats the
     // folder's count names (`folders`), not another account's copy of them.
-    if let Some(folder) = filter.folder_id {
+    if let Some(reference) = filter.folder.as_deref() {
+        q.push(
+            " AND EXISTS (SELECT 1 FROM chat_folder_members fm
+                 JOIN chat_folders f ON f.account_id=fm.account_id AND f.id=fm.folder_id
+                 WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND f.ref=",
+        )
+        .push_bind(reference.to_owned())
+        .push(")");
+    } else if let Some(folder) = filter.folder_id {
         q.push(
             " AND EXISTS (SELECT 1 FROM chat_folder_members fm
                  WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND fm.folder_id=",
         )
         .push_bind(folder);
-        // Without the account, folder_id keeps matching every visible
-        // account's folder with that id, as older viewers expect.
+        // Legacy clients can disambiguate with folder_account_id for one release.
         if let Some(account) = filter.folder_account_id {
             q.push(" AND fm.account_id=").push_bind(account);
         }
@@ -192,8 +205,30 @@ pub(crate) async fn page_and_total(
     scope: &ChatScope,
     filter: &Filter,
 ) -> Result<(Vec<PageRow>, i64), Error> {
+    if filter.folder.is_some() && !has_folder_ref(db).await? {
+        return Ok((Vec::new(), 0));
+    }
     listing(db, scope, filter, async || {}).await
 }
+
+async fn has_folder_ref(db: &Database) -> Result<bool, Error> {
+    Ok(match db {
+        Database::Sqlite(pool) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_folders') WHERE name='ref')",
+            )
+            .fetch_one(pool)
+            .await?
+        }
+        Database::Postgres(pool) => sqlx::query_scalar(PG_FOLDER_REF).fetch_one(pool).await?,
+    })
+}
+
+// The `chat_folders` table the unqualified viewer queries read: the first one
+// on the search path, as the other viewer probes resolve it. The current
+// schema alone misses an archive behind an earlier schema without the table.
+const PG_FOLDER_REF: &str = "SELECT EXISTS(SELECT 1 FROM pg_attribute
+    WHERE attrelid=to_regclass('chat_folders') AND attname='ref' AND NOT attisdropped)";
 
 // `between` runs between the two reads; tests use it to commit a change there.
 async fn listing(
@@ -458,6 +493,63 @@ pub(crate) async fn stats(db: &Database, c: &Chat) -> Result<Value, Error> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    // The archive can sit behind an earlier search_path schema that has no
+    // `chat_folders`. The probe must see the table the viewer queries read.
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_folder_ref_probe_follows_the_search_path() {
+        let url = std::env::var("TA_VIEWER_CHATS_TEST_POSTGRES").unwrap();
+        let Database::Postgres(pool) = Database::connect(&url).await.unwrap() else {
+            panic!("TA_VIEWER_CHATS_TEST_POSTGRES must name PostgreSQL");
+        };
+        let mut c = pool.acquire().await.unwrap();
+        let probe = async |c: &mut sqlx::PgConnection| -> bool {
+            sqlx::query_scalar(PG_FOLDER_REF)
+                .fetch_one(c)
+                .await
+                .unwrap()
+        };
+        sqlx::raw_sql(
+            "DROP SCHEMA IF EXISTS probe_aux, probe_archive CASCADE;
+            CREATE SCHEMA probe_archive; CREATE SCHEMA probe_aux;
+            CREATE TABLE probe_archive.chat_folders (id INTEGER, ref VARCHAR(22));
+            SET search_path = probe_aux, probe_archive",
+        )
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        assert!(
+            probe(&mut c).await,
+            "archive behind an empty earlier schema"
+        );
+        // The old probe read only current_schema(), here probe_aux.
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+             WHERE table_schema=current_schema() AND table_name='chat_folders' AND column_name='ref')",
+        )
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        assert!(!current);
+        sqlx::raw_sql("SET search_path = probe_aux")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        assert!(!probe(&mut c).await, "no visible chat_folders");
+        sqlx::raw_sql(
+            "SET search_path = probe_aux, probe_archive;
+            ALTER TABLE probe_archive.chat_folders DROP COLUMN ref",
+        )
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        assert!(!probe(&mut c).await, "a 9.x table without ref");
+        sqlx::raw_sql("RESET search_path; DROP SCHEMA probe_aux, probe_archive CASCADE")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+    }
 
     // F012: a chat deleted between the page read and the count read must not
     // change the total the page is reported with.
