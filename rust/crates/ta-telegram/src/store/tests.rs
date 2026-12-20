@@ -28,7 +28,7 @@ async fn private_store_rejects_links_and_widened_permissions() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
-    drop(open(&dir, true).await.unwrap());
+    open(&dir, true).await.unwrap().close().await.unwrap();
     let link = root.path().join("link");
     symlink(&dir, &link).unwrap();
     assert!(matches!(open(&link, false).await, Err(Error::Store)));
@@ -56,7 +56,7 @@ async fn private_store_rejects_links_and_widened_permissions() {
 async fn resume_never_creates_or_repairs_a_store() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
-    drop(open(&dir, true).await.unwrap());
+    open(&dir, true).await.unwrap().close().await.unwrap();
     let db = dir.join(DATABASE);
     fs::remove_file(&db).unwrap();
     assert!(open(&dir, false).await.is_err());
