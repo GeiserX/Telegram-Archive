@@ -1,6 +1,7 @@
 use crate::{
     Backup, Error, Listener, Result, Retry,
     mtproxy::{Bridge, Endpoint, Padded, Route, Socks},
+    store::Store,
     tl,
     updates::Inbox,
 };
@@ -330,6 +331,8 @@ pub struct Account {
     handle: SenderPoolFatHandle,
     runner: Option<JoinHandle<()>>,
     bridge: Option<Bridge>,
+    // The account's own handle on the store, so a shutdown can close it.
+    store: Option<Arc<Store>>,
     updates: Mutex<Option<Inbox>>,
     needs_baseline: bool,
     retry: Retry,
@@ -446,7 +449,8 @@ impl Account {
                 checked = trial.verify(phone) => checked,
                 () = stop.as_mut() => Err(Error::Cancelled),
             };
-            let stopped = trial.shutdown().await;
+            // Close, not drop: the staged folder is renamed or deleted next.
+            let stopped = trial.shutdown_and_close().await;
             checked?;
             stopped?;
             #[cfg(test)]
@@ -497,6 +501,17 @@ impl Account {
         // Refuse an unsupported proxy before any store is created.
         options.validate_proxy()?;
         let session = Arc::new(crate::store::open(dir, fresh).await?);
+        match Self::start_on(session.clone(), options).await {
+            Ok(account) => Ok(account),
+            Err(e) => {
+                // A staged store is deleted next: let SQLite release it first.
+                let _ = close_last(Some(session)).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_on(session: Arc<Store>, options: &Options) -> Result<Self> {
         let routing = Arc::downgrade(&session);
         let bridge = options
             .bridge(move |target| routing.upgrade()?.dc_for(target))
@@ -521,6 +536,7 @@ impl Account {
             handle,
             runner: Some(runner),
             bridge,
+            store: Some(session.clone()),
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
             needs_baseline,
             retry: options.retry,
@@ -624,6 +640,32 @@ impl Account {
         let inbox = self.updates.get_mut().as_mut().ok_or(Error::Stopped)?;
         inbox.shutdown_after(runner).await
     }
+
+    /// [`Account::shutdown`], then close the store and wait until its files
+    /// are released, so its folder can be moved or deleted at once: Windows
+    /// refuses both while a file in the folder is open. Fails with
+    /// `Error::Store` while anything else still holds the store.
+    pub(crate) async fn shutdown_and_close(mut self) -> Result<()> {
+        let store = self.store.take();
+        let bridge = self.bridge.take();
+        let stopped = self.shutdown().await;
+        // The proxy's accept loop resolves routes through the store.
+        if let Some(bridge) = bridge {
+            bridge.stop().await;
+        }
+        let closed = close_last(store).await;
+        stopped.and(closed)
+    }
+}
+
+/// Close a store nothing else holds, and wait until SQLite has released its
+/// file. A dropped store closes the file later, on the driver's thread.
+async fn close_last(store: Option<Arc<Store>>) -> Result<()> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let store = Arc::try_unwrap(store).map_err(|_| Error::Store)?;
+    store.close().await.map_err(|_| Error::Store)
 }
 
 impl Drop for Account {
@@ -780,6 +822,7 @@ mod tests {
             handle: pool.handle,
             runner: None,
             bridge: None,
+            store: None,
             updates: Mutex::new(Some(Inbox::new(pool.updates))),
             needs_baseline: false,
             retry: Retry::ONCE,
@@ -897,6 +940,28 @@ mod tests {
                 assert!(options.params(None).is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_account_store_folder_can_be_moved_and_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("staged");
+        let account = Account::start(&dir, &Options::new(1), true).await.unwrap();
+        account.shutdown_and_close().await.unwrap();
+        let moved = root.path().join("published");
+        std::fs::rename(&dir, &moved).unwrap();
+        // Another holder keeps the store: closing refuses instead of leaving
+        // the file open behind a drop, and the last holder closes it.
+        let account = Account::start(&moved, &Options::new(1), false)
+            .await
+            .unwrap();
+        let held = account.store.clone();
+        assert!(matches!(
+            account.shutdown_and_close().await,
+            Err(Error::Store)
+        ));
+        close_last(held).await.unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
     }
 
     #[tokio::test]
