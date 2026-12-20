@@ -18,6 +18,21 @@ from legacy_cases import LEGACY, prepare, rows, violations
 CRATE = Path(__file__).resolve().parents[1]
 ROOT = CRATE.parents[2]
 sys.path.insert(0, str(ROOT))
+
+# The only columns v10 adds to a 9.x table (ta_db::migrate V10_COLUMNS).
+# 9.x never makes them, so every Rust result has each one and no Python
+# reference has it. Other checks read this list, so it cannot drift.
+V10_COLUMNS = (("chat_folders", "ref"),)
+
+
+def without_v10_columns(diff, rust_side, where):
+    """A schema diff between a Python and a Rust archive, after it showed
+    every v10 column on the Rust side ("orm" left, "alembic" right)."""
+    for table, column in V10_COLUMNS:
+        assert diff.pop(f"column-only-in-{rust_side}:{table}.{column}", None), (where, f"no v10 {table}.{column}")
+    return diff
+
+
 NAMES = ("orm", "alembic", "fresh", "early", "avatar", "partial", "reference")
 # The only indexes v10 may add to a 9.x archive: SQLite expression indexes for
 # the change feed. Reflection skips expression indexes, so they are listed by
@@ -118,7 +133,7 @@ def added_indexes(url, reference):
 
 
 def rollback(directory):
-    """Python 9.x writes to every table v10 indexes, then v10 opens the archive again."""
+    """Python 9.x writes to every table v10 indexes and to chat_folders, then v10 opens the archive again."""
     from sqlalchemy.orm import Session
 
     from telegram_archive.db import models
@@ -146,6 +161,8 @@ def rollback(directory):
             )
         )
         session.add(models.MediaTranscript(account_id=1, media_id="rollback", status="completed", completed_at=at))
+        # 9.x knows no folder ref, so its folder has none until v10 reopens.
+        session.add(models.ChatFolder(account_id=1, id=2, title="rollback"))
     engine.dispose()
     run("cargo", "test", "--test", "rollback", "--", "--ignored")
 
@@ -198,6 +215,7 @@ def exercise(directory, sqlite_only):
             url = urls[name]
             reference = urls["replay" if name == "unstamped021" else f"oracle{rev:03}"]
             diff = parity["_diff"](parity["_snapshot"](reference), parity["_snapshot"](url))
+            without_v10_columns(diff, "alembic", url)
             assert not diff, (name, diff)
             assert rows(url) == rows(reference), name
             carried = violations(reference)
@@ -206,9 +224,13 @@ def exercise(directory, sqlite_only):
             verify(url, carried=carried)
             added_indexes(url, reference)
             upgrade(url)
+        # Rust upgraded the Alembic archive too, so the expected schema holds
+        # the v10 columns. Only "reference" stays a Python archive.
         for name in NAMES:
             url = urls[name]
             diff = parity["_diff"](expected, parity["_snapshot"](url))
+            if name == "reference":
+                without_v10_columns(diff, "orm", url)
             assert not diff, (name, diff)
             if name == "orm":
                 engine = sa.create_engine(url)

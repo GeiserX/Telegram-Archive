@@ -2284,6 +2284,36 @@ async fn unavailable_folders_keep_membership_while_history_advances() {
     assert_eq!(state, (8, 1, 1));
 }
 
+#[tokio::test]
+async fn folder_refresh_repairs_an_existing_null_ref() {
+    let (_db, pool, _dir, archive) = setup().await;
+    let batch = 1.try_into().unwrap();
+    archive
+        .sweep(&mut Transport::new(vec![message(7)]), time(), batch)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat_folders SET ref=NULL WHERE account_id=1 AND id=4")
+        .execute(&pool)
+        .await
+        .unwrap();
+    archive
+        .sweep(&mut Transport::new(vec![message(8)]), time(), batch)
+        .await
+        .unwrap();
+    let reference: Option<String> =
+        sqlx::query_scalar("SELECT ref FROM chat_folders WHERE account_id=1 AND id=4")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let reference = reference.unwrap();
+    assert_eq!(reference.len(), 22);
+    assert!(
+        reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    );
+}
+
 fn fields(raw: serde_json::Value) -> Option<ta_backup::HistoryMetadata> {
     Some(ta_backup::HistoryMetadata {
         raw,
@@ -3792,4 +3822,42 @@ async fn a_linked_media_folder_takes_the_download() {
 async fn a_linked_chat_folder_takes_the_download() {
     linked(false, true).await;
     linked(false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn statistics_counts_ordinary_and_linked_chat_folders() {
+    const MIB: usize = 1024 * 1024;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(media.join("10")).unwrap();
+    std::fs::write(media.join("10").join("1_ordinary.bin"), vec![1u8; MIB]).unwrap();
+    std::os::unix::fs::symlink(&disk, media.join("44")).unwrap();
+    let a = Archive::open(db.clone(), media.clone(), 33, 1, "Synthetic")
+        .await
+        .unwrap()
+        .deduplicate_media(false);
+    let payload = vec![2u8; MIB];
+    let mut client = Transport::new(vec![attached(
+        "linked.bin",
+        "application/octet-stream",
+        &payload,
+    )]);
+    client.downloads.push_back(Ok(payload));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let raw: String = sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(stats["total_size_mb"].as_f64(), Some(2.0));
 }

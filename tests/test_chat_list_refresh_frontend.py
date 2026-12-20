@@ -207,22 +207,20 @@ def test_pages_and_folders_do_not_refetch_the_count() -> None:
     )
 
 
-def test_a_folder_tab_names_its_account() -> None:
-    # Folder ids are per account: two accounts can both have folder 2, and
-    # each tab must ask for its own. A server without account_id (9.x) still
-    # gets the bare folder_id.
+def test_a_folder_tab_uses_opaque_ref_with_legacy_fallback() -> None:
     _run_node(
         _script(
             """
-    navStack.value.push({ type: 'chatList', filter: { folderId: 2, folderAccountId: 1 } });
+    navStack.value.push({ type: 'chatList', filter: { folderRef: 'folder-a', folderId: 2 } });
     await loadChats(); await settle();
     navStack.value.push({ type: 'chatList', filter: { folderId: 2, folderAccountId: null } });
     await loadChats(); await settle();
     const lists = requests.filter(url => url.startsWith('/api/chats?'));
-    assert.ok(lists[0].includes('&folder_id=2&folder_account_id=1'), lists[0]);
+    assert.ok(lists[0].includes('&folder=folder-a') && !lists[0].includes('folder_id='), lists[0]);
     assert.ok(lists[1].includes('&folder_id=2') && !lists[1].includes('folder_account_id'), lists[1]);
-    assert.notEqual(folderTab(2, 1), folderTab(2, 2), 'the two tabs need distinct keys');
-    assert.equal(folderTab(2, null), folderTab(2, undefined));
+    assert.notEqual(folderTab({ ref: 'folder-a' }), folderTab({ ref: 'folder-b' }), 'the two tabs need distinct keys');
+    assert.equal(folderTab({ ref: 'folder-a' }), folderTab({ ref: 'folder-a' }));
+    assert.equal(folderTab({ id: 2 }), folderTab({ id: 2, account_id: 1 }));
 """
         )
     )

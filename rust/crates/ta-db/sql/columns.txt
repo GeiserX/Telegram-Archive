@@ -1,7 +1,7 @@
 accounts id label telegram_user_id
 app_settings key value updated_at
 avatar_history id account_id chat_id photo_id seen_at
-chat_folders account_id,id title emoticon sort_order created_at updated_at
+chat_folders account_id,id ref title emoticon sort_order created_at updated_at
 chats account_id,id ref type title username first_name last_name phone description participants_count is_forum is_archived last_synced_message_id avatar_photo_id account_deleted_at created_at updated_at
 custom_emoji document_id file_name mime_type width height alt text_color downloaded skip_reason attempts first_seen download_date
 media_transcripts id account_id media_id content_hash idempotency_key source engine_name engine_version preset models language language_confidence text words segments confidence duration_s job_id status error requested_at completed_at created_at job_stored_at copied_from_id diarize options_tag

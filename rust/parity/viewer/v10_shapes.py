@@ -388,28 +388,32 @@ def _load_openapi_generator():
 
 _OPENAPI_GENERATOR = _load_openapi_generator()
 OPENAPI_REQUEST_BODIES = _OPENAPI_GENERATOR.REQUEST_BODIES
+# The v10 viewer contracts the generator documents on top of the 9.x routes
+# (folder references, symmetric cursors). Their size change depends on the
+# 9.x document, so the GET case measures it and the HEAD case reuses it.
+_openapi_contracts_delta = None
+
+
+def _json_size(data) -> int:
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 _OPENAPI_BODY_DELTA = sum(
     len(',"requestBody":' + json.dumps(body, ensure_ascii=False, separators=(",", ":")))
     for body in OPENAPI_REQUEST_BODIES.values()
 )
 
 
-def _compact_size(data) -> int:
-    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-
-
 def _apply_v10_contracts(spec: dict) -> int:
-    """Apply the generator's v10 route notes to a 9.x spec and return the byte growth."""
-    before = _compact_size(spec)
+    """Apply the generator's v10 route notes to a 9.x spec and return the byte growth.
+
+    The growth is kept for HEAD /openapi.json, which has no body to measure.
+    """
+    global _openapi_contracts_delta
+    before = _json_size(spec)
     _OPENAPI_GENERATOR.apply_v10_viewer_contracts(spec)
-    return _compact_size(spec) - before
-
-
-# The same growth for a HEAD, which has no body to apply it to. The notes add
-# a fixed suffix and one parameter, so a stand-in route measures them.
-_OPENAPI_CONTRACT_DELTA = _apply_v10_contracts(
-    {"paths": {"/api/chats/{chat_ref}/messages": {"get": {"description": "", "parameters": [{"name": "after_id"}]}}}}
-)
+    _openapi_contracts_delta = _json_size(spec) - before
+    return _openapi_contracts_delta
 
 
 def _load_v10_docs_html() -> dict[str, bytes]:
@@ -458,7 +462,7 @@ def expected_response(method, path, original):
                     op["requestBody"] = copy.deepcopy(req_body)
                     delta += len(',"requestBody":' + json.dumps(req_body, ensure_ascii=False, separators=(",", ":")))
             delta += _apply_v10_contracts(updated)
-            if delta:
+            if updated != body:
                 result["body"] = updated
                 headers = original.get("headers", {})
                 if "content-length" in headers:
@@ -471,10 +475,12 @@ def expected_response(method, path, original):
         if method.upper() == "HEAD":
             headers = original.get("headers", {})
             if "content-length" in headers:
+                if _openapi_contracts_delta is None:
+                    raise ShapeError("HEAD /openapi.json: no GET /openapi.json measured the v10 contracts yet")
                 (old_length,) = headers["content-length"]
                 result["headers"] = {
                     **headers,
-                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA + _OPENAPI_CONTRACT_DELTA)],
+                    "content-length": [str(int(old_length) + _OPENAPI_BODY_DELTA + _openapi_contracts_delta)],
                 }
             return result
     if isinstance(original.get("body"), (dict, list)):

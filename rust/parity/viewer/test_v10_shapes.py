@@ -359,5 +359,39 @@ class WireResponse(unittest.TestCase):
         self.assertEqual(expected_response("GET", "/other", before), before)
 
 
+class OpenApiFolderContract(unittest.TestCase):
+    """GET and HEAD /openapi.json expect the 9.x document plus only the generator's v10 folder contract."""
+
+    def test_only_the_folder_contract_is_added_and_both_lengths_follow(self):
+        from . import v10_shapes
+
+        body = {
+            "paths": {
+                "/api/chats": {"get": {"parameters": [{"name": "folder_id"}, {"name": "viewer_auth"}]}},
+                "/api/folders": {"get": {"responses": {"200": {"content": {"application/json": {"schema": {}}}}}}},
+                "/api/other": {"get": {"description": "kept"}},
+            }
+        }
+        size = v10_shapes._json_size(body)
+        get = v10_shapes.expected_response(
+            "GET", "/openapi.json", {"status": 200, "headers": {"content-length": [str(size)]}, "body": body}
+        )
+        paths = get["body"]["paths"]
+        names = [p["name"] for p in paths["/api/chats"]["get"]["parameters"]]
+        self.assertEqual(names, ["folder_id", "folder_account_id", "folder", "viewer_auth"])
+        folders = paths["/api/folders"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertIn("ref", folders["properties"]["folders"]["items"]["required"])
+        self.assertEqual(paths["/api/other"], body["paths"]["/api/other"])
+        self.assertEqual(get["headers"]["content-length"], [str(v10_shapes._json_size(get["body"]))])
+        self.assertEqual(
+            body["paths"]["/api/chats"]["get"]["parameters"], [{"name": "folder_id"}, {"name": "viewer_auth"}]
+        )
+        head = v10_shapes.expected_response(
+            "HEAD", "/openapi.json", {"status": 200, "headers": {"content-length": ["9"]}}
+        )
+        added = v10_shapes._json_size(get["body"]) - size
+        self.assertEqual(head["headers"]["content-length"], [str(9 + v10_shapes._OPENAPI_BODY_DELTA + added)])
+
+
 if __name__ == "__main__":
     unittest.main()

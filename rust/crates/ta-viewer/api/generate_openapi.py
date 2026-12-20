@@ -186,8 +186,66 @@ def apply_request_bodies(spec: dict) -> None:
 
 
 def apply_v10_viewer_contracts(spec: dict) -> None:
-    """Document the Rust v10 viewer cursor additions alongside the 9.x routes."""
+    """Document the Rust v10 viewer additions (folder references, symmetric cursors) alongside the 9.x routes."""
     paths = spec.get("paths", {})
+    chats = paths.get("/api/chats", {}).get("get", {})
+    params = chats.setdefault("parameters", [])
+    if not any(p.get("name") == "folder" for p in params):
+        params.insert(
+            next((i for i, p in enumerate(params) if p.get("name") == "viewer_auth"), len(params)),
+            {
+                "name": "folder",
+                "in": "query",
+                "required": False,
+                "description": "Opaque account-qualified folder reference. Prefer this over folder_id.",
+                "schema": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "Folder"},
+            },
+        )
+    if not any(p.get("name") == "folder_account_id" for p in params):
+        index = next((i for i, p in enumerate(params) if p.get("name") == "folder"), len(params))
+        params.insert(
+            index,
+            {
+                "name": "folder_account_id",
+                "in": "query",
+                "required": False,
+                "description": "Legacy account id paired with folder_id.",
+                "schema": {"anyOf": [{"type": "integer"}, {"type": "null"}], "title": "Folder Account Id"},
+            },
+        )
+    chats["description"] = (
+        chats.get("description", "")
+        + "\n\nv10 also accepts the opaque folder reference `folder`; `folder_id` remains for legacy clients."
+    )
+    folders = paths.get("/api/folders", {}).get("get", {})
+    folders["description"] = (
+        folders.get("description", "")
+        + "\n\nv10 returns an opaque `ref` for each account-qualified folder. The numeric `id` is retained for legacy clients."
+    )
+    folder_response = folders.get("responses", {}).get("200", {})
+    folder_schema = folder_response.get("content", {}).get("application/json", {}).get("schema")
+    if folder_schema == {}:
+        folder_response.setdefault("content", {}).setdefault("application/json", {})["schema"] = {
+            "type": "object",
+            "required": ["folders"],
+            "properties": {
+                "folders": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["ref", "id", "title", "sort_order", "chat_count"],
+                        "properties": {
+                            "ref": {"type": "string", "description": "Opaque account-qualified folder reference."},
+                            "id": {"type": "integer"},
+                            "title": {"type": "string"},
+                            "emoticon": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "sort_order": {"type": "integer"},
+                            "chat_count": {"type": "integer"},
+                        },
+                    },
+                },
+            },
+        }
     messages = paths.get("/api/chats/{chat_ref}/messages", {}).get("get", {})
     params = messages.setdefault("parameters", [])
     if not any(p.get("name") == "after_date" for p in params):

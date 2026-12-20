@@ -134,6 +134,7 @@ async fn archived(State(v): State<Arc<Viewer>>, Extension(user): Extension<Princ
         limit: 50,
         offset: 0,
         search: None,
+        folder: None,
         folder_id: None,
         folder_account_id: None,
     };

@@ -163,6 +163,44 @@ def test_reference_binding_survives_restart(tmp_path):
             harness.snapshot(tmp_path, [], refs)
 
 
+def test_only_a_bound_v10_folder_ref_is_left_out(tmp_path):
+    def folders(path, *extra):
+        with closing(sqlite3.connect(path / harness.DATABASE)) as db:
+            db.execute(f"CREATE TABLE chat_folders (account_id, id, title{''.join(f', {c}' for c in extra)})")
+            db.execute(f"INSERT INTO chat_folders VALUES (1, 2, 'Work'{', NULL' * len(extra)})")
+            db.commit()
+
+    python, rust = tmp_path / "python", tmp_path / "rust"
+    python.mkdir()
+    rust.mkdir()
+    folders(python)
+    folders(rust, "ref")
+    expected = harness.snapshot(python, [], {})
+    # 9.x wrote the row since v10 last ran: no ref yet.
+    assert harness.snapshot(rust, [], {}) == expected
+    with pytest.raises(ValueError, match="malformed chat_folders.ref"):
+        harness.snapshot(rust, [], {}, rust=True)
+    refs = {}
+    with closing(sqlite3.connect(rust / harness.DATABASE)) as db:
+        db.execute("UPDATE chat_folders SET ref=?", ("a" * 22,))
+        db.commit()
+        assert harness.snapshot(rust, [], refs, rust=True) == expected
+        for bad in ("short", "a" * 21 + "!"):
+            db.execute("UPDATE chat_folders SET ref=?", (bad,))
+            db.commit()
+            with pytest.raises(ValueError, match="malformed chat_folders.ref"):
+                harness.snapshot(rust, [], {})
+        db.execute("UPDATE chat_folders SET ref=?", ("b" * 22,))
+        db.commit()
+        with pytest.raises(ValueError, match="changed or reused chat_folders.ref"):
+            harness.snapshot(rust, [], refs)
+    # Any other column 9.x lacks still differs.
+    other = tmp_path / "other"
+    other.mkdir()
+    folders(other, "color")
+    assert harness.snapshot(other, [], {}) != expected
+
+
 def test_request_order_and_types(tmp_path):
     sqlite3.connect(tmp_path / harness.DATABASE).close()
     trace = [["history", 202, 2, True], ["pinned", 202, 100]]

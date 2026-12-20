@@ -63,6 +63,8 @@ python3.14 -m pytest -q rust/parity/upgrade/test_recover.py
 
 The `partial` case leaves the cut-short bytes in the killed process's private `.part` file. The `short-at-path` case moves them to the file's own chat path, the shape a direct download left. Each side must hold every message, a sync cursor at the last message and a downloaded media row whose path holds the full bytes. No file except that `.part` may still hold the cut-short bytes. The source tree must stay byte-identical.
 
+In `short-at-path` the resume hard-links the complete download over the short file, so the chat path and its `_shared` copy are one file with two names. 9.x adds the size of each name to the storage total in `cached_stats`. v10 counts the file once. The driver accepts two candidate totals: the unchanged 9.x total, and the 9.x total minus the bytes of those extra names, computed from the candidate's tree. Any other total fails.
+
 ## First start and rollback
 
 Record these checks separately from schema and viewer comparisons. Use synthetic fixtures only. A migration pass alone cannot establish account continuity.
