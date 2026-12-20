@@ -7,7 +7,7 @@ use std::{
 };
 use tokio::{
     fs,
-    sync::{Mutex, Semaphore, watch},
+    sync::{Mutex, watch},
 };
 
 fn kind(extension: &str) -> Option<bool> {
@@ -36,8 +36,6 @@ type Pending = watch::Receiver<Option<Option<PathBuf>>>;
 pub(super) struct Cache {
     configured: Option<PathBuf>,
     state: std::sync::Mutex<HashMap<PathBuf, (PathBuf, Option<tempfile::TempDir>)>>,
-    images: Semaphore,
-    videos: Semaphore,
     // One shared generation per destination, as in 9.x. Waiters only watch it,
     // so a cancelled request never stops or repeats the work.
     inflight: std::sync::Mutex<HashMap<PathBuf, Pending>>,
@@ -78,8 +76,6 @@ impl Cache {
         Self {
             configured: configured.map(Path::to_path_buf),
             state: std::sync::Mutex::new(initial),
-            images: Semaphore::new(8),
-            videos: Semaphore::new(2),
             inflight: std::sync::Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
         }
@@ -171,10 +167,15 @@ impl Cache {
         {
             return None;
         }
-        let _permit = if is_video { &self.videos } else { &self.images }
-            .acquire()
-            .await
-            .ok()?;
+        // The backup and the listener make stills in this process too.
+        let _permit = if is_video {
+            &ta_thumbnails::VIDEO_DECODES
+        } else {
+            &ta_thumbnails::IMAGE_DECODES
+        }
+        .acquire()
+        .await
+        .ok()?;
         let success = if is_video {
             // Old 400px stills used only the stem. Only reuse an unambiguous one.
             let legacy = self.legacy_still(&media, &entry, &dest).await;
@@ -272,12 +273,16 @@ pub(super) async fn thumbnail(
         return Err(unavailable());
     }
     let is_video = video(&relative).ok_or_else(unavailable)?;
-    let (source, entry) =
-        files::locate(&root, row.path.as_deref(), chat.id, async |path: &Path| {
-            app.owns(&chat, &root, path).await
-        })
-        .await
-        .ok_or_else(unavailable)?;
+    let (source, entry) = files::locate(
+        &root,
+        row.path.as_deref(),
+        chat.id,
+        async |stored: &Path, fallback: &Path, file: &Path| {
+            app.confirms(&chat, &root, stored, fallback, file).await
+        },
+    )
+    .await
+    .ok_or_else(unavailable)?;
     let dest = app
         .thumbs
         .destination(&root, &relative)
@@ -306,6 +311,7 @@ pub(super) async fn thumbnail(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
 
     /// The backup saves a downloaded file's still where the viewer looks for
     /// it, with THUMBNAIL_CACHE_DIR unset, set with spaces around it, or blank.

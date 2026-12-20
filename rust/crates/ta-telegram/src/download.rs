@@ -138,7 +138,8 @@ impl Backup<'_> {
     pub async fn read_small(&self, source: &Download) -> Option<Vec<u8>> {
         let temp = tempfile::tempdir().ok()?;
         let path = temp.path().join("small");
-        match self.download(source, &path).await {
+        // A still is optional: one request, never the reader's retry loop.
+        match self.with_retry(Retry::ONCE).download(source, &path).await {
             Ok(FileOutcome::Saved { bytes }) if Some(bytes) == source.expected_bytes => {}
             _ => return None,
         }

@@ -70,8 +70,12 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     f.migrate();
     let backups = f.0.path().join("backups");
     let backups = backups.to_str().unwrap();
-    // Without file IDs (non-unix) the marker cannot prove identity.
-    let verified = if cfg!(unix) { Some(true) } else { None };
+    // Without file IDs (neither unix nor Windows) the marker cannot prove identity.
+    let verified = if cfg!(any(unix, windows)) {
+        Some(true)
+    } else {
+        None
+    };
     assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), verified);
     // Control: a viewer set to another database still gets the mismatch.
     let other = f.0.path().join("other.db");
@@ -100,11 +104,11 @@ fn migration_creates_a_missing_backup_root_for_the_marker() {
             ("BACKUP_PATH", backups.to_str().unwrap()),
             ("DB_PATH", db.to_str().unwrap()),
         ]),
-        cfg!(unix).then_some(true)
+        cfg!(any(unix, windows)).then_some(true)
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn migrating_another_database_keeps_the_backup_record() {
     let f = Fixture::new();
@@ -167,11 +171,129 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     .0;
     assert!(out.contains("up to date"), "{out}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
-    assert_eq!(viewer_check(&settings), Some(true));
+    // The offline check cannot read the schema without connecting, so it
+    // never confirms a PostgreSQL marker.
+    assert_eq!(viewer_check(&settings), None);
     // Control: another database on the same server still mismatches.
     let other = format!("postgresql://fixture@localhost/postgres?host={socket}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", other.as_str())];
     assert_eq!(viewer_check(&settings), Some(false));
+    // Live PostgreSQL identity includes current_schema(), so another schema in
+    // the same database mismatches.
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["schema"], "public");
+    let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    primary.close().await;
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS alt_identity")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE ROLE alt_identity LOGIN SUPERUSER")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("ALTER ROLE alt_identity SET search_path = alt_identity")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE alt_identity.alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO alt_identity.alembic_version (version_num) VALUES ($1)")
+        .bind(ta_db::HEAD)
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let alt_url = format!("postgresql://alt_identity@localhost/identity_test?host={socket}");
+    let alt = Database::connect(&alt_url).await.unwrap();
+    assert_eq!(
+        alt.backup_database_matches(root.path()).await.unwrap(),
+        Some(false)
+    );
+    let alt_root = tempfile::tempdir().unwrap();
+    alt.record_backup_database(alt_root.path()).await.unwrap();
+    let alt_marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(alt_root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alt_marker["schema"], "alt_identity");
+    assert_eq!(
+        alt.backup_database_matches(alt_root.path()).await.unwrap(),
+        Some(true)
+    );
+    alt.close().await;
+    // The schema is the one that holds alembic_version, not the first schema
+    // on the search path.
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    for statement in [
+        "CREATE SCHEMA IF NOT EXISTS split_scratch",
+        "CREATE ROLE split_identity LOGIN SUPERUSER",
+        "ALTER ROLE split_identity SET search_path = split_scratch, public",
+    ] {
+        sqlx::query(statement).execute(&admin).await.unwrap();
+    }
+    admin.close().await;
+    let split_url = format!("postgresql://split_identity@localhost/identity_test?host={socket}");
+    let split = Database::connect(&split_url).await.unwrap();
+    assert_eq!(
+        split.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    let split_root = tempfile::tempdir().unwrap();
+    split
+        .record_backup_database(split_root.path())
+        .await
+        .unwrap();
+    let split_marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(split_root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(split_marker["schema"], "public");
+    split.close().await;
+    // A marker written before markers had a schema names only the
+    // database, which may hold several schemas. `migrate` updates its
+    // revision and adds no schema, so it stays unverified until a backup
+    // records the schema it opened.
+    let marker_path = root.path().join(".telegram-archive-database.json");
+    let mut legacy = marker.clone();
+    legacy.as_object_mut().unwrap().remove("schema");
+    let mut stale = legacy.clone();
+    stale["revision"] = "001".into();
+    fs::write(&marker_path, stale.to_string()).unwrap();
+    invoke(
+        f.base_command()
+            .env("DATABASE_URL", &url)
+            .env("BACKUP_PATH", backups)
+            .arg("migrate"),
+        0,
+    );
+    let updated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(updated, legacy);
+    let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        None
+    );
+    primary.record_backup_database(root.path()).await.unwrap();
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(recorded, marker);
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    primary.close().await;
 }
 
 #[test]
@@ -1011,4 +1133,239 @@ fn a_legacy_listener_entry_point_ignores_help() {
     let plain = run(&[]);
     assert_ne!(plain.0, Some(0), "{plain:?}");
     assert_eq!(run(&["--help"]), plain);
+}
+
+const BUILDING: &str = "Building index ";
+
+/// The first start after the upgrade builds the change-feed indexes, which
+/// takes minutes on a large archive. Each build says so before it starts and
+/// how long it took after; a start with nothing to build says nothing.
+#[tokio::test]
+async fn migrate_announces_each_index_it_builds_and_only_then() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::query("DROP INDEX ix_messages_deleted_event_at")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    let (out, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(out.contains("up to date"), "{out}");
+    assert_eq!(err.matches(BUILDING).count(), 1, "{err}");
+    assert!(
+        err.contains("Building index ix_messages_deleted_event_at on messages. This can take several minutes on large archives. Do not stop it."),
+        "{err}"
+    );
+    assert!(
+        err.contains("Built index ix_messages_deleted_event_at in "),
+        "{err}"
+    );
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(!err.contains(BUILDING), "{err}");
+}
+
+/// An operator stops the first start while an index is being built. The
+/// archive stays valid at its revision, and the next start builds the
+/// index and finishes.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interrupted_index_build_leaves_a_valid_archive_and_the_next_start_finishes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    const INDEX: &str = "ix_message_versions_event_at";
+    for signal in ["INT", "TERM", "KILL"] {
+        let f = Fixture::new();
+        f.migrate();
+        let db = f.db().await;
+        // Enough rows that the build is still running when the signal lands.
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX ix_message_versions_event_at;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
+             INSERT INTO message_versions(account_id,message_id,chat_id,date,change_hash,captured_at)
+             SELECT 1,i,7,'2024-01-01 00:00:00','h'||i,'2024-01-01 00:00:00.'||printf('%06d',i%1000000)
+             FROM n;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+
+        // A job a non-interactive shell starts in the background inherits
+        // SIGINT ignored, and so would this child. Restore the default
+        // actions first, as a terminal or a container runtime gives them.
+        let inner = f.command();
+        let mut wrapped = Command::new("/usr/bin/perl");
+        wrapped.env_clear();
+        for (key, value) in inner.get_envs() {
+            if let Some(value) = value {
+                wrapped.env(key, value);
+            }
+        }
+        if let Some(dir) = inner.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        let mut child = wrapped
+            .args([
+                "-e",
+                "$SIG{$_} = 'DEFAULT' for qw(INT TERM); exec { $ARGV[0] } @ARGV or exit 127",
+            ])
+            .arg(inner.get_program())
+            .args(inner.get_args())
+            .arg("migrate")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Started before the build, so the signal costs no process start:
+        // the shell's own kill runs as soon as it reads a line.
+        let mut killer = Command::new("sh")
+            .args(["-c", &format!("read go && kill -s {signal} {}", child.id())])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let announced = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|line| line.starts_with(&format!("{BUILDING}{INDEX}")));
+        assert!(announced, "{signal}: the build was never announced");
+        writeln!(killer.stdin.take().unwrap(), "go").unwrap();
+        assert!(killer.wait().unwrap().success());
+        let rest: Vec<String> = lines.map_while(Result::ok).collect();
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "{signal}: the build finished first: {rest:?}"
+        );
+
+        let db = f.db().await;
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(check, "ok", "{signal}");
+        let built: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=$1)",
+        )
+        .bind(INDEX)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(!built, "{signal}: a stopped build left the index");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_versions")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1000000, "{signal}");
+        db.close().await;
+        assert_eq!(stamp(&f).await.as_deref(), Some(ta_db::HEAD), "{signal}");
+
+        let (out, err) = invoke(f.command().arg("migrate"), 0);
+        assert!(out.contains("up to date"), "{signal}: {out}");
+        assert!(
+            err.contains(&format!("Built index {INDEX} in ")),
+            "{signal}: {err}"
+        );
+        let (_, err) = invoke(f.command().arg("migrate"), 0);
+        assert!(!err.contains(BUILDING), "{signal}: {err}");
+    }
+}
+
+/// Drop one change-feed index and add rows, so the next migrate has real
+/// work to do.
+async fn missing_index_with_rows(f: &Fixture) {
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         DROP INDEX ix_message_versions_event_at;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200000)
+         INSERT INTO message_versions(account_id,message_id,chat_id,date,change_hash,captured_at)
+         SELECT 1,i,7,'2024-01-01 00:00:00','h'||i,'2024-01-01 00:00:00.'||printf('%06d',i%1000000)
+         FROM n;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+}
+
+/// The image's health check reads only the scheduler heartbeat, and the
+/// container migrates before the scheduler starts. While it works, the
+/// launcher's migrate keeps that file fresh. An explicit `migrate` leaves
+/// the heartbeat to the scheduler.
+#[tokio::test]
+async fn a_container_migrate_writes_the_heartbeat_while_it_works() {
+    let f = Fixture::new();
+    f.migrate();
+    let beat = f.0.path().join("beat");
+    missing_index_with_rows(&f).await;
+    invoke(f.command().arg("migrate"), 0);
+    assert!(!beat.exists(), "a plain migrate wrote the heartbeat");
+
+    drop_event_index(&f).await;
+    let before = SystemTime::now() - Duration::from_secs(1);
+    // The launcher migrates before the command, which then fails on the
+    // missing login, as the image's first start does without settings.
+    let (_, err) = invoke(
+        f.command()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .args(["status", "--json"]),
+        1,
+    );
+    assert!(
+        err.contains("Built index ix_message_versions_event_at"),
+        "{err}"
+    );
+    let written = fs::metadata(&beat).unwrap().modified().unwrap();
+    assert!(written >= before, "{written:?}");
+    let epoch: i64 = fs::read_to_string(&beat).unwrap().parse().unwrap();
+    assert!(epoch > 0);
+}
+
+async fn drop_event_index(f: &Fixture) {
+    let db = f.db().await;
+    sqlx::query("DROP INDEX ix_message_versions_event_at")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+}
+
+/// The heartbeat shows progress, not a running clock: a container migrate
+/// that waits on another writer's lock writes nothing, so the health check
+/// turns unhealthy. Once the lock is gone, it works and writes it.
+#[tokio::test]
+async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
+    let f = Fixture::new();
+    f.migrate();
+    let beat = f.0.path().join("beat");
+    missing_index_with_rows(&f).await;
+    let db = f.db().await;
+    let mut writer = db.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut child = f
+        .command()
+        .env("TA_CONTAINER_MIGRATE", "1")
+        .env("DATABASE_TIMEOUT", "120")
+        .args(["status", "--json"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(child.try_wait().unwrap().is_none(), "migrate did not wait");
+    assert!(
+        !beat.exists(),
+        "a migrate waiting on a lock wrote the heartbeat"
+    );
+    sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+    drop(writer);
+    db.close().await;
+    child.wait().unwrap();
+    assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }

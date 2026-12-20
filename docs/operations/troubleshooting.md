@@ -24,7 +24,9 @@ docker compose ps
 
 The backup container is healthy while its heartbeat file is younger than `HEARTBEAT_MAX_AGE_SECONDS` (180 seconds). The file is `HEARTBEAT_FILE`, by default `/tmp/telegram-archive.heartbeat`. A missing file counts as unhealthy.
 
-Only the `schedule` command writes the heartbeat. It writes it every 30 seconds and starts before it connects to Telegram. A long first backup therefore stays healthy. Docker runs the check every 60 seconds, with a 300-second start period and 3 retries.
+The `schedule` command writes the heartbeat every 30 seconds and starts before it connects to Telegram. A long first backup therefore stays healthy. Docker runs the check every 60 seconds, with a 300-second start period and 3 retries.
+
+The container migrates the database before the scheduler starts. On a large SQLite archive the first start after an upgrade can migrate for many minutes. While the migration works, it rewrites the heartbeat every 10 seconds, so the container stays healthy for as long as the migration needs. It writes the heartbeat only while SQLite does work. A migration that waits on another writer's lock or hangs lets the file age, and the container turns unhealthy. PostgreSQL archives have no long first-start step and write no heartbeat during the migration.
 
 !!! warning "A healthy container can still fail every backup"
     The heartbeat proves that the scheduler's event loop runs. It does not prove that Telegram is reachable, that the database works or that a backup succeeded. A container can be healthy while every run fails. To see whether backups succeed, read the logs and [Archive status](#archive-status).
