@@ -742,7 +742,7 @@ INSERT INTO media_transcripts(account_id,media_id,job_id,status,requested_at,cre
     #[tokio::test]
     async fn transcript_lookup_matches_the_legacy_join() {
         let db = sqlite().await;
-        let mut snapshot = Source::begin(&db).await.unwrap().0.unwrap();
+        let mut snapshot = Source::begin(&db).await.unwrap().snapshot.unwrap();
         let args = PAGE
             .iter()
             .flat_map(|&(a, c, m)| [a, c, m].map(Param::Number))
