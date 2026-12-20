@@ -17435,7 +17435,9 @@
                         await loadPinnedMessages(chat.ref)  // Load pinned messages for this chat
                         await nextTick()
                         if (chatVersion !== myVersion) return
-                        if (view.current()) scrollToBottom()
+                        // The rows were on screen while the stats and pins loaded. A
+                        // reader who already scrolled up keeps their place (#909).
+                        if (view.current() && isNearMessageBottom(messagesContainer.value)) scrollToBottom()
                         // Setup observer for auto-loading older messages
                         setupMessagesScrollObserver()
                         // Start auto-refresh for new messages
@@ -18622,14 +18624,23 @@
                         }
                     }
 
+                    // The later snaps catch rows that grow as their media loads. They
+                    // follow the bottom only while the pane is still near it: a reader
+                    // who scrolled up in the meantime keeps their place (#909).
+                    const followBottom = () => {
+                        if (!isNearMessageBottom(messagesContainer.value)) return false
+                        doScroll()
+                        return true
+                    }
+
                     if (immediate) {
                         doScroll()
                     } else {
                         // Multiple scroll attempts to handle dynamic content (images loading)
                         doScroll()
-                        requestAnimationFrame(doScroll)
-                        setTimeout(doScroll, 100)
-                        setTimeout(() => { doScroll(); primeMobileScroll(); }, 300)
+                        requestAnimationFrame(followBottom)
+                        setTimeout(followBottom, 100)
+                        setTimeout(() => { if (followBottom()) primeMobileScroll() }, 300)
                     }
                 }
 

@@ -1168,6 +1168,9 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
         prelude = "\n".join(
             (
                 _VIEW_PICK_PRELUDE,
+                # The pane's own near-bottom rule, which the chat open snaps by.
+                _setup_slice(html, "const STICK_TO_BOTTOM_PX = "),
+                _setup_function(html, "const isNearMessageBottom = (container) =>"),
                 setup,
                 _link_state(html),
                 # The page loads.
@@ -1315,6 +1318,18 @@ const selectedMessage = ref(null)
         self.assertEqual(out["seen"], {"kept": {"chat": "gone", "msg": "42"}})
         self.assertIsNone(out["link"])
         self.assertEqual(out["url"], "?keep=1#frag")
+
+    def test_a_reader_who_scrolls_up_while_the_chat_loads_keeps_their_place(self) -> None:
+        # The rows show before the stats and the pins load. A reader who scrolls
+        # up in that time is not pulled back to the newest message.
+        out = self._run(
+            "",
+            "pane.scrollTop = 0\nawait selectChat(CHATS.other)\nSEEN.still = VIEW_CALLS.includes('bottom')\n"
+            + "VIEW_CALLS.length = 0\nON_WAIT = () => { pane.scrollTop = -1000 }\n"
+            + "await selectChat(CHATS.target)\nON_WAIT = () => {}\n"
+            + "SEEN.up = [VIEW_CALLS.includes('load'), VIEW_CALLS.includes('bottom'), pane.scrollTop]",
+        )
+        self.assertEqual(out["seen"], {"still": True, "up": [True, False, -1000]})
 
     def test_a_chat_switch_ends_the_outline_and_the_centering(self) -> None:
         # A notification click opens a chat with no wheel, touch or key input.
