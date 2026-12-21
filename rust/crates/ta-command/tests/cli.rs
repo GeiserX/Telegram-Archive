@@ -1324,3 +1324,17 @@ fn migrate_status_reports_the_stamp_without_migrating() {
     f.expect(BIN, &["migrate"], 0);
     assert_eq!(f.handler.calls, ["migrate default"]);
 }
+
+#[test]
+fn uncreatable_data_dir_names_option_and_path() {
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, "not a directory").unwrap();
+    let target = blocker.join("nested");
+    let mut f = Fixture::new(&[]);
+    let (_, err) = f.expect(BIN, &["--data-dir", target.to_str().unwrap(), "list-chats"], 1);
+    assert!(
+        err.contains("--data-dir") && err.contains(&target.display().to_string()),
+        "uncreatable --data-dir error dropped option or path: {err}"
+    );
+}
