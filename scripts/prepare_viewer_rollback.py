@@ -14,8 +14,10 @@ service, so it reads that service's database settings::
     docker compose run --no-deps --rm -T --entrypoint python telegram-viewer \\
         - --revoke-all < scripts/prepare_viewer_rollback.py
 
-The script runs from standard input and imports only SQLAlchemy and the
-database driver the viewer image already has. It:
+The script runs from standard input and imports only SQLAlchemy, the
+database driver and python-dotenv, which the viewer image already has. Like the
+9.x viewer, it first loads a ``.env`` file without overriding variables that
+are already set. It:
 
 - refuses any command other than ``--revoke-all`` (exit 2);
 - refuses a database whose Alembic revision is not exactly ``044``;
@@ -319,7 +321,58 @@ async def run(argv: Sequence[str], environ: Mapping[str, str]) -> int:
     return EXIT_OK
 
 
+def _viewer_dotenv_dir() -> str:
+    """The folder where the 9.x viewer starts its search for ``.env``.
+
+    9.x calls ``load_dotenv()`` when ``telegram_archive/config.py`` is
+    imported. python-dotenv then searches upwards from the folder of that
+    file. Without an importable 9.x package, start in the current folder,
+    which the rollback guide sets to the restored project.
+    """
+    import importlib.util
+
+    try:
+        spec = importlib.util.find_spec("telegram_archive")
+    except ImportError, ValueError:
+        spec = None
+    if spec is not None and spec.submodule_search_locations:
+        return os.path.abspath(list(spec.submodule_search_locations)[0])
+    return os.getcwd()
+
+
+def _find_dotenv(start: str) -> str | None:
+    """The first ``.env`` file from ``start`` upwards, as python-dotenv finds it."""
+    current = os.path.abspath(start)
+    while True:
+        candidate = os.path.join(current, ".env")
+        if os.path.isfile(candidate):
+            return candidate
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+def load_viewer_dotenv() -> None:
+    """Load the ``.env`` the 9.x viewer loads. Variables already set win, as in 9.x."""
+    path = _find_dotenv(_viewer_dotenv_dir())
+    if path is None:
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        raise RollbackCheckFailed(
+            "a .env file is present but python-dotenv is missing; run this in the 9.x viewer environment"
+        ) from None
+    load_dotenv(path)
+
+
 def main() -> None:
+    try:
+        load_viewer_dotenv()
+    except RollbackCheckFailed as e:
+        print(f"prepare_viewer_rollback: FAILED: {e}. Do not start the viewer.", file=sys.stderr)
+        sys.exit(EXIT_FAILED)
     sys.exit(asyncio.run(run(sys.argv[1:], os.environ)))
 
 

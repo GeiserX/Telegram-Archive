@@ -54,11 +54,24 @@ config = subprocess.check_output(["docker", "compose", "config", "--format", "js
 print(json.loads(config)["services"][viewer]["image"])
 PY
 )
-case "${image#docker.io/}" in
+pin_message='Pin the restored viewer to 9.14.2, 9.15.0 or 9.15.1 (with or without a v, optionally followed by @sha256:<digest>) first.'
+image=${image#docker.io/}
+# A digest pin keeps its tag: NAME:TAG@sha256:<64 lowercase hex>.
+case $image in
+    *@*)
+        digest=${image#*@}
+        image=${image%%@*}
+        case $digest in
+            sha256:*[!0-9a-f]*|sha256:) echo "$pin_message" >&2; exit 1 ;;
+            sha256:*) [ "${#digest}" -eq 71 ] || { echo "$pin_message" >&2; exit 1; } ;;
+            *) echo "$pin_message" >&2; exit 1 ;;
+        esac ;;
+esac
+case $image in
     drumsergio/telegram-archive-viewer:9.14.2|drumsergio/telegram-archive-viewer:v9.14.2) ;;
     drumsergio/telegram-archive-viewer:9.15.0|drumsergio/telegram-archive-viewer:v9.15.0) ;;
     drumsergio/telegram-archive-viewer:9.15.1|drumsergio/telegram-archive-viewer:v9.15.1) ;;
-    *) echo 'Pin the restored viewer to 9.14.2, 9.15.0 or 9.15.1 (with or without a v) first.' >&2; exit 1 ;;
+    *) echo "$pin_message" >&2; exit 1 ;;
 esac
 
 # Use the viewer's own mounts, database settings and Python dependencies.

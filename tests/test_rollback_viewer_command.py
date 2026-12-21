@@ -1,5 +1,6 @@
 """The 9.x HTTP service must stay stopped until logout succeeds."""
 
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -88,6 +89,36 @@ def test_other_release_tags(tmp_path, tag):
     result, steps = rollback(tmp_path, "--revoke-all", tag=tag)
     assert result.returncode == 0, result.stderr
     assert steps == ["ps", "config", "run", "up"]
+
+
+# docker compose config keeps a digest pin as written: tag@sha256:<64 hex>.
+DIGEST = "sha256:" + hashlib.sha256(b"synthetic viewer image").hexdigest()
+
+
+@pytest.mark.parametrize("tag", [f"{tag}@{DIGEST}" for tag in ("9.14.2", "v9.14.2", "9.15.0", "v9.15.1", "9.15.1")])
+def test_release_tags_pinned_by_digest(tmp_path, tag):
+    result, steps = rollback(tmp_path, "--revoke-all", tag=tag)
+    assert result.returncode == 0, result.stderr
+    assert steps == ["ps", "config", "run", "up"]
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        f"9.15.2@{DIGEST}",
+        f"latest@{DIGEST}",
+        f"9.15.1@{DIGEST[:-1]}",
+        f"9.15.1@{DIGEST}0",
+        f"9.15.1@{DIGEST.upper()}",
+        "9.15.1@sha256:",
+        f"9.15.1@{DIGEST}@{DIGEST}",
+    ],
+)
+def test_digest_pin_needs_a_supported_tag_and_a_full_digest(tmp_path, tag):
+    result, steps = rollback(tmp_path, "--revoke-all", tag=tag)
+    assert result.returncode == 1
+    assert steps == ["ps", "config"]
+    assert "@sha256:" in result.stderr
 
 
 @pytest.mark.parametrize("tag", ["9", "9.14", "9.15", "9.14.1", "v9.14.20", "9.15.2", "latest"])
