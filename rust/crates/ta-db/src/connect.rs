@@ -932,6 +932,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn locked_empty_archive_reports_lock_before_pool_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.db");
+        let mut holder = SqliteConnectOptions::new()
+            .filename(&path).create_if_missing(true).connect().await.unwrap();
+        sqlx::query("BEGIN EXCLUSIVE").execute(&mut holder).await.unwrap();
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        let url = crate::sqlite_url(&path).unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), with_timeout(&url, 0.001))
+            .await.expect("locked SQLite open outlasted the busy timeout").unwrap_err().to_string();
+        holder.close().await.unwrap();
+        assert!(message.starts_with(&format!("could not open archive database {}: ", path.display())), "{message}");
+        assert!(message.contains(&Error::Busy.to_string()) && !message.contains("pool timed out"), "{message}");
+        assert!(message.contains("local disk") && message.contains("PostgreSQL"), "{message}");
+    }
+
+    #[tokio::test]
     async fn a_locked_archive_names_the_file_and_the_advice_on_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.db");
