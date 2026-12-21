@@ -1565,3 +1565,76 @@ fn venv_dotenv_in_dir_containing_file_does_not_hide_values_or_leak_path() {
         "config migrate treated venv .env under MY_FILES as _FILE: {mig_out}"
     );
 }
+
+/// F3 (#960): end-to-end check that a binary installed in a venv loads
+/// `<project>/.env` when run from another directory without `./.env`, and
+/// that a local `./.env` in the working directory takes precedence.
+#[test]
+fn venv_dotenv_loads_end_to_end_and_cwd_dotenv_wins() {
+    let f = Fixture::new();
+    let project = f.0.path().join("project");
+    let bin_dir = if cfg!(windows) {
+        project.join(".venv").join("Scripts")
+    } else {
+        project.join(".venv").join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_src = Path::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    let exe_dst = bin_dir.join(exe_src.file_name().unwrap());
+    std::fs::copy(exe_src, &exe_dst).unwrap();
+    std::fs::write(
+        project.join(".env"),
+        "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+15550100\nBATCH_SIZE=42\n",
+    )
+    .unwrap();
+    let workdir = f.0.path().join("elsewhere");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let run = || {
+        let mut cmd = std::process::Command::new(&exe_dst);
+        cmd.current_dir(&workdir).env_clear();
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("TZ", "UTC").args(["config", "show", "--json"]);
+        cmd.output().unwrap()
+    };
+
+    // Without ./.env in cwd, project/.env beside the venv is loaded.
+    let from_venv = run();
+    assert!(from_venv.status.success(), "{from_venv:?}");
+    let json: Value = serde_json::from_slice(&from_venv.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE")
+        .unwrap_or_else(|| panic!("BATCH_SIZE missing in {json}"));
+    assert_eq!(batch["value"], "42", "{batch}");
+    assert_eq!(batch["source"], ".env (beside the venv)", "{batch}");
+
+    // With ./.env in cwd, the !./.env guard lets ./.env win.
+    std::fs::write(
+        workdir.join(".env"),
+        "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+15550100\nBATCH_SIZE=77\n",
+    )
+    .unwrap();
+    let from_cwd = run();
+    assert!(from_cwd.status.success(), "{from_cwd:?}");
+    let json: Value = serde_json::from_slice(&from_cwd.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE")
+        .unwrap_or_else(|| panic!("BATCH_SIZE missing in {json}"));
+    assert_eq!(batch["value"], "77", "{batch}");
+    assert_eq!(batch["source"], ".env", "{batch}");
+    let stderr = String::from_utf8_lossy(&from_cwd.stderr);
+    assert!(
+        !stderr.contains("beside the venv"),
+        "cwd .env should suppress venv notice: {stderr}"
+    );
+}
