@@ -128,16 +128,23 @@ pub async fn status(ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
     } else {
         0
     };
+    let local = zone(ctx.env)?;
     let problems = status::health_problems(
         &snapshot,
         &cfg.listener.schedule,
         now,
-        zone(ctx.env)?,
+        local,
         listeners,
     )
     .map_err(|e| Failure::Failed(format!("Status failed: {e}")))?;
     if json {
-        serde_json::to_writer_pretty(&mut *ctx.out, &status::Report::new(&snapshot, &problems))
+        let mut report = serde_json::to_value(status::Report::new(&snapshot, &problems))
+            .map_err(|_| Failure::failed("Cannot serialize status."))?;
+        let outcome = ta_viewer_shape::route_in("GET", "/api/status", &mut report, &local);
+        if let Some(problem) = outcome.problems.first() {
+            writeln!(ctx.err, "warning: status value sent unchanged at {problem}")?;
+        }
+        serde_json::to_writer_pretty(&mut *ctx.out, &report)
             .map_err(|e| match e.io_error_kind() {
                 Some(kind) if ta_say::closed(&kind.into()) => Failure::Closed,
                 _ => Failure::failed("Cannot write status."),

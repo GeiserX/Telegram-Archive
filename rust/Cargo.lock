@@ -4297,6 +4297,7 @@ dependencies = [
  "ta-telegram",
  "ta-thumbnails",
  "ta-viewer",
+ "ta-viewer-shape",
  "ta-viewer-stats",
  "tempfile",
  "tokio",
