@@ -3357,3 +3357,33 @@ async fn firststart81_two_processes_starting_together_in_one_folder_both_succeed
     let (_, dcs_same, _, _) = native(&same).await;
     assert_eq!(dcs_same[&2].auth_key, Some(key_same));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicated_session_descriptor_does_not_impersonate_9x() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("logged-out");
+    let [main, ..] = telethon_files(&dir);
+    telethon(&main, Fixture {
+        version: 8, dc: 2, address: "149.154.167.51", port: 443, key: &[],
+    }).await.close().await.unwrap();
+    let live = session_lock(&main, std::future::pending()).await.unwrap();
+    let _duplicate = live._lock.as_ref().unwrap().try_clone().unwrap();
+    let result = import_watching(&main, &dir, &live).await;
+    assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
+    drop(live);
+    let error = crate::Account::resume(&dir, crate::Options::new(1), "10000000000").await.err();
+    assert!(matches!(error, Some(Error::Unauthorized)), "{error:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicated_import_descriptor_does_not_block_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let main = root.path().join("test.session");
+    let live = session_lock(&main, std::future::pending()).await.unwrap();
+    let _duplicate = live._import.as_ref().unwrap().try_clone().unwrap();
+    drop(live);
+    let next = lock_file(root.path(), IMPORT_LOCK_FILE).unwrap();
+    next.try_lock().expect("import lock still held after drop");
+}
