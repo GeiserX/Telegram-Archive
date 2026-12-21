@@ -315,6 +315,28 @@ impl<'a> Listener<'a> {
         Ok(removed)
     }
 
+    fn log_save(&self, msg: Message<'_>, file: Option<&media::Attachment>, edit: bool) {
+        if !matches!(
+            self.config.base.log_level,
+            LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
+        ) {
+            return;
+        }
+        let line = if edit {
+            "📩 Message stored from an edit"
+        } else {
+            "📩 New message saved"
+        };
+        let indicator = match file {
+            Some(file) => file.allowed(&self.config.base.media).then_some(file.kind),
+            None => msg.metadata_kind(),
+        };
+        match indicator {
+            Some(kind) => ta_say::err!("{line} [{kind}]"),
+            None => ta_say::err!("{line}"),
+        }
+    }
+
     async fn message(
         &mut self,
         client: &mut impl Client,
@@ -466,22 +488,11 @@ impl<'a> Listener<'a> {
             store::Outcome::Inserted if edit => {
                 self.tracked.insert(chat);
                 self.stats.edits_stored_as_new += 1;
+                self.log_save(msg, file.as_ref(), edit);
             }
             _ if !edit => {
                 self.stats.new_messages_saved += 1;
-                if matches!(
-                    self.config.base.log_level,
-                    LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
-                ) {
-                    let indicator = match file {
-                        Some(file) => file.allowed(&self.config.base.media).then_some(file.kind),
-                        None => msg.metadata_kind(),
-                    };
-                    match indicator {
-                        Some(kind) => ta_say::err!("📩 New message saved [{kind}]"),
-                        None => ta_say::err!("📩 New message saved"),
-                    }
-                }
+                self.log_save(msg, file.as_ref(), edit);
                 row["version_source"] = "listener".into();
                 if row.get("media").is_none() {
                     row["media"] = Value::Null;
