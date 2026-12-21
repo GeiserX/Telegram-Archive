@@ -1040,3 +1040,14 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
     );
     assert_eq!(scheduler.get("HEARTBEAT_FILE"), probe.get("HEARTBEAT_FILE"));
 }
+
+#[test]
+fn unknown_db_type_is_an_error() {
+    let loaded = read(Role::Backup, &[("DB_TYPE", "postgressql")]);
+    assert!(
+        loaded.report.errors.iter().any(|e| e.contains("DB_TYPE")),
+        "expected DB_TYPE error, got errors={:?} warnings={:?}",
+        loaded.report.errors,
+        loaded.report.warnings
+    );
+}

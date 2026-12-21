@@ -223,6 +223,17 @@ mod tests {
         assert!(path.is_file());
     }
 
+    #[test]
+    fn unknown_db_type_is_refused() {
+        let result = archive_url(Path::new("telegram_backup.db"), |key| {
+            (key == "DB_TYPE").then(|| "postgressql".to_owned())
+        });
+        assert!(
+            result.is_err(),
+            "expected unknown DB_TYPE to fail, got {result:?}"
+        );
+    }
+
     // Windows forbids `?` in file names; the round-trip test covers it there.
     #[cfg(unix)]
     #[tokio::test]
