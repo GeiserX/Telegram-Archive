@@ -3027,3 +3027,54 @@ async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
         ]
     );
 }
+
+#[tokio::test]
+async fn listener_logs_one_private_info_line_per_save() {
+    const CHILD: &str = "TA_TEST_LISTENER_LOG";
+    if let Ok(level) = std::env::var(CHILD) {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[
+            ("BACKUP_PATH", root.path().to_str().unwrap()),
+            ("CHAT_IDS", "7"),
+            ("LOG_LEVEL", &level),
+            ("LISTEN_NEW_MESSAGES", "true"),
+            ("LISTEN_NEW_MESSAGES_MEDIA", "false"),
+        ]);
+        let (mut listener, _) = setup(&cfg).await;
+        for message in [msg(7, 123456789, "private sample"), doc(12345)] {
+            listener
+                .apply(&mut Offline, &batch(vec![new(message)]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(listener.stats().new_messages_saved, 2);
+        return;
+    }
+
+    for level in ["INFO", "WARNING"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "listener_logs_one_private_info_line_per_save",
+                "--nocapture",
+            ])
+            .env(CHILD, level)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{err}");
+        let lines: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains("New message saved"))
+            .collect();
+        if level == "INFO" {
+            assert_eq!(
+                lines,
+                ["📩 New message saved", "📩 New message saved [document]"],
+                "missing private INFO lines"
+            );
+        } else {
+            assert!(lines.is_empty());
+        }
+    }
+}
