@@ -14746,9 +14746,9 @@
                         loadingAuth.value = false
                     }
 
-                    // Initialize WebSocket and notifications (v5.0)
+                    // Notifications (v5.0). The live-update socket follows the
+                    // session through its own watcher, so it is not opened here.
                     await initNotifications()
-                    initWebSocket()
 
                     // Initialization is far enough along to act on notification clicks:
                     // replay any click that arrived while the app was still loading.
@@ -14759,7 +14759,7 @@
                 })
 
                 // WebSocket initialization for real-time updates
-                const initWebSocket = () => {
+                const stopWebSocket = () => {
                     if (wsReconnectTimer) {
                         clearTimeout(wsReconnectTimer)
                         wsReconnectTimer = null
@@ -14769,6 +14769,30 @@
                         ws.close()
                         ws = null
                     }
+                }
+
+                // A handshake refused before it opened is most often a session
+                // that ended (the server answers 403). Ask once: an ended session
+                // goes back to sign-in instead of retrying every 5 seconds. A
+                // server that cannot answer keeps the retry, as before.
+                const sessionStillLive = async () => {
+                    try {
+                        const res = await fetch('/api/auth/check', { credentials: 'include' })
+                        if (!res.ok) return true
+                        const data = await res.json()
+                        if (data.authenticated) return true
+                        isAuthenticated.value = false
+                        return false
+                    } catch (e) {
+                        return true
+                    }
+                }
+
+                const initWebSocket = () => {
+                    stopWebSocket()
+                    // The server refuses /ws/updates before sign-in, so the
+                    // sign-in page opens no socket.
+                    if (!isAuthenticated.value) return
 
                     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
                     const wsUrl = `${protocol}//${window.location.host}/ws/updates`
@@ -14776,8 +14800,10 @@
                     try {
                         const socket = new WebSocket(wsUrl)
                         ws = socket
+                        let opened = false
 
                         socket.onopen = () => {
+                            opened = true
                             console.log('[WS] Connected to real-time updates')
                             // Subscribe to current chat if selected
                             if (selectedChat.value) {
@@ -14797,8 +14823,10 @@
                             }
                         }
 
-                        socket.onclose = () => {
+                        socket.onclose = async () => {
                             if (ws !== socket) return
+                            if (!opened && !(await sessionStillLive())) return
+                            if (ws !== socket || !isAuthenticated.value) return
                             console.log('[WS] Connection closed, reconnecting in 5s...')
                             wsReconnectTimer = setTimeout(initWebSocket, 5000)
                         }
@@ -14810,6 +14838,14 @@
                         console.warn('[WS] Failed to connect:', e)
                     }
                 }
+
+                // Signing in opens the socket once, without a reload; the
+                // session ending closes it.
+                const followSessionForLiveUpdates = (signedIn) => {
+                    if (signedIn) initWebSocket()
+                    else stopWebSocket()
+                }
+                watch(isAuthenticated, followSessionForLiveUpdates)
 
                 let deferredArrival = null
                 const recheckEditedMedia = async (row) => {
