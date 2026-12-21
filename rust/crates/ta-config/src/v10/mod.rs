@@ -33,6 +33,7 @@ pub struct Report {
     pub role: Role,
     pub values: Values,
     pub sources: Values,
+    pub notices: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub rollback: Vec<String>,
@@ -76,6 +77,7 @@ impl Loaded {
             role: Role::Viewer,
             values: Values::new(),
             sources: Values::new(),
+            notices: vec![],
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
@@ -238,6 +240,7 @@ impl Loaded {
             role,
             values: Values::new(),
             sources: Values::new(),
+            notices: vec![],
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
@@ -355,6 +358,7 @@ impl Loaded {
             role: Role::Backup,
             values: Values::new(),
             sources: Values::new(),
+            notices: vec![],
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
@@ -401,6 +405,12 @@ impl Loaded {
                 .unwrap_or(Path::new(".env"));
             match fs::read_to_string(path) {
                 Ok(contents) => {
+                    if let Some(venv_path) = &implicit_env {
+                        report.notices.push(format!(
+                            "Loaded settings from {} (beside the venv).",
+                            venv_path.display()
+                        ));
+                    }
                     let (defaults, warnings) = env.dotenv(&contents);
                     input = defaults.0;
                     report
@@ -423,14 +433,14 @@ impl Loaded {
             }
         }
         let source = if file.is_some() {
-            "--env-file".to_owned()
-        } else if let Some(path) = implicit_env {
-            path.display().to_string()
+            "--env-file"
+        } else if implicit_env.is_some() {
+            ".env (beside the venv)"
         } else {
-            ".env".to_owned()
+            ".env"
         };
         for key in input.keys() {
-            report.sources.insert(key.clone(), source.clone());
+            report.sources.insert(key.clone(), source.into());
         }
         for (key, value) in env.0 {
             report.sources.insert(key.clone(), "environment".into());

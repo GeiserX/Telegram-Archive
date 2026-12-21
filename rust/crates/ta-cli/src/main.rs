@@ -165,6 +165,9 @@ fn main() -> ExitCode {
             folders(parsed.and_then(|parsed| parsed.data_dir)),
             migrate,
         );
+        for notice in &loaded.report.notices {
+            ta_say::err!("notice: {notice}");
+        }
         for warning in &loaded.report.warnings {
             ta_say::err!("warning: {warning}");
         }

@@ -209,6 +209,9 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 fn check(report: &Report, strict: bool, for9: bool) -> Output {
     let mut out = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(out, "notice: {notice}");
+    }
     for error in &report.errors {
         let _ = writeln!(out, "error: {error}");
     }
@@ -292,7 +295,7 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
         Shown::Hidden
     } else if setting.list {
         Shown::Count(list_entries(value).count())
-    } else if from_file(source) {
+    } else if from_file(name, source) {
         Shown::Hidden
     } else if is_phone(name) {
         Shown::Phone(mask_phone(value))
@@ -301,9 +304,15 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
     }
 }
 
-/// The source names a `NAME_FILE` variable, so the value is file content.
-fn from_file(source: &str) -> bool {
-    source.contains("_FILE")
+/// The source names an exact `<NAME>_FILE` variable, so the value is file content.
+fn from_file(name: &str, source: &str) -> bool {
+    if source.strip_suffix("_FILE") == Some(name) {
+        return true;
+    }
+    source
+        .strip_suffix(')')
+        .and_then(|s| s.split_once(" (renamed, "))
+        .is_some_and(|(old, inner)| inner.strip_suffix("_FILE") == Some(old))
 }
 
 fn is_phone(name: &str) -> bool {
@@ -383,7 +392,7 @@ fn rows(reg: &Registry, report: &Report, all: bool) -> Vec<Row> {
             .unwrap_or_else(|| "unknown".to_owned());
         let empty_secret = setting.as_ref().is_none_or(|s| s.secret)
             && value.is_empty()
-            && !from_file(&source)
+            && !from_file(name, &source)
             && !is_transport(name, setting.as_ref());
         if !all && empty_secret {
             continue;
@@ -453,6 +462,9 @@ fn show(reg: &Registry, report: &Report, all: bool, json: bool) -> Output {
         return show_json(reg, report, all, valid);
     }
     let mut err = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     for error in &report.errors {
         let _ = writeln!(err, "error: {error}");
     }
@@ -546,9 +558,13 @@ fn show_json(reg: &Registry, report: &Report, all: bool, valid: bool) -> Output 
     let mut text = serde_json::to_string_pretty(&Value::Object(root))
         .unwrap_or_else(|_| "{\"valid\":false}".to_owned());
     text.push('\n');
+    let mut err = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     Output {
         stdout: text,
-        stderr: String::new(),
+        stderr: err,
         code: if valid { EXIT_OK } else { EXIT_INVALID },
     }
 }
@@ -647,7 +663,7 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
     }
     match classify(setting, name, value, source) {
         Shown::Plain(value) => assignment(&mut lines, name, &value),
-        Shown::Count(_) if !from_file(source) => {
+        Shown::Count(_) if !from_file(name, source) => {
             let joined: Vec<&str> = list_entries(value).collect();
             assignment(&mut lines, name, &joined.join(","));
         }
@@ -659,7 +675,7 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
             let _ = writeln!(lines, "# {name}=");
         }
         Shown::Hidden | Shown::Count(_) => {
-            if from_file(source) {
+            if from_file(name, source) {
                 let _ = writeln!(
                     lines,
                     "# read from a file; copy your current {source} line, the path is not shown here:"
@@ -691,6 +707,9 @@ const TELEGRAM_ENV_USE: &str = "\
 
 fn migrate(reg: &Registry, report: &Report) -> Output {
     let mut err = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     for error in &report.errors {
         let _ = writeln!(err, "error: {error}");
     }
@@ -723,7 +742,7 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
         if !report
             .sources
             .get(name)
-            .is_some_and(|source| from_file(source))
+            .is_some_and(|source| from_file(name, source))
             && equals_default(setting.as_ref(), value)
             // Compose's fallback for this one differs from the default.
             && name != "POSTGRES_HOST"
@@ -734,7 +753,7 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
         let source = report.sources.get(name).map_or("", String::as_str);
         if setting.as_ref().is_none_or(|s| s.secret)
             && value.is_empty()
-            && !from_file(source)
+            && !from_file(name, source)
             && !is_transport(name, setting.as_ref())
         {
             continue;
@@ -923,6 +942,7 @@ mod tests {
             role,
             values,
             sources,
+            notices: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
             rollback: Vec::new(),
