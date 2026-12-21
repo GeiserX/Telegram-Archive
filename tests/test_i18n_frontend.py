@@ -639,6 +639,72 @@ const moment = { utc: (value) => ({ isBefore: () => value === 'past' }) }
     ]
 
 
+def _audit_row_title(html: str) -> str:
+    """The Activity row's title span, as shipped: from its opening tag to its matching close."""
+    start = html.index('<span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}')
+    depth, index = 0, start
+    while True:
+        opening = html.find("<span", index)
+        closing = html.find("</span>", index)
+        if opening != -1 and opening < closing:
+            depth, index = depth + 1, opening + 5
+            continue
+        depth, index = depth - 1, closing + 7
+        if depth == 0:
+            return html[start:index]
+
+
+def test_activity_rows_name_the_viewer_or_token_they_changed() -> None:
+    """#972: "viewer_updated:viewer1" read "Viewer changed" with no name."""
+    from test_linked_message_frontend import _VUE_RUNTIME
+    from test_sidebar_status_frontend import _run_node_output
+
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    start = html.index("const AUDIT_WORDS = {")
+    helpers = html[start : html.index("const auditFamily = (action) =>", start)]
+    script = (
+        _VUE_RUNTIME
+        + """
+const t = (key) => key === 'Viewer changed' ? 'Visor cambiado' : key === 'Share token changed' ? 'Token cambiado' : key;
+const adminTokens = { value: [{ id: 123456789, label: 'Test link' }] };
+"""
+        + helpers
+        + """
+const texts = (log) => {
+    const root = mount(TEMPLATE, () => ({ log, t, auditWords, ...(typeof auditSubject === 'function' ? { auditSubject } : {}) }));
+    return walk(root).filter((n) => typeof n.text === 'string' && n.text.trim()).map((n) => n.text).join('').trim();
+};
+console.log(JSON.stringify([
+    texts({ action: 'viewer_updated:viewer1', username: 'admin', role: 'master' }),
+    texts({ action: 'token_updated:123456789', username: 'admin', role: 'master' }),
+    texts({ action: 'token_deleted:987654321', username: 'admin', role: 'master' }),
+    texts({ action: 'sessions_ended_all:kept_current', username: 'admin', role: 'master' }),
+    texts({ action: 'login_success', username: 'admin', role: 'master' }),
+]));
+"""
+    ).replace("TEMPLATE", json.dumps(_audit_row_title(html)))
+    out = json.loads(_run_node_output(script))
+    assert "viewer1" in out[0], "the Activity row does not name the viewer it changed"
+    assert out == [
+        "Visor cambiado: viewer1",
+        "Token cambiado: Test link",
+        "Share token deleted: 987654321",
+        "Every session ended",
+        "Signed in",
+    ]
+    # The subject is an archived name: never translated, isolated for right-to-left.
+    assert "<bdi>{{ auditSubject(log.action) }}</bdi>" in _audit_row_title(html)
+
+
+def test_viewer_form_says_save_signs_the_viewer_out() -> None:
+    """#972: Save on an edited viewer ends its sessions; the form says so."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    form = html[html.index('<form v-else class="admin-form" @submit.prevent="saveViewer">') :]
+    form = form[: form.index("</form>")]
+    assert "t('Save signs this viewer out on every device.')" in form, "the viewer form does not say Save ends sessions"
+    assert ":aria-describedby=\"adminEditingId ? 'admin-viewer-save-note' : null\"" in form
+
+
 def test_label_tables_have_dictionary_entries() -> None:
     """The tables code passes through t(key) at run time have an English entry
     for every label, so a language with the key can translate it."""
