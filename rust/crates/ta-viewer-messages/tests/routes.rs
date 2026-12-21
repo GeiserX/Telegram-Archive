@@ -39,7 +39,7 @@ VALUES (1,'sample_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Sample needle'
 INSERT INTO reactions(account_id,chat_id,message_id,emoji,user_id,count)
 VALUES(1,7,2,'a',11,1),(2,7,2,'a',20,9);
 INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at)
-VALUES(1,7,2,'a',0,3,'2024-03-10 06:00:00'),(1,7,2,'a',1,0,'2024-03-10 07:00:00');
+VALUES(1,7,2,'a',1,0,'2024-03-10 06:00:00.000001'),(1,7,2,'a',0,3,'2024-03-10 06:00:00');
 INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at)
 VALUES (1,7,2,'poll','{"votes":1}',CURRENT_TIMESTAMP),(1,7,2,'poll','{"votes":2}',CURRENT_TIMESTAMP);
 "#;
@@ -144,9 +144,12 @@ async fn check_archive(db: &Database) {
         reply["reactions"],
         json!([{"emoji":"a","count":1,"user_ids":[11]}])
     );
+    let history = &reply["reaction_history"];
+    assert_eq!(history[0]["observed_at"], "2024-03-10T06:00:00");
+    assert_eq!(history[1]["observed_at"], "2024-03-10T06:00:00.000001");
     assert_eq!(
         reply["removed_reactions"][0]["back_at"],
-        "2024-03-10T07:00:00"
+        "2024-03-10T06:00:00.000001"
     );
     assert_eq!(reply["snapshots"]["poll"]["count"], 2);
     assert_eq!(reply["snapshots"]["poll"]["payload"]["votes"], 2);
@@ -523,7 +526,7 @@ async fn bounded_history_preserves_old_drop_and_return() {
     assert_eq!(row["removed_reactions"][0]["emoji"], "b");
     assert_eq!(
         row["removed_reactions"][1]["back_at"],
-        "2024-03-10T07:00:00"
+        "2024-03-10T06:00:00.000001"
     );
 }
 
