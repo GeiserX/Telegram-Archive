@@ -1478,3 +1478,31 @@ fn loose_store_modes_give_mount_and_chmod_advice() {
         assert!(err.contains(detail), "{err}");
     }
 }
+
+#[test]
+fn explicit_import_rejects_damaged_file_by_name() {
+    let f = Fixture::new();
+    let source = f.0.path().join("broken.session");
+    fs::write(&source, vec![0xa5; 3000]).unwrap();
+    let (_, err) = invoke(session_command(&f, "auth").args(["import-telethon", "--from"]).arg(&source), 1);
+    assert!(err.contains("broken.session") && err.contains("damaged") && err.contains("Telethon"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_import_names_an_unwritable_session_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let source = f.0.path().join("test.session");
+    telethon_file(&source).await;
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::File::create(folder.join("probe")).is_ok() {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let (_, err) = invoke(session_command(&f, "auth").args(["import-telethon", "--from"]).arg(source), 1);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.contains("session/") && err.contains("Permission denied") && err.contains("UID"), "{err}");
+}
