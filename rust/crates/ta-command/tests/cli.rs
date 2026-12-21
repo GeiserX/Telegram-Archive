@@ -1324,3 +1324,13 @@ fn migrate_status_reports_the_stamp_without_migrating() {
     f.expect(BIN, &["migrate"], 0);
     assert_eq!(f.handler.calls, ["migrate default"]);
 }
+
+#[test]
+fn legacy_config_preserves_the_self_check_summary() {
+    let (_, err) = Fixture::new(LOGIN).expect("telegram_archive.config", &[], 0);
+    assert!(err.contains("API ID: 42"));
+    assert!(err.contains("Chat types: ['private', 'groups', 'channels']"));
+    let mut custom = Fixture::new(&[LOGIN, &[("CHAT_TYPES", "bots,private")]].concat());
+    let (_, err) = custom.expect("src.config", &[], 0);
+    assert!(err.contains("Chat types: ['bots', 'private']"));
+}
