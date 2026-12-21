@@ -932,6 +932,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_busy_budget_can_exceed_the_pool_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let mut holder = SqliteConnectOptions::new()
+            .filename(&path).create_if_missing(true).connect().await.unwrap();
+        sqlx::query("BEGIN EXCLUSIVE").execute(&mut holder).await.unwrap();
+        let url = crate::sqlite_url(&path).unwrap();
+        let error = with_timeout(&url, 31.0).await.unwrap_err().to_string();
+        holder.close().await.unwrap();
+        assert!(error.contains(&Error::Busy.to_string()), "{error}");
+    }
+
+    #[tokio::test]
     async fn locked_empty_archive_reports_lock_before_pool_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.db");
