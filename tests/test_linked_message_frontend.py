@@ -712,8 +712,10 @@ const loginError = ref('')
 const authCheckFailed = ref(false)
 const loadingAuth = ref(true)
 const checkingSession = ref(true)
-const window = { location: new URL('https://archive.example/?chat=target&msg=42') }
+const window = { location: new URL('https://archive.example/?chat=target&msg=42'), addEventListener() {} }
 const history = { replaceState() {} }
+const signInWithLinkToken = async () => {}
+const onLinkTokenHashChange = async () => {}
 const SEEN = []
 let VIEW = async () => {}
 const openInitialView = () => { SEEN.push(checkingSession.value); return VIEW() }

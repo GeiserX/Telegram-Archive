@@ -14625,6 +14625,62 @@
                     await link
                 }
 
+                // Auto-login via a share link. It runs on load and again when the
+                // address of an open page changes to #token= (#998), so a link
+                // pasted into an open sign-in page works without a reload. Prefer
+                // #token= so bearer-equivalent share tokens are not sent to
+                // servers/proxies in request logs.
+                const signInWithLinkToken = async () => {
+                    if (!isAuthenticated.value && authRequired.value) {
+                        const urlParams = new URLSearchParams(window.location.search)
+                        const hashParams = window.location.hash.startsWith('#')
+                            ? new URLSearchParams(window.location.hash.slice(1))
+                            : new URLSearchParams()
+                        const urlToken = hashParams.get('token') || urlParams.get('token')
+                        if (urlToken) {
+                            try {
+                                const tokenRes = await fetch('/auth/token', {
+                                    method: 'POST', credentials: 'include',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ token: urlToken }),
+                                })
+                                if (tokenRes.ok) {
+                                    const tokenData = await tokenRes.json()
+                                    if (tokenData.success) {
+                                        isAuthenticated.value = true
+                                        userRole.value = tokenData.role || 'token'
+                                        currentUsername.value = tokenData.username || ''
+                                        noDownload.value = !!tokenData.no_download
+                                    }
+                                } else if (tokenRes.status === 403) {
+                                    loginError.value = t('Share login is unavailable in this setup')
+                                } else if (tokenRes.status === 401) {
+                                    // The link reached a server that no longer takes it.
+                                    loginError.value = t('This link has expired or was revoked.')
+                                } else if (tokenRes.status === 429) {
+                                    loginError.value = t('Too many attempts. Try again later.')
+                                }
+                            } catch (e) { console.error('Token auto-login failed:', e) }
+                            // Remove token from URL to prevent leaking in browser history
+                            const cleanUrl = new URL(window.location)
+                            cleanUrl.searchParams.delete('token')
+                            cleanUrl.hash = ''
+                            window.history.replaceState({}, '', cleanUrl)
+                        }
+                    }
+                }
+
+                const onLinkTokenHashChange = async () => {
+                    const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : ''
+                    if (!new URLSearchParams(hash).get('token') || isAuthenticated.value) return
+                    loginError.value = ''
+                    await signInWithLinkToken()
+                    if (isAuthenticated.value) {
+                        await openInitialView()
+                        await initNotifications()
+                    }
+                }
+
                 // Auth check on mount
                 onMounted(async () => {
                     // Listen for notification clicks when app is already open.
@@ -14691,45 +14747,7 @@
                                 }
                             }
 
-                            // Auto-login via token URL. Prefer #token= so bearer-equivalent
-                            // share tokens are not sent to servers/proxies in request logs.
-                            if (!isAuthenticated.value && authRequired.value) {
-                                const urlParams = new URLSearchParams(window.location.search)
-                                const hashParams = window.location.hash.startsWith('#')
-                                    ? new URLSearchParams(window.location.hash.slice(1))
-                                    : new URLSearchParams()
-                                const urlToken = hashParams.get('token') || urlParams.get('token')
-                                if (urlToken) {
-                                    try {
-                                        const tokenRes = await fetch('/auth/token', {
-                                            method: 'POST', credentials: 'include',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ token: urlToken }),
-                                        })
-                                        if (tokenRes.ok) {
-                                            const tokenData = await tokenRes.json()
-                                            if (tokenData.success) {
-                                                isAuthenticated.value = true
-                                                userRole.value = tokenData.role || 'token'
-                                                currentUsername.value = tokenData.username || ''
-                                                noDownload.value = !!tokenData.no_download
-                                            }
-                                        } else if (tokenRes.status === 403) {
-                                            loginError.value = t('Share login is unavailable in this setup')
-                                        } else if (tokenRes.status === 401) {
-                                            // The link reached a server that no longer takes it.
-                                            loginError.value = t('This link has expired or was revoked.')
-                                        } else if (tokenRes.status === 429) {
-                                            loginError.value = t('Too many attempts. Try again later.')
-                                        }
-                                    } catch (e) { console.error('Token auto-login failed:', e) }
-                                    // Remove token from URL to prevent leaking in browser history
-                                    const cleanUrl = new URL(window.location)
-                                    cleanUrl.searchParams.delete('token')
-                                    cleanUrl.hash = ''
-                                    window.history.replaceState({}, '', cleanUrl)
-                                }
-                            }
+                            await signInWithLinkToken()
 
                             checkingSession.value = false
                             if (isAuthenticated.value) {
@@ -14750,6 +14768,9 @@
                         checkingSession.value = false
                         loadingAuth.value = false
                     }
+
+                    // A #token= pasted into this open page signs in like a load does.
+                    window.addEventListener('hashchange', onLinkTokenHashChange)
 
                     // Notifications (v5.0). The live-update socket follows the
                     // session through its own watcher, so it is not opened here.
