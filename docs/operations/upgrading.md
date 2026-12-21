@@ -216,7 +216,7 @@ Disable restarts and stop all jobs and viewers. Run `docker compose down` in the
 
 #### Revoke viewer logins
 
-Pin the restored viewer image to `9.14.2`, `9.15.0` or `9.15.1`, with or without a leading `v`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
+Pin the restored viewer image to `9.14.2`, `9.15.0` or `9.15.1`, with or without a leading `v`. A digest after the tag is fine, for example `9.15.1@sha256:<digest>`. A digest without one of these tags is refused. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
 
 ```sh
 mkdir -p ../ta-rollback
