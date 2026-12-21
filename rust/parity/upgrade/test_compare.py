@@ -756,18 +756,51 @@ def _viewer_sets(*, python_native, rust_native):
     }
 
 
-def _run_viewer_check(monkeypatch, tmp_path, sets, *, python_ref_missing, stage="migrated"):
+def _run_viewer_check(
+    monkeypatch, tmp_path, sets, *, python_ref_missing, stage="migrated", failed_viewer=None, return_notes=False
+):
     copies = {"python": object(), "rust": object()}
     schema = {copies["python"]: python_ref_missing, copies["rust"]: False}
 
     def collect(self, stage, side, viewer, target, home, plan, fixture, secret):
+        if failed_viewer == (side, viewer):
+            raise RuntimeError("synthetic viewer failure")
         return sets[side, viewer][0], sets[side, viewer][1], 0
 
     monkeypatch.setattr(answers.Viewers, "collect", collect)
     monkeypatch.setattr(answers, "fingerprint", lambda target: {})
     monkeypatch.setattr(answers, "verify", lambda fixture, answer_set: [])
-    monkeypatch.setattr(answers, "folder_ref_missing", lambda target: schema[target], raising=False)
-    return answers.Viewers(Path("/viewer"), tmp_path).check(stage, copies, {}, tmp_path / "work", None)[0]
+    monkeypatch.setattr(answers, "folder_ref_missing", lambda target: schema[target])
+    result = answers.Viewers(Path("/viewer"), tmp_path).check(stage, copies, {}, tmp_path / "work", None)
+    return result if return_notes else result[0]
+
+
+def test_missing_python_native_viewer_is_reported_without_escaping(monkeypatch, tmp_path):
+    sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([]))
+    findings = _run_viewer_check(
+        monkeypatch,
+        tmp_path,
+        sets,
+        python_ref_missing=True,
+        failed_viewer=("python", "native"),
+    )
+    assert any(
+        finding["kind"] == "viewer-failed" and finding["side"] == "python" and finding["viewer"] == "native"
+        for finding in findings
+    )
+
+
+def test_folder_ref_missing_reads_the_current_sqlite_schema(tmp_path):
+    target = compare.Target("sqlite", tmp_path / "target", database=tmp_path / "archive.db")
+    with sqlite3.connect(target.sqlite_file) as db:
+        db.execute("CREATE TABLE chat_folders (id INTEGER, title TEXT)")
+    assert answers.folder_ref_missing(target) is True
+    with sqlite3.connect(target.sqlite_file) as db:
+        db.execute("ALTER TABLE chat_folders ADD COLUMN ref TEXT")
+    assert answers.folder_ref_missing(target) is False
+    with sqlite3.connect(target.sqlite_file) as db:
+        db.execute("DROP TABLE chat_folders")
+    assert answers.folder_ref_missing(target) is False
 
 
 @pytest.mark.parametrize("stage", ["migrated", "reopened"])
@@ -776,6 +809,15 @@ def test_unmigrated_folders_issue_shapes_are_accepted_on_python_side(monkeypatch
         python_native=_folder_answer([]), rust_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}])
     )
     assert _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=True, stage=stage) == []
+
+
+def test_unmigrated_folders_note_is_recorded(monkeypatch, tmp_path):
+    sets = _viewer_sets(
+        python_native=_folder_answer([]), rust_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}])
+    )
+    findings, notes = _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=True, return_notes=True)
+    assert findings == []
+    assert any(note.get("note") == "unmigrated-folders" for note in notes)
 
 
 def test_unmigrated_folders_with_ref_still_reports_both_findings(monkeypatch, tmp_path):
@@ -795,13 +837,14 @@ def test_nonempty_python_native_folders_still_report_a_finding(monkeypatch, tmp_
     assert any(finding["kind"] == "viewer-differs" and finding["side"] == "python" for finding in findings)
 
 
-def test_empty_rust_native_folders_still_report_a_finding(monkeypatch, tmp_path):
+def test_both_empty_native_answers_still_report_the_rust_side_at_check_level(monkeypatch, tmp_path):
     sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([]))
+    assert answers.across("native", sets, {}, python_folder_ref_missing=True) == []
     findings = _run_viewer_check(monkeypatch, tmp_path, sets, python_ref_missing=True)
     assert any(finding["kind"] == "viewer-differs" and finding["side"] == "rust" for finding in findings)
 
 
-def test_across_does_not_relax_a_no_ref_rust_copy():
+def test_across_keeps_a_no_ref_rust_copy_strict():
     sets = _viewer_sets(
         python_native=_folder_answer([{"id": 3, "title": "Synthetic folder"}]), rust_native=_folder_answer([])
     )
@@ -809,7 +852,7 @@ def test_across_does_not_relax_a_no_ref_rust_copy():
     assert findings and findings[0]["url"] == "/api/folders"
 
 
-def test_across_keeps_the_rust_side_strict_when_both_copies_lack_ref():
+def test_across_python_viewer_keeps_the_rust_copy_strict():
     sets = _viewer_sets(python_native=_folder_answer([]), rust_native=_folder_answer([]))
     sets[("rust", "python")] = (FOLDER_PLAN, {answers.LOGIN: {"status": 200}, "/api/folders": _folder_answer([])})
     findings = answers.across("python", sets, {}, python_folder_ref_missing=True)
