@@ -376,12 +376,17 @@ fn rows(reg: &Registry, report: &Report, all: bool) -> Vec<Row> {
             .get(name)
             .cloned()
             .unwrap_or_else(|| "unknown".to_owned());
+        let empty_secret =
+            setting.as_ref().is_none_or(|s| s.secret) && value.is_empty() && !from_file(&source) && !is_transport(name, setting.as_ref());
+        if !all && empty_secret {
+            continue;
+        }
         if setting.as_ref().is_some_and(|s| s.ignored) {
             source.push_str(" (ignored)");
         }
         rows.push(Row {
             name: name.clone(),
-            shown: Some(classify(setting.as_ref(), name, value, &source)),
+            shown: (!empty_secret).then(|| classify(setting.as_ref(), name, value, &source)),
             source,
             default: false,
         });
@@ -720,6 +725,9 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
             continue;
         }
         let source = report.sources.get(name).map_or("", String::as_str);
+        if setting.as_ref().is_none_or(|s| s.secret) && value.is_empty() && !from_file(source) && !is_transport(name, setting.as_ref()) {
+            continue;
+        }
         let lines = migrate_lines(name, value, source, setting.as_ref());
         let target = if belongs_in_telegram_env(name, setting.as_ref()) {
             &mut telegram_file
