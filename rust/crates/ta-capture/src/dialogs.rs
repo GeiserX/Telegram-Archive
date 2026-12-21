@@ -206,6 +206,12 @@ impl Rule {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ScanEnd {
+    Complete,
+    Limited,
+}
+
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub peers: HashMap<i64, Dialog>,
@@ -420,10 +426,20 @@ impl Catalog {
         .then_some(candidate)
     }
 
+    // An exact configured match clears its aliases for reporting only.
+    // Never grant an admission to a third peer sharing this bare ID.
+    fn duplicate_form(&self, id: i64, wanted: &Ids) -> bool {
+        !self.peers.contains_key(&id)
+            && peer_forms(id)
+                .any(|other| wanted.contains(&other) && self.peers.contains_key(&other))
+    }
+
     fn complete_whitelist(&mut self, wanted: &Ids) {
         self.primary = wanted.clone();
         for &id in wanted {
-            if let Some(found) = self.whitelist_match(id, wanted)
+            if self.duplicate_form(id, wanted) {
+                self.primary.remove(&id);
+            } else if let Some(found) = self.whitelist_match(id, wanted)
                 && found != id
             {
                 self.primary.remove(&id);
@@ -439,7 +455,7 @@ impl Catalog {
         wanted: &Ids,
         additions: &Ids,
         mut budget: usize,
-    ) -> std::result::Result<(), CaptureError> {
+    ) -> std::result::Result<ScanEnd, CaptureError> {
         // A new miss pays for one scan. Previously suppressed IDs can recover
         // in that same pass. A migration only matches its marked channel ID.
         let candidates: Ids = wanted
@@ -451,23 +467,27 @@ impl Catalog {
         let mut cursor = Some(DialogCursor::all());
         while let Some(c) = cursor {
             let page = source.fetch(c.with_limit(budget)).await?;
-            self.collect(
-                DialogPage::from_raw(&page.raw)?,
-                None,
-                Some(&candidates),
-                &mut budget,
-            )?;
-            if budget == 0
-                || (wanted
-                    .iter()
-                    .all(|&id| self.whitelist_match(id, wanted).is_some())
-                    && additions.iter().all(|id| self.peers.contains_key(id)))
+            let rows = DialogPage::from_raw(&page.raw)?;
+            let excess = rows
+                .dialogs
+                .iter()
+                .filter(|d| matches!(d, e::Dialog::Dialog(_)))
+                .count()
+                > budget;
+            self.collect(rows, None, Some(&candidates), &mut budget)?;
+            if budget == 0 && (excess || page.next.is_some()) {
+                return Ok(ScanEnd::Limited);
+            }
+            if wanted
+                .iter()
+                .all(|&id| self.whitelist_match(id, wanted).is_some())
+                && additions.iter().all(|id| self.peers.contains_key(id))
             {
                 break;
             }
             cursor = page.next;
         }
-        Ok(())
+        Ok(ScanEnd::Complete)
     }
 
     async fn bounded_scan(
@@ -476,7 +496,7 @@ impl Catalog {
         wanted: &Ids,
         additions: &Ids,
         limit: i64,
-    ) -> bool {
+    ) -> Option<ScanEnd> {
         // The deadline spans all pages. ta-telegram commits each returned
         // page's peers before yielding it, so cancellation preserves progress.
         let scan = self.scan(
@@ -485,7 +505,7 @@ impl Catalog {
             additions,
             usize::try_from(limit).unwrap_or(usize::MAX),
         );
-        matches!(tokio::time::timeout(SWEEP_TIMEOUT, scan).await, Ok(Ok(())))
+        tokio::time::timeout(SWEEP_TIMEOUT, scan).await.ok()?.ok()
     }
 
     async fn fallback(
@@ -502,10 +522,14 @@ impl Catalog {
             .filter(|id| !self.peers.contains_key(id))
             .collect();
         if limit <= 0 {
-            if !missing.is_empty() {
+            let unresolved = missing
+                .iter()
+                .filter(|&&id| !self.duplicate_form(id, wanted))
+                .count();
+            if unresolved > 0 {
                 eprintln!(
                     "Whitelist could not resolve {} configured chat(s) (dialog scan disabled).",
-                    missing.len()
+                    unresolved
                 );
             }
             self.complete_whitelist(wanted);
@@ -531,10 +555,10 @@ impl Catalog {
         if limit > proof.limit {
             proof.ids.clear();
         }
-        let mut completed = false;
+        let mut completed = None;
         if needs_followed || !missing.is_subset(&proof.ids) {
             completed = self.bounded_scan(source, wanted, additions, limit).await;
-            if !completed {
+            if completed.is_none() {
                 eprintln!("Whitelist dialog scan interrupted. Keeping partial results.");
             }
         }
@@ -550,13 +574,19 @@ impl Catalog {
             pending.retain(|&id| self.whitelist_match(id, wanted).is_none());
         }
         self.complete_whitelist(wanted);
+        pending.retain(|id| self.primary.contains(id));
         if !pending.is_empty() {
+            let advice = if completed == Some(ScanEnd::Limited) {
+                " or raise WHITELIST_RESOLVE_DIALOG_LIMIT"
+            } else {
+                ""
+            };
             eprintln!(
-                "Whitelist could not resolve {} configured chat(s). Check CHAT_IDS or raise WHITELIST_RESOLVE_DIALOG_LIMIT.",
+                "Whitelist could not resolve {} configured chat(s). Check CHAT_IDS{advice}.",
                 pending.len()
             );
         }
-        if completed {
+        if completed.is_some() {
             proof = Proof {
                 limit,
                 ids: pending,
@@ -1559,9 +1589,10 @@ mod tests {
         let mut catalog = Catalog::default();
         let start = tokio::time::Instant::now();
         assert!(
-            !catalog
+            catalog
                 .bounded_scan(&source, &Ids::from([-1, -2]), &Ids::new(), 10)
                 .await
+                .is_none()
         );
         assert_eq!(start.elapsed(), Duration::from_secs(300));
         assert_eq!(catalog.order, [-1]);
