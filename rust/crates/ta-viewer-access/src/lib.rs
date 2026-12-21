@@ -570,6 +570,11 @@ pub fn router(db: Database, protected: Router) -> Router {
 }
 
 fn build(db: Database, protected: Router, cfg: Config) -> Router {
+    if cfg.unconfigured() && !cfg.anonymous {
+        log::error(
+            "Viewer authentication is not configured. Set VIEWER_USERNAME/VIEWER_PASSWORD, AUTH_PROXY_HEADER, or ALLOW_ANONYMOUS_VIEWER=true",
+        );
+    }
     if let Some(oidc) = &cfg.oidc {
         log::info(format!(
             "OpenID Connect single sign-on is ENABLED (Issuer: {})",

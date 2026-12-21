@@ -134,8 +134,25 @@ impl Cors {
     }
 }
 
-pub(super) async fn apply(State(cors): State<Cors>, request: Request, next: Next) -> Response {
-    let pattern = request.extensions().get::<MatchedPath>().cloned();
+#[derive(Clone)]
+struct MatchedSlot(Arc<Mutex<Option<MatchedPath>>>);
+
+pub(super) async fn record_matched_path(request: Request, next: Next) -> Response {
+    if let (Some(slot), Some(matched)) = (
+        request.extensions().get::<MatchedSlot>(),
+        request.extensions().get::<MatchedPath>(),
+    ) && let Ok(mut guard) = slot.0.lock()
+    {
+        *guard = Some(matched.clone());
+    }
+    next.run(request).await
+}
+
+pub(super) async fn apply(State(cors): State<Cors>, mut request: Request, next: Next) -> Response {
+    let matched = Arc::new(Mutex::new(
+        request.extensions().get::<MatchedPath>().cloned(),
+    ));
+    request.extensions_mut().insert(MatchedSlot(matched.clone()));
     let headers = request.headers();
     let origin = headers.get(ORIGIN);
     let mut response = if request.method() == Method::OPTIONS
@@ -153,6 +170,7 @@ pub(super) async fn apply(State(cors): State<Cors>, request: Request, next: Next
         response
     };
     if response.status().is_server_error() {
+        let pattern = matched.lock().ok().and_then(|g| g.clone());
         let path = pattern
             .as_ref()
             .map_or("unrouted request", MatchedPath::as_str);

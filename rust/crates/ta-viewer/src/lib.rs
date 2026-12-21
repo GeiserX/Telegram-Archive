@@ -119,6 +119,7 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
     let application = shell
         .with_state(Arc::new(config))
         .merge(routes)
+        .route_layer(middleware::from_fn(policy::record_matched_path))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     // Preflight must run before method dispatch so Axum does not add an Allow header.

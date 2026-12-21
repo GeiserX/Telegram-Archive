@@ -438,6 +438,18 @@ impl Report {
                 self.warnings
                     .push("Set VIEWER_PASSWORD with VIEWER_USERNAME.".into());
             }
+            let passwords = self.present("VIEWER_USERNAME") && self.present("VIEWER_PASSWORD");
+            let proxy = self.present("AUTH_PROXY_HEADER");
+            let anonymous = self
+                .values
+                .get("ALLOW_ANONYMOUS_VIEWER")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if !passwords && !proxy && !anonymous {
+                self.warnings.push(
+                    "Viewer authentication is not configured. Set VIEWER_USERNAME and VIEWER_PASSWORD, AUTH_PROXY_HEADER, or ALLOW_ANONYMOUS_VIEWER=true."
+                        .into(),
+                );
+            }
             let oidc = [
                 "OIDC_ISSUER",
                 "OIDC_CLIENT_ID",

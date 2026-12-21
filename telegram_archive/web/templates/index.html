@@ -16433,6 +16433,11 @@
                                 loginError.value = t('Share login is unavailable in this setup')
                                 return
                             }
+                            if (res.status === 503) {
+                                const errData = await res.json().catch(() => null)
+                                loginError.value = errData?.detail || t('Unexpected error, please try again')
+                                return
+                            }
                             throw new Error('Login failed')
                         }
 
