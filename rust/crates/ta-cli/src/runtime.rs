@@ -54,7 +54,7 @@ pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using t
 /// What a rejected session tells the user, the same for every command and
 /// for the scheduler: 9.14.2's sign-in sentence and login page, by account.
 pub(crate) fn signed_out(index: usize) -> String {
-    format!("Account {index}: {}", ta_backup::SIGN_IN)
+    format!("Account {index}: {} Run archive-tg auth or docker compose run --rm telegram-backup auth.", ta_backup::SIGN_IN)
 }
 
 pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
@@ -123,7 +123,17 @@ async fn try_resume(
                 Unresumed::Failed
             }
             e => {
-                ta_say::err!("Account {index}: {e}");
+                let store = ta_telegram::telethon::store_dir(&account.session_path);
+                let sources = ta_telegram::telethon::telethon_files(&account.session_path);
+                if matches!(&e, ta_telegram::Error::File(cause) if cause.kind() == std::io::ErrorKind::NotFound)
+                    && matches!(store.try_exists(), Ok(false))
+                    && sources.iter().all(|p| matches!(p.try_exists(), Ok(false)))
+                {
+                    ta_say::err!("{}", signed_out(index));
+                } else {
+                    let reason = session_failure(&e, &sources[0], &store);
+                    ta_say::err!("Account {index}: {reason}");
+                }
                 Unresumed::Failed
             }
         }
@@ -750,7 +760,10 @@ impl BackupJobs for Jobs<'_> {
 /// Say what the scheduler saw. Best effort: the scheduler reports from its
 /// teardown too, and a closed stderr must not skip the shutdowns after it.
 fn report(event: &Event) {
-    ta_say::err!("Scheduler: {event:?}");
+    match event {
+        Event::ConnectFailed(index) => ta_say::err!("Scheduler could not connect account {index}."),
+        _ => ta_say::err!("Scheduler: {event:?}"),
+    }
 }
 
 /// A stopped pool fails every request at once with `Stopped`, so one cheap
