@@ -3134,11 +3134,32 @@ async fn saved_counts_survive_retries_and_snapshot_errors() {
     let incoming = batch(vec![new(msg(7, 123456789, "Test User"))]);
     listener.apply(&mut Offline, &incoming).await.unwrap();
     listener.apply(&mut Offline, &incoming).await.unwrap();
-    assert_eq!(listener.stats().new_messages_saved, 1, "retry counted a second save");
-    sqlx::query("DROP TABLE message_snapshots").execute(&pool).await.unwrap();
-    assert!(listener.apply(&mut Offline, &batch(vec![edit(poll_message(), 50)])).await.is_err());
-    assert_eq!(scalar(&pool, "SELECT count(*) FROM messages WHERE id=2").await, 1);
+    assert_eq!(
+        listener.stats().new_messages_saved,
+        1,
+        "retry counted a second save"
+    );
+    sqlx::query("DROP TABLE message_snapshots")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        listener
+            .apply(&mut Offline, &batch(vec![edit(poll_message(), 50)]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM messages WHERE id=2").await,
+        1
+    );
     assert_eq!(listener.stats().edits_stored_as_new, 1);
+    let mut poll = poll_message();
+    poll.id = 123456790;
+    let retry = batch(vec![new(poll)]);
+    assert!(listener.apply(&mut Offline, &retry).await.is_err());
+    assert!(listener.apply(&mut Offline, &retry).await.is_err());
+    assert_eq!(listener.stats().new_messages_saved, 2);
 }
 
 #[tokio::test]
@@ -3150,15 +3171,35 @@ async fn saved_lines_follow_commits_even_if_a_snapshot_fails() {
         let incoming = batch(vec![new(msg(7, 123456789, "Test User"))]);
         listener.apply(&mut Offline, &incoming).await.unwrap();
         listener.apply(&mut Offline, &incoming).await.unwrap();
-        sqlx::query("DROP TABLE message_snapshots").execute(&pool).await.unwrap();
-        assert!(listener.apply(&mut Offline, &batch(vec![edit(poll_message(), 50)])).await.is_err());
+        sqlx::query("DROP TABLE message_snapshots")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            listener
+                .apply(&mut Offline, &batch(vec![edit(poll_message(), 50)]))
+                .await
+                .is_err()
+        );
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "saved_lines_follow_commits_even_if_a_snapshot_fails", "--nocapture"])
-        .env(CHILD, "1").output().unwrap();
+        .args([
+            "--exact",
+            "saved_lines_follow_commits_even_if_a_snapshot_fails",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
     let lines: Vec<_> = err.lines().filter(|s| s.contains("📩")).collect();
-    assert_eq!(lines, ["📩 New message saved", "📩 Message stored from an edit [poll]"]);
+    assert_eq!(
+        lines,
+        [
+            "📩 New message saved",
+            "📩 Message stored from an edit [poll]"
+        ]
+    );
 }
