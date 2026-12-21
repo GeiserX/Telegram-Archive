@@ -26,6 +26,7 @@ ta-db = { path = "../ta-db" }
 ta-jobs = { path = "../ta-jobs" }
 ta-notify = { path = "../ta-notify" }
 ta-messages = { path = "../ta-messages" }
+ta-say = { path = "../ta-say" }
 ta-telegram = { path = "../ta-telegram" }
 ta-thumbnails = { path = "../ta-thumbnails" }
 tempfile = "3"

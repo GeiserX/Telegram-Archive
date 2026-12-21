@@ -8,9 +8,10 @@
 //! directory and renamed into place once complete, so a crash leaves either
 //! no store or a whole one. Rolling back to 9.x keeps using the old file.
 use crate::{Error, Result, store, store::locking_unsupported};
+use futures_util::TryStreamExt;
 use grammers_session::{
     Session,
-    types::{ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, UpdatesState},
+    types::{ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, PeerKind, UpdatesState},
 };
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
@@ -46,7 +47,7 @@ struct Telethon {
     port: u16,
     auth_key: Zeroizing<[u8; 256]>,
     state: Option<UpdatesState>,
-    channels: Vec<PeerInfo>,
+    peers: Vec<PeerInfo>,
 }
 
 /// The native store for a configured session path. Telethon treats
@@ -743,10 +744,10 @@ async fn parse(db: &mut SqliteConnection) -> Result<Telethon> {
     if dc_id <= 0 {
         return Err(invalid());
     }
-    let (state, channels) = if table(db, "update_state").await? {
+    let state = if table(db, "update_state").await? {
         updates(db).await?
     } else {
-        (None, Vec::new())
+        None
     };
     Ok(Telethon {
         dc_id,
@@ -754,13 +755,13 @@ async fn parse(db: &mut SqliteConnection) -> Result<Telethon> {
         port,
         auth_key,
         state,
-        channels,
+        peers: entities(db).await?,
     })
 }
 
 // Telethon saves the account state under id 0 and each channel under its
 // bare ID. Dates may be stored as REAL by Python's `timestamp()`.
-async fn updates(db: &mut SqliteConnection) -> Result<(Option<UpdatesState>, Vec<PeerInfo>)> {
+async fn updates(db: &mut SqliteConnection) -> Result<Option<UpdatesState>> {
     let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT id, coalesce(pts, 0), coalesce(qts, 0),
                 CAST(coalesce(date, 0) AS INTEGER), coalesce(seq, 0)
@@ -771,11 +772,11 @@ async fn updates(db: &mut SqliteConnection) -> Result<(Option<UpdatesState>, Vec
     .map_err(|_| invalid())?;
     let narrow = |v: i64| i32::try_from(v).map_err(|_| invalid());
     let Some(&(_, pts, qts, date, seq)) = rows.iter().find(|r| r.0 == 0) else {
-        return Ok((None, Vec::new()));
+        return Ok(None);
     };
     if pts <= 0 {
         // No usable account head: take a fresh baseline like a new login.
-        return Ok((None, Vec::new()));
+        return Ok(None);
     }
     let mut state = UpdatesState {
         pts: narrow(pts)?,
@@ -784,44 +785,87 @@ async fn updates(db: &mut SqliteConnection) -> Result<(Option<UpdatesState>, Vec
         seq: narrow(seq.max(0))?,
         channels: Vec::new(),
     };
-    let entities = table(db, "entities").await?;
-    let mut peers = Vec::new();
     for &(id, pts, ..) in rows.iter().filter(|r| r.0 > 0 && r.1 > 0) {
-        let Some(dialog) = PeerId::channel(id).and_then(PeerId::bot_api_dialog_id) else {
+        if PeerId::channel(id).is_none() {
             continue;
-        };
-        // Telethon before 1.24 marked channels as the text "-100" followed by
-        // the ID, which differs from -(10^12 + ID) for IDs below 10^9.
-        let legacy: i64 = format!("-100{id}").parse().unwrap_or(dialog);
-        let hash: Option<i64> = if entities {
-            sqlx::query_scalar(
-                "SELECT hash FROM entities WHERE id IN (?, ?) AND hash != 0
-                 ORDER BY id = ? DESC LIMIT 1",
-            )
-            .bind(dialog)
-            .bind(legacy)
-            .bind(dialog)
-            .fetch_optional(&mut *db)
-            .await
-            .map_err(|_| invalid())?
-        } else {
-            None
-        };
+        }
         // Keep every checkpoint: the dialog walk caches missing hashes before
         // catch-up, and a kept checkpoint stops it seeding a newer head.
         state.channels.push(ChannelState {
             id,
             pts: narrow(pts)?,
         });
-        if let Some(hash) = hash {
-            peers.push(PeerInfo::Channel {
+    }
+    Ok(Some(state))
+}
+
+// Only a basic group can have a usable reference without an access hash.
+// Before Telethon 1.24 a channel's mark was the text "-100" plus its ID.
+// A nonzero hash distinguishes that spelling from an ordinary group ID.
+fn entity(marked: i64, hash: i64) -> Option<PeerInfo> {
+    let peer = PeerId::from_bot_api_dialog_id(marked);
+    if hash == 0 {
+        let chat = peer.filter(|p| p.kind() == PeerKind::Chat)?;
+        return Some(PeerInfo::Chat {
+            id: chat.bare_id()?,
+        });
+    }
+    let auth = Some(PeerAuth::from_hash(hash));
+    match peer.map(PeerId::kind) {
+        Some(PeerKind::User) => Some(PeerInfo::User {
+            id: marked,
+            auth,
+            bot: None,
+            is_self: None,
+        }),
+        Some(PeerKind::Channel) => Some(PeerInfo::Channel {
+            id: peer?.bare_id()?,
+            auth,
+            kind: None,
+        }),
+        // Short legacy marks look like groups. Long ones fall outside
+        // the entire Bot API range. Neither spelling has leading zeros.
+        Some(PeerKind::Chat) | None => {
+            let text = marked.to_string();
+            let bare = text.strip_prefix("-100")?;
+            if bare.starts_with('0') {
+                return None;
+            }
+            let id = PeerId::channel(bare.parse().ok()?)?.bare_id()?;
+            Some(PeerInfo::Channel {
                 id,
-                auth: Some(PeerAuth::from_hash(hash)),
+                auth,
                 kind: None,
-            });
+            })
         }
     }
-    Ok((Some(state), peers))
+}
+
+async fn entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
+    if !table(db, "entities").await? {
+        return Ok(Vec::new());
+    }
+    let mut rows = sqlx::query("SELECT id, hash FROM entities").fetch(db);
+    let mut peers = HashMap::new();
+    let mut skipped = 0usize;
+    while let Some(row) = rows.try_next().await.map_err(|_| invalid())? {
+        match (row.try_get::<i64, _>(0), row.try_get::<i64, _>(1)) {
+            (Ok(0), _) => continue, // Telethon's self marker
+            (Ok(id), Ok(hash)) if let Some(peer) = entity(id, hash) => {
+                // Preserve the old checkpoint lookup's preference for a modern mark.
+                if peer.id().bot_api_dialog_id() == Some(id) {
+                    peers.insert(peer.id(), peer);
+                } else {
+                    peers.entry(peer.id()).or_insert(peer);
+                }
+            }
+            _ => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        ta_say::err!("Skipped {skipped} unusable Telethon entity rows.");
+    }
+    Ok(peers.into_values().collect())
 }
 
 const fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddrV4 {
@@ -898,11 +942,11 @@ async fn write(session: &Telethon, staged: &Path) -> Result<Imported> {
         store.set_dc_option(option).await.map_err(fail)?;
     }
     store.set_home_dc_id(session.dc_id).await.map_err(fail)?;
+    store
+        .cache_peers(session.peers.clone())
+        .await
+        .map_err(fail)?;
     if let Some(state) = &session.state {
-        store
-            .cache_peers(session.channels.clone())
-            .await
-            .map_err(fail)?;
         store.initialize(state, &[]).await.map_err(fail)?;
     }
     // The staged folder is renamed next: SQLite must have closed the file.

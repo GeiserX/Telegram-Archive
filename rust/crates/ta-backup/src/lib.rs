@@ -221,6 +221,8 @@ pub trait Client {
     fn dialogs(&mut self, archived: bool) -> impl Future<Output = Result<Vec<User>>> + Send;
     fn history(&mut self, peer: i64, after: i64) -> impl Future<Output = Result<()>> + Send;
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
+    /// Called only after a history batch commits. Excludes rows already present.
+    fn messages_inserted(&mut self, _count: usize) {}
     /// UTC receipt time of the current history result, sampled before any
     /// enrichment or download. Return the original page stamp for every
     /// buffered row, or the result's receipt time for an unbuffered read.
@@ -530,22 +532,25 @@ impl Archive {
                 if batch.len() == batch_size {
                     batches += 1;
                     if batches >= client.checkpoint_interval() {
-                        self.checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
+                        let inserted = self
+                            .checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
                             .await?;
+                        client.messages_inserted(inserted);
                         batches = 0;
                         pending = 0;
                     } else {
-                        self.write_batch(chat, &batch, now, false)
-                            .await?
-                            .commit()
-                            .await?;
+                        let (tx, inserted) = self.write_batch(chat, &batch, now, false).await?;
+                        tx.commit().await?;
+                        client.messages_inserted(inserted);
                     }
                     batch.clear();
                 }
             }
             if !batch.is_empty() {
-                self.checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
+                let inserted = self
+                    .checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
                     .await?;
+                client.messages_inserted(inserted);
                 pending = 0;
             }
             // Only after all preceding rows are durable. Never use a page offset
@@ -609,17 +614,18 @@ impl Archive {
         limit: Option<i64>,
         pending: i32,
         now: NaiveDateTime,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let last = batch.last().ok_or(Error::Invalid)?.message.id;
         // A buffered client may already know about a failure beyond this batch.
         let through = last.min(limit.unwrap_or(last));
         if through < 0 {
             return Err(Error::Invalid);
         }
-        let mut tx = self.write_batch(chat, batch, now, false).await?;
+        let (mut tx, inserted) = self.write_batch(chat, batch, now, false).await?;
         tx.advance(self.account, chat, through, pending, now)
             .await?;
-        tx.commit().await
+        tx.commit().await?;
+        Ok(inserted)
     }
 
     /// Prepare media before opening a transaction or taking any account lock.
@@ -651,7 +657,7 @@ impl Archive {
         extras: &[Extra],
         now: NaiveDateTime,
     ) -> Result<()> {
-        let mut tx = self.write_batch(chat, batch, now, true).await?;
+        let (mut tx, _) = self.write_batch(chat, batch, now, true).await?;
         tx.enrich(self.account, chat, extras).await?;
         tx.commit().await
     }
@@ -662,7 +668,7 @@ impl Archive {
         batch: &[Prepared],
         now: NaiveDateTime,
         recovery: bool,
-    ) -> Result<Tx> {
+    ) -> Result<(Tx, usize)> {
         if batch
             .iter()
             .any(|item| item.account != self.account || item.chat != chat)
@@ -671,6 +677,7 @@ impl Archive {
         }
         let mut tx = self.writer().await?;
         tx.lock_chats(self.account, std::iter::once(chat)).await?;
+        let mut count = 0;
         for item in batch {
             if let Some(profile) = item.metadata.as_ref().and_then(|f| f.sender.as_ref()) {
                 tx.profile(item.message.sender.id, profile, now).await?;
@@ -680,6 +687,7 @@ impl Archive {
             let inserted = tx
                 .insert(self.account, chat, item, self.owner, now, "backup")
                 .await?;
+            count += usize::from(inserted);
             let Some(observed) = &item.message.reactions else {
                 continue;
             };
@@ -705,7 +713,7 @@ impl Archive {
             )
             .await?;
         }
-        Ok(tx)
+        Ok((tx, count))
     }
 
     pub fn listener(&self) -> Listener<'_> {

@@ -187,6 +187,104 @@ async fn every_schema_version_and_data_center_keeps_the_key_and_route() {
 }
 
 #[tokio::test]
+async fn cached_whitelist_peers_survive_without_channel_checkpoints() {
+    for head in [
+        "INSERT INTO update_state VALUES (0, 1, 0, 0, 0)",
+        "INSERT INTO update_state VALUES (0, 0, 0, 0, 0)",
+        "DROP TABLE update_state",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("acct.session");
+        let key = random_key();
+        let mut db = telethon(
+            &source,
+            Fixture {
+                version: 8,
+                dc: 2,
+                address: "149.154.167.51",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(head))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO entities (id, hash) VALUES
+             (123456789, -111), (-1001234567890, 222), (-100555, 333),
+             (456, 0), (789, 'invalid'), (-321, 0), (0, 444);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        let dir = root.path().join("acct");
+        import(&source, &dir).await.unwrap();
+        let (_, _, state, store) = native(&dir).await;
+        assert!(state.channels.is_empty());
+        for (id, hash) in [
+            (PeerId::user(123456789), -111),
+            (PeerId::channel(1234567890), 222),
+            (PeerId::channel(555), 333),
+        ] {
+            let peer = store.peer_ref(id.unwrap()).await.unwrap();
+            assert_eq!(
+                peer.map(|p| p.auth.hash()),
+                Some(hash),
+                "cached whitelist hash missing"
+            );
+        }
+        assert!(
+            store
+                .peer_ref(PeerId::chat(321).unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for id in [456, 789] {
+            assert!(
+                store
+                    .peer(PeerId::user(id).unwrap())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_legacy_channel_marks_keep_the_modern_hash_when_both_exist() {
+    let mut db = connect(Path::new(":memory:")).await;
+    sqlx::raw_sql(
+        "CREATE TABLE entities (id INTEGER PRIMARY KEY, hash INTEGER);
+         INSERT INTO entities VALUES (-10012345678901, 111),
+                                     (-10012345678902, 222),
+                                     (-1012345678902, 333);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let peers: HashMap<_, _> = entities(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.id(), p.auth().unwrap().hash()))
+        .collect();
+    assert_eq!(
+        peers.get(&PeerId::channel(12345678901).unwrap()),
+        Some(&111),
+        "long legacy mark missing"
+    );
+    assert_eq!(
+        peers.get(&PeerId::channel(12345678902).unwrap()),
+        Some(&333)
+    );
+}
+
+#[tokio::test]
 async fn update_state_and_channel_hashes_carry_over() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("acct.session");
@@ -710,7 +808,7 @@ fn a_test_session_on_ipv6_keeps_only_test_routes() {
         port: 443,
         auth_key: Zeroizing::new([7; 256]),
         state: None,
-        channels: vec![],
+        peers: vec![],
     });
     assert_eq!(options.len(), 3);
     assert_eq!(options[&2].ipv6, SocketAddrV6::new(address, 443, 0, 0));
