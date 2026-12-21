@@ -4377,6 +4377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "ta-db",
  "tempfile",
  "tokio",
 ]

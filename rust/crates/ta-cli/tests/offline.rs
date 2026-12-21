@@ -1540,3 +1540,15 @@ async fn queued_import_explains_the_wait_once_before_unlock() {
     announced.expect("no import lock notice while queued");
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
+    let f = Fixture::new();
+    f.migrate();
+    drop_event_index(&f).await;
+    let status = f.run(&["migrate", "--status"], 0);
+    assert!(status.contains("pending") && status.contains("ix_message_versions_event_at"), "{status}");
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(!err.contains("several minutes"), "{err}");
+    assert!(err.contains("Built index ix_message_versions_event_at"), "{err}");
+}
