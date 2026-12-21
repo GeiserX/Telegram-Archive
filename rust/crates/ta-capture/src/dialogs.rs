@@ -1480,6 +1480,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_alias_neither_extends_nor_restarts_the_dialog_walk() {
+        let store = store().await;
+        let source = Script::default();
+        source.pages.borrow_mut().extend([
+            Ok(page(&[7], true)), Ok(page(&[], false)), Ok(page(&[], false))
+        ]);
+        let mut catalog = Catalog::default();
+        let wanted = Ids::from([-7, 7]);
+        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1000).await;
+        assert_eq!(source.pages.borrow().len(), 2, "walk continued past a resolved alias");
+        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1000).await;
+        assert_eq!(source.pages.borrow().len(), 2, "duplicate spelling started another walk");
+        assert!(source.retries.borrow().is_empty());
+        assert_eq!(catalog.primary, Ids::from([-7]));
+    }
+
+    #[tokio::test]
     async fn whitelist_duplicate_forms_do_not_count_as_misses() {
         let store = store().await;
         let source = Script::default();
