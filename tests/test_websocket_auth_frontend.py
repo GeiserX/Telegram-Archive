@@ -69,7 +69,13 @@ def _declarations() -> str:
 
 
 def _run(epilogue: str) -> None:
-    _run_node(PRELUDE + _declarations() + "\n;(async () => {\n" + epilogue + "\n})().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });\n")
+    _run_node(
+        PRELUDE
+        + _declarations()
+        + "\n;(async () => {\n"
+        + epilogue
+        + "\n})().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });\n"
+    )
 
 
 def test_sign_in_page_opens_no_socket_and_sign_in_opens_exactly_one() -> None:
