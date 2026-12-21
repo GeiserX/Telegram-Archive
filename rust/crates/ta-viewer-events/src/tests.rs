@@ -2291,3 +2291,46 @@ async fn channels_pg(pool: &sqlx::PgPool) -> i64 {
         .await
         .unwrap()
 }
+
+#[tokio::test]
+async fn push_delivery_failures_log_status_without_endpoint_or_keys() {
+    let (app, _pool) = fixture().await;
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let data = body();
+    let endpoint_url = data["endpoint"].as_str().unwrap().to_owned();
+    let p256dh = data["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = data["keys"]["auth"].as_str().unwrap().to_owned();
+    assert_eq!(
+        request(&app, Some(user("other")), SUB, &data.to_string())
+            .await
+            .0,
+        200
+    );
+    let sub = push::recipients(&app, &first)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let lines = crate::log::capture(|| async {
+        sub.prune(&app, 403).await;
+        sub.prune(&app, 404).await;
+        sub.prune(&app, 410).await;
+    })
+    .await;
+
+    for status in ["403", "404", "410"] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("WARNING") && l.contains(status)),
+            "expected WARNING log for push status {status}, got: {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains(&endpoint_url) && !l.contains(&p256dh) && !l.contains(&auth)),
+        "endpoint or keys leaked in push logs: {lines:?}"
+    );
+}

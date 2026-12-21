@@ -21,6 +21,7 @@ macro_rules! query {
 }
 
 mod access;
+mod log;
 mod bridge;
 pub mod clean_stop;
 mod edits;
