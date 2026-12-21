@@ -1430,7 +1430,6 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
 
-
 #[test]
 fn event_webhook_warning_is_printed_once() {
     let f = Fixture::new();
