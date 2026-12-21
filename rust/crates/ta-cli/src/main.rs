@@ -64,7 +64,11 @@ fn main() -> ExitCode {
             && let Some(config) = loaded.config()
             && let Err(error) = ta_db::Database::check_config(config)
         {
-            loaded.report.errors.push(format!("DATABASE_URL: {error}"));
+            if !matches!(error, ta_db::Error::InvalidDbType(_))
+                || !loaded.report.errors.iter().any(|e| e.starts_with("DB_TYPE:"))
+            {
+                loaded.report.errors.push(format!("DATABASE_URL: {error}"));
+            }
         }
         if role == Role::Viewer
             && options.first().is_some_and(|v| v == "check")

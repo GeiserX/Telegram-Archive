@@ -18,13 +18,9 @@ impl Target {
         if let Some(url) = value("DATABASE_URL") {
             return Ok(Self::Url(ta_db::literal_sqlite_name(url.into())));
         }
-        if matches!(
-            env.get("DB_TYPE")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "postgres" | "postgresql"
-        ) {
+        let raw_db_type = env.get("DB_TYPE").unwrap_or_default().trim();
+        let db_type = raw_db_type.to_ascii_lowercase();
+        if matches!(db_type.as_str(), "postgres" | "postgresql") {
             let invalid = || Failure::failed("Invalid PostgreSQL settings.");
             let mut url = Url::parse("postgresql://localhost").map_err(|_| invalid())?;
             if let Some(host) = env.get("POSTGRES_HOST") {
@@ -48,6 +44,11 @@ impl Target {
                 .map_err(|_| invalid())?
                 .push(env.get("POSTGRES_DB").unwrap_or("telegram_backup"));
             return Ok(Self::Url(url.into()));
+        }
+        if !matches!(db_type.as_str(), "" | "sqlite") {
+            return Err(Failure::Failed(format!(
+                "Unsupported DB_TYPE '{raw_db_type}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL."
+            )));
         }
         const FILE: &str = "telegram_backup.db";
         let Some(file) = value("DATABASE_PATH")

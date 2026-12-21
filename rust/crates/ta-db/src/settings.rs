@@ -28,10 +28,9 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
         return Ok(literal_sqlite_name(url));
     }
     let setting = |key, default: &str| get(key).unwrap_or_else(|| default.to_owned());
-    if matches!(
-        setting("DB_TYPE", "").to_ascii_lowercase().as_str(),
-        "postgres" | "postgresql"
-    ) {
+    let raw_db_type = setting("DB_TYPE", "");
+    let db_type = raw_db_type.trim().to_ascii_lowercase();
+    if matches!(db_type.as_str(), "postgres" | "postgresql") {
         let mut url = Url::parse("postgresql://localhost").map_err(|_| Error::InvalidUrl)?;
         let host = setting("POSTGRES_HOST", "localhost");
         if host.starts_with('/') {
@@ -51,6 +50,9 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
             .map_err(|_| Error::InvalidUrl)?
             .push(&setting("POSTGRES_DB", "telegram_backup"));
         return Ok(url.to_string());
+    }
+    if !matches!(db_type.as_str(), "" | "sqlite") {
+        return Err(Error::InvalidDbType(raw_db_type.trim().to_owned()));
     }
     sqlite_url(file)
 }

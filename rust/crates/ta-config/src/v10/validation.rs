@@ -385,13 +385,21 @@ impl Report {
             }
         }
         let url = self.values.get("DATABASE_URL").filter(|v| !v.is_empty());
-        let pg = matches!(
-            self.values
-                .get("DB_TYPE")
-                .map(|v| v.to_ascii_lowercase())
-                .as_deref(),
-            Some("postgres" | "postgresql")
-        );
+        let raw_db_type = self
+            .values
+            .get("DB_TYPE")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        let db_type_low = raw_db_type.map(str::to_ascii_lowercase);
+        let pg = matches!(db_type_low.as_deref(), Some("postgres" | "postgresql"));
+        if url.is_none()
+            && let Some(raw) = raw_db_type
+            && !matches!(db_type_low.as_deref(), Some("sqlite" | "postgres" | "postgresql"))
+        {
+            self.errors.push(format!(
+                "DB_TYPE: unsupported value '{raw}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL."
+            ));
+        }
         let actual_pg = url.map_or(pg, |v| v.starts_with("postgres"));
         // The connection reads the port only from these options.
         if pg

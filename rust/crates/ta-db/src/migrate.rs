@@ -425,7 +425,7 @@ impl Session<'_> {
             }
             // At the head only the optional indexes can be missing, so a
             // read-only archive keeps working without them, as on 9.x.
-            return self.extend(true).await;
+            return self.extend(true, true).await;
         }
         if before.has_table("alembic_version")
             && (stamp.is_none() || before.primary_key("alembic_version") != ["version_num"])
@@ -573,7 +573,7 @@ impl Session<'_> {
         })
         .await?;
         self.add_columns(&before).await?;
-        self.extend(false).await?;
+        self.extend(false, !before.empty()).await?;
         self.run(include_str!("../sql/indexes.sql")).await?;
         self.search(&before).await?;
         if let Some(rev) = revision {
@@ -732,7 +732,7 @@ impl Session<'_> {
     /// The SQLite indexes v10 adds to a 9.x archive. Python 9.x ignores them,
     /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
     /// archive. Writes only when an index is missing.
-    async fn extend(&mut self, allow_read_only: bool) -> Result<Vec<&'static str>> {
+    async fn extend(&mut self, allow_read_only: bool, announce: bool) -> Result<Vec<&'static str>> {
         let schema = self.inspect().await?;
         let mut skipped = Vec::new();
         if let Self::Sqlite(c) = self {
@@ -752,15 +752,21 @@ impl Session<'_> {
                 // prints nothing else. Say what runs, so nobody stops it as
                 // a hang. Stopping it is safe: the migration's transaction
                 // rolls back and the next start builds the index again.
-                ta_say::err!(
-                    "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
-                );
+                if announce {
+                    ta_say::err!(
+                        "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
+                    );
+                }
                 let started = std::time::Instant::now();
                 match sqlx::raw_sql(*sql).execute(&mut **c).await {
-                    Ok(_) => ta_say::err!(
-                        "Built index {name} in {:.1} s.",
-                        started.elapsed().as_secs_f64()
-                    ),
+                    Ok(_) => {
+                        if announce {
+                            ta_say::err!(
+                                "Built index {name} in {:.1} s.",
+                                started.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
                     Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
                     Err(error) => return Err(error.into()),
                 }
