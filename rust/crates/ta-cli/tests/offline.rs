@@ -1562,3 +1562,32 @@ fn native_help_and_config_accept_the_documented_globals() {
         assert!(!f.0.path().join("sample").exists());
     }
 }
+
+#[tokio::test]
+async fn chat_filters_refuse_unknown_ids_before_writing() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::query("INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (7,'empty','private',0)")
+        .execute(&db).await.unwrap();
+    db.close().await;
+    let media = f.0.path().join("backups/media");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("marker"), b"visible").unwrap();
+    let path = f.0.path().join("out.json");
+    for args in [
+        &["export", "-c", "-1001234567890", "-o", "out.json"][..],
+        &["export", "-c", "0", "-o", "out.json"],
+        &["check-media", "-c", "123456789"],
+        &["check-media", "--repair", "-c", "123456789"],
+        &["export-chat", "--chat", "123456789", "-o", "out.json"],
+    ] {
+        let result = f.native().args(["--data-dir", "."]).args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?} accepted an unknown chat");
+        assert!(String::from_utf8(result.stderr).unwrap().lines().any(|line| line == "Chat not found."));
+        assert!(!path.exists());
+    }
+    f.run(&["export", "-c", "7", "-o", "out.json"], 0);
+    assert!(path.exists());
+    f.run(&["check-media", "-c", "7"], 0);
+}
