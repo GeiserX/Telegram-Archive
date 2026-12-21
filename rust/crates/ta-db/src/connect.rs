@@ -756,6 +756,22 @@ pub async fn read_migration_status(url: &str) -> Result<MigrationStatus> {
         .map_err(|_| Error::Open)?
 }
 
+async fn pending_indexes(
+    revision: Option<&str>,
+    names: impl IntoIterator<Item = &'static str>,
+    mut ready: impl AsyncFnMut(&'static str) -> Result<bool>,
+) -> Result<Vec<&'static str>> {
+    let mut pending = Vec::new();
+    if revision == Some(crate::HEAD) {
+        for name in names {
+            if !ready(name).await? {
+                pending.push(name);
+            }
+        }
+    }
+    Ok(pending)
+}
+
 async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus> {
     match url.split_once(':') {
         Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
@@ -786,17 +802,14 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
                 .map_err(|e| failed(e.to_string()))?;
             let mut tx = conn.begin().await?;
             let revision = Session::Sqlite(&mut tx).stamp().await?;
-            let mut pending_indexes = Vec::new();
-            if revision.as_deref() == Some(crate::HEAD) {
-                for name in crate::OPTIONAL_INDEXES {
-                    let present: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=$1)"
-                    ).bind(name).fetch_one(&mut *tx).await?;
-                    if !present {
-                        pending_indexes.push(name);
-                    }
-                }
-            }
+            let pending_indexes = pending_indexes(revision.as_deref(), crate::OPTIONAL_INDEXES, async |name| {
+                Ok(sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=$1)",
+                )
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?)
+            }).await?;
             tx.commit().await?;
             Ok(MigrationStatus {
                 revision,

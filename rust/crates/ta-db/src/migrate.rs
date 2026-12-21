@@ -346,12 +346,15 @@ const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// The optional indexes v10 adds to a SQLite archive at the head revision.
-pub const OPTIONAL_INDEXES: [&str; 4] = [
-    CHANGE_INDEXES[0].2,
-    CHANGE_INDEXES[1].2,
-    CHANGE_INDEXES[2].2,
-    CHANGE_INDEXES[3].2,
-];
+pub const OPTIONAL_INDEXES: [&str; CHANGE_INDEXES.len()] = {
+    let mut names = [""; CHANGE_INDEXES.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = CHANGE_INDEXES[i].2;
+        i += 1;
+    }
+    names
+};
 
 // SQLITE_READONLY and its extended codes: the connection, the file or its
 // folder cannot be written. SQLITE_READONLY_DBMOVED means the file was
