@@ -3027,3 +3027,16 @@ async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
         ]
     );
 }
+
+#[tokio::test]
+async fn private_message_without_an_entity_uses_the_known_sender() {
+    let cfg = config(&[]);
+    let (mut listener, pool) = setup(&cfg).await;
+    sqlx::query("INSERT INTO users(id,first_name) VALUES(123456789,'Testa')")
+        .execute(&pool).await.unwrap();
+    let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
+    listener.apply(&mut Offline, &update).await.unwrap();
+    let row: (i64, Option<String>) = sqlx::query_as("SELECT sender_id,sender_name FROM messages WHERE id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(row, (123456789, Some("Testa".into())));
+}
