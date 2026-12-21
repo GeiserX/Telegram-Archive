@@ -998,3 +998,48 @@ async fn unconfigured_login_503_logs_matched_route_not_unrouted() {
         "unexpected unrouted request in logs: {lines:?}"
     );
 }
+
+#[tokio::test]
+async fn http_500_logs_matched_route_template_and_redacted_cause() {
+    async fn boom() -> &'static str {
+        panic!("synthetic-secret-path /data/backups/media/123456/private.jpg")
+    }
+    let missing_dir = tempfile::tempdir().unwrap();
+    let missing_path = missing_dir.path().join("no-such-web-root-947");
+    let routes = Router::new().route("/api/boom/{item}", get(boom));
+    let app = router(ViewerConfig::new(&missing_path), routes);
+
+    let lines = ta_viewer::capture_logs(|| async {
+        let (parts, _) = request(&app, "GET", "/api/boom/999", &[]).await;
+        assert_eq!(parts.status, 500);
+        let (parts2, _) = request(&app, "GET", "/", &[]).await;
+        assert_eq!(parts2.status, 500);
+    })
+    .await;
+
+    let boom_line = lines
+        .iter()
+        .find(|l| l.contains("/api/boom/{item}"))
+        .unwrap_or_else(|| panic!("expected /api/boom/{{item}} in logs, got: {lines:?}"));
+    assert!(
+        boom_line.contains("panic"),
+        "expected panic cause in 500 log, got: {boom_line}"
+    );
+    assert!(
+        !boom_line.contains("private.jpg") && !boom_line.contains("123456"),
+        "private path leaked in 500 log: {boom_line}"
+    );
+
+    let index_line = lines
+        .iter()
+        .find(|l| l.contains("on /"))
+        .unwrap_or_else(|| panic!("expected index route in logs, got: {lines:?}"));
+    assert!(
+        index_line.contains("IoError"),
+        "expected IoError cause in 500 log, got: {index_line}"
+    );
+    assert!(
+        !index_line.contains("no-such-web-root-947"),
+        "filesystem path leaked in 500 log: {index_line}"
+    );
+}
