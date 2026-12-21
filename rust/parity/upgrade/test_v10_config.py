@@ -428,7 +428,11 @@ class RoleDifferences(Case):
             "missing: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI",
             result.text,
         )
-        (self.root / "data" / "session").mkdir()
+        session = self.root / "data" / "session"
+        session.mkdir()
+        empty = self.config(["check"], self.viewer_env(), role="viewer")
+        self.assertNotIn("The viewer can see a session directory.", empty.out)
+        (session / "telegram_backup.session").write_text("", encoding="utf-8")
         result = self.config(["check"], self.viewer_env(), role="viewer")
         self.assertIn("The viewer can see a session directory.", result.out)
 

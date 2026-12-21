@@ -505,7 +505,10 @@ impl Report {
                 Ok(config) => {
                     self.warnings
                         .extend(config.warnings.iter().map(|s| (*s).to_owned()));
-                    if self.role == Role::Viewer && config.session_dir.is_dir() {
+                    if self.role == Role::Viewer
+                        && std::fs::read_dir(&config.session_dir)
+                            .is_ok_and(|mut entries| entries.next().is_some())
+                    {
                         self.warnings.push(
                             "The viewer can see a session directory. Mount only the archive."
                                 .into(),

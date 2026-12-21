@@ -215,7 +215,13 @@ async fn generate(stage: Stage) -> Result<(i64, i64, i64)> {
     let result = archive::seed(&mut db, backup, now).await;
     db.close().await?;
     let counts = result?;
+    let published = stage.backup.clone();
     stage.publish()?;
+    let url = ta_db::sqlite_url(&published.join(DB))?;
+    let recorded = ta_db::Database::connect(&url).await?;
+    let mark = recorded.record_backup_database(&published).await;
+    recorded.close().await;
+    mark.context("recording demo database identity")?;
     Ok(counts)
 }
 

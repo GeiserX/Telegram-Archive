@@ -1103,11 +1103,13 @@ fn invalid_retry_variables_warn_and_show_default() {
 #[test]
 fn viewer_ignores_empty_session_dir_and_warns_on_non_empty() {
     let dir = tempfile::tempdir().unwrap();
+    let backups = dir.path().join("backups");
     let session = dir.path().join("session");
+    fs::create_dir(&backups).unwrap();
     fs::create_dir(&session).unwrap();
     let empty = read(
         Role::Viewer,
-        &[("SESSION_DIR", session.to_str().unwrap())],
+        &[("BACKUP_PATH", backups.to_str().unwrap())],
     );
     assert!(
         !empty
@@ -1121,7 +1123,7 @@ fn viewer_ignores_empty_session_dir_and_warns_on_non_empty() {
     fs::write(session.join("telegram_backup.session"), "").unwrap();
     let populated = read(
         Role::Viewer,
-        &[("SESSION_DIR", session.to_str().unwrap())],
+        &[("BACKUP_PATH", backups.to_str().unwrap())],
     );
     assert!(
         populated
