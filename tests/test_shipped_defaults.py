@@ -122,3 +122,12 @@ class TestShippedDefaults(unittest.TestCase):
         _compose_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", "0")
         self.assertEqual(int(_env_example_value("SYNC_DELETIONS_EDITS_OLDER_PER_RUN")), default)
         self.assertEqual(_reference_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN"), "`0`")
+
+    def test_compose_sets_no_non_empty_oidc_defaults(self):
+        """Stock compose must not give OIDC_* keys non-empty defaults (#945)."""
+        bad = [
+            line.strip()
+            for line in COMPOSE.splitlines()
+            if re.match(r"^\s*OIDC_[A-Z0-9_]+:\s*\S", line)
+        ]
+        self.assertEqual(bad, [], f"stock compose sets non-empty OIDC_* defaults: {bad}")
