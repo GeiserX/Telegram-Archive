@@ -898,7 +898,7 @@ impl Listener<'_> {
         &self,
         client: &mut impl Client,
         msg: Message<'_>,
-        file: Attachment,
+        file: &Attachment,
         storage: &str,
     ) -> Result<Option<Value>> {
         let (a, c, id) = (self.account_id(), msg.chat(), msg.id());

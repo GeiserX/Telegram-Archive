@@ -369,3 +369,12 @@ fn walk(root: &std::path::Path) -> Vec<String> {
     }
     files
 }
+
+#[tokio::test]
+async fn replay_reports_zero_new_messages_in_the_summary() {
+    let mut out = Vec::new();
+    let result = sweep_with(&Recorder::default(), &[1], None, &mut out, &mut Vec::new()).await;
+    assert!(result.is_ok());
+    let summary = String::from_utf8(out).unwrap();
+    assert!(summary.contains("0 new messages"), "{summary}");
+}

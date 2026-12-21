@@ -197,7 +197,7 @@ docker compose up -d --wait telegram-backup
 docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
 ```
 
-If you start both services together, the viewer logs `Waiting for the backup to finish the database migration…` while it waits for a database lock. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
+If you start both services together and the backup takes the database first, the viewer logs `Waiting for the backup to finish the database migration…` while it waits for a database lock. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
 
 Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log.
 
@@ -209,7 +209,7 @@ Confirm that the next scheduled backup succeeds for every account. The heartbeat
 
 ### Roll back to 9.x { #rollback-100 }
 
-Disable restarts and stop all jobs and viewers. Run `docker compose down` in the 10.0 project without `-v`. Preserve any newer writes separately. Restore the 9.14.2 image pins, settings, mounts and private Telethon files. Restrict the viewer mount to `./data/backups:/data/backups` and any separate database and media paths. Set `SESSION_DIR: /tmp/session` in the viewer only and keep its `/tmp` tmpfs. Keep revoked credentials disabled. Choose one database path.
+Disable restarts and stop all jobs and viewers. Run `docker compose down` in the 10.0 project without `-v`. Preserve any newer writes separately. Restore the 9.14.2, 9.15.0 or 9.15.1 image pins, settings, mounts and private Telethon files. Restrict the viewer mount to `./data/backups:/data/backups` and any separate database and media paths. Set `SESSION_DIR: /tmp/session` in the viewer only and keep its `/tmp` tmpfs. Keep revoked credentials disabled. Choose one database path.
 
 - **Untouched snapshot.** [Restore the matching media and database](backup-and-restore.md#restore) with all writers stopped. For SQLite, remove the 10.0 `-wal` and `-shm` files before replacing the `.db` and its saved sidecars. For PostgreSQL, recreate the database with `pg_trgm` and restore with `psql -v ON_ERROR_STOP=1`. An untouched original after a separate rehearsal needs no restore. The snapshot includes viewer sessions valid when you took it. If access is unchanged, start the old project with `docker compose up -d`. If access has changed, keep the viewer stopped and follow the revocation procedure below. For bundled PostgreSQL, run `docker compose up -d --wait postgres` first.
 - **Keep a revision 044 database written by 10.0.** Rolling back signs everyone out of the viewer. Never start a 9.x viewer directly on this database. For bundled PostgreSQL, start only the database with `docker compose up -d --wait postgres` first.
