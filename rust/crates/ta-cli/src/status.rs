@@ -182,6 +182,7 @@ pub async fn stats(mut ctx: Context<'_>) -> HandlerResult {
 
 pub async fn chats(mut ctx: Context<'_>) -> HandlerResult {
     type Chat = (
+        i32,
         i64,
         String,
         Option<String>,
@@ -194,7 +195,7 @@ pub async fn chats(mut ctx: Context<'_>) -> HandlerResult {
         rows!(
             db,
             fetch_all,
-            "SELECT id,type,title,first_name,last_name,CAST(updated_at AS TEXT)
+            "SELECT account_id,id,type,title,first_name,last_name,CAST(updated_at AS TEXT)
          FROM chats c ORDER BY (
             SELECT MAX(m.date) FROM messages m
             WHERE m.account_id=c.account_id AND m.chat_id=c.id
@@ -205,9 +206,9 @@ pub async fn chats(mut ctx: Context<'_>) -> HandlerResult {
     .await?;
     let data = chats
         .into_iter()
-        .map(|(id, kind, title, first, last, updated)| {
+        .map(|(account, id, kind, title, first, last, updated)| {
             json!({
-                "id": id, "type": kind, "title": title,
+                "account_id": account, "id": id, "type": kind, "title": title,
                 "first_name": first.as_deref().unwrap_or("None"),
                 "last_name": last.as_deref().unwrap_or("None"),
                 "updated_at": updated.replacen(' ', "T", 1)

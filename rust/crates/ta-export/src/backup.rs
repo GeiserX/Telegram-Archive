@@ -10,7 +10,6 @@ use jiff::{
 };
 use serde_json::json;
 use std::{
-    collections::HashSet,
     io::{self, Write},
 };
 
@@ -92,11 +91,11 @@ pub struct Statistics {
 pub fn show_statistics(stats: Statistics, out: &mut impl Write) -> io::Result<()> {
     let line = "=".repeat(60);
     writeln!(out, "\n{line}\nBackup Statistics\n{line}")?;
-    writeln!(out, "Total chats:        {}", stats.chats)?;
-    writeln!(out, "Total messages:     {}", stats.messages)?;
-    writeln!(out, "Media files:        {}", stats.media_files)?;
+    writeln!(out, "Chats (per account): {}", stats.chats)?;
+    writeln!(out, "Total messages:      {}", stats.messages)?;
+    writeln!(out, "Downloaded media:    {}", stats.media_files)?;
     let size = stats.total_size_mb.unwrap_or_else(|| 0.into());
-    writeln!(out, "Total storage:      {size} MB")?;
+    writeln!(out, "Total storage:       {size} MB")?;
     writeln!(out, "{line}\n")
 }
 pub fn list_chats(chats: &[Value], out: &mut impl Write) -> io::Result<()> {
@@ -104,11 +103,12 @@ pub fn list_chats(chats: &[Value], out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "\n{line}\nBacked Up Chats\n{line}")?;
     writeln!(
         out,
-        "{:<15} {:<10} {:<40} {:<20}",
-        "ID", "Type", "Name", "Last Updated"
+        "{:<8} {:<15} {:<10} {:<40} {:<20}",
+        "Account", "ID", "Type", "Name", "Last Updated"
     )?;
     writeln!(out, "{}", "-".repeat(80))?;
     for chat in chats {
+        let account = chat["account_id"].as_i64().ok_or_else(|| invalid("Missing account id"))?;
         let id = chat["id"]
             .as_i64()
             .ok_or_else(|| invalid("Missing chat id"))?;
@@ -124,9 +124,10 @@ pub fn list_chats(chats: &[Value], out: &mut impl Write) -> io::Result<()> {
             .chars()
             .take(19)
             .collect();
-        writeln!(out, "{id:<15} {kind:<10} {name:<40} {updated:<20}")?;
+        writeln!(out, "{account:<8} {id:<15} {kind:<10} {name:<40} {updated:<20}")?;
     }
-    writeln!(out, "{line}\nTotal: {} chats\n", chats.len())
+    let plural = if chats.len() == 1 { "" } else { "s" };
+    writeln!(out, "{line}\nTotal: {} account-chat pair{plural}\n", chats.len())
 }
 
 /// Spool once to count the rows before writing the statistics header.
@@ -150,7 +151,6 @@ pub fn write_backup(
         snapshots += array(&row["snapshots"]).len();
     })?;
     let chats = source.chats()?;
-    let count = chats.iter().map(|c| &c["id"]).collect::<HashSet<_>>().len();
     let now = Offset::UTC.to_datetime(Timestamp::now());
     let header = json!({
         "export_date":format!("{}+00:00",iso(now)),
@@ -162,7 +162,7 @@ pub fn write_backup(
         },
         "statistics": {
             "total_messages": total,
-            "total_chats": count,
+            "total_chats": chats.len(),
             "total_message_versions": versions,
             "total_transcripts": transcripts,
             "total_message_snapshots": snapshots

@@ -617,7 +617,7 @@ async fn exercise(root: &Path, url: &str) {
     let backup: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(
         backup["statistics"],
-        json!({"total_messages":2,"total_chats":2,"total_message_versions":4,"total_transcripts":3,"total_message_snapshots":1})
+        json!({"total_messages":2,"total_chats":3,"total_message_versions":4,"total_transcripts":3,"total_message_snapshots":1})
     );
     assert_eq!(backup["chats"].as_array().unwrap().len(), 3);
     assert_eq!(

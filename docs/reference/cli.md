@@ -159,7 +159,7 @@ The command writes the file with an indent of 2 and keeps non-ASCII text as UTF-
 |-----|---------|
 | `export_date` | The time of the export, UTC, ISO 8601. |
 | `filters` | `chat_id`, `start_date` and `end_date` as given, or `null`, and `changed_since` as the UTC time it was read as (ISO 8601, no offset), or `null`. |
-| `statistics` | `total_messages`, `total_chats`, `total_message_versions` (the entries of every message's `versions`) `total_transcripts` and `total_message_snapshots` (the entries of every message's `snapshots`). |
+| `statistics` | `total_messages`, `total_chats` (the length of `chats`, counting each account separately since 10.0), `total_message_versions` (the entries of every message's `versions`) `total_transcripts` and `total_message_snapshots` (the entries of every message's `snapshots`). |
 | `chats` | Every chat in the archive, even with `-c`. |
 | `messages` | The selected messages, ordered by date, oldest first. |
 
@@ -246,7 +246,7 @@ archive-tg [--data-dir PATH] stats
 
 Takes no flags.
 
-Prints the archive's totals. It reads the figures cached in the database. A completed backup, a gap-fill that recovered messages, the viewer's first start when nothing is cached yet, the viewer's daily job or a `POST /api/stats/refresh` call from a master login recalculates them. Until one of those has run, every figure is 0.
+Prints cached totals. A chat shared by two accounts counts twice. Downloaded media counts rows marked downloaded at the last refresh. The demo generator counts all media rows, including those without files. `status` shows the current download states and excludes metadata-only entries without downloads. A completed backup, a gap-fill that recovered messages, the viewer's first start when nothing is cached yet, the viewer's daily job or a `POST /api/stats/refresh` call from a master login recalculates them. Until one of those has run, every figure is 0.
 
 It prints:
 
@@ -254,10 +254,10 @@ It prints:
 ============================================================
 Backup Statistics
 ============================================================
-Total chats:        <n>
-Total messages:     <n>
-Media files:        <n>
-Total storage:      <n> MB
+Chats (per account): <n>
+Total messages:      <n>
+Downloaded media:    <n>
+Total storage:       <n> MB
 ============================================================
 ```
 
@@ -307,7 +307,7 @@ Archive status: healthy
   Last backup started:  <time>
   Statistics updated:   <time>
   Listener, account <n>: active since <time>
-  Media files:          <n> downloaded, <n> pending, <n> exhausted, <n> skipped
+  Media rows:           <n> downloaded, <n> pending, <n> exhausted, <n> skipped
   Database:             <sqlite|postgresql>, <size>
 ```
 
@@ -362,7 +362,7 @@ archive-tg [--data-dir PATH] list-chats
 
 Takes no flags.
 
-Prints every chat in the database as a table with the columns `ID`, `Type`, `Name` and `Last Updated`, followed by `Total: N chats`. The name is the chat title, or the first and last name for a private chat. `Last Updated` is `N/A` when the chat has no update time.
+Prints every chat in the database as a table with the columns `Account`, `ID`, `Type`, `Name` and `Last Updated`, followed by a count of account-chat pairs. `Account` is the numeric account ID. The name is the chat title, or the first and last name for a private chat. `Last Updated` is `N/A` when the chat has no update time.
 
 It exits 0 on success. On failure it prints `List chats failed: <error>` on stderr and exits 1.
 

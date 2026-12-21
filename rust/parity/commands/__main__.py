@@ -167,6 +167,29 @@ def expected_native(case: Case, reference: Result) -> Result:
         if reference.stderr != original:
             raise AssertionError("9.x invalid API ID diagnostic changed")
         return replace(reference, stderr=b"Stats failed: TELEGRAM_API_ID: expected an integer.\n")
+    if "stats" in case.args and reference.code == 0:
+        out = reference.stdout
+        for old, new in (
+            (b"Total chats:        ", b"Chats (per account): "),
+            (b"Total messages:     ", b"Total messages:      "),
+            (b"Media files:        ", b"Downloaded media:    "),
+            (b"Total storage:      ", b"Total storage:       "),
+        ):
+            out = out.replace(old, new, 1)
+        reference = replace(reference, stdout=out)
+    if case.name.startswith("list-"):
+        # The fixture orders the two accounts' shared chat by latest message,
+        # then the group, then the private chat without messages.
+        out = reference.stdout.replace(b"ID              Type", b"Account  ID              Type", 1)
+        for start, account in [
+            (b"7               private    Second", 2),
+            (b"-42             group", 1),
+            (b"7               private    First", 1),
+        ]:
+            out = out.replace(b"\n" + start, f"\n{account:<8} ".encode() + start, 1)
+        reference = replace(reference, stdout=out.replace(b" chats\n", b" account-chat pairs\n", 1))
+    if case.name.startswith("status-"):
+        reference = replace(reference, stdout=reference.stdout.replace(b"  Media files: ", b"  Media rows:  ", 1))
     prefix = b"".join(
         f"warning: Translated {name} to DB_PATH. Update the name before v11.\n".encode()
         for name in notices.get(case.name, ())

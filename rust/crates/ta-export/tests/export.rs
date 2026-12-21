@@ -299,7 +299,7 @@ fn recovery_snapshot_counts_and_dates() {
     assert_eq!(out, serde_json::to_vec_pretty(&data).unwrap());
     assert_eq!(
         data["statistics"],
-        json!({"total_messages":2,"total_chats":1,"total_message_versions":1,"total_transcripts":1,"total_message_snapshots":2})
+        json!({"total_messages":2,"total_chats":2,"total_message_versions":1,"total_transcripts":1,"total_message_snapshots":2})
     );
     assert_eq!(data["filters"]["changed_since"], "2026-03-01T00:00:00");
     assert_eq!(
@@ -521,7 +521,7 @@ fn recovery_preserves_previous_file_on_misaligned_transcript() {
 fn backup_cli() {
     let mut db = Fixture {
         chats: vec![
-            json!({"id":1,"type":"private","first_name":"First","last_name":"Last","updated_at":"2026-01-02T01:02:03.456"}),
+            json!({"account_id":1,"id":1,"type":"private","first_name":"First","last_name":"Last","updated_at":"2026-01-02T01:02:03.456"}),
         ],
         ..Default::default()
     };
@@ -542,12 +542,12 @@ fn backup_cli() {
     assert!(
         table.contains("First Last")
             && table.contains("2026-01-02T01:02:03 ")
-            && table.ends_with("Total: 1 chats\n\n")
+            && table.ends_with("Total: 1 account-chat pair\n\n")
     );
     assert!(
         execute(&["stats"])
             .1
-            .contains("Total messages:     5\nMedia files:        1\nTotal storage:      3.25 MB")
+            .contains("Total messages:      5\nDownloaded media:    1\nTotal storage:       3.25 MB")
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/backup.json");
