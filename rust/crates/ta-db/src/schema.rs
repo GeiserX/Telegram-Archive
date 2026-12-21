@@ -127,7 +127,7 @@ impl Session<'_> {
     }
 
     pub(super) async fn read_revision(&mut self) -> Result<Option<String>> {
-        const READ: &str = "SELECT version_num FROM alembic_version LIMIT 2";
+        const READ: &str = "SELECT version_num FROM alembic_version ORDER BY version_num";
         let stamps: Vec<String> = match self {
             Self::Sqlite(c) => sqlx::query_scalar(READ).fetch_all(&mut **c).await?,
             Self::Postgres(c) => sqlx::query_scalar(READ).fetch_all(&mut **c).await?,
@@ -140,7 +140,7 @@ impl Session<'_> {
             {
                 Some(v.clone())
             }
-            _ => return Err(Error::UnknownRevision),
+            _ => return Err(Error::UnknownRevision(stamps)),
         })
     }
 

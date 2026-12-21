@@ -165,8 +165,8 @@ async fn never_restamps_an_unknown_or_incomplete_archive() {
     for (stamp, expected) in [
         ("018", Error::Legacy),
         ("043", Error::Incompatible),
-        ("045", Error::UnknownRevision),
-        ("44", Error::UnknownRevision),
+        ("045", Error::UnknownRevision(vec!["045".into()])),
+        ("44", Error::UnknownRevision(vec!["44".into()])),
     ] {
         sqlx::query("INSERT INTO alembic_version VALUES (?)")
             .bind(stamp)
@@ -190,7 +190,7 @@ async fn never_restamps_an_unknown_or_incomplete_archive() {
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(db.migrate().await, Err(Error::UnknownRevision));
+    assert_eq!(db.migrate().await, Err(Error::UnknownRevision(vec!["043".into(), "044".into()])));
 }
 
 #[tokio::test]
@@ -244,7 +244,7 @@ async fn future_stamp_is_rejected_on_open_without_rewriting_the_file() {
     .unwrap();
     db.close().await;
     let original = std::fs::read(&file).unwrap();
-    assert!(matches!(connect(&url).await, Err(Error::UnknownRevision)));
+    assert!(matches!(connect(&url).await, Err(Error::UnknownRevision(_)));
     assert_eq!(std::fs::read(&file).unwrap(), original);
 }
 

@@ -13,7 +13,7 @@ The 10.x images also ship to `drumsergio/telegram-archive` and `drumsergio/teleg
 Both PyPI projects ship the same native program, both command names and the `telegram_archive` import throughout 10.x. [Upgrade under the installed name](#upgrading-a-pip-install) or use a fresh environment.
 
 - The two images contain the same native program. `drumsergio/archive-tg:10.0.0` starts `archive-tg schedule`. `drumsergio/archive-tg-viewer:10.0.0` starts `archive-tg viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
-- SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Upgrade older archives to 9.14.2 first. An unknown newer revision stops startup.
+- SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Upgrade older archives to 9.14.2 first. An unknown revision stops startup. For example, “The archive is at schema revision 999. This release supports revision 044. Use the release that wrote this archive, or restore a backup.” If the archive has multiple stamps, the error lists them. Never edit the stamps to force an upgrade.
 - The backup imports existing Telegram logins on first start. Keep a verified 9.x snapshot for rollback. Owners can still approve a new sign-in by QR or phone.
 - If you installed the viewer as a web app, Chrome may ask once to approve the new name, Archive-TG. On iOS, remove the old Home Screen icon and add the viewer again to see the new name.
 - Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer when you keep the 10.0 database.

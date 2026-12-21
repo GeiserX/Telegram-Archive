@@ -39,6 +39,7 @@ impl Error {
 
     fn failure(&self, step: &str) -> String {
         let message = match self {
+            Self::UnknownRevision(_) => self.to_string(),
             // OpenAt's Display keeps the sanitized target and driver cause.
             Self::OpenAt { .. } => format!("{step} ({}): {self}", self.diagnostic()),
             _ => format!("{step} ({}).", self.diagnostic()),

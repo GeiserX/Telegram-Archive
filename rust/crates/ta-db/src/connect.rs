@@ -1282,7 +1282,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read_stamp(&url).await,
-            Err(Error::UnknownRevision)
+            Err(Error::UnknownRevision(_))
         ));
     }
 

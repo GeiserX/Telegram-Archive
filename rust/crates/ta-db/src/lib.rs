@@ -137,8 +137,8 @@ pub enum Error {
         "the archive upgrade needs the database to itself: stop the viewer and every other program that uses it, then run the upgrade again"
     )]
     UpgradeBusy,
-    #[error("unsupported or ambiguous Alembic revision")]
-    UnknownRevision,
+    #[error("{}. This release supports revision {HEAD}. Use the release that wrote this archive, or restore a backup.", describe_revisions(.0))]
+    UnknownRevision(Vec<String>),
     #[error("archive upgrade committed, but SQLite connection cleanup failed")]
     CommittedCleanup,
     #[error("unsupported or ambiguous legacy archive")]
@@ -159,6 +159,16 @@ pub enum Error {
         "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
     )]
     OtherSchemas(String),
+}
+
+fn describe_revisions(stamps: &[String]) -> String {
+    // Revision text comes from the archive. Keep control characters out of logs.
+    let show = |stamp: &String| stamp.escape_debug().to_string();
+    match stamps {
+        [stamp] => format!("The archive is at schema revision {}", show(stamp)),
+        _ => format!("The archive has multiple schema revisions ({})",
+            stamps.iter().map(show).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 impl From<sqlx::Error> for Error {
