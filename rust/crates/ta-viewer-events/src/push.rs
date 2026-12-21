@@ -412,6 +412,9 @@ impl Subscription {
     // the push service refused, often for our own VAPID or clock state, and
     // deleting on it would silently drop every device of that service.
     pub async fn prune(&self, app: &App, status: u16) {
+        if !(200..300).contains(&status) {
+            crate::log::warn(format!("Push notification failed: HTTP {status}"));
+        }
         if matches!(status, 404 | 410) {
             let _ = query!(&app.db,fetch_optional,(i32,),
                 "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
@@ -419,23 +422,40 @@ impl Subscription {
         }
     }
 
-    async fn send(&self, app: &App, chat: &Chat, keys: &vapid::Keys, payload: &[u8]) -> Option<()> {
-        let body = vapid::encrypt(&self.p256dh, &self.auth, payload)?;
-        let (url, addresses) = endpoint(&self.endpoint).await?;
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(ta_http::tls_config(None)?)
+    async fn send(&self, app: &App, chat: &Chat, keys: &vapid::Keys, payload: &[u8]) -> bool {
+        let Some(body) = vapid::encrypt(&self.p256dh, &self.auth, payload) else {
+            crate::log::warn("Push notification error: encryption failed");
+            return false;
+        };
+        let Some((url, addresses)) = endpoint(&self.endpoint).await else {
+            crate::log::warn("Push notification error: invalid endpoint");
+            return false;
+        };
+        let Some(tls) = ta_http::tls_config(None) else {
+            crate::log::warn("Push notification error: TLS configuration unavailable");
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            crate::log::warn("Push notification error: invalid endpoint host");
+            return false;
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
             .no_proxy()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
-            .resolve_to_addrs(url.host_str()?, &addresses)
+            .resolve_to_addrs(host, &addresses)
             .build()
-            .ok()?;
+        else {
+            crate::log::warn("Push notification error: HTTP client unavailable");
+            return false;
+        };
         let auth = keys.authorization(&url.origin().ascii_serialization(), &app.settings.contact);
-        if !self.current(app, chat).await.ok()? {
-            return None;
+        if !matches!(self.current(app, chat).await, Ok(true)) {
+            return false;
         }
-        let result = client
+        let Ok(result) = client
             .post(url)
             .header("Authorization", auth)
             .header("Content-Encoding", "aes128gcm")
@@ -444,9 +464,13 @@ impl Subscription {
             .body(body)
             .send()
             .await
-            .ok()?;
-        self.prune(app, result.status().as_u16()).await;
-        Some(())
+        else {
+            crate::log::warn("Push notification error: request failed");
+            return false;
+        };
+        let status = result.status().as_u16();
+        self.prune(app, status).await;
+        (200..300).contains(&status)
     }
 }
 
@@ -638,11 +662,23 @@ async fn deliver(app: &App, notice: Notice) {
         return;
     };
     let body = payload.to_string();
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    let chat = &notice.chat;
+    let body_bytes = body.as_bytes();
     stream::iter(&subs)
-        .for_each_concurrent(SENDS, |sub| async {
-            sub.send(app, &notice.chat, keys, body.as_bytes()).await;
+        .for_each_concurrent(SENDS, |sub| {
+            let sent = &sent;
+            async move {
+                if sub.send(app, chat, keys, body_bytes).await {
+                    sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         })
         .await;
+    let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+    if sent > 0 {
+        crate::log::info(format!("Sent {sent} push notifications"));
+    }
 }
 
 /// Start the delivery task once. It holds only a weak reference: it ends
