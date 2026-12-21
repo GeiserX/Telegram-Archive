@@ -1065,3 +1065,37 @@ fn pip_venv_finds_dotenv_next_to_venv() {
         Some(env_file)
     );
 }
+
+#[test]
+fn invalid_retry_variables_warn_and_show_default() {
+    for (key, default) in [
+        ("MAX_FLOOD_RETRIES", "5"),
+        ("MAX_FLOOD_WAIT_SECONDS", "3600"),
+        ("BACKOFF_MIN_SECONDS", "2.0"),
+        ("BACKOFF_MAX_SECONDS", "300.0"),
+    ] {
+        let loaded = read(Role::Backup, &[(key, "abc")]);
+        assert!(
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains(key) && w.contains(default)),
+            "{key}: expected warning naming {key} and {default}, got {:?}",
+            loaded.report.warnings
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = super::commands::run(&["show".into(), "--all".into()], &loaded.report, &mut out, &mut err);
+        assert_eq!(code, 0, "{key}: {}", String::from_utf8_lossy(&err));
+        let shown = String::from_utf8(out).unwrap();
+        let row = shown
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key} in\n{shown}"));
+        assert!(
+            !row.contains("abc") && row.contains(default),
+            "{key}: config show reported invalid value: {row}"
+        );
+    }
+}
