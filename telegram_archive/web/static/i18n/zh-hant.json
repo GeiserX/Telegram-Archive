@@ -819,5 +819,6 @@
   "On": "開",
   "Some messages are hidden by your viewer settings.": "部分訊息因目前檢視設定而隱藏。",
   "This link has expired or was revoked.": "此連結已過期或已被撤銷。",
-  "Your session ended. Sign in again.": "你的工作階段已結束。請重新登入。"
+  "Your session ended. Sign in again.": "你的工作階段已結束。請重新登入。",
+  "Match system, now {theme}": "跟隨系統，現在為 {theme}"
 }

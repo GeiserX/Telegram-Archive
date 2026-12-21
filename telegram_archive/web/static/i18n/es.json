@@ -819,5 +819,6 @@
   "On": "Activado",
   "Some messages are hidden by your viewer settings.": "Algunos mensajes están ocultos por la configuración del visor.",
   "This link has expired or was revoked.": "Este enlace ha caducado o se ha revocado.",
-  "Your session ended. Sign in again.": "Tu sesión ha terminado. Vuelve a iniciar sesión."
+  "Your session ended. Sign in again.": "Tu sesión ha terminado. Vuelve a iniciar sesión.",
+  "Match system, now {theme}": "Seguir el sistema, ahora {theme}"
 }

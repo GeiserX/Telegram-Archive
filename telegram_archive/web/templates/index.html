@@ -7314,13 +7314,14 @@
                                         <div v-if="row.heading" class="theme-group-title" role="presentation">{{ t(row.heading) }}</div>
                                         <button v-else type="button" @click="setTheme(row.theme.id)"
                                             :aria-pressed="currentTheme === row.theme.id ? 'true' : 'false'"
+                                            :aria-label="row.theme.id === 'system' ? t('Match system, now {theme}', { theme: t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }) : null"
                                             class="sheet-row menu-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-sm text-left transition hover:bg-tg-n700"
                                             :class="[currentTheme === row.theme.id ? 'bg-tg-n700/70 text-tg-ink' : 'text-tg-n300', row.theme.id === 'system' ? 'theme-row-system' : '']">
                                             <span class="theme-swatch" aria-hidden="true"
                                                 :style="{ '--sw-pane': row.theme.swatch.pane, '--sw-in': row.theme.swatch.in, '--sw-out': row.theme.swatch.out }"></span>
                                             <span class="theme-row-label flex-1 min-w-0">
                                                 <span class="block truncate">{{ t(row.theme.label) }}</span>
-                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') }} </span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
+                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') + ' ' }}</span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
                                             </span>
                                             <svg v-if="currentTheme === row.theme.id" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
                                         </button>

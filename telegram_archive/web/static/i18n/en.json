@@ -819,5 +819,6 @@
   "On": "On",
   "Some messages are hidden by your viewer settings.": "Some messages are hidden by your viewer settings.",
   "This link has expired or was revoked.": "This link has expired or was revoked.",
-  "Your session ended. Sign in again.": "Your session ended. Sign in again."
+  "Your session ended. Sign in again.": "Your session ended. Sign in again.",
+  "Match system, now {theme}": "Match system, now {theme}"
 }
