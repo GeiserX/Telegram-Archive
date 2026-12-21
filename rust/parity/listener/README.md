@@ -51,6 +51,8 @@ counters and ordered requests on stdout and closes its database before exit.
 - `reuse` delivers a second message referencing the sweep's document, then
   delivers it again after restart. Both media rows must name the same relative
   link and intact shared blob, with no listener download or cursor advance.
+  On redelivery, 9.15.1 counts one successful insert call. Rust counts zero
+  new saves because the message already exists. All other counters must match.
 - `anonymous` delivers two messages from an anonymous admin in a supergroup,
   which have no `from_id`. The envelope names the group in `dialog`. As in
   9.15.1, both are stored with the group as sender, under its title, including

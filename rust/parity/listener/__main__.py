@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,7 +37,13 @@ WATERMARK = "reaction_observed_us:1:7:3"
 
 
 def candidate_rows(case, name, reference):
-    """Require exactly one native ordering marker at the no-op checkpoint."""
+    """Apply the native expectations to a copy of the Python checkpoint."""
+    if (case, name) == ("reuse", "duplicate"):
+        # 9.15.1 counts a successful insert call. Rust counts inserted rows.
+        entry = json.loads(reference[-1])
+        require("Python duplicate saves", entry[1]["stats"]["new_messages_saved"], 1)
+        entry[1]["stats"]["new_messages_saved"] = 0
+        return [*reference[:-1], backup.encode(entry)]
     if (case, name) != ("reactions", "unchanged"):
         return reference
     marker = backup.encode(["row", "metadata", {"key": WATERMARK, "value": {"clock": name}}])
@@ -216,6 +223,10 @@ def replay(case, command, root, socket=None):
     yield "seed", seed, None
     for step in CASES[case]:
         snapshot, report = run(command, root, refs, bindings, case, step, socket)
+        if command != PYTHON and (case, step.name) == ("reuse", "duplicate"):
+            # controls compares only nonzero counters. The full report still
+            # has to include an explicit zero in the checkpoint comparison.
+            step = replace(step, stats={})
         try:
             controls(case, step, snapshot, report, postgres=socket is not None)
         except AssertionError as exc:
