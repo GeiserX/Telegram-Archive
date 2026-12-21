@@ -173,7 +173,7 @@ def _identity(path: str) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
-_HOT_ROLLBACK_MESSAGE = "a hot rollback journal is present: with the backup and viewer stopped, open the database read-write once with sqlite3, then run this script again"
+_HOT_ROLLBACK_MESSAGE = "a hot rollback journal is present: with the backup and viewer stopped, run one query on the database read-write with sqlite3 (for example `PRAGMA quick_check;`), then run this script again"
 
 
 def _sqlite_open_error_message(error) -> str:

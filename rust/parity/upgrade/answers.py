@@ -226,8 +226,10 @@ def opaque_ref(value, accounts: set[int]) -> bool:
 V10_ADDED = {"/api/folders": ("folders", {"account_id": listed_account, "ref": opaque_ref})}
 
 
-def _empty_folders(answer: dict) -> dict:
+def _empty_folders(answer: dict | None) -> dict | None:
     """Return a folder response with the v10 viewer's pre-migrate empty list."""
+    if not isinstance(answer, dict):
+        return answer
     body = answer.get("body")
     if answer.get("status") != 200 or not isinstance(body, dict) or not isinstance(body.get("folders"), list):
         return answer
@@ -575,7 +577,7 @@ def pg_rows(cluster, dbname: str) -> dict:
 def folder_ref_missing(target) -> bool:
     """Whether the current archive schema has chat folders without their v10 ref column."""
     if target.backend == "sqlite":
-        with closing(sqlite3.connect(target.sqlite_file)) as db:
+        with closing(sqlite3.connect(target.sqlite_file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             columns = db.execute("PRAGMA table_info(chat_folders)").fetchall()
         return bool(columns) and not any(row[1] == "ref" for row in columns)
     with pg_connect(target.cluster, target.dbname) as db, db.cursor() as cursor:
@@ -756,7 +758,7 @@ class Viewers:
                         expected = left[url] if url == LOGIN else expected_response("GET", url, left[url])
                         if url != LOGIN:
                             expected = expect_v10_added(url, expected, right[url], accounts)
-                            if python_folder_ref_missing and side == "python":
+                            if python_folder_ref_missing and side == "python" and url == "/api/folders":
                                 expected = expect_unmigrated_folders(expected, right[url])
                         detail = first_diff(expected, right[url])
                         if detail is not None:
@@ -828,7 +830,9 @@ def align_stamps(left, right, windows, key=""):
 
 def _empty_native_folders(answer: dict | None) -> bool:
     """The exact native response that #906 produces before backup migration."""
-    body = answer.get("body") if isinstance(answer, dict) else None
+    if not isinstance(answer, dict):
+        return False
+    body = answer.get("body")
     return answer.get("status") == 200 and isinstance(body, dict) and body.get("folders") == []
 
 

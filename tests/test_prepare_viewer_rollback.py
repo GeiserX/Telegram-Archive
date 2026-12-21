@@ -525,7 +525,7 @@ async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, ca
 
     assert status == 1
     assert (
-        "a hot rollback journal is present: with the backup and viewer stopped, open the database read-write once with sqlite3, then run this script again"
+        "a hot rollback journal is present: with the backup and viewer stopped, run one query on the database read-write with sqlite3 (for example `PRAGMA quick_check;`), then run this script again"
         in capsys.readouterr().err
     )
     assert database.read_bytes() == database_before
