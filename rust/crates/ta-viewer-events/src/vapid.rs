@@ -116,13 +116,21 @@ impl Keys {
 }
 
 impl App {
-    pub async fn keys(&self) -> Option<&Keys> {
+    pub async fn try_keys(&self) -> sqlx::Result<Option<&Keys>> {
         if self.settings.mode != "full" {
-            return None;
+            return Ok(None);
         }
         // Cache a loaded or rejected key, never a database failure.
-        match self.signing.get_or_try_init(|| Keys::load(self)).await {
-            Ok(keys) => keys.as_ref(),
+        Ok(self
+            .signing
+            .get_or_try_init(|| Keys::load(self))
+            .await?
+            .as_ref())
+    }
+
+    pub async fn keys(&self) -> Option<&Keys> {
+        match self.try_keys().await {
+            Ok(keys) => keys,
             Err(err) => {
                 eprintln!("viewer push keys unavailable: {err}");
                 None

@@ -30,6 +30,8 @@ createdb jobs_test
 export TA_JOBS_TEST_SOCKET="$socket"
 createdb events_test
 export TA_EVENTS_TEST_SOCKET="$socket"
+createdb viewer_start_test
+export TA_VIEWER_START_TEST_SOCKET="$socket"
 createdb admin_test
 export TA_ADMIN_TEST_SOCKET="$socket"
 createdb listener_restart

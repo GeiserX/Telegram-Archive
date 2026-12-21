@@ -41,6 +41,6 @@ ta-viewer-stats = { path = "../ta-viewer-stats" }
 ta-viewer-shape = { path = "../ta-viewer-shape" }
 [dev-dependencies]
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process", "io-util"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
