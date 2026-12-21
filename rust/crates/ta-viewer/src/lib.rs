@@ -1,4 +1,6 @@
 //! Public presentation routes and common HTTP policy for Archive-TG.
+pub const APP_VERSION: &str = env!("TA_APP_VERSION");
+
 mod assets;
 mod docs;
 mod health;

@@ -421,6 +421,7 @@ async fn framework_documents_only_mounted_operations() {
         assert_eq!(head.headers["content-length"], body.len().to_string());
         if uri == "/openapi.json" {
             let schema = json_body(&body);
+            assert_eq!(schema["info"]["version"], ta_viewer::APP_VERSION);
             assert_eq!(schema["paths"].as_object().unwrap().len(), 57);
             for path in ["/", "/sw.js", "/api/health"] {
                 assert!(schema["paths"][path]["get"]["operationId"].is_string());
