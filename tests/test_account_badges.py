@@ -736,3 +736,72 @@ class TestAdminAccountGrantRoundTrip:
         assert json.loads(row["allowed_accounts"]) == [2]
         accounts, _refs = web_main._grants_from_row(row)
         assert accounts == {2}
+
+
+def _element_at(html: str, start: int, tag: str) -> str:
+    depth, index = 0, start
+    while True:
+        opening = html.find("<" + tag, index)
+        closing = html.find("</" + tag + ">", index)
+        if opening != -1 and opening < closing:
+            depth, index = depth + 1, opening + len(tag) + 1
+            continue
+        depth, index = depth - 1, closing + len(tag) + 3
+        if depth == 0:
+            return html[start:index]
+
+
+def test_message_search_hits_carry_the_account_badge() -> None:
+    """#996: with several accounts, a message hit names the account it came from.
+
+    The badge markup is lifted from the shipped hit row and rendered with the
+    real Vue compiler: two hits in same-titled chats of accounts 1 and 2 read
+    "Account A" and "Account B"; a single-account archive shows no badge.
+    """
+    from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function
+    from test_linked_message_frontend import _VUE_RUNTIME
+    from test_sidebar_status_frontend import _run_node_output
+
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    row = _element_at(html, html.index('<div v-for="(row, index) in messageSearch.results"'), "div")
+    at = row.find('class="account-tag"')
+    assert at != -1, "the message-hit row has no account badge"
+    badge = _element_at(row, row.rindex("<span", 0, at), "span")
+    assert "row.chat.account_id" in badge
+    script = (
+        _VUE_RUNTIME
+        + """
+const t = (key, params = {}) => key.replace(/\\{(\\w+)\\}/g, (_, name) => String(params[name]));
+const ref = (value) => ({ value });
+const computed = (get) => ({ get value() { return get() } });
+const accountList = ref([]);
+const accountLabels = ref({ 1: 'Account A', 2: 'Account B' });
+"""
+        + "\n".join(
+            "const " + line
+            for line in (
+                "multiAccount = computed(() => accountList.value.length > 1)",
+                "accountLabel = (id) => accountLabels.value[id] || t('account {id}', { id })",
+                "ACCOUNT_TAG_ORDER = [5, 3, 2, 1, 4, 6, 0]",
+            )
+        )
+        + "\n"
+        + _extract_const_arrow_function(html, "accountTagStyle", asynchronous=False)
+        + """
+const hits = [{ chat: { ref: 'a', account_id: 1 } }, { chat: { ref: 'b', account_id: '2' } }, { chat: { ref: 'c' } }];
+const render = () => hits.map((row) => {
+    const root = mount(BADGE, () => ({ row, t, multiAccount: multiAccount.value, accountLabel, accountTagStyle }));
+    return walk(root).filter((n) => n.tag === 'span').map((n) => [n.children.map((c) => c.text).join('').trim(), n.props.style && n.props.style['--tag']]);
+});
+const single = render();
+accountList.value = [{ id: 1 }, { id: 2 }];
+console.log(JSON.stringify({ single, multi: render() }));
+"""
+    ).replace("BADGE", json.dumps(badge))
+    out = json.loads(_run_node_output(script))
+    assert out["single"] == [[], [], []], "a single-account archive shows a badge on search hits"
+    assert out["multi"] == [
+        [["Account A", "var(--tg-tag-5)"]],
+        [["Account B", "var(--tg-tag-3)"]],
+        [],
+    ]
