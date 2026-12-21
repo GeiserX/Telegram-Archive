@@ -1429,3 +1429,21 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     child.wait().unwrap();
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
+
+#[test]
+fn event_webhook_warning_is_printed_once() {
+    let f = Fixture::new();
+    let out = f
+        .command()
+        .env("EVENT_WEBHOOK_ENABLED", "true")
+        .env("EVENT_WEBHOOK_URL", "notaurl")
+        .arg("stats")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let count = stderr.matches("requires an HTTP(S) hostname").count();
+    assert_eq!(
+        count, 1,
+        "expected webhook warning once on stderr, got {count}:\n{stderr}"
+    );
+}

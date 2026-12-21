@@ -165,9 +165,6 @@ fn config_message(error: &ConfigError) -> String {
 }
 
 fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
-    for warning in &config.warnings {
-        writeln!(err, "{warning}")?;
-    }
     if !matches!(
         config.log_level,
         LogLevel::NotSet | LogLevel::Debug | LogLevel::Info

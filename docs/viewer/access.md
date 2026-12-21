@@ -120,7 +120,7 @@ The master login manages accounts in the viewer itself. Open the main menu, **Ad
 | Password | At least 8 characters. When editing, leave it empty to keep the current one. |
 | Allowed chats | The chats this user may open, as a list with a filter field on top and a count of the chats you ticked. |
 | Allowed accounts | **All accounts**, or only the Telegram accounts you tick. Ticking none means the user sees no chats. |
-| Active | Switch it off to block the account without deleting it. |
+| Active | Switch it off to block the account without deleting it. A switched-off account cannot sign in: password sign-in shows "Invalid username or password" (HTTP 401 `Invalid credentials`), the same as a wrong password, so the message does not reveal that the account exists. A proxy identity whose viewer account is switched off receives HTTP 403 `Account disabled`. |
 | Allow downloads | Switch it off to make this a [no-download login](#no-download-logins). |
 
 ![Admin settings with the viewer accounts](../images/screenshots/admin-settings.png)
@@ -270,7 +270,7 @@ With the `email` claim, an address is refused only when the provider sends `emai
 !!! danger "The provider decides who may sign in"
     The viewer does not keep its own list of who may sign in. Every identity the issuer authenticates gets an account, so the provider's access policy for this client is the only gate: an Authentik application policy, a Keycloak client role, a Cloudflare Access policy or a Google Workspace app set to Internal. With a public issuer such as `https://accounts.google.com` and `OIDC_DEFAULT_ACCESS=all`, anyone with an account at that provider can read every chat.
 
-The viewer reads the ID token straight from the provider's token endpoint over TLS and does not check its signature. It does check issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie.
+In 10.0, the viewer checks the ID token signature in addition to issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie. Your provider must advertise `jwks_uri` together with `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, sign with `HS256` using an `OIDC_CLIENT_SECRET` of at least 32 characters (9.15.1 did not verify the ID token signature and accepted providers without those fields or with shorter secrets).
 
 ## The audit log
 
