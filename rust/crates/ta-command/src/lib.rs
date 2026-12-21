@@ -218,12 +218,17 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
                 }
             )?;
             writeln!(err, "Schedule: {}", config.listener.schedule)?;
-            let types = config.filters.chat_types.iter().map(|kind| match kind {
-                ChatType::Private => "'private'",
-                ChatType::Groups => "'groups'",
-                ChatType::Channels => "'channels'",
-                ChatType::Bots => "'bots'",
-            }).collect::<Vec<_>>();
+            let types = config
+                .filters
+                .chat_types
+                .iter()
+                .map(|kind| match kind {
+                    ChatType::Private => "'private'",
+                    ChatType::Groups => "'groups'",
+                    ChatType::Channels => "'channels'",
+                    ChatType::Bots => "'bots'",
+                })
+                .collect::<Vec<_>>();
             writeln!(err, "Chat types: [{}]", types.join(", "))?;
         }
         _ => {

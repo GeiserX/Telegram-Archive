@@ -159,8 +159,11 @@ fn main() -> ExitCode {
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
-        let prefix = parsed.as_ref().and_then(|cli| cli.command.as_ref())
-            .and_then(ta_command::Command::failure_prefix).unwrap_or("error:");
+        let prefix = parsed
+            .as_ref()
+            .and_then(|cli| cli.command.as_ref())
+            .and_then(ta_command::Command::failure_prefix)
+            .unwrap_or("error:");
         let loaded = Loaded::from_arguments(
             role,
             file.as_deref(),

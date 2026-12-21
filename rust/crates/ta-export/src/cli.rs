@@ -320,7 +320,10 @@ impl BackupArgs {
         stderr: &mut impl Write,
     ) -> i32 {
         // Use the writer's own snapshot and check before creating any output.
-        if let Some(BackupCommand::Export { chat_id: Some(id), .. }) = self.command {
+        if let Some(BackupCommand::Export {
+            chat_id: Some(id), ..
+        }) = self.command
+        {
             match source.find(Lookup::Id(id), None) {
                 Ok(matches) if matches.is_empty() => {
                     let _ = writeln!(stderr, "Chat not found.");

@@ -164,7 +164,9 @@ pub async fn require_chat(db: &Database, chat: Option<i64>, include_media: bool)
     };
     let found: Option<(i64,)> = rows!(db, fetch_optional, query, id)
         .map_err(|_| Failure::failed("Cannot look up chat."))?;
-    found.map(|_| ()).ok_or_else(|| Failure::failed("Chat not found."))
+    found
+        .map(|_| ())
+        .ok_or_else(|| Failure::failed("Chat not found."))
 }
 
 #[cfg(test)]

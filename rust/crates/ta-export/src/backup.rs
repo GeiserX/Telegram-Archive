@@ -9,9 +9,7 @@ use jiff::{
     tz::Offset,
 };
 use serde_json::json;
-use std::{
-    io::{self, Write},
-};
+use std::io::{self, Write};
 
 /// Return complete recovery rows (account_id, raw_data, media, versions,
 /// reaction_history, snapshots and optional transcripts) in archive order.
@@ -31,8 +29,7 @@ pub struct BackupQuery {
 }
 impl BackupQuery {
     pub fn matches(&self, key: MessageKey) -> bool {
-        self.chat_id
-            .is_none_or(|id| id == key.chat_id)
+        self.chat_id.is_none_or(|id| id == key.chat_id)
             && self.start.is_none_or(|d| key.date >= d)
             && self.end.is_none_or(|d| key.date <= d)
             && key.latest_change >= self.changed_since
@@ -108,7 +105,9 @@ pub fn list_chats(chats: &[Value], out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "{}", "-".repeat(80))?;
     for chat in chats {
-        let account = chat["account_id"].as_i64().ok_or_else(|| invalid("Missing account id"))?;
+        let account = chat["account_id"]
+            .as_i64()
+            .ok_or_else(|| invalid("Missing account id"))?;
         let id = chat["id"]
             .as_i64()
             .ok_or_else(|| invalid("Missing chat id"))?;
@@ -124,10 +123,17 @@ pub fn list_chats(chats: &[Value], out: &mut impl Write) -> io::Result<()> {
             .chars()
             .take(19)
             .collect();
-        writeln!(out, "{account:<8} {id:<15} {kind:<10} {name:<40} {updated:<20}")?;
+        writeln!(
+            out,
+            "{account:<8} {id:<15} {kind:<10} {name:<40} {updated:<20}"
+        )?;
     }
     let plural = if chats.len() == 1 { "" } else { "s" };
-    writeln!(out, "{line}\nTotal: {} account-chat pair{plural}\n", chats.len())
+    writeln!(
+        out,
+        "{line}\nTotal: {} account-chat pair{plural}\n",
+        chats.len()
+    )
 }
 
 /// Spool once to count the rows before writing the statistics header.
@@ -139,11 +145,7 @@ pub fn write_backup(
     let query = filters.query()?;
     let (mut total, mut versions, mut transcripts, mut snapshots) =
         (0usize, 0usize, 0usize, 0usize);
-    let rows = crate::checked_rows(
-        source.messages(query)?,
-        None,
-        query.chat_id,
-    );
+    let rows = crate::checked_rows(source.messages(query)?, None, query.chat_id);
     let rows = spool(rows, |row| {
         total += 1;
         versions += array(&row["versions"]).len();

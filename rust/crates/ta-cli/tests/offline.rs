@@ -1441,7 +1441,9 @@ impl Fixture {
                 cmd.env_remove(key);
             }
         }
-        cmd.current_dir(self.0.path()).env("TA_CONTAINER", "1").env("TZ", "UTC");
+        cmd.current_dir(self.0.path())
+            .env("TA_CONTAINER", "1")
+            .env("TZ", "UTC");
         cmd
     }
 }
@@ -1468,18 +1470,35 @@ async fn html_export_uses_the_viewer_timezone() {
     ] {
         let (_, err) = invoke(
             f.native().env("VIEWER_TIMEZONE", zone).args([
-                "--data-dir", ".", "export-chat", "--chat", "123456789", "--format", "html",
-                "-o", "x.zip", "--force",
+                "--data-dir",
+                ".",
+                "export-chat",
+                "--chat",
+                "123456789",
+                "--format",
+                "html",
+                "-o",
+                "x.zip",
+                "--force",
             ]),
             0,
         );
-        let mut zip = zip::ZipArchive::new(fs::File::open(f.0.path().join("x.zip")).unwrap()).unwrap();
-        assert!((0..zip.len()).any(|i| {
-            let mut page = zip.by_index(i).unwrap();
-            page.name().unwrap().ends_with(".html")
-                && std::io::read_to_string(&mut page).unwrap().contains(expected)
-        }), "{zone}: missing {expected}");
-        assert_eq!(err.contains("Unknown VIEWER_TIMEZONE, using UTC"), zone == "unknown/zone");
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(f.0.path().join("x.zip")).unwrap()).unwrap();
+        assert!(
+            (0..zip.len()).any(|i| {
+                let mut page = zip.by_index(i).unwrap();
+                page.name().unwrap().ends_with(".html")
+                    && std::io::read_to_string(&mut page)
+                        .unwrap()
+                        .contains(expected)
+            }),
+            "{zone}: missing {expected}"
+        );
+        assert_eq!(
+            err.contains("Unknown VIEWER_TIMEZONE, using UTC"),
+            zone == "unknown/zone"
+        );
     }
     let (out, _) = invoke(f.native().args(["config", "show", "--all"]), 0);
     assert!(out.contains("VIEWER_TIMEZONE"));
@@ -1495,15 +1514,24 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
         (&["check-media"], "Media check failed:"),
         (&["export", "-o", "backup.json"], "Export failed:"),
     ] {
-        for (key, value) in [("DATABASE_URL", "invalid://synthetic"), ("CHAT_TYPES", "private,bogus")] {
+        for (key, value) in [
+            ("DATABASE_URL", "invalid://synthetic"),
+            ("CHAT_TYPES", "private,bogus"),
+        ] {
             for migrate in ["0", "1"] {
                 let (out, err) = invoke(
-                    f.native().env(key, value).env("TA_CONTAINER_MIGRATE", migrate)
-                        .args(["--data-dir", "."]).args(args),
+                    f.native()
+                        .env(key, value)
+                        .env("TA_CONTAINER_MIGRATE", migrate)
+                        .args(["--data-dir", "."])
+                        .args(args),
                     1,
                 );
                 assert!(out.is_empty());
-                assert!(err.lines().any(|line| line.starts_with(prefix)), "missing {prefix} for {key}");
+                assert!(
+                    err.lines().any(|line| line.starts_with(prefix)),
+                    "missing {prefix} for {key}"
+                );
                 assert!(!err.contains("synthetic"));
                 assert!(!err.contains(&format!("{prefix} {prefix}")));
             }
@@ -1515,25 +1543,33 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
 async fn status_json_uses_api_timestamps() {
     let f = Fixture::new();
     f.migrate();
-        let db = f.db().await;
-        sqlx::raw_sql(
-            "INSERT OR IGNORE INTO accounts(id) VALUES (1);
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT OR IGNORE INTO accounts(id) VALUES (1);
              INSERT INTO metadata(key,value) VALUES
              ('listener_active_since','2026-07-01T08:00:00.000000'),
              ('listener_last_update','2026-07-01T12:00:30.123456789+00:00'),
              ('stats_calculated_at','2026-07-01T12:00:00');",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
-        db.close().await;
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
     let (out, _) = invoke(
-        f.native().env("TZ", "America/New_York").args(["--data-dir", ".", "status", "--json"]),
+        f.native()
+            .env("TZ", "America/New_York")
+            .args(["--data-dir", ".", "status", "--json"]),
         1,
     );
     let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["listeners"][0]["active_since"], "2026-07-01T12:00:00Z");
-    assert_eq!(report["listeners"][0]["last_update_at"], "2026-07-01T12:00:30.123456Z");
+    assert_eq!(
+        report["listeners"][0]["active_since"],
+        "2026-07-01T12:00:00Z"
+    );
+    assert_eq!(
+        report["listeners"][0]["last_update_at"],
+        "2026-07-01T12:00:30.123456Z"
+    );
     assert_eq!(report["stats_calculated_at"], "2026-07-01T12:00:00Z");
     assert_eq!(report["healthy"], false);
     assert_eq!(report["problems"][0], "no backup has run yet");
@@ -1543,7 +1579,13 @@ async fn status_json_uses_api_timestamps() {
 fn native_help_and_config_accept_the_documented_globals() {
     let f = Fixture::new();
     let (root, _) = invoke(f.native().arg("--help"), 0);
-    let options = root.split_once("options:").unwrap().1.split_once("\n\n").unwrap().0;
+    let options = root
+        .split_once("options:")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
     for option in ["--version", "--env-file PATH", "--data-dir PATH"] {
         assert!(options.contains(option), "missing {option} in root options");
     }
@@ -1568,8 +1610,12 @@ async fn chat_filters_refuse_unknown_ids_before_writing() {
     let f = Fixture::new();
     f.migrate();
     let db = f.db().await;
-    sqlx::query("INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (7,'empty','private',0)")
-        .execute(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (7,'empty','private',0)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     db.close().await;
     let media = f.0.path().join("backups/media");
     fs::create_dir_all(&media).unwrap();
@@ -1582,9 +1628,23 @@ async fn chat_filters_refuse_unknown_ids_before_writing() {
         &["check-media", "--repair", "-c", "123456789"],
         &["export-chat", "--chat", "123456789", "-o", "out.json"],
     ] {
-        let result = f.native().args(["--data-dir", "."]).args(args).output().unwrap();
-        assert_eq!(result.status.code(), Some(1), "{args:?} accepted an unknown chat");
-        assert!(String::from_utf8(result.stderr).unwrap().lines().any(|line| line == "Chat not found."));
+        let result = f
+            .native()
+            .args(["--data-dir", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "{args:?} accepted an unknown chat"
+        );
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .lines()
+                .any(|line| line == "Chat not found.")
+        );
         assert!(!path.exists());
     }
     f.run(&["export", "-c", "7", "-o", "out.json"], 0);
@@ -1606,7 +1666,12 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
     let f = Fixture::new();
     f.migrate();
     let _held = hold_default_store(f.0.path());
-    for command in ["fill-gaps", "backfill-topics", "reclassify-round-videos", "backfill-details"] {
+    for command in [
+        "fill-gaps",
+        "backfill-topics",
+        "reclassify-round-videos",
+        "backfill-details",
+    ] {
         let (_, err) = invoke(
             f.native()
                 .env("TELEGRAM_API_ID", "1")
@@ -1615,6 +1680,9 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
                 .args(["--data-dir", ".", command, "-c", "123456789"]),
             1,
         );
-        assert!(err.lines().any(|line| line == "Chat not found."), "{command}");
+        assert!(
+            err.lines().any(|line| line == "Chat not found."),
+            "{command}"
+        );
     }
 }
