@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The one named v10 difference in viewer payloads: explicit timestamps and booleans.
+"""The one named v10 difference in viewer payloads: explicit timestamps, booleans and ids.
 
-v10 writes every API timestamp in UTC with a ``Z`` and every API boolean as a JSON
-boolean. 9.14.2 wrote most timestamps with no offset, one in the backup's local time,
-and many booleans as ``0`` or ``1``. This module maps a 9.14.2 (Python) payload to the
+v10 writes every API timestamp in UTC with a ``Z``, every API boolean as a JSON
+boolean, and a 64-bit Telegram id as a string of digits. 9.14.2 wrote most timestamps
+with no offset, one in the backup's local time, many booleans as ``0`` or ``1``, and
+``avatar_photo_id`` as a JSON number that a browser rounds. This module maps a 9.14.2 (Python) payload to the
 payload v10 must send, so the differential harness compares Python and Rust with this
 one difference named and nothing else relaxed.
 
@@ -30,6 +31,7 @@ DIFFERENCE = "v10-api-types"
 UTC_TIME = "utc-time"  # naive values are UTC; an offset is converted to UTC
 LOCAL_TIME = "local-time"  # naive values are in the backup's time zone (backup_tz)
 BOOLEAN = "boolean"  # 0 or 1 becomes false or true; a boolean stays as it is
+ID_STRING = "id-string"  # an integer becomes its decimal digits; a string of digits stays
 
 # Path steps: a key name, ``ITEMS`` for every element of a list, ``VALUES`` for every
 # value of an object whose keys are data (custom emoji ids).
@@ -113,8 +115,10 @@ MESSAGE = (
     + _under("snapshots.poll", SNAPSHOT)
     + _under("snapshots.preview", SNAPSHOT)
 )
-CHAT_ROW = _fields(UTC_TIME, "account_deleted_at", "created_at", "updated_at", "last_message_date") + _fields(
-    BOOLEAN, "is_forum", "is_archived"
+CHAT_ROW = (
+    _fields(UTC_TIME, "account_deleted_at", "created_at", "updated_at", "last_message_date")
+    + _fields(BOOLEAN, "is_forum", "is_archived")
+    + _fields(ID_STRING, "avatar_photo_id")
 )
 VERSION = (
     _fields(UTC_TIME, "date", "captured_at")
@@ -274,6 +278,19 @@ def _boolean(value, label: str):
     raise ShapeError(f"{label}: expected 0, 1 or a boolean, found {value!r:.40}")
 
 
+_DECIMAL = re.compile(r"-?[0-9]+")
+
+
+def _id_string(value, label: str):
+    if value is None:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, str) and _DECIMAL.fullmatch(value):
+        return value
+    raise ShapeError(f"{label}: expected an integer or a string of digits, found {value!r:.40}")
+
+
 def _apply(node, field: Field, steps: tuple[str, ...], zone: tzinfo, where: str):
     step, rest = steps[0], steps[1:]
     if step in (ITEMS, VALUES):
@@ -306,6 +323,8 @@ def _apply(node, field: Field, steps: tuple[str, ...], zone: tzinfo, where: str)
 def _convert(value, kind: str, zone: tzinfo, label: str):
     if kind == BOOLEAN:
         return _boolean(value, label)
+    if kind == ID_STRING:
+        return _id_string(value, label)
     return _time(value, kind, zone, label)
 
 

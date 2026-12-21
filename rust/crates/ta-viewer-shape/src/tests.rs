@@ -570,7 +570,7 @@ fn document_lists_exactly_the_manifest() {
             let method = unquote(cells.first()?.strip_prefix("| ")?)?;
             let kind = *cells.get(3)?;
             let wanted = matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "WS")
-                && matches!(kind, "utc-time" | "local-time" | "boolean");
+                && matches!(kind, "utc-time" | "local-time" | "boolean" | "id-string");
             if !wanted {
                 return None;
             }
@@ -589,7 +589,7 @@ fn document_lists_exactly_the_manifest() {
     documented.sort();
     listed.sort();
     assert_eq!(documented, listed);
-    assert_eq!(listed.len(), 225);
+    assert_eq!(listed.len(), 227);
 }
 
 // The HTTP boundary, driven through a real axum router.

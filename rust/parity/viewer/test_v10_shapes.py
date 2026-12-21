@@ -9,6 +9,7 @@ from pathlib import Path
 from .v10_shapes import (
     BOOLEAN,
     FRAMES,
+    ID_STRING,
     LOCAL_TIME,
     ROUTES,
     UTC_TIME,
@@ -347,7 +348,7 @@ class ManifestTests(unittest.TestCase):
     def test_every_field_has_one_known_kind_and_no_duplicates(self):
         rows = manifest()
         self.assertEqual(len(rows), len(set(rows)))
-        self.assertTrue({kind for *_, kind in rows} <= {UTC_TIME, LOCAL_TIME, BOOLEAN})
+        self.assertTrue({kind for *_, kind in rows} <= {UTC_TIME, LOCAL_TIME, BOOLEAN, ID_STRING})
         names = [(method, route, field) for method, route, field, _ in rows]
         self.assertEqual(len(names), len(set(names)), "a field is listed with two kinds")
         self.assertTrue(set(FRAMES) <= {"new_message", "edit", "delete", "pin", "reaction", "transcript"})
@@ -356,7 +357,7 @@ class ManifestTests(unittest.TestCase):
         if not DOC.exists():
             self.skipTest("docs/rust-rewrite/API-10.md is not in this checkout")
         table = re.compile(
-            r"^\| `(GET|POST|PUT|DELETE|WS)` \| `([^`]+)` \| `([^`]+)` \| (utc-time|local-time|boolean) \|"
+            r"^\| `(GET|POST|PUT|DELETE|WS)` \| `([^`]+)` \| `([^`]+)` \| (utc-time|local-time|boolean|id-string) \|"
         )
         documented = {m.groups() for line in DOC.read_text().splitlines() if (m := table.match(line))}
         self.assertEqual(documented, set(manifest()))

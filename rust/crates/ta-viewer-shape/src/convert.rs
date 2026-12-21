@@ -156,6 +156,18 @@ fn convert<Z: TimeZone>(value: &Value, kind: Kind, zone: &Z) -> Result<Option<Va
             "expected 0, 1 or a boolean, found {}",
             type_name(other)
         )),
+        (Kind::IdString, Value::Number(n)) if n.is_i64() || n.is_u64() => {
+            Ok(Some(Value::String(n.to_string())))
+        }
+        (Kind::IdString, Value::String(text)) if decimal(text) => Ok(None),
+        (Kind::IdString, other) => Err(format!(
+            "expected an integer or a string of digits, found {}",
+            match other {
+                Value::Number(_) => "another number",
+                Value::String(_) => "another string",
+                other => type_name(other),
+            }
+        )),
         (_, Value::String(text)) => {
             let v10 = timestamp(text, kind == Kind::LocalTime, zone)?;
             Ok((v10 != *text).then_some(Value::String(v10)))
@@ -165,6 +177,12 @@ fn convert<Z: TimeZone>(value: &Value, kind: Kind, zone: &Z) -> Result<Option<Va
             type_name(other)
         )),
     }
+}
+
+/// An integer as `id-string` sends it: an optional `-`, then one or more ASCII digits.
+fn decimal(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// `YYYY-MM-DD[T ]HH:MM:SS[.f{1,9}][Z|+hh:mm|-hh:mm]` in the v10 form.
