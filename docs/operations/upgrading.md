@@ -232,7 +232,21 @@ sh ../ta-rollback/rollback-viewer.sh --revoke-all
 
 The script revokes viewer logins, checks the session table is empty and starts only the selected viewer. Share links and messages stay intact. If the check fails, leave both applications stopped. Start any extra 9.14.2 viewers only after it succeeds.
 
-For a native rollback, run `python ../ta-rollback/prepare_viewer_rollback.py --revoke-all` in the restored project folder, with the restored 9.x Python environment active, before you start the viewer. The helper reads the same `.env` file as the 9.x viewer. A setting that is already set in the shell wins over `.env`, as in 9.x. This command works in bash, cmd.exe and PowerShell.
+For a native rollback, run `python ../ta-rollback/prepare_viewer_rollback.py --revoke-all` in the restored project folder, with the restored 9.x Python environment active, before you start the viewer. The helper reads the same `.env` file as the 9.x viewer. A setting that is already set in the shell wins over `.env`, as in 9.x. This command works in bash, cmd.exe and PowerShell. A native rollback needs only `prepare_viewer_rollback.py`. On Windows, download it with one of these blocks instead of the `sh` block above. In cmd.exe:
+
+```bat
+if not exist ..\ta-rollback mkdir ..\ta-rollback
+curl.exe -fsSLo ..\ta-rollback\prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0/scripts/prepare_viewer_rollback.py
+```
+
+In PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force ..\ta-rollback | Out-Null
+curl.exe -fsSLo ..\ta-rollback\prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0/scripts/prepare_viewer_rollback.py
+```
+
+Type `curl.exe`, not `curl`: in Windows PowerShell 5.1, `curl` is another name for `Invoke-WebRequest`. Windows 10 version 1803 and later include `curl.exe`.
 
 Check account access, history, search, media and sync positions. If you used the script, resume capture with `docker compose up -d telegram-backup`. Confirm the next backup for each account.
 
