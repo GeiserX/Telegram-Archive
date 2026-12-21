@@ -67,13 +67,14 @@ const window = {
 """
 
 
-def _install_program(epilogue: str) -> str:
+def _install_program(epilogue: str, setup: str = "") -> str:
 
     html = TEMPLATE.read_text(encoding="utf-8")
     start = html.index("// Install to the home screen (#992).")
     end = html.index("\n\n", html.index("window.addEventListener('appinstalled'", start))
     return (
         INSTALL_PRELUDE
+        + setup
         + html[start:end]
         + "\n;(async () => {\n"
         + epilogue
@@ -118,5 +119,5 @@ def test_phone_main_menu_offers_install_app() -> None:
         )
     )
     # Already installed, or not a phone: no row.
-    _run_node(_install_program("STANDALONE = true; assert.equal(installAppRow.value, false);"))
-    _run_node(_install_program("PHONE = false; assert.equal(installAppRow.value, false);"))
+    _run_node(_install_program("assert.equal(installAppRow.value, false);", "STANDALONE = true;"))
+    _run_node(_install_program("assert.equal(installAppRow.value, false);", "PHONE = false;"))

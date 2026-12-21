@@ -7218,6 +7218,14 @@
                                         <span class="tg-row-value">{{ currentLanguageName }}</span>
                                         <svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
                                     </button>
+                                    <!-- Install to the home screen, on a phone only (#992). -->
+                                    <button v-if="installAppRow" type="button" class="tg-row menu-row" @click="installApp()"
+                                        :aria-expanded="installPromptEvent ? null : (installHintOpen ? 'true' : 'false')">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 7v7"/><path d="m9 11 3 3 3-3"/></svg>
+                                        <span class="tg-row-label">{{ t('Install app') }}
+                                            <span v-if="installHintOpen" class="tg-row-sub">{{ t('In the browser, tap Share or the menu, then Add to Home Screen.') }}</span>
+                                        </span>
+                                    </button>
                                     <!-- Notifications: one switch, on subscribes and off
                                          unsubscribes. A browser that blocked them says so here
                                          instead of in a banner, with the switch disabled. -->
@@ -13936,6 +13944,44 @@
                 const mainMenuOpen = ref(false)
                 const mainMenuPage = ref('main')
                 const mainMenuButton = ref(null)
+
+                // Install to the home screen (#992). The viewer ships a manifest,
+                // but nothing said so. On a phone the main menu offers it: Chrome
+                // and Edge on Android fire beforeinstallprompt, and the row opens
+                // that prompt; Safari on iOS never does, and the row shows the
+                // Share, then Add to Home Screen hint. A viewer already running
+                // as an installed app (display-mode: standalone) shows no row.
+                const installPromptEvent = ref(null)
+                const installHintOpen = ref(false)
+                const viewerInstalled = ref(
+                    !!window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true
+                )
+                const viewerOnPhone = !!window.matchMedia?.('(pointer: coarse) and (max-width: 767px)').matches
+                const installAppRow = computed(() => viewerOnPhone && !viewerInstalled.value)
+                const onBeforeInstallPrompt = (event) => {
+                    // Keep the browser's own mini bar away; the menu row asks instead.
+                    event.preventDefault()
+                    installPromptEvent.value = event
+                }
+                const installApp = async () => {
+                    const event = installPromptEvent.value
+                    if (!event) {
+                        installHintOpen.value = !installHintOpen.value
+                        return
+                    }
+                    // A prompt event works once.
+                    installPromptEvent.value = null
+                    installHintOpen.value = false
+                    try {
+                        await event.prompt()
+                        await event.userChoice
+                    } catch (e) { /* the browser refused: the hint still helps */ }
+                }
+                window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt)
+                window.addEventListener('appinstalled', () => {
+                    installPromptEvent.value = null
+                    viewerInstalled.value = true
+                })
 
                 // --- Color themes. A tiny script in <head> already set
                 // data-theme from localStorage/?theme= before first paint;
@@ -24739,6 +24785,10 @@
                     chatMenuOpen,
                     mainMenuOpen,
                     mainMenuPage,
+                    installAppRow,
+                    installHintOpen,
+                    installPromptEvent,
+                    installApp,
                     mainMenuButton,
                     toggleMainMenu,
                     closeMainMenu,

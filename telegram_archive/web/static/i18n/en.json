@@ -823,5 +823,7 @@
   "Match system, now {theme}": "Match system, now {theme}",
   "Save signs this viewer out on every device.": "Save signs this viewer out on every device.",
   "Sign in to Telegram on the backup service to start the first backup.": "Sign in to Telegram on the backup service to start the first backup.",
-  "First backup guide": "First backup guide"
+  "First backup guide": "First backup guide",
+  "Install app": "Install app",
+  "In the browser, tap Share or the menu, then Add to Home Screen.": "In the browser, tap Share or the menu, then Add to Home Screen."
 }
