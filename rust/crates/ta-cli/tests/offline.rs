@@ -1454,3 +1454,39 @@ async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
         "new empty archive printed index-building noise: {err}"
     );
 }
+
+/// #984: config show --json must report the same validity verdict as config check
+/// when required Telegram credentials are missing.
+#[test]
+fn config_show_json_is_invalid_without_telegram_credentials() {
+    let f = Fixture::new();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    cmd.current_dir(f.0.path()).env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("TZ", "UTC")
+        .env("TA_CONTAINER", "1")
+        .env("BACKUP_PATH", f.0.path().join("backups"))
+        .args(["config", "show", "--all", "--json"]);
+    let output = cmd.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit 1, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["valid"], Value::Bool(false), "{json}");
+    let errors = json["errors"].as_array().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("missing required Telegram credentials"))),
+        "missing credential error in {json}"
+    );
+    assert!(json.get("settings").is_none(), "settings must be withheld: {json}");
+}
