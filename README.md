@@ -17,11 +17,11 @@ Telegram Desktop's own export is a one-off file with no earlier versions and no 
 
 <p align="center"><img src="https://raw.githubusercontent.com/GeiserX/Archive-TG/main/docs/images/screenshots/chat-desktop.png" alt="A group chat in the viewer, with a pinned message, a four-photo album, replies and reactions" width="880"></p>
 
-In 10.0 the backup and viewer share one native Rust program. Run `archive-tg schedule` to archive messages or `archive-tg viewer` to browse them. Each [Docker image](docs/getting-started/docker.md) starts its own command. You can also [install the native program from PyPI](docs/getting-started/pip.md).
+In 10.0 the backup and viewer share one native Rust program. Run `archive-tg schedule` to archive messages or `archive-tg viewer` to browse them. Each [Docker image](https://geiserx.github.io/Archive-TG/getting-started/docker/) starts its own command. You can also [install the native program from PyPI](https://geiserx.github.io/Archive-TG/getting-started/pip/).
 
 For a new pip install, use `archive-tg`. To upgrade 9.x in place, run `python -m pip install -U "telegram-archive<11"`. Both projects ship the same files throughout 10.x. To switch to `archive-tg`, uninstall `telegram-archive` first.
 
-To stay on Python 9.x, pin both images to `:9`. Read [Upgrading to 10.0](docs/operations/upgrading.md#upgrading-to-100) before switching.
+To stay on Python 9.x, pin both images to `:9` (see the [9.x README](https://github.com/GeiserX/Telegram-Archive/blob/v9.15.1/README.md) and [9.x Compose file](https://github.com/GeiserX/Telegram-Archive/blob/v9.15.1/docker-compose.yml)). Read [Upgrading to 10.0](https://geiserx.github.io/Archive-TG/operations/upgrading/#upgrading-to-100) before switching.
 
 ## Features
 
@@ -50,7 +50,7 @@ docker run --rm --read-only --tmpfs /tmp -p 127.0.0.1:8000:8000 -v "$demo:/data"
 
 Open [the demo](http://127.0.0.1:8000). Anonymous access is for this disposable volume only. Stop the viewer with Ctrl+C, then remove the demo with `docker volume rm "$demo"`.
 
-For your own archive you need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps). [Configure the two services](docs/getting-started/docker.md#rust-services) with separate settings and pin both images to `10.0.0`. Each account owner approves the Telegram login. Run one backup and check its result before starting the scheduler. [Run with Docker](https://geiserx.github.io/Archive-TG/getting-started/docker/) has every step, and [Run on Unraid](https://geiserx.github.io/Archive-TG/getting-started/unraid/) covers Unraid.
+For your own archive you need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps). [Configure the two services](https://geiserx.github.io/Archive-TG/getting-started/docker/#rust-services) with separate settings and pin both images to `10.0.0`. Each account owner approves the Telegram login. Run one backup and check its result before starting the scheduler. [Run with Docker](https://geiserx.github.io/Archive-TG/getting-started/docker/) has every step, and [Run on Unraid](https://geiserx.github.io/Archive-TG/getting-started/unraid/) covers Unraid.
 
 ## Documentation
 

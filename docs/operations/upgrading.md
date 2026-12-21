@@ -276,7 +276,7 @@ Migrations only go forward. You cannot downgrade to an older release. To go back
 
 ### Python releases before 10.0 { #python-releases-before-100 }
 
-Within 9.x, use the Compose file from the intended Python release or edit both `image:` lines yourself. Before you replace the file, [check custom mounts](../getting-started/docker.md#shared-settings), including any database directory outside `/data/backups`.
+Within 9.x, use the Compose file from the intended Python release (for the last 9.x release, see the [9.15.1 README](https://github.com/GeiserX/Telegram-Archive/blob/v9.15.1/README.md), [9.15.1 Compose file](https://github.com/GeiserX/Telegram-Archive/blob/v9.15.1/docker-compose.yml) and [9.15.1 docs](https://github.com/GeiserX/Telegram-Archive/tree/v9.15.1/docs)) or edit both `image:` lines yourself. Before you replace the file, [check custom mounts](../getting-started/docker.md#shared-settings), including any database directory outside `/data/backups`.
 
 ```yaml
 services:
