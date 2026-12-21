@@ -736,6 +736,14 @@ impl DirectSource for Backup<'_> {
     }
 
     async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
+        if peer.id.bot_api_dialog_id().is_some_and(|id| id > 0) {
+            let e::users::UserFull::Full(full) = self.full_user(peer).await?;
+            let e::UserFull::Full(user) = full.full_user;
+            if Some(user.id) != peer.id.bare_id() {
+                return Ok(None);
+            }
+            return Ok(Dialog::entity(&peer.id.into(), &full.users, &[]));
+        }
         let e::messages::ChatFull::Full(full) = self.full_chat(peer).await?;
         if Some(full.full_chat.id()) != peer.id.bare_id() {
             return Ok(None);
@@ -780,13 +788,12 @@ async fn direct(
             )?;
         }
     }
-    // An accessible supergroup can be absent from both dialog folders.
+    // A cached peer can still be accessible after its dialog was removed.
     for peer in &refs {
         let Some(id) = peer.id.bot_api_dialog_id() else {
             continue;
         };
-        if id > 0
-            || failed.contains(&id)
+        if failed.contains(&id)
             || !wanted.contains(&id)
             || catalog.excluded.contains(&id)
             || catalog.peers.contains_key(&id)

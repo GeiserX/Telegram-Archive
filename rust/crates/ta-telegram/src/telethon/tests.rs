@@ -773,7 +773,7 @@ fn a_test_session_on_ipv6_keeps_only_test_routes() {
         port: 443,
         auth_key: Zeroizing::new([7; 256]),
         state: None,
-        channels: vec![],
+        peers: vec![],
     });
     assert_eq!(options.len(), 3);
     assert_eq!(options[&2].ipv6, SocketAddrV6::new(address, 443, 0, 0));
