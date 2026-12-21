@@ -113,6 +113,15 @@ impl Attachment {
         })
     }
 
+    // 9.x reports the kind even if live downloads are off, but respects
+    // type, MIME and preview filters when choosing the indicator.
+    pub fn allowed(&self, cfg: &ta_config::MediaConfig) -> bool {
+        cfg.should_download_media_type(Some(self.kind))
+            && (!self.youtube || cfg.download_youtube_videos)
+            && (self.kind != "document"
+                || cfg.document_mime_allowed(self.attrs["mime_type"].as_str(), Some(&self.name)))
+    }
+
     pub async fn fetch(
         &self,
         listener: &Listener<'_>,
@@ -123,10 +132,7 @@ impl Attachment {
         let cfg = &listener.config.base.media;
         if !listener.config.base.listener.listen_new_messages_media
             || !listener.config.should_download_media_for_chat(chat)
-            || !cfg.should_download_media_type(Some(self.kind))
-            || (self.youtube && !cfg.download_youtube_videos)
-            || (self.kind == "document"
-                && !cfg.document_mime_allowed(self.attrs["mime_type"].as_str(), Some(&self.name)))
+            || !self.allowed(cfg)
         {
             return None;
         }

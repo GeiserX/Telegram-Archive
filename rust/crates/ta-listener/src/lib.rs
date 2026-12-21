@@ -18,7 +18,7 @@ use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use ta_backup::{Archive, Client, Update, User};
-use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids};
+use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids, LogLevel};
 use ta_db::Database;
 use ta_notify::{event_webhook::Event as Hook, realtime::NotificationType};
 use ta_telegram::{Event, PeerId, UpdateAndPeers, classify, tl::enums as tl};
@@ -399,7 +399,7 @@ impl<'a> Listener<'a> {
             own.unwrap_or(&mut self.replacing).insert(storage.clone());
         }
         let mut failure = None;
-        if let (Some(file), Some(storage)) = (file, storage) {
+        if let (Some(file), Some(storage)) = (file.as_ref(), storage) {
             match self.capture(client, msg, file, &storage).await {
                 Ok(Some(media)) => {
                     if let Some(delivery) = &mut self.delivery {
@@ -469,6 +469,19 @@ impl<'a> Listener<'a> {
             }
             _ if !edit => {
                 self.stats.new_messages_saved += 1;
+                if matches!(
+                    self.config.base.log_level,
+                    LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
+                ) {
+                    let indicator = match file {
+                        Some(file) => file.allowed(&self.config.base.media).then_some(file.kind),
+                        None => msg.metadata_kind(),
+                    };
+                    match indicator {
+                        Some(kind) => ta_say::err!("📩 New message saved [{kind}]"),
+                        None => ta_say::err!("📩 New message saved"),
+                    }
+                }
                 row["version_source"] = "listener".into();
                 if row.get("media").is_none() {
                     row["media"] = Value::Null;
