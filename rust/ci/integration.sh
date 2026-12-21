@@ -20,6 +20,8 @@ createdb --owner=viewer_test access_test
 createdb messages_test
 createdb chats_test
 createdb search_test
+createdb stats_test
+export TA_VIEWER_STATS_TEST_POSTGRES="postgresql+asyncpg:///stats_test?host=$socket&user=fixture"
 createdb exports_test
 createdb merge_first
 createdb merge_second
