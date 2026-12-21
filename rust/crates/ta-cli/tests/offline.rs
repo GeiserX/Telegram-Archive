@@ -1484,3 +1484,29 @@ async fn html_export_uses_the_viewer_timezone() {
     let (out, _) = invoke(f.native().args(["config", "show", "--all"]), 0);
     assert!(out.contains("VIEWER_TIMEZONE"));
 }
+
+#[test]
+fn command_failure_prefixes_survive_startup_and_database_errors() {
+    let f = Fixture::new();
+    for (args, prefix) in [
+        (&["status", "--json"][..], "Status failed:"),
+        (&["stats"], "Stats failed:"),
+        (&["list-chats"], "List chats failed:"),
+        (&["check-media"], "Media check failed:"),
+        (&["export", "-o", "backup.json"], "Export failed:"),
+    ] {
+        for (key, value) in [("DATABASE_URL", "invalid://synthetic"), ("CHAT_TYPES", "private,bogus")] {
+            for migrate in ["0", "1"] {
+                let (out, err) = invoke(
+                    f.native().env(key, value).env("TA_CONTAINER_MIGRATE", migrate)
+                        .args(["--data-dir", "."]).args(args),
+                    1,
+                );
+                assert!(out.is_empty());
+                assert!(err.lines().any(|line| line.starts_with(prefix)), "missing {prefix} for {key}");
+                assert!(!err.contains("synthetic"));
+                assert!(!err.contains(&format!("{prefix} {prefix}")));
+            }
+        }
+    }
+}
