@@ -675,6 +675,36 @@ def normalize_sql(text: str | None) -> str:
     return " ".join((text or "").replace('"', "").split()).rstrip(";").lower()
 
 
+def reaction_key(row: dict) -> tuple:
+    # The multi-account migration assigns legacy rows to account 1.
+    return (row.get("account_id", ["int", "1"])[1], row["chat_id"][1], row["message_id"][1], row["emoji"][1])
+
+
+def undated_baselines(original: Dump) -> set[tuple]:
+    """Only 037 groups without history or any source date need the clock."""
+    undated, dated = set(), set()
+    for encoded in original.rows.get("reactions", {}):
+        row = json.loads(encoded)
+        key = reaction_key(row)
+        if row.get("created_at") is None and row.get("removed_at") is None:
+            undated.add(key)
+        else:
+            dated.add(key)
+    undated.difference_update(dated)
+    for encoded in original.rows.get("reaction_history", {}):
+        undated.discard(reaction_key(json.loads(encoded)))
+    return undated
+
+
+def baseline_in_window(cell, windows: tuple[Window, ...]) -> bool:
+    value = as_timestamp(cell)
+    if value is None:
+        return False
+    # Only SQLite CURRENT_TIMESTAMP loses the fractional part of the start.
+    truncated = cell[0] == "text" and len(cell[1]) == 19
+    return any((w.start.replace(microsecond=0) if truncated else w.start) <= value <= w.end for w in windows)
+
+
 def dump(
     target: Target, prefixes: tuple[str, ...], windows: tuple[Window, ...] = (), *, original: Dump | None = None
 ) -> Dump:
@@ -685,6 +715,7 @@ def dump(
     if "chats" in data and "ref" in data["chats"][0]:
         columns, rows = data["chats"]
         refs, result.checks["chat_ref_errors"] = bind_refs([dict(zip(columns, row, strict=True)) for row in rows])
+    fallbacks = undated_baselines(original) if original is not None and windows else set()
     for table, (columns, rows) in sorted(data.items()):
         result.tables[table] = sorted(columns)
         counter = Counter()
@@ -703,12 +734,28 @@ def dump(
                 cell = unbind(encode(value), refs)
                 record[column] = (
                     mask_time(cell, windows)
-                    if windows and as_timestamp(cell) is not None and (column, cell[1]) not in existing
+                    if windows
+                    and (table, column) != ("reaction_history", "observed_at")
+                    and as_timestamp(cell) is not None
+                    and (column, cell[1]) not in existing
                     else cell
                 )
                 if column in paths and isinstance(value, str):
                     resolved = resolve_path(value, target.media, prefixes)
                     result.paths[json.dumps([table, column, value, resolved])] += 1
+            # A copied created_at or removed_at can land inside just one
+            # migration window. Compare it literally, even in the seed second.
+            if (
+                table == "reaction_history"
+                and fallbacks
+                and record["source"] == ["text", "baseline"]
+                and record["count"] != ["int", "0"]
+                and reaction_key(record) in fallbacks
+            ):
+                if baseline_in_window(record["observed_at"], windows):
+                    record["observed_at"] = ["migration-time", "037-baseline"]
+                else:
+                    result.checks["invalid_baseline_time"] = True
             counter[json.dumps(record, sort_keys=True, ensure_ascii=False)] += 1
         result.rows[table] = counter
     result.files = manifest(target.backups, target.excluded())
@@ -847,6 +894,8 @@ def own_checks(result: Dump, side: str) -> list[dict]:
     findings = []
     if result.checks.get("integrity", ["ok"]) != ["ok"]:
         findings.append({"kind": "integrity", "side": side, "detail": result.checks["integrity"][:SAMPLES]})
+    if result.checks.get("invalid_baseline_time"):
+        findings.append({"kind": "invalid-baseline-time", "side": side})
     if result.checks.get("chat_ref_errors"):
         findings.append({"kind": "chat-refs", "side": side, "detail": result.checks["chat_ref_errors"][:SAMPLES]})
     if result.checks.get("sequences_behind_rows"):
