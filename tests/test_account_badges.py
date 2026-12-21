@@ -29,6 +29,7 @@ executed by SQLite AND PostgreSQL rather than asserted against a mock.
 
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timedelta
 
@@ -764,8 +765,9 @@ def test_message_search_hits_carry_the_account_badge() -> None:
 
     html = INDEX_HTML.read_text(encoding="utf-8")
     row = _element_at(html, html.index('<div v-for="(row, index) in messageSearch.results"'), "div")
-    at = row.find('class="account-tag"')
-    assert at != -1, "the message-hit row has no account badge"
+    found = re.search(r'class="account-tag[" ]', row)
+    assert found, "the message-hit row has no account badge"
+    at = found.start()
     badge = _element_at(row, row.rindex("<span", 0, at), "span")
     assert "row.chat.account_id" in badge
     script = (
@@ -791,7 +793,7 @@ const accountLabels = ref({ 1: 'Account A', 2: 'Account B' });
 const hits = [{ chat: { ref: 'a', account_id: 1 } }, { chat: { ref: 'b', account_id: '2' } }, { chat: { ref: 'c' } }];
 const render = () => hits.map((row) => {
     const root = mount(BADGE, () => ({ row, t, multiAccount: multiAccount.value, accountLabel, accountTagStyle }));
-    return walk(root).filter((n) => n.tag === 'span').map((n) => [n.children.map((c) => c.text).join('').trim(), n.props.style && n.props.style['--tag']]);
+    return walk(root).filter((n) => n.tag === 'span').map((n) => [(n.text || n.children.map((c) => c.text).join('')).trim(), n.props.style && n.props.style['--tag']]);
 });
 const single = render();
 accountList.value = [{ id: 1 }, { id: 2 }];

@@ -7778,6 +7778,10 @@
                                             <span v-if="row.chat.is_forum" :title="t('Forum')"><svg class="forum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/></svg><span class="sr-only">{{ t('Forum:') }} </span></span>{{ getChatName(row.chat) }}<span v-if="row.topic_title" class="text-tg-muted font-normal"> › {{ row.topic_title }}</span>
                                         </h3>
                                         <span v-if="isKeptDeletedAccount(row.chat)" class="chat-row-sub deleted-account-tag" :title="t('Deleted account')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke-width="2"/><path d="M4 21a8 8 0 0 1 12.5-6.6" stroke-width="2" stroke-linecap="round"/><path d="m17 17 4 4m0-4-4 4" stroke-width="2" stroke-linecap="round"/></svg><span class="truncate">{{ t('Deleted account') }}</span></span>
+                                        <!-- Which account the hit came from, as the chat rows say it,
+                                             only on an archive of more than one account (#996). -->
+                                        <span v-if="multiAccount && row.chat.account_id != null" class="account-tag shrink-0"
+                                            :style="accountTagStyle(Number(row.chat.account_id))" :title="accountLabel(row.chat.account_id)">{{ accountLabel(row.chat.account_id) }}</span>
                                         </div>
                                         <span class="text-xs text-tg-muted shrink-0" :title="formatDateTitle(row.date)">{{ formatDate(row.date) }}</span>
                                     </div>
