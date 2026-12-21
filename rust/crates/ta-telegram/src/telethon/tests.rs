@@ -256,6 +256,35 @@ async fn cached_whitelist_peers_survive_without_channel_checkpoints() {
 }
 
 #[tokio::test]
+async fn long_legacy_channel_marks_keep_the_modern_hash_when_both_exist() {
+    let mut db = connect(Path::new(":memory:")).await;
+    sqlx::raw_sql(
+        "CREATE TABLE entities (id INTEGER PRIMARY KEY, hash INTEGER);
+         INSERT INTO entities VALUES (-10012345678901, 111),
+                                     (-10012345678902, 222),
+                                     (-1012345678902, 333);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let peers: HashMap<_, _> = entities(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.id(), p.auth().unwrap().hash()))
+        .collect();
+    assert_eq!(
+        peers.get(&PeerId::channel(12345678901).unwrap()),
+        Some(&111),
+        "long legacy mark missing"
+    );
+    assert_eq!(
+        peers.get(&PeerId::channel(12345678902).unwrap()),
+        Some(&333)
+    );
+}
+
+#[tokio::test]
 async fn update_state_and_channel_hashes_carry_over() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("acct.session");
