@@ -477,14 +477,20 @@ def test_viewers_compare_only_the_verified_baseline_clocks(tmp_path):
 
     def plant(side, viewer, target, found):
         ref = REF_A if side == "python" else REF_B
-        message = found[answers.chat_url(ref) + "/messages?limit=500"]["body"][0]
+        answer = found[answers.chat_url(ref) + "/messages?limit=500"]
+        message = answer["body"][0]
         observed = stamps[side] + ("Z" if viewer == "native" else "")
         message["reaction_history"] = [{"source": "baseline", "emoji": "x", "count": 1, "observed_at": observed}]
+        answer["headers"]["content-length"] = [str(answers.json_size(answer["body"]) + extra.get(side, 0))]
         return found
 
+    extra = {}
     stub = Stub(plant)
     stub.baselines = {side: {key: stamp} for side, stamp in stamps.items()}
     assert stage(tmp_path / "valid", stub)[0] == []
+    extra["rust"] = 1
+    assert "viewer-copies-differ" in kinds(stage(tmp_path / "length", stub)[0])
+    extra.clear()
     stamps["rust"] = "2026-12-12T11:00:02"
     assert kinds(stage(tmp_path / "changed", stub)[0]) == {"viewer-copies-differ"}
 
