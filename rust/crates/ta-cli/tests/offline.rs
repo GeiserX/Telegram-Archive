@@ -1429,3 +1429,58 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     child.wait().unwrap();
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
+
+impl Fixture {
+    fn native(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+        for (key, _) in std::env::vars_os() {
+            if !["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH", "TMPDIR"]
+                .iter()
+                .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+            {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.current_dir(self.0.path()).env("TA_CONTAINER", "1").env("TZ", "UTC");
+        cmd
+    }
+}
+
+#[tokio::test]
+async fn html_export_uses_the_viewer_timezone() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (123456789,'demo','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,123456789,1,'2018-02-01 10:29:05','hello',0,0);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    for (zone, expected) in [
+        ("Asia/Tokyo", "19:29:05 UTC+09:00"),
+        ("UTC", "10:29:05 UTC+00:00"),
+        ("America/New_York", "05:29:05 UTC-05:00"),
+        ("unknown/zone", "10:29:05 UTC+00:00"),
+    ] {
+        let (_, err) = invoke(
+            f.native().env("VIEWER_TIMEZONE", zone).args([
+                "--data-dir", ".", "export-chat", "--chat", "123456789", "--format", "html",
+                "-o", "x.zip", "--force",
+            ]),
+            0,
+        );
+        let mut zip = zip::ZipArchive::new(fs::File::open(f.0.path().join("x.zip")).unwrap()).unwrap();
+        assert!((0..zip.len()).any(|i| {
+            let mut page = zip.by_index(i).unwrap();
+            page.name().unwrap().ends_with(".html")
+                && std::io::read_to_string(&mut page).unwrap().contains(expected)
+        }), "{zone}: missing {expected}");
+        assert_eq!(err.contains("Unknown VIEWER_TIMEZONE, using UTC"), zone == "unknown/zone");
+    }
+    let (out, _) = invoke(f.native().args(["config", "show", "--all"]), 0);
+    assert!(out.contains("VIEWER_TIMEZONE"));
+}
