@@ -3047,7 +3047,21 @@ async fn listener_logs_one_private_info_line_per_save() {
                 .await
                 .unwrap();
         }
+        let mut attachment = doc(12345);
+        attachment.id = 123456791;
+        for message in [
+            msg(7, 123456790, "private backfill"),
+            attachment,
+            // A later edit of a known row must not log another save.
+            msg(7, 123456790, "private revision"),
+        ] {
+            listener
+                .apply(&mut Offline, &batch(vec![edit(message, 50)]))
+                .await
+                .unwrap();
+        }
         assert_eq!(listener.stats().new_messages_saved, 2);
+        assert_eq!(listener.stats().edits_stored_as_new, 2);
         return;
     }
 
@@ -3065,13 +3079,20 @@ async fn listener_logs_one_private_info_line_per_save() {
         assert!(output.status.success(), "{err}");
         let lines: Vec<_> = err
             .lines()
-            .filter(|line| line.contains("New message saved"))
+            .filter(|line| {
+                line.contains("New message saved") || line.contains("Message stored from an edit")
+            })
             .collect();
         if level == "INFO" {
             assert_eq!(
                 lines,
-                ["📩 New message saved", "📩 New message saved [document]"],
-                "missing private INFO lines"
+                [
+                    "📩 New message saved",
+                    "📩 New message saved [document]",
+                    "📩 Message stored from an edit",
+                    "📩 Message stored from an edit [document]",
+                ],
+                "expected one private INFO line per save, including edit backfills"
             );
         } else {
             assert!(lines.is_empty());
