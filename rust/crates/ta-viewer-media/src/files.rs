@@ -451,6 +451,50 @@ mod tests {
         assert_eq!(attachment("45_"), "attachment; filename=\"45_\"");
     }
 
+    // #982: 9.15.1 picks the inline type from the built-in table of Python
+    // 3.15, as its viewer image has no /etc/mime.types
+    // (rust/parity/viewer/reference.py). A name that table does not know
+    // downloads as a named attachment.
+    #[test]
+    fn inline_types_follow_the_9x_python_table() {
+        for name in [
+            "clip.flv",
+            "list.m3u",
+            "tune.mid",
+            "video.mts",
+            "video.asf",
+            "voice note.oga",
+            // More names mime_guess knows and Python 3.15 does not.
+            "photo.jfif",
+            "song.wma",
+            "clip.vob",
+            "raw.cr2",
+            "stream.m3u8",
+            "anim.apng",
+        ] {
+            assert_eq!(inline(Path::new(name)), None, "{name}");
+        }
+        for (name, mime) in [
+            ("clip.3gp", "audio/3gpp"),
+            ("clip.avi", "video/vnd.avi"),
+            ("film.mkv", "video/matroska"),
+            ("favicon.ico", "image/vnd.microsoft.icon"),
+            ("sound.aiff", "audio/x-aiff"),
+            ("drawing.ai", "application/pdf"),
+            ("chart.emf", "image/emf"),
+            ("photo.JPG", "image/jpeg"),
+            ("clip.mp4", "video/mp4"),
+            ("voice.ogg", "audio/ogg"),
+            ("sticker.tgs", "application/x-tgsticker"),
+            ("photo.webp", "image/webp"),
+        ] {
+            assert_eq!(inline(Path::new(name)), Some(mime), "{name}");
+        }
+        for name in ["logo.svg", "logo.svgz", "page.html", "noext", "archive.zip"] {
+            assert_eq!(inline(Path::new(name)), None, "{name}");
+        }
+    }
+
     /// A canonical archive root holding `files`, each with its own bytes.
     fn archive(files: &[&str]) -> (tempfile::TempDir, Root) {
         let dir = tempfile::tempdir().unwrap();
