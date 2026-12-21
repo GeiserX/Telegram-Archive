@@ -464,7 +464,7 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
     fs::write(&main, b"").unwrap();
     assert!(matches!(
         import_if_missing(&dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     assert!(!dir.exists());
     // Only logged-out files: resume reports that a login is needed.
@@ -827,7 +827,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     fs::write(&source, b"not a database").unwrap();
     assert!(matches!(
         import(&source, &dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     fs::remove_file(&source).unwrap();
     // A key of the wrong length.
@@ -847,7 +847,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     .unwrap();
     assert!(matches!(
         import(&source, &dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     fs::remove_file(&source).unwrap();
     // Two keyed rows leave the account ambiguous.
@@ -870,7 +870,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     db.close().await.unwrap();
     assert!(matches!(
         import(&source, &dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     fs::remove_file(&source).unwrap();
     // A bad address or port.
@@ -895,7 +895,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
         .unwrap();
         assert!(matches!(
             import(&source, &dir).await,
-            Err(Error::Invalid(_))
+            Err(Error::InvalidSession(_))
         ));
         fs::remove_file(&source).unwrap();
     }
@@ -3012,12 +3012,12 @@ async fn firststart81_a_dangling_session_symlink_stops_the_first_start() {
 
     let result = import_if_missing(&dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == DANGLING),
+        matches!(&result, Err(Error::InvalidSession(m)) if *m == DANGLING),
         "{result:?}"
     );
     let explicit = import(&telethon_files(&dir)[1], &dir).await;
     assert!(
-        matches!(&explicit, Err(Error::Invalid(m)) if *m == DANGLING),
+        matches!(&explicit, Err(Error::InvalidSession(m)) if *m == DANGLING),
         "{explicit:?}"
     );
     // No store, no staging, no lock file: nothing was created.

@@ -42,6 +42,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
+    InvalidSession(&'static str),
+    #[error("{0}")]
     SessionInUse(&'static str),
     #[error("invalid {0}")]
     Invalid(&'static str),

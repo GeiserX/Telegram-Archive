@@ -104,8 +104,7 @@ fn session_failure(
                 store.display()
             )
         }
-        ta_telegram::Error::Invalid(reason) if !reason.starts_with("Telethon session") => error.to_string(),
-        ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::Invalid(reason) => {
+        ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::InvalidSession(reason) => {
             format!("Cannot import {}: {reason}.", source.display())
         }
         _ => error.to_string(),

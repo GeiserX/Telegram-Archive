@@ -173,7 +173,7 @@ pub(crate) async fn stage_if_missing(
             Err(e @ Error::SessionInUse(_)) => return Err(e),
             // Mirror 9.x: an empty, damaged or logged-out file falls through
             // to its backups. Report the first damage if none can be used.
-            Err(e @ Error::Invalid(_)) => {
+            Err(e @ Error::InvalidSession(_)) => {
                 damaged.get_or_insert(e);
             }
             Err(Error::Unauthorized) => keyless = true,
@@ -314,7 +314,7 @@ fn resolve_live(session: &Path) -> Result<PathBuf> {
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
             {
-                return Err(Error::Invalid(DANGLING));
+                return Err(Error::InvalidSession(DANGLING));
             }
             let folder = match session.parent() {
                 Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
@@ -543,7 +543,7 @@ fn already_exists() -> Error {
 }
 
 fn invalid() -> Error {
-    Error::Invalid("Telethon session file is damaged or in another format")
+    Error::InvalidSession("The file is damaged or is not a Telethon session")
 }
 
 async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telethon, Stamps)> {
