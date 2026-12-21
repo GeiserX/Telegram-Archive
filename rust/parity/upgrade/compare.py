@@ -559,6 +559,7 @@ class Dump:
     files: dict[str, list] = field(default_factory=dict)
     checks: dict[str, object] = field(default_factory=dict)  # must agree
     notes: dict[str, object] = field(default_factory=dict)  # reported when they differ
+    baselines: dict[tuple, str] = field(default_factory=dict)  # verified clocks for the viewer comparison
 
 
 def sqlite_open(path: Path) -> sqlite3.Connection:
@@ -696,13 +697,15 @@ def undated_baselines(original: Dump) -> set[tuple]:
     return undated
 
 
-def baseline_in_window(cell, windows: tuple[Window, ...]) -> bool:
+def baseline_clock(cell, windows: tuple[Window, ...]) -> str | None:
     value = as_timestamp(cell)
     if value is None:
-        return False
+        return None
     # Only SQLite CURRENT_TIMESTAMP loses the fractional part of the start.
     truncated = cell[0] == "text" and len(cell[1]) == 19
-    return any((w.start.replace(microsecond=0) if truncated else w.start) <= value <= w.end for w in windows)
+    if any((w.start.replace(microsecond=0) if truncated else w.start) <= value <= w.end for w in windows):
+        return value.isoformat()
+    return None
 
 
 def dump(
@@ -752,7 +755,8 @@ def dump(
                 and record["count"] != ["int", "0"]
                 and reaction_key(record) in fallbacks
             ):
-                if baseline_in_window(record["observed_at"], windows):
+                if stamp := baseline_clock(record["observed_at"], windows):
+                    result.baselines[reaction_key(record)] = stamp
                     record["observed_at"] = ["migration-time", "037-baseline"]
                 else:
                     result.checks["invalid_baseline_time"] = True
@@ -1521,7 +1525,13 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
             # Viewers serve clones only. The repeat below also proves the Rust copy unchanged.
             from .answers import Viewers
 
-            viewers = Viewers(args.viewer, args.repo, args.pg_prefix, args.keep)
+            viewers = Viewers(
+                args.viewer,
+                args.repo,
+                args.pg_prefix,
+                args.keep,
+                baselines={"python": python.baselines, "rust": rust.baselines},
+            )
             if args.viewer_fixture == "none":
                 fixture = None
             elif args.viewer_fixture is not None:

@@ -686,6 +686,7 @@ class Viewers:
     prefix: str = "upgrade_cmp"
     keep: bool = False
     created: list = field(default_factory=list)
+    baselines: dict[str, dict[tuple, str]] = field(default_factory=dict)
 
     def command(self, viewer: str) -> tuple[list[str], Path | None]:
         # The reference runs as a module from the checkout root, as in rust.parity.viewer.
@@ -783,6 +784,7 @@ class Viewers:
                         sets,
                         windows,
                         python_folder_ref_missing=python_folder_ref_missing,
+                        baselines=self.baselines,
                     ):
                         finding("viewer-copies-differ", viewer=viewer, **item)
             notes.append(
@@ -810,6 +812,9 @@ class Viewers:
 
 def align_stamps(left, right, windows, key=""):
     """Never mask one side of an equal historical timestamp, or any message text."""
+    if key == "reaction_history":
+        # Only the database check knows which baselines used the clock.
+        return left, right
     if isinstance(left, dict) and isinstance(right, dict):
         for name in left.keys() & right.keys():
             left[name], right[name] = align_stamps(left[name], right[name], windows, name)
@@ -836,12 +841,38 @@ def _empty_native_folders(answer: dict | None) -> bool:
     return answer.get("status") == 200 and isinstance(body, dict) and body.get("folders") == []
 
 
+def mask_baselines(url: str, answer: dict, viewer: str, clocks: dict[tuple, str]) -> None:
+    """Match the exact per-copy API rendering of a clock verified by dump()."""
+    match = re.fullmatch(r"/api/chats/<ref:(-?\d+):(-?\d+)>/(?:messages|pinned)(?:\?.*)?", url)
+    messages = answer.get("body")
+    if not match or not isinstance(messages, list):
+        return
+    delta = 0
+    for message in messages:
+        if not isinstance(message, dict) or not isinstance(message.get("reaction_history"), list):
+            continue
+        for state in message["reaction_history"]:
+            if not isinstance(state, dict) or state.get("source") != "baseline" or not state.get("count"):
+                continue
+            key = (*match.groups(), str(message.get("id")), str(state.get("emoji")))
+            stamp = clocks.get(key)
+            if stamp and state.get("observed_at") == stamp + ("Z" if viewer == "native" else ""):
+                # Both strings are ASCII. Preserve any unrelated length discrepancy.
+                delta += len("<037-baseline>") - len(state["observed_at"])
+                state["observed_at"] = "<037-baseline>"
+    headers = answer.get("headers", {})
+    if delta and "content-length" in headers:
+        (length,) = headers["content-length"]
+        headers["content-length"] = [str(int(length) + delta)]
+
+
 def across(
     viewer: str,
     sets: dict,
     windows: dict,
     *,
     python_folder_ref_missing: bool = False,
+    baselines: dict[str, dict[tuple, str]] | None = None,
 ) -> list[dict]:
     """One viewer's answers on the Python copy against its answers on the Rust copy, refs bound."""
     found = []
@@ -850,6 +881,9 @@ def across(
         plan, answers = sets[side, viewer]
         refs, _ = bind(chats_of(answers.get(DISCOVERY)))
         normalized[side] = {unref(url, refs): normalize(answers[url], refs) for url in [LOGIN, *plan]}
+        if baselines and baselines.get(side):
+            for url, answer in normalized[side].items():
+                mask_baselines(url, answer, viewer, baselines[side])
     left, right = normalized["python"], normalized["rust"]
     only = {side: sorted(set(normalized[side]) - set(normalized[other])) for side, other in (SIDES, SIDES[::-1])}
     if only["python"] or only["rust"]:
