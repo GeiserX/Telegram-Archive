@@ -470,6 +470,12 @@ async fn settings_upsert_and_audit_filters() {
     for query in ["limit=0", "limit=501", "offset=-1", "limit=bad"] {
         call(&app, "GET", &format!("audit?{query}"), Value::Null, 422).await;
     }
+    let bad_audit = call(&app, "GET", "audit?limit=bad", Value::Null, 422).await;
+    assert_eq!(
+        bad_audit["detail"][0]["msg"],
+        "Input should be a valid integer, unable to parse string as an integer"
+    );
+    assert_eq!(bad_audit["detail"][0]["input"], "bad");
 }
 
 const END: &str = "sessions/end-all";

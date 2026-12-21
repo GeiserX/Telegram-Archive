@@ -483,6 +483,18 @@ async fn window_bounds_and_invalid_inputs() {
         .await;
         assert_eq!(body["detail"][0]["loc"][0], "query");
     }
+    let over = call(&app, "/api/changes?limit=201", Some(viewer()), &[], 422).await;
+    assert_eq!(over["detail"][0]["input"], "201");
+    assert_eq!(over["detail"][0]["ctx"], json!({"le": 200}));
+    let under = call(&app, "/api/changes?limit=0", Some(viewer()), &[], 422).await;
+    assert_eq!(under["detail"][0]["input"], "0");
+    assert_eq!(under["detail"][0]["ctx"], json!({"ge": 1}));
+    let bad_int = call(&app, "/api/changes?limit=a", Some(viewer()), &[], 422).await;
+    assert_eq!(
+        bad_int["detail"][0]["msg"],
+        "Input should be a valid integer, unable to parse string as an integer"
+    );
+    assert_eq!(bad_int["detail"][0]["input"], "a");
 }
 
 #[tokio::test]
