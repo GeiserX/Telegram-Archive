@@ -151,6 +151,36 @@ async fn totals_are_scoped_by_pair_and_distinct_blob() {
     assert_eq!(stats["total_size_mb"], 0.0);
 }
 
+// #1003: a scoped viewer sees every visible chat in Statistics, empty ones
+// included, as the chat list and the unrestricted total count them.
+#[tokio::test]
+async fn a_scoped_total_counts_visible_chats_without_messages() {
+    let db = setup().await;
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,title,last_synced_message_id) VALUES
+        (1,51,c1,private,Test User,0),(1,52,c2,private,Test User,0),
+        (1,53,c3,private,Test User,0),(1,54,c4,private,Test User,0),
+        (1,55,c5,private,Test User,0),(1,56,c6,private,Test User,0),
+        (1,57,c7,private,Test User,0),(1,58,c8,private,Test User,0);
+        INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted,text) VALUES
+        (1,51,1,2025-01-01,0,0,0,hello),(1,52,1,2025-01-01,0,0,0,hello),
+        (1,53,1,2025-01-01,0,0,0,hello),(1,54,1,2025-01-01,0,0,0,hello),
+        (1,55,1,2025-01-01,0,0,0,hello);",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = app(&db);
+    // Unrestricted: every chat row, empty ones included.
+    assert_eq!(get(&app, "/api/stats/refresh", admin()).await["chats"], 12);
+    let mut p = viewer();
+    p.scope = ChatScope::from_columns([], Some("[1]"), None, false);
+    let stats = get(&app, "/api/stats", p).await;
+    // Account 1 sees a, x and c1 to c8: 10 chats, 7 of them with a message.
+    assert_eq!(stats["chats"], 10);
+    assert_eq!(stats["messages"], 7);
+}
+
 #[tokio::test]
 async fn lowercase_utc_is_published_as_a_calendar_timezone() {
     let db = setup().await;
