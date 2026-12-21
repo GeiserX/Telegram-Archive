@@ -6321,6 +6321,13 @@
         .media-open:focus {
             outline: none;
         }
+        /* The play button over a video's still fills its frame (#967). */
+        .video-open:focus {
+            outline: none;
+        }
+        .video-open:focus-visible {
+            box-shadow: inset 0 0 0 3px rgb(var(--tg-focus)), inset 0 0 0 5px rgb(var(--tg-bubble-fill, var(--tg-bg)));
+        }
         .media-open:focus-visible::after {
             content: '';
             position: absolute;
@@ -9140,9 +9147,7 @@
                                              round video, and the text opens under the player. -->
                                         <div v-else-if="msg.media?.type === 'video'">
                                             <div class="relative group media-frame"
-                                                :class="msg.mediaLoadFailed ? '' : 'cursor-pointer'"
-                                                :style="mediaFrameStyle(msg, index)"
-                                                @click="msg.mediaLoadFailed || openMedia(msg)">
+                                                :style="mediaFrameStyle(msg, index)">
                                                 <!-- A clip that fails to load flags its row (handleMediaError)
                                                      and the shared placeholder above takes its place. -->
                                                 <template v-if="!msg.mediaLoadFailed">
@@ -9153,14 +9158,18 @@
                                                         loading="lazy" class="pointer-events-none"
                                                         @load="noteNaturalSize(msg, $event.target.naturalWidth, $event.target.naturalHeight)"
                                                         @error="failVideoStill(msg)">
-                                                    <!-- Play overlay -->
-                                                    <div class="absolute inset-0 flex items-center justify-center bg-tg-scrim/20 group-hover:bg-tg-scrim/40 transition rounded-lg">
-                                                        <div class="w-14 h-14 bg-tg-on-scrim/90 rounded-full flex items-center justify-center shadow-lg">
+                                                    <!-- Play overlay: the frame's own button, so Tab reaches it,
+                                                         Enter and Space open the lightbox, and a screen reader
+                                                         names it. The transcript button stays its sibling. -->
+                                                    <button type="button" class="video-open absolute inset-0 w-full h-full flex items-center justify-center bg-tg-scrim/20 group-hover:bg-tg-scrim/40 transition rounded-lg cursor-pointer"
+                                                        :aria-label="t('Play video') + (isBubbleDeleted(msg) ? t(', deleted in Telegram') : '')"
+                                                        @click="openMedia(msg)">
+                                                        <div class="w-14 h-14 bg-tg-on-scrim/90 rounded-full flex items-center justify-center shadow-lg" aria-hidden="true">
                                                             <svg class="w-8 h-8 text-tg-scrim/80 ml-1" fill="currentColor" viewBox="0 0 24 24">
                                                                 <path d="M8 5v14l11-7z"/>
                                                             </svg>
                                                         </div>
-                                                    </div>
+                                                    </button>
                                                 </template>
                                                 <button v-if="!msg.mediaLoadFailed && hasTranscriptButton(msg)" type="button"
                                                     class="transcript-btn transcript-btn--overlay hit-40"
@@ -21291,7 +21300,7 @@
                     await nextTick()
                     if (!jump.current()) return
                     const row = findMessageElement(messageId)
-                    const target = row?.querySelector('.media-open') || row
+                    const target = row?.querySelector('.media-open, .video-open') || row
                     if (!target) return
                     if (target === row && !row.hasAttribute('tabindex')) row.setAttribute('tabindex', '-1')
                     target.focus({ preventScroll: true })
