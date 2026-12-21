@@ -3160,5 +3160,5 @@ async fn saved_lines_follow_commits_even_if_a_snapshot_fails() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
     let lines: Vec<_> = err.lines().filter(|s| s.contains("📩")).collect();
-    assert_eq!(lines, ["📩 New message saved", "📩 Message stored from an edit"]);
+    assert_eq!(lines, ["📩 New message saved", "📩 Message stored from an edit [poll]"]);
 }
