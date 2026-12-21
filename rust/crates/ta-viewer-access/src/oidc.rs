@@ -43,6 +43,10 @@ struct Pending {
 }
 
 impl Oidc {
+    pub(crate) fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
     pub(super) fn from_vars(get: impl Fn(&str) -> String) -> Option<Self> {
         let issuer = get("OIDC_ISSUER").trim_end_matches('/').to_owned();
         let client_id = get("OIDC_CLIENT_ID");
@@ -174,9 +178,13 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     if auth.attempt(&meta.ip, false, false).is_err() {
         return Ok(failure("rate_limited"));
     }
-    let Some((url, pending)) = oidc.authorize().await else {
-        let _ = auth.attempt(&meta.ip, true, false);
-        return Ok(failure("provider_unavailable"));
+    let (url, pending) = match oidc.authorize().await {
+        Ok(result) => result,
+        Err(err) => {
+            crate::log::warn(format!("OIDC discovery failed: {err}"));
+            let _ = auth.attempt(&meta.ip, true, false);
+            return Ok(failure("provider_unavailable"));
+        }
     };
     let mut response = redirect(url.as_str());
     routes::set_cookie(
@@ -215,8 +223,12 @@ pub(super) async fn callback(
     else {
         return refuse("expired", "(oidc)").await;
     };
-    let Some(identity) = oidc.exchange(pending, code.to_string()).await else {
-        return refuse("invalid_token", "(oidc)").await;
+    let identity = match oidc.exchange(pending, code.to_string()).await {
+        Ok(identity) => identity,
+        Err(err) => {
+            crate::log::warn(format!("OIDC login failed from {}: {err}", meta.ip));
+            return refuse("invalid_token", "(oidc)").await;
+        }
     };
     let Some(login) = oidc.account(&auth.cfg, &identity, meta.viewer_only) else {
         return refuse("refused", &identity).await;
@@ -228,7 +240,10 @@ pub(super) async fn callback(
         Ok(user) => user,
         Err(Failure(403, "Account disabled")) => return refuse("disabled", &identity).await,
         Err(Failure::DENIED) => return refuse("refused", &identity).await,
-        Err(_) => return refuse("unavailable", &identity).await,
+        Err(_) => {
+            crate::log::warn("OIDC login failed while resolving the account");
+            return refuse("unavailable", &identity).await;
+        }
     };
     let mut response = redirect("/");
     routes::set_session(&mut response, &auth, &meta, &key);
