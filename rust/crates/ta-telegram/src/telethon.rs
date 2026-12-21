@@ -282,6 +282,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Closing one descriptor does not release a flock while a child still
+/// has a duplicate between fork and exec. Unlock even on early returns.
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The account's live Telethon file while the import holds its lock.
 struct Live {
     /// The configured path, kept to check before publishing that it still
@@ -294,9 +304,9 @@ struct Live {
     /// Kept open for the whole import; `None` where locking is unsupported.
     /// Declared before `_import`, so it is released first: the next v10
     /// start in the queue must find it free.
-    _lock: Option<fs::File>,
+    _lock: Option<Lock>,
     /// This start's place at the head of the [`IMPORT_LOCK_FILE`] queue.
-    _import: Option<fs::File>,
+    _import: Option<Lock>,
 }
 
 /// The real path of the live file `session`: the real file, or, while it is
@@ -336,7 +346,7 @@ async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<
     let import = wait_lock(lock_file(folder, IMPORT_LOCK_FILE)?, stop).await?;
     let file = lock_file(folder, LOCK_FILE)?;
     let lock = match file.try_lock() {
-        Ok(()) => Some(file),
+        Ok(()) => Some(Lock(file)),
         Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
             ta_say::err!(
@@ -375,11 +385,11 @@ fn lock_file(folder: &Path, name: &str) -> Result<fs::File> {
 /// Lock `file`, waiting while another process holds it, until `stop`. `None`
 /// where the file system cannot lock files: [`session_lock`] says so once
 /// for `LOCK_FILE`.
-async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Option<fs::File>> {
+async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Option<Lock>> {
     let mut stop = std::pin::pin!(stop);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(Some(Lock(file))),
             Err(fs::TryLockError::WouldBlock) => {
                 tokio::select! {
                     biased;
