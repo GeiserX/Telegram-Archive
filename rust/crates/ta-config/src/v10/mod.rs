@@ -38,6 +38,8 @@ pub struct Report {
     pub rollback: Vec<String>,
     /// Settings whose value came from a NAME_FILE input, after renames.
     pub(crate) from_file: std::collections::BTreeSet<String>,
+    /// True when loaded inside a container image (TA_CONTAINER / TA_CONTAINER_MIGRATE).
+    pub(crate) container: bool,
 }
 
 pub struct Loaded {
@@ -78,6 +80,7 @@ impl Loaded {
             errors: vec![],
             rollback: vec![],
             from_file: Default::default(),
+            container: self.report.container,
         };
         // Transport settings from the settings file are not part of the
         // report. Name them so the operator copies them; never print them.
@@ -239,6 +242,7 @@ impl Loaded {
             errors: vec![],
             rollback: vec![],
             from_file: Default::default(),
+            container,
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         // Private launcher controls come only from the process, never dotenv.
@@ -355,6 +359,7 @@ impl Loaded {
             errors: vec![],
             rollback: vec![],
             from_file: Default::default(),
+            container,
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         if let Some(error) = report.errors.into_iter().next() {
@@ -403,11 +408,18 @@ impl Loaded {
                         .extend(warnings.into_iter().map(str::to_owned));
                 }
                 Err(e) if file.is_none() && e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => report.errors.push(format!(
-                    "Cannot read settings from {} ({})",
-                    path.display(),
-                    e.kind()
-                )),
+                Err(e) => {
+                    let reason = match e.kind() {
+                        std::io::ErrorKind::NotFound => "file does not exist".to_owned(),
+                        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+                        std::io::ErrorKind::IsADirectory => "is a directory".to_owned(),
+                        kind => kind.to_string(),
+                    };
+                    report.errors.push(format!(
+                        "Cannot read settings from {}: {reason}",
+                        path.display(),
+                    ));
+                }
             }
         }
         let source = if file.is_some() {

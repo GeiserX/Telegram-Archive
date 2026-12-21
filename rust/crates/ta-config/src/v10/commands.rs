@@ -251,9 +251,14 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
         };
         let strict = if strict { " --strict" } else { "" };
         let for9 = if for9 { " --for 9" } else { "" };
+        let tail = if report.container {
+            ", then `docker compose up -d`."
+        } else {
+            "."
+        };
         let _ = writeln!(
             out,
-            "Fix each setting above where it is set, run `archive-tg {viewer}config check{strict}{for9}` again with the same `--env-file PATH` if you gave one, then `docker compose up -d`."
+            "Fix each setting above where it is set, run `archive-tg {viewer}config check{strict}{for9}` again with the same `--env-file PATH` if you gave one{tail}"
         );
     }
     Output {
@@ -916,6 +921,7 @@ mod tests {
             errors: Vec::new(),
             rollback: Vec::new(),
             from_file: Default::default(),
+            container: false,
         }
     }
 
