@@ -918,6 +918,38 @@ fn a_held_session_names_the_other_process_and_points_at_schedule() {
     assert!(!err.contains("another Telegram Archive process"), "{err}");
 }
 
+// A first start must preserve a Telethon file that has a pending rollback
+// journal and tell the operator why it refused the import.
+#[cfg(unix)]
+#[tokio::test]
+async fn first_backup_refuses_a_hot_telethon_journal_without_publishing_a_store() {
+    let f = Fixture::new();
+    f.migrate();
+    let session = f.0.path().join("session/telegram_backup.session");
+    telethon_file(&session).await;
+    let journal = f.0.path().join("session/telegram_backup.session-journal");
+    fs::write(&journal, b"pending rollback").unwrap();
+    let session_before = fs::read(&session).unwrap();
+    let journal_before = fs::read(&journal).unwrap();
+
+    let (_, err) = invoke(
+        f.command()
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .arg("backup"),
+        1,
+    );
+
+    assert!(
+        err.contains("a non-empty -journal file is present"),
+        "{err}"
+    );
+    assert!(!f.0.path().join("session/telegram_backup").exists());
+    assert_eq!(fs::read(&session).unwrap(), session_before);
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+}
+
 /// A version 7 Telethon session with an authorization key, as 9.x leaves it.
 #[cfg(unix)]
 async fn telethon_file(path: &Path) {
