@@ -53,7 +53,8 @@ SEED_INSIDE = "/opt/ta-upgrade/seed.py"
 SAMPLE = b"sample archive\n"
 SAMPLE_PATH = "7/orchard.txt"
 EXPECTED_ROWS = {"chats": 2, "messages": 3, "media": 1, "reactions": 1, "sync_status": 2}
-RECORDED_TABLES = ("users", *EXPECTED_ROWS)
+OPTIONAL_ROWS = {"chat_folders": 1, "chat_folder_members": 1}
+RECORDED_TABLES = ("users", *EXPECTED_ROWS, *OPTIONAL_ROWS)
 CLIP = 600
 STATUS_CODE = {"pass": 0, "fail": 1, "error": 2}
 # The release whose published image must refuse a v10 archive or leave it unchanged.
@@ -534,6 +535,9 @@ def check_seed(facts: dict, orm: bool, backend: str) -> list[str]:
     problems = []
     for table, count in EXPECTED_ROWS.items():
         if facts["rows"].get(table) != count:
+            problems.append(f"{backend}: {table} has {facts['rows'].get(table)} rows, expected {count}")
+    for table, count in OPTIONAL_ROWS.items():
+        if table in facts["tables"] and facts["rows"].get(table) != count:
             problems.append(f"{backend}: {table} has {facts['rows'].get(table)} rows, expected {count}")
     if orm and facts["alembic_version"] is not None:
         problems.append(f"{backend}: create_all seed has alembic_version {facts['alembic_version']}")

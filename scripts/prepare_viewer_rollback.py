@@ -43,7 +43,7 @@ from urllib.parse import quote, quote_plus, urlsplit
 EXPECTED_REVISION = "044"
 COMMAND = "--revoke-all"
 CLEAN_STOP_KEY = "viewer_clean_stop"
-USAGE = f"usage: python - {COMMAND} < scripts/prepare_viewer_rollback.py"
+USAGE = f"usage: python scripts/prepare_viewer_rollback.py {COMMAND}"
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -105,9 +105,22 @@ _FALSE = frozenset({"false", "0", "no", "off"})
 _UNSUPPORTED = "this SQLite database setting is not supported here"
 
 
-def _file_uri(path: str) -> str:
+def _file_uri(path: str, *, path_module=None, windows: bool | None = None) -> str:
     """A SQLite URI for ``path`` as written: SQLite, not this script, resolves it."""
-    if os.path.isabs(path):
+    if path_module is None:
+        path_module = os.path
+    if windows is None:
+        windows = os.name == "nt"
+    if windows and path_module.isabs(path):
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        path = path.replace("\\", "/")
+        if not path.startswith("/"):
+            path = "/" + path
+        return "file://" + quote(path, safe="/:")
+    if path_module.isabs(path):
         return "file://" + quote(path)
     return "file:" + quote(path)
 
@@ -160,20 +173,33 @@ def _identity(path: str) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+_HOT_ROLLBACK_MESSAGE = "a hot rollback journal is present: with the backup and viewer stopped, run one query on the database read-write with sqlite3 (for example `PRAGMA quick_check;`), then run this script again"
+
+
+def _sqlite_open_error_message(error) -> str:
+    """Classify SQLite's read-only hot-journal error without exposing driver details."""
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return _HOT_ROLLBACK_MESSAGE if code == 776 else "the SQLite database file does not exist"
+    if "attempt to write a readonly database" in str(error).lower():
+        return _HOT_ROLLBACK_MESSAGE
+    return "the SQLite database file does not exist"
+
+
 def _open_viewer_file(viewer_uri: str) -> tuple[str, tuple[int, int]]:
     """Ask SQLite which file the viewer's URL opens, read-only, so nothing is created."""
     import sqlite3
 
     try:
         conn = sqlite3.connect(f"{viewer_uri}?mode=ro", uri=True)
-    except sqlite3.Error:
-        raise RollbackCheckFailed("the SQLite database file does not exist") from None
+    except sqlite3.Error as error:
+        raise RollbackCheckFailed(_sqlite_open_error_message(error)) from None
     try:
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
         path = _main_file(conn)
         return path, _identity(path)
-    except sqlite3.Error:
-        raise RollbackCheckFailed("the SQLite database file does not exist") from None
+    except sqlite3.Error as error:
+        raise RollbackCheckFailed(_sqlite_open_error_message(error)) from None
     finally:
         conn.close()
 

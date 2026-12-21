@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 from contextlib import ExitStack, closing, contextmanager
@@ -223,6 +224,31 @@ def opaque_ref(value, accounts: set[int]) -> bool:
 # folder names its account so two accounts' folder 2 stay apart, first as account_id
 # (F047), then as an opaque ref (#882). Add a key here when the folder shape changes.
 V10_ADDED = {"/api/folders": ("folders", {"account_id": listed_account, "ref": opaque_ref})}
+
+
+def _empty_folders(answer: dict | None) -> dict | None:
+    """Return a folder response with the v10 viewer's pre-migrate empty list."""
+    if not isinstance(answer, dict):
+        return answer
+    body = answer.get("body")
+    if answer.get("status") != 200 or not isinstance(body, dict) or not isinstance(body.get("folders"), list):
+        return answer
+    updated = copy.deepcopy(body)
+    updated["folders"] = []
+    result = {**answer, "body": updated}
+    headers = answer.get("headers", {})
+    if "content-length" in headers:
+        (length,) = headers["content-length"]
+        result["headers"] = {**headers, "content-length": [str(int(length) + json_size(updated) - json_size(body))]}
+    return result
+
+
+def expect_unmigrated_folders(expected: dict, native: dict) -> dict:
+    """Accept only the empty native folder list on a Python-migrated archive."""
+    body = native.get("body")
+    if native.get("status") != 200 or not isinstance(body, dict) or body.get("folders") != []:
+        return expected
+    return _empty_folders(expected)
 
 
 def account_ids(answers: dict) -> set[int]:
@@ -548,6 +574,21 @@ def pg_rows(cluster, dbname: str) -> dict:
     return {"tables": tables, "sequences": sequences}
 
 
+def folder_ref_missing(target) -> bool:
+    """Whether the current archive schema has chat folders without their v10 ref column."""
+    if target.backend == "sqlite":
+        with closing(sqlite3.connect(target.sqlite_file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            columns = db.execute("PRAGMA table_info(chat_folders)").fetchall()
+        return bool(columns) and not any(row[1] == "ref" for row in columns)
+    with pg_connect(target.cluster, target.dbname) as db, db.cursor() as cursor:
+        cursor.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'chat_folders'"
+        )
+        columns = {row[0] for row in cursor.fetchall()}
+    return bool(columns) and "ref" not in columns
+
+
 def fingerprint(target) -> dict:
     """What must not change while viewers run: the copy's whole backup tree, and its PostgreSQL rows."""
     found = {"files": tree(target.backups)}
@@ -668,6 +709,7 @@ class Viewers:
     def check(self, stage: str, copies: dict, windows: dict, work: Path, fixture_name: str | None):
         """(findings, notes) for one stage. ``windows[side]`` hold objects with ``contains(datetime)``."""
         fixture = FIXTURES.get(fixture_name) if fixture_name else None
+        python_folder_ref_missing = folder_ref_missing(copies["python"])
         findings, notes = [], []
 
         def finding(kind, **detail):
@@ -716,12 +758,32 @@ class Viewers:
                         expected = left[url] if url == LOGIN else expected_response("GET", url, left[url])
                         if url != LOGIN:
                             expected = expect_v10_added(url, expected, right[url], accounts)
+                            if python_folder_ref_missing and side == "python" and url == "/api/folders":
+                                expected = expect_unmigrated_folders(expected, right[url])
                         detail = first_diff(expected, right[url])
                         if detail is not None:
                             finding("viewer-differs", side=side, url=unref(url, refs), detail=clip(detail))
+            if python_folder_ref_missing and _empty_native_folders(
+                sets.get(("python", "native"), (None, {}))[1].get("/api/folders")
+            ):
+                notes.append(
+                    {
+                        "kind": "note",
+                        "note": "unmigrated-folders",
+                        "stage": stage,
+                        "side": "python",
+                        "viewer": "native",
+                        "url": "/api/folders",
+                    }
+                )
             for viewer in VIEWERS:
                 if all((side, viewer) in sets for side in SIDES):
-                    for item in across(viewer, sets, windows):
+                    for item in across(
+                        viewer,
+                        sets,
+                        windows,
+                        python_folder_ref_missing=python_folder_ref_missing,
+                    ):
                         finding("viewer-copies-differ", viewer=viewer, **item)
             notes.append(
                 {
@@ -766,7 +828,21 @@ def align_stamps(left, right, windows, key=""):
     return left, right
 
 
-def across(viewer: str, sets: dict, windows: dict) -> list[dict]:
+def _empty_native_folders(answer: dict | None) -> bool:
+    """The exact native response that #906 produces before backup migration."""
+    if not isinstance(answer, dict):
+        return False
+    body = answer.get("body")
+    return answer.get("status") == 200 and isinstance(body, dict) and body.get("folders") == []
+
+
+def across(
+    viewer: str,
+    sets: dict,
+    windows: dict,
+    *,
+    python_folder_ref_missing: bool = False,
+) -> list[dict]:
     """One viewer's answers on the Python copy against its answers on the Rust copy, refs bound."""
     found = []
     normalized = {}
@@ -779,6 +855,13 @@ def across(viewer: str, sets: dict, windows: dict) -> list[dict]:
     if only["python"] or only["rust"]:
         found.append({"url": None, "detail": "different questions", **{f"only_{s}": u[:5] for s, u in only.items()}})
     for url in left:
+        if (
+            python_folder_ref_missing
+            and viewer == "native"
+            and url == "/api/folders"
+            and _empty_native_folders(sets["python", "native"][1].get("/api/folders"))
+        ):
+            continue
         if url in right:
             detail = first_diff(*align_stamps(left[url], right[url], windows))
             if detail is not None:

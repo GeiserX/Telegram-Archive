@@ -440,3 +440,93 @@ async def test_viewer_accepts_its_own_rows(archive, real_adapter):
     async with real_adapter.db_manager.engine.begin() as conn:
         await conn.execute(text("DELETE FROM viewer_sessions WHERE token = :t"), {"t": V10_ROW})
     web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (r"C:\x\y.db", "file:///C:/x/y.db"),
+        (r"C:/x/y.db", "file:///C:/x/y.db"),
+        (r"\\server\share\x.db", "file:////server/share/x.db"),
+        (r"\\?\C:\x.db", "file:///C:/x.db"),
+        (r"\\?\UNC\server\share\x.db", "file:////server/share/x.db"),
+        (r"c:\x\y.db", "file:///c:/x/y.db"),
+        (r"C:\a b\#?%\ñ.db", "file:///C:/a%20b/%23%3F%25/%C3%B1.db"),
+    ],
+)
+def test_file_uri_normalizes_native_windows_paths(path, expected):
+    import ntpath
+
+    assert rollback._file_uri(path, path_module=ntpath, windows=True) == expected
+
+
+async def test_missing_file_reports_the_generic_message(tmp_path, capsys):
+    status = await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{tmp_path / 'missing.db'}"})
+    assert status == 1
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_sqlite_error_code_eight_is_not_a_hot_journal():
+    from types import SimpleNamespace
+
+    error = SimpleNamespace(sqlite_errorcode=8)
+    assert "hot rollback journal" not in rollback._sqlite_open_error_message(error)
+
+
+def test_file_uri_opens_a_real_temp_sqlite_file(tmp_path):
+    import sqlite3
+
+    target = tmp_path / "archive with spaces.db"
+    conn = sqlite3.connect(target)
+    conn.execute("CREATE TABLE marker (value TEXT)")
+    conn.commit()
+    conn.close()
+
+    uri = rollback._file_uri(str(target))
+    conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+    try:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'marker'").fetchone() == ("marker",)
+    finally:
+        conn.close()
+
+
+def _make_hot_journal(tmp_path):
+    import os
+    import sqlite3
+
+    database = tmp_path / "hot.db"
+    conn = sqlite3.connect(database)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.execute("CREATE TABLE items (value TEXT)")
+    conn.executemany("INSERT INTO items VALUES (?)", [("a" * 500,) for _ in range(5000)])
+    conn.commit()
+    conn.close()
+
+    pid = os.fork()
+    if pid == 0:
+        conn = sqlite3.connect(database, isolation_level=None)
+        conn.execute("PRAGMA cache_size=5")
+        conn.execute("BEGIN")
+        conn.execute("UPDATE items SET value = 'b' || value")
+        os._exit(0)
+    os.waitpid(pid, 0)
+    journal = Path(f"{database}-journal")
+    assert journal.exists()
+    return database, journal
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="hot-journal test requires os.fork")
+async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, capsys):
+    database, journal = _make_hot_journal(tmp_path)
+    database_before = database.read_bytes()
+    journal_before = journal.read_bytes()
+
+    status = await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{database}"})
+
+    assert status == 1
+    assert (
+        "a hot rollback journal is present: with the backup and viewer stopped, run one query on the database read-write with sqlite3 (for example `PRAGMA quick_check;`), then run this script again"
+        in capsys.readouterr().err
+    )
+    assert database.read_bytes() == database_before
+    assert journal.read_bytes() == journal_before

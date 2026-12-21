@@ -100,6 +100,14 @@ async def populate():
                     await session.execute(table.insert().values(message_id=1, chat_id=-42, **reactions[0]))
                     await session.commit()
         await db.update_sync_status(-42, 1, 1, **scope)
+        if hasattr(db, "upsert_chat_folder") and hasattr(db, "sync_folder_members"):
+            folder_scope = (
+                {"account_id": 1} if "account_id" in inspect.signature(db.upsert_chat_folder).parameters else {}
+            )
+            await db.upsert_chat_folder(
+                {"id": 2, "title": "Sample folder", "emoticon": "📁", "sort_order": 1}, **folder_scope
+            )
+            await db.sync_folder_members(2, [7], **folder_scope)
     finally:
         await package.close_adapter()
 
