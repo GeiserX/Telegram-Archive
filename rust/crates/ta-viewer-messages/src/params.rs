@@ -22,7 +22,7 @@ impl Params {
         if self.errors.is_empty() {
             Ok(())
         } else {
-            Err(Error(
+            Err(Error::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Value::Array(std::mem::take(&mut self.errors)),
             ))

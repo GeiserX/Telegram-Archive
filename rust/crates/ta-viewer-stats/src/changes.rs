@@ -16,7 +16,7 @@ use std::{cmp::Reverse, collections::HashMap};
 use ta_db::Database;
 use ta_scope::Principal;
 
-const NOT_FOUND: Error = Error(StatusCode::NOT_FOUND, "Chat not found");
+const NOT_FOUND: Error = Error::new(StatusCode::NOT_FOUND, "Chat not found");
 
 struct Filter {
     grants: Grants,
@@ -111,7 +111,7 @@ pub(crate) async fn read(
         params
             .get(name)
             .filter(|v| !v.is_empty())
-            .map(|s| parse_date(s).ok_or(Error(StatusCode::BAD_REQUEST, detail)))
+            .map(|s| parse_date(s).ok_or(Error::new(StatusCode::BAD_REQUEST, detail)))
             .transpose()
     };
     let since = date("since", "Invalid since date. Use ISO 8601.")?;

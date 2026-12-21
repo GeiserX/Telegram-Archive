@@ -233,3 +233,30 @@ mod sqlite_codes {
         }
     }
 }
+
+/// Redacted error cause attached to HTTP 5xx responses for server-side logging.
+/// Never carries file paths, chat ids, message text, or query parameters.
+#[derive(Clone, Debug)]
+pub struct ErrorCause(pub String);
+
+/// Describe a SQLx error by its error class and SQLSTATE code only,
+/// without exposing SQL text, parameters, chat ids, or file paths.
+pub fn describe_sqlx_error(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Database(db) => match db.code() {
+            Some(code) => format!("DatabaseError (code {code})"),
+            None => "DatabaseError".to_owned(),
+        },
+        sqlx::Error::Io(io) => format!("IoError ({:?})", io.kind()),
+        sqlx::Error::Tls(_) => "TlsError".to_owned(),
+        sqlx::Error::PoolTimedOut => "PoolTimedOut".to_owned(),
+        sqlx::Error::PoolClosed => "PoolClosed".to_owned(),
+        sqlx::Error::RowNotFound => "RowNotFound".to_owned(),
+        sqlx::Error::ColumnNotFound(_) => "ColumnNotFound".to_owned(),
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "DecodeError".to_owned(),
+        sqlx::Error::Protocol(_) => "ProtocolError".to_owned(),
+        sqlx::Error::WorkerCrashed => "WorkerCrashed".to_owned(),
+        sqlx::Error::Configuration(_) => "ConfigurationError".to_owned(),
+        _ => "SqlxError".to_owned(),
+    }
+}

@@ -107,7 +107,7 @@ async fn serve(
         Ok::<_, io::Error>(response)
     }
     .await;
-    result.unwrap_or_else(|_| ViewerError::Internal.into_response())
+    result.unwrap_or_else(|err| ViewerError::internal(format!("IoError ({:?})", err.kind())).into_response())
 }
 
 fn content_type(path: &FsPath) -> String {

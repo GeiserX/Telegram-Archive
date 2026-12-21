@@ -75,10 +75,16 @@ impl IntoResponse for Error {
                     json!("Database temporarily unavailable"),
                 )
             }
-            Self::Database(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!("Internal server error"),
-            ),
+            Self::Database(ref err) => {
+                let mut resp = (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"detail": "Internal server error"})),
+                )
+                    .into_response();
+                resp.extensions_mut()
+                    .insert(ta_db::ErrorCause(ta_db::describe_sqlx_error(err)));
+                return resp;
+            }
         };
         (status, Json(json!({"detail":detail}))).into_response()
     }

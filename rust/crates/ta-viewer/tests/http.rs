@@ -1032,7 +1032,7 @@ async fn http_500_logs_matched_route_template_and_redacted_cause() {
 
     let index_line = lines
         .iter()
-        .find(|l| l.contains("on /"))
+        .find(|l| l.contains("on /:"))
         .unwrap_or_else(|| panic!("expected index route in logs, got: {lines:?}"));
     assert!(
         index_line.contains("IoError"),

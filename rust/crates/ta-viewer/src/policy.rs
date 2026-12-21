@@ -174,7 +174,15 @@ pub(super) async fn apply(State(cors): State<Cors>, mut request: Request, next: 
         let path = pattern
             .as_ref()
             .map_or("unrouted request", MatchedPath::as_str);
-        emit_log(&format!("Viewer HTTP {} on {path}", response.status()));
+        if let Some(cause) = response.extensions().get::<ta_db::ErrorCause>() {
+            emit_log(&format!(
+                "Viewer HTTP {} on {path}: {}",
+                response.status(),
+                cause.0
+            ));
+        } else {
+            emit_log(&format!("Viewer HTTP {} on {path}", response.status()));
+        }
     }
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

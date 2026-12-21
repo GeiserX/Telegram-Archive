@@ -127,7 +127,7 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
     // receive CORS and security headers.
     ta_viewer_shape::wrap(application)
         .layer(CatchPanicLayer::custom(|_| {
-            ViewerError::Internal.into_response()
+            ViewerError::internal("panic").into_response()
         }))
         .layer(middleware::from_fn_with_state(cors, policy::apply))
 }
@@ -152,7 +152,7 @@ async fn redirect(uri: Uri) -> Response {
 async fn index(State(config): State<Shared>) -> Result<Response, ViewerError> {
     let template = tokio::fs::read_to_string(config.web_dir.join("templates/index.html"))
         .await
-        .map_err(|_| ViewerError::Internal)?;
+        .map_err(|err| ViewerError::internal(format!("IoError ({:?})", err.kind())))?;
     let theme = config.theme.trim().to_lowercase();
     let theme = if (3..=16).contains(&theme.len()) && theme.bytes().all(|b| b.is_ascii_lowercase())
     {
@@ -224,13 +224,26 @@ async fn get_head_only() -> Response {
 #[derive(Debug)]
 pub enum ViewerError {
     Internal,
+    InternalWithCause(String),
     DatabaseUnavailable,
+}
+
+impl ViewerError {
+    /// Construct an internal server error with a redacted cause for server logs.
+    pub fn internal(cause: impl Into<String>) -> Self {
+        Self::InternalWithCause(cause.into())
+    }
 }
 
 impl IntoResponse for ViewerError {
     fn into_response(self) -> Response {
         match self {
             Self::Internal => detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"),
+            Self::InternalWithCause(cause) => {
+                let mut resp = detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+                resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+                resp
+            }
             Self::DatabaseUnavailable => detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Database temporarily unavailable",
