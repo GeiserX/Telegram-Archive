@@ -3032,7 +3032,7 @@ async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
 async fn private_message_without_an_entity_uses_the_known_sender() {
     let cfg = config(&[]);
     let (mut listener, pool) = setup(&cfg).await;
-    sqlx::query("INSERT INTO users(id,first_name) VALUES(123456789,'Testa')")
+    sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(123456789,'Testa',0)")
         .execute(&pool).await.unwrap();
     let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
     listener.apply(&mut Offline, &update).await.unwrap();
