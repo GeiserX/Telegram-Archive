@@ -14716,6 +14716,11 @@
                                             }
                                         } else if (tokenRes.status === 403) {
                                             loginError.value = t('Share login is unavailable in this setup')
+                                        } else if (tokenRes.status === 401) {
+                                            // The link reached a server that no longer takes it.
+                                            loginError.value = t('This link has expired or was revoked.')
+                                        } else if (tokenRes.status === 429) {
+                                            loginError.value = t('Too many attempts. Try again later.')
                                         }
                                     } catch (e) { console.error('Token auto-login failed:', e) }
                                     // Remove token from URL to prevent leaking in browser history

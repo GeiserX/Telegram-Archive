@@ -817,5 +817,6 @@
   "Hide messages with pending media": "إخفاء الرسائل ذات الوسائط التي لم تُنزَّل بعد",
   "Hide service messages": "إخفاء رسائل الخدمة",
   "On": "مفعّل",
-  "Some messages are hidden by your viewer settings.": "بعض الرسائل مخفية بسبب إعدادات العارض لديك."
+  "Some messages are hidden by your viewer settings.": "بعض الرسائل مخفية بسبب إعدادات العارض لديك.",
+  "This link has expired or was revoked.": "انتهت صلاحية هذا الرابط أو أُلغي."
 }

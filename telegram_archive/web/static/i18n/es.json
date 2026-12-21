@@ -817,5 +817,6 @@
   "Hide messages with pending media": "Ocultar mensajes con multimedia pendiente",
   "Hide service messages": "Ocultar mensajes de servicio",
   "On": "Activado",
-  "Some messages are hidden by your viewer settings.": "Algunos mensajes están ocultos por la configuración del visor."
+  "Some messages are hidden by your viewer settings.": "Algunos mensajes están ocultos por la configuración del visor.",
+  "This link has expired or was revoked.": "Este enlace ha caducado o se ha revocado."
 }
