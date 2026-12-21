@@ -180,12 +180,12 @@ impl Report {
                     Some("3600")
                 }
                 "BACKOFF_MIN_SECONDS"
-                    if !clean.is_empty() && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
+                    if !clean.is_empty() && crate::parse_backoff_seconds(clean).is_none() =>
                 {
                     Some("2.0")
                 }
                 "BACKOFF_MAX_SECONDS"
-                    if !clean.is_empty() && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
+                    if !clean.is_empty() && crate::parse_backoff_seconds(clean).is_none() =>
                 {
                     Some("300.0")
                 }

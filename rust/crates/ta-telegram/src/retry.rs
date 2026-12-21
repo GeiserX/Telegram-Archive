@@ -85,13 +85,7 @@ impl Retry {
             value.max(0) as u64
         };
         let seconds = |key, fallback: Duration| match get(key) {
-            Some(raw) if !raw.trim().is_empty() => match raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .and_then(|v| Duration::try_from_secs_f64(v.max(0.0)).ok())
-            {
+            Some(raw) if !raw.trim().is_empty() => match ta_config::parse_backoff_seconds(&raw) {
                 Some(parsed) => parsed,
                 None => {
                     ta_say::err!(
