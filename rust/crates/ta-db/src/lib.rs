@@ -114,7 +114,7 @@ pub enum Error {
     Sql,
     /// SQLite 5, after waiting DATABASE_TIMEOUT.
     #[error(
-        "the archive database is busy: another program held its lock longer than DATABASE_TIMEOUT; stop that program or raise DATABASE_TIMEOUT"
+        "the archive database is busy: another program held its lock longer than DATABASE_TIMEOUT; stop that program or raise DATABASE_TIMEOUT. If a network share cannot provide SQLite locks, move the archive to a local disk or use PostgreSQL."
     )]
     Busy,
     /// SQLite 6: two statements of this program met on one table.

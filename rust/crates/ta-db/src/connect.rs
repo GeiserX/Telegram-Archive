@@ -477,7 +477,7 @@ pub(crate) fn target(url: &str) -> Result<Target<'_>> {
 
 pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     let db = match target(url)? {
-        Target::Sqlite(target, options) => sqlite(target, *options, timeout).await,
+        Target::Sqlite(target, options) => sqlite(target, *options, timeout, ACQUIRE).await,
         Target::Postgres(opts) => postgres(opts.disable_statement_logging(), ACQUIRE).await,
     }?;
     match &db {
@@ -511,7 +511,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     Ok(db)
 }
 
-async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Result<Database> {
+async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64, acquire: Duration) -> Result<Database> {
     let (_, params) = target.split_once('?').unwrap_or((target, ""));
     let mut options = options
         .disable_statement_logging()
@@ -547,7 +547,11 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Re
     if !memory && create && is_empty(options.get_filename()) {
         options = options.journal_mode(SqliteJournalMode::Wal);
     }
-    let mut pool = SqlitePoolOptions::new().after_connect(|conn, _| {
+    // WAL initialization can wait for SQLite's full busy timeout. Let
+    // SQLite report its error before SQLx replaces it with PoolTimedOut.
+    // Allow a little extra time to start the worker and return the result.
+    let acquire = acquire.max(busy_timeout(timeout) + Duration::from_secs(1));
+    let mut pool = SqlitePoolOptions::new().acquire_timeout(acquire).after_connect(|conn, _| {
         Box::pin(async move {
             let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
                 .fetch_one(&mut *conn)
@@ -939,7 +943,9 @@ mod tests {
             .filename(&path).create_if_missing(true).connect().await.unwrap();
         sqlx::query("BEGIN EXCLUSIVE").execute(&mut holder).await.unwrap();
         let url = crate::sqlite_url(&path).unwrap();
-        let error = with_timeout(&url, 31.0).await.unwrap_err().to_string();
+        // Scale down the production 30s pool and 60s busy deadlines.
+        let Target::Sqlite(name, options) = target(&url).unwrap() else { unreachable!() };
+        let error = sqlite(name, *options, 0.1, Duration::from_millis(50)).await.unwrap_err().to_string();
         holder.close().await.unwrap();
         assert!(error.contains(&Error::Busy.to_string()), "{error}");
     }
