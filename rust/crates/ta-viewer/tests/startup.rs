@@ -12,10 +12,22 @@ struct Viewer {
     log: Lines<BufReader<ChildStderr>>,
 }
 
+fn viewer_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"));
+    command.env_clear();
+    // Keep the test isolated from archive settings, but let Windows initialize
+    // Winsock and find its system and temporary directories.
+    for key in ["SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
 impl Viewer {
     fn start(root: &Path, url: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
-            .env_clear()
+        let mut child = viewer_command()
             .env("PYTHON_DOTENV_DISABLED", "1")
             .env("VIEWER_PORT", "0")
             .env("BACKUP_PATH", root)
