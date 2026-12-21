@@ -237,7 +237,7 @@ fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
     let root = dir.path();
     fs::write(
         root.join(".env"),
-        "DATABASE_PATH=${BACKUP_PATH}/custom.db\n",
+        "DATABASE_PATH=${BACKUP_PATH}/custom.db\nTELEGRAM_API_ID=123456\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+10000000000\n",
     )
     .unwrap();
     let run = |args: &[&str], backup: Option<&std::path::Path>| {
