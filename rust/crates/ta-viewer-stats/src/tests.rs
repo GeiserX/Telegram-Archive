@@ -534,7 +534,9 @@ async fn legacy_missing_and_malformed_maps_do_not_expose_archive_totals() {
             .await
             .unwrap();
         let stats = get(&app, "/api/stats", p.clone()).await;
-        assert_eq!(stats["chats"], 0);
+        // Its own visible chat, as the chat list shows it (#1003), never the
+        // archive-wide 8 in the blob.
+        assert_eq!(stats["chats"], 1);
         assert_eq!(stats["messages"], 0);
         assert!(stats.get("media_files").is_none() && stats.get("total_size_mb").is_none());
         let global = get(&app, "/api/stats", viewer()).await;
