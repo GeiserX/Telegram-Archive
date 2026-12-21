@@ -42,6 +42,7 @@ INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observe
  (2,-7,1,'poll','{"votes":4}','2025-02-10 00:00:00'),
  (2,-8,1,'poll','{"hidden":true}','2025-03-10 00:00:00');
 INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,observed_at) VALUES
+ (2,-7,1,'👍',4,'2025-02-01 12:00:00.000001'),
  (2,-7,1,'👍',3,'2025-02-01 12:00:00'),
  (1,-7,2,'hidden',3,'2025-02-10 00:00:00');
 INSERT INTO reactions(account_id,chat_id,message_id,emoji,user_id,count,removed_at) VALUES
@@ -248,7 +249,10 @@ async fn exercise(db: Database) {
     assert_eq!(transcripts[1]["text"], "older");
     assert_eq!(transcripts[1]["message_id"], 1);
     assert_eq!(rows[0]["snapshots"][0]["payload"], json!({"votes":4}));
-    assert_eq!(rows[0]["reaction_history"][0]["count"], 3);
+    let history = &rows[0]["reaction_history"];
+    assert_eq!(history[0]["count"], 3);
+    assert_eq!(history[0]["observed_at"], "2025-02-01T12:00:00");
+    assert_eq!(history[1]["observed_at"], "2025-02-01T12:00:00.000001");
     let delta = json_body(request(&router, "mine/export?changed_since=2025-02-10").await).await;
     assert_eq!(delta["filters"]["changed_since"], "2025-02-10T00:00:00");
     assert_eq!(delta["messages"], json!([rows[0]]));

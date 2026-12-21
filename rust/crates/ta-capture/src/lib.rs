@@ -60,14 +60,17 @@ impl From<ta_telegram::Error> for CaptureError {
     }
 }
 
-/// Counts reflect this sweep, including already-known rows encountered on replay.
+/// Counts for this sweep across all capture passes.
 #[derive(Default, Debug)]
 pub struct Report {
     pub account_id: i32,
     pub dialogs: usize,
     /// Marked peers whose final history page was accessible in this sweep.
     pub completed: Vec<i64>,
+    /// New rows committed by the history writer.
     pub messages: usize,
+    /// Rows processed, including already-known rows encountered on replay.
+    pub messages_read: usize,
     pub downloads: usize,
     pub topics: usize,
     pub unresolved: usize,
@@ -656,7 +659,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 h.maps.extend(location);
                 h.current = mapped.file.map(|f| (mapped.message.id, f));
                 h.metadata = Some(fields);
-                self.report.messages += 1;
+                self.report.messages_read += 1;
                 return Ok(Some(mapped.message));
             }
             if h.after.is_none() {
@@ -664,6 +667,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             }
             self.read_page().await?;
         }
+    }
+
+    fn messages_inserted(&mut self, count: usize) {
+        self.report.messages += count;
     }
 
     fn history_observed_at(&self) -> chrono::NaiveDateTime {

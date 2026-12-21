@@ -4494,6 +4494,7 @@ dependencies = [
  "ta-media-db",
  "ta-messages",
  "ta-notify",
+ "ta-say",
  "ta-telegram",
  "ta-thumbnails",
  "tempfile",

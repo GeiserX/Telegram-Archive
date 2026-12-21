@@ -18,7 +18,7 @@ use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use ta_backup::{Archive, Client, Update, User};
-use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids};
+use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids, LogLevel};
 use ta_db::Database;
 use ta_notify::{event_webhook::Event as Hook, realtime::NotificationType};
 use ta_telegram::{Event, PeerId, UpdateAndPeers, classify, tl::enums as tl};
@@ -315,6 +315,28 @@ impl<'a> Listener<'a> {
         Ok(removed)
     }
 
+    fn log_save(&self, msg: Message<'_>, file: Option<&media::Attachment>, edit: bool) {
+        if !matches!(
+            self.config.base.log_level,
+            LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
+        ) {
+            return;
+        }
+        let line = if edit {
+            "📩 Message stored from an edit"
+        } else {
+            "📩 New message saved"
+        };
+        let indicator = match file {
+            Some(file) => file.allowed(&self.config.base.media).then_some(file.kind),
+            None => msg.metadata_kind(),
+        };
+        match indicator {
+            Some(kind) => ta_say::err!("{line} [{kind}]"),
+            None => ta_say::err!("{line}"),
+        }
+    }
+
     async fn message(
         &mut self,
         client: &mut impl Client,
@@ -399,7 +421,7 @@ impl<'a> Listener<'a> {
             own.unwrap_or(&mut self.replacing).insert(storage.clone());
         }
         let mut failure = None;
-        if let (Some(file), Some(storage)) = (file, storage) {
+        if let (Some(file), Some(storage)) = (file.as_ref(), storage) {
             match self.capture(client, msg, file, &storage).await {
                 Ok(Some(media)) => {
                     if let Some(delivery) = &mut self.delivery {
@@ -466,9 +488,11 @@ impl<'a> Listener<'a> {
             store::Outcome::Inserted if edit => {
                 self.tracked.insert(chat);
                 self.stats.edits_stored_as_new += 1;
+                self.log_save(msg, file.as_ref(), edit);
             }
             _ if !edit => {
                 self.stats.new_messages_saved += 1;
+                self.log_save(msg, file.as_ref(), edit);
                 row["version_source"] = "listener".into();
                 if row.get("media").is_none() {
                     row["media"] = Value::Null;
