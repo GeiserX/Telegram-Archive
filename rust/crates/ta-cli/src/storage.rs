@@ -18,7 +18,7 @@ impl Target {
         if let Some(url) = value("DATABASE_URL") {
             return Ok(Self::Url(ta_db::literal_sqlite_name(url.into())));
         }
-        let raw_db_type = env.get("DB_TYPE").unwrap_or_default().trim();
+        let raw_db_type = env.get("DB_TYPE").unwrap_or_default();
         let db_type = raw_db_type.to_ascii_lowercase();
         if matches!(db_type.as_str(), "postgres" | "postgresql") {
             let invalid = || Failure::failed("Invalid PostgreSQL settings.");

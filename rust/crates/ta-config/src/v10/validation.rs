@@ -404,7 +404,7 @@ impl Report {
         let raw_db_type = self
             .values
             .get("DB_TYPE")
-            .map(|v| v.trim())
+            .map(String::as_str)
             .filter(|v| !v.is_empty());
         let db_type_low = raw_db_type.map(str::to_ascii_lowercase);
         let pg = matches!(db_type_low.as_deref(), Some("postgres" | "postgresql"));

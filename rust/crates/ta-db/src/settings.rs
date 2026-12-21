@@ -29,7 +29,7 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
     }
     let setting = |key, default: &str| get(key).unwrap_or_else(|| default.to_owned());
     let raw_db_type = setting("DB_TYPE", "");
-    let db_type = raw_db_type.trim().to_ascii_lowercase();
+    let db_type = raw_db_type.to_ascii_lowercase();
     if matches!(db_type.as_str(), "postgres" | "postgresql") {
         let mut url = Url::parse("postgresql://localhost").map_err(|_| Error::InvalidUrl)?;
         let host = setting("POSTGRES_HOST", "localhost");
@@ -52,7 +52,7 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
         return Ok(url.to_string());
     }
     if !matches!(db_type.as_str(), "" | "sqlite") {
-        return Err(Error::InvalidDbType(raw_db_type.trim().to_owned()));
+        return Err(Error::InvalidDbType(raw_db_type));
     }
     sqlite_url(file)
 }
