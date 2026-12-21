@@ -1051,3 +1051,17 @@ fn unknown_db_type_is_an_error() {
         loaded.report.warnings
     );
 }
+
+#[test]
+fn pip_venv_finds_dotenv_next_to_venv() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join(".venv/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let env_file = root.join(".env");
+    fs::write(&env_file, "BACKUP_PATH=/tmp/archive\n").unwrap();
+    assert_eq!(
+        legacy_dotenv(std::iter::once(bin), Path::new(".env")),
+        Some(env_file)
+    );
+}
