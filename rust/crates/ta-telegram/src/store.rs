@@ -58,7 +58,12 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         }
         builder.create(dir)?;
     } else {
-        let directory = dir.symlink_metadata()?;
+        // Only a missing directory means no login. A missing file inside
+        // an existing store must still be reported as a file error.
+        let directory = match dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::MissingStore),
+            result => result?,
+        };
         if !directory.is_dir() {
             return Err(Error::Store);
         }

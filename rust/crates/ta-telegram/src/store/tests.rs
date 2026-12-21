@@ -227,12 +227,12 @@ async fn a_lock_held_by_another_handle_reports_store_held() {
     let message = held.to_string();
     assert!(message.contains("session.sqlite"), "{message}");
     assert!(message.contains("another process"), "{message}");
-    // A broken store stays a plain store error, not a held one.
+    // A missing login stays distinct from a held store.
     drop(lease);
     let missing = root.path().join("missing");
     assert!(matches!(
         open(&missing, false).await,
-        Err(Error::Store) | Err(Error::File(_))
+        Err(Error::MissingStore)
     ));
     let _reopened = open(&dir, false).await.unwrap();
 }

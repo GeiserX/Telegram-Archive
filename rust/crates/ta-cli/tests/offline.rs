@@ -1438,6 +1438,12 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
 
 fn session_command(f: &Fixture, command: &str) -> Command {
     let mut cmd = f.command();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd.env("TELEGRAM_API_ID", "1")
         .env("TELEGRAM_API_HASH", "test-value")
         .env("TELEGRAM_PHONE", "00001")

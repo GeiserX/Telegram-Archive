@@ -104,6 +104,7 @@ fn session_failure(
                 store.display()
             )
         }
+        ta_telegram::Error::Invalid(reason) if !reason.starts_with("Telethon session") => error.to_string(),
         ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::Invalid(reason) => {
             format!("Cannot import {}: {reason}.", source.display())
         }
@@ -133,22 +134,17 @@ async fn try_resume(
                 Unresumed::Held
             }
             // As 9.14.2's connect() says before it gives up on the account.
-            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+            ta_telegram::Error::MissingStore
+            | ta_telegram::Error::Unauthorized
+            | ta_telegram::Error::CodeExpired => {
                 ta_say::err!("{}", signed_out(index));
                 Unresumed::Failed
             }
             e => {
                 let store = ta_telegram::telethon::store_dir(&account.session_path);
                 let sources = ta_telegram::telethon::telethon_files(&account.session_path);
-                if matches!(&e, ta_telegram::Error::File(cause) if cause.kind() == std::io::ErrorKind::NotFound)
-                    && matches!(store.try_exists(), Ok(false))
-                    && sources.iter().all(|p| matches!(p.try_exists(), Ok(false)))
-                {
-                    ta_say::err!("{}", signed_out(index));
-                } else {
-                    let reason = session_failure(&e, &sources[0], &store);
-                    ta_say::err!("Account {index}: {reason}");
-                }
+                let reason = session_failure(&e, &sources[0], &store);
+                ta_say::err!("Account {index}: {reason}");
                 Unresumed::Failed
             }
         }
