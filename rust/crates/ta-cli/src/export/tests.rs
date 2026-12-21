@@ -42,6 +42,7 @@ INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observe
  (2,-7,1,'poll','{"votes":4}','2025-02-10 00:00:00'),
  (2,42,1,'poll','{"sibling-chat":true}','2025-03-10 00:00:00');
 INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,observed_at) VALUES
+ (2,-7,1,'👍',4,'2025-02-01 12:00:00.000001'),
  (2,-7,1,'👍',3,'2025-02-01 12:00:00');
 INSERT INTO reactions(account_id,chat_id,message_id,emoji,user_id,count,removed_at) VALUES
  (2,-7,1,'👍',4,2,NULL),(2,-7,1,'👍',5,3,NULL),(2,-7,1,'gone',6,1,'2025-02-01 12:01:00');
@@ -516,7 +517,10 @@ async fn exercise(root: &Path, url: &str) {
     assert_eq!(first["transcripts"][1]["words"], json!([]));
     assert_eq!(first["transcripts"][1]["text"], "older");
     assert_eq!(first["snapshots"][0]["payload"], json!({"votes":4}));
-    assert_eq!(first["reaction_history"][0]["count"], 3);
+    let history = &first["reaction_history"];
+    assert_eq!(history[0]["count"], 3);
+    assert_eq!(history[0]["observed_at"], "2025-02-01T12:00:00");
+    assert_eq!(history[1]["observed_at"], "2025-02-01T12:00:00.000001");
     assert_eq!(rows[1]["date"], "2025-02-01T12:00:00.123400");
     assert_eq!(rows[1]["sender"]["name"], "Test Sender");
     assert!(rows[1].get("transcripts").is_none());
