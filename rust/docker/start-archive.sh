@@ -64,10 +64,14 @@ case "${1:-}" in
         shift 3
         case $module in
             telegram_archive|src)
+                word=$(command_word "$@")
+                if [ "$word" = config ] && [ "${1:-}" != config ]; then
+                    refuse "config does not take --data-dir. Use archive-tg config <command>."
+                fi
                 # Exec runs stock 9.x commands only. Anything else exits 2 here,
                 # so a mistyped command never reaches the scheduler.
                 if [ -n "$exec_alias" ]; then
-                    case $(command_word "$@") in
+                    case $word in
                         auth) no_sign_in ;;
                         ""|-h|--help|--version|config|backup|schedule|export|export-chat|stats|status|check-media|list-chats|import|fill-gaps|backfill-topics|migrate|merge|reclassify-round-videos|backfill-details) ;;
                         *) unsupported_python ;;
