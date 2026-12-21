@@ -1429,3 +1429,28 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     child.wait().unwrap();
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
+
+/// #983: a --data-dir typo in a container names the database path it opened
+/// and does not print "Building index" on a brand-new empty archive.
+#[tokio::test]
+async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
+    let f = Fixture::new();
+    let typo = f.0.path().join("typo");
+    std::fs::create_dir_all(&typo).unwrap();
+    let mut cmd = f.command();
+    cmd.env("TA_CONTAINER_MIGRATE", "1")
+        .args(["--data-dir", typo.to_str().unwrap(), "stats"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    let expected = typo.join("backups").join("telegram_backup.db");
+    assert!(
+        err.contains(&expected.display().to_string()),
+        "stderr did not name database path {}: {err}",
+        expected.display()
+    );
+    assert!(
+        !err.contains(BUILDING),
+        "new empty archive printed index-building noise: {err}"
+    );
+}
