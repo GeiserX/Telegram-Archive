@@ -792,24 +792,29 @@ async fn updates(db: &mut SqliteConnection) -> Result<Option<UpdatesState>> {
 // Before Telethon 1.24 a channel's mark was the text "-100" plus its ID.
 // A nonzero hash distinguishes that spelling from an ordinary group ID.
 fn entity(marked: i64, hash: i64) -> Option<PeerInfo> {
-    let peer = PeerId::from_bot_api_dialog_id(marked)?;
-    let id = peer.bare_id()?;
+    let peer = PeerId::from_bot_api_dialog_id(marked);
+    if hash == 0 {
+        let chat = peer.filter(|p| p.kind() == PeerKind::Chat)?;
+        return Some(PeerInfo::Chat {
+            id: chat.bare_id()?,
+        });
+    }
     let auth = Some(PeerAuth::from_hash(hash));
-    match peer.kind() {
-        PeerKind::Chat if hash == 0 => Some(PeerInfo::Chat { id }),
-        _ if hash == 0 => None,
-        PeerKind::User => Some(PeerInfo::User {
-            id,
+    match peer.map(PeerId::kind) {
+        Some(PeerKind::User) => Some(PeerInfo::User {
+            id: marked,
             auth,
             bot: None,
             is_self: None,
         }),
-        PeerKind::Channel => Some(PeerInfo::Channel {
-            id,
+        Some(PeerKind::Channel) => Some(PeerInfo::Channel {
+            id: peer?.bare_id()?,
             auth,
             kind: None,
         }),
-        PeerKind::Chat => {
+        // Short legacy marks look like groups. Long ones fall outside
+        // the entire Bot API range. Neither spelling has leading zeros.
+        Some(PeerKind::Chat) | None => {
             let text = marked.to_string();
             let bare = text.strip_prefix("-100")?;
             if bare.starts_with('0') {
@@ -829,21 +834,27 @@ async fn entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
     if !table(db, "entities").await? {
         return Ok(Vec::new());
     }
-    // Cache the modern mark last so it wins over a legacy duplicate.
-    let mut rows = sqlx::query("SELECT id, hash FROM entities ORDER BY id DESC").fetch(db);
-    let mut peers = Vec::new();
+    let mut rows = sqlx::query("SELECT id, hash FROM entities").fetch(db);
+    let mut peers = HashMap::new();
     let mut skipped = 0usize;
     while let Some(row) = rows.try_next().await.map_err(|_| invalid())? {
         match (row.try_get::<i64, _>(0), row.try_get::<i64, _>(1)) {
             (Ok(0), _) => continue, // Telethon's self marker
-            (Ok(id), Ok(hash)) if let Some(peer) = entity(id, hash) => peers.push(peer),
+            (Ok(id), Ok(hash)) if let Some(peer) = entity(id, hash) => {
+                // Preserve the old checkpoint lookup's preference for a modern mark.
+                if peer.id().bot_api_dialog_id() == Some(id) {
+                    peers.insert(peer.id(), peer);
+                } else {
+                    peers.entry(peer.id()).or_insert(peer);
+                }
+            }
             _ => skipped += 1,
         }
     }
     if skipped > 0 {
         ta_say::err!("Skipped {skipped} unusable Telethon entity rows.");
     }
-    Ok(peers)
+    Ok(peers.into_values().collect())
 }
 
 const fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddrV4 {
