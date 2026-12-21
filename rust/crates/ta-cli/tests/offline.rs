@@ -1429,3 +1429,37 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     child.wait().unwrap();
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
+
+fn session_command(f: &Fixture, command: &str) -> Command {
+    let mut cmd = f.command();
+    cmd.env("TELEGRAM_API_ID", "1")
+        .env("TELEGRAM_API_HASH", "test-value")
+        .env("TELEGRAM_PHONE", "00001")
+        .arg(command);
+    cmd
+}
+
+#[test]
+fn missing_session_points_to_login() {
+    let f = Fixture::new();
+    f.migrate();
+    for command in ["schedule", "backup"] {
+        let (_, err) = invoke(&mut session_command(&f, command), 1);
+        assert!(err.contains("Session not authorized") && err.contains("archive-tg auth")
+            && err.contains("/getting-started/telegram-login/") && !err.contains("ConnectFailed"), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn schedule_names_the_refused_session_and_wal() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    telethon_file(&folder.join("telegram_backup.session")).await;
+    fs::write(folder.join("telegram_backup.session-wal"), []).unwrap();
+    let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+    assert!(err.contains("session/telegram_backup.session") && err.contains("-wal")
+        && !err.contains("ConnectFailed"), "{err}");
+}
