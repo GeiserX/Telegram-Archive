@@ -47,7 +47,7 @@ async fn run(db: &Database, a: &Archive, cfg: &Config, rows: Vec<e::Message>) ->
         .run(a)
         .await
         .unwrap()
-        .messages
+        .messages_read
 }
 
 // Shared by the SQLite and PostgreSQL history scenarios. The preceding sweep
@@ -62,7 +62,7 @@ pub(super) async fn multiple_failures(db: &Database, a: &Archive, cfg: &Config) 
         (13, 13, 0, 0, vec![10, 12]),
     ] {
         let mut c = client(scripted(rows()), db, account, cfg);
-        assert_eq!(c.run(a).await.unwrap().messages, count);
+        assert_eq!(c.run(a).await.unwrap().messages_read, count);
         assert_eq!(*c.source.starts.lock().unwrap(), [start]);
         assert_eq!(cursor(db, account).await, end);
         assert_eq!(
@@ -311,4 +311,26 @@ async fn checkpoint_interval_commits_batches_before_advancing_and_flushes_the_ta
             .await
             .unwrap();
     assert_eq!(progress, (6, 6));
+}
+
+#[tokio::test]
+async fn replay_reports_zero_new_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, archive, cfg) = setup(root.path()).await;
+    let rows = || vec![message(5), message(6), message(7)];
+    let mut first = client(scripted(rows()), &db, archive.account_id(), &cfg);
+    assert_eq!(first.run(&archive).await.unwrap().messages, 3);
+    // Simulate a committed page whose cursor has not caught up yet.
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("UPDATE sync_status SET last_message_id=0")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut replay = client(scripted(rows()), &db, archive.account_id(), &cfg);
+    let report = replay.run(&archive).await.unwrap();
+    assert_eq!(*replay.source.starts.lock().unwrap(), [0]);
+    assert_eq!(report.messages_read, 3);
+    assert_eq!(report.messages, 0, "replayed rows counted as new");
 }
