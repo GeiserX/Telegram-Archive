@@ -81,7 +81,8 @@ jobs:
           pg_bin=$(pg_config --bindir)
           export PATH="$pg_bin:$PATH"
           set -o pipefail
-          bash ci/integration.sh 2>&1 | tee "$RUNNER_TEMP/integration.log"
+          # Keep migration progress on stderr so it cannot split a test result in the log.
+          bash ci/integration.sh | tee "$RUNNER_TEMP/integration.log"
           # The merge round trip through both PostgreSQL databases must have run.
           grep -Fx 'test sqlite_to_postgres_to_postgres_to_sqlite ... ok' "$RUNNER_TEMP/integration.log"
           # The ta-thumbnails anamorphic video test must have run.
