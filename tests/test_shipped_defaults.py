@@ -125,9 +125,5 @@ class TestShippedDefaults(unittest.TestCase):
 
     def test_compose_sets_no_non_empty_oidc_defaults(self):
         """Stock compose must not give OIDC_* keys non-empty defaults (#945)."""
-        bad = [
-            line.strip()
-            for line in COMPOSE.splitlines()
-            if re.match(r"^\s*OIDC_[A-Z0-9_]+:\s*\S", line)
-        ]
+        bad = [line.strip() for line in COMPOSE.splitlines() if re.match(r"^\s*OIDC_[A-Z0-9_]+:\s*\S", line)]
         self.assertEqual(bad, [], f"stock compose sets non-empty OIDC_* defaults: {bad}")
