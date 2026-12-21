@@ -2433,6 +2433,13 @@
         .chat-row .chat-row-line .account-tag {
             min-width: 0;
         }
+        /* The "+N" after the first account's chip (#999): never cut, in the
+           line's muted colour, since it stands for several accounts. */
+        .chat-row .chat-row-line .account-more {
+            flex-shrink: 0;
+            color: rgb(var(--tg-muted));
+            background: rgb(var(--tg-muted) / 0.10);
+        }
         /* The preview's sender ("Esme:", "You:") in the title's colour, the
            text after it in the line's muted one, as Telegram's list draws it. */
         .chat-row .chat-preview-sender {
@@ -7728,11 +7735,19 @@
                                         <p v-if="chat.preview" class="chat-row-sub text-tg-muted truncate flex-1 min-w-0" dir="auto"
                                             :title="chatListLine(chat)"><span v-if="chat.preview.sender" class="chat-preview-sender">{{ chat.preview.sender }}: </span>{{ chatPreviewText(chat.preview) }}</p>
                                         <p v-else class="chat-row-sub text-tg-muted truncate flex-1 min-w-0">{{ chatListLine(chat) }}</p>
-                                        <!-- At most 40% of the line, each chip yielding with an
-                                             ellipsis, so the subtitle keeps its room on a phone. -->
-                                        <span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips">
-                                            <span v-for="chip in chatAccountLabels(chat)" :key="chip.id"
-                                                class="account-tag" :style="accountTagStyle(chip.id)" :title="chip.label">{{ chip.label }}</span>
+                                        <!-- At most 40% of the line, so the subtitle keeps its room
+                                             on a phone. The first account's chip, and "+N" for the
+                                             others (#999): on a 360px phone three chips in that 40%
+                                             each cut to two letters. The tooltip and screen readers
+                                             get every name; the chat header and the info panel list
+                                             them all. -->
+                                        <span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips"
+                                            :title="chatAccountLabels(chat).map((chip) => chip.label).join(', ')">
+                                            <span class="account-tag" :style="accountTagStyle(chatAccountLabels(chat)[0].id)">{{ chatAccountLabels(chat)[0].label }}</span>
+                                            <template v-if="chatAccountLabels(chat).length > 1">
+                                                <span class="account-tag account-more" aria-hidden="true">+{{ chatAccountLabels(chat).length - 1 }}</span>
+                                                <span class="sr-only">{{ chatAccountLabels(chat).slice(1).map((chip) => chip.label).join(', ') }}</span>
+                                            </template>
                                         </span>
                                     </div>
                                 </div>
