@@ -293,6 +293,7 @@ async fn refuses_hot_journal() {
 
     let err = import_if_missing(&dir).await.map(|_| ()).unwrap_err();
     let message = err.to_string();
+    assert!(!message.starts_with("invalid"), "{message}");
     assert!(message.contains("-journal"), "{message}");
     assert!(message.contains("start and stop 9.x once"), "{message}");
     assert!(!dir.exists());
@@ -343,10 +344,9 @@ async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_cl
     );
     let dir = sessions.join("telegram_backup");
     // The log means the writer still has the file open: nothing is copied.
-    assert!(matches!(
-        import_if_missing(&dir).await,
-        Err(Error::Invalid(WAL_PRESENT))
-    ));
+    let error = import_if_missing(&dir).await.unwrap_err();
+    assert!(!error.to_string().starts_with("invalid"), "{error}");
+    assert!(matches!(error, Error::Invalid(WAL_PRESENT)));
     assert!(!dir.exists());
     assert_eq!(listing(&sessions), before);
     // The writer closes: SQLite folds the log into the file and removes it.
@@ -3265,6 +3265,8 @@ async fn firststart81_a_9x_lock_holder_is_refused_at_once() {
     let _nine = Fs81Lock::hold(root.path());
     let started = std::time::Instant::now();
     let result = import_if_missing(&dir).await;
+    let message = result.as_ref().unwrap_err().to_string();
+    assert!(!message.starts_with("invalid"), "{message}");
     assert!(
         matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
         "{result:?}"
