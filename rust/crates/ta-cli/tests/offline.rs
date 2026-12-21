@@ -1506,3 +1506,37 @@ async fn explicit_import_names_an_unwritable_session_folder() {
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(err.contains("session/") && err.contains("Permission denied") && err.contains("UID"), "{err}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_import_explains_the_wait_once_before_unlock() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let f = Fixture::new();
+    let source = f.0.path().join("test.session");
+    telethon_file(&source).await;
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let lock = fs::File::create(folder.join(".tg-archive.import.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut child = session_command(&f, "auth").args(["import-telethon", "--from"]).arg(source)
+        .stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut count = 0;
+        for line in BufReader::new(stderr).lines() {
+            if line.unwrap().contains(".tg-archive.import.lock") {
+                count += 1;
+                let _ = send.send(());
+            }
+        }
+        count
+    });
+    let announced = receive.recv_timeout(Duration::from_secs(2));
+    lock.unlock().unwrap();
+    assert!(child.wait().unwrap().success());
+    let count = reader.join().unwrap();
+    announced.expect("no import lock notice while queued");
+    assert_eq!(count, 1);
+}
