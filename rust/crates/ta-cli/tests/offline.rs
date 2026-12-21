@@ -1493,3 +1493,75 @@ fn config_show_json_is_invalid_without_telegram_credentials() {
         "settings must be withheld: {json}"
     );
 }
+
+/// F1: a venv .env under a directory whose name contains `_FILE` must use a
+/// fixed source label (`.env (beside the venv)`), name the path once in a
+/// notice, and never hide values or emit `# <NAME>_FILE=` lines.
+#[test]
+fn venv_dotenv_in_dir_containing_file_does_not_hide_values_or_leak_path() {
+    let f = Fixture::new();
+    let project = f.0.path().join("MY_FILES");
+    let bin_dir = if cfg!(windows) {
+        project.join(".venv").join("Scripts")
+    } else {
+        project.join(".venv").join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_src = Path::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    let exe_dst = bin_dir.join(exe_src.file_name().unwrap());
+    std::fs::copy(exe_src, &exe_dst).unwrap();
+    std::fs::write(
+        project.join(".env"),
+        "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+15550100\nBATCH_SIZE=8\n",
+    )
+    .unwrap();
+    let workdir = f.0.path().join("elsewhere");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(&exe_dst);
+        cmd.current_dir(&workdir).env_clear();
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("TZ", "UTC").args(args);
+        cmd.output().unwrap()
+    };
+
+    let show = run(&["config", "show", "--json"]);
+    assert!(
+        show.status.success(),
+        "config show failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&show.stdout),
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let json: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE")
+        .unwrap_or_else(|| panic!("BATCH_SIZE missing in {json}"));
+    assert_eq!(batch["value"], "8", "BATCH_SIZE hidden or wrong: {batch}");
+    assert_eq!(
+        batch["source"], ".env (beside the venv)",
+        "source leaked host path or wrong label: {batch}"
+    );
+    let stderr = String::from_utf8_lossy(&show.stderr);
+    let expected_suffix = Path::new("MY_FILES").join(".env");
+    assert!(
+        stderr.contains(&expected_suffix.display().to_string()),
+        "stderr notice did not name {}: {stderr}",
+        expected_suffix.display()
+    );
+
+    let migrate = run(&["config", "migrate"]);
+    assert!(migrate.status.success(), "{migrate:?}");
+    let mig_out = String::from_utf8_lossy(&migrate.stdout);
+    assert!(
+        mig_out.contains("\nBATCH_SIZE=8\n") && !mig_out.contains("# BATCH_SIZE_FILE="),
+        "config migrate treated venv .env under MY_FILES as _FILE: {mig_out}"
+    );
+}

@@ -1548,6 +1548,40 @@ mod tests {
     }
 
     #[test]
+    fn from_file_matches_exact_name_file_only() {
+        let r = report(
+            Role::Backup,
+            &[
+                ("BATCH_SIZE", "8", "/tmp/MY_FILES/.env"),
+                ("VIEWER_PASSWORD", FILE_CANARY, "VIEWER_PASSWORD_FILE"),
+                (
+                    "GLOBAL_INCLUDE_CHAT_IDS",
+                    "-100123",
+                    "INCLUDE_CHAT_IDS (renamed, INCLUDE_CHAT_IDS_FILE)",
+                ),
+            ],
+        );
+        let shown = real(&r, &["show"]);
+        assert!(
+            shown.contains("BATCH_SIZE") && shown.contains("8") && !shown.contains("BATCH_SIZE                 <set>"),
+            "BATCH_SIZE was hidden as <set>: {shown}"
+        );
+        let migrated = real(&r, &["migrate"]);
+        assert!(
+            migrated.contains("\nBATCH_SIZE=8\n") && !migrated.contains("# BATCH_SIZE_FILE="),
+            "BATCH_SIZE was treated as _FILE in migrate: {migrated}"
+        );
+        assert!(
+            migrated.contains("# VIEWER_PASSWORD_FILE="),
+            "real VIEWER_PASSWORD_FILE should remain hidden: {migrated}"
+        );
+        assert!(
+            migrated.contains("# GLOBAL_INCLUDE_CHAT_IDS_FILE="),
+            "renamed _FILE source should remain hidden: {migrated}"
+        );
+    }
+
+    #[test]
     fn migrate_keeps_an_explicit_postgres_host() {
         // Compose falls back to the postgres service, not to localhost.
         let r = report(Role::Backup, &[("POSTGRES_HOST", "localhost", ".env")]);
