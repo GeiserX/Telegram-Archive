@@ -1148,3 +1148,27 @@ fn padded_db_type_is_rejected_without_trimming() {
         loaded.report.errors
     );
 }
+
+#[test]
+fn backoff_overflow_seconds_warn_and_fall_back() {
+    for (key, default) in [
+        ("BACKOFF_MIN_SECONDS", "2.0"),
+        ("BACKOFF_MAX_SECONDS", "300.0"),
+    ] {
+        let loaded = read(Role::Backup, &[(key, "1e300")]);
+        assert!(
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains(key) && w.contains(default)),
+            "{key}=1e300 must warn and fall back to {default}, got {:?}",
+            loaded.report.warnings
+        );
+        assert_eq!(
+            loaded.report.values.get(key).map(String::as_str),
+            Some(default),
+            "{key}=1e300 must resolve to {default}"
+        );
+    }
+}
