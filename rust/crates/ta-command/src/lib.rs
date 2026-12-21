@@ -24,7 +24,7 @@ use std::{
     ffi::OsString,
     io::{self, Write},
 };
-use ta_config::{Config, ConfigError, LogLevel};
+use ta_config::{ChatType, Config, ConfigError, LogLevel};
 
 const DEPRECATED: &str = "Note: the 'src' module name is deprecated and will keep working for now. Use 'python -m telegram_archive' or 'telegram_archive.web.main:app' instead.";
 
@@ -178,6 +178,10 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
         Command::Merge(_) => (),
         Command::Config => {
             writeln!(err, "Configuration test successful")?;
+            match config.api_id {
+                Some(id) => writeln!(err, "API ID: {id}")?,
+                None => writeln!(err, "API ID: None")?,
+            }
             writeln!(
                 err,
                 "Phone configured: {}",
@@ -188,7 +192,13 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
                 }
             )?;
             writeln!(err, "Schedule: {}", config.listener.schedule)?;
-            writeln!(err, "Chat types: {:?}", config.filters.chat_types)?;
+            let types = config.filters.chat_types.iter().map(|kind| match kind {
+                ChatType::Private => "'private'",
+                ChatType::Groups => "'groups'",
+                ChatType::Channels => "'channels'",
+                ChatType::Bots => "'bots'",
+            }).collect::<Vec<_>>();
+            writeln!(err, "Chat types: [{}]", types.join(", "))?;
         }
         _ => {
             for line in config.summary() {
