@@ -205,3 +205,15 @@ def test_deleted_ids_accumulate_up_to_the_checkpoint():
     assert harness.deleted_ids("edits", "change") == {4}
     assert harness.deleted_ids("edits", "redeliver") == {4}
     assert harness.deleted_ids("reactions", "revive") == set()
+
+
+def test_only_a_duplicate_delivery_changes_the_native_save_count():
+    def report(saved):
+        return encode(["report", {"stats": {"new_messages_saved": saved, "pins": 0}, "traffic": []}])
+
+    reference = [encode(["row", "messages", {"id": 2}]), report(1)]
+    expected = harness.candidate_rows("reuse", "duplicate", reference)
+    assert expected == [reference[0], report(0)]
+    assert reference[-1] == report(1)
+    assert harness.candidate_rows("reuse", "shared-link", reference) == reference
+    assert harness.candidate_rows("edits", "duplicate", reference) == reference
