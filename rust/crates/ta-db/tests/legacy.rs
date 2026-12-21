@@ -172,11 +172,65 @@ async fn assert_late_rollback(url: &str) {
             .unwrap(),
         1
     );
-    sqlx::query("DROP TRIGGER deny")
-        .execute(&pool)
-        .await
-        .unwrap();
+    drop_denial(&pool).await;
     db.migrate().await.unwrap();
+}
+
+async fn drop_denial(pool: &sqlx::SqlitePool) {
+    sqlx::query("DROP TRIGGER deny").execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_waits_for_the_wal_connection_to_return() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&dir.path().join("retry.db")).unwrap();
+    let (setup, _) = fixture(&url).await;
+    setup.close().await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .after_release({
+            let (armed, entered, release) = (armed.clone(), entered.clone(), release.clone());
+            move |_, _| {
+                let pause = armed.swap(false, Ordering::SeqCst);
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    if pause {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(true)
+                })
+            }
+        })
+        .connect(&url).await.unwrap();
+    let db = Database::Sqlite(pool.clone());
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql("PRAGMA journal_mode=WAL;
+        CREATE TRIGGER deny BEFORE UPDATE ON alembic_version BEGIN SELECT RAISE(ABORT,'failure'); END;")
+        .execute(&mut *conn).await.unwrap();
+    conn.return_to_pool().await;
+    assert_eq!(db.migrate().await, Err(Error::Sql));
+
+    // Pause the transaction-free WAL connection while sqlx returns it.
+    armed.store(true, Ordering::SeqCst);
+    let drop = drop_denial(&pool);
+    tokio::pin!(drop);
+    let early = tokio::select! {
+        biased;
+        () = &mut drop => { entered.notified().await; true },
+        () = entered.notified() => false,
+    };
+    let busy = db.migrate().await;
+    assert_eq!(busy, Err(Error::UpgradeBusy));
+    release.notify_one();
+    assert!(!early, "DROP TRIGGER returned before the WAL connection was idle: {busy:?}");
+    drop.await;
+    assert_eq!(db.migrate().await, Ok(()));
 }
 
 // Python never enforces foreign keys on SQLite. A folder delete leaves its
