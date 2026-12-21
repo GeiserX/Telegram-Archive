@@ -41,6 +41,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Keep network error payloads (which can include proxy URLs) out of diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0}")]
+    SessionInUse(&'static str),
     #[error("invalid {0}")]
     Invalid(&'static str),
     #[error("unexpected Telegram reply: {0}")]

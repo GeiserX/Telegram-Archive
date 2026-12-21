@@ -91,7 +91,7 @@ fn session_failure(error: &ta_telegram::Error, source: &std::path::Path, store: 
             format!("Cannot access the session at {} or its store at {}: {cause}.{user} Check that the session file is readable and the session folder is writable.",
                 source.display(), store.display())
         }
-        ta_telegram::Error::Invalid(reason) => format!("Cannot import {}: {reason}.", source.display()),
+        ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::Invalid(reason) => format!("Cannot import {}: {reason}.", source.display()),
         _ => error.to_string(),
     }
 }

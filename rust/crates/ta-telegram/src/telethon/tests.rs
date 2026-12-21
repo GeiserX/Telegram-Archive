@@ -306,7 +306,7 @@ async fn refuses_hot_journal() {
         .unwrap()
         .unwrap();
     fs::remove_file(&journal).unwrap();
-    assert!(matches!(staged.publish(), Err(Error::Invalid(CHANGED))));
+    assert!(matches!(staged.publish(), Err(Error::SessionInUse(CHANGED))));
     assert!(!dir.exists());
 
     fs::write(&journal, []).unwrap();
@@ -346,7 +346,7 @@ async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_cl
     // The log means the writer still has the file open: nothing is copied.
     let error = import_if_missing(&dir).await.unwrap_err();
     assert!(!error.to_string().starts_with("invalid"), "{error}");
-    assert!(matches!(error, Error::Invalid(WAL_PRESENT)));
+    assert!(matches!(error, Error::SessionInUse(WAL_PRESENT)));
     assert!(!dir.exists());
     assert_eq!(listing(&sessions), before);
     // The writer closes: SQLite folds the log into the file and removes it.
@@ -530,7 +530,7 @@ async fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup()
     DURING_COPY.with(|hook| *hook.borrow_mut() = Some(append));
     let result = import_if_missing(&dir).await;
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
-    assert!(matches!(result, Err(Error::Invalid(CHANGED))), "{result:?}");
+    assert!(matches!(result, Err(Error::SessionInUse(CHANGED))), "{result:?}");
     assert!(!dir.exists());
 }
 
@@ -1688,7 +1688,7 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
 
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{:?}",
         result.err()
     );
@@ -2336,7 +2336,7 @@ async fn firststart81_an_idle_9x_stops_the_first_start_before_any_copy_until_it_
 
     let (result, copies) = fs81_counted_import(&dir).await;
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{result:?}"
     );
     assert_eq!(copies, 0, "nothing is copied from a file 9.x has open");
@@ -2369,7 +2369,7 @@ async fn firststart81_9x_right_after_its_checkpoint_with_an_empty_log_stops_the_
 
     let (result, copies) = fs81_counted_import(&dir).await;
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{result:?}"
     );
     assert_eq!(copies, 0);
@@ -2406,7 +2406,7 @@ async fn firststart81_a_9x_killed_with_the_file_open_stops_the_first_start_until
     // The message says what was seen, then the remedy.
     assert_eq!(
         result.map(|_| ()).unwrap_err().to_string(),
-        "invalid Telethon session: a -wal file is present next to it, so 9.x may still have it \
+        "Telethon session may be in use: a -wal file is present next to it, so 9.x may still have it \
          open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
          the log in, then try again"
     );
@@ -2470,7 +2470,7 @@ async fn firststart81_a_9x_that_opens_the_file_before_publication_stops_the_firs
         .expect("the hook started 9.x");
 
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{result:?}"
     );
     // One copy, which was stable: only the check before publication saw 9.x.
@@ -2547,7 +2547,7 @@ async fn firststart81_a_9x_that_starts_on_the_live_path_while_a_backup_is_import
         let holder = FS81_LATE.with(|late| late.borrow_mut().take());
 
         assert!(
-            matches!(&result, Err(Error::Invalid(m)) if *m == want),
+            matches!(&result, Err(Error::SessionInUse(m)) if *m == want),
             "round {round}: {result:?}"
         );
         assert!(!dir.exists(), "round {round}");
@@ -2625,7 +2625,7 @@ async fn firststart81_a_source_that_changes_after_a_stable_copy_is_not_published
         );
         assert_eq!(after.ino() != before.ino(), what == "inode");
         assert!(
-            matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+            matches!(&result, Err(Error::SessionInUse(m)) if *m == CHANGED),
             "{what}: {result:?}"
         );
         assert!(!dir.exists(), "{what}");
@@ -2655,7 +2655,7 @@ async fn firststart81_a_symlinked_session_is_checked_where_sqlite_keeps_its_log(
 
     let (result, copies) = fs81_counted_import(&dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == WAL_PRESENT),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == WAL_PRESENT),
         "{result:?}"
     );
     assert_eq!(copies, 0);
@@ -2781,7 +2781,7 @@ async fn firststart81_a_9x_holding_its_session_lock_stops_the_first_start_before
         DURING_COPY.with(|hook| *hook.borrow_mut() = None);
         let copies = FS81_ANY_COPIES.with(|n| n.get());
         assert!(
-            matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+            matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
             "round {round}: {result:?}"
         );
         assert_eq!(copies, 0, "round {round}");
@@ -2794,7 +2794,7 @@ async fn firststart81_a_9x_holding_its_session_lock_stops_the_first_start_before
     let explicit = root.path().join("explicit");
     let result = import(&live, &explicit).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(!explicit.exists());
@@ -2844,7 +2844,7 @@ async fn firststart81_a_symlinked_session_is_locked_in_the_folder_9x_locks() {
 
     let result = import_if_missing(&dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(!dir.exists());
@@ -3039,7 +3039,7 @@ async fn firststart81_an_explicit_import_locks_the_folder_of_the_account_live_se
 
     let result = import(&source, &dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(!dir.exists());
@@ -3186,7 +3186,7 @@ async fn firststart81_a_live_file_restored_before_its_backup_is_tried_stops_the_
     BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(FS81_TRIED.with(|n| n.get()), 2);
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == CHANGED),
         "{result:?}"
     );
     assert!(!store_dir(&dir).exists());
@@ -3218,7 +3218,7 @@ async fn firststart81_a_live_link_moved_to_another_folder_during_the_import_stop
     let result = import_if_missing(&dir).await;
     BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == CHANGED),
         "{result:?}"
     );
     assert!(!store_dir(&dir).exists());
@@ -3268,7 +3268,7 @@ async fn firststart81_a_9x_lock_holder_is_refused_at_once() {
     let message = result.as_ref().unwrap_err().to_string();
     assert!(!message.starts_with("invalid"), "{message}");
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(

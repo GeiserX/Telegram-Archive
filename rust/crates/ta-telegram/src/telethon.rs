@@ -170,7 +170,7 @@ pub(crate) async fn stage_if_missing(
             }
             // Signs of a running 9.x are not damage: stop, never fall back
             // to an older backup while 9.x may still be running.
-            Err(e) if busy(&e) => return Err(e),
+            Err(e @ Error::SessionInUse(_)) => return Err(e),
             // Mirror 9.x: an empty, damaged or logged-out file falls through
             // to its backups. Report the first damage if none can be used.
             Err(e @ Error::Invalid(_)) => {
@@ -196,28 +196,22 @@ pub(crate) async fn stage_if_missing(
 /// exact guard against a 9.x that takes it. The other checks are best effort for
 /// an older 9.x: stopping 9.x before the first start is what makes an import
 /// safe.
-const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the session folder, \
-    so it is running. Stop 9.x, then try again";
+const LOCK_HELD: &str = "Another Telegram Archive process is using the session folder. \
+    9.x holds .tg-archive.lock in the session folder. Stop 9.x, then try again. \
+    With Docker Compose, run docker compose stop telegram-backup";
 /// 9.x would follow the link to the folder it names; that folder is unknown
 /// here, so its lock cannot be checked.
 const DANGLING: &str = "Telethon session: it is a symbolic link to a file that does not exist, \
     so the folder 9.x locks is unknown. Fix or remove the link, then try again";
-const WAL_PRESENT: &str = "Telethon session: a -wal file is present next to it, so 9.x may \
+const WAL_PRESENT: &str = "Telethon session may be in use: a -wal file is present next to it, so 9.x may \
     still have it open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite \
     can check the log in, then try again";
-const JOURNAL_PRESENT: &str = "Telethon session: a non-empty -journal file is present next to it. \
+const JOURNAL_PRESENT: &str = "Telethon session may be in use: a non-empty -journal file is present next to it. \
     If 9.x is running, stop it. Then start and stop 9.x once so SQLite can roll back the journal. \
     Retry the import";
-const CHANGED: &str = "Telethon session: it changed during the import, so 9.x may still be \
+const CHANGED: &str = "Telethon session may be in use: it changed during the import, so 9.x may still be \
     running. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
     the log in, then try again";
-
-fn busy(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Invalid(LOCK_HELD | WAL_PRESENT | JOURNAL_PRESENT | CHANGED)
-    )
-}
 
 /// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
 /// folder of its session for as long as it runs.
@@ -347,7 +341,7 @@ async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<
     let file = lock_file(folder, LOCK_FILE)?;
     let lock = match file.try_lock() {
         Ok(()) => Some(Lock(file)),
-        Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
+        Err(fs::TryLockError::WouldBlock) => return Err(Error::SessionInUse(LOCK_HELD)),
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
             ta_say::err!(
                 "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
@@ -488,7 +482,7 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
     // 9.x older than the lock wrote or restored it; a 9.x that takes the
     // lock cannot. The live file is the last watched path.
     if copied.last() != Some(&live.seen) {
-        return Err(Error::Invalid(CHANGED));
+        return Err(Error::SessionInUse(CHANGED));
     }
     let imported = write(&session, &holder.path().join("store")).await?;
     Ok(Stage {
@@ -509,14 +503,14 @@ impl Stage {
         // 9.x resolves the folder it locks once, when it starts. If the live
         // path now resolves elsewhere, a 9.x starting now locks another folder.
         if resolve_live(&live.given)? != live.real {
-            return Err(Error::Invalid(CHANGED));
+            return Err(Error::SessionInUse(CHANGED));
         }
         // A last look before the rename, for a 9.x that started meanwhile.
         // Metadata cannot prove that no process holds the file: this narrows
         // the window, it does not close it.
         self.watched.no_wal()?;
         if self.watched.stamps()? != self.copied {
-            return Err(Error::Invalid(CHANGED));
+            return Err(Error::SessionInUse(CHANGED));
         }
         publish(&self.holder.path().join("store"), store_dir, &self.parent)?;
         Ok(self.imported)
@@ -574,7 +568,7 @@ async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telet
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     let Some(copied) = stable else {
-        return Err(Error::Invalid(CHANGED));
+        return Err(Error::SessionInUse(CHANGED));
     };
     let mut db = SqliteConnectOptions::new()
         .filename(&copy)
@@ -628,7 +622,7 @@ fn session_stamps(path: &Path) -> Result<SessionStamps> {
     // SQLite may need the journal to roll back an interrupted transaction.
     // A zero-length journal after a clean commit needs no recovery.
     if journal.is_some_and(|(size, ..)| size > 0) {
-        return Err(Error::Invalid(JOURNAL_PRESENT));
+        return Err(Error::SessionInUse(JOURNAL_PRESENT));
     }
     Ok((stamp(path)?, stamp(&sidecar(path, "-wal"))?, journal))
 }
@@ -647,7 +641,7 @@ impl Watched {
     fn no_wal(&self) -> Result<()> {
         for path in &self.paths {
             if exists(&sidecar(path, "-wal"))? {
-                return Err(Error::Invalid(WAL_PRESENT));
+                return Err(Error::SessionInUse(WAL_PRESENT));
             }
         }
         Ok(())
