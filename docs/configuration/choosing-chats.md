@@ -176,7 +176,7 @@ To find an id, run one backup first. Then use any of these:
 At the start of each backup, the backup rewrites a positive id in your lists to its `-100` form when the archive already holds that chat. The log reports only counts: how many ids it rewrote and how many configured ids are not in the archive yet. It never prints the ids.
 
 !!! danger "A typo in an id list stops startup"
-    Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup with Python's generic `invalid literal for int()` error. The error does not say which variable is wrong, so check every id list when you see it.
+    Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup. In 10.0, the error names the variable (`error: <VAR>: expected an integer.`). In 9.x, Python stops with a generic `invalid literal for int()` error that does not name the variable, so check every id list when you see it.
 
 ## Archived chats
 

@@ -56,7 +56,7 @@ Set these in the backup service's environment, for example in `.env`.
 The URL and the headers are static. Only the body is templated.
 
 !!! warning "A bad setting turns the webhook off quietly"
-    Only an invalid `EVENT_WEBHOOK_ENABLED` stops startup. A bad URL, method, headers, events or chat id list logs one warning that names the variable and ends with `event webhook disabled`. The backup keeps running without the webhook. Check the logs after every change to an `EVENT_WEBHOOK_*` value.
+    Only an invalid `EVENT_WEBHOOK_ENABLED` stops startup. A bad URL, method, headers, events or chat id list logs one warning that names the variable and ends with `webhook disabled`. The backup keeps running without the webhook. Check the logs after every change to an `EVENT_WEBHOOK_*` value.
 
 When the configuration is valid, startup logs the method and the selected events, for example:
 
