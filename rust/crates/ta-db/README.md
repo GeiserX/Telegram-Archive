@@ -41,16 +41,18 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
   the active search path. A legacy estimate follows the entrypoint's checks
   through `018`. Migration validates the layout separately before using it.
 - Call `db.migrate().await?` on a writable connection with other writers
-  stopped. PostgreSQL adds a partial index on completion time and id for
-  finished transcripts. At the head revision a role without permission to
-  create this index can continue without it. A read-only SQLite archive already at the head revision still
+  stopped. After commit PostgreSQL builds a partial index on completion
+  time and id for finished transcripts with `CREATE INDEX CONCURRENTLY`.
+  Writes can continue during this step. The next migration retries an
+  interrupted build. A role without permission to create this index can
+  continue without it. A read-only SQLite archive already at the head revision still
   migrates: `migrate_report()` lists the optional change feed indexes it could
   not create, and `Migrated::warning()` gives the line to show. A read-only
   archive that needs a required migration fails. Empty databases get all 24 tables, indexes, search objects,
   default account 1 and Alembic bookkeeping. SQLite uses FTS5 when compiled
   in. PostgreSQL needs generated column support and permission to install
   `pg_trgm` if absent. Run migrations in one application schema.
-- A single transaction covers the rewrite, data repairs, search indexes,
+- A single transaction covers the rewrite, data repairs, required search indexes,
   and final stamp. PostgreSQL takes the Alembic advisory lock and reshapes
   keys in place. For a SQLite file that needs a key rewrite, stop readers
   too. The migrator claims exclusive access and checks for free space of at

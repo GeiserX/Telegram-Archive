@@ -1035,6 +1035,13 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
         result
     };
     let without = page().await;
+    let options = ta_db::postgres_options(&url)
+        .unwrap()
+        .options([("default_transaction_read_only", "on")]);
+    let reader = Database::Postgres(sqlx::PgPool::connect_with(options).await.unwrap());
+    let skipped = reader.migrate_report().await.unwrap().skipped_indexes;
+    assert_eq!(skipped, ta_db::POSTGRES_CHANGE_INDEXES);
+    reader.close().await;
     // A concurrent build installs its catalog entry, then waits for
     // pre-existing writers. Force that wait to fail, leaving INVALID.
     let mut writer = pg.begin().await.unwrap();
@@ -1058,6 +1065,8 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     assert!(matches!(error, sqlx::Error::Database(e) if e.code().as_deref() == Some("55P03")));
     writer.rollback().await.unwrap();
     drop(builder);
+    let [index] = ta_db::POSTGRES_CHANGE_INDEXES;
+    assert!(!db.capabilities().await.unwrap().has_index(index));
     assert_eq!(page().await, without);
     db.migrate().await.unwrap();
     let ready: bool = sqlx::query_scalar(
@@ -1067,5 +1076,6 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     .await
     .unwrap();
     assert!(ready, "migrate must rebuild an invalid transcript index");
+    assert!(db.capabilities().await.unwrap().has_index(index));
     assert_eq!(page().await, without);
 }
