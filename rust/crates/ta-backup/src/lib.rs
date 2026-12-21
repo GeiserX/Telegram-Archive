@@ -561,7 +561,7 @@ impl Archive {
             }
             Err(error) => return Err(error),
         }
-        self.statistics(now).await
+        self.statistics().await
     }
 
     async fn refresh_topics(
