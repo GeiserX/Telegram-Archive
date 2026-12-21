@@ -1074,6 +1074,18 @@ mod tests {
     }
 
     #[test]
+    fn native_check_failure_omits_docker_compose() {
+        let mut r = report(Role::Backup, &[]);
+        r.errors.push("BATCH_SIZE: expected an integer.".into());
+        let (code, out, _) = call(&r, &["check"]);
+        assert_eq!(code, EXIT_INVALID);
+        assert!(
+            !out.contains("docker compose"),
+            "native config check should not suggest docker compose:\n{out}"
+        );
+    }
+
+    #[test]
     fn rollback_items_appear_only_with_for_9_and_count_as_warnings() {
         let mut r = report(Role::Backup, &[]);
         r.rollback
