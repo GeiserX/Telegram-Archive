@@ -158,14 +158,14 @@ async fn a_scoped_total_counts_visible_chats_without_messages() {
     let db = setup().await;
     sqlx::raw_sql(
         "INSERT INTO chats (account_id,id,ref,type,title,last_synced_message_id) VALUES
-        (1,51,c1,private,Test User,0),(1,52,c2,private,Test User,0),
-        (1,53,c3,private,Test User,0),(1,54,c4,private,Test User,0),
-        (1,55,c5,private,Test User,0),(1,56,c6,private,Test User,0),
-        (1,57,c7,private,Test User,0),(1,58,c8,private,Test User,0);
+        (1,51,'c1','private','Test User',0),(1,52,'c2','private','Test User',0),
+        (1,53,'c3','private','Test User',0),(1,54,'c4','private','Test User',0),
+        (1,55,'c5','private','Test User',0),(1,56,'c6','private','Test User',0),
+        (1,57,'c7','private','Test User',0),(1,58,'c8','private','Test User',0);
         INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted,text) VALUES
-        (1,51,1,2025-01-01,0,0,0,hello),(1,52,1,2025-01-01,0,0,0,hello),
-        (1,53,1,2025-01-01,0,0,0,hello),(1,54,1,2025-01-01,0,0,0,hello),
-        (1,55,1,2025-01-01,0,0,0,hello);",
+        (1,51,1,'2025-01-01',0,0,0,'hello'),(1,52,1,'2025-01-01',0,0,0,'hello'),
+        (1,53,1,'2025-01-01',0,0,0,'hello'),(1,54,1,'2025-01-01',0,0,0,'hello'),
+        (1,55,1,'2025-01-01',0,0,0,'hello');",
     )
     .execute(pool(&db))
     .await
