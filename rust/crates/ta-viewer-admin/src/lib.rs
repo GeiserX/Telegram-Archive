@@ -190,11 +190,14 @@ fn invalid(location: &str, name: &str, kind: &str, msg: &str) -> Error {
 
 fn integer(raw: &str, location: &str, name: &str) -> Result<i64> {
     raw.trim().parse().map_err(|_| {
-        invalid(
-            location,
-            name,
-            "int_parsing",
-            "Input should be a valid integer",
+        Error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!([{
+                "type": "int_parsing",
+                "loc": [location, name],
+                "msg": "Input should be a valid integer, unable to parse string as an integer",
+                "input": raw
+            }]),
         )
     })
 }

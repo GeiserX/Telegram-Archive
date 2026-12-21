@@ -46,12 +46,19 @@ async fn resolve(
     Ok((chat, (kind == "private").then_some(account)))
 }
 
-fn invalid(param: &str, kind: &str, msg: &str) -> Response {
+fn invalid(param: &str, input: &str, kind: &str, msg: &str, ctx: Option<Value>) -> Response {
+    let mut item = json!({
+        "type": kind,
+        "loc": ["query", param],
+        "msg": msg,
+        "input": input
+    });
+    if let Some(ctx) = ctx {
+        item["ctx"] = ctx;
+    }
     (
         StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({"detail":[{
-            "loc":["query",param],"msg":msg,"type":kind
-        }]})),
+        Json(json!({"detail": [item]})),
     )
         .into_response()
 }
@@ -62,48 +69,48 @@ pub(crate) async fn read(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response> {
     let principal = user(principal)?;
-    let limit = match params
-        .get("limit")
-        .map_or("50", String::as_str)
-        .trim()
-        .parse::<i64>()
-    {
+    let raw_limit = params.get("limit").map_or("50", String::as_str);
+    let limit = match raw_limit.trim().parse::<i64>() {
         Ok(n @ 1..=200) => n as usize,
         Ok(n) if n < 1 => {
             return Ok(invalid(
                 "limit",
+                raw_limit,
                 "greater_than_equal",
                 "Input should be greater than or equal to 1",
+                Some(json!({"ge": 1})),
             ));
         }
         Ok(_) => {
             return Ok(invalid(
                 "limit",
+                raw_limit,
                 "less_than_equal",
                 "Input should be less than or equal to 200",
+                Some(json!({"le": 200})),
             ));
         }
         Err(_) => {
             return Ok(invalid(
                 "limit",
+                raw_limit,
                 "int_parsing",
-                "Input should be a valid integer",
+                "Input should be a valid integer, unable to parse string as an integer",
+                None,
             ));
         }
     };
-    let reactions = match params
-        .get("reactions")
-        .map_or("false", String::as_str)
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let raw_reactions = params.get("reactions").map_or("false", String::as_str);
+    let reactions = match raw_reactions.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "y" | "t" | "1" => true,
         "false" | "no" | "off" | "n" | "f" | "0" => false,
         _ => {
             return Ok(invalid(
                 "reactions",
+                raw_reactions,
                 "bool_parsing",
-                "Input should be a valid boolean",
+                "Input should be a valid boolean, unable to interpret input",
+                None,
             ));
         }
     };
