@@ -1,7 +1,7 @@
 """Checks for README doc links, 9.x tag links, and Docker removal steps (#936, #975, #977, #1011)."""
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
@@ -21,9 +21,7 @@ def test_readme_and_upgrading_link_v9_15_1_files():
     for path in (README, UPGRADING_DOC):
         text = path.read_text(encoding="utf-8")
         assert "blob/v9.15.1/README.md" in text, f"{path.name} missing v9.15.1 README link"
-        assert (
-            "blob/v9.15.1/docker-compose.yml" in text
-        ), f"{path.name} missing v9.15.1 docker-compose.yml link"
+        assert "blob/v9.15.1/docker-compose.yml" in text, f"{path.name} missing v9.15.1 docker-compose.yml link"
 
 
 def test_docker_removal_section_covers_data_env_and_images():

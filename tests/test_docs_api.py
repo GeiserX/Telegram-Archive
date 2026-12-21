@@ -1,8 +1,8 @@
 """Checks for HTTP API reference, edit_hide contract, and CHANGELOG (#971 #974 #987 #989 #1000 #1001 #1004)."""
 
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 API = ROOT / "docs" / "reference" / "api.md"
@@ -34,7 +34,7 @@ def test_api_errors_table_documents_422_list_detail():
 
 def test_api_chats_order_and_changes_new_messages_recipe():
     text = API.read_text(encoding="utf-8")
-    chats_row = [l for l in text.splitlines() if l.startswith("| `GET /api/chats` |")]
+    chats_row = [line for line in text.splitlines() if line.startswith("| `GET /api/chats` |")]
     assert chats_row
     assert "last_message_date" in chats_row[0]
     m = re.search(r"`/api/changes` lists(.*?)(?=^## |\Z)", text, re.M | re.S)
@@ -48,7 +48,7 @@ def test_edit_hide_stays_integer_on_message_routes():
     assert "`edit_hide` is now `true`, `false` or `null`" not in up
     assert "stays `0`, `1` or `null`" in up
     api = API.read_text(encoding="utf-8")
-    line11 = [l for l in api.splitlines() if "Flags are JSON booleans" in l]
+    line11 = [line for line in api.splitlines() if "Flags are JSON booleans" in line]
     assert line11
     assert "edit_hide" in line11[0]
     assert "`0`, `1` or `null`" in line11[0]
@@ -61,8 +61,8 @@ def test_push_subscribe_invalid_keys_in_api_and_changelog():
 
 def test_api_documents_total_capped_and_oidc_enabled():
     text = API.read_text(encoding="utf-8")
-    search_row = [l for l in text.splitlines() if l.startswith("| `GET /api/search/messages` |")]
-    tags_row = [l for l in text.splitlines() if l.startswith("| `GET /api/tags/{tag}` |")]
+    search_row = [line for line in text.splitlines() if line.startswith("| `GET /api/search/messages` |")]
+    tags_row = [line for line in text.splitlines() if line.startswith("| `GET /api/tags/{tag}` |")]
     assert search_row and "total_capped" in search_row[0] and "total" in search_row[0]
     assert tags_row and "total_capped" in tags_row[0] and "total" in tags_row[0]
     m = re.search(r"### Check the session(.*?)### ", text, re.S)
@@ -105,10 +105,12 @@ def test_api_json_examples_use_utc_z_and_booleans():
 
 def test_api_by_date_fallback_and_notifications_settings_shapes():
     text = API.read_text(encoding="utf-8")
-    by_date_row = [l for l in text.splitlines() if l.startswith("| `GET /api/chats/{chat_ref}/messages/by-date`")]
+    by_date_row = [
+        line for line in text.splitlines() if line.startswith("| `GET /api/chats/{chat_ref}/messages/by-date`")
+    ]
     assert by_date_row
     assert not by_date_row[0].rstrip().endswith(", or 404 |")
     assert "before that day" in by_date_row[0]
-    notif_row = [l for l in text.splitlines() if l.startswith("| `GET /api/notifications/settings` |")]
+    notif_row = [line for line in text.splitlines() if line.startswith("| `GET /api/notifications/settings` |")]
     assert notif_row
     assert "reason" in notif_row[0]

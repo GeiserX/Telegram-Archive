@@ -1,7 +1,7 @@
 """Checks for operations, config, and CLI doc accuracy (#933, #964, #973, #979, #994)."""
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"
@@ -25,14 +25,8 @@ def test_upgrading_step1_uses_run_no_deps():
     assert m, "Missing #record-100 section"
     section = m.group(1)
     assert "docker compose run --rm --no-deps telegram-backup alembic current" in section
-    assert (
-        "docker compose run --rm --no-deps telegram-backup python -m telegram_archive status --json"
-        in section
-    )
-    assert (
-        "docker compose run --rm --no-deps telegram-backup python -m telegram_archive stats"
-        in section
-    )
+    assert "docker compose run --rm --no-deps telegram-backup python -m telegram_archive status --json" in section
+    assert "docker compose run --rm --no-deps telegram-backup python -m telegram_archive stats" in section
 
 
 def test_troubleshooting_bash_blocks_use_archive_tg_not_legacy_python():
