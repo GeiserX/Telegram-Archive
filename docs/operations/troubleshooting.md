@@ -40,7 +40,7 @@ Two setups read as unhealthy even when nothing is wrong:
 
 The viewer image checks `/api/health` on `127.0.0.1` at the viewer's `VIEWER_PORT` (default `8000`). Use the port inside the container. Changing only the published host port leaves the check unchanged. An explicit `HEALTHCHECK_URL` overrides the entire URL.
 
-Docker runs the check every 30 seconds, with a 30-second start period and 3 retries. The endpoint needs no login. It answers `{"status":"ok","database":"connected"}`, or HTTP 503 with `{"status":"degraded","database":"unreachable"}` when a database query fails.
+Docker runs the check every 30 seconds, with a 600-second start period and 3 retries. The viewer can become healthy as soon as the first check succeeds. The endpoint needs no login. It answers `{"status":"ok","database":"connected"}`, or HTTP 503 with `{"status":"degraded","database":"unreachable"}` when a database query fails.
 
 From the host running the stock compose file:
 

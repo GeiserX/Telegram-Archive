@@ -213,7 +213,8 @@ ENV VIEWER_WEB_DIR=/app/telegram_archive/web VIEWER_HOST=0.0.0.0 VIEWER_PORT=800
 USER telegram
 VOLUME ["/data"]
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+# Allow time for the viewer to wait for the backup's first database migration.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
     CMD ["/usr/local/bin/check-viewer"]
 # The viewer drains requests on Ctrl+C.
 STOPSIGNAL SIGINT

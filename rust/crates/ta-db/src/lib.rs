@@ -9,6 +9,7 @@ mod schema;
 mod settings;
 mod share;
 mod stamp;
+mod startup;
 mod viewer;
 
 pub use connect::{connect, postgres_options, read_stamp, sqlite_in_memory};
@@ -24,6 +25,7 @@ pub use share::{
 };
 use sqlx::{PgPool, SqlitePool};
 pub use stamp::Stamp;
+pub use startup::{optional_viewer_startup, viewer_startup};
 pub use viewer::AvatarPhotos;
 
 #[derive(Clone, Debug)]
@@ -92,7 +94,22 @@ pub enum Error {
     /// `user@host:port/database`, never its password or query string.
     /// `cause` is the driver's own text.
     #[error("could not open archive database {target}: {cause}")]
-    OpenAt { target: String, cause: String },
+    OpenAt {
+        target: String,
+        cause: String,
+        // Preserve the type without making callers parse driver text or log the target.
+        kind: Box<Error>,
+    },
+    #[error("archive database operation failed")]
+    Postgres(String),
+    #[error("archive database operation failed")]
+    SqliteAccess(i32),
+    #[error("file not found")]
+    SqliteNotFound(i32),
+    #[error("archive database operation failed")]
+    PermissionDenied,
+    #[error("archive database operation failed")]
+    PoolTimedOut,
     #[error("archive database operation failed")]
     Sql,
     /// SQLite 5, after waiting DATABASE_TIMEOUT.
@@ -146,13 +163,33 @@ pub enum Error {
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        sqlite_code(&error)
-            .and_then(Self::sqlite)
-            .unwrap_or(Self::Sql)
+        if let Some(code) = sqlite_code(&error) {
+            return Self::sqlite_failure(code);
+        }
+        match error {
+            sqlx::Error::PoolTimedOut => Self::PoolTimedOut,
+            sqlx::Error::Database(e)
+                if e.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    .is_some() =>
+            {
+                Self::Postgres(e.code().unwrap_or_default().into_owned())
+            }
+            sqlx::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Self::PermissionDenied
+            }
+            _ => Self::Sql,
+        }
     }
 }
 
 impl Error {
+    fn sqlite_failure(code: i32) -> Self {
+        match code & 0xff {
+            3 | 14 => Self::SqliteAccess(code),
+            _ => Self::sqlite(code).unwrap_or(Self::Sql),
+        }
+    }
+
     /// The advice for a SQLite result code, extended or primary.
     fn sqlite(code: i32) -> Option<Self> {
         match code & 0xff {

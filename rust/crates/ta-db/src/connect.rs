@@ -485,9 +485,11 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
             // A lock or a read-only file often shows only here, on the first
             // read. Name the file with the advice, as an open failure does.
             let named = |error: Error| match error {
-                Error::Busy | Error::Locked | Error::ReadOnly | Error::Full => {
-                    open_failed(pool.connect_options().get_filename().display(), error)
-                }
+                Error::Busy | Error::Locked | Error::ReadOnly | Error::Full => open_failed(
+                    pool.connect_options().get_filename().display(),
+                    error.to_string(),
+                    error,
+                ),
                 error => error,
             };
             let mut conn = pool.acquire().await.map_err(|e| named(e.into()))?;
@@ -533,7 +535,7 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Re
     if !memory && create {
         if let Some(parent) = options.get_filename().parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|error| open_failed(options.get_filename().display(), error))?;
+                .map_err(|error| open_io(options.get_filename().display(), error))?;
         }
         options = options.create_if_missing(true);
     }
@@ -564,17 +566,27 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Re
             .idle_timeout(None)
             .max_lifetime(None);
     }
-    let target = options.get_filename().display().to_string();
+    let target = options.get_filename().to_path_buf();
     pool.connect_with(options)
         .await
         .map(Database::Sqlite)
         .map_err(|error| {
             // SQLITE_NOTADB stays its own error: status reports such a file
             // with the 9.x diagnostic.
-            if crate::sqlite_code(&error).map(|code| code & 0xff) == Some(26) {
-                Error::NotDatabase
-            } else {
-                open_failed(target, sqlx_cause(&error))
+            match crate::sqlite_code(&error) {
+                Some(code) if code & 0xff == 26 => Error::NotDatabase,
+                // A non-creating open also reports CANTOPEN for a missing
+                // archive. A failed permission check must not look missing.
+                Some(code)
+                    if code & 0xff == 14
+                        && !create
+                        && !memory
+                        && matches!(target.try_exists(), Ok(false)) =>
+                {
+                    let kind = Error::SqliteNotFound(code);
+                    open_failed(target.display(), kind.to_string(), kind)
+                }
+                _ => open_failed(target.display(), sqlx_cause(&error), error.into()),
             }
         })
 }
@@ -618,24 +630,35 @@ async fn postgres(opts: PgConnectOptions, acquire: Duration) -> Result<Database>
                         let _ = conn.close().await;
                         None
                     }
-                    Err(error) => Some(sqlx_cause(&error)),
+                    Err(error) => Some(error),
                 }
             };
-            let cause = tokio::time::timeout(PROBE, probe)
+            let error = tokio::time::timeout(PROBE, probe)
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| sqlx_cause(&sqlx::Error::PoolTimedOut));
-            Err(open_failed(target, cause))
+                .unwrap_or(sqlx::Error::PoolTimedOut);
+            Err(open_failed(target, sqlx_cause(&error), error.into()))
         }
-        Err(error) => Err(open_failed(target, sqlx_cause(&error))),
+        Err(error) => Err(open_failed(target, sqlx_cause(&error), error.into())),
     }
 }
 
-fn open_failed(target: impl ToString, cause: impl ToString) -> Error {
+fn open_io(target: impl ToString, error: std::io::Error) -> Error {
+    let kind = match error.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            Error::PermissionDenied
+        }
+        _ => Error::Open,
+    };
+    open_failed(target, error, kind)
+}
+
+fn open_failed(target: impl ToString, cause: impl ToString, kind: Error) -> Error {
     Error::OpenAt {
         target: target.to_string(),
         cause: cause.to_string(),
+        kind: Box::new(kind),
     }
 }
 
@@ -692,7 +715,7 @@ pub(crate) fn sqlite_file(opts: &SqliteConnectOptions) -> Result<Option<std::pat
     }
     std::path::absolute(opts.get_filename())
         .map(Some)
-        .map_err(|error| open_failed(opts.get_filename().display(), error))
+        .map_err(|error| open_io(opts.get_filename().display(), error))
 }
 
 /// Whether SQLite options open a memory database, which a second pool cannot
@@ -728,10 +751,7 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
                 .read_only(true)
                 .create_if_missing(false);
             let target = opts.get_filename().display().to_string();
-            let failed = |cause: String| Error::OpenAt {
-                target: target.clone(),
-                cause,
-            };
+            let failed = |cause: String| open_failed(&target, cause, Error::Open);
             if !opts.get_filename().is_file() {
                 return Err(failed("no such file".into()));
             }
@@ -746,10 +766,8 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
         }
         Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
             let opts = postgres_options(url)?.disable_statement_logging();
-            let failed = |e: sqlx::Error| Error::OpenAt {
-                target: postgres_target(&opts),
-                cause: e.to_string(),
-            };
+            let failed =
+                |e: sqlx::Error| open_failed(postgres_target(&opts), e.to_string(), e.into());
             let mut conn = opts.connect().await.map_err(failed)?;
             sqlx::query("SET default_transaction_read_only = on")
                 .execute(&mut conn)
@@ -965,7 +983,7 @@ mod tests {
         mode(0o555).unwrap();
         let opened = connect(&url).await.err();
         mode(0o755).unwrap();
-        let Some(Error::OpenAt { target, cause }) = opened else {
+        let Some(Error::OpenAt { target, cause, .. }) = opened else {
             panic!("{opened:?}")
         };
         assert_eq!(
@@ -1147,7 +1165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("archive.db");
         let url = format!("sqlite:///{}", file.display());
-        let Err(Error::OpenAt { target, cause }) = read_stamp(&url).await else {
+        let Err(Error::OpenAt { target, cause, .. }) = read_stamp(&url).await else {
             panic!("a missing file must name itself");
         };
         assert_eq!(

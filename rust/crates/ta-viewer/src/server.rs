@@ -1,5 +1,6 @@
 use crate::{ViewerConfig, router};
 use std::{process::ExitCode, time::Duration};
+use ta_db::{optional_viewer_startup, viewer_startup};
 use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot};
 
 pub fn serve() -> ExitCode {
@@ -116,50 +117,57 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
         .map_err(|_| "Invalid VIEWER_PORT")?;
     let mut config = ViewerConfig::from_env()?;
     let settings = ta_config::Config::viewer_from_env().map_err(|_| "Invalid archive settings")?;
-    let db = ta_db::Database::from_config(&settings)
-        .await
-        .map_err(|_| "Cannot open archive database")?;
-    db.initialize_viewer()
-        .await
-        .map_err(|_| "Cannot prepare archive schema")?;
-    ta_viewer_access::protect_sessions(&db)
-        .await
-        .map_err(|_| "Could not protect viewer sessions. Check database write permissions.")?;
-    match db.backup_database_matches(&settings.backup_path).await {
-        Ok(Some(true)) => (),
-        Ok(Some(false)) => eprintln!(
-            "warning: Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount."
-        ),
-        Ok(None) => eprintln!(
-            "warning: The backup database location could not be verified. Check the viewer and backup select the same archive."
-        ),
-        Err(_) => eprintln!("warning: Could not check the backup database identity."),
+    let db = viewer_startup("Cannot open archive database", || {
+        ta_db::Database::from_config(&settings)
+    })
+    .await?;
+    viewer_startup("Cannot prepare archive schema", || db.initialize_viewer()).await?;
+    viewer_startup("Could not protect viewer sessions", || {
+        ta_viewer_access::protect_sessions(&db)
+    })
+    .await?;
+    if let Some(matched) =
+        optional_viewer_startup("Could not check the backup database identity", || {
+            db.backup_database_matches(&settings.backup_path)
+        })
+        .await?
+    {
+        match matched {
+            Some(true) => (),
+            Some(false) => eprintln!(
+                "warning: Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount."
+            ),
+            None => eprintln!(
+                "warning: The backup database location could not be verified. Check the viewer and backup select the same archive."
+            ),
+        }
     }
-    // Everything that can still fail runs before the start check, so a failed
-    // start keeps the record of the last clean stop. The address is bound but
-    // nothing is served until the check has committed.
+    // Resolve router settings and bind before consuming the clean-stop record.
+    // Nothing is served until the check has committed.
     let transcripts = ta_viewer_transcripts::router(db.clone())?;
     let transcript_callback = ta_viewer_transcripts::public_router(db.clone())?;
     let listener = TcpListener::bind((host.trim(), port))
         .await
         .map_err(|_| "Cannot bind viewer address")?;
+    start_statistics(&db, &settings).await?;
+    let prepared = ta_viewer_events::prepare(db.clone()).await?;
     // Committed before push delivery starts and before any request is answered.
-    let cleared = ta_viewer_events::clean_stop::settle(&db)
-        .await
-        .map_err(|_| "Could not check push subscriptions. Check database write permissions.")?;
+    let cleared = viewer_startup("Could not check push subscriptions", || {
+        ta_viewer_events::clean_stop::settle(&db)
+    })
+    .await?;
     if cleared > 0 {
         eprintln!(
             "Cleared {cleared} stored push subscriptions at start. \
              Browsers subscribe again when the app is opened."
         );
     }
-    start_statistics(&db, &settings).await;
     config.database = Some(match &db {
         ta_db::Database::Sqlite(pool) => crate::DatabaseProbe::Sqlite(pool.clone()),
         ta_db::Database::Postgres(pool) => crate::DatabaseProbe::Postgres(pool.clone()),
     });
     let (events, internal, push, updates, delivery) =
-        ta_viewer_events::split_routes(db.clone(), &settings.database_path).await;
+        ta_viewer_events::split_routes(prepared, &settings.database_path);
     let (changes, mut incoming) =
         tokio::sync::broadcast::channel::<ta_viewer_transcripts::TranscriptChange>(128);
     tokio::spawn(async move {
@@ -207,19 +215,20 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     Ok((listener, app, Stopping { db, delivery }))
 }
 
-async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
-    if ta_viewer_stats::initialize(db, settings.backup_path.clone())
-        .await
-        .is_err()
-    {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "Initial statistics unavailable");
-    }
+async fn start_statistics(
+    db: &ta_db::Database,
+    settings: &ta_config::Config,
+) -> Result<(), String> {
+    optional_viewer_startup("Initial statistics unavailable", || {
+        ta_viewer_stats::initialize(db, settings.backup_path.clone())
+    })
+    .await?;
     tokio::spawn(ta_viewer_stats::daily(
         db.clone(),
         settings.backup_path.clone(),
         settings.viewer.clone(),
     ));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -252,7 +261,7 @@ mod tests {
             unreachable!()
         };
         let _before = ta_clock::fix("2026-07-01T04:59:00Z".parse().unwrap());
-        start_statistics(&db, &settings).await;
+        start_statistics(&db, &settings).await.unwrap();
         sqlx::query(
             "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
              VALUES (1,41,'a','private',0)",
