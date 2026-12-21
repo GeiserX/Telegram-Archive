@@ -282,6 +282,37 @@ async fn an_account_head_of_zero_takes_a_fresh_baseline() {
 }
 
 #[tokio::test]
+async fn refuses_hot_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("archive");
+    let [live, backup, _] = telethon_files(&dir);
+    fs81_session(&live, &random_key()).await;
+    fs::copy(&live, backup).unwrap();
+    let journal = root.path().join("archive.session-journal");
+    fs::write(&journal, b"pending rollback").unwrap();
+
+    let err = import_if_missing(&dir).await.map(|_| ()).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("-journal"), "{message}");
+    assert!(message.contains("start and stop 9.x once"), "{message}");
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&journal).unwrap(), b"pending rollback");
+
+    // An empty journal is safe, but its disappearance during import is a change.
+    fs::write(&journal, []).unwrap();
+    let staged = stage_if_missing(&dir, std::future::pending())
+        .await
+        .unwrap()
+        .unwrap();
+    fs::remove_file(&journal).unwrap();
+    assert!(matches!(staged.publish(), Err(Error::Invalid(CHANGED))));
+    assert!(!dir.exists());
+
+    fs::write(&journal, []).unwrap();
+    assert!(import_if_missing(&dir).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_closes() {
     let root = tempfile::tempdir().unwrap();
     let sessions = root.path().join("session");
@@ -3083,6 +3114,24 @@ async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_liv
 
     let result = import_if_missing(&dir).await;
     assert_eq!(result.unwrap().unwrap().auth_key_id, key_id(&key));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn imports_when_only_the_rollback_journal_name_is_too_long() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("n".repeat(241));
+    let [live, _, _] = telethon_files(&dir);
+    // The session and its WAL fit in 255 bytes, but its rollback journal cannot.
+    assert!(sidecar(&live, "-wal").file_name().unwrap().len() <= 255);
+    assert!(sidecar(&live, "-journal").file_name().unwrap().len() > 255);
+    let key = random_key();
+    let short = root.path().join("short.session");
+    fs81_session(&short, &key).await;
+    fs::rename(short, live).unwrap();
+
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
 }
 
 #[cfg(unix)]

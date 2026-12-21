@@ -342,6 +342,34 @@ async fn stamp(f: &Fixture) -> Option<String> {
     stamp
 }
 
+#[test]
+fn schedule_logs_capture_mode() {
+    let f = Fixture::new();
+    // No session store, so startup fails before connecting to Telegram.
+    let (_, err) = invoke(
+        f.command()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .env("SCHEDULE", "0 * * * *")
+            .env("ENABLE_LISTENER", "true")
+            .arg("schedule"),
+        1,
+    );
+    let (_, after_schema) = err
+        .split_once("Database schema is up to date.")
+        .unwrap_or_else(|| panic!("missing schema message: {err}"));
+    assert!(
+        after_schema.contains("Capture mode: real time; full pass on SCHEDULE (0 * * * *)"),
+        "{err}"
+    );
+    assert!(
+        after_schema.contains("SCHEDULE runs a full pass 24 times a day"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn container_migrates_only_the_selected_archive_and_preserves_json() {
     for prefix in [

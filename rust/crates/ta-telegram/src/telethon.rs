@@ -193,7 +193,7 @@ pub(crate) async fn stage_if_missing(
 }
 
 /// Why an import stops instead of trying the 9.x backups. The lock is the
-/// exact guard against a 9.x that takes it. The other two are best effort for
+/// exact guard against a 9.x that takes it. The other checks are best effort for
 /// an older 9.x: stopping 9.x before the first start is what makes an import
 /// safe.
 const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the session folder, \
@@ -205,12 +205,18 @@ const DANGLING: &str = "Telethon session: it is a symbolic link to a file that d
 const WAL_PRESENT: &str = "Telethon session: a -wal file is present next to it, so 9.x may \
     still have it open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite \
     can check the log in, then try again";
+const JOURNAL_PRESENT: &str = "Telethon session: a non-empty -journal file is present next to it. \
+    If 9.x is running, stop it. Then start and stop 9.x once so SQLite can roll back the journal. \
+    Retry the import";
 const CHANGED: &str = "Telethon session: it changed during the import, so 9.x may still be \
     running. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
     the log in, then try again";
 
 fn busy(e: &Error) -> bool {
-    matches!(e, Error::Invalid(m) if *m == LOCK_HELD || *m == WAL_PRESENT || *m == CHANGED)
+    matches!(
+        e,
+        Error::Invalid(LOCK_HELD | WAL_PRESENT | JOURNAL_PRESENT | CHANGED)
+    )
 }
 
 /// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
@@ -283,8 +289,8 @@ struct Live {
     given: PathBuf,
     /// The real file, resolved once when the lock was taken, as 9.x does.
     real: PathBuf,
-    /// The file and its `-wal` as seen right after the lock was taken.
-    seen: (Stamp, Stamp),
+    /// The file and its SQLite sidecars as seen right after the lock was taken.
+    seen: SessionStamps,
     /// Kept open for the whole import; `None` where locking is unsupported.
     /// Declared before `_import`, so it is released first: the next v10
     /// start in the queue must find it free.
@@ -343,7 +349,7 @@ async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<
     // Seen only with the lock held: every candidate must find the live file
     // as it was here, so a write or a restore between candidates stops the
     // import instead of passing unseen.
-    let seen = (stamp(&real)?, stamp(&wal_path(&real))?);
+    let seen = session_stamps(&real)?;
     Ok(Live {
         given: session.to_owned(),
         real,
@@ -389,7 +395,7 @@ async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Opt
 
 /// Build a new native store for the configured `session_path` (at
 /// [`store_dir`]) from the Telethon file `source`, which may sit anywhere.
-/// The lock and the `-wal` check cover the account's live Telethon file as
+/// The lock and sidecar checks cover the account's live Telethon file as
 /// well as `source`, because that is the file 9.x opens. Refuses an existing
 /// store with `ErrorKind::AlreadyExists`, and a file without an
 /// authorization key with `Error::Unauthorized`. `source` is only read,
@@ -567,17 +573,17 @@ async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telet
     Ok((result?, copied))
 }
 
-/// The real path of a file: SQLite resolves symlinks and keeps its `-wal`
+/// The real path of a file: SQLite resolves symlinks and keeps its sidecars
 /// beside the real file, so the copy, the log check and the stamps use it.
 /// A missing file keeps its given path.
 fn real_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-fn wal_path(path: &Path) -> PathBuf {
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    PathBuf::from(wal)
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// The files whose state decides whether a copy can be published: the
@@ -595,7 +601,22 @@ struct Watched {
 }
 
 type Stamp = Option<(u64, std::time::SystemTime, u64)>;
-type Stamps = Vec<(Stamp, Stamp)>;
+type SessionStamps = (Stamp, Stamp, Stamp);
+type Stamps = Vec<SessionStamps>;
+
+fn session_stamps(path: &Path) -> Result<SessionStamps> {
+    // A session and its WAL can fit even when the longer journal name cannot.
+    let journal = match stamp(&sidecar(path, "-journal")) {
+        Err(Error::File(e)) if e.kind() == std::io::ErrorKind::InvalidFilename => None,
+        result => result?,
+    };
+    // SQLite may need the journal to roll back an interrupted transaction.
+    // A zero-length journal after a clean commit needs no recovery.
+    if journal.is_some_and(|(size, ..)| size > 0) {
+        return Err(Error::Invalid(JOURNAL_PRESENT));
+    }
+    Ok((stamp(path)?, stamp(&sidecar(path, "-wal"))?, journal))
+}
 
 impl Watched {
     /// `live` is already resolved, once, when the lock was taken.
@@ -610,19 +631,16 @@ impl Watched {
     /// Refuse when any watched file has a write-ahead log, of any size.
     fn no_wal(&self) -> Result<()> {
         for path in &self.paths {
-            if exists(&wal_path(path))? {
+            if exists(&sidecar(path, "-wal"))? {
                 return Err(Error::Invalid(WAL_PRESENT));
             }
         }
         Ok(())
     }
 
-    /// Size, mtime and inode of every watched file and its log.
+    /// Size, mtime and inode of every watched file and its SQLite sidecars.
     fn stamps(&self) -> Result<Stamps> {
-        self.paths
-            .iter()
-            .map(|path| Ok((stamp(path)?, stamp(&wal_path(path))?)))
-            .collect()
+        self.paths.iter().map(|path| session_stamps(path)).collect()
     }
 }
 
