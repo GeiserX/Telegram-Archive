@@ -188,3 +188,10 @@ jobs:
             echo "::error::The UNC path test was skipped."
             exit 1
           fi
+
+      # Keep this log separate so the UNC guard above only checks the session
+      # copy tests. Pytest -rs records the reason for every expected Windows skip.
+      - name: Run the rollback helper tests
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m pytest tests/test_prepare_viewer_rollback.py -v -rs | tee prepare-viewer-rollback.log
