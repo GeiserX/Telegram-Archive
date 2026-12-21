@@ -66,12 +66,6 @@ fn main() -> ExitCode {
         if validates
             && let Some(config) = loaded.config()
             && let Err(error) = ta_db::Database::check_config(config)
-            && (!matches!(error, ta_db::Error::InvalidDbType(_))
-                || !loaded
-                    .report
-                    .errors
-                    .iter()
-                    .any(|e| e.starts_with("DB_TYPE:")))
         {
             loaded.report.errors.push(format!("DATABASE_URL: {error}"));
         }
