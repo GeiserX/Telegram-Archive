@@ -25,6 +25,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
 - OpenID Connect single sign-on now checks the ID token signature. The provider's discovery document must include `jwks_uri` and `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, the viewer accepts only `HS256` with an `OIDC_CLIENT_SECRET` of at least 32 characters. Providers that worked on 9.15.1 without meeting one of those rules are refused.
+- In Shared media, a round video tile now opens in the media viewer like other videos so the counter matches the Photos & Videos tab total (in 9.15.1 it jumped to the message; **Show in chat** still goes to the message, and in the chat itself round videos still play in place).
 - MTProxy works with standard secrets and the `dd` prefix. FakeTLS secrets and SOCKS5 credentials that need URL escaping do not work. SOCKS5 has no separate remote DNS setting.
 
 A few results differ on unusual archives.

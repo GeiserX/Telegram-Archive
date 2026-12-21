@@ -50,3 +50,5 @@ def test_using_the_viewer_e2_addendum_documented():
     assert "`?chat=<ref>`" in text
     assert "`+N`" in text
     assert "Install app" in text
+    assert "A round video tile jumps to its message." not in text
+    assert "A round video tile opens in the lightbox like other videos" in text
