@@ -1591,3 +1591,11 @@ async fn chat_filters_refuse_unknown_ids_before_writing() {
     assert!(path.exists());
     f.run(&["check-media", "-c", "7"], 0);
 }
+
+#[test]
+fn cli_reference_explains_json_and_search() {
+    let page = include_str!("../../../../docs/reference/cli.md");
+    assert!(page.contains("Only `status --json` and `config show --json`"));
+    assert!(page.contains("Search is available in the viewer"));
+    assert!(page.contains("no `search` command"));
+}
