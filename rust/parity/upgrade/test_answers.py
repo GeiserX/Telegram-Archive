@@ -471,6 +471,34 @@ def kinds(found):
     return {item["kind"] for item in found}
 
 
+def test_viewers_compare_only_the_verified_baseline_clocks(tmp_path):
+    key = ("1", "7", "2", "x")
+    stamps = {"python": "2026-12-12T10:00:01.123456", "rust": "2026-12-12T11:00:01"}
+
+    def plant(side, viewer, target, found):
+        ref = REF_A if side == "python" else REF_B
+        message = found[answers.chat_url(ref) + "/messages?limit=500"]["body"][0]
+        observed = stamps[side] + ("Z" if viewer == "native" else "")
+        message["reaction_history"] = [{"source": "baseline", "emoji": "x", "count": 1, "observed_at": observed}]
+        return found
+
+    stub = Stub(plant)
+    stub.baselines = {side: {key: stamp} for side, stamp in stamps.items()}
+    assert stage(tmp_path / "valid", stub)[0] == []
+    stamps["rust"] = "2026-12-12T11:00:02"
+    assert kinds(stage(tmp_path / "changed", stub)[0]) == {"viewer-copies-differ"}
+
+
+def test_copied_history_dates_inside_both_windows_still_differ():
+    windows = {
+        "python": (Window(datetime(2026, 12, 12, 10), datetime(2026, 12, 12, 10, 0, 2)),),
+        "rust": (Window(datetime(2026, 12, 12, 11), datetime(2026, 12, 12, 11, 0, 2)),),
+    }
+    left = {"reaction_history": [{"source": "baseline", "observed_at": "2026-12-12T10:00:01"}]}
+    right = {"reaction_history": [{"source": "baseline", "observed_at": "2026-12-12T11:00:01"}]}
+    assert answers.first_diff(*answers.align_stamps(left, right, windows))
+
+
 def test_clean_stage_passes_and_counts_its_answers(tmp_path):
     stub = Stub()
     findings, notes = stage(tmp_path, stub)
