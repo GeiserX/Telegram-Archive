@@ -315,10 +315,24 @@ pub enum BackupCommand {
 impl BackupArgs {
     pub fn run(
         &self,
-        source: &mut dyn BackupSource,
+        source: &mut (impl BackupSource + ChatLookup),
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> i32 {
+        // Use the writer's own snapshot and check before creating any output.
+        if let Some(BackupCommand::Export { chat_id: Some(id), .. }) = self.command {
+            match source.find(Lookup::Id(id), None) {
+                Ok(matches) if matches.is_empty() => {
+                    let _ = writeln!(stderr, "Chat not found.");
+                    return 1;
+                }
+                Err(error) => {
+                    let _ = writeln!(stderr, "Export failed: {error}");
+                    return 1;
+                }
+                Ok(_) => {}
+            }
+        }
         match self.execute(source, stdout, stderr) {
             Ok(()) => 0,
             Err(e) => {

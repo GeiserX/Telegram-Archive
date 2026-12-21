@@ -173,6 +173,7 @@ pub async fn backfill_topics(ctx: Context<'_>, chat_id: i64) -> HandlerResult<bo
 async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<bool> {
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        crate::storage::require_chat(db, topic, false).await?;
         if topic.is_none()
             && db
                 .record_backup_database(&ctx.config.backup_path)

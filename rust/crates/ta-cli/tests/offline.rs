@@ -1599,3 +1599,22 @@ fn cli_reference_explains_json_and_search() {
     assert!(page.contains("Search is available in the viewer"));
     assert!(page.contains("no `search` command"));
 }
+
+#[cfg(unix)]
+#[test]
+fn maintenance_checks_the_chat_before_opening_a_session() {
+    let f = Fixture::new();
+    f.migrate();
+    let _held = hold_default_store(f.0.path());
+    for command in ["fill-gaps", "backfill-topics", "reclassify-round-videos", "backfill-details"] {
+        let (_, err) = invoke(
+            f.native()
+                .env("TELEGRAM_API_ID", "1")
+                .env("TELEGRAM_API_HASH", "x".repeat(32))
+                .env("TELEGRAM_PHONE", "+10000000000")
+                .args(["--data-dir", ".", command, "-c", "123456789"]),
+            1,
+        );
+        assert!(err.lines().any(|line| line == "Chat not found."), "{command}");
+    }
+}

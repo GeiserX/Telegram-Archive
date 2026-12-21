@@ -33,7 +33,6 @@ pub struct BackupQuery {
 impl BackupQuery {
     pub fn matches(&self, key: MessageKey) -> bool {
         self.chat_id
-            .filter(|id| *id != 0)
             .is_none_or(|id| id == key.chat_id)
             && self.start.is_none_or(|d| key.date >= d)
             && self.end.is_none_or(|d| key.date <= d)
@@ -142,7 +141,7 @@ pub fn write_backup(
     let rows = crate::checked_rows(
         source.messages(query)?,
         None,
-        query.chat_id.filter(|id| *id != 0),
+        query.chat_id,
     );
     let rows = spool(rows, |row| {
         total += 1;

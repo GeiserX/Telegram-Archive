@@ -640,7 +640,7 @@ impl BackupSource for Source {
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
         Ok(self.messages_pagewise(Selection {
             account: None,
-            chat: query.chat_id.filter(|id| *id != 0),
+            chat: query.chat_id,
             from: query.start,
             to: query.end,
             changed: query.changed_since,
