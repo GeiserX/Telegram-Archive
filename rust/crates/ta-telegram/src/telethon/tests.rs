@@ -3506,3 +3506,28 @@ async fn duplicated_import_descriptor_does_not_block_the_queue() {
     let next = lock_file(root.path(), IMPORT_LOCK_FILE).unwrap();
     next.try_lock().expect("import lock still held after drop");
 }
+
+#[tokio::test]
+async fn unreadable_optional_entities_keep_the_live_login() {
+    const CHILD: &str = "TA_TEST_BAD_ENTITY_QUERY";
+    if std::env::var_os(CHILD).is_some() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("acct");
+        let [live, older, _] = telethon_files(&dir);
+        let key = random_key();
+        fs81_session(&live, &key).await;
+        fs81_session(&older, &random_key()).await;
+        let mut db = connect(&live).await;
+        sqlx::query("ALTER TABLE entities DROP COLUMN hash").execute(&mut db).await.unwrap();
+        db.close().await.unwrap();
+        let imported = import_if_missing(&dir).await.unwrap().unwrap();
+        assert!(imported.auth_key_id == key_id(&key), "unreadable peers replaced the live login");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "telethon::tests::unreadable_optional_entities_keep_the_live_login", "--nocapture"])
+        .env(CHILD, "1").output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert_eq!(err.matches("WARNING: Could not read Telethon entities").count(), 1, "{err}");
+}
