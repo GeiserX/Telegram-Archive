@@ -657,18 +657,7 @@ fn label(s: &str) -> e::TextWithEntities {
     }
     .into()
 }
-#[tokio::test]
-async fn poll_miss_then_local_insert_results_only_and_duplicate() {
-    let cfg = config(&[]);
-    let (mut l, p) = setup(&cfg).await;
-    let progress = e::Update::MessagePoll(t::UpdateMessagePoll {
-        peer: None,
-        msg_id: None,
-        top_msg_id: None,
-        poll_id: 101,
-        poll: None,
-        results: tally(3),
-    });
+fn poll_message() -> t::Message {
     let poll = t::Poll {
         id: 101,
         closed: false,
@@ -706,6 +695,22 @@ async fn poll_miss_then_local_insert_results_only_and_duplicate() {
         }
         .into(),
     );
+    m
+}
+
+#[tokio::test]
+async fn poll_miss_then_local_insert_results_only_and_duplicate() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let progress = e::Update::MessagePoll(t::UpdateMessagePoll {
+        peer: None,
+        msg_id: None,
+        top_msg_id: None,
+        poll_id: 101,
+        poll: None,
+        results: tally(3),
+    });
+    let m = poll_message();
     l.apply(
         &mut Offline,
         &batch(vec![progress.clone(), new(m), progress.clone(), progress]),
@@ -3120,4 +3125,40 @@ async fn listener_logs_one_private_info_line_per_save() {
             assert!(lines.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn saved_counts_survive_retries_and_snapshot_errors() {
+    let cfg = config(&[]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let incoming = batch(vec![new(msg(7, 123456789, "Test User"))]);
+    listener.apply(&mut Offline, &incoming).await.unwrap();
+    listener.apply(&mut Offline, &incoming).await.unwrap();
+    assert_eq!(listener.stats().new_messages_saved, 1, "retry counted a second save");
+    sqlx::query("DROP TABLE message_snapshots").execute(&pool).await.unwrap();
+    assert!(listener.apply(&mut Offline, &batch(vec![edit(poll_message(), 50)])).await.is_err());
+    assert_eq!(scalar(&pool, "SELECT count(*) FROM messages WHERE id=2").await, 1);
+    assert_eq!(listener.stats().edits_stored_as_new, 1);
+}
+
+#[tokio::test]
+async fn saved_lines_follow_commits_even_if_a_snapshot_fails() {
+    const CHILD: &str = "TA_LISTENER_TEST_SNAPSHOT_ERROR";
+    if std::env::var_os(CHILD).is_some() {
+        let cfg = config(&[("LOG_LEVEL", "INFO")]);
+        let (mut listener, pool) = setup(&cfg).await;
+        let incoming = batch(vec![new(msg(7, 123456789, "Test User"))]);
+        listener.apply(&mut Offline, &incoming).await.unwrap();
+        listener.apply(&mut Offline, &incoming).await.unwrap();
+        sqlx::query("DROP TABLE message_snapshots").execute(&pool).await.unwrap();
+        assert!(listener.apply(&mut Offline, &batch(vec![edit(poll_message(), 50)])).await.is_err());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "saved_lines_follow_commits_even_if_a_snapshot_fails", "--nocapture"])
+        .env(CHILD, "1").output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let lines: Vec<_> = err.lines().filter(|s| s.contains("📩")).collect();
+    assert_eq!(lines, ["📩 New message saved", "📩 Message stored from an edit"]);
 }
