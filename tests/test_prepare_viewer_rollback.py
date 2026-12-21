@@ -274,10 +274,11 @@ def _sessions_in(path) -> int:
 async def test_a_symlink_before_dotdot_reaches_the_file_the_viewer_opens(archive, real_adapter, tmp_path, form):
     """``link/../x.db`` names the file the viewer's own SQLAlchemy opens.
 
-    SQLAlchemy normalises a plain path as text, so it names root/x.db; a
-    ``file:`` URI goes to SQLite unchanged, and the OS resolves ``..`` after
-    the link, so it names the real archive. The script must follow the viewer
-    in both cases.
+    SQLAlchemy normalises a plain path as text, so it names root/x.db; on
+    POSIX a ``file:`` URI goes to SQLite unchanged and the OS resolves ``..``
+    after the link, so it names the real archive, while Windows collapses ``..``
+    as text before it follows the link, so both forms name root/x.db. The script
+    must follow the viewer in both cases.
     """
     url = archive["DATABASE_URL"]
     if not url.startswith("sqlite"):
@@ -302,7 +303,7 @@ async def test_a_symlink_before_dotdot_reaches_the_file_the_viewer_opens(archive
     with viewer_engine.connect() as conn:
         viewer_file = Path(conn.exec_driver_sql("PRAGMA database_list").fetchall()[0][2])
     viewer_engine.dispose()
-    expected = real if form.endswith("uri=true") else other
+    expected = real if form.endswith("uri=true") and os.name != "nt" else other
     assert viewer_file.resolve() == expected.resolve()
     untouched = other if expected == real else real
     left = _sessions_in(untouched)
