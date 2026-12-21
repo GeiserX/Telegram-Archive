@@ -333,7 +333,7 @@ def _viewer_dotenv_dir() -> str:
 
     try:
         spec = importlib.util.find_spec("telegram_archive")
-    except ImportError, ValueError:
+    except (ImportError, ValueError):
         spec = None
     if spec is not None and spec.submodule_search_locations:
         return os.path.abspath(list(spec.submodule_search_locations)[0])
