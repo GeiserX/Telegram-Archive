@@ -349,6 +349,36 @@ mod tests {
         assert!(!sql.contains("voice_hits"));
     }
 
+    #[test]
+    fn postgres_restricted_search_bounds_both_hit_sets_by_account() {
+        for (accounts, predicate) in [
+            ("[123456789]", "m.account_id=($3::bigint[])[1]"),
+            ("[123456789,987654321]", "m.account_id=ANY($3::bigint[])"),
+            ("[]", "m.account_id=ANY($3::bigint[])"),
+        ] {
+            let scope = ChatScope::from_columns([], Some(accounts), None, false);
+            let query = Search {
+                pg: true,
+                grants: Grants::from(&scope),
+                term: "hello".into(),
+                transcripts: true,
+                history: true,
+            };
+            for sql in [
+                query.sides("LIMIT 10000"),
+                query.page_sql(true),
+                query.page_sql(false),
+            ] {
+                assert_eq!(
+                    sql.matches(predicate).count(),
+                    2,
+                    "each hit set must constrain messages by account before its limit"
+                );
+                assert!(!sql.contains("123456789"));
+            }
+        }
+    }
+
     // F026: run both PostgreSQL plans, not only their text.
     #[tokio::test]
     #[ignore = "requires a fresh disposable PostgreSQL archive"]
@@ -382,7 +412,20 @@ mod tests {
         .unwrap();
         let everything = ChatScope::from_columns([], None, None, false);
         let room = ChatScope::from_columns([], None, Some(r#"["room"]"#), false);
-        for (scope, total) in [(&everything, 6), (&room, 3)] {
+        let one = ChatScope::from_columns([], Some("[1]"), None, false);
+        let several = ChatScope::from_columns([], Some("[1,2]"), None, false);
+        let restricted = ChatScope::from_columns([], Some("[1]"), Some(r#"["room"]"#), false);
+        let denied = ChatScope::from_columns([], Some("[]"), None, false);
+        let other = ChatScope::from_columns([], Some("[2]"), None, false);
+        for (scope, total) in [
+            (&everything, 6),
+            (&room, 3),
+            (&one, 6),
+            (&several, 6),
+            (&restricted, 3),
+            (&denied, 0),
+            (&other, 0),
+        ] {
             let query = Search {
                 pg: true,
                 term: "lantern".into(),
