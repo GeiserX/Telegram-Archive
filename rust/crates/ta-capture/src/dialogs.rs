@@ -1060,8 +1060,30 @@ mod tests {
         async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
             let id = peer.id.bot_api_dialog_id().unwrap();
             self.lookups.borrow_mut().push(id);
+            if id > 0 && self.hidden.contains(&id) {
+                let mut raw = vec![0; 8];
+                raw.extend(id.to_bytes());
+                let user = t::User::from_bytes(&raw).unwrap();
+                return Ok(Dialog::entity(&peer.id.into(), &[user.into()], &[]));
+            }
             Ok(self.hidden.contains(&id).then(|| group(-id)))
         }
+    }
+
+    #[tokio::test]
+    async fn cached_whitelist_user_resolves_without_a_dialog() {
+        let wanted = Ids::from([123456789]);
+        let source = Direct {
+            hidden: wanted.clone(),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        direct(&source, &mut catalog, &wanted).await.unwrap();
+        assert!(
+            catalog.peers.contains_key(&123456789),
+            "cached user missing"
+        );
+        assert_eq!(source.lookups.take(), [123456789]);
     }
 
     #[tokio::test]
