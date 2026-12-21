@@ -202,7 +202,9 @@ mod tests {
         let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
         let opened = Target::resolve(&env).unwrap().open(5.0).await;
         let created = backup.join("telegram_backup.db").is_file();
-        drop(opened);
+        if let Ok(db) = opened {
+            db.close().await;
+        }
         std::fs::remove_dir_all(&root).unwrap();
         assert!(
             created,

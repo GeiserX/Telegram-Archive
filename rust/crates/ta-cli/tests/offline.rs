@@ -1443,7 +1443,7 @@ async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
     let output = cmd.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let err = String::from_utf8_lossy(&output.stderr);
-    let expected = typo.join("backups").join("telegram_backup.db");
+    let expected = Path::new("typo").join("backups").join("telegram_backup.db");
     assert!(
         err.contains(&expected.display().to_string()),
         "stderr did not name database path {}: {err}",

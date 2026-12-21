@@ -1337,8 +1337,9 @@ fn uncreatable_data_dir_names_option_and_path() {
         &["--data-dir", target.to_str().unwrap(), "list-chats"],
         1,
     );
+    let expected = Path::new("blocker").join("nested");
     assert!(
-        err.contains("--data-dir") && err.contains(&target.display().to_string()),
+        err.contains("--data-dir") && err.contains(&expected.display().to_string()),
         "uncreatable --data-dir error dropped option or path: {err}"
     );
 }
