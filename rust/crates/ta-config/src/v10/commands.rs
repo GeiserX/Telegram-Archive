@@ -381,8 +381,10 @@ fn rows(reg: &Registry, report: &Report, all: bool) -> Vec<Row> {
             .get(name)
             .cloned()
             .unwrap_or_else(|| "unknown".to_owned());
-        let empty_secret =
-            setting.as_ref().is_none_or(|s| s.secret) && value.is_empty() && !from_file(&source) && !is_transport(name, setting.as_ref());
+        let empty_secret = setting.as_ref().is_none_or(|s| s.secret)
+            && value.is_empty()
+            && !from_file(&source)
+            && !is_transport(name, setting.as_ref());
         if !all && empty_secret {
             continue;
         }
@@ -730,7 +732,11 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
             continue;
         }
         let source = report.sources.get(name).map_or("", String::as_str);
-        if setting.as_ref().is_none_or(|s| s.secret) && value.is_empty() && !from_file(source) && !is_transport(name, setting.as_ref()) {
+        if setting.as_ref().is_none_or(|s| s.secret)
+            && value.is_empty()
+            && !from_file(source)
+            && !is_transport(name, setting.as_ref())
+        {
             continue;
         }
         let lines = migrate_lines(name, value, source, setting.as_ref());
@@ -1120,7 +1126,11 @@ mod tests {
             Role::Backup,
             &[
                 ("DATABASE_URL", "", "environment"),
-                ("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef", "environment"),
+                (
+                    "TELEGRAM_API_HASH",
+                    "0123456789abcdef0123456789abcdef",
+                    "environment",
+                ),
                 ("DB_TYPE", "sqlite", "environment"),
             ],
         );

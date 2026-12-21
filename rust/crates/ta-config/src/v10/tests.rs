@@ -1086,7 +1086,12 @@ fn invalid_retry_variables_warn_and_show_default() {
         );
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = super::commands::run(&["show".into(), "--all".into()], &loaded.report, &mut out, &mut err);
+        let code = super::commands::run(
+            &["show".into(), "--all".into()],
+            &loaded.report,
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, 0, "{key}: {}", String::from_utf8_lossy(&err));
         let shown = String::from_utf8(out).unwrap();
         let row = shown
@@ -1107,10 +1112,7 @@ fn viewer_ignores_empty_session_dir_and_warns_on_non_empty() {
     let session = dir.path().join("session");
     fs::create_dir(&backups).unwrap();
     fs::create_dir(&session).unwrap();
-    let empty = read(
-        Role::Viewer,
-        &[("BACKUP_PATH", backups.to_str().unwrap())],
-    );
+    let empty = read(Role::Viewer, &[("BACKUP_PATH", backups.to_str().unwrap())]);
     assert!(
         !empty
             .report
@@ -1121,10 +1123,7 @@ fn viewer_ignores_empty_session_dir_and_warns_on_non_empty() {
         empty.report.warnings
     );
     fs::write(session.join("telegram_backup.session"), "").unwrap();
-    let populated = read(
-        Role::Viewer,
-        &[("BACKUP_PATH", backups.to_str().unwrap())],
-    );
+    let populated = read(Role::Viewer, &[("BACKUP_PATH", backups.to_str().unwrap())]);
     assert!(
         populated
             .report

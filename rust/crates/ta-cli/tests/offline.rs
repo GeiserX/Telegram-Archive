@@ -1483,10 +1483,13 @@ fn config_show_json_is_invalid_without_telegram_credentials() {
     assert_eq!(json["valid"], Value::Bool(false), "{json}");
     let errors = json["errors"].as_array().unwrap();
     assert!(
-        errors
-            .iter()
-            .any(|e| e.as_str().is_some_and(|s| s.contains("missing required Telegram credentials"))),
+        errors.iter().any(|e| e
+            .as_str()
+            .is_some_and(|s| s.contains("missing required Telegram credentials"))),
         "missing credential error in {json}"
     );
-    assert!(json.get("settings").is_none(), "settings must be withheld: {json}");
+    assert!(
+        json.get("settings").is_none(),
+        "settings must be withheld: {json}"
+    );
 }

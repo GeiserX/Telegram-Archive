@@ -180,14 +180,12 @@ impl Report {
                     Some("3600")
                 }
                 "BACKOFF_MIN_SECONDS"
-                    if !clean.is_empty()
-                        && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
+                    if !clean.is_empty() && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
                 {
                     Some("2.0")
                 }
                 "BACKOFF_MAX_SECONDS"
-                    if !clean.is_empty()
-                        && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
+                    if !clean.is_empty() && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
                 {
                     Some("300.0")
                 }
@@ -412,7 +410,10 @@ impl Report {
         let pg = matches!(db_type_low.as_deref(), Some("postgres" | "postgresql"));
         if url.is_none()
             && let Some(raw) = raw_db_type
-            && !matches!(db_type_low.as_deref(), Some("sqlite" | "postgres" | "postgresql"))
+            && !matches!(
+                db_type_low.as_deref(),
+                Some("sqlite" | "postgres" | "postgresql")
+            )
         {
             self.errors.push(format!(
                 "DB_TYPE: unsupported value '{raw}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL."

@@ -1332,7 +1332,11 @@ fn uncreatable_data_dir_names_option_and_path() {
     fs::write(&blocker, "not a directory").unwrap();
     let target = blocker.join("nested");
     let mut f = Fixture::new(&[]);
-    let (_, err) = f.expect(BIN, &["--data-dir", target.to_str().unwrap(), "list-chats"], 1);
+    let (_, err) = f.expect(
+        BIN,
+        &["--data-dir", target.to_str().unwrap(), "list-chats"],
+        1,
+    );
     assert!(
         err.contains("--data-dir") && err.contains(&target.display().to_string()),
         "uncreatable --data-dir error dropped option or path: {err}"
