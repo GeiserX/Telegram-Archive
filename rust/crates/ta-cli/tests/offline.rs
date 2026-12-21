@@ -1638,3 +1638,39 @@ fn venv_dotenv_loads_end_to_end_and_cwd_dotenv_wins() {
         "cwd .env should suppress venv notice: {stderr}"
     );
 }
+
+/// F4 (#983): native commands log the database location when opening the
+/// archive (matching 9.15.1 db/base.py:128 logger.info), and stay quiet at
+/// LOG_LEVEL=ERROR so parity/commands stderr stays clean.
+#[tokio::test]
+async fn native_stats_logs_database_location_unless_log_level_error() {
+    let f = Fixture::new();
+    let db_path = f.0.path().join("backups").join("telegram_backup.db");
+    let db = ta_db::Database::connect(&ta_db::sqlite_url(&db_path).unwrap())
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    db.close().await;
+
+    let mut cmd = f.command();
+    cmd.args(["stats"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    let expected = Path::new("backups").join("telegram_backup.db");
+    assert!(
+        err.contains("Database:") && err.contains(&expected.display().to_string()),
+        "native stats did not log database location {}: {err}",
+        expected.display()
+    );
+
+    let mut quiet = f.command();
+    quiet.env("LOG_LEVEL", "ERROR").args(["stats"]);
+    let quiet_out = quiet.output().unwrap();
+    assert!(quiet_out.status.success(), "{quiet_out:?}");
+    let quiet_err = String::from_utf8_lossy(&quiet_out.stderr);
+    assert!(
+        !quiet_err.contains("Database:"),
+        "LOG_LEVEL=ERROR should suppress Database location line: {quiet_err}"
+    );
+}
