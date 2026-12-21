@@ -2107,7 +2107,10 @@ async fn guessed_legacy_id_does_not_discard_a_completed_history_download() {
     .unwrap();
     let mut sweep = client(scripted(vec![message(4)]), &db, account, &cfg);
     let report = sweep.run(&archive).await.unwrap();
-    assert_eq!((report.messages, report.downloads), (1, 1));
+    assert_eq!(
+        (report.messages, report.messages_read, report.downloads),
+        (0, 1, 1)
+    );
     let (cursor, downloaded, file, path): (i64, i32, Option<String>, Option<String>) =
         sqlx::query_as(
             "SELECT last_message_id,downloaded,telegram_file_id,file_path

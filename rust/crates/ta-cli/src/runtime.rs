@@ -353,8 +353,14 @@ async fn sweep_held<S: Sweeps>(
                 }
                 writeln!(
                     out,
-                    "Account {i}: {} dialogs, {} messages, {} downloads, {} topics, {} unresolved, {} inaccessible.",
-                    r.dialogs, r.messages, r.downloads, r.topics, r.unresolved, r.inaccessible
+                    "Account {i}: {} dialogs, {} new messages ({} read), {} downloads, {} topics, {} unresolved, {} inaccessible.",
+                    r.dialogs,
+                    r.messages,
+                    r.messages_read,
+                    r.downloads,
+                    r.topics,
+                    r.unresolved,
+                    r.inaccessible
                 )?;
             }
             Err(e) => {
