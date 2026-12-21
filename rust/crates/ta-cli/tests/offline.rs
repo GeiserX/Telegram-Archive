@@ -1552,3 +1552,10 @@ async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
     assert!(!err.contains("several minutes"), "{err}");
     assert!(err.contains("Built index ix_message_versions_event_at"), "{err}");
 }
+
+#[test]
+fn empty_archive_skips_large_index_warnings() {
+    let f = Fixture::new();
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(!err.contains("several minutes"), "{err}");
+}
