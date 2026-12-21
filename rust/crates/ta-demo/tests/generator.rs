@@ -272,3 +272,24 @@ async fn playable_media() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn demo_archive_records_backup_database_identity() -> Result<()> {
+    let temp = tempdir()?;
+    let data = temp.path().join("demo");
+    let output = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let backup = data.join("backups");
+    let url = ta_db::sqlite_url(&backup.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    let matches = db.backup_database_matches(&backup).await?;
+    db.close().await;
+    assert_eq!(
+        matches,
+        Some(true),
+        "demo archive must record backup database identity so viewer verifies it without warning"
+    );
+    Ok(())
+}
