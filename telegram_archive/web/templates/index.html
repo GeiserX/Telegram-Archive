@@ -12416,14 +12416,15 @@
                     return msg.media?.type === 'photo' || (msg.media?.type === 'document' && isImageDocument(msg))
                 }
 
-                // Check if media should show as video in lightbox
-                // Deliberately NOT video_note: round videos play in place in the
-                // message list and never open fullscreen, in this viewer as in every
-                // official client. Adding one to a lightbox ENTRY POINT without also
-                // adding an arm here renders a black modal, because the overlay is
-                // `<img v-if>` / `<video v-else-if>` with no `v-else`.
+                // Check if media should show as video in lightbox. A round video
+                // (video_note) plays here too, in the same square player, when the
+                // Photos & Videos tab opens it (#988): the tab counts it, so the
+                // viewer must reach it. In the message list it still plays in place.
+                // A lightbox ENTRY POINT needs an arm here, or it renders a black
+                // modal: the overlay is `<img v-if>` / `<video v-else-if>` with no
+                // `v-else`.
                 const isLightboxVideo = (msg) => {
-                    return msg.media?.type === 'video' || msg.media?.type === 'animation'
+                    return msg.media?.type === 'video' || msg.media?.type === 'animation' || msg.media?.type === 'video_note'
                 }
 
                 const loadChats = async (append = false) => {
@@ -16761,8 +16762,6 @@
                             if (selectedChat.value?.ref !== requestChatRef) return
                             mediaGalleryCounts.value = {
                                 photos: (data.photo || 0) + (data.video || 0) + (data.animation || 0) + (data.video_note || 0),  // must mirror typeMap.photos above
-                                // What the media viewer can show of that tab: no round videos (#988).
-                                viewable: (data.photo || 0) + (data.video || 0) + (data.animation || 0),
                                 voice: (data.voice || 0) + (data.audio || 0),
                                 files: data.document || 0,
                             }
@@ -16827,11 +16826,12 @@
                     return (ext || 'file').slice(0, 3).toUpperCase()
                 }
 
-                // The gallery's loaded tiles the media viewer can show, in its own
-                // shape. Round videos stay out: they have no fullscreen form.
+                // The Photos & Videos tab's loaded tiles in the media viewer's own
+                // shape, every one of them, round videos included: the viewer
+                // steps through exactly what the tab counts (#988).
                 const galleryLightboxList = () => {
                     const viewable = mediaGalleryItems.value.filter(m =>
-                        m.type === 'photo' || m.type === 'video' || m.type === 'animation'
+                        m.type === 'photo' || m.type === 'video' || m.type === 'animation' || m.type === 'video_note'
                     )
                     return viewable.map(m => ({
                         galleryItem: m,
@@ -16857,20 +16857,15 @@
                 }
 
                 const openMediaItem = (item) => {
-                    // A round video has no fullscreen form, so the tile goes where the
-                    // voice tab's tiles go: to the message it belongs to. Before this
-                    // the click did nothing at all.
-                    if (item.type === 'video_note') {
-                        jumpToMessage(item)
-                        return
-                    }
-                    if (item.type === 'photo' || item.type === 'video' || item.type === 'animation') {
+                    // A round video opens in the viewer like any clip (#988): the tab
+                    // counts it, so the viewer's "of N" must reach it too.
+                    if (item.type === 'photo' || item.type === 'video' || item.type === 'animation' || item.type === 'video_note') {
                         const mapped = galleryLightboxList()
                         const idx = mapped.findIndex(entry => entry.galleryItem === item)
                         lightboxList.value = mapped
                         // The chat's total from the tab's counts, not the pages loaded so
                         // far; Next loads the next page at the last loaded item (#988).
-                        lightboxTotal.value = Math.max(mediaGalleryCounts.value.viewable || 0, mapped.length)
+                        lightboxTotal.value = Math.max(mediaGalleryCounts.value.photos || 0, mapped.length)
                         const startIdx = idx >= 0 ? idx : 0
                         lightboxIndex.value = startIdx
                         lightboxMedia.value = mapped[startIdx]
@@ -21269,7 +21264,7 @@
                 }
 
                 // Past the gallery's last loaded tile, Next loads its next page (#988).
-                // A page can hold only round videos, so it tries a few pages. A press
+                // A page that adds nothing is tried again, up to three. A press
                 // while a page is on its way does nothing: the grid may be loading it.
                 const lightboxNext = async () => {
                     const list = lightboxList.value.length > 0 ? lightboxList.value : mediaMessages.value
