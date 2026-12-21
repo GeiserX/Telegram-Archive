@@ -232,7 +232,7 @@ sh ../ta-rollback/rollback-viewer.sh --revoke-all
 
 The script revokes viewer logins, checks the session table is empty and starts only the selected viewer. Share links and messages stay intact. If the check fails, leave both applications stopped. Start any extra 9.14.2 viewers only after it succeeds.
 
-For a native rollback, supply the restored viewer settings in the 9.14.2 Python environment and run `python ../ta-rollback/prepare_viewer_rollback.py --revoke-all` before launching the viewer. This command works in bash, cmd.exe and PowerShell.
+For a native rollback, run `python ../ta-rollback/prepare_viewer_rollback.py --revoke-all` in the restored project folder, with the restored 9.x Python environment active, before you start the viewer. The helper reads the same `.env` file as the 9.x viewer. A setting that is already set in the shell wins over `.env`, as in 9.x. This command works in bash, cmd.exe and PowerShell.
 
 Check account access, history, search, media and sync positions. If you used the script, resume capture with `docker compose up -d telegram-backup`. Confirm the next backup for each account.
 
