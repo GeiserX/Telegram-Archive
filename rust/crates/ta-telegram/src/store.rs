@@ -32,6 +32,16 @@ pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
         .map_err(|_| Error::Store)
 }
 
+#[cfg(unix)]
+fn private_mode(path: &Path, metadata: &fs::Metadata) -> crate::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(Error::StoreMode { path: path.to_owned(), mode });
+    }
+    Ok(())
+}
+
 fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
@@ -50,12 +60,7 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
             return Err(Error::Store);
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if directory.mode() & 0o077 != 0 {
-                return Err(Error::Store);
-            }
-        }
+        private_mode(dir, &directory)?;
         for file in [&marker, &db] {
             let metadata = file.symlink_metadata()?;
             if !metadata.is_file() {
@@ -64,9 +69,10 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+                if metadata.nlink() != 1 {
                     return Err(Error::Store);
                 }
+                private_mode(file, &metadata)?;
             }
         }
     }

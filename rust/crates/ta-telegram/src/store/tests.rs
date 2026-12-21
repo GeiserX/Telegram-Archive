@@ -46,7 +46,7 @@ async fn private_store_rejects_links_and_widened_permissions() {
         let mode = path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, if path == dir { 0o700 } else { 0o600 });
         fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o040)).unwrap();
-        assert!(matches!(open(&dir, false).await, Err(Error::Store)));
+        assert!(matches!(open(&dir, false).await, Err(Error::StoreMode { .. })));
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
     }
     open(&dir, false).await.unwrap();

@@ -70,6 +70,8 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 **Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 and 9.15.1 take `.tg-archive.lock` in the session folder while they run. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while one of them runs. After the import, 10.0 cannot detect a 9.15.x that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
+Before upgrading, check the native session store permissions. Unlike 9.x, 10.0 rejects group or other access on Unix to protect the login. Use `chmod 700` on each store directory and `chmod 600` on its files. If the mount supplies modes, set `dmask=0077,fmask=0177` for exFAT or `dir_mode=0700,file_mode=0600` for SMB/CIFS and make the container user (UID 1000) the owner.
+
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
 **Run exactly one 10.0 installation per archive.** Never point a second 10.0 backup, such as a rehearsal copy, at the same database or session folder. A [second viewer](../viewer/access.md#a-second-viewer) on the same archive works, but a viewer start then clears the stored push subscriptions. Browsers subscribe again when the app is opened.
