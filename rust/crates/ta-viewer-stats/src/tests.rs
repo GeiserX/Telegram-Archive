@@ -1001,3 +1001,71 @@ async fn postgres_all_time_changes_use_ordered_events() {
     }
     requests.join_all().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a separate empty PostgreSQL database from ci/integration.sh"]
+async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
+    let url = std::env::var("TA_VIEWER_INDEX_TEST_POSTGRES").unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    let Database::Postgres(pg) = &db else {
+        panic!("expected PostgreSQL");
+    };
+    db.migrate().await.unwrap();
+    let router = app(&db);
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,-123456789,'test','group',0);
+         INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned)
+         VALUES (1,-123456789,1,now(),0,0);
+         INSERT INTO media (account_id,chat_id,message_id,id,downloaded)
+         VALUES (1,-123456789,1,'voice',0);
+         INSERT INTO media_transcripts (account_id,media_id,status,created_at,requested_at,completed_at,text)
+         VALUES (1,'voice','done',now(),now(),now(),'Test voice');
+         DROP INDEX ix_media_transcripts_event_at;",
+    )
+    .execute(pg)
+    .await
+    .unwrap();
+    let page = async || {
+        let mut result = get(&router, "/api/changes?limit=100", admin()).await;
+        let rows = result["changes"].as_array_mut().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "Test voice");
+        rows[0].as_object_mut().unwrap().remove("cursor");
+        result
+    };
+    let without = page().await;
+    // A concurrent build installs its catalog entry, then waits for
+    // pre-existing writers. Force that wait to fail, leaving INVALID.
+    let mut writer = pg.begin().await.unwrap();
+    sqlx::query("LOCK TABLE media_transcripts IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut builder = pg.acquire().await.unwrap();
+    builder.close_on_drop();
+    sqlx::query("SET lock_timeout = '200ms'")
+        .execute(&mut *builder)
+        .await
+        .unwrap();
+    let error = sqlx::query(
+        "CREATE INDEX CONCURRENTLY ix_media_transcripts_event_at
+         ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
+    )
+    .execute(&mut *builder)
+    .await
+    .unwrap_err();
+    assert!(matches!(error, sqlx::Error::Database(e) if e.code().as_deref() == Some("55P03")));
+    writer.rollback().await.unwrap();
+    drop(builder);
+    assert_eq!(page().await, without);
+    db.migrate().await.unwrap();
+    let ready: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid='ix_media_transcripts_event_at'::regclass",
+    )
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    assert!(ready, "migrate must rebuild an invalid transcript index");
+    assert_eq!(page().await, without);
+}

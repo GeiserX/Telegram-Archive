@@ -21,6 +21,8 @@ createdb messages_test
 createdb chats_test
 createdb search_test
 createdb stats_test
+createdb index_test
+export TA_VIEWER_INDEX_TEST_POSTGRES="postgresql+asyncpg:///index_test?host=$socket&user=fixture"
 export TA_VIEWER_STATS_TEST_POSTGRES="postgresql+asyncpg:///stats_test?host=$socket&user=fixture"
 createdb exports_test
 createdb merge_first
