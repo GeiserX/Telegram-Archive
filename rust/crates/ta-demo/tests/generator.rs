@@ -69,8 +69,12 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
         "ok"
     );
     for name in ta_db::OPTIONAL_INDEXES {
-        let present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=$1)")
-            .bind(name).fetch_one(&mut *db).await?;
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=$1)",
+        )
+        .bind(name)
+        .fetch_one(&mut *db)
+        .await?;
         assert!(present, "missing demo index {name}");
     }
     let checks = [

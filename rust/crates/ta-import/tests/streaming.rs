@@ -1316,11 +1316,22 @@ fn refusal_identifies_the_populated_chat_and_count() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let media = root.join("media");
-    let messages = json!([message(1),message(2),message(3),message(4)]);
-    fs::write(root.join("result.json"), format!(r#"{{"id":123456789,"type":"private_group","name":"Test Group","messages":{messages}}}"#)).unwrap();
+    let messages = json!([message(1), message(2), message(3), message(4)]);
+    fs::write(
+        root.join("result.json"),
+        format!(
+            r#"{{"id":123456789,"type":"private_group","name":"Test Group","messages":{messages}}}"#
+        ),
+    )
+    .unwrap();
     let mut db = MemoryStore::default();
     let options = Options::default();
     import(&mut db, root, &media, &options).unwrap();
-    let error = import(&mut db, root, &media, &options).unwrap_err().to_string();
-    assert!(error.contains("-123456789") && error.contains("4 messages") && error.contains("--merge"), "{error}");
+    let error = import(&mut db, root, &media, &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("-123456789") && error.contains("4 messages") && error.contains("--merge"),
+        "{error}"
+    );
 }

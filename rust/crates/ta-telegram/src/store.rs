@@ -37,7 +37,10 @@ fn private_mode(path: &Path, metadata: &fs::Metadata) -> crate::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let mode = metadata.mode() & 0o7777;
     if mode & 0o077 != 0 {
-        return Err(Error::StoreMode { path: path.to_owned(), mode });
+        return Err(Error::StoreMode {
+            path: path.to_owned(),
+            mode,
+        });
     }
     Ok(())
 }

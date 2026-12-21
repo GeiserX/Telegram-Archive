@@ -33,8 +33,16 @@ impl Handlers for Commands {
         let pending = status.pending_indexes;
         Ok(match status.revision {
             Some(current) if !pending.is_empty() => {
-                let noun = if pending.len() == 1 { "index" } else { "indexes" };
-                format!("{current} (head), {} {noun} pending: {}", pending.len(), pending.join(", "))
+                let noun = if pending.len() == 1 {
+                    "index"
+                } else {
+                    "indexes"
+                };
+                format!(
+                    "{current} (head), {} {noun} pending: {}",
+                    pending.len(),
+                    pending.join(", ")
+                )
             }
             Some(current) if current == ta_db::HEAD => format!("{current} (head)"),
             Some(current) => current,

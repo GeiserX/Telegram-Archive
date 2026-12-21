@@ -387,7 +387,9 @@ async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Opt
             Ok(()) => return Ok(Some(Lock(file))),
             Err(fs::TryLockError::WouldBlock) => {
                 if !announced {
-                    ta_say::err!("Waiting for another Telegram Archive start to finish importing the session ({IMPORT_LOCK_FILE})…");
+                    ta_say::err!(
+                        "Waiting for another Telegram Archive start to finish importing the session ({IMPORT_LOCK_FILE})…"
+                    );
                     announced = true;
                 }
                 tokio::select! {

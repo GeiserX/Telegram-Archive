@@ -631,10 +631,14 @@ impl Listener<'_> {
             // the archive in this transaction, without changing a supplied
             // name or consulting user rows for a channel or anonymous admin.
             let mut sender_name = row["sender_name"].as_str().map(str::to_owned);
-            if sender_name.is_none() && let Some(uid) = sender.filter(|id| *id > 0) {
+            if sender_name.is_none()
+                && let Some(uid) = sender.filter(|id| *id > 0)
+            {
                 let known: Option<(Option<String>, Option<String>, Option<String>)> = rows!(
-                    &mut tx, fetch_optional,
-                    "SELECT first_name,last_name,username FROM users WHERE id=$1", uid
+                    &mut tx,
+                    fetch_optional,
+                    "SELECT first_name,last_name,username FROM users WHERE id=$1",
+                    uid
                 );
                 if let Some((first, last, username)) = known {
                     sender_name = ta_messages::sender_display_name(&json!({

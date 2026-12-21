@@ -46,7 +46,10 @@ async fn private_store_rejects_links_and_widened_permissions() {
         let mode = path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, if path == dir { 0o700 } else { 0o600 });
         fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o040)).unwrap();
-        assert!(matches!(open(&dir, false).await, Err(Error::StoreMode { .. })));
+        assert!(matches!(
+            open(&dir, false).await,
+            Err(Error::StoreMode { .. })
+        ));
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
     }
     open(&dir, false).await.unwrap();
@@ -256,10 +259,16 @@ async fn loose_store_modes_name_the_path_and_permissions() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
     open(&dir, true).await.unwrap().close().await.unwrap();
-    for (path, mode, private) in [(dir.clone(), 0o755, 0o700), (dir.join(DATABASE), 0o644, 0o600)] {
+    for (path, mode, private) in [
+        (dir.clone(), 0o755, 0o700),
+        (dir.join(DATABASE), 0o644, 0o600),
+    ] {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         let error = open(&dir, false).await.err().unwrap().to_string();
-        assert!(error.contains(&path.display().to_string()) && error.contains(&format!("{mode:04o}")), "{error}");
+        assert!(
+            error.contains(&path.display().to_string()) && error.contains(&format!("{mode:04o}")),
+            "{error}"
+        );
         fs::set_permissions(&path, fs::Permissions::from_mode(private)).unwrap();
     }
 }

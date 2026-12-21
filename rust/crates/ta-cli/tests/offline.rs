@@ -1212,9 +1212,9 @@ async fn migrate_announces_each_index_it_builds_and_only_then() {
          SELECT 1,7,i,'2024-01-01 00:00:00',0,0 FROM n;
          DROP INDEX ix_messages_deleted_event_at",
     )
-        .execute(&db)
-        .await
-        .unwrap();
+    .execute(&db)
+    .await
+    .unwrap();
     db.close().await;
     let (out, err) = invoke(f.command().arg("migrate"), 0);
     assert!(out.contains("up to date"), "{out}");
@@ -1451,8 +1451,13 @@ fn missing_session_points_to_login() {
     f.migrate();
     for command in ["schedule", "backup"] {
         let (_, err) = invoke(&mut session_command(&f, command), 1);
-        assert!(err.contains("Session not authorized") && err.contains("archive-tg auth")
-            && err.contains("/getting-started/telegram-login/") && !err.contains("ConnectFailed"), "{err}");
+        assert!(
+            err.contains("Session not authorized")
+                && err.contains("archive-tg auth")
+                && err.contains("/getting-started/telegram-login/")
+                && !err.contains("ConnectFailed"),
+            "{err}"
+        );
     }
 }
 
@@ -1466,8 +1471,12 @@ async fn schedule_names_the_refused_session_and_wal() {
     telethon_file(&folder.join("telegram_backup.session")).await;
     fs::write(folder.join("telegram_backup.session-wal"), []).unwrap();
     let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
-    assert!(err.contains("session/telegram_backup.session") && err.contains("-wal")
-        && !err.contains("ConnectFailed"), "{err}");
+    assert!(
+        err.contains("session/telegram_backup.session")
+            && err.contains("-wal")
+            && !err.contains("ConnectFailed"),
+        "{err}"
+    );
 }
 
 #[cfg(unix)]
@@ -1480,7 +1489,14 @@ fn loose_store_modes_give_mount_and_chmod_advice() {
     let dir = f.0.path().join("session/telegram_backup");
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     let (_, err) = invoke(&mut session_command(&f, "backup"), 1);
-    for detail in ["session/telegram_backup", "0755", "chmod 700", "chmod 600", "dmask=0077,fmask=0177", "dir_mode=0700,file_mode=0600"] {
+    for detail in [
+        "session/telegram_backup",
+        "0755",
+        "chmod 700",
+        "chmod 600",
+        "dmask=0077,fmask=0177",
+        "dir_mode=0700,file_mode=0600",
+    ] {
         assert!(err.contains(detail), "{err}");
     }
 }
@@ -1490,8 +1506,16 @@ fn explicit_import_rejects_damaged_file_by_name() {
     let f = Fixture::new();
     let source = f.0.path().join("broken.session");
     fs::write(&source, vec![0xa5; 3000]).unwrap();
-    let (_, err) = invoke(session_command(&f, "auth").args(["import-telethon", "--from"]).arg(&source), 1);
-    assert!(err.contains("broken.session") && err.contains("damaged") && err.contains("Telethon"), "{err}");
+    let (_, err) = invoke(
+        session_command(&f, "auth")
+            .args(["import-telethon", "--from"])
+            .arg(&source),
+        1,
+    );
+    assert!(
+        err.contains("broken.session") && err.contains("damaged") && err.contains("Telethon"),
+        "{err}"
+    );
 }
 
 #[cfg(unix)]
@@ -1508,9 +1532,17 @@ async fn explicit_import_names_an_unwritable_session_folder() {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
         return;
     }
-    let (_, err) = invoke(session_command(&f, "auth").args(["import-telethon", "--from"]).arg(source), 1);
+    let (_, err) = invoke(
+        session_command(&f, "auth")
+            .args(["import-telethon", "--from"])
+            .arg(source),
+        1,
+    );
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(err.contains("session/") && err.contains("Permission denied") && err.contains("UID"), "{err}");
+    assert!(
+        err.contains("session/") && err.contains("Permission denied") && err.contains("UID"),
+        "{err}"
+    );
 }
 
 #[cfg(unix)]
@@ -1525,8 +1557,13 @@ async fn queued_import_explains_the_wait_once_before_unlock() {
     fs::create_dir_all(&folder).unwrap();
     let lock = fs::File::create(folder.join(".tg-archive.import.lock")).unwrap();
     lock.try_lock().unwrap();
-    let mut child = session_command(&f, "auth").args(["import-telethon", "--from"]).arg(source)
-        .stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut child = session_command(&f, "auth")
+        .args(["import-telethon", "--from"])
+        .arg(source)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
     let stderr = child.stderr.take().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -1553,10 +1590,16 @@ async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
     f.migrate();
     drop_event_index(&f).await;
     let status = f.run(&["migrate", "--status"], 0);
-    assert!(status.contains("pending") && status.contains("ix_message_versions_event_at"), "{status}");
+    assert!(
+        status.contains("pending") && status.contains("ix_message_versions_event_at"),
+        "{status}"
+    );
     let (_, err) = invoke(f.command().arg("migrate"), 0);
     assert!(!err.contains("several minutes"), "{err}");
-    assert!(err.contains("Built index ix_message_versions_event_at"), "{err}");
+    assert!(
+        err.contains("Built index ix_message_versions_event_at"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -54,7 +54,10 @@ pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using t
 /// What a rejected session tells the user, the same for every command and
 /// for the scheduler: 9.14.2's sign-in sentence and login page, by account.
 pub(crate) fn signed_out(index: usize) -> String {
-    format!("Account {index}: {} Run archive-tg auth or docker compose run --rm telegram-backup auth.", ta_backup::SIGN_IN)
+    format!(
+        "Account {index}: {} Run archive-tg auth or docker compose run --rm telegram-backup auth.",
+        ta_backup::SIGN_IN
+    )
 }
 
 pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
@@ -81,17 +84,29 @@ enum Unresumed {
 
 /// Both automatic and explicit imports read a source and need write
 /// access to the configured store's parent for locking and staging.
-fn session_failure(error: &ta_telegram::Error, source: &std::path::Path, store: &std::path::Path) -> String {
+fn session_failure(
+    error: &ta_telegram::Error,
+    source: &std::path::Path,
+    store: &std::path::Path,
+) -> String {
     match error {
         ta_telegram::Error::File(cause) => {
             #[cfg(unix)]
-            let user = format!(" This process runs as UID {}. The backup container expects UID 1000.", rustix::process::geteuid().as_raw());
+            let user = format!(
+                " This process runs as UID {}. The backup container expects UID 1000.",
+                rustix::process::geteuid().as_raw()
+            );
             #[cfg(not(unix))]
             let user = "";
-            format!("Cannot access the session at {} or its store at {}: {cause}.{user} Check that the session file is readable and the session folder is writable.",
-                source.display(), store.display())
+            format!(
+                "Cannot access the session at {} or its store at {}: {cause}.{user} Check that the session file is readable and the session folder is writable.",
+                source.display(),
+                store.display()
+            )
         }
-        ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::Invalid(reason) => format!("Cannot import {}: {reason}.", source.display()),
+        ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::Invalid(reason) => {
+            format!("Cannot import {}: {reason}.", source.display())
+        }
         _ => error.to_string(),
     }
 }

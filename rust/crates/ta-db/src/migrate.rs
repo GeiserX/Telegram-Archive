@@ -756,7 +756,9 @@ impl Session<'_> {
                 // Table names come only from the static CHANGE_INDEXES list.
                 let large: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT EXISTS(SELECT 1 FROM main.{table} LIMIT 1 OFFSET 9999)"
-                ))).fetch_one(&mut **c).await?;
+                )))
+                .fetch_one(&mut **c)
+                .await?;
                 if large {
                     ta_say::err!(
                         "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."

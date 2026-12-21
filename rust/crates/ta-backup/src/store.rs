@@ -1355,7 +1355,8 @@ impl Archive {
             grouped(true)
         );
         t.meta("cached_stats", &stats).await?;
-        t.meta("stats_calculated_at", &iso(chrono::Utc::now().naive_utc())).await?;
+        t.meta("stats_calculated_at", &iso(chrono::Utc::now().naive_utc()))
+            .await?;
         t.commit().await
     }
 }

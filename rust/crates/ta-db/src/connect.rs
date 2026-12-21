@@ -511,7 +511,12 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     Ok(db)
 }
 
-async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64, acquire: Duration) -> Result<Database> {
+async fn sqlite(
+    target: &str,
+    options: SqliteConnectOptions,
+    timeout: f64,
+    acquire: Duration,
+) -> Result<Database> {
     let (_, params) = target.split_once('?').unwrap_or((target, ""));
     let mut options = options
         .disable_statement_logging()
@@ -551,19 +556,21 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64, acqui
     // SQLite report its error before SQLx replaces it with PoolTimedOut.
     // Allow a little extra time to start the worker and return the result.
     let acquire = acquire.max(busy_timeout(timeout) + Duration::from_secs(1));
-    let mut pool = SqlitePoolOptions::new().acquire_timeout(acquire).after_connect(|conn, _| {
-        Box::pin(async move {
-            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-                .fetch_one(&mut *conn)
-                .await?;
-            if mode.eq_ignore_ascii_case("wal") {
-                sqlx::query("PRAGMA synchronous=NORMAL")
-                    .execute(&mut *conn)
+    let mut pool = SqlitePoolOptions::new()
+        .acquire_timeout(acquire)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                    .fetch_one(&mut *conn)
                     .await?;
-            }
-            Ok(())
-        })
-    });
+                if mode.eq_ignore_ascii_case("wal") {
+                    sqlx::query("PRAGMA synchronous=NORMAL")
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                Ok(())
+            })
+        });
     if memory {
         pool = pool
             .max_connections(1)
@@ -791,7 +798,10 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
                 }
             }
             tx.commit().await?;
-            Ok(MigrationStatus { revision, pending_indexes })
+            Ok(MigrationStatus {
+                revision,
+                pending_indexes,
+            })
         }
         Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
             let opts = postgres_options(url)?.disable_statement_logging();
@@ -968,12 +978,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("locked.db");
         let mut holder = SqliteConnectOptions::new()
-            .filename(&path).create_if_missing(true).connect().await.unwrap();
-        sqlx::query("BEGIN EXCLUSIVE").execute(&mut holder).await.unwrap();
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
         let url = crate::sqlite_url(&path).unwrap();
         // Scale down the production 30s pool and 60s busy deadlines.
-        let Target::Sqlite(name, options) = target(&url).unwrap() else { unreachable!() };
-        let error = sqlite(name, *options, 0.1, Duration::from_millis(50)).await.unwrap_err().to_string();
+        let Target::Sqlite(name, options) = target(&url).unwrap() else {
+            unreachable!()
+        };
+        let error = sqlite(name, *options, 0.1, Duration::from_millis(50))
+            .await
+            .unwrap_err()
+            .to_string();
         holder.close().await.unwrap();
         assert!(error.contains(&Error::Busy.to_string()), "{error}");
     }
@@ -983,16 +1005,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.db");
         let mut holder = SqliteConnectOptions::new()
-            .filename(&path).create_if_missing(true).connect().await.unwrap();
-        sqlx::query("BEGIN EXCLUSIVE").execute(&mut holder).await.unwrap();
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
         assert_eq!(path.metadata().unwrap().len(), 0);
         let url = crate::sqlite_url(&path).unwrap();
         let message = tokio::time::timeout(Duration::from_secs(3), with_timeout(&url, 0.001))
-            .await.expect("locked SQLite open outlasted the busy timeout").unwrap_err().to_string();
+            .await
+            .expect("locked SQLite open outlasted the busy timeout")
+            .unwrap_err()
+            .to_string();
         holder.close().await.unwrap();
-        assert!(message.starts_with(&format!("could not open archive database {}: ", path.display())), "{message}");
-        assert!(message.contains(&Error::Busy.to_string()) && !message.contains("pool timed out"), "{message}");
-        assert!(message.contains("local disk") && message.contains("PostgreSQL"), "{message}");
+        assert!(
+            message.starts_with(&format!(
+                "could not open archive database {}: ",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&Error::Busy.to_string()) && !message.contains("pool timed out"),
+            "{message}"
+        );
+        assert!(
+            message.contains("local disk") && message.contains("PostgreSQL"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

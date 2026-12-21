@@ -217,18 +217,33 @@ async fn first_heartbeat_is_progress_before_the_busy_timeout() {
     let url = ta_db::sqlite_url(&root.path().join("archive.db")).unwrap();
     let db = Database::connect(&url).await.unwrap();
     db.migrate().await.unwrap();
-    let Database::Sqlite(pool) = db else { unreachable!() };
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
     let tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let mut viewer = Viewer::with_timeout(root.path(), &url, "60");
     let line = timeout(Duration::from_secs(20), async {
         loop {
-            let line = viewer.log.next_line().await.unwrap().expect("viewer exited");
-            if line.contains("elapsed") { break line; }
+            let line = viewer
+                .log
+                .next_line()
+                .await
+                .unwrap()
+                .expect("viewer exited");
+            if line.contains("elapsed") {
+                break line;
+            }
         }
-    }).await.expect("missing viewer heartbeat");
+    })
+    .await
+    .expect("missing viewer heartbeat");
     tx.rollback().await.unwrap();
     viewer.ready().await;
-    assert!(line.starts_with("Viewer startup pending") && line.ends_with("s elapsed, database operation in progress)"), "{line}");
+    assert!(
+        line.starts_with("Viewer startup pending")
+            && line.ends_with("s elapsed, database operation in progress)"),
+        "{line}"
+    );
     let guide = include_str!("../../../../docs/operations/upgrading.md");
     assert!(guide.contains("Viewer startup pending") && guide.contains("15 seconds"));
 }

@@ -306,7 +306,10 @@ async fn refuses_hot_journal() {
         .unwrap()
         .unwrap();
     fs::remove_file(&journal).unwrap();
-    assert!(matches!(staged.publish(), Err(Error::SessionInUse(CHANGED))));
+    assert!(matches!(
+        staged.publish(),
+        Err(Error::SessionInUse(CHANGED))
+    ));
     assert!(!dir.exists());
 
     fs::write(&journal, []).unwrap();
@@ -486,7 +489,9 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
         Err(Error::Unauthorized)
     ));
     assert!(!dir.exists());
-    let error = crate::Account::resume(&dir, crate::Options::new(1), "15550100").await.err();
+    let error = crate::Account::resume(&dir, crate::Options::new(1), "15550100")
+        .await
+        .err();
     assert!(matches!(error, Some(Error::Unauthorized)), "{error:?}");
     assert!(!dir.exists());
 }
@@ -530,7 +535,10 @@ async fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup()
     DURING_COPY.with(|hook| *hook.borrow_mut() = Some(append));
     let result = import_if_missing(&dir).await;
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
-    assert!(matches!(result, Err(Error::SessionInUse(CHANGED))), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::SessionInUse(CHANGED))),
+        "{result:?}"
+    );
     assert!(!dir.exists());
 }
 
@@ -3364,15 +3372,28 @@ async fn duplicated_session_descriptor_does_not_impersonate_9x() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("logged-out");
     let [main, ..] = telethon_files(&dir);
-    telethon(&main, Fixture {
-        version: 8, dc: 2, address: "149.154.167.51", port: 443, key: &[],
-    }).await.close().await.unwrap();
+    telethon(
+        &main,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &[],
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
     let live = session_lock(&main, std::future::pending()).await.unwrap();
     let _duplicate = live._lock.as_ref().unwrap().0.try_clone().unwrap();
     let result = import_watching(&main, &dir, &live).await;
     assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
     drop(live);
-    let error = crate::Account::resume(&dir, crate::Options::new(1), "10000000000").await.err();
+    let error = crate::Account::resume(&dir, crate::Options::new(1), "10000000000")
+        .await
+        .err();
     assert!(matches!(error, Some(Error::Unauthorized)), "{error:?}");
 }
 

@@ -12,7 +12,9 @@ mod stamp;
 mod startup;
 mod viewer;
 
-pub use connect::{MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory};
+pub use connect::{
+    MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
+};
 pub use migrate::{
     HEAD, Migrated, OPTIONAL_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
@@ -166,8 +168,10 @@ fn describe_revisions(stamps: &[String]) -> String {
     let show = |stamp: &String| stamp.escape_debug().to_string();
     match stamps {
         [stamp] => format!("The archive is at schema revision {}", show(stamp)),
-        _ => format!("The archive has multiple schema revisions ({})",
-            stamps.iter().map(show).collect::<Vec<_>>().join(", ")),
+        _ => format!(
+            "The archive has multiple schema revisions ({})",
+            stamps.iter().map(show).collect::<Vec<_>>().join(", ")
+        ),
     }
 }
 

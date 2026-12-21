@@ -143,7 +143,10 @@ async fn exercise(url: &str) {
     assert_eq!(outgoing, 1);
     assert!(matches!(
         import(&db, dir, &root, &opts).await,
-        Err(Error::AlreadyImported { chat_id: 4, count: 1 })
+        Err(Error::AlreadyImported {
+            chat_id: 4,
+            count: 1
+        })
     ));
 
     run!(db, "UPDATE messages SET is_pinned=1,is_deleted=1,reply_to_top_id=7,reply_to_msg_id=6,
@@ -789,13 +792,33 @@ async fn sqlite_import_preserves_creation_microseconds() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("result.json"), EXPORT).unwrap();
     fs::write(dir.path().join("file.bin"), "synthetic").unwrap();
-    import(&db, dir.path(), &dir.path().join("media"), &Options {account_id: 1, ..Default::default()}).await.unwrap();
-    let Database::Sqlite(pool) = db else { unreachable!() };
-    for sql in ["SELECT created_at FROM messages", "SELECT created_at FROM chats", "SELECT created_at FROM users"] {
+    import(
+        &db,
+        dir.path(),
+        &dir.path().join("media"),
+        &Options {
+            account_id: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    for sql in [
+        "SELECT created_at FROM messages",
+        "SELECT created_at FROM chats",
+        "SELECT created_at FROM users",
+    ] {
         let values: Vec<String> = sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap();
         assert!(!values.is_empty(), "{sql}");
         for stamp in values {
-            assert_eq!(stamp.split_once('.').map(|(_, fraction)| fraction.len()), Some(6), "{sql}: {stamp}");
+            assert_eq!(
+                stamp.split_once('.').map(|(_, fraction)| fraction.len()),
+                Some(6),
+                "{sql}: {stamp}"
+            );
         }
     }
 }

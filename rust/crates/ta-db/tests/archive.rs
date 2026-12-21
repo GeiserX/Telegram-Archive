@@ -244,7 +244,7 @@ async fn future_stamp_is_rejected_on_open_without_rewriting_the_file() {
     .unwrap();
     db.close().await;
     let original = std::fs::read(&file).unwrap();
-    assert!(matches!(connect(&url).await, Err(Error::UnknownRevision(_)));
+    assert!(matches!(connect(&url).await, Err(Error::UnknownRevision(_))));
     assert_eq!(std::fs::read(&file).unwrap(), original);
 }
 
