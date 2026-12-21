@@ -387,10 +387,15 @@ fn lock_file(folder: &Path, name: &str) -> Result<fs::File> {
 /// for `LOCK_FILE`.
 async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Option<Lock>> {
     let mut stop = std::pin::pin!(stop);
+    let mut announced = false;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(Lock(file))),
             Err(fs::TryLockError::WouldBlock) => {
+                if !announced {
+                    ta_say::err!("Waiting for another Telegram Archive start to finish importing the session ({IMPORT_LOCK_FILE})…");
+                    announced = true;
+                }
                 tokio::select! {
                     biased;
                     () = stop.as_mut() => return Err(Error::Cancelled),
