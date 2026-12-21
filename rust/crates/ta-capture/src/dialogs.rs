@@ -1449,6 +1449,94 @@ mod tests {
         assert_eq!(catalog.order, [-2]);
     }
 
+    #[tokio::test]
+    async fn whitelist_duplicate_forms_do_not_count_as_misses() {
+        let store = store().await;
+        let source = Script::default();
+        let mut catalog = Catalog::default();
+        let user = 123456789;
+        let channel = -1001234567890;
+        let mut private = group(user);
+        private.peer = PeerId::user(user).unwrap().to_ambient_ref();
+        private.kind = ChatKind {
+            is_user: true,
+            ..Default::default()
+        };
+        catalog.insert(user, private);
+        let mut room = group(1234567890);
+        room.peer = PeerId::channel(1234567890).unwrap().to_ambient_ref();
+        catalog.insert(channel, room);
+        let mut wanted = Ids::from([user, -user, channel, 1234567890]);
+        for missing in [false, true] {
+            if missing {
+                wanted.insert(987654321);
+            }
+            source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+            catalog
+                .fallback(&source, &store, &wanted, &Ids::new(), 1000)
+                .await;
+            let unresolved = catalog
+                .primary
+                .iter()
+                .filter(|id| !catalog.peers.contains_key(id))
+                .count();
+            assert_eq!(
+                unresolved,
+                usize::from(missing),
+                "duplicate forms counted as unresolved"
+            );
+            let ids = if missing {
+                Ids::from([987654321])
+            } else {
+                Ids::new()
+            };
+            assert_eq!(Proof::load(&store).await, Proof { limit: 1000, ids });
+        }
+
+        // A third, unconfigured peer sharing the bare ID is never selected.
+        let mut other = Catalog::default();
+        other.insert(-user, group(user));
+        let collision = Ids::from([user, -1000000000000 - user]);
+        other.complete_whitelist(&collision);
+        assert_eq!(other.primary, collision);
+    }
+
+    #[tokio::test]
+    async fn whitelist_limit_advice_requires_a_truncated_scan() {
+        const CHILD: &str = "TA_TEST_SCAN_MORE";
+        if let Ok(more) = std::env::var(CHILD) {
+            let source = Script::default();
+            source
+                .pages
+                .borrow_mut()
+                .push_back(Ok(page(&[1], more == "yes")));
+            Catalog::default()
+                .fallback(&source, &store().await, &Ids::from([-2]), &Ids::new(), 1)
+                .await;
+            return;
+        }
+        for more in ["no", "yes"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dialogs::tests::whitelist_limit_advice_requires_a_truncated_scan",
+                    "--nocapture",
+                ])
+                .env(CHILD, more)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && err.contains("Check CHAT_IDS"),
+                "{err}"
+            );
+            assert_eq!(
+                err.contains("raise WHITELIST_RESOLVE_DIALOG_LIMIT"),
+                more == "yes"
+            );
+        }
+    }
+
     #[test]
     fn whitelist_exact_match_never_releases_an_ambiguous_bare_id() {
         let mut catalog = Catalog::default();
