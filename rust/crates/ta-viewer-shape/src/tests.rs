@@ -289,7 +289,10 @@ fn edit_hide_stays_integer_on_all_message_routes() {
 fn message_changes_only_named_fields() {
     let mut row = message(json!({
         "removed_reactions": [{"emoji": "x", "count": 1, "count_before": 2, "removed_at": "2026-01-03T00:00:00"}],
-        "reaction_history": [{"emoji": "x", "count": 0, "previous_count": 1, "observed_at": "2026-01-03T00:00:00"}],
+        "reaction_history": [
+            {"emoji": "x", "count": 0, "previous_count": 1, "observed_at": "2026-01-03T00:00:00"},
+            {"emoji": "x", "count": 1, "previous_count": 0, "observed_at": "2026-01-03T00:00:00.000001"}
+        ],
         "snapshots": {"poll": {"payload": {"closed": 1}, "observed_at": "2026-01-03T00:00:00", "count": 1}},
     }));
     row["media"]["transcripts"] =
@@ -304,6 +307,7 @@ fn message_changes_only_named_fields() {
     expected["is_deleted"] = json!(false);
     expected["removed_reactions"][0]["removed_at"] = json!("2026-01-03T00:00:00Z");
     expected["reaction_history"][0]["observed_at"] = json!("2026-01-03T00:00:00Z");
+    expected["reaction_history"][1]["observed_at"] = json!("2026-01-03T00:00:00.000001Z");
     expected["snapshots"]["poll"]["observed_at"] = json!("2026-01-03T00:00:00Z");
     expected["media"]["transcripts"][0]["requested_at"] = json!("2026-01-03T00:00:00Z");
     assert_eq!(out, expected);
