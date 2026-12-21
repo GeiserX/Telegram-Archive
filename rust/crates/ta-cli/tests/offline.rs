@@ -1538,3 +1538,27 @@ async fn status_json_uses_api_timestamps() {
     assert_eq!(report["healthy"], false);
     assert_eq!(report["problems"][0], "no backup has run yet");
 }
+
+#[test]
+fn native_help_and_config_accept_the_documented_globals() {
+    let f = Fixture::new();
+    let (root, _) = invoke(f.native().arg("--help"), 0);
+    let options = root.split_once("options:").unwrap().1.split_once("\n\n").unwrap().0;
+    for option in ["--version", "--env-file PATH", "--data-dir PATH"] {
+        assert!(options.contains(option), "missing {option} in root options");
+    }
+    assert!(!root.to_lowercase().contains("alembic"));
+    let (auth, _) = invoke(f.native().args(["auth", "--help"]), 0);
+    assert!(auth.contains("import-telethon"));
+    let (_, err) = invoke(f.native().arg("frobnicate"), 2);
+    assert!(err.contains("'config'") && err.contains("'viewer'"));
+    for args in [
+        &["--data-dir", "sample", "config", "show"][..],
+        &["--data-dir=sample", "config", "show"],
+    ] {
+        let (out, _) = invoke(f.native().args(args), 0);
+        assert!(out.contains("BACKUP_PATH") && out.contains("sample"));
+        assert!(out.contains("SESSION_DIR"));
+        assert!(!f.0.path().join("sample").exists());
+    }
+}
