@@ -864,6 +864,8 @@ async fn private_writer_uses_envelope_identity_and_preserves_tombstone_on_replay
     ] {
         bytes.extend(field);
     }
+    sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(7,'Old name',0)")
+        .execute(&p).await.unwrap();
     let mut first = batch(vec![new(msg(7, 2, "first"))]);
     first.1.push(t::User::from_bytes(&bytes).unwrap().into());
     l.apply(&mut Offline, &first).await.unwrap();
