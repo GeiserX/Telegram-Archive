@@ -1510,3 +1510,31 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
         }
     }
 }
+
+#[tokio::test]
+async fn status_json_uses_api_timestamps() {
+    let f = Fixture::new();
+    f.migrate();
+        let db = f.db().await;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts(id) VALUES (1);
+             INSERT INTO metadata(key,value) VALUES
+             ('listener_active_since','2026-07-01T08:00:00.000000'),
+             ('listener_last_update','2026-07-01T12:00:30.123456789+00:00'),
+             ('stats_calculated_at','2026-07-01T12:00:00');",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+    let (out, _) = invoke(
+        f.native().env("TZ", "America/New_York").args(["--data-dir", ".", "status", "--json"]),
+        1,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["listeners"][0]["active_since"], "2026-07-01T12:00:00Z");
+    assert_eq!(report["listeners"][0]["last_update_at"], "2026-07-01T12:00:30.123456Z");
+    assert_eq!(report["stats_calculated_at"], "2026-07-01T12:00:00Z");
+    assert_eq!(report["healthy"], false);
+    assert_eq!(report["problems"][0], "no backup has run yet");
+}
