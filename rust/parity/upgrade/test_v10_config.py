@@ -1263,5 +1263,17 @@ class LegacyCommands(Case):
         self.assertTrue(version.out.startswith("Archive-TG "), version.text)
 
 
+    def test_data_dir_before_config_refuses_with_hint(self):
+        result = self.entry(
+            "start-archive.sh",
+            ["-m", "telegram_archive", "--data-dir", "/x", "config", "check"],
+            self.backup_env(),
+            alias="python",
+        )
+        self.assertEqual(result.code, 2, result.text)
+        self.assertIn("archive-tg config", result.err, result.text)
+        self.assertNotIn("invalid choice", result.err, result.text)
+        self.assertNotIn("/x", result.err, result.text)
+
 if __name__ == "__main__":
     unittest.main()
