@@ -150,6 +150,8 @@ fn main() -> ExitCode {
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
+        let prefix = parsed.as_ref().and_then(|cli| cli.command.as_ref())
+            .and_then(ta_command::Command::failure_prefix).unwrap_or("error:");
         let loaded = Loaded::from_arguments(
             role,
             file.as_deref(),
@@ -160,7 +162,7 @@ fn main() -> ExitCode {
             ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {
-            ta_say::err!("error: {error}");
+            ta_say::err!("{prefix} {error}");
         }
         let Ok(loaded) = loaded.install() else {
             return ExitCode::FAILURE;

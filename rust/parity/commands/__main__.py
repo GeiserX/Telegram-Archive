@@ -157,7 +157,7 @@ def expected_native(case: Case, reference: Result) -> Result:
         )
         if reference.stderr != original:
             raise AssertionError("9.x invalid API ID diagnostic changed")
-        return replace(reference, stderr=b"error: TELEGRAM_API_ID: expected an integer.\n")
+        return replace(reference, stderr=b"Stats failed: TELEGRAM_API_ID: expected an integer.\n")
     prefix = b"".join(
         f"warning: Translated {name} to DB_PATH. Update the name before v11.\n".encode()
         for name in notices.get(case.name, ())

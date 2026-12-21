@@ -47,7 +47,16 @@ pub async fn run(
                 Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
                 _ => None,
             };
-            dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await
+            let prefix = cmd.failure_prefix();
+            let result = dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await;
+            match (prefix, result) {
+                (Some(prefix), Err(Failure::Failed(message)))
+                    if !message.starts_with(prefix) && message != "Chat not found." =>
+                {
+                    Err(Failure::Failed(format!("{prefix} {message}")))
+                }
+                (_, result) => result,
+            }
         }
         Ok(None) => return 0,
         Err(failure) => Err(failure),
@@ -132,10 +141,31 @@ fn narrow(value: &Integer) -> HandlerResult<i64> {
     i64::try_from(value).map_err(|_| Failure::failed("Integer outside the supported 64-bit range."))
 }
 
+impl Command {
+    /// The same diagnostic prefix applies during settings validation, container
+    /// migration and command execution.
+    pub fn failure_prefix(&self) -> Option<&'static str> {
+        match self {
+            Self::Export(_) | Self::ExportChat(_) => Some("Export failed:"),
+            Self::Stats => Some("Stats failed:"),
+            Self::Status { .. } => Some("Status failed:"),
+            Self::CheckMedia { .. } => Some("Media check failed:"),
+            Self::ListChats => Some("List chats failed:"),
+            _ => None,
+        }
+    }
+}
+
 fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
+    if let Some(prefix) = cmd.failure_prefix() {
+        let detail = if matches!(cmd, Command::ExportChat(_) | Command::CheckMedia { .. }) {
+            "ConfigError".to_owned()
+        } else {
+            config_message(&error)
+        };
+        return Failure::Failed(format!("{prefix} {detail}"));
+    }
     let prefix = match cmd {
-        Command::ExportChat(_) => return Failure::failed("Export failed: ConfigError"),
-        Command::CheckMedia { .. } => return Failure::failed("Media check failed: ConfigError"),
         Command::BackfillDetails { .. } => {
             return Failure::failed("Details backfill failed: ConfigError");
         }
@@ -144,10 +174,6 @@ fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
                 "Merge failed: ConfigError. Nothing was committed to the target database.",
             );
         }
-        Command::Export(_) => "Export failed",
-        Command::Stats => "Stats failed",
-        Command::Status { .. } => "Status failed",
-        Command::ListChats => "List chats failed",
         Command::FillGaps { .. } => "Gap-fill failed",
         Command::BackfillTopics { .. } => "Topic backfill failed",
         Command::Import(_) => "Import failed",
