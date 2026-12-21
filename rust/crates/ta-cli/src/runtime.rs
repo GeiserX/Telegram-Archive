@@ -14,7 +14,7 @@ use ta_command::{Context, Environment, Failure, HandlerResult};
 use ta_config::Config;
 use ta_db::Database;
 use ta_schedule::{
-    cron::Cron,
+    cron::{Cron, capture_mode_lines},
     runtime::{
         self, Account, BackupJobs, Connection, DrainStats, Event, JobError, JobResult, Listener,
         Settings,
@@ -379,7 +379,8 @@ async fn shutdown_all<S: Sweeps>(sweeps: &S, clients: &mut Vec<Option<S::Client>
 
 pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
     let cfg = ctx.config;
-    let cron = Cron::parse(&cfg.listener.schedule, zone(ctx.env)?)
+    let zone = zone(ctx.env)?;
+    let cron = Cron::parse(&cfg.listener.schedule, zone)
         .map_err(|e| Failure::Failed(format!("Invalid SCHEDULE: {e}")))?;
     let settings = Settings {
         cron,
@@ -415,6 +416,14 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
                 ctx.err,
                 "warning: Cannot record the backup database identity for the viewer."
             )?;
+        }
+        for line in capture_mode_lines(
+            &cfg.listener.schedule,
+            cfg.listener.enable_listener,
+            Utc::now(),
+            zone,
+        ) {
+            writeln!(ctx.err, "{line}")?;
         }
         let jobs = Jobs {
             db,

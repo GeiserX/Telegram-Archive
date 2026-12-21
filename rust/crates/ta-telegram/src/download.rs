@@ -621,6 +621,29 @@ mod publication {
 mod publication {
     use super::{Directory, ErrorKind, Path};
 
+    #[cfg(windows)]
+    pub(super) fn rename_new(_: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        // tempfile passes NUL-terminated paths to MoveFileExW on Windows.
+        if src.as_os_str().as_encoded_bytes().contains(&0)
+            || dst.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // On Windows persist_noclobber uses MoveFileExW with flags zero.
+        // Keep cleanup with publish, including when the destination exists.
+        let mut staged = tempfile::TempPath::try_from_path(src)?;
+        staged.disable_cleanup(true);
+        // tempfile passes long paths to Win32 as-is. Let std's hard-link
+        // fallback retry with extended paths when the move cannot publish.
+        staged
+            .persist_noclobber(dst)
+            .map_err(|e| match e.error.kind() {
+                ErrorKind::AlreadyExists => e.error,
+                _ => ErrorKind::Unsupported.into(),
+            })
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn rename_new(_: &Directory, _: &Path, _: &Path) -> std::io::Result<()> {
         Err(ErrorKind::Unsupported.into())
     }
@@ -642,6 +665,58 @@ mod publication {
 
     pub(super) fn unlink_temp(_: &Directory, src: &Path) -> std::io::Result<()> {
         std::fs::remove_file(src)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_publication_does_not_need_hard_links() {
+    let parent = tempfile::tempdir().unwrap();
+    let src = parent.path().join("staged");
+    let dst = parent.path().join("vídeo");
+    std::fs::write(&src, b"first").unwrap();
+    rename_new(&Directory, &src, &dst).unwrap();
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+
+    std::fs::write(&src, b"later").unwrap();
+    let err = rename_new(&Directory, &src, &dst).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+    assert_eq!(std::fs::read(&src).unwrap(), b"later");
+
+    // Force a failed move even where the OS accepts long paths. The
+    // publisher still needs the staged bytes for its hard-link fallback.
+    let missing = parent.path().join("missing").join("file");
+    let err = rename_new(&Directory, &src, &missing).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    assert_eq!(std::fs::read(&src).unwrap(), b"later");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_publication_preserves_the_winner_beyond_max_path() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("archive".repeat(6));
+    std::fs::create_dir(&parent).unwrap();
+    let dest = parent.join("d".repeat(230));
+    assert!(dest.as_os_str().encode_wide().count() > 260);
+
+    for (data, expected) in [
+        (b"first", FileOutcome::Saved { bytes: 5 }),
+        (b"later", FileOutcome::Exists),
+    ] {
+        let temp = NamedTempFile::new_in(&parent).unwrap().into_temp_path();
+        std::fs::write(&temp, data).unwrap();
+        let staging = temp.to_path_buf();
+        let outcome = publish(temp, &dest, 5, rename_new, unlink_temp, sync_directory)
+            .await
+            .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        assert!(!staging.exists());
     }
 }
 
