@@ -117,6 +117,35 @@ class TimestampTests(unittest.TestCase):
         self.assertEqual(expected_v10("GET", CHAT + "/messages", once), once)
 
 
+class IdStringTests(unittest.TestCase):
+    """#1010: a 64-bit Telegram photo id goes out as a string of digits."""
+
+    def test_avatar_photo_id_becomes_a_string(self):
+        body = expected_v10(
+            "GET",
+            "/api/chats",
+            {
+                "chats": [
+                    {"id": 123456789, "avatar_photo_id": 5123456789012345678},
+                    {"id": 123456790, "avatar_photo_id": None},
+                    {"id": 123456791},
+                ],
+                "has_more": False,
+            },
+        )
+        self.assertEqual(body["chats"][0], {"id": 123456789, "avatar_photo_id": "5123456789012345678"})
+        self.assertEqual(body["chats"][1]["avatar_photo_id"], None)
+        self.assertNotIn("avatar_photo_id", body["chats"][2])
+        one = expected_v10("GET", CHAT, {"avatar_photo_id": -5123456789012345678})
+        self.assertEqual(one, {"avatar_photo_id": "-5123456789012345678"})
+        self.assertEqual(expected_v10("GET", CHAT, one), one)
+
+    def test_other_values_raise(self):
+        for bad in ("12a", 1.5, True, []):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ShapeError, r"\$\.avatar_photo_id"):
+                expected_v10("GET", CHAT, {"avatar_photo_id": bad})
+
+
 class BooleanTests(unittest.TestCase):
     def test_zero_and_one_become_booleans(self):
         body = expected_v10("POST", "/api/admin/tokens", {"id": 5, "no_download": 1, "expires_at": None})
