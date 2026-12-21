@@ -606,21 +606,24 @@ async fn oidc_logging_reports_startup_discovery_and_token_failures_without_secre
     // Case 2: token endpoint returns 401 -> warning contains "401".
     let token_lines = crate::log::capture(|| async {
         let mut cfg = settings(&[("OIDC_CLIENT_SECRET", secret)]);
-        cfg.oidc.as_mut().unwrap().mock(|req| match req.uri().path() {
-            "/tenant/.well-known/openid-configuration" => response(document()),
-            "/keys" => {
-                let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-                response(json!({"keys":[{
-                    "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
-                    "alg":"EdDSA","kid":"test","use":"sig"
-                }]}))
-            }
-            "/token" => http::Response::builder()
-                .status(401)
-                .body(b"{\"error\":\"invalid_client\"}".to_vec())
-                .unwrap(),
-            other => panic!("unexpected path {other}"),
-        });
+        cfg.oidc
+            .as_mut()
+            .unwrap()
+            .mock(|req| match req.uri().path() {
+                "/tenant/.well-known/openid-configuration" => response(document()),
+                "/keys" => {
+                    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+                    response(json!({"keys":[{
+                        "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
+                        "alg":"EdDSA","kid":"test","use":"sig"
+                    }]}))
+                }
+                "/token" => http::Response::builder()
+                    .status(401)
+                    .body(b"{\"error\":\"invalid_client\"}".to_vec())
+                    .unwrap(),
+                other => panic!("unexpected path {other}"),
+            });
         let a = app(&db, cfg);
         let start = request(&a, START, "", &[], 302).await;
         let loc = Url::parse(start.headers[header::LOCATION].to_str().unwrap()).unwrap();

@@ -159,7 +159,11 @@ const INTERNAL: Error = Error {
 
 impl Error {
     const fn new(status: StatusCode, detail: &'static str) -> Self {
-        Self { status, detail, cause: None }
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
     }
 }
 

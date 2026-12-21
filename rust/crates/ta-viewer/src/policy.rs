@@ -152,7 +152,9 @@ pub(super) async fn apply(State(cors): State<Cors>, mut request: Request, next: 
     let matched = Arc::new(Mutex::new(
         request.extensions().get::<MatchedPath>().cloned(),
     ));
-    request.extensions_mut().insert(MatchedSlot(matched.clone()));
+    request
+        .extensions_mut()
+        .insert(MatchedSlot(matched.clone()));
     let headers = request.headers();
     let origin = headers.get(ORIGIN);
     let mut response = if request.method() == Method::OPTIONS

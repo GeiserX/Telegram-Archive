@@ -176,7 +176,11 @@ struct Error {
 
 impl Error {
     fn new(status: StatusCode, detail: Value) -> Self {
-        Self { status, detail, cause: None }
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
     }
     fn missing(detail: &str) -> Self {
         Self::new(StatusCode::NOT_FOUND, json!(detail))

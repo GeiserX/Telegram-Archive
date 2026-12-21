@@ -2306,11 +2306,7 @@ async fn push_delivery_failures_log_status_without_endpoint_or_keys() {
             .0,
         200
     );
-    let sub = push::recipients(&app, &first)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
+    let sub = push::recipients(&app, &first).await.unwrap().pop().unwrap();
 
     let lines = crate::log::capture(|| async {
         sub.prune(&app, 403).await;
@@ -2351,16 +2347,19 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
             .header("content-type", "application/json")
             .body(Body::from("{}"))
             .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo("172.17.0.1:4321".parse::<SocketAddr>().unwrap()));
+        req.extensions_mut().insert(ConnectInfo(
+            "172.17.0.1:4321".parse::<SocketAddr>().unwrap(),
+        ));
         let resp = with_secret.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 403);
     })
     .await;
     assert!(
-        lines_wrong.iter().any(|l| l.contains("Rejected /internal/push")
-            && l.to_ascii_lowercase().contains("secret")
-            && l.contains("172.17.0.1")),
+        lines_wrong
+            .iter()
+            .any(|l| l.contains("Rejected /internal/push")
+                && l.to_ascii_lowercase().contains("secret")
+                && l.contains("172.17.0.1")),
         "expected Rejected /internal/push secret log, got: {lines_wrong:?}"
     );
     assert!(
@@ -2377,8 +2376,9 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
             .header("content-type", "application/json")
             .body(Body::from("{}"))
             .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo("198.51.100.7:4321".parse::<SocketAddr>().unwrap()));
+        req.extensions_mut().insert(ConnectInfo(
+            "198.51.100.7:4321".parse::<SocketAddr>().unwrap(),
+        ));
         let resp = with_secret.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 403);
     })
@@ -2398,16 +2398,19 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
             .header("content-type", "application/json")
             .body(Body::from("{}"))
             .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo("172.17.0.2:4321".parse::<SocketAddr>().unwrap()));
+        req.extensions_mut().insert(ConnectInfo(
+            "172.17.0.2:4321".parse::<SocketAddr>().unwrap(),
+        ));
         let resp = without_secret.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 403);
     })
     .await;
     assert!(
-        lines_missing.iter().any(|l| l.contains("Rejected /internal/push")
-            && l.contains("INTERNAL_PUSH_SECRET")
-            && l.contains("172.17.0.2")),
+        lines_missing
+            .iter()
+            .any(|l| l.contains("Rejected /internal/push")
+                && l.contains("INTERNAL_PUSH_SECRET")
+                && l.contains("172.17.0.2")),
         "expected Rejected /internal/push missing secret log, got: {lines_missing:?}"
     );
 }

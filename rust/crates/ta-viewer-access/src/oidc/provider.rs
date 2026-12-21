@@ -180,8 +180,9 @@ impl Oidc {
                 response.status().as_u16()
             ));
         }
-        let metadata: Document = serde_json::from_slice(response.body())
-            .map_err(|_| "Single sign-on provider returned an incomplete configuration".to_owned())?;
+        let metadata: Document = serde_json::from_slice(response.body()).map_err(|_| {
+            "Single sign-on provider returned an incomplete configuration".to_owned()
+        })?;
         // Python strips the configured trailing slash. Preserve the provider's
         // exact spelling for the subsequent signed ID token issuer check.
         if metadata.issuer.as_str().trim_end_matches('/') != self.issuer {
@@ -434,8 +435,7 @@ impl Oidc {
         if self.claim == "email" && claims.email_verified() == Some(false) {
             return Err("The provider has not verified this email address".to_owned());
         }
-        let values = serde_json::to_value(claims)
-            .map_err(|_| "Malformed ID token".to_owned())?;
+        let values = serde_json::to_value(claims).map_err(|_| "Malformed ID token".to_owned())?;
         let name = values
             .get(&self.claim)
             .and_then(Value::as_str)

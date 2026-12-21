@@ -61,9 +61,8 @@ pub fn routes() -> Router<Shared> {
 async fn schema() -> impl axum::response::IntoResponse {
     static SCHEMA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let body = SCHEMA.get_or_init(|| {
-        let mut doc: serde_json::Value =
-            serde_json::from_str(include_str!("../api/openapi.json"))
-                .expect("bundled openapi.json must be valid JSON");
+        let mut doc: serde_json::Value = serde_json::from_str(include_str!("../api/openapi.json"))
+            .expect("bundled openapi.json must be valid JSON");
         doc["info"]["version"] = serde_json::Value::String(crate::APP_VERSION.to_owned());
         serde_json::to_string(&doc).expect("serializable openapi.json")
     });

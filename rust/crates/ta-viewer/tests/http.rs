@@ -984,7 +984,9 @@ async fn unconfigured_login_503_logs_matched_route_not_unrouted() {
             .method("POST")
             .uri("/api/login")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"username":"demo","password":"demo-pass-123"}"#))
+            .body(Body::from(
+                r#"{"username":"demo","password":"demo-pass-123"}"#,
+            ))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 503);
