@@ -153,21 +153,79 @@ pub(super) async fn locate(
     }
     Some((file, candidate))
 }
+/// The type 9.15.1 serves a media file inline with, or `None` when it sends
+/// the file as a named download. 9.x asks Python's `mimetypes` (main.py
+/// `_inline_media_type`, telegram_archive/web/main.py:1801-1817). Its viewer
+/// image is python:3.15-slim with no /etc/mime.types (Dockerfile.viewer), so
+/// the answer comes from the built-in table of Python 3.15 plus the types
+/// main.py registers (:87-98). Only the image, video and audio families, PDF
+/// and the .tgs sticker are inline, never SVG (:1791-1795). This table is
+/// that result, every extension of it, so a type 9.x downloads never plays
+/// inline here (#982). Python also reads past an encoding suffix
+/// (`photo.jpg.gz` as image/jpeg); a compressed file is not a picture, so
+/// v10 sends it as a download.
 pub(super) fn inline(path: &Path) -> Option<&'static str> {
-    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "ai" | "pdf" => "application/pdf",
         "tgs" => "application/x-tgsticker",
-        "ogg" => "audio/ogg",
-        "wav" => "audio/wav",
-        "opus" => "audio/opus",
+        "3gp" | "3gpp" => "audio/3gpp",
+        "3g2" | "3gpp2" => "audio/3gpp2",
+        "aac" | "adts" | "ass" | "loas" => "audio/aac",
+        "au" | "snd" => "audio/basic",
         "flac" => "audio/flac",
+        "mka" => "audio/matroska",
+        "mp2" | "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "weba" => "audio/webm",
+        "aif" | "aifc" | "aiff" => "audio/x-aiff",
         "m4a" => "audio/x-m4a",
-        "svg" | "svgz" => return None,
-        _ => mime_guess::from_path(path).first_raw()?,
-    };
-    (matches!(mime, "application/pdf" | "application/x-tgsticker")
-        || (mime != "image/svg+xml"
-            && matches!(mime.split_once('/')?.0, "image" | "video" | "audio")))
-    .then_some(mime)
+        "ra" => "audio/x-pn-realaudio",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "emf" => "image/emf",
+        "fits" => "image/fits",
+        "g3" => "image/g3fax",
+        "gif" => "image/gif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "ief" => "image/ief",
+        "jp2" => "image/jp2",
+        "jpe" | "jpeg" | "jpg" => "image/jpeg",
+        "jpm" => "image/jpm",
+        "jpx" => "image/jpx",
+        "jxl" => "image/jxl",
+        "png" => "image/png",
+        "t38" => "image/t38",
+        "tif" | "tiff" => "image/tiff",
+        "tfx" => "image/tiff-fx",
+        "ico" => "image/vnd.microsoft.icon",
+        "webp" => "image/webp",
+        "wmf" => "image/wmf",
+        "ras" => "image/x-cmu-raster",
+        "pnm" => "image/x-portable-anymap",
+        "pbm" => "image/x-portable-bitmap",
+        "pgm" => "image/x-portable-graymap",
+        "ppm" => "image/x-portable-pixmap",
+        "rgb" => "image/x-rgb",
+        "xbm" => "image/x-xbitmap",
+        "xpm" => "image/x-xpixmap",
+        "xwd" => "image/x-xwindowdump",
+        "mkv" => "video/matroska",
+        "mk3d" => "video/matroska-3d",
+        "mp4" => "video/mp4",
+        "m1v" | "mpa" | "mpe" | "mpeg" | "mpg" => "video/mpeg",
+        "ogv" => "video/ogg",
+        "mov" | "qt" => "video/quicktime",
+        "avi" => "video/vnd.avi",
+        "webm" => "video/webm",
+        "m4v" => "video/x-m4v",
+        "wmv" => "video/x-ms-wmv",
+        "movie" => "video/x-sgi-movie",
+        _ => return None,
+    })
 }
 
 fn display_name(name: &str) -> &str {
