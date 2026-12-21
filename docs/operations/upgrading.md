@@ -24,7 +24,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - For message windows, pair `before_date` with `before_id`, and `after_date` with `after_id`. v10 uses the same date-and-id ordering around a jump target, so imported messages whose ids and dates are out of order are not skipped.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. An in-place `pip install -U` keeps reading a `.env` in the current directory or next to the virtual environment; pass `--env-file PATH` to select another file. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
-- MTProxy works with standard secrets and the `dd` prefix. FakeTLS secrets and SOCKS5 credentials that need URL escaping do not work. SOCKS5 has no separate remote DNS setting.
+- MTProxy works with standard secrets and the `dd` prefix; FakeTLS secrets do not work. SOCKS5 works with optional username and password credentials (including special characters), with no separate remote DNS setting.
 
 A few results differ on unusual archives.
 
@@ -58,7 +58,7 @@ Unraid keeps the saved template of each installed container, so the new Communit
 Stay on 9.14.2 when one of the following applies.
 
 - An account needs a new login and its owner is unavailable.
-- The archive connects through a FakeTLS proxy, or through SOCKS5 with credentials that need URL escaping.
+- The archive connects through a FakeTLS proxy.
 - A script depends on a Python interpreter, a Python import or a custom Uvicorn invocation inside an image.
 - A workflow you depend on fails or stays unchecked in the rehearsal.
 
