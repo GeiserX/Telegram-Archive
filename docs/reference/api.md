@@ -654,7 +654,7 @@ curl -s -b jar.txt -H 'Content-Type: application/json' \
 | `PUT /api/admin/tokens/{id}` | Change `label`, `allowed_chat_refs`, `is_revoked` or `no_download` |
 | `DELETE /api/admin/tokens/{id}` | Delete a token and end its sessions |
 
-The create body takes `label`, `allowed_chat_refs`, `no_download` and `expires_at` as ISO 8601. `allowed_chat_refs` is required and must be a non-empty list: a share token always has a scope.
+The create body takes `label`, `allowed_chat_refs`, `no_download` and `expires_at` as ISO 8601. `allowed_chat_refs` is required and must be a non-empty list: a share token always has a scope. An `expires_at` that has already passed is refused with 400 `expires_at must be in the future`; 9.x created a link that could never sign in.
 
 ```bash
 curl -s -b jar.txt -H 'Content-Type: application/json' \
