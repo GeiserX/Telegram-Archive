@@ -1583,7 +1583,9 @@ mod tests {
         );
         let shown = real(&r, &["show"]);
         assert!(
-            shown.contains("BATCH_SIZE") && shown.contains("8") && !shown.contains("BATCH_SIZE                 <set>"),
+            shown.contains("BATCH_SIZE")
+                && shown.contains("8")
+                && !shown.contains("BATCH_SIZE                 <set>"),
             "BATCH_SIZE was hidden as <set>: {shown}"
         );
         let migrated = real(&r, &["migrate"]);

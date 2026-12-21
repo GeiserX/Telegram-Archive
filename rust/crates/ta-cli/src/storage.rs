@@ -280,14 +280,19 @@ mod tests {
         assert!(logs_info(&Environment::from_map([("", "")])));
         assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "INFO")])));
         assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "debug")])));
-        assert!(!logs_info(&Environment::from_map([("LOG_LEVEL", "WARNING")])));
+        assert!(!logs_info(&Environment::from_map([(
+            "LOG_LEVEL",
+            "WARNING"
+        )])));
         assert!(!logs_info(&Environment::from_map([("LOG_LEVEL", "ERROR")])));
     }
 
     #[test]
     fn padded_db_type_is_rejected_without_trimming() {
         let env = Environment::from_map([("DB_TYPE", " postgresql")]);
-        let err = Target::resolve(&env).err().expect("padded DB_TYPE must fail");
+        let err = Target::resolve(&env)
+            .err()
+            .expect("padded DB_TYPE must fail");
         let msg = format!("{err:?}");
         assert!(
             msg.contains("Unsupported DB_TYPE ' postgresql'"),
