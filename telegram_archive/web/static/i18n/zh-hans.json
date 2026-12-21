@@ -820,5 +820,6 @@
   "Some messages are hidden by your viewer settings.": "部分消息因当前视图设置而隐藏。",
   "This link has expired or was revoked.": "此链接已过期或已被撤销。",
   "Your session ended. Sign in again.": "你的会话已结束。请重新登录。",
-  "Match system, now {theme}": "跟随系统，现在为 {theme}"
+  "Match system, now {theme}": "跟随系统，现在为 {theme}",
+  "Save signs this viewer out on every device.": "保存后，此查看者将在所有设备上退出登录。"
 }

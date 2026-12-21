@@ -10522,9 +10522,10 @@
                                     :aria-checked="adminViewerForm.no_download ? 'false' : 'true'"
                                     @click="adminViewerForm.no_download = !adminViewerForm.no_download"></button>
                             </div>
+                            <p v-if="adminEditingId" id="admin-viewer-save-note" class="tg-note">{{ t('Save signs this viewer out on every device.') }}</p>
                             <div class="tg-dialog-actions !px-1">
                                 <button type="button" @click="cancelEdit" class="tg-text-btn">{{ t('Cancel') }}</button>
-                                <button type="submit" class="tg-text-btn">{{ adminEditingId ? t('Save') : t('Create') }}</button>
+                                <button type="submit" class="tg-text-btn" :aria-describedby="adminEditingId ? 'admin-viewer-save-note' : null">{{ adminEditingId ? t('Save') : t('Create') }}</button>
                             </div>
                         </form>
 
@@ -10650,7 +10651,7 @@
                                 <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.4 3.6a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                             </span>
                             <span class="min-w-0 flex-1">
-                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}</span>
+                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}<template v-if="auditSubject(log.action)">: <bdi>{{ auditSubject(log.action) }}</bdi></template></span>
                                 <span class="block truncate text-[13px] leading-[18px] text-tg-muted" :title="formatStamp(log.created_at, true)"><bdi>{{ auditWho(log) }}</bdi><template v-for="part in [t(AUDIT_ROLES[log.role] || log.role), auditRest(log)].filter(Boolean)" :key="part"> · {{ part }}</template></span>
                             </span>
                         </div>
@@ -23539,6 +23540,22 @@
                 // the words come from the part before it.
                 const auditAction = (action) => String(action || '').split(':')[0]
                 const auditWords = (action) => t(AUDIT_WORDS[auditAction(action)] || auditAction(action).replace(/_/g, ' '))
+                // What a change was about (#972): a viewer's username, a setting's
+                // key, or a share token, which reads as its label while the token
+                // still exists and as its id after. An archived name: never
+                // translated. Other actions (sessions_ended_all:kept_current) keep
+                // only their words.
+                const auditSubject = (action) => {
+                    const text = String(action || '')
+                    const at = text.indexOf(':')
+                    if (at < 0) return ''
+                    const base = text.slice(0, at)
+                    const subject = text.slice(at + 1)
+                    if (base.startsWith('token_')) {
+                        return adminTokens.value.find((token) => String(token.id) === subject)?.label || subject
+                    }
+                    return base.startsWith('viewer_') || base.startsWith('setting_') ? subject : ''
+                }
                 const auditFamily = (action) => {
                     const base = auditAction(action)
                     if (base === 'login_failed' || base === 'token_auth_failed') return 'failed'
@@ -24472,6 +24489,7 @@
                     adminAuditFilter,
                     adminAuditRows,
                     auditWords,
+                    auditSubject,
                     auditFamily,
                     auditWho,
                     auditRest,
