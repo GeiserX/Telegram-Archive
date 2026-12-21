@@ -21,7 +21,7 @@ refuse() {
 viewer_refusal="This image runs the backup. Run the viewer and its config commands from the archive-tg-viewer image."
 
 unsupported_python() {
-    refuse "Unsupported Python command. This image has no Python. Use archive-tg <command>, or python -m telegram_archive <command>."
+    refuse "Unsupported Python command. This image has no Python. Use archive-tg <command>."
 }
 
 no_sign_in() {
@@ -69,7 +69,7 @@ case "${1:-}" in
                 if [ -n "$exec_alias" ]; then
                     case $(command_word "$@") in
                         auth) no_sign_in ;;
-                        ""|-h|--help|backup|schedule|export|export-chat|stats|status|check-media|list-chats|import|fill-gaps|backfill-topics|migrate|merge|reclassify-round-videos|backfill-details) ;;
+                        ""|-h|--help|--version|config|backup|schedule|export|export-chat|stats|status|check-media|list-chats|import|fill-gaps|backfill-topics|migrate|merge|reclassify-round-videos|backfill-details) ;;
                         *) unsupported_python ;;
                     esac
                 fi ;;
