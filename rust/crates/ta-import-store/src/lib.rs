@@ -212,6 +212,19 @@ impl Storage for ImportStore {
         })
     }
 
+    fn message_count(&mut self, key: ChatKey) -> Result<i64> {
+        self.read(async |tx| {
+            let (count,) = rows!(
+                tx,
+                fetch_one,
+                "SELECT COUNT(*) FROM messages WHERE account_id=$1 AND chat_id=$2",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id
+            );
+            Ok(count)
+        })
+    }
+
     fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
         self.read(async |tx| {
             let (found,): (bool,) = rows!(

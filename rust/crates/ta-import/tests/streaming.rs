@@ -71,8 +71,8 @@ impl Storage for Faults {
         }
         self.db.set_metadata(k, v)
     }
-    fn has_messages(&mut self, k: ChatKey) -> Result<bool> {
-        self.db.has_messages(k)
+    fn message_count(&mut self, k: ChatKey) -> Result<i64> {
+        self.db.message_count(k)
     }
     fn chat_names(&mut self, k: ChatKey) -> Result<Option<Names>> {
         self.db.chat_names(k)
@@ -316,7 +316,7 @@ fn a_changed_export_is_refused_without_writing_names_or_progress() {
     let before = db.metadata.clone();
     assert!(matches!(
         import(&mut db, root, &media, &options),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
     assert_eq!(db.metadata, before);
     assert_eq!(db.chats[&key(4)].1.first_name.as_deref(), Some("Private"));
@@ -367,7 +367,7 @@ fn fresh_merge_and_incomplete_or_stale_markers() {
         for _ in 0..2 {
             assert!(matches!(
                 import(&mut db, root, &media, &opts),
-                Err(Error::AlreadyImported)
+                Err(Error::AlreadyImported { .. })
             ));
         }
     }
@@ -709,7 +709,7 @@ fn only_full_matching_staged_input_grants_resume() {
     fs::write(&path, &modified).unwrap();
     assert!(matches!(
         import(&mut db, root, root, &opts),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
     assert_eq!(db.db.messages[&key(4)][&1].text, "first");
     let legacy = format!(
@@ -725,7 +725,7 @@ fn only_full_matching_staged_input_grants_resume() {
         .unwrap();
     assert!(matches!(
         import(&mut db, root, root, &opts),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
 
     db.db.set_metadata(&marker, &saved).unwrap();
@@ -733,7 +733,7 @@ fn only_full_matching_staged_input_grants_resume() {
     opts.chat_id_override = Some(4);
     assert!(matches!(
         import(&mut db, root, root, &opts),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
     opts.chat_id_override = None;
     db.change_export = Some((path, modified));
@@ -1058,7 +1058,7 @@ fn a_9x_checkpoint_over_one_mib_grants_nothing_and_is_kept() {
     let before = db.metadata.clone();
     assert!(matches!(
         import(&mut db, root, root, &opts),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
     assert_eq!(db.metadata, before);
 
@@ -1105,7 +1105,7 @@ fn short_exports_share_no_marker_with_python() {
     db.set_metadata(PYTHON_KEY, &python).unwrap();
     assert!(matches!(
         import(&mut db, root, &media, &options),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
     assert_eq!(db.metadata[PYTHON_KEY], python);
 }
@@ -1126,7 +1126,7 @@ fn a_refused_import_writes_nothing_and_stays_refused() {
     for _ in 0..2 {
         assert!(matches!(
             import(&mut db, root, &media, &options),
-            Err(Error::AlreadyImported)
+            Err(Error::AlreadyImported { .. })
         ));
         assert_eq!(db.metadata, before);
     }
@@ -1156,7 +1156,7 @@ fn a_refused_export_leaves_another_exports_checkpoint() {
     faults.fail_batch = 0;
     assert!(matches!(
         import(&mut faults, other.path(), &media, &options),
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { .. })
     ));
     assert_eq!(faults.db.metadata[&marker_key(2)], saved);
     let summary = import(&mut faults, root, &media, &options).unwrap();

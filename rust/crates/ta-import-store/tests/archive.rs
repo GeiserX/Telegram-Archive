@@ -143,7 +143,7 @@ async fn exercise(url: &str) {
     assert_eq!(outgoing, 1);
     assert!(matches!(
         import(&db, dir, &root, &opts).await,
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported { chat_id: 4, count: 1 })
     ));
 
     run!(db, "UPDATE messages SET is_pinned=1,is_deleted=1,reply_to_top_id=7,reply_to_msg_id=6,
