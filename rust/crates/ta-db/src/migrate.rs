@@ -729,7 +729,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// The SQLite indexes v10 adds to a 9.x archive. Python 9.x ignores them,
+    /// The change feed indexes v10 adds to a 9.x archive. Python 9.x ignores them,
     /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
     /// archive. Writes only when an index is missing.
     async fn extend(&mut self, allow_read_only: bool) -> Result<Vec<&'static str>> {
@@ -762,6 +762,34 @@ impl Session<'_> {
                         started.elapsed().as_secs_f64()
                     ),
                     Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        } else if let Self::Postgres(c) = self {
+            // 9.x has date indexes for the other streams, but none for
+            // completed transcripts. Only index rows the feed can show.
+            const INDEX: &str = "ix_media_transcripts_event_at";
+            if schema.has_column("media_transcripts", "completed_at") && !schema.has_index(INDEX) {
+                // A viewer role may lack ownership even on an otherwise
+                // writable archive. Isolate a refused optional DDL statement
+                // so PostgreSQL can still commit the surrounding migration.
+                let mut savepoint = c.begin().await?;
+                let result = sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS ix_media_transcripts_event_at
+                     ON media_transcripts (completed_at, id)
+                     WHERE status='done' AND completed_at IS NOT NULL",
+                )
+                .execute(&mut *savepoint)
+                .await;
+                match result {
+                    Ok(_) => savepoint.commit().await?,
+                    Err(sqlx::Error::Database(e))
+                        if allow_read_only
+                            && matches!(e.code().as_deref(), Some("42501" | "25006")) =>
+                    {
+                        savepoint.rollback().await?;
+                        skipped.push(INDEX);
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }

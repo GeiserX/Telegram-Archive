@@ -41,7 +41,9 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
   the active search path. A legacy estimate follows the entrypoint's checks
   through `018`. Migration validates the layout separately before using it.
 - Call `db.migrate().await?` on a writable connection with other writers
-  stopped. A read-only SQLite archive already at the head revision still
+  stopped. PostgreSQL adds a partial index on completion time and id for
+  finished transcripts. At the head revision a role without permission to
+  create this index can continue without it. A read-only SQLite archive already at the head revision still
   migrates: `migrate_report()` lists the optional change feed indexes it could
   not create, and `Migrated::warning()` gives the line to show. A read-only
   archive that needs a required migration fails. Empty databases get all 24 tables, indexes, search objects,

@@ -864,7 +864,18 @@ def schema_diff(repo: Path, left: Target, right: Target) -> list[dict]:
     env = {"HOME": str(left.root), "PATH": os.defpath, "TZ": "UTC", "PYTHON_DOTENV_DISABLED": "1"}
     with patch.dict(os.environ, env, clear=True):
         parity = runpy.run_path(str(repo / "tests" / "test_schema_parity.py"))
-        found = parity["_diff"](parity["_snapshot"](left.url()), parity["_snapshot"](right.url()))
+        before, after = parity["_snapshot"](left.url()), parity["_snapshot"](right.url())
+    if right.backend == "postgres":
+        # 9.x has no completion-time index. Keep checking the exact keys
+        # and uniqueness, and still flag changes to any existing index.
+        name = "ix_media_transcripts_event_at"
+        indexes = after.get("media_transcripts", {}).get("indexes", {})
+        if name not in before.get("media_transcripts", {}).get("indexes", {}) and indexes.get(name) == {
+            "columns": ["completed_at", "id"],
+            "unique": False,
+        }:
+            del indexes[name]
+    found = parity["_diff"](before, after)
     return [{"kind": "schema", "key": key, "detail": text} for key, text in sorted(found.items())]
 
 
