@@ -4232,6 +4232,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
+ "ta-clock",
  "ta-db",
  "ta-media",
  "ta-messages",
