@@ -336,6 +336,13 @@ const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
             ", id) WHERE completed_at IS NOT NULL"
         ),
     ),
+    #[cfg(test)]
+    (
+        "status_fixture",
+        "event_at",
+        "ix_status_fixture_event_at",
+        "CREATE INDEX ix_status_fixture_event_at ON status_fixture (event_at)",
+    ),
 ];
 
 /// The optional indexes v10 adds to a SQLite archive at the head revision.
@@ -934,6 +941,26 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 1);
         });
+    }
+
+    #[tokio::test]
+    async fn status_follows_an_extra_registered_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = crate::sqlite_url(&dir.path().join("archive.db")).unwrap();
+        let db = crate::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("CREATE TABLE status_fixture (event_at TEXT)")
+            .execute(pool)
+            .await
+            .unwrap();
+        let status = crate::read_migration_status(&url).await.unwrap();
+        assert_eq!(status.pending_indexes, ["ix_status_fixture_event_at"]);
+        db.migrate().await.unwrap();
+        let status = crate::read_migration_status(&url).await.unwrap();
+        assert!(status.pending_indexes.is_empty());
     }
 
     #[tokio::test]
