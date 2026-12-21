@@ -25,11 +25,13 @@ async fn fixture(url: &str) -> (Database, sqlx::SqlitePool) {
     let Database::Sqlite(pool) = db.clone() else {
         unreachable!()
     };
+    let mut conn = pool.acquire().await.unwrap();
     sqlx::raw_sql(include_str!("021.sql"))
-        .execute(&pool)
+        .execute(&mut *conn)
         .await
         .unwrap();
-    sqlx::raw_sql(SEED).execute(&pool).await.unwrap();
+    sqlx::raw_sql(SEED).execute(&mut *conn).await.unwrap();
+    conn.return_to_pool().await;
     (db, pool)
 }
 
@@ -146,43 +148,57 @@ async fn late_failure_restores_legacy_schema_and_rows() {
 
 async fn assert_late_rollback(url: &str) {
     let (db, pool) = fixture(url).await;
+    let mut conn = pool.acquire().await.unwrap();
     if url != "sqlite::memory:" {
         sqlx::query("PRAGMA journal_mode=WAL")
-            .execute(&pool)
+            .execute(&mut *conn)
             .await
             .unwrap();
     }
     sqlx::raw_sql("CREATE TRIGGER deny BEFORE UPDATE ON alembic_version BEGIN SELECT RAISE(ABORT,'failure'); END;")
-        .execute(&pool).await.unwrap();
+        .execute(&mut *conn).await.unwrap();
+    conn.return_to_pool().await;
     assert_eq!(db.migrate().await, Err(Error::Sql));
     let after = db.capabilities().await.unwrap();
     assert_eq!(after.revision.as_deref(), Some("021"));
     assert!(!after.has_column("chats", "ref") && !after.has_table("accounts"));
+    let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chat_folder_members")
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA foreign_keys")
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
             .await
             .unwrap(),
         1
     );
+    conn.return_to_pool().await;
     drop_denial(&pool).await;
     db.migrate().await.unwrap();
 }
 
 async fn drop_denial(pool: &sqlx::SqlitePool) {
-    sqlx::query("DROP TRIGGER deny").execute(pool).await.unwrap();
+    // Pool executors return the WAL handle in a background task. Make
+    // it idle before the exclusive upgrade drains this pool's readers.
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("DROP TRIGGER deny")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    conn.return_to_pool().await;
 }
 
 #[tokio::test]
 async fn retry_waits_for_the_wal_connection_to_return() {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use tokio::sync::Notify;
 
     let dir = tempfile::tempdir().unwrap();
@@ -207,7 +223,11 @@ async fn retry_waits_for_the_wal_connection_to_return() {
                 })
             }
         })
-        .connect(&url).await.unwrap();
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("retry.db")),
+        )
+        .await
+        .unwrap();
     let db = Database::Sqlite(pool.clone());
     let mut conn = pool.acquire().await.unwrap();
     sqlx::raw_sql("PRAGMA journal_mode=WAL;
@@ -228,7 +248,10 @@ async fn retry_waits_for_the_wal_connection_to_return() {
     let busy = db.migrate().await;
     assert_eq!(busy, Err(Error::UpgradeBusy));
     release.notify_one();
-    assert!(!early, "DROP TRIGGER returned before the WAL connection was idle: {busy:?}");
+    assert!(
+        !early,
+        "DROP TRIGGER returned before the WAL connection was idle: {busy:?}"
+    );
     drop.await;
     assert_eq!(db.migrate().await, Ok(()));
 }
