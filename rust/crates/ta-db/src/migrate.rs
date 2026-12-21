@@ -752,9 +752,16 @@ impl Session<'_> {
                 // prints nothing else. Say what runs, so nobody stops it as
                 // a hang. Stopping it is safe: the migration's transaction
                 // rolls back and the next start builds the index again.
-                ta_say::err!(
-                    "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
-                );
+                // Bound this check to 10,000 rows even on a large archive.
+                // Table names come only from the static CHANGE_INDEXES list.
+                let large: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT EXISTS(SELECT 1 FROM main.{table} LIMIT 1 OFFSET 9999)"
+                ))).fetch_one(&mut **c).await?;
+                if large {
+                    ta_say::err!(
+                        "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
+                    );
+                }
                 let started = std::time::Instant::now();
                 match sqlx::raw_sql(*sql).execute(&mut **c).await {
                     Ok(_) => ta_say::err!(

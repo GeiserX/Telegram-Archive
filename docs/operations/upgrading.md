@@ -164,7 +164,7 @@ Fix every error. Review all warnings, including settings absent from 9.x. `confi
     docker compose exec -T postgres psql -U telegram -d telegram_backup -c "SELECT current_database(), current_schema(), current_setting('search_path');"
     ```
 
-2. Run `docker compose run --rm telegram-backup migrate --status`. For a 9.14.2 archive it must print `044 (head)`. With exclusive access, run `docker compose run --rm telegram-backup migrate` twice. After each pass, compare `docker compose run --rm telegram-backup status --json` and `docker compose run --rm telegram-backup stats` with your record. Stop on an unknown revision, a migration error or an unexpected difference. Never edit the schema stamp to proceed.
+2. Run `docker compose run --rm telegram-backup migrate --status`. For a 9.14.2 archive it must print `044 (head)`. On SQLite it also lists any pending change-feed indexes. With exclusive access, run `docker compose run --rm telegram-backup migrate` twice. After each pass, compare `docker compose run --rm telegram-backup status --json` and `docker compose run --rm telegram-backup stats` with your record. Stop on an unknown revision, a migration error or an unexpected difference. Never edit the schema stamp to proceed.
 3. Run `docker compose run --rm telegram-backup check-media` without `--repair`. Investigate missing files and broken links.
 4. Start only the viewer with `docker compose up -d telegram-viewer`. Check search, edit history, playback, restricted accounts, private chats, shared chats and denied downloads. Stop the viewer before you go on.
 
@@ -192,7 +192,7 @@ Do not leave `VERIFY_MEDIA` on in `.env`. It checks every file on every run.
 
 Check that each Telegram identity maps to its existing archive account, even if labels or account positions changed. Stop on an unexpected account, lost grants, missing history or an unexplained change of sync position. Review unresolved items and download failures. Check the integrations you depend on, including login providers, live updates, transcription, notifications, webhooks and exports.
 
-Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. It prints `Building index` for each one. Do not stop it. If it is stopped anyway, the archive stays unchanged and the next start builds the indexes again. The container is healthy while the migration works, so `--wait` can return before the migration ends. If the log check below finds neither line yet, follow the log with `docker compose logs -f telegram-backup` until both appear.
+Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. It prints `Building index` before indexing a table with at least 10,000 rows and `Built index` after each build. Do not stop it. If it is stopped anyway, the archive stays unchanged and the next start builds the indexes again. The container is healthy while the migration works, so `--wait` can return before the migration ends. If the log check below finds neither line yet, follow the log with `docker compose logs -f telegram-backup` until both appear.
 
 ```bash
 docker compose up -d --wait telegram-backup

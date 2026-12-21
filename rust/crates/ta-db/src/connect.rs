@@ -731,6 +731,17 @@ pub fn sqlite_in_memory(opts: &SqliteConnectOptions) -> bool {
 /// Report the Alembic stamp without creating a database or running the
 /// startup migration. Never infer a stamp from an unstamped schema.
 pub async fn read_stamp(url: &str) -> Result<Option<String>> {
+    Ok(read_migration_status(url).await?.revision)
+}
+
+#[derive(Debug)]
+pub struct MigrationStatus {
+    pub revision: Option<String>,
+    pub pending_indexes: Vec<&'static str>,
+}
+
+/// Inspect the stamp and optional SQLite indexes on one read-only connection.
+pub async fn read_migration_status(url: &str) -> Result<MigrationStatus> {
     let seconds = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
     let limit = busy_timeout(seconds.trim().parse().unwrap_or(60.0));
     tokio::time::timeout(limit, read_stamp_inner(url, limit))
@@ -738,7 +749,7 @@ pub async fn read_stamp(url: &str) -> Result<Option<String>> {
         .map_err(|_| Error::Open)?
 }
 
-async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> {
+async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus> {
     match url.split_once(':') {
         Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
             let opts = SqliteConnectOptions::from_str(sqlite_target(rest))
@@ -766,7 +777,21 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
                 .execute(&mut conn)
                 .await
                 .map_err(|e| failed(e.to_string()))?;
-            Session::Sqlite(&mut conn).stamp().await
+            let mut tx = conn.begin().await?;
+            let revision = Session::Sqlite(&mut tx).stamp().await?;
+            let mut pending_indexes = Vec::new();
+            if revision.as_deref() == Some(crate::HEAD) {
+                for name in crate::OPTIONAL_INDEXES {
+                    let present: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=$1)"
+                    ).bind(name).fetch_one(&mut *tx).await?;
+                    if !present {
+                        pending_indexes.push(name);
+                    }
+                }
+            }
+            tx.commit().await?;
+            Ok(MigrationStatus { revision, pending_indexes })
         }
         Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
             let opts = postgres_options(url)?.disable_statement_logging();
@@ -777,7 +802,10 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
                 .execute(&mut conn)
                 .await
                 .map_err(failed)?;
-            Session::Postgres(&mut conn).stamp().await
+            Ok(MigrationStatus {
+                revision: Session::Postgres(&mut conn).stamp().await?,
+                pending_indexes: Vec::new(),
+            })
         }
         _ => Err(Error::InvalidUrl),
     }

@@ -29,8 +29,13 @@ struct Commands;
 impl Handlers for Commands {
     async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
         let url = Target::resolve(env)?.database_url().map_err(db_error)?;
-        let stamp = ta_db::read_stamp(&url).await.map_err(db_error)?;
-        Ok(match stamp {
+        let status = ta_db::read_migration_status(&url).await.map_err(db_error)?;
+        let pending = status.pending_indexes;
+        Ok(match status.revision {
+            Some(current) if !pending.is_empty() => {
+                let noun = if pending.len() == 1 { "index" } else { "indexes" };
+                format!("{current} (head), {} {noun} pending: {}", pending.len(), pending.join(", "))
+            }
             Some(current) if current == ta_db::HEAD => format!("{current} (head)"),
             Some(current) => current,
             None => "unstamped".to_owned(),

@@ -1205,7 +1205,13 @@ async fn migrate_announces_each_index_it_builds_and_only_then() {
     let f = Fixture::new();
     f.migrate();
     let db = f.db().await;
-    sqlx::query("DROP INDEX ix_messages_deleted_event_at")
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+         SELECT 1,7,i,'2024-01-01 00:00:00',0,0 FROM n;
+         DROP INDEX ix_messages_deleted_event_at",
+    )
         .execute(&db)
         .await
         .unwrap();
