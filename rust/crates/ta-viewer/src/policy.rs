@@ -1,4 +1,36 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LOG_SINK: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
+
+pub(crate) fn emit_log(line: &str) {
+    if let Some(slot) = LOG_SINK.get()
+        && let Ok(mut guard) = slot.lock()
+        && let Some(lines) = guard.as_mut()
+    {
+        lines.push(line.to_owned());
+    }
+    eprintln!("{line}");
+}
+
+#[doc(hidden)]
+pub async fn capture_logs<F, Fut>(f: F) -> Vec<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _serial = LOG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let slot = LOG_SINK.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    f().await;
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+}
 
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -124,7 +156,7 @@ pub(super) async fn apply(State(cors): State<Cors>, request: Request, next: Next
         let path = pattern
             .as_ref()
             .map_or("unrouted request", MatchedPath::as_str);
-        eprintln!("Viewer HTTP {} on {path}", response.status());
+        emit_log(&format!("Viewer HTTP {} on {path}", response.status()));
     }
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

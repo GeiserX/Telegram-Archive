@@ -66,3 +66,18 @@ const fetch = async () => ({ ok: false, status: STATUS })
             ";(async () => {\n" + block + "\nconsole.log(JSON.stringify(loginError.value))\n})()",
         )
         assert out == expected, status
+
+
+def test_password_form_shows_503_detail_when_auth_unconfigured() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    prelude = _LOGIN_PRELUDE.replace(
+        "const fetch = async () => ({ ok: false, status: 403 })",
+        "const fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'Viewer authentication is not configured' }) })",
+    )
+    out = _run_setup_program(
+        html,
+        ("const performLogin = async () =>",),
+        'const MODE = "password"\n' + prelude,
+        "performLogin().then(() => console.log(JSON.stringify(loginError.value)))",
+    )
+    assert out == "Viewer authentication is not configured"

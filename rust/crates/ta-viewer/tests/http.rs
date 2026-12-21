@@ -969,3 +969,32 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(count(&file).await, 10);
 }
+
+#[tokio::test]
+async fn unconfigured_login_503_logs_matched_route_not_unrouted() {
+    let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let app = router(
+        ViewerConfig::new(WEB),
+        ta_viewer_access::router(db, Router::new()),
+    );
+    let lines = ta_viewer::capture_logs(|| async {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"demo","password":"demo-pass-123"}"#))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 503);
+    })
+    .await;
+    assert!(
+        lines.iter().any(|l| l.contains("on /api/login")),
+        "expected 503 log to name /api/login, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|l| !l.contains("unrouted request")),
+        "unexpected unrouted request in logs: {lines:?}"
+    );
+}

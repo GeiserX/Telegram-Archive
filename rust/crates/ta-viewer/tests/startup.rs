@@ -206,3 +206,19 @@ async fn postgres_startup_waits_for_table_locks() {
     viewer.child.kill().await.unwrap();
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn unconfigured_viewer_logs_missing_authentication_before_listening() {
+    let root = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&root.path().join("archive.db")).unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    db.close().await;
+    let mut viewer = Viewer::start(root.path(), &url);
+    let output = viewer.until("Viewer listening on").await;
+    viewer.child.kill().await.unwrap();
+    assert!(
+        output.contains("Viewer authentication is not configured"),
+        "expected unconfigured auth log before listening, got:\n{output}"
+    );
+}

@@ -1040,3 +1040,24 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
     );
     assert_eq!(scheduler.get("HEARTBEAT_FILE"), probe.get("HEARTBEAT_FILE"));
 }
+
+#[test]
+fn viewer_config_check_warns_when_no_login_method_is_configured() {
+    let loaded = read(Role::Viewer, &[]);
+    let all: Vec<&str> = loaded
+        .report
+        .errors
+        .iter()
+        .chain(loaded.report.warnings.iter())
+        .map(String::as_str)
+        .collect();
+    assert!(
+        all.iter().any(|m| {
+            m.contains("VIEWER_USERNAME")
+                && m.contains("VIEWER_PASSWORD")
+                && m.contains("AUTH_PROXY_HEADER")
+                && m.contains("ALLOW_ANONYMOUS_VIEWER")
+        }),
+        "expected missing viewer login method diagnostic, got: {all:?}"
+    );
+}
