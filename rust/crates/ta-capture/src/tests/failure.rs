@@ -312,3 +312,23 @@ async fn checkpoint_interval_commits_batches_before_advancing_and_flushes_the_ta
             .unwrap();
     assert_eq!(progress, (6, 6));
 }
+
+#[tokio::test]
+async fn replay_reports_zero_new_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, archive, cfg) = setup(root.path()).await;
+    let rows = || vec![message(5), message(6), message(7)];
+    assert_eq!(run(&db, &archive, &cfg, rows()).await, 3);
+    // Simulate a committed page whose cursor has not caught up yet.
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("UPDATE sync_status SET last_message_id=0")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut replay = client(scripted(rows()), &db, archive.account_id(), &cfg);
+    let report = replay.run(&archive).await.unwrap();
+    assert_eq!(*replay.source.starts.lock().unwrap(), [0]);
+    assert_eq!(report.messages, 0, "replayed rows counted as new");
+}
