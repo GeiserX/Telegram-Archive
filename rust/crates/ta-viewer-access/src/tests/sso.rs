@@ -553,3 +553,109 @@ async fn disabled_and_failed_discovery() {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
+
+#[tokio::test]
+async fn oidc_logging_reports_startup_discovery_and_token_failures_without_secrets() {
+    let db = memory().await;
+    let secret = "synthetic-client-secret-940";
+
+    // Case 3: building the access layer with OIDC set logs SSO enabled and names the issuer.
+    let startup_lines = crate::log::capture(|| async {
+        let cfg = settings(&[("OIDC_CLIENT_SECRET", secret)]);
+        let _a = app(&db, cfg);
+    })
+    .await;
+    assert!(
+        startup_lines
+            .iter()
+            .any(|l| l.contains("OpenID Connect single sign-on is ENABLED") && l.contains(ISSUER)),
+        "expected startup SSO enabled line naming issuer, got: {startup_lines:?}"
+    );
+    assert!(
+        startup_lines.iter().all(|l| !l.contains(secret)),
+        "client secret leaked in startup logs: {startup_lines:?}"
+    );
+
+    // Case 1: discovery returns 503 -> warning contains "discovery" and "503".
+    let discovery_lines = crate::log::capture(|| async {
+        let mut cfg = settings(&[("OIDC_CLIENT_SECRET", secret)]);
+        cfg.oidc.as_mut().unwrap().mock(|_| {
+            http::Response::builder()
+                .status(503)
+                .body(b"unavailable".to_vec())
+                .unwrap()
+        });
+        let a = app(&db, cfg);
+        failed(
+            &request(&a, START, "", &[], 302).await,
+            "provider_unavailable",
+        );
+    })
+    .await;
+    assert!(
+        discovery_lines.iter().any(|l| l.contains("WARNING")
+            && l.to_ascii_lowercase().contains("discovery")
+            && l.contains("503")),
+        "expected discovery 503 warning, got: {discovery_lines:?}"
+    );
+    assert!(
+        discovery_lines.iter().all(|l| !l.contains(secret)),
+        "client secret leaked in discovery logs: {discovery_lines:?}"
+    );
+
+    // Case 2: token endpoint returns 401 -> warning contains "401".
+    let token_lines = crate::log::capture(|| async {
+        let mut cfg = settings(&[("OIDC_CLIENT_SECRET", secret)]);
+        cfg.oidc.as_mut().unwrap().mock(|req| match req.uri().path() {
+            "/tenant/.well-known/openid-configuration" => response(document()),
+            "/keys" => {
+                let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+                response(json!({"keys":[{
+                    "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
+                    "alg":"EdDSA","kid":"test","use":"sig"
+                }]}))
+            }
+            "/token" => http::Response::builder()
+                .status(401)
+                .body(b"{\"error\":\"invalid_client\"}".to_vec())
+                .unwrap(),
+            other => panic!("unexpected path {other}"),
+        });
+        let a = app(&db, cfg);
+        let start = request(&a, START, "", &[], 302).await;
+        let loc = Url::parse(start.headers[header::LOCATION].to_str().unwrap()).unwrap();
+        let state = loc
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let cookie = start.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let cb = request(
+            &a,
+            &format!("/api/oidc/callback?code=synthetic&state={state}"),
+            "",
+            &[("cookie", &cookie)],
+            302,
+        )
+        .await;
+        failed(&cb, "invalid_token");
+    })
+    .await;
+    assert!(
+        token_lines
+            .iter()
+            .any(|l| l.contains("WARNING") && l.contains("401")),
+        "expected token 401 warning, got: {token_lines:?}"
+    );
+    assert!(
+        token_lines.iter().all(|l| !l.contains(secret)),
+        "client secret leaked in token logs: {token_lines:?}"
+    );
+}

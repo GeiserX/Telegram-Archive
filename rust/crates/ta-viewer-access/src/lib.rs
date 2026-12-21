@@ -3,6 +3,7 @@
 //! Pass only protected routes to [router]. Merge public assets and health
 //! routes into the returned router separately.
 mod config;
+mod log;
 mod oidc;
 mod routes;
 mod store;
