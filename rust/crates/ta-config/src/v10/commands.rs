@@ -1089,6 +1089,42 @@ mod tests {
     }
 
     #[test]
+    fn empty_secrets_are_not_shown_as_set_or_migrated() {
+        let r = report(
+            Role::Backup,
+            &[
+                ("DATABASE_URL", "", "environment"),
+                ("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef", "environment"),
+                ("DB_TYPE", "sqlite", "environment"),
+            ],
+        );
+        let (code, out, err) = call(&r, &["show", "--all"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let db_line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some("DATABASE_URL"))
+            .unwrap_or_else(|| panic!("no DATABASE_URL row in\n{out}"));
+        assert!(
+            !db_line.contains("<set>"),
+            "empty secret DATABASE_URL shown as <set>: {db_line}"
+        );
+        let hash_line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some("TELEGRAM_API_HASH"))
+            .unwrap_or_else(|| panic!("no TELEGRAM_API_HASH row in\n{out}"));
+        assert!(
+            hash_line.contains("<set>"),
+            "non-empty secret TELEGRAM_API_HASH missing <set>: {hash_line}"
+        );
+        let (code, mig, err) = call(&r, &["migrate"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            !mig.contains("DATABASE_URL"),
+            "empty secret DATABASE_URL appeared in config migrate:\n{mig}"
+        );
+    }
+
+    #[test]
     fn show_hides_defaults_redacts_secrets_and_counts_lists() {
         let (code, out, err) = call(&backup(), &["show"]);
         assert_eq!(code, EXIT_OK, "{err}");
