@@ -173,6 +173,24 @@ impl Report {
                 {
                     Some("60")
                 }
+                "MAX_FLOOD_RETRIES" if !clean.is_empty() && clean.parse::<i64>().is_err() => {
+                    Some("5")
+                }
+                "MAX_FLOOD_WAIT_SECONDS" if !clean.is_empty() && clean.parse::<i64>().is_err() => {
+                    Some("3600")
+                }
+                "BACKOFF_MIN_SECONDS"
+                    if !clean.is_empty()
+                        && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
+                {
+                    Some("2.0")
+                }
+                "BACKOFF_MAX_SECONDS"
+                    if !clean.is_empty()
+                        && !clean.parse::<f64>().is_ok_and(f64::is_finite) =>
+                {
+                    Some("300.0")
+                }
                 _ => None,
             };
             if let Some(default) = fallback {

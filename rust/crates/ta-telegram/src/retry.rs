@@ -71,18 +71,37 @@ impl Retry {
     }
 
     fn parse(get: impl Fn(&str) -> Option<String>) -> Self {
-        let integer = |key, fallback| {
-            get(key)
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(fallback)
-                .max(0) as u64
+        let integer = |key, fallback: i64| {
+            let value = match get(key) {
+                Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        ta_say::err!("warning: Invalid {key}, using default={fallback}");
+                        fallback
+                    }
+                },
+                _ => fallback,
+            };
+            value.max(0) as u64
         };
-        let seconds = |key, fallback| {
-            get(key)
-                .and_then(|s| s.trim().parse::<f64>().ok())
+        let seconds = |key, fallback: Duration| match get(key) {
+            Some(raw) if !raw.trim().is_empty() => match raw
+                .trim()
+                .parse::<f64>()
+                .ok()
                 .filter(|v| v.is_finite())
                 .and_then(|v| Duration::try_from_secs_f64(v.max(0.0)).ok())
-                .unwrap_or(fallback)
+            {
+                Some(parsed) => parsed,
+                None => {
+                    ta_say::err!(
+                        "warning: Invalid {key}, using default={:.1}",
+                        fallback.as_secs_f64()
+                    );
+                    fallback
+                }
+            },
+            _ => fallback,
         };
         Self {
             retries: integer("MAX_FLOOD_RETRIES", 5).min(u64::from(u32::MAX)) as u32,
