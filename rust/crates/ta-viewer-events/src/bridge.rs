@@ -79,6 +79,7 @@ async fn internal(
     let forbidden =
         |reason| (StatusCode::FORBIDDEN, Json(json!({"detail":reason}))).into_response();
     if !ip.is_loopback() && !private {
+        crate::log::warn(format!("Rejected /internal/push from non-private IP: {ip}"));
         return forbidden("Forbidden");
     }
     if let Some(expected) = &bridge.secret {
@@ -86,9 +87,15 @@ async fn internal(
             .get("authorization")
             .map_or(&[][..], |h| h.as_bytes());
         if !bool::from(auth.ct_eq(format!("Bearer {expected}").as_bytes())) {
+            crate::log::warn(format!(
+                "Rejected /internal/push: invalid or missing secret from {ip}"
+            ));
             return forbidden("Forbidden");
         }
     } else if !ip.is_loopback() {
+        crate::log::warn(format!(
+            "Rejected /internal/push from {ip}: INTERNAL_PUSH_SECRET is required"
+        ));
         return forbidden("INTERNAL_PUSH_SECRET required");
     }
     if let Ok(payload @ Value::Object(_)) = serde_json::from_slice(&body)
