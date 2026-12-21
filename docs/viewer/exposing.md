@@ -31,7 +31,7 @@ Work through each item before the viewer leaves `127.0.0.1`.
 | Forward the WebSocket upgrade | Live updates arrive over the WebSocket at `/ws/updates`. | Forward the `Upgrade` and `Connection` headers for that path. The socket's `Origin` must match the `Host` header the viewer receives, so pass the browser's `Host` through. |
 | Set CORS only for split origins | The default `CORS_ORIGINS=*` disables credentials for cross-origin requests and admits no cross-origin WebSocket. A same-origin setup needs nothing. | When the page and the API live on different origins, list the exact origin, for example `CORS_ORIGINS=https://archive.example.com`. |
 | Block `/internal/push` | This is the backup's route for pushing live events to the viewer. The viewer accepts it from any loopback or private address. A proxy on the same Docker network has a private address, so the requests it forwards pass that check. | Block it at the proxy. Also make sure a secret exists: set `INTERNAL_PUSH_SECRET` on both containers. On SQLite both containers share an automatic secret file named `.push-secret` next to the database, so the stock stack already has one. |
-| Decide on the API schema pages | `/openapi.json`, `/docs` and `/redoc` need no login. The schema lists every API route except the transcription callback. | Block all three at the proxy if you do not want that list public. The `/docs` and `/redoc` pages load their scripts from a CDN, and the viewer's Content-Security-Policy blocks that, so the pages render blank. |
+| Decide on the API schema pages | `/openapi.json`, `/docs`, `/docs/assets/*` and `/redoc` need no login. In 10.0, `/docs` and `/redoc` serve a working API browser from local assets under `/docs/assets/*` (9.15.1 loaded them from a CDN blocked by CSP). The schema lists every API route except the transcription callback. | Block `/openapi.json`, `/docs`, `/docs/assets/*` and `/redoc` at the proxy if you do not want the route list and API browser public. |
 | Expose the transcription callback only if you use it | `/api/transcriptions/callback` receives finished transcripts from your akou transcription server. It checks the signature of every request. | The route exists only when `TRANSCRIPTION_ENABLED` is true and `TRANSCRIPTION_WEBHOOK_SECRET` holds a `whsec_` secret. Leave it reachable if your transcription server calls back through the proxy. Otherwise block it. See [Voice transcription](../configuration/transcription.md). |
 
 !!! warning "The viewer container only sees listed variables"
@@ -61,7 +61,7 @@ Every route not listed here needs a session, a share-token session or a proxy lo
 | `/api/notifications/settings` | Whether notifications are on. |
 | `/internal/push` | Live events from the backup. Loopback and private addresses only. |
 | `/api/transcriptions/callback` | Signed transcription results, when the route is installed. |
-| `/openapi.json`, `/docs`, `/docs/oauth2-redirect`, `/redoc` | The API schema and its viewer pages. |
+| `/openapi.json`, `/docs`, `/docs/assets/*`, `/docs/oauth2-redirect`, `/redoc` | The API schema, its viewer pages and their local JS/CSS assets. |
 
 ## Built-in protections
 

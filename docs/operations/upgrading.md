@@ -24,6 +24,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - For message windows, pair `before_date` with `before_id`, and `after_date` with `after_id`. v10 uses the same date-and-id ordering around a jump target, so imported messages whose ids and dates are out of order are not skipped.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
+- OpenID Connect single sign-on now checks the ID token signature. The provider's discovery document must include `jwks_uri` and `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, the viewer accepts only `HS256` with an `OIDC_CLIENT_SECRET` of at least 32 characters. Providers that worked on 9.15.1 without meeting one of those rules are refused.
 - MTProxy works with standard secrets and the `dd` prefix. FakeTLS secrets and SOCKS5 credentials that need URL escaping do not work. SOCKS5 has no separate remote DNS setting.
 
 A few results differ on unusual archives.
