@@ -345,7 +345,7 @@ async fn dispatch(
                 out,
                 "That chat is not in the archive yet — import or back it up first."
             )?;
-            return Err(Failure::Reported);
+            return Err(Failure::failed("Chat not found."));
         }
         return Ok(());
     }

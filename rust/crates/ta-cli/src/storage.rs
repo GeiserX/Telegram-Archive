@@ -155,8 +155,7 @@ pub(crate) use rows;
 /// Validate archive filters before opening a session or repairing any files.
 /// Media checks must still be able to repair retained attachments whose chat
 /// metadata is missing.
-pub async fn require_chat(db: &Database, chat: Option<i64>, include_media: bool) -> HandlerResult {
-    let Some(id) = chat else { return Ok(()) };
+pub async fn chat_exists(db: &Database, id: i64, include_media: bool) -> HandlerResult<bool> {
     let query: &'static str = if include_media {
         "SELECT id FROM chats WHERE id=$1 UNION ALL SELECT chat_id FROM media WHERE chat_id=$1 LIMIT 1"
     } else {
@@ -164,9 +163,16 @@ pub async fn require_chat(db: &Database, chat: Option<i64>, include_media: bool)
     };
     let found: Option<(i64,)> = rows!(db, fetch_optional, query, id)
         .map_err(|_| Failure::failed("Cannot look up chat."))?;
-    found
-        .map(|_| ())
-        .ok_or_else(|| Failure::failed("Chat not found."))
+    Ok(found.is_some())
+}
+
+pub async fn require_chat(db: &Database, chat: Option<i64>, include_media: bool) -> HandlerResult {
+    if let Some(id) = chat
+        && !chat_exists(db, id, include_media).await?
+    {
+        return Err(Failure::failed("Chat not found."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
