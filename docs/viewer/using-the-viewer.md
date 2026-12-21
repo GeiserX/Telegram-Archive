@@ -295,7 +295,7 @@ The arrow keys move between days, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> be
 
 At the top of the loaded history the pane says "Nothing older in the archive", and when the archive knows it, the date of the first message. The archive can start later than the chat itself.
 
-### Links to a chat or message
+### Links to a message
 
 An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**.
 
@@ -327,7 +327,7 @@ Items load 50 at a time, and the next 50 load as you reach the end. A **Load mor
 
 A photo or video whose message was deleted in Telegram carries a dark pill in its tile's bottom left corner, the same pill a photo's time uses in the chat, with a trash and the word "deleted". Small tiles show the trash alone. Hover the tile to see when it was deleted.
 
-Photos, videos and GIFs open in the lightbox. The media viewer counter (for example `1 of 120`) counts what the viewer can show; round videos are left out, so it can differ from the **Photos & Videos** tab count. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile jumps to its message. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan, as far as its edges. While a picture is zoomed on a phone, a tap on its sides does not move to the next item. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
+Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile jumps to its message. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan, as far as its edges. While a picture is zoomed on a phone, a tap on its sides does not move to the next item. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
 
 How thumbnails are made and cached is on [Media downloads](../configuration/media.md).
 

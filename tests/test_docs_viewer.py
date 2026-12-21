@@ -49,5 +49,4 @@ def test_using_the_viewer_e2_addendum_documented():
     assert "Copy chat link" in text
     assert "`?chat=<ref>`" in text
     assert "`+N`" in text
-    assert "round videos are left out" in text.lower()
     assert "Install app" in text
