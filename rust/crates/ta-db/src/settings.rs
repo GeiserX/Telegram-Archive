@@ -238,6 +238,18 @@ mod tests {
 
     // Windows forbids `?` in file names; the round-trip test covers it there.
     #[cfg(unix)]
+    #[test]
+    fn padded_db_type_is_rejected_without_trimming() {
+        let err = archive_url(Path::new("/tmp/a.db"), |k| {
+            (k == "DB_TYPE").then(|| " postgresql".to_owned())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidDbType(ref v) if v == " postgresql"),
+            "expected InvalidDbType(postgresql), got {err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn sqlite_filename_is_not_a_query() {
         let dir = tempfile::tempdir().unwrap();

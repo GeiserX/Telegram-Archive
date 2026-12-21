@@ -213,6 +213,17 @@ mod tests {
     }
 
     #[test]
+    fn padded_db_type_is_rejected_without_trimming() {
+        let env = Environment::from_map([("DB_TYPE", " postgresql")]);
+        let err = Target::resolve(&env).err().expect("padded DB_TYPE must fail");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("Unsupported DB_TYPE ' postgresql'"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
     fn postgres_settings_encode_components_and_unix_socket() {
         let env = Environment::from_map([
             ("DB_TYPE", "PostgreSQL"),

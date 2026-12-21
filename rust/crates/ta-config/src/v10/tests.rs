@@ -1134,3 +1134,17 @@ fn viewer_ignores_empty_session_dir_and_warns_on_non_empty() {
         populated.report.warnings
     );
 }
+
+#[test]
+fn padded_db_type_is_rejected_without_trimming() {
+    let loaded = read(Role::Backup, &[("DB_TYPE", " postgresql")]);
+    assert!(
+        loaded
+            .report
+            .errors
+            .iter()
+            .any(|e| e.contains("DB_TYPE: unsupported value ' postgresql'")),
+        "expected unsupported DB_TYPE error, got {:?}",
+        loaded.report.errors
+    );
+}
