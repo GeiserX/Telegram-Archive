@@ -105,7 +105,10 @@ async fn try_resume(
                 ta_say::err!("{}", signed_out(index));
                 Unresumed::Failed
             }
-            _ => Unresumed::Failed,
+            e => {
+                ta_say::err!("Account {index}: {e}");
+                Unresumed::Failed
+            }
         }
     })
 }
