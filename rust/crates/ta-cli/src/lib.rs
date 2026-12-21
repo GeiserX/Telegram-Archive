@@ -66,12 +66,8 @@ impl Handlers for Commands {
             if db.record_migrated_database(&root).await.is_err() {
                 ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
             }
-            if container_migrate && let Target::File(path) = &target {
-                if !existed {
-                    ta_say::err!("Created a new, empty archive at {}.", path.display());
-                } else {
-                    ta_say::err!("Database: {}", path.display());
-                }
+            if container_migrate && !existed && let Target::File(path) = &target {
+                ta_say::err!("Created a new, empty archive at {}.", path.display());
             }
             Ok(migrated.warning().into_iter().collect())
         })

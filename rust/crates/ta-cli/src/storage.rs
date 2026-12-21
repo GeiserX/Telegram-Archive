@@ -101,6 +101,13 @@ impl Target {
         }
     }
 
+    pub fn safe_location(&self) -> String {
+        match self {
+            Self::File(file) => file.display().to_string(),
+            Self::Url(url) => redact_database_url(url),
+        }
+    }
+
     pub fn database_url(self) -> ta_db::Result<String> {
         let url = match self {
             Self::Url(url) => url,
@@ -111,6 +118,45 @@ impl Target {
     async fn open(self, timeout: f64) -> ta_db::Result<Database> {
         Database::connect_with_timeout(&self.database_url()?, timeout).await
     }
+}
+
+fn redact_database_url(raw: &str) -> String {
+    if let Ok(mut url) = Url::parse(raw) {
+        if url.password().is_some() {
+            let _ = url.set_password(Some("***"));
+        }
+        if url.query().is_some() {
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("password") {
+                        (k.into_owned(), "***".to_owned())
+                    } else {
+                        (k.into_owned(), v.into_owned())
+                    }
+                })
+                .collect();
+            url.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        return url.to_string();
+    }
+    if let Some((scheme, rest)) = raw.split_once("://")
+        && let Some((_, host)) = rest.split_once("@")
+    {
+        return format!("{scheme}://***@{host}");
+    }
+    raw.to_owned()
+}
+
+fn logs_info(env: &Environment) -> bool {
+    let level = env
+        .get("LOG_LEVEL")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        level.as_str(),
+        "warn" | "warning" | "error" | "critical" | "fatal"
+    )
 }
 
 pub fn db_error(e: ta_db::Error) -> Failure {
@@ -133,10 +179,12 @@ pub async fn with_open_error<T>(
         .get("DATABASE_TIMEOUT")
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(60.0);
-    let db = Target::resolve(env)?
-        .open(timeout)
-        .await
-        .map_err(on_error)?;
+    let target = Target::resolve(env)?;
+    let location = target.safe_location();
+    let db = target.open(timeout).await.map_err(on_error)?;
+    if logs_info(env) {
+        ta_say::err!("Database: {location}");
+    }
     let result = f(&db).await;
     db.close().await;
     result
@@ -210,6 +258,30 @@ mod tests {
             created,
             "SQLite did not create BACKUP_PATH/telegram_backup.db"
         );
+    }
+
+    #[test]
+    fn safe_location_redacts_postgres_password_and_respects_log_level() {
+        let pg = Target::Url(
+            "postgresql://alice:s3cr3t@db.internal:5432/archive?sslmode=require&password=qpass"
+                .into(),
+        );
+        let safe = pg.safe_location();
+        assert!(
+            safe.contains("postgresql://alice:***@db.internal:5432/archive"),
+            "unexpected safe location: {safe}"
+        );
+        assert!(!safe.contains("s3cr3t"), "leaked password: {safe}");
+        assert!(!safe.contains("qpass"), "leaked query password: {safe}");
+
+        let sqlite = Target::File(PathBuf::from("/data/backups/telegram_backup.db"));
+        assert_eq!(sqlite.safe_location(), "/data/backups/telegram_backup.db");
+
+        assert!(logs_info(&Environment::from_map([("", "")])));
+        assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "INFO")])));
+        assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "debug")])));
+        assert!(!logs_info(&Environment::from_map([("LOG_LEVEL", "WARNING")])));
+        assert!(!logs_info(&Environment::from_map([("LOG_LEVEL", "ERROR")])));
     }
 
     #[test]
