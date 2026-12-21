@@ -21,7 +21,8 @@ The Community Applications templates now pin `:9`, but Unraid keeps each install
 - Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. It takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
 - Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
 - Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
-- The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
+- The viewer returns UTC timestamps and JSON booleans (`edit_hide` stays `0`, `1` or `null` on message routes and is a boolean in the `/ws/updates` `edit` frame). Update API clients before switching the server.
+- `POST /api/push/subscribe` now refuses subscription keys that cannot encrypt with HTTP 400 `Invalid subscription keys`. Scripts that previously sent placeholder keys must send real browser keys.
 - PyPI publishes the same native CLI and viewer as `archive-tg` and `telegram-archive` throughout 10.x. Upgrade an existing installation under its current name. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
 
 ## [9.15.1] - 2026-12-19

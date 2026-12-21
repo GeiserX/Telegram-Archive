@@ -105,10 +105,10 @@ def test_api_json_examples_use_utc_z_and_booleans():
 
 def test_api_by_date_fallback_and_notifications_settings_shapes():
     text = API.read_text(encoding="utf-8")
-    by_date_row = [l for l in text.splitlines() if "messages/by-date`" in l]
+    by_date_row = [l for l in text.splitlines() if l.startswith("| `GET /api/chats/{chat_ref}/messages/by-date`")]
     assert by_date_row
     assert not by_date_row[0].rstrip().endswith(", or 404 |")
     assert "before that day" in by_date_row[0]
-    notif_row = [l for l in text.splitlines() if "`GET /api/notifications/settings`" in l]
+    notif_row = [l for l in text.splitlines() if l.startswith("| `GET /api/notifications/settings` |")]
     assert notif_row
     assert "reason" in notif_row[0]
