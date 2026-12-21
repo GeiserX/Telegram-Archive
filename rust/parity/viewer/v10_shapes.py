@@ -379,6 +379,75 @@ def expected_v10(
     return _map(payload, _route(method, path) or (), backup_tz)
 
 
+# Fields v10 adds to a 9.14.2 answer. 9.14.2 cannot say the value, so the candidate's
+# value is expected when it passes its check; the upgrade comparison still compares the
+# Python copy with the Rust copy exactly. Both harnesses read this one table.
+OPAQUE_REF = re.compile(r"[A-Za-z0-9_-]{22}")
+
+
+def listed_account(value, accounts: set[int]) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value in accounts
+
+
+def opaque_ref(value, accounts: set[int]) -> bool:
+    return isinstance(value, str) and OPAQUE_REF.fullmatch(value) is not None
+
+
+# Route -> (list field, object inside each row or None for the row itself, {key that
+# object gains in v10: the check the candidate's value must pass}).
+# Ledger row 103: each folder names its account so two accounts' folder 2 stay apart,
+# first as account_id (F047), then as an opaque ref (#882).
+# Ledger row 110: each search hit names the account of its chat (#996).
+V10_ADDED = {
+    "/api/folders": ("folders", None, {"account_id": listed_account, "ref": opaque_ref}),
+    "/api/search/messages": ("results", "chat", {"account_id": listed_account}),
+}
+
+
+def listed_accounts(answer) -> set[int]:
+    """The account ids one ``/api/accounts`` answer lists (``{"accounts": [...]}``)."""
+    rows = answer.get("body") if isinstance(answer, dict) else None
+    if isinstance(rows, dict):
+        rows = rows.get("accounts")
+    if not isinstance(rows, list):
+        return set()
+    return {
+        row["id"]
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), int) and not isinstance(row["id"], bool)
+    }
+
+
+def expect_v10_added(url: str, expected: dict, candidate: dict, accounts: set[int]) -> dict:
+    """``expected`` with each v10-added key whose candidate value passes its check."""
+    route = V10_ADDED.get(url.partition("?")[0])
+    if route is None or expected.get("status") != 200 or candidate.get("status") != 200:
+        return expected
+    field_name, inner, keys = route
+    body, theirs = expected.get("body"), candidate.get("body")
+    if not isinstance(body, dict) or not isinstance(theirs, dict):
+        return expected
+    rows, their_rows = body.get(field_name), theirs.get(field_name)
+    if not isinstance(rows, list) or not isinstance(their_rows, list) or len(rows) != len(their_rows):
+        return expected
+    updated = copy.deepcopy(body)
+    for row, their_row in zip(updated[field_name], their_rows, strict=True):
+        if inner is not None:
+            row = row.get(inner) if isinstance(row, dict) else None
+            their_row = their_row.get(inner) if isinstance(their_row, dict) else None
+        if not isinstance(row, dict) or not isinstance(their_row, dict):
+            continue
+        for key, valid in keys.items():
+            if key not in row and key in their_row and valid(their_row[key], accounts):
+                row[key] = their_row[key]
+    result = {**expected, "body": updated}
+    headers = expected.get("headers", {})
+    if "content-length" in headers:
+        (length,) = headers["content-length"]
+        result["headers"] = {**headers, "content-length": [str(int(length) + _json_size(updated) - _json_size(body))]}
+    return result
+
+
 def expected_v10_frame(frame: object, *, backup_tz: str = "UTC") -> object:
     """The WebSocket frame v10 must send where 9.14.2 sent ``frame``."""
     kind = frame.get("type") if isinstance(frame, dict) else None

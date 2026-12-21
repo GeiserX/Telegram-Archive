@@ -82,7 +82,8 @@ async fn global_wire_format_prefixes_folding_and_stable_paging() {
                 "sender_name":"Example","sender_account_id":2,"is_deleted":true,
                 "topic_title":"General","matched_in":"message",
                 "chat":{"ref":"first","title":"Room","first_name":null,"last_name":null,
-                "username":null,"type":"group","is_forum":true,"account_deleted_at":null,"avatar_url":null}
+                "username":null,"type":"group","is_forum":true,"account_deleted_at":null,"avatar_url":null,
+                "account_id":1}
             }]
         })
     );
