@@ -79,6 +79,23 @@ enum Unresumed {
     Failed,
 }
 
+/// Both automatic and explicit imports read a source and need write
+/// access to the configured store's parent for locking and staging.
+fn session_failure(error: &ta_telegram::Error, source: &std::path::Path, store: &std::path::Path) -> String {
+    match error {
+        ta_telegram::Error::File(cause) => {
+            #[cfg(unix)]
+            let user = format!(" This process runs as UID {}. The backup container expects UID 1000.", rustix::process::geteuid().as_raw());
+            #[cfg(not(unix))]
+            let user = "";
+            format!("Cannot access the session at {} or its store at {}: {cause}.{user} Check that the session file is readable and the session folder is writable.",
+                source.display(), store.display())
+        }
+        ta_telegram::Error::Invalid(reason) => format!("Cannot import {}: {reason}.", source.display()),
+        _ => error.to_string(),
+    }
+}
+
 async fn try_resume(
     cfg: &Config,
     index: usize,
@@ -825,15 +842,14 @@ pub async fn import_telethon(
                 "Account {index}: a native session already exists. It was not replaced."
             )))
         }
-        Err(ta_telegram::Error::Invalid(reason)) => {
-            Err(Failure::Failed(format!("Account {index}: {reason}.")))
-        }
         Err(ta_telegram::Error::Unauthorized) => Err(Failure::Failed(format!(
             "Account {index}: the Telethon session holds no authorization key. Log in with auth instead."
         ))),
-        Err(_) => Err(Failure::Failed(format!(
-            "Account {index}: the Telethon session could not be imported."
-        ))),
+        Err(error) => {
+            let store = ta_telegram::telethon::store_dir(&target.session_path);
+            let reason = session_failure(&error, std::path::Path::new(&from), &store);
+            Err(Failure::Failed(format!("Account {index}: {reason}")))
+        }
     }
 }
 

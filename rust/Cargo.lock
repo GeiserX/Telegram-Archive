@@ -4272,6 +4272,7 @@ dependencies = [
  "jiff 1.1.1",
  "qrcode",
  "rpassword",
+ "rustix",
  "serde_json",
  "sha2 0.11.3",
  "sqlx",

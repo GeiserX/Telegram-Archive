@@ -547,7 +547,7 @@ fn already_exists() -> Error {
 }
 
 fn invalid() -> Error {
-    Error::Invalid("Telethon session")
+    Error::Invalid("Telethon session file is damaged or in another format")
 }
 
 async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telethon, Stamps)> {
