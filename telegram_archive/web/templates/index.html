@@ -8208,6 +8208,10 @@
                                         <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="flex-1 text-left">{{ t('What changed in this chat') }}</span>
                                     </button>
+                                    <button type="button" @click="copyChatLink()" class="info-action">
+                                        <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                                        <span class="flex-1 text-left">{{ t('Copy chat link') }}</span>
+                                    </button>
                                     <button v-if="!noDownload" type="button" @click="chatMenuOpen = false; exportChat()"
                                         class="info-action">
                                         <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1"/><path d="m8 12 4 4 4-4"/><path d="M12 4v12"/></svg>
@@ -11696,6 +11700,29 @@
                     }
                 }
                 takeLinkFromUrl()
+                // An open chat has its own address (#952): /?chat=<ref>, and
+                // /?chat=<ref>&msg=<id> while the message link the page opened
+                // with stays on its chat, the form Copy message link writes. Only
+                // the current history entry changes (replaceState, with its
+                // state), so the Back guard still keeps a single entry. A reload,
+                // Back from another site and a copied address bring the chat back
+                // through takeLinkFromUrl above.
+                let addressLink = heldLink
+                const writeChatAddress = (chatRef) => {
+                    if (addressLink && addressLink.chat !== chatRef) addressLink = null
+                    const url = new URL(window.location.href)
+                    url.searchParams.delete('chat')
+                    url.searchParams.delete('msg')
+                    if (chatRef) {
+                        url.searchParams.set('chat', chatRef)
+                        if (addressLink?.msg) url.searchParams.set('msg', addressLink.msg)
+                    }
+                    if (url.href === window.location.href) return
+                    try {
+                        history.replaceState(history.state, '', url)
+                    } catch (e) { /* The address is a convenience; the chat stays open. */ }
+                }
+                watch(() => selectedChat.value?.ref, writeChatAddress)
                 const loginForm = ref({ username: '', password: '' })
                 const loginError = ref('')
                 const userRole = ref('')
@@ -14506,6 +14533,19 @@
                 const copyMessageLink = async (msg) => {
                     if (!selectedChat.value || !msg?.id) return
                     const url = `${window.location.origin}/?chat=${encodeURIComponent(selectedChat.value.ref)}&msg=${msg.id}`
+                    try {
+                        await navigator.clipboard.writeText(url)
+                        showToast(t('Link copied'))
+                    } catch (e) {
+                        showToast(url)  // clipboard unavailable (http origin): show it instead
+                    }
+                }
+
+                // The chat header's More actions: the chat's own address (#952).
+                const copyChatLink = async () => {
+                    chatMenuOpen.value = false
+                    if (!selectedChat.value) return
+                    const url = `${window.location.origin}/?chat=${encodeURIComponent(selectedChat.value.ref)}`
                     try {
                         await navigator.clipboard.writeText(url)
                         showToast(t('Link copied'))
@@ -24744,6 +24784,7 @@
                     folderTab,
                     showArchived,
                     copyMessageLink,
+                    copyChatLink,
                     getForwardOriginChat,
                     openForwardOrigin,
                     showChangesFeed,

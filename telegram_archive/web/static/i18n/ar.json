@@ -825,5 +825,6 @@
   "Sign in to Telegram on the backup service to start the first backup.": "سجّل الدخول إلى تيليجرام في خدمة النسخ الاحتياطي لبدء أول نسخة احتياطية.",
   "First backup guide": "دليل أول نسخة احتياطية",
   "Install app": "تثبيت التطبيق",
-  "In the browser, tap Share or the menu, then Add to Home Screen.": "في المتصفح، اضغط على مشاركة أو القائمة، ثم إضافة إلى الشاشة الرئيسية."
+  "In the browser, tap Share or the menu, then Add to Home Screen.": "في المتصفح، اضغط على مشاركة أو القائمة، ثم إضافة إلى الشاشة الرئيسية.",
+  "Copy chat link": "نسخ رابط الدردشة"
 }
