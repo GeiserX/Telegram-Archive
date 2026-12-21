@@ -39,8 +39,17 @@ fn main() -> ExitCode {
             break;
         }
     }
-    if args.first().is_some_and(|v| v == "config") && args.len() > 1 {
-        let Ok(options) = args[1..]
+    // Parse the prefix with the command parser so a directory or option
+    // value named "config" cannot be mistaken for the subcommand.
+    let config = args.iter().enumerate().find_map(|(index, arg)| {
+        if arg != "config" || (role == Role::Viewer && index != 0) {
+            return None;
+        }
+        let prefix = ta_command::parse(&args[..index]).ok()?;
+        prefix.command.is_none().then_some((index, prefix.data_dir))
+    });
+    if let Some((index, data_dir)) = config {
+        let Ok(options) = args[index + 1..]
             .iter()
             .cloned()
             .map(OsString::into_string)
@@ -52,7 +61,7 @@ fn main() -> ExitCode {
         let mut loaded = if options.first().is_some_and(|v| v == "docs") {
             Loaded::read(role, Default::default(), None, true)
         } else {
-            Loaded::from_process(role, file.as_deref())
+            Loaded::from_arguments(role, file.as_deref(), folders(data_dir), false)
         };
         if role == Role::Backup
             && options.first().is_some_and(|v| v == "check")

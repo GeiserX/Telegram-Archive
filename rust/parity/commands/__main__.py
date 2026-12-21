@@ -146,6 +146,15 @@ def expected_native(case: Case, reference: Result) -> Result:
         if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_ROOT_HELP_SHA256:
             raise AssertionError("9.x top-level help changed")
         return replace(reference, stdout=_V10_ROOT_HELP)
+    if case.name == "help-auth":
+        extra = (
+            b"  archive-tg auth import-telethon --from PATH [--account N]\n"
+            b"      Reuse a 9.x Telethon session after stopping 9.x.\n\n"
+        )
+        return replace(reference, stdout=reference.stdout.replace(b"options:\n", extra + b"options:\n", 1))
+    if case.name == "unknown":
+        choices = reference.stderr.replace(b"'backfill-details')", b"'backfill-details', 'config', 'viewer')")
+        return replace(reference, stderr=choices)
     if case.name == "help-migrate":
         if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_MIGRATE_HELP_SHA256:
             raise AssertionError("9.x migrate help changed")

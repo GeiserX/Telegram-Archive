@@ -44,7 +44,7 @@ export VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000
 
 Use `archive-tg [--env-file PATH] [viewer] config check` to validate a service. Add `--strict` to fail on warnings or `--for 9` for rollback diagnostics. `config show --all --json` shows the resolved settings and their sources with secrets masked. `config migrate` prints proposed environment files without changing them. `config docs` prints the reference. `migrate --status` prints the existing database revision without applying migrations.
 
-Use `archive-tg [--data-dir PATH] COMMAND` or pass `COMMAND` directly to the Rust backup image. See `archive-tg COMMAND --help` for flags. Put `--data-dir` before the command. It sets both `PATH/backups` and `PATH/session`, replacing a custom `SESSION_DIR` but leaving database overrides in effect. The viewer uses environment variables.
+Use `archive-tg [--data-dir PATH] COMMAND` or pass `COMMAND` directly to the Rust backup image. See `archive-tg COMMAND --help` for flags. Put `--data-dir` before the command. For `config`, the selected paths appear in the report without creating directories. It sets both `PATH/backups` and `PATH/session`, replacing a custom `SESSION_DIR` but leaving database overrides in effect. The viewer uses environment variables.
 
 | Task | Commands |
 |---|---|
@@ -64,11 +64,13 @@ With the [Rust Compose example](../getting-started/docker.md#rust-services), use
 
 For a one-off command, run `docker compose run --rm telegram-backup COMMAND`. For a running container, use `docker compose exec telegram-backup archive-tg COMMAND`. Replace `COMMAND` with the command and arguments you need. Use `archive-tg COMMAND` outside Docker. The images translate [selected 9.x commands](#other-entry-points) until v11.
 
-### Global option
+### Global options
 
 | Option | Argument | Meaning |
 |--------|----------|---------|
-| `--data-dir` | `PATH` | Sets `BACKUP_PATH` to `PATH/backups` and `SESSION_DIR` to `PATH/session`, and creates both directories. |
+| `--version` | | Prints the installed version and exits. |
+| `--env-file` | `PATH` | Loads the named settings file. Put it before `--data-dir`. |
+| `--data-dir` | `PATH` | Sets `BACKUP_PATH` to `PATH/backups` and `SESSION_DIR` to `PATH/session`, and creates both directories for archive operations. |
 
 `--data-dir` must come before the subcommand. It does not override `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH` when one of them is set. Without it, `BACKUP_PATH` defaults to `/data/backups` and the session directory to `/data/session`.
 

@@ -604,7 +604,8 @@ impl<'a> Scope<'a> {
                     };
                     let choice = invalid_choice(
                         &word,
-                        self.root.get_subcommands().map(clap::Command::get_name),
+                        self.root.get_subcommands().map(clap::Command::get_name)
+                            .chain(["config", "viewer"].into_iter().filter(|_| !self.export_only)),
                     );
                     self.syntax(
                         ErrorKind::InvalidSubcommand,
