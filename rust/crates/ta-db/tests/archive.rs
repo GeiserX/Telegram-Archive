@@ -190,7 +190,10 @@ async fn never_restamps_an_unknown_or_incomplete_archive() {
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(db.migrate().await, Err(Error::UnknownRevision(vec!["043".into(), "044".into()])));
+    assert_eq!(
+        db.migrate().await,
+        Err(Error::UnknownRevision(vec!["043".into(), "044".into()]))
+    );
 }
 
 #[tokio::test]
@@ -244,7 +247,10 @@ async fn future_stamp_is_rejected_on_open_without_rewriting_the_file() {
     .unwrap();
     db.close().await;
     let original = std::fs::read(&file).unwrap();
-    assert!(matches!(connect(&url).await, Err(Error::UnknownRevision(_))));
+    assert!(matches!(
+        connect(&url).await,
+        Err(Error::UnknownRevision(_))
+    ));
     assert_eq!(std::fs::read(&file).unwrap(), original);
 }
 
@@ -726,17 +732,28 @@ fn parity_lists_the_same_optional_indexes() {
 #[tokio::test]
 async fn unknown_stamps_are_explained_at_migration_and_viewer_start() {
     let db = connect("sqlite::memory:").await.unwrap();
-    let Database::Sqlite(pool) = &db else { unreachable!() };
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
     sqlx::raw_sql("CREATE TABLE alembic_version(version_num TEXT); INSERT INTO alembic_version VALUES ('999')")
         .execute(pool).await.unwrap();
     for multiple in [false, true] {
         if multiple {
-            sqlx::query("INSERT INTO alembic_version VALUES ('998')").execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO alembic_version VALUES ('998')")
+                .execute(pool)
+                .await
+                .unwrap();
         }
         let reason = db.migrate().await.unwrap_err().to_string();
-        let viewer = ta_db::viewer_startup("Cannot open archive database", async || db.migrate().await).await.unwrap_err();
+        let viewer =
+            ta_db::viewer_startup("Cannot open archive database", async || db.migrate().await)
+                .await
+                .unwrap_err();
         for message in [&reason, &viewer] {
-            assert!(message.contains("999") && message.contains("044") && message.contains("restore"), "{message}");
+            assert!(
+                message.contains("999") && message.contains("044") && message.contains("restore"),
+                "{message}"
+            );
             assert!(!multiple || message.contains("998"), "{message}");
         }
         assert_eq!(reason, viewer);
