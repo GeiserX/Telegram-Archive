@@ -23600,6 +23600,17 @@
                     await Promise.all([loadAccounts(), loadAdminViewers(), loadAdminChats(), loadAdminAudit(), loadAdminTokens()])
                 }
 
+                // A 401 from an admin call means this session ended: another
+                // sign-in pushed it out, or a logout in another tab ended it. Go
+                // back to sign-in like every other 401 (see the isAuthenticated
+                // watch); the form says so too, in case that reload is held back.
+                // A 403 ("Admin access required") keeps the server's own words.
+                const adminSessionEnded = (res) => {
+                    if (res.status !== 401) return false
+                    isAuthenticated.value = false
+                    return true
+                }
+
                 const saveViewer = async () => {
                     adminError.value = ''
                     const chatRefs = adminViewerForm.value.allowed_chat_refs
@@ -23629,6 +23640,10 @@
                                 headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify(body)
                             })
+                        }
+                        if (adminSessionEnded(res)) {
+                            adminError.value = t('Your session ended. Sign in again.')
+                            return
                         }
                         if (!res.ok) {
                             const err = await res.json()
@@ -23664,9 +23679,13 @@
                     const sure = await askConfirm({ title: t('Delete viewer'), body: t('Delete viewer {name}? Their sessions end.', { name: viewer.username }), action: t('Delete') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
+                        const res = await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminViewers()
                     } catch (e) { adminError.value = t('Failed to delete') }
                 }
@@ -23712,6 +23731,10 @@
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify(body)
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         if (!res.ok) {
                             const err = await res.json()
                             adminTokenError.value = err.detail || t('Failed to create token')
@@ -23729,11 +23752,15 @@
                     const sure = await askConfirm({ title: t('Revoke share token'), body: t('Revoke {name}? The link stops working; the token stays in the list.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Revoke') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
+                        const res = await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
                             method: 'PUT', credentials: 'include',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ is_revoked: true })
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminTokens()
                     } catch (e) { console.error('Failed to revoke token:', e) }
                 }
@@ -23742,9 +23769,13 @@
                     const sure = await askConfirm({ title: t('Delete share token'), body: t('Delete {name} for good? The link stops working.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Delete') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
+                        const res = await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminTokens()
                     } catch (e) { console.error('Failed to delete token:', e) }
                 }
@@ -23765,6 +23796,10 @@
                         const res = await fetch(`/api/admin/sessions/end-all?keep_current=${keepCurrent ? 'true' : 'false'}`, {
                             method: 'POST', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminSessionsError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}))
                             adminSessionsError.value = err.detail || t('Failed to end sessions')
