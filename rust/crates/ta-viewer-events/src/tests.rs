@@ -2334,3 +2334,80 @@ async fn push_delivery_failures_log_status_without_endpoint_or_keys() {
         "endpoint or keys leaked in push logs: {lines:?}"
     );
 }
+
+#[tokio::test]
+async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let (app, _pool) = fixture().await;
+
+    let with_secret = bridge::routes_with_secret(app.clone(), Some("expected-secret-961".into()));
+    let lines_wrong = crate::log::capture(|| async {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/push")
+            .header("authorization", "Bearer wrong")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo("172.17.0.1:4321".parse::<SocketAddr>().unwrap()));
+        let resp = with_secret.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+    })
+    .await;
+    assert!(
+        lines_wrong.iter().any(|l| l.contains("Rejected /internal/push")
+            && l.to_ascii_lowercase().contains("secret")
+            && l.contains("172.17.0.1")),
+        "expected Rejected /internal/push secret log, got: {lines_wrong:?}"
+    );
+    assert!(
+        lines_wrong
+            .iter()
+            .all(|l| !l.contains("wrong") && !l.contains("expected-secret-961")),
+        "secret or header leaked in logs: {lines_wrong:?}"
+    );
+
+    let lines_public = crate::log::capture(|| async {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/push")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo("198.51.100.7:4321".parse::<SocketAddr>().unwrap()));
+        let resp = with_secret.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+    })
+    .await;
+    assert!(
+        lines_public
+            .iter()
+            .any(|l| l.contains("Rejected /internal/push") && l.contains("198.51.100.7")),
+        "expected Rejected /internal/push public IP log, got: {lines_public:?}"
+    );
+
+    let without_secret = bridge::routes_with_secret(app.clone(), None);
+    let lines_missing = crate::log::capture(|| async {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/push")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo("172.17.0.2:4321".parse::<SocketAddr>().unwrap()));
+        let resp = without_secret.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+    })
+    .await;
+    assert!(
+        lines_missing.iter().any(|l| l.contains("Rejected /internal/push")
+            && l.contains("INTERNAL_PUSH_SECRET")
+            && l.contains("172.17.0.2")),
+        "expected Rejected /internal/push missing secret log, got: {lines_missing:?}"
+    );
+}

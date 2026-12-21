@@ -133,3 +133,14 @@ pub(super) async fn deliver(app: &App, payload: Value) -> sqlx::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) fn routes_with_secret(app: Arc<App>, secret: Option<String>) -> Router {
+    Router::new()
+        .route("/internal/push", post(internal))
+        .with_state(Arc::new(Bridge {
+            app,
+            secret,
+            _listener: None,
+        }))
+}
