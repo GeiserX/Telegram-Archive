@@ -522,7 +522,10 @@ async fn replay(
             }
         };
         client.with_reactions.extend(ids);
-        match archive.sweep(&mut client, now, 2.try_into().unwrap()).await {
+        match archive
+            .sweep_with_clock(&mut client, now, 2.try_into().unwrap(), || now)
+            .await
+        {
             Ok(()) if step.interrupt_after.is_some() => return Err(Error::Invalid),
             Err(Error::Interrupted) if client.interrupted => {}
             other => other?,

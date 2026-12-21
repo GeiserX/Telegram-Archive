@@ -1311,7 +1311,7 @@ impl Archive {
         Ok(row.map(|r| r.0))
     }
 
-    pub(super) async fn statistics(&self) -> Result<()> {
+    pub(super) async fn statistics(&self, clock: impl FnOnce() -> Time) -> Result<()> {
         let root = self.media.clone();
         let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root))
             .await
@@ -1355,8 +1355,7 @@ impl Archive {
             grouped(true)
         );
         t.meta("cached_stats", &stats).await?;
-        t.meta("stats_calculated_at", &iso(ta_clock::now().naive_utc()))
-            .await?;
+        t.meta("stats_calculated_at", &iso(clock())).await?;
         t.commit().await
     }
 }

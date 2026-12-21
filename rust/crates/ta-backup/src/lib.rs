@@ -413,6 +413,19 @@ impl Archive {
         now: NaiveDateTime,
         batch_size: NonZeroUsize,
     ) -> Result<()> {
+        self.sweep_with_clock(client, now, batch_size, || ta_clock::now().naive_utc())
+            .await
+    }
+
+    /// Replay uses a frozen step clock. Read the clock after counting, just
+    /// as in a live sweep, independently of the backup start stamp.
+    pub async fn sweep_with_clock(
+        &self,
+        client: &mut impl Client,
+        now: NaiveDateTime,
+        batch_size: NonZeroUsize,
+        clock: impl FnOnce() -> NaiveDateTime,
+    ) -> Result<()> {
         self.settle().await;
         // As 9.x clears the flag in `finally`, a sweep that fails, panics or
         // is dropped still clears it. The first error wins.
@@ -422,7 +435,7 @@ impl Archive {
             stamp: None,
         };
         let outcome = match self.start(now, &mut guard.stamp).await {
-            Ok(()) => self.capture(client, now, batch_size.get()).await,
+            Ok(()) => self.capture(client, now, batch_size.get(), clock).await,
             Err(e) => Err(e),
         };
         let finished = self.finish().await;
@@ -450,6 +463,7 @@ impl Archive {
         client: &mut impl Client,
         now: NaiveDateTime,
         batch_size: usize,
+        clock: impl FnOnce() -> NaiveDateTime,
     ) -> Result<()> {
         let regular = client.dialogs(false).await?;
         let archived = client.dialogs(true).await?;
@@ -561,7 +575,7 @@ impl Archive {
             }
             Err(error) => return Err(error),
         }
-        self.statistics().await
+        self.statistics(clock).await
     }
 
     async fn refresh_topics(
