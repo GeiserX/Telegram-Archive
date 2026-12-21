@@ -1085,7 +1085,7 @@ mod tests {
 
         r.rollback.clear();
         let (_, out, _) = call(&r, &["check", "--for", "9"]);
-        assert!(out.contains("rollback: 9.14.2 reads every setting here"));
+        assert!(out.contains("rollback: 9.14.2 and later 9.x (including 9.15.x) read every setting here"));
     }
 
     #[test]
