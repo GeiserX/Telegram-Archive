@@ -218,7 +218,7 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
     let mut warnings = report.warnings.len();
     if for9 {
         if report.rollback.is_empty() {
-            out.push_str("rollback: 9.14.2 reads every setting here\n");
+            out.push_str("rollback: 9.14.2 and later 9.x (including 9.15.x) read every setting here\n");
         } else {
             for item in &report.rollback {
                 let _ = writeln!(out, "rollback: {item}");
