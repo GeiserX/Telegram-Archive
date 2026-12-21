@@ -3873,7 +3873,7 @@ async fn statistics_are_dated_when_counted() {
     archive.sweep(&mut Transport::new(vec![]), time(), 1.try_into().unwrap()).await.unwrap();
     let stamps: Vec<String> = sqlx::query_scalar("SELECT value FROM metadata WHERE key IN ('last_backup_time','stats_calculated_at') ORDER BY key")
         .fetch_all(&pool).await.unwrap();
-    assert_eq!(stamps[0], format!("{}Z", time().format("%FT%T%.6f")));
-    let counted = chrono::DateTime::parse_from_rfc3339(&stamps[1]).unwrap();
+    assert_eq!(stamps[0], format!("{}Z", time().format("%FT%T")));
+    let counted = stamps[1].parse::<NaiveDateTime>().unwrap().and_utc();
     assert!(counted.timestamp_micros() >= before, "stale statistics: {stamps:?}");
 }
