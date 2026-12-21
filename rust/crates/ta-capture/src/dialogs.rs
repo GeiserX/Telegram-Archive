@@ -426,12 +426,16 @@ impl Catalog {
         .then_some(candidate)
     }
 
-    // An exact configured match clears its aliases for reporting only.
+    // An exact configured match also resolves duplicate spellings for scanning.
     // Never grant an admission to a third peer sharing this bare ID.
     fn duplicate_form(&self, id: i64, wanted: &Ids) -> bool {
         !self.peers.contains_key(&id)
             && peer_forms(id)
                 .any(|other| wanted.contains(&other) && self.peers.contains_key(&other))
+    }
+
+    fn resolved(&self, id: i64, wanted: &Ids) -> bool {
+        self.whitelist_match(id, wanted).is_some() || self.duplicate_form(id, wanted)
     }
 
     fn complete_whitelist(&mut self, wanted: &Ids) {
@@ -478,9 +482,7 @@ impl Catalog {
             if budget == 0 && (excess || page.next.is_some()) {
                 return Ok(ScanEnd::Limited);
             }
-            if wanted
-                .iter()
-                .all(|&id| self.whitelist_match(id, wanted).is_some())
+            if wanted.iter().all(|&id| self.resolved(id, wanted))
                 && additions.iter().all(|id| self.peers.contains_key(id))
             {
                 break;
@@ -519,13 +521,10 @@ impl Catalog {
         let missing: Ids = wanted
             .iter()
             .copied()
-            .filter(|id| !self.peers.contains_key(id))
+            .filter(|&id| !self.resolved(id, wanted))
             .collect();
         if limit <= 0 {
-            let unresolved = missing
-                .iter()
-                .filter(|&&id| !self.duplicate_form(id, wanted))
-                .count();
+            let unresolved = missing.len();
             if unresolved > 0 {
                 eprintln!(
                     "Whitelist could not resolve {} configured chat(s) (dialog scan disabled).",
@@ -567,11 +566,11 @@ impl Catalog {
         // or an unrelated dialog may have supplied a missing peer reference.
         let mut pending: Ids = missing
             .into_iter()
-            .filter(|&id| self.whitelist_match(id, wanted).is_none())
+            .filter(|&id| !self.resolved(id, wanted))
             .collect();
         if !pending.is_empty() {
             source.retry(self, &pending).await;
-            pending.retain(|&id| self.whitelist_match(id, wanted).is_none());
+            pending.retain(|&id| !self.resolved(id, wanted));
         }
         self.complete_whitelist(wanted);
         pending.retain(|id| self.primary.contains(id));
@@ -1484,14 +1483,28 @@ mod tests {
         let store = store().await;
         let source = Script::default();
         source.pages.borrow_mut().extend([
-            Ok(page(&[7], true)), Ok(page(&[], false)), Ok(page(&[], false))
+            Ok(page(&[7], true)),
+            Ok(page(&[], false)),
+            Ok(page(&[], false)),
         ]);
         let mut catalog = Catalog::default();
         let wanted = Ids::from([-7, 7]);
-        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1000).await;
-        assert_eq!(source.pages.borrow().len(), 2, "walk continued past a resolved alias");
-        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1000).await;
-        assert_eq!(source.pages.borrow().len(), 2, "duplicate spelling started another walk");
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 1000)
+            .await;
+        assert_eq!(
+            source.pages.borrow().len(),
+            2,
+            "walk continued past a resolved alias"
+        );
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 1000)
+            .await;
+        assert_eq!(
+            source.pages.borrow().len(),
+            2,
+            "duplicate spelling started another walk"
+        );
         assert!(source.retries.borrow().is_empty());
         assert_eq!(catalog.primary, Ids::from([-7]));
     }
@@ -1517,8 +1530,8 @@ mod tests {
         for missing in [false, true] {
             if missing {
                 wanted.insert(987654321);
+                source.pages.borrow_mut().push_back(Ok(page(&[], false)));
             }
-            source.pages.borrow_mut().push_back(Ok(page(&[], false)));
             catalog
                 .fallback(&source, &store, &wanted, &Ids::new(), 1000)
                 .await;
@@ -1537,7 +1550,13 @@ mod tests {
             } else {
                 Ids::new()
             };
-            assert_eq!(Proof::load(&store).await, Proof { limit: 1000, ids });
+            assert_eq!(
+                Proof::load(&store).await,
+                Proof {
+                    limit: if missing { 1000 } else { 0 },
+                    ids
+                }
+            );
         }
 
         // A third, unconfigured peer sharing the bare ID is never selected.
