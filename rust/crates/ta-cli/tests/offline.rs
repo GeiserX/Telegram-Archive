@@ -1487,24 +1487,25 @@ async fn schedule_names_the_refused_session_and_wal() {
 
 #[cfg(unix)]
 #[test]
-fn loose_store_modes_give_mount_and_chmod_advice() {
+fn loose_store_modes_are_tightened_before_resume() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     f.migrate();
     drop(hold_default_store(f.0.path()));
     let dir = f.0.path().join("session/telegram_backup");
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     let (_, err) = invoke(&mut session_command(&f, "backup"), 1);
-    for detail in [
-        "session/telegram_backup",
-        "0755",
-        "chmod 700",
-        "chmod 600",
-        "dmask=0077,fmask=0177",
-        "dir_mode=0700,file_mode=0600",
-    ] {
-        assert!(err.contains(detail), "{err}");
-    }
+    // This empty synthetic store has no login. Opening it still repairs its mode.
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        err.matches("INFO: Tightened session store").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("session/telegram_backup") && err.contains("from 0755 to 0700"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -3553,7 +3553,12 @@ fn check_mode_output(name: &str, ignore: bool) {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact", &format!("telethon::tests::{name}"), "--nocapture"])
+    child
+        .args([
+            "--exact",
+            &format!("telethon::tests::{name}"),
+            "--nocapture",
+        ])
         .env("TA_TEST_MODE_DIR", &dir);
     if ignore {
         child.env("TA_TEST_IGNORE_STORE_CHMOD", "1");
@@ -3563,11 +3568,16 @@ fn check_mode_output(name: &str, ignore: bool) {
     assert!(output.status.success(), "{err}");
     let path = dir.display();
     let expected = if ignore {
-        format!("WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600.")
+        format!(
+            "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+        )
     } else {
         format!("INFO: Tightened session store {path} from 0755 to 0700.")
     };
-    let lines: Vec<_> = err.lines().filter(|s| s.contains("INFO:") || s.contains("WARNING:")).collect();
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|s| s.contains("INFO:") || s.contains("WARNING:"))
+        .collect();
     assert_eq!(lines, [expected], "{err}");
 }
 
@@ -3578,10 +3588,20 @@ async fn owned_store_tightens_once() {
     let Some(dir) = std::env::var_os("TA_TEST_MODE_DIR").map(PathBuf::from) else {
         return check_mode_output("owned_store_tightens_once", false);
     };
-    store::open(&dir, true).await.unwrap().close().await.unwrap();
+    store::open(&dir, true)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     for _ in 0..2 {
-        store::open(&dir, false).await.expect("0755 must allow startup").close().await.unwrap();
+        store::open(&dir, false)
+            .await
+            .expect("0755 must allow startup")
+            .close()
+            .await
+            .unwrap();
         assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     }
 }
@@ -3593,10 +3613,20 @@ async fn ignored_chmod_warns_once_and_allows_startup() {
     let Some(dir) = std::env::var_os("TA_TEST_MODE_DIR").map(PathBuf::from) else {
         return check_mode_output("ignored_chmod_warns_once_and_allows_startup", true);
     };
-    store::open(&dir, true).await.unwrap().close().await.unwrap();
+    store::open(&dir, true)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     for _ in 0..2 {
-        store::open(&dir, false).await.expect("ignored chmod must allow startup").close().await.unwrap();
+        store::open(&dir, false)
+            .await
+            .expect("ignored chmod must allow startup")
+            .close()
+            .await
+            .unwrap();
         assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o755);
     }
 }
@@ -3612,12 +3642,19 @@ async fn exfat_modes_allow_import_and_reopen() {
     let key = random_key();
     fs81_session(&live, &key).await;
     fs::set_permissions(&live, fs::Permissions::from_mode(0o777)).unwrap();
-    let imported = import_if_missing(&dir).await.unwrap().unwrap();
-    assert!(imported.auth_key_id == key_id(&key));
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-    for entry in fs::read_dir(&dir).unwrap() {
+    let staged = stage_if_missing(&dir, std::future::pending())
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate the mount's mode masks before the trial open and publish.
+    fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    for entry in fs::read_dir(staged.path()).unwrap() {
         fs::set_permissions(entry.unwrap().path(), fs::Permissions::from_mode(0o777)).unwrap();
     }
+    let trial = store::open_at(&staged.path(), false, &dir).await.unwrap();
+    trial.close().await.unwrap();
+    let imported = staged.publish().unwrap();
+    assert!(imported.auth_key_id == key_id(&key));
     let (home, dcs, _, store) = native(&dir).await;
     assert!(dcs[&home].auth_key.as_ref() == Some(&key));
     store.close().await.unwrap();

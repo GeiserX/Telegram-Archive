@@ -53,8 +53,6 @@ pub enum Error {
     MissingStore,
     #[error("cannot access the account store")]
     Store,
-    #[error("session store {} has mode {mode:04o}. Use chmod 700 on the directory and chmod 600 on its files. For exFAT mount with dmask=0077,fmask=0177. For SMB/CIFS use dir_mode=0700,file_mode=0600.", path.display())]
-    StoreMode { path: std::path::PathBuf, mode: u32 },
     /// Another process holds the account store's lock. Only one process can
     /// use a session at a time; stop the other one or run it through it.
     #[error("the session file {} is in use by another process", .0.display())]

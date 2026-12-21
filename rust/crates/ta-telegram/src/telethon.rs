@@ -487,7 +487,7 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
     if copied.last() != Some(&live.seen) {
         return Err(Error::SessionInUse(CHANGED));
     }
-    let imported = write(&session, &holder.path().join("store")).await?;
+    let imported = write(&session, &holder.path().join("store"), store_dir).await?;
     Ok(Stage {
         holder,
         parent,
@@ -944,8 +944,8 @@ fn dc_options(session: &Telethon) -> HashMap<i32, DcOption> {
     options
 }
 
-async fn write(session: &Telethon, staged: &Path) -> Result<Imported> {
-    let store = store::open(staged, true).await?;
+async fn write(session: &Telethon, staged: &Path, destination: &Path) -> Result<Imported> {
+    let store = store::open_at(staged, true, destination).await?;
     let fail = |_| Error::Store;
     for option in dc_options(session).values() {
         store.set_dc_option(option).await.map_err(fail)?;

@@ -23,26 +23,98 @@ const DATABASE: &str = "session.sqlite";
 const MARKER: &str = "ta-telegram-sqlx-v1";
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
+    open_at(dir, fresh, dir).await
+}
+
+/// During import the login is tried in a temporary directory. Report the
+/// permanent path so the operator can act on a single warning for that store.
+pub(crate) async fn open_at(dir: &Path, fresh: bool, _destination: &Path) -> crate::Result<Store> {
     let dir = dir.to_owned();
-    let (path, lock) = tokio::task::spawn_blocking(move || prepare(&dir, fresh))
-        .await
-        .map_err(|_| Error::Store)??;
+    #[cfg(unix)]
+    let destination = _destination.to_owned();
+    let (path, lock) = tokio::task::spawn_blocking(move || {
+        let prepared = prepare(&dir, fresh)?;
+        #[cfg(unix)]
+        protect(&dir, &destination);
+        Ok::<_, Error>(prepared)
+    })
+    .await
+    .map_err(|_| Error::Store)??;
     Store::connect(&path, lock, fresh)
         .await
         .map_err(|_| Error::Store)
 }
 
 #[cfg(unix)]
-fn private_mode(path: &Path, metadata: &fs::Metadata) -> crate::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let mode = metadata.mode() & 0o7777;
-    if mode & 0o077 != 0 {
-        return Err(Error::StoreMode {
-            path: path.to_owned(),
-            mode,
-        });
+fn protect(dir: &Path, destination: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    fn set_mode(file: &File, mode: fs::Permissions) -> std::io::Result<()> {
+        #[cfg(test)]
+        if std::env::var_os("TA_TEST_IGNORE_STORE_CHMOD").is_some() {
+            return Ok(());
+        }
+        file.set_permissions(mode)
     }
-    Ok(())
+
+    // Check ownership and change mode on the same handle. Never follow a
+    // replacement symlink or chmod a file linked outside the store.
+    fn tighten(path: &Path, target: u32) -> std::io::Result<Option<u32>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        let expected = if target == 0o700 {
+            metadata.is_dir()
+        } else {
+            metadata.is_file() && metadata.nlink() == 1
+        };
+        if !expected || metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let old = metadata.mode() & 0o7777;
+        if old & 0o077 == 0 {
+            return Ok(None);
+        }
+        set_mode(&file, fs::Permissions::from_mode(target))?;
+        // Some mounts accept chmod but retain the mount-wide mode.
+        if file.metadata()?.mode() & 0o777 != target {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Some(old))
+    }
+
+    let mut changed = None;
+    let mut warn = false;
+    for name in [None, Some(MARKER), Some(DATABASE)] {
+        let path = name.map_or_else(|| dir.to_owned(), |file| dir.join(file));
+        let target = if name.is_none() { 0o700 } else { 0o600 };
+        match tighten(&path, target) {
+            Ok(Some(old)) if changed.is_none() => changed = Some((name, old, target)),
+            Ok(_) => {}
+            Err(_) => warn = true,
+        }
+    }
+    if warn {
+        static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !seen.iter().any(|path| path == destination) {
+            seen.push(destination.to_owned());
+            let path = destination.display();
+            ta_say::err!(
+                "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+            );
+        }
+    } else if let Some((name, old, target)) = changed {
+        let path = name.map_or_else(|| destination.to_owned(), |file| destination.join(file));
+        ta_say::err!(
+            "INFO: Tightened session store {} from {old:04o} to {target:04o}.",
+            path.display()
+        );
+    }
 }
 
 fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
@@ -67,8 +139,6 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         if !directory.is_dir() {
             return Err(Error::Store);
         }
-        #[cfg(unix)]
-        private_mode(dir, &directory)?;
         for file in [&marker, &db] {
             let metadata = file.symlink_metadata()?;
             if !metadata.is_file() {
@@ -80,7 +150,6 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
                 if metadata.nlink() != 1 {
                     return Err(Error::Store);
                 }
-                private_mode(file, &metadata)?;
             }
         }
     }
