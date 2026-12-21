@@ -75,7 +75,7 @@ pub async fn viewer_startup<T, E: Into<Error>>(
     step: &str,
     run: impl AsyncFnMut() -> Result<T, E>,
 ) -> Result<T, String> {
-    run_step(step, Step::Required, run)
+    run_step(Step::Required, run)
         .await
         .map_err(|error| error.failure(step))
 }
@@ -85,7 +85,7 @@ pub async fn optional_viewer_startup<T, E: Into<Error>>(
     step: &str,
     run: impl AsyncFnMut() -> Result<T, E>,
 ) -> Result<Option<T>, String> {
-    match run_step(step, Step::Optional, run).await {
+    match run_step(Step::Optional, run).await {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.permissions() => Err(error.failure(step)),
         Err(error) => {
@@ -96,7 +96,6 @@ pub async fn optional_viewer_startup<T, E: Into<Error>>(
 }
 
 async fn run_step<T, E: Into<Error>>(
-    step: &str,
     policy: Step,
     mut run: impl AsyncFnMut() -> Result<T, E>,
 ) -> crate::Result<T> {
@@ -105,7 +104,7 @@ async fn run_step<T, E: Into<Error>>(
     let mut pending = None::<String>;
     let report = |kind: &str| {
         eprintln!(
-            "Waiting for the backup to finish the database migration… ({}s elapsed, {step}: {kind})",
+            "Waiting for the backup to finish the database migration… ({}s elapsed, {kind})",
             start.elapsed().as_secs()
         );
     };
@@ -119,7 +118,7 @@ async fn run_step<T, E: Into<Error>>(
                     Err(_) => match &pending {
                         Some(kind) => report(kind),
                         None => eprintln!(
-                            "Viewer startup pending ({}s elapsed, {step}: database operation in progress)",
+                            "Viewer startup pending ({}s elapsed, database operation in progress)",
                             start.elapsed().as_secs()
                         ),
                     },
