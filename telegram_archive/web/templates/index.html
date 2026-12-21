@@ -7614,8 +7614,14 @@
                         <!-- Empty state. A viewer restricted to archived chats has an
                              empty main list, so the Archived Chats row below must still
                              be reachable; the empty note yields to it. -->
-                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex justify-center py-10" role="status">
+                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex flex-col items-center gap-2 px-6 py-10 text-center" role="status">
                             <span class="pane-note-plain">{{ currentNav.filter === 'archived' ? t('No archived chats') : t('No chats yet') }}</span>
+                            <!-- An archive with no backup yet: the first chat appears only
+                                 after the backup service signs in to Telegram (#1009). -->
+                            <template v-if="currentNav.filter !== 'archived' && sidebarStatus.kind === 'never'">
+                                <span class="pane-note-plain">{{ t('Sign in to Telegram on the backup service to start the first backup.') }}</span>
+                                <a :href="FIRST_BACKUP_DOCS_URL" target="_blank" rel="noopener noreferrer" class="text-tg-accent-soft underline">{{ t('First backup guide') }}</a>
+                            </template>
                         </div>
                         <template v-else>
                             <!-- The first-run notifications prompt, shaped like a chat row as
@@ -15456,6 +15462,7 @@
                 const AKOU_URL = 'https://github.com/GeiserX/akou'
                 // How to set up transcription, for Archive status when no server is set.
                 const TRANSCRIPTION_DOCS_URL = 'https://geiserx.github.io/Archive-TG/configuration/transcription/'
+                const FIRST_BACKUP_DOCS_URL = 'https://geiserx.github.io/Archive-TG/getting-started/first-backup/'
                 const transcriptPlaceholderBars = [6, 10, 14, 9, 16, 12, 7, 13, 18, 11, 8, 15, 10, 6, 12, 16, 9, 13, 7, 11]
                 const readTranscriptMap = (key) => {
                     try {
@@ -24738,6 +24745,7 @@
                     formatClock,
                     transcriptionEngineLink,
                     TRANSCRIPTION_DOCS_URL,
+                    FIRST_BACKUP_DOCS_URL,
                     statusDiskTotal,
                     changesUnseenCount,
                     notificationsAvailable,

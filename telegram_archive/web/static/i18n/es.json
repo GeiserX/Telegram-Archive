@@ -821,5 +821,7 @@
   "This link has expired or was revoked.": "Este enlace ha caducado o se ha revocado.",
   "Your session ended. Sign in again.": "Tu sesión ha terminado. Vuelve a iniciar sesión.",
   "Match system, now {theme}": "Seguir el sistema, ahora {theme}",
-  "Save signs this viewer out on every device.": "Al guardar, este lector cierra sesión en todos sus dispositivos."
+  "Save signs this viewer out on every device.": "Al guardar, este lector cierra sesión en todos sus dispositivos.",
+  "Sign in to Telegram on the backup service to start the first backup.": "Inicia sesión en Telegram en el servicio de copias de seguridad para empezar la primera copia.",
+  "First backup guide": "Guía de la primera copia de seguridad"
 }
