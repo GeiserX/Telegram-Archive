@@ -496,7 +496,7 @@ CREATE INDEX ix_reaction_history_event_at ON reaction_history (
     substr(replace(observed_at,'T',' '),1,19) || '.' || substr(substr(observed_at,21) || '000000',1,6),
     id) WHERE count<previous_count;
 
-CREATE INDEX ix_messages_event_at ON messages (
+CREATE INDEX ix_messages_deleted_event_at ON messages (
     substr(replace(deleted_at,'T',' '),1,19) || '.' || substr(substr(deleted_at,21) || '000000',1,6),
     account_id, chat_id, id) WHERE is_deleted=1 AND deleted_at IS NOT NULL;
 
