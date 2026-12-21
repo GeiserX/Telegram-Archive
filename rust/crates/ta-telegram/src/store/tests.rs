@@ -248,3 +248,18 @@ async fn a_closed_store_folder_can_be_moved_and_deleted() {
     store.close().await.unwrap();
     fs::remove_dir_all(&moved).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loose_store_modes_name_the_path_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    open(&dir, true).await.unwrap().close().await.unwrap();
+    for (path, mode, private) in [(dir.clone(), 0o755, 0o700), (dir.join(DATABASE), 0o644, 0o600)] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let error = open(&dir, false).await.err().unwrap().to_string();
+        assert!(error.contains(&path.display().to_string()) && error.contains(&format!("{mode:04o}")), "{error}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(private)).unwrap();
+    }
+}

@@ -1463,3 +1463,18 @@ async fn schedule_names_the_refused_session_and_wal() {
     assert!(err.contains("session/telegram_backup.session") && err.contains("-wal")
         && !err.contains("ConnectFailed"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn loose_store_modes_give_mount_and_chmod_advice() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.migrate();
+    drop(hold_default_store(f.0.path()));
+    let dir = f.0.path().join("session/telegram_backup");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, err) = invoke(&mut session_command(&f, "backup"), 1);
+    for detail in ["session/telegram_backup", "0755", "chmod 700", "chmod 600", "dmask=0077,fmask=0177", "dir_mode=0700,file_mode=0600"] {
+        assert!(err.contains(detail), "{err}");
+    }
+}
