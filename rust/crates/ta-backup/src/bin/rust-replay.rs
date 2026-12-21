@@ -700,6 +700,26 @@ mod tests {
 mod replay_record_tests {
     use super::*;
     #[tokio::test]
+    async fn replay_statistics_use_the_step_clock() {
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../../parity/backup/fixtures/shared_document.json"
+        ))
+        .unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        replay(&db, root.path(), fixture, 0).await.unwrap();
+        let Database::Sqlite(pool) = db else {
+            unreachable!()
+        };
+        let stamp: String =
+            sqlx::query_scalar("SELECT value FROM metadata WHERE key='stats_calculated_at'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stamp, "2025-08-01T09:01:00");
+    }
+
+    #[tokio::test]
     async fn private_owner_and_reused_document_keep_their_record_flags() {
         let mut fixture: Fixture = serde_json::from_str(include_str!(
             "../../../../parity/backup/fixtures/shared_document.json"
