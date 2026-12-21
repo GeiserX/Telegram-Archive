@@ -755,7 +755,7 @@ async fn parse(db: &mut SqliteConnection) -> Result<Telethon> {
         port,
         auth_key,
         state,
-        peers: entities(db).await?,
+        peers: entities(db).await,
     })
 }
 
@@ -841,7 +841,16 @@ fn entity(marked: i64, hash: i64) -> Option<PeerInfo> {
     }
 }
 
-async fn entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
+// A broken optional cache must never send a valid live login down
+// the damaged-file path, which can select an older backup instead.
+async fn entities(db: &mut SqliteConnection) -> Vec<PeerInfo> {
+    read_entities(db).await.unwrap_or_else(|_| {
+        ta_say::err!("WARNING: Could not read Telethon entities. Continuing without cached peers.");
+        Vec::new()
+    })
+}
+
+async fn read_entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
     if !table(db, "entities").await? {
         return Ok(Vec::new());
     }

@@ -269,7 +269,6 @@ async fn long_legacy_channel_marks_keep_the_modern_hash_when_both_exist() {
     .unwrap();
     let peers: HashMap<_, _> = entities(&mut db)
         .await
-        .unwrap()
         .into_iter()
         .map(|p| (p.id(), p.auth().unwrap().hash()))
         .collect();
@@ -3518,18 +3517,35 @@ async fn unreadable_optional_entities_keep_the_live_login() {
         fs81_session(&live, &key).await;
         fs81_session(&older, &random_key()).await;
         let mut db = connect(&live).await;
-        sqlx::query("ALTER TABLE entities DROP COLUMN hash").execute(&mut db).await.unwrap();
+        sqlx::query("ALTER TABLE entities DROP COLUMN hash")
+            .execute(&mut db)
+            .await
+            .unwrap();
         db.close().await.unwrap();
         let imported = import_if_missing(&dir).await.unwrap().unwrap();
-        assert!(imported.auth_key_id == key_id(&key), "unreadable peers replaced the live login");
+        assert!(
+            imported.auth_key_id == key_id(&key),
+            "unreadable peers replaced the live login"
+        );
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "telethon::tests::unreadable_optional_entities_keep_the_live_login", "--nocapture"])
-        .env(CHILD, "1").output().unwrap();
+        .args([
+            "--exact",
+            "telethon::tests::unreadable_optional_entities_keep_the_live_login",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
-    assert_eq!(err.matches("WARNING: Could not read Telethon entities").count(), 1, "{err}");
+    assert_eq!(
+        err.matches("WARNING: Could not read Telethon entities")
+            .count(),
+        1,
+        "{err}"
+    );
 }
 
 #[cfg(unix)]
