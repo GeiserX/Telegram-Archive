@@ -1674,3 +1674,54 @@ async fn native_stats_logs_database_location_unless_log_level_error() {
         "LOG_LEVEL=ERROR should suppress Database location line: {quiet_err}"
     );
 }
+
+/// F6 (#960): when PYTHON_DOTENV_DISABLED is truthy (9.x parity), the venv
+/// .env fallback is skipped.
+#[test]
+fn python_dotenv_disabled_skips_venv_dotenv() {
+    let f = Fixture::new();
+    let project = f.0.path().join("project");
+    let bin_dir = if cfg!(windows) {
+        project.join(".venv").join("Scripts")
+    } else {
+        project.join(".venv").join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_src = Path::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    let exe_dst = bin_dir.join(exe_src.file_name().unwrap());
+    std::fs::copy(exe_src, &exe_dst).unwrap();
+    std::fs::write(project.join(".env"), "BATCH_SIZE=42\n").unwrap();
+    let workdir = f.0.path().join("elsewhere");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut cmd = std::process::Command::new(&exe_dst);
+    cmd.current_dir(&workdir).env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("TZ", "UTC")
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("TELEGRAM_API_ID", "12345")
+        .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+        .env("TELEGRAM_PHONE", "+15550100")
+        .args(["config", "show", "--json"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE");
+    assert!(
+        batch.is_none(),
+        "PYTHON_DOTENV_DISABLED=1 should skip venv .env, got {batch:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("beside the venv"),
+        "PYTHON_DOTENV_DISABLED=1 should not emit venv notice: {stderr}"
+    );
+}
