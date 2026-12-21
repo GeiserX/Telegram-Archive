@@ -100,6 +100,33 @@ async fn global_wire_format_prefixes_folding_and_stable_paging() {
     }
 }
 
+// #996: each hit names the account its chat belongs to, so a viewer of
+// several accounts can tell two chats with the same title apart.
+#[tokio::test]
+async fn every_hit_names_the_account_of_its_chat() {
+    let db = archive().await;
+    for (scope, expected) in [
+        (all(), &[1, 2][..]),
+        (ChatScope::from_columns([], Some("[2]"), None, false), &[2][..]),
+    ] {
+        let page = request(&viewer(&db, scope, false), "/api/search/messages?q=red", 200).await;
+        let mut seen = Vec::new();
+        for hit in page["results"].as_array().unwrap() {
+            let chat = &hit["chat"];
+            let want = match chat["ref"].as_str().unwrap() {
+                "first" | "one" => 1,
+                "second" | "two" => 2,
+                other => panic!("unexpected chat {other}"),
+            };
+            assert_eq!(chat["account_id"], json!(want), "{chat}");
+            seen.push(want);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, expected);
+    }
+}
+
 #[tokio::test]
 async fn intersect_grants_before_folding_and_mask_senders() {
     let db = archive().await;
