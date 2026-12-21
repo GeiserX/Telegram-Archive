@@ -588,3 +588,30 @@ fn export_day_bounds_cover_basic_dates_and_the_final_microsecond() {
         "9999-12-31T23:59:59.999999"
     );
 }
+
+#[test]
+fn per_account_chats_and_downloaded_media_are_labeled() {
+    let mut db = Fixture {
+        chats: [1, 2].map(|id| json!({"id":123456789,"account_id":id,"type":"group","title":"Shared"})).into(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    list_chats(&db.chats, &mut out).unwrap();
+    let table = String::from_utf8(out).unwrap();
+    assert!(table.contains("Account"));
+    let rows: Vec<_> = table.lines().filter(|line| line.contains("123456789"))
+        .map(|line| line.split_whitespace().take(2).collect::<Vec<_>>()).collect();
+    assert_eq!(rows, [["1", "123456789"], ["2", "123456789"]]);
+    assert!(table.contains("2 account-chat pairs"));
+
+    let mut out = Vec::new();
+    write_backup(&mut db, &BackupFilters::default(), &mut out).unwrap();
+    let data: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(data["statistics"]["total_chats"], data["chats"].as_array().unwrap().len());
+
+    let mut out = Vec::new();
+    show_statistics(Statistics::default(), &mut out).unwrap();
+    let stats = String::from_utf8(out).unwrap();
+    assert!(stats.contains("Chats (per account)"));
+    assert!(stats.contains("Downloaded media"));
+}
