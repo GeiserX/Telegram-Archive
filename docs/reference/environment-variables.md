@@ -224,4 +224,4 @@ These names are accepted and reported at startup, then ignored. Delete them.
 | `HASH_ALGORITHM` | — | — |  | <span id="hash_algorithm"></span>Never implemented. |
 | `LISTEN_ALBUMS` | — | — |  | <span id="listen_albums"></span>Removed in 9.x. Albums are always grouped. |
 | `MASS_OPERATION_BUFFER_DELAY` | — | — |  | <span id="mass_operation_buffer_delay"></span>Parsed by 9.x and never used. |
-| `PYTHON_DOTENV_DISABLED` | — | — |  | <span id="python_dotenv_disabled"></span>Python only. v10 reads ./.env only for native installs. |
+| `PYTHON_DOTENV_DISABLED` | — | — |  | <span id="python_dotenv_disabled"></span>Skips the venv .env fallback on native installs. v10 still reads ./.env. |

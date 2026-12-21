@@ -32,7 +32,7 @@ On Windows use `.venv\Scripts\Activate.ps1` in PowerShell. The version must be `
 
 ## Configuration
 
-The native program reads environment variables and a local `.env`. Select a different file with `--env-file PATH` before the command. Existing shell values win. Keep a private backup file containing [Telegram settings](telegram-login.md#credentials) and a separate viewer file containing viewer settings. Put the shared database and archive settings in both files. See the [environment reference](../reference/environment-variables.md).
+The native program reads environment variables and a local `.env` (or, when absent and `PYTHON_DOTENV_DISABLED` is not set, a `.env` beside the virtual environment). Select a different file with `--env-file PATH` before the command. Existing shell values win. Keep a private backup file containing [Telegram settings](telegram-login.md#credentials) and a separate viewer file containing viewer settings. Put the shared database and archive settings in both files. See the [environment reference](../reference/environment-variables.md).
 
 ## Data directory
 

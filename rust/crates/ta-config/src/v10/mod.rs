@@ -382,7 +382,14 @@ impl Loaded {
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_owned));
             let dirs = std::env::current_dir().into_iter().chain(exe_dir.clone());
-            if !Path::new(".env").exists()
+            let dotenv_disabled = env.0.get("PYTHON_DOTENV_DISABLED").is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+            if !dotenv_disabled
+                && !Path::new(".env").exists()
                 && let Some(venv_env) = venv_dotenv(exe_dir, Path::new(".env"))
             {
                 // Match 9.15.1 (telegram_archive/config.py:25): an in-place pip install

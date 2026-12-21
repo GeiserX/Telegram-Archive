@@ -653,7 +653,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "PYTHON_DOTENV_DISABLED",
         None,
-        "Python only. v10 reads ./.env only for native installs.",
+        "Skips the venv .env fallback on native installs. v10 still reads ./.env.",
     )
     .unused(),
     row(
