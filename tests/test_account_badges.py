@@ -807,3 +807,54 @@ console.log(JSON.stringify({ single, multi: render() }));
         [["Account B", "var(--tg-tag-3)"]],
         [],
     ]
+
+
+def test_a_chat_row_held_by_three_accounts_keeps_one_readable_badge() -> None:
+    """#999: on a 360px phone, three badges in 40% of the line cut to two letters.
+
+    The row's chips span is rendered from the shipped markup with the real Vue
+    compiler. A chat that several accounts hold shows its first account's badge
+    whole and a "+N" count; the other names stay in the tooltip and for screen
+    readers. The chat header and the info panel still list every account.
+    """
+    from test_frontend_audit_fixes import INDEX_HTML
+    from test_linked_message_frontend import _VUE_RUNTIME
+    from test_sidebar_status_frontend import _run_node_output
+
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    chips = _element_at(
+        html, html.index('<span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips"'), "span"
+    )
+    script = (
+        _VUE_RUNTIME
+        + """
+const t = (key, params = {}) => key.replace(/\\{(\\w+)\\}/g, (_, name) => String(params[name]));
+const accountLabels = { value: { 1: 'Work', 2: 'Family', 3: 'Phone' } };
+const accountLabel = (id) => accountLabels.value[id] || t('account {id}', { id });
+const accountTagStyle = (id) => ({ '--tag': 'var(--tg-tag-' + id + ')' });
+"""
+        + html[
+            html.index("const chatAccountLabels = (chat) =>") : html.index(
+                "\n                // ", html.index("const chatAccountLabels")
+            )
+        ]
+        + """
+const render = (accounts) => {
+    const root = mount(CHIPS, () => ({ chat: { accounts }, t, multiAccount: true, chatAccountLabels, accountLabel, accountTagStyle }));
+    const spans = walk(root).filter((n) => n.tag === 'span' && n !== root.children[0]);
+    const text = (n) => (n.text || n.children.map((c) => c.text || '').join('')).trim();
+    return {
+        shown: spans.filter((n) => !String(n.props.class || '').includes('sr-only')).map(text),
+        spoken: spans.filter((n) => String(n.props.class || '').includes('sr-only')).map(text),
+        title: root.children[0].props.title || null,
+    };
+};
+console.log(JSON.stringify([render([1, 2, 3]), render([1, 2]), render([2])]));
+"""
+    ).replace("CHIPS", json.dumps(chips))
+    three, two, one = json.loads(_run_node_output(script))
+    assert three["shown"] == ["Work", "+2"], "a chat held by three accounts cuts every badge to a stub"
+    assert three["spoken"] == ["Family, Phone"]
+    assert three["title"] == "Work, Family, Phone"
+    assert two["shown"] == ["Work", "+1"]
+    assert one == {"shown": ["Family"], "spoken": [], "title": "Family"}
