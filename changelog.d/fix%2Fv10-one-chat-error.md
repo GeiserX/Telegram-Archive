@@ -4,3 +4,4 @@
 - An old message version that cannot be stored no longer stops the backup of its chat, the edit in the listener or an import. As in 9.x, the log has one warning, and the message is saved.
 - A failed side step no longer ends the backup. As in 9.x, the log names the error and the next step runs. This covers forum topics, pinned messages, chat folders, a supergroup newly followed through `FOLLOW_CHAT_MIGRATIONS`, the clean-ups of `YOUTUBE_VIDEOS_DELETE_EXISTING` and `SKIP_MEDIA_DELETE_EXISTING`, and the reload of the tracked chats.
 - The backup removes the second row of a voice note that an old release stored twice, once as audio, as in 9.x. The file and its voice row stay.
+- An import skips a chat entry that has no id, with one warning, and imports the other chats, as in 9.x. An export of one chat without an id still asks for `--chat-id`.
