@@ -35,4 +35,5 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+ta-files = { path = "../ta-files", features = ["test-hooks"] }
 tokio = { version = "1", features = ["macros", "test-util"] }

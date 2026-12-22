@@ -153,11 +153,16 @@ pub(crate) fn sync_parents(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A new archive file, still under a temporary name in `dir`.
+pub fn staged_in(dir: &Path) -> io::Result<NamedTempFile> {
+    ta_files::builder().suffix(".part").tempfile_in(dir)
+}
+
 /// Stage beside the destination, sync and publish without replacing anything.
 pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let dir = parent(dest)?;
     ensure_dir(dir)?;
-    let mut tmp = Builder::new().suffix(".part").tempfile_in(dir)?;
+    let mut tmp = staged_in(dir)?;
     write(tmp.as_file_mut())?;
     publish_new(tmp, dest)
 }
@@ -236,7 +241,7 @@ pub fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<(
     let staged = match tmp {
         Ok(link) => link.into_temp_path(),
         Err(_) => {
-            let mut file = Builder::new().suffix(".part").tempfile_in(dir)?;
+            let mut file = staged_in(dir)?;
             io::copy(&mut File::open(real)?, &mut file)?;
             file.as_file().sync_all()?;
             file.into_temp_path()
@@ -706,6 +711,24 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, Replaced::Changed));
         assert_eq!(fs::read(&dest).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_copy_gets_the_mode_of_any_new_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::write(&from, b"data").unwrap();
+        copy_new(&from, &to).unwrap();
+        ta_files::testing::assert_plain_mode(&to);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_follow_the_umask() {
+        ta_files::testing::under_umasks(&[
+            "atomic::tests::a_new_copy_gets_the_mode_of_any_new_file",
+        ]);
     }
 
     #[test]

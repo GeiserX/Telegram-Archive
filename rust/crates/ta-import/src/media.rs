@@ -361,7 +361,13 @@ impl Pending {
             (self.row.file_name, self.row.file_path) = self.recovered(key);
         }
         let created = match copy_media(&mut input, root, &dir, &self.row) {
-            Ok(created) => created,
+            Ok(created) => {
+                // Only now: a staged file with an old date looks abandoned.
+                if let (Some(file), Ok(date)) = (&created, metadata.modified()) {
+                    let _ = file.set_modified(date);
+                }
+                created
+            }
             Err(e) => return Ok(Outcome::Retry(e.kind().to_string())),
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
@@ -495,7 +501,7 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let mut tmp = tempfile::Builder::new()
+    let mut tmp = ta_files::builder()
         .prefix(STAGING_PREFIX)
         .rand_bytes(RANDOM_BYTES)
         .suffix(".part")
@@ -524,12 +530,8 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
             // lock ends here too: a collector leaves a file of today alone.
             let staged = tmp.into_temp_path();
             #[cfg(unix)]
-            let moved = ta_files::rename_new_at(
-                rustix::fs::CWD,
-                &staged,
-                &folder,
-                row.file_name.as_ref(),
-            );
+            let moved =
+                ta_files::rename_new_at(rustix::fs::CWD, &staged, &folder, row.file_name.as_ref());
             #[cfg(not(unix))]
             let moved = ta_files::rename_new(&staged, &to);
             return match moved {
@@ -539,7 +541,12 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
                 }
                 moved => {
                     moved?;
-                    open_export(root, &row.file_path).map(Some)
+                    #[cfg(unix)]
+                    let created = open_export(root, &row.file_path);
+                    // Windows sets a date only through a writable handle.
+                    #[cfg(not(unix))]
+                    let created = File::options().read(true).write(true).open(&to);
+                    created.map(Some)
                 }
             };
         }

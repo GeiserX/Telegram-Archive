@@ -30,6 +30,20 @@ pub fn refused(e: &io::Error) -> bool {
     known || e.kind() == io::ErrorKind::Unsupported
 }
 
+/// A staged file for the archive. It gets the mode of any new file, 0666 less
+/// the umask, because the viewer can run as another user. tempfile alone
+/// makes it 0600.
+pub fn builder() -> tempfile::Builder<'static, 'static> {
+    #[allow(unused_mut)]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder
+}
+
 /// Move the complete file `staged` to the vacant name `to` on the same disk.
 /// An existing `to` is AlreadyExists. On an error `staged` is deleted, unless
 /// its cleanup is disabled. Close the file first: Windows and some network
@@ -99,14 +113,42 @@ pub fn rename_new_at(
     })
 }
 
-fn if_vacant<T>(
-    found: io::Result<T>,
-    rename: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+fn if_vacant<T>(found: io::Result<T>, rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     match found {
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => rename(),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+pub mod testing {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+    /// The file has the mode that a plain create gives in its folder.
+    pub fn assert_plain_mode(path: &Path) {
+        let probe = path.with_file_name("mode-probe");
+        fs::File::create_new(&probe).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(path), mode(&probe), "{}", path.display());
+        fs::remove_file(probe).unwrap();
+    }
+
+    /// Run these tests of the calling test program again, each time in a
+    /// process with another umask.
+    pub fn under_umasks(tests: &[&str]) {
+        for umask in ["022", "077"] {
+            let run = Command::new("sh")
+                .args(["-c", r#"umask "$0" && exec "$@""#, umask])
+                .arg(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .args(tests)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&run.stdout);
+            let ran = text.contains(&format!("{} passed", tests.len()));
+            assert!(run.status.success() && ran, "umask {umask}: {text}");
+        }
     }
 }
 
@@ -208,6 +250,22 @@ mod tests {
         assert_eq!(error.kind(), denied);
         assert_eq!(names(&locked), [""; 0]);
         assert_eq!(names(root.path()), ["from", "locked"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_the_mode_of_any_new_file() {
+        let root = tempfile::tempdir().unwrap();
+        let to = root.path().join("file");
+        let file = builder().tempfile_in(root.path()).unwrap();
+        publish(file.into_temp_path(), &to).unwrap();
+        testing::assert_plain_mode(&to);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_follow_the_umask() {
+        testing::under_umasks(&["tests::a_new_file_gets_the_mode_of_any_new_file"]);
     }
 
     #[test]

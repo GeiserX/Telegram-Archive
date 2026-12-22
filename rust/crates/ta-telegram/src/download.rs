@@ -177,7 +177,7 @@ impl Backup<'_> {
             Err(e) => return Err(e.into()),
         }
         let parent = destination.parent().ok_or(Error::Invalid("destination"))?;
-        let (file, temp) = tempfile::Builder::new()
+        let (file, temp) = ta_files::builder()
             .suffix(".part")
             .tempfile_in(parent)?
             .into_parts();

@@ -20,3 +20,6 @@ thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+ta-files = { path = "../ta-files", features = ["test-hooks"] }
