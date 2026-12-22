@@ -111,7 +111,14 @@ case "${1:-}" in
             set -- migrate
         elif [ $# -eq 2 ] && [ "$2" = current ]; then
             echo "Use archive-tg migrate --status instead of alembic current." >&2
-            set -- migrate --status
+            # Alembic prints no revision when the archive has no stamp.
+            revision=$("$archive" migrate --status)
+            if [ "$revision" = unstamped ]; then
+                printf '%s\n' "$revision" >&2
+            else
+                printf '%s\n' "$revision"
+            fi
+            exit 0
         else
             refuse "Unsupported Alembic command. Use archive-tg migrate to upgrade the database schema."
         fi ;;

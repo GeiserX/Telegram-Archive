@@ -129,7 +129,7 @@ It prints log lines only. It runs until stopped. A configuration error or a fata
 archive-tg [--data-dir PATH] migrate [--status]
 ```
 
-`migrate --status` prints the current database revision without applying migrations. It writes only the revision to stdout. Pending change-feed indexes appear on stderr and do not change the exit code. The same applies to the container’s `alembic current` alias. Without `--status`, the command creates or upgrades the schema. Stop other writers and the viewer before applying changes. See [SQLite and PostgreSQL](../configuration/database.md#migrations).
+`migrate --status` prints the current database revision without applying migrations. It writes only the revision to stdout. Pending change-feed indexes appear on stderr and do not change the exit code. On an unstamped archive, `migrate --status` prints `unstamped` on stdout. The container’s `alembic current` alias leaves stdout empty in that case and writes `unstamped` to stderr. Both exit successfully. Without `--status`, the command creates or upgrades the schema. Stop other writers and the viewer before applying changes. See [SQLite and PostgreSQL](../configuration/database.md#migrations).
 
 ## export { #export }
 
