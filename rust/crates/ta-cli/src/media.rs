@@ -240,6 +240,39 @@ async fn cleanup_youtube(db: &Database, cfg: &ta_config::Config, user: i64) {
     }
 }
 
+/// As 9.x (db/adapter.py:5638): an old release stored some voice notes a second
+/// time as audio. Only rows go, and only when the downloaded voice row of the
+/// same message names the same file, so the file stays in use.
+async fn remove_voice_twins(db: &Database, user: i64) {
+    let done = async {
+        let Some(account) = owner(db, user).await? else {
+            return Ok(0);
+        };
+        execute!(
+            db,
+            "DELETE FROM media WHERE account_id=$1 AND type='audio' AND downloaded=1
+             AND EXISTS (SELECT 1 FROM media twin WHERE twin.account_id=media.account_id
+                 AND twin.chat_id=media.chat_id AND twin.message_id=media.message_id
+                 AND twin.type='voice' AND twin.downloaded=1 AND twin.file_path=media.file_path)",
+            account
+        )
+    };
+    match done.await {
+        Ok(0) => {}
+        Ok(removed) => ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Removed {removed} duplicate audio row(s) shadowing voice notes"
+        ),
+        Err(e) => ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Could not remove duplicate voice-note rows: {}",
+            ta_media_db::Error::from(e)
+        ),
+    }
+}
+
 // Both one-shot and scheduled backups enter here with the same borrowed
 // account as capture. Never use a configuration index as an archive ID.
 // After a success the caller still drains the transcriptions and then ends
@@ -254,6 +287,7 @@ pub async fn sweep(
     if media.youtube_videos_delete_existing && !media.download_youtube_videos {
         cleanup_youtube(&db, cfg, client.me().id()).await;
     }
+    remove_voice_twins(&db, client.me().id()).await;
     let input = scope.account;
     let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
     match follow_up(&db, client, cfg, input, &mut report).await {

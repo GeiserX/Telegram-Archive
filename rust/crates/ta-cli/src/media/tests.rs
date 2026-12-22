@@ -721,3 +721,53 @@ async fn a_failed_cleanup_costs_only_itself() {
     .unwrap();
     assert_eq!(left, [(1, 7), (2, 7)]);
 }
+
+/// The rows that 9.16.0 leaves from the same start (twins.json), run twice.
+async fn voice_twins_as_9x(db: &Database) {
+    let seed = include_str!("twins.sql");
+    match db {
+        Database::Sqlite(pool) => sqlx::raw_sql(seed).execute(pool).await.map(drop),
+        Database::Postgres(pool) => sqlx::raw_sql(seed).execute(pool).await.map(drop),
+    }
+    .unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!("twins.json")).unwrap();
+    for _ in 0..2 {
+        // Telegram user 21 is account 1. User 99 has no account.
+        remove_voice_twins(db, 99).await;
+        remove_voice_twins(db, 21).await;
+        type Row = (i32, i64, i64, String, String, Option<String>, i32);
+        let media: Vec<Row> = rows!(
+            db,
+            fetch_all,
+            "SELECT account_id,chat_id,message_id,id,type,file_path,downloaded
+             FROM media ORDER BY account_id,id"
+        )
+        .unwrap();
+        assert_eq!(serde_json::json!(media), expected["media"]);
+        let transcripts: Vec<(i32, String, String)> = rows!(
+            db,
+            fetch_all,
+            "SELECT account_id,media_id,status FROM media_transcripts ORDER BY id"
+        )
+        .unwrap();
+        assert_eq!(serde_json::json!(transcripts), expected["transcripts"]);
+    }
+    // A failure is only logged.
+    db.close().await;
+    remove_voice_twins(db, 21).await;
+}
+
+#[tokio::test]
+async fn duplicate_voice_rows_go_as_in_9x() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    voice_twins_as_9x(&db).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn duplicate_voice_rows_go_as_in_9x_on_postgres() {
+    let (_cluster, db) = crate::gaps::tests::people::postgres().await;
+    voice_twins_as_9x(&db).await;
+}
