@@ -147,19 +147,19 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String
     if skips > 0 && config.base.media.download_media {
         let noun = if skips == 1 { "entry" } else { "entries" };
         eprintln!(
-            "WARNING: {skips} {noun} in SKIP_MEDIA_CHAT_IDS did not match an archived chat, but another configured chat has the same number. Its media is still downloaded. To skip it, write its full ID as shown in the archive."
+            "WARNING: {skips} {noun} in SKIP_MEDIA_CHAT_IDS could not be corrected because another entry uses the same number. Media for the matching archived chat may still be downloaded. To skip it, write its full ID as shown in the archive."
         );
     }
     if excludes > 0 && !config.whitelist_mode() {
         let noun = if excludes == 1 { "entry" } else { "entries" };
         eprintln!(
-            "WARNING: {excludes} {noun} in the exclude lists did not match an archived chat, but another configured chat has the same number. It is still eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
+            "WARNING: {excludes} {noun} in the exclude lists could not be corrected because another entry uses the same number. The matching archived chat may still be eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
         );
     }
     if priorities > 0 {
         let noun = if priorities == 1 { "entry" } else { "entries" };
         eprintln!(
-            "WARNING: {priorities} {noun} in PRIORITY_CHAT_IDS did not match an archived chat, but another configured chat has the same number. To give that chat priority, write its full ID as shown in the archive."
+            "WARNING: {priorities} {noun} in PRIORITY_CHAT_IDS could not be corrected because another entry uses the same number. To give the matching archived chat priority, write its full ID as shown in the archive."
         );
     }
     if corrected > 0 {

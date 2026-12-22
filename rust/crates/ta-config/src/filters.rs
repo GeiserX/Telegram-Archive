@@ -254,23 +254,27 @@ impl AccountFilters {
         all.extend(&exclusions);
         all.extend(&self.priority_chat_ids);
         all.extend(&self.skip_media_chat_ids);
-        let count = |set: &Ids, reserved: &Ids, covered: &Ids| {
+        let count = |set: &Ids, reserved: &Ids| {
             set.iter()
                 .filter(|&&id| {
+                    // The spelling that blocks correction need not be the
+                    // one actually archived. All three forms can differ.
                     !existing.contains(&id)
-                        && forms(id).any(|other| {
-                            existing.contains(&other)
-                                && reserved.contains(&other)
-                                && !covered.contains(&other)
-                                && !excluded.contains(&other)
+                        && reserved_form(id, set, reserved)
+                        && unique_match(id, existing).is_some_and(|found| {
+                            !set.contains(&found) && !excluded.contains(&found)
                         })
                 })
                 .count()
         };
+        let excludes = [&self.global, &self.private, &self.groups, &self.channels]
+            .into_iter()
+            .map(|scope| count(&scope.exclude_ids, &requested))
+            .sum();
         (
-            count(&self.skip_media_chat_ids, &all, &self.skip_media_chat_ids),
-            count(&exclusions, &requested, &self.global.exclude_ids),
-            count(&self.priority_chat_ids, &all, &self.priority_chat_ids),
+            count(&self.skip_media_chat_ids, &all),
+            excludes,
+            count(&self.priority_chat_ids, &all),
         )
     }
 
@@ -324,6 +328,16 @@ fn forms(id: i64) -> impl Iterator<Item = i64> {
         .filter(move |_| bare > 0)
 }
 
+fn reserved_form(id: i64, set: &Ids, configured: &Ids) -> bool {
+    forms(id).any(|other| other != id && (set.contains(&other) || configured.contains(&other)))
+}
+
+fn unique_match(id: i64, existing: &Ids) -> Option<i64> {
+    let mut matches = forms(id).filter(|other| existing.contains(other));
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
 fn normalize_list(
     set: &mut Ids,
     existing: &Ids,
@@ -338,18 +352,15 @@ fn normalize_list(
             if existing.contains(&id) {
                 return id;
             }
-            let mut others = forms(id)
-                .filter(|&x| x != id && (set.contains(&x) || configured.contains(&x)))
-                .peekable();
-            if others.peek().is_some() {
+            if reserved_form(id, set, configured) {
+                // A blocked entry with an archived match has its own warning.
                 // Whitelist discovery still looks for each exact peer.
-                if whitelist || !others.any(|x| existing.contains(&x)) {
+                if whitelist || !forms(id).any(|other| existing.contains(&other)) {
                     counts.1 += 1;
                 }
                 return id;
             }
-            let mut matches = forms(id).filter(|x| existing.contains(x));
-            if let (Some(found), None) = (matches.next(), matches.next()) {
+            if let Some(found) = unique_match(id, existing) {
                 counts.0 += 1;
                 return found;
             }
