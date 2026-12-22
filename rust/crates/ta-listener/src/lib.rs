@@ -18,7 +18,7 @@ use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use ta_backup::{Archive, Client, Update, User};
-use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids, LogLevel};
+use ta_config::{AccountScopedConfig, CaptureDecision, ChatKind, DeletionMode, Ids, LogLevel};
 use ta_db::Database;
 use ta_notify::{event_webhook::Event as Hook, realtime::NotificationType};
 use ta_telegram::{Event, PeerId, UpdateAndPeers, classify, tl::enums as tl};
@@ -101,6 +101,7 @@ pub struct Listener<'a> {
     db: Database,
     owner: i64,
     tracked: Ids,
+    excluded: Ids,
     followed: Ids,
     polls: IndexMap<i64, PollTargets>,
     stats: Stats,
@@ -154,6 +155,7 @@ impl<'a> Listener<'a> {
             db,
             owner,
             tracked: Ids::new(),
+            excluded: Ids::new(),
             followed: Ids::new(),
             polls: IndexMap::new(),
             stats: Stats::default(),
@@ -189,6 +191,11 @@ impl<'a> Listener<'a> {
         let filters = &self.config.filters;
         if filters.whitelist_mode() {
             return filters.chat_ids.contains(&chat) || self.followed.contains(&chat);
+        }
+        // Updates such as deletions have no type. Never let an excluded
+        // stored peer fall through to the explicit-include fallback.
+        if self.excluded.contains(&chat) {
+            return false;
         }
         if self.tracked.contains(&chat) {
             return true;
@@ -350,9 +357,15 @@ impl<'a> Listener<'a> {
         let cfg = &self.config.base.listener;
         let chat = msg.chat();
         let service = matches!(msg, Message::Service(_));
+        let kind = peers.kind(chat);
         if (service && !cfg.listen_chat_actions)
             || (edit && !cfg.listen_edits)
-            || !self.allows(chat, if service { None } else { peers.kind(chat) })
+            || !self.allows(chat, if service { None } else { kind })
+            // A service action needs an explicit include for first contact,
+            // but a known type can still rule the chat out.
+            || kind.is_some_and(|kind| {
+                self.config.filters.capture_decision(chat, kind) == CaptureDecision::Excluded
+            })
         {
             return Ok(());
         }
@@ -718,6 +731,10 @@ impl<'a> Listener<'a> {
         let mut writer = self.archive.listener();
         let mut snapshots = IndexMap::new();
         for (&(chat, id), snapshot) in pending {
+            // A journaled reaction may predate a restart or scope reload.
+            if self.excluded.contains(&chat) {
+                continue;
+            }
             writer
                 .dispatch(
                     client,

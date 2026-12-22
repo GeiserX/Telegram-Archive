@@ -86,9 +86,6 @@ pub async fn migrate_report_with_progress(
                     .fetch_one(&mut *conn)
                     .await?;
             let exclusive = candidate && !file.is_empty();
-            if exclusive {
-                close_idle_readers(pool).await?;
-            }
             if !file.is_empty() {
                 // Never return an exclusive WAL connection, or one without
                 // foreign key enforcement, to the pool. That includes
@@ -159,17 +156,26 @@ pub async fn migrate_report_with_progress(
     Ok(Migrated { skipped_indexes })
 }
 
-async fn close_idle_readers(pool: &sqlx::SqlitePool) -> Result<()> {
-    // Other idle handles from earlier reads can also hold WAL locks.
-    // Drain only this pool's idle connections. Never wait for active
-    // users or change the busy-database refusal for other readers.
-    for _ in 0..pool.num_idle() {
-        let Some(idle) = pool.try_acquire() else {
-            break;
-        };
-        idle.close().await?;
-    }
-    Ok(())
+async fn drain_wal_readers(pool: &sqlx::SqlitePool) -> Result<()> {
+    use tokio::time::{Duration, sleep, timeout};
+
+    // We hold one connection. SQLx returns dropped readers in background
+    // tasks, so they still count toward size before try_acquire can see them.
+    let drain = async {
+        while pool.size() > 1 {
+            if let Some(reader) = pool.try_acquire() {
+                reader.close().await?;
+            } else {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        Ok(())
+    };
+    // One budget for the whole pool. A checked-out handle need not hold a
+    // lock, so let BEGIN EXCLUSIVE decide even if the budget expires.
+    timeout(Duration::from_millis(250), drain)
+        .await
+        .unwrap_or(Ok(()))
 }
 
 type Pooled = sqlx::pool::PoolConnection<sqlx::Sqlite>;
@@ -246,25 +252,13 @@ async fn upgrade_sqlite(
         sqlx::raw_sql("PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE")
             .execute(&mut *conn)
             .await?;
-        // A direct pool query can finish returning its reader after the
-        // initial drain. Retry SQLITE_BUSY once, before any migration SQL,
-        // only if another handle has actually become idle in this pool.
-        let mut retried = false;
-        loop {
-            match conn.begin_with("BEGIN EXCLUSIVE").await {
-                Ok(tx) => break tx,
-                Err(sqlx::Error::Database(err))
-                    if !retried && err.code().as_deref() == Some("5") && pool.num_idle() > 0 =>
-                {
-                    retried = true;
-                    close_idle_readers(pool).await?;
-                }
-                // busy_timeout=0 above: another program holds the file.
-                Err(error) if crate::sqlite_code(&error).is_some_and(|c| c & 0xff == 5) => {
-                    return Err(Error::UpgradeBusy);
-                }
-                Err(error) => return Err(error.into()),
+        drain_wal_readers(pool).await?;
+        match conn.begin_with("BEGIN EXCLUSIVE").await {
+            Ok(tx) => tx,
+            Err(error) if crate::sqlite_code(&error).is_some_and(|c| c & 0xff == 5) => {
+                return Err(Error::UpgradeBusy);
             }
+            Err(error) => return Err(error.into()),
         }
     } else {
         conn.begin_with("BEGIN IMMEDIATE").await?

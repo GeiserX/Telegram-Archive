@@ -478,3 +478,37 @@ async fn hard_delete_removes_the_journaled_reaction_snapshot() {
     result.unwrap();
     assert_eq!(live.feed.acks, 3);
 }
+
+#[tokio::test]
+async fn stored_exclusions_stop_reactions_even_when_journaled_before_restart() {
+    let base = config(&[]);
+    let (mut listener, pool) = setup(&base).await;
+    listener
+        .apply(&mut Offline, &batch(vec![new(msg(7, 2, "original"))]))
+        .await
+        .unwrap();
+    drop(listener);
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('listener:reaction:1:7:2','[123000000,[[\"fixture\",3]]]')").execute(&pool).await.unwrap();
+    let cfg = config(&[("PRIVATE_EXCLUDE_CHAT_IDS", "-7")]);
+    let mut listener = Listener::open(
+        Database::Sqlite(pool.clone()),
+        cfg.for_account(1).unwrap(),
+        100,
+    )
+    .await
+    .unwrap();
+    let mut rx = listener.subscribe();
+    let idle = Notify::new();
+    let mut live = Live::new(&idle, [batch(vec![react(4, false)])]);
+    listener
+        .drive(&mut live, &mut Offline, idle.notified())
+        .await
+        .unwrap();
+    assert_eq!(live.feed.acks, 1);
+    assert_eq!(staged(&pool).await, 0);
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM reaction_history").await,
+        0
+    );
+    assert!(rx.try_recv().is_err());
+}
