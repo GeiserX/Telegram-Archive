@@ -26,7 +26,7 @@ use store::Store;
 use ta_assets::map::{Location, Previews};
 use ta_backup::{
     Archive, Client, Document, Error, Folder, ForumTopic, HistoryMetadata, Message, Result,
-    SharedDialog, SharedKind, User,
+    Running, SharedDialog, SharedKind, User,
 };
 use ta_config::AccountScopedConfig;
 use ta_db::Database;
@@ -78,6 +78,8 @@ pub struct Report {
     pub topics: usize,
     pub unresolved: usize,
     pub inaccessible: usize,
+    /// Set while the backup runs. The caller ends it after its last step.
+    pub running: Option<Running>,
 }
 
 /// Run once per account, serially. The caller owns the authorized account and
@@ -125,9 +127,38 @@ pub async fn sweep(
             );
             Default::default()
         });
-    let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
+    let running = archive.begin(Utc::now().naive_utc()).await?;
+    let listing = dialogs::discover(source, &config, me.id, followed, &store);
+    let (running, catalog) = listed(running, listing).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
-    client.run(&archive).await
+    client.report.running = Some(running);
+    let result = client.run(&archive).await;
+    // Empty after a success, because the report went to the caller.
+    client.report.end().await;
+    result
+}
+
+/// A backup that cannot list its chats is over.
+async fn listed(
+    running: Running,
+    listing: impl Future<Output = std::result::Result<Catalog, CaptureError>>,
+) -> std::result::Result<(Running, Catalog), CaptureError> {
+    match listing.await {
+        Ok(catalog) => Ok((running, catalog)),
+        Err(e) => {
+            running.end().await;
+            Err(e)
+        }
+    }
+}
+
+impl Report {
+    /// Clear the in-progress flag of this backup.
+    pub async fn end(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.end().await;
+        }
+    }
 }
 
 fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String)]) {
@@ -279,6 +310,8 @@ struct TelegramClient<'a, S> {
     failure: Option<CaptureError>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
+    /// Messages that failed in this run. See [failures::Progress::failed].
+    held: HashSet<(i64, i64)>,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -313,6 +346,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             failure: None,
             rich_paused: None,
             descriptions_paused: false,
+            held: HashSet::new(),
             previews: Previews::history(),
         }
     }
@@ -333,8 +367,16 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         }
         let before = self.report.completed.len();
         let (adopted, ready) = self.reconcile_migrations().await?;
-        if ready > 0 {
-            self.capture(archive).await?;
+        if ready > 0
+            && let Err(e) = self.capture(archive).await
+        {
+            // The primary chats are saved. The next run captures these.
+            if let CaptureError::Unauthorized
+            | CaptureError::Archive(Error::Interrupted | Error::Unauthorized) = e
+            {
+                return Err(e);
+            }
+            migrations::not_captured(&e);
         }
         if adopted > 0 {
             ta_say::say!(
@@ -352,7 +394,13 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         // Never let one pass report the previous pass's failure.
         self.failure = None;
         let batch = self.batch;
-        let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
+        let now = Utc::now().naive_utc();
+        let mut running = match self.report.running.take() {
+            Some(running) => running,
+            None => archive.begin(now).await?,
+        };
+        let result = archive.run(&mut running, self, now, batch).await;
+        self.report.running = Some(running);
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
@@ -361,8 +409,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         if let Err(Error::Unauthorized) = result {
             return Err(CaptureError::Unauthorized);
         }
-        result?;
-        Ok(())
+        Ok(result?)
     }
 
     fn dialog(&self, id: i64) -> Result<&Dialog> {
@@ -477,7 +524,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                     h.ready.push_back((mapped, fields, location));
                 }
                 Ok(None) => return Err(Error::Invalid),
-                Err(Error::Invalid) => h.progress.failed(&self.store, h.chat, id).await,
+                Err(Error::Invalid) => {
+                    h.progress
+                        .failed(&self.store, h.chat, id, &mut self.held)
+                        .await
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -634,7 +685,11 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
-        self.report.unfinished.push(chat);
+        // A second try is not another chat.
+        if !self.report.unfinished.contains(&chat) {
+            self.report.unfinished.push(chat);
+            self.report.dialogs += 1;
+        }
         let after = i32::try_from(after).map_err(|_| Error::Invalid)?;
         if after < 0 {
             return Err(Error::Invalid);
@@ -705,7 +760,6 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         {
             self.live_migrations.insert(chat, target);
         }
-        self.report.dialogs += 1;
         Ok(())
     }
 
@@ -854,7 +908,14 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
-        self.finish_maps().await?;
+        // The batch before these is stored, so the chat itself cannot fail.
+        self.finish_maps().await.inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "telegram_backup",
+                "Error backing up chat {chat}: {e}."
+            )
+        })?;
         let h = self.history.take().ok_or(Error::Invalid)?;
         if h.chat != chat {
             return Err(Error::Invalid);

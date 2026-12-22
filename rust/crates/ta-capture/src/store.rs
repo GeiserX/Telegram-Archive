@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Account-scoped discovery, profile enrichment and gap recovery.
 use crate::{dialogs::Dialog, migrations};
+use sqlx::Acquire;
 use ta_backup::Result;
 use ta_config::Ids;
 use ta_db::{Database, SenderProfile, Stamp, fill, update};
@@ -195,7 +196,20 @@ impl Store {
             // the users row, keeps the archived names, and keeps the phone
             // unless the dialog carries one. Other profiles come from senders.
             if private && let Some(now) = deleted {
-                person.save(&mut *tx, chat, Stamp(now)).await?;
+                // It is best effort there and never costs the chat its messages.
+                let mut row = tx.begin().await?;
+                match person.save(&mut *row, chat, Stamp(now)).await {
+                    Ok(_) => row.commit().await?,
+                    Err(e) => {
+                        row.rollback().await?;
+                        let e = ta_backup::Error::from(e);
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Could not record the deleted account of chat {chat} on its user row: {e}"
+                        );
+                    }
+                }
             }
             tx.commit().await?;
         });

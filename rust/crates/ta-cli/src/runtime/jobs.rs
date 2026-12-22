@@ -339,6 +339,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_reload_of_the_tracked_chats_does_not_fail_the_backup() {
+        let f = Fixture::new().await;
+        let jobs = f.scheduler();
+        f.db.close().await;
+        assert!(jobs.reload_tracked_chats(ACCOUNT).await.is_ok());
+        // The first read of a listener still needs its chats.
+        assert!(jobs.scope(ACCOUNT).await.is_err());
+    }
+
+    #[tokio::test]
     async fn disabled_and_idle_drains_never_contact_the_provider() {
         let _guard = SERIAL.lock().await;
         let mut f = Fixture::new().await;

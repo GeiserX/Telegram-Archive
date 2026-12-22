@@ -29,6 +29,8 @@ fn message(id: i64) -> Message {
     }
 }
 
+type Failure = fn() -> Error;
+
 struct Transport {
     messages: Vec<Message>,
     /// Every chat has the same messages.
@@ -59,6 +61,8 @@ struct Transport {
     stall: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Panic at the dialog list.
     explode: bool,
+    /// This step (topics, pins or folders) fails with this error.
+    step: Option<(&'static str, Failure)>,
     /// Telegram's own thumbnail for a video, and how often it was asked for.
     thumb: Option<Vec<u8>>,
     thumb_calls: usize,
@@ -89,8 +93,18 @@ impl Transport {
             formatting: ta_backup::Formatting::default(),
             stall: None,
             explode: false,
+            step: None,
             thumb: None,
             thumb_calls: 0,
+        }
+    }
+}
+
+impl Transport {
+    fn fail(&self, step: &str) -> Result<()> {
+        match self.step {
+            Some((name, error)) if name == step => Err(error()),
+            _ => Ok(()),
         }
     }
 }
@@ -177,16 +191,19 @@ impl Client for Transport {
     }
     async fn topics(&mut self, _: i64) -> Result<Vec<ta_backup::ForumTopic>> {
         self.topic_calls += 1;
+        self.fail("topics")?;
         Err(Error::Client)
     }
     async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
         self.pin_calls += 1;
+        self.fail("pins")?;
         if self.forum {
             return Err(Error::Client);
         }
         Ok(vec![7])
     }
     async fn folders(&mut self) -> Result<Vec<Folder>> {
+        self.fail("folders")?;
         if self.folders_unavailable {
             return Err(Error::Client);
         }
@@ -899,7 +916,9 @@ async fn postgres_capture() {
     assert_eq!(remaining, (0, 0));
     one_chat_fails(&db, &a).await;
     a_long_wait_costs_one_chat(&db, &a).await;
-    a_cut_connection_costs_one_chat(pool, &db, &a).await;
+    the_flag_outlives_the_messages(&db, &a).await;
+    a_version_that_fails_costs_only_itself(&db, &a).await;
+    a_cut_connection_costs_no_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
     db.close().await;
@@ -2298,6 +2317,41 @@ async fn unavailable_folders_keep_membership_while_history_advances() {
     .await
     .unwrap();
     assert_eq!(state, (8, 1, 1));
+}
+
+// As in 9.x, topics, pins and folders never fail a chat or the backup. Only
+// a stop and a rejected session end it there.
+#[tokio::test]
+async fn an_error_in_topics_pins_or_folders_costs_only_that_step() {
+    for step in ["topics", "pins", "folders"] {
+        for (error, ends) in [
+            ((|| Error::Invalid) as Failure, false),
+            (|| Error::Storage, false),
+            (|| Error::Flood(4000), false),
+            (|| Error::Interrupted, true),
+            (|| Error::Unauthorized, true),
+        ] {
+            let (_db, pool, _dir, a) = setup().await;
+            let mut client = Transport::new(vec![message(1), message(2)]);
+            client.chats = vec![43, 44];
+            client.forum = step == "topics";
+            client.step = Some((step, error));
+            let result = a.sweep(&mut client, time(), 1.try_into().unwrap()).await;
+            assert_eq!(result.is_err(), ends, "{step} {:?}: {result:?}", error());
+            if ends {
+                continue;
+            }
+            let state: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM messages),
+                    (SELECT COUNT(*) FROM sync_status WHERE last_message_id=2),
+                    (SELECT COUNT(*) FROM metadata WHERE key='cached_stats')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(state, (4, 2, 1), "{step} {:?}", error());
+        }
+    }
 }
 
 #[tokio::test]
@@ -3990,6 +4044,7 @@ async fn one_chat_fails(db: &Database, a: &Archive) {
         }
         let mut client = three_chats();
         a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(client.starts, [0, 0, 0], "refused rows are not tried again");
         let expected: Vec<_> = [44_i64, 45, 46]
             .map(|chat| {
                 let from = broken.iter().find(|b| b.0 == chat).map_or(6, |b| b.1);
@@ -4032,6 +4087,167 @@ async fn an_error_in_one_chat_leaves_the_others() {
     a_long_wait_costs_one_chat(&db, &a).await;
 }
 
+/// The old version of message 2 can never be stored. That costs no message
+/// and does not hold the chat at its cursor.
+async fn a_version_that_fails_costs_only_itself(db: &Database, a: &Archive) {
+    empty(db).await;
+    sql(db, "DELETE FROM message_versions".into()).await;
+    let two = 2.try_into().unwrap();
+    let mut client = three_chats();
+    client.chats = vec![44];
+    a.sweep(&mut client, time(), two).await.unwrap();
+    let refuse = match db {
+        Database::Sqlite(_) => {
+            "CREATE TRIGGER no_version BEFORE INSERT ON message_versions WHEN NEW.message_id=2
+             BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+        }
+        Database::Postgres(_) => {
+            "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+             CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+             WHEN (NEW.message_id=2) EXECUTE FUNCTION no_version()"
+        }
+    };
+    sql(db, refuse.into()).await;
+    sql(db, "UPDATE sync_status SET last_message_id=0".into()).await;
+    let mut edited: Vec<Message> = (1..=5).map(message).collect();
+    for m in &mut edited[..3] {
+        m.text = format!("edited {}", m.id);
+        m.edit_date = Some(time() + TimeDelta::hours(1));
+    }
+    let mut client = Transport::new(edited);
+    a.sweep(&mut client, time() + TimeDelta::hours(2), two)
+        .await
+        .unwrap();
+    // Changed or new texts, the saved position, versions of 1 and 3, all versions.
+    const READ: &str = "SELECT
+        (SELECT COUNT(*) FROM messages WHERE chat_id=44 AND text=CASE WHEN id<=3
+            THEN 'edited ' ELSE 'item ' END || CAST(id AS TEXT)),
+        (SELECT MAX(last_message_id) FROM sync_status WHERE chat_id=44),
+        (SELECT COUNT(*) FROM message_versions WHERE message_id IN (1,3)),
+        (SELECT COUNT(*) FROM message_versions)";
+    let row: (i64, i64, i64, i64) = match db {
+        Database::Sqlite(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+    };
+    assert_eq!(row, (5, 5, 2, 2));
+    let on = if matches!(db, Database::Postgres(_)) {
+        "ON message_versions"
+    } else {
+        ""
+    };
+    sql(db, format!("DROP TRIGGER no_version {on}")).await;
+    sql(db, "DELETE FROM message_versions".into()).await;
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let (db, _, _dir, a) = setup().await;
+    a_version_that_fails_costs_only_itself(&db, &a).await;
+}
+
+async fn counted(db: &Database) -> i64 {
+    let (_, messages, _) = saved(db).await;
+    messages
+}
+
+/// The flag stays set after the messages, until the caller has done the later
+/// steps of the backup. The statistics count what is there at that time.
+async fn the_flag_outlives_the_messages(db: &Database, a: &Archive) {
+    empty(db).await;
+    let two = 2.try_into().unwrap();
+    a.sweep(&mut three_chats(), time(), two).await.unwrap();
+    assert_eq!((counted(db).await, flag(db).await), (15, "0".into()));
+    let later = || time() + TimeDelta::days(1);
+    let mut running = a.begin(later()).await.unwrap();
+    a.run(&mut running, &mut three_chats(), later(), two)
+        .await
+        .unwrap();
+    assert_eq!(flag(db).await, "1");
+    sql(db, "DELETE FROM messages WHERE chat_id=44 AND id>1".into()).await;
+    assert_eq!(counted(db).await, 15);
+    running.statistics(later).await.unwrap();
+    assert_eq!((counted(db).await, flag(db).await), (11, "1".into()));
+    running.end().await;
+    assert_eq!(flag(db).await, "0");
+
+    // A later step that fails or panics drops it. The exit waits for the reset.
+    let dropped = a.begin(later()).await.unwrap();
+    drop(dropped);
+    ta_backup::resets().await;
+    assert_eq!(flag(db).await, "0");
+
+    // An older backup that ends late leaves the flag of a newer one.
+    let older = a.begin(later()).await.unwrap();
+    let newer = a.begin(later()).await.unwrap();
+    older.end().await;
+    assert_eq!(flag(db).await, "1");
+    newer.end().await;
+    assert_eq!(flag(db).await, "0");
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn the_in_progress_flag_outlives_the_messages() {
+    let (db, _, _dir, a) = setup().await;
+    the_flag_outlives_the_messages(&db, &a).await;
+}
+
+/// A killed backup leaves its flag. The next one, good or failed, clears it.
+#[tokio::test]
+async fn the_next_backup_clears_the_flag_of_a_killed_one() {
+    let (db, pool, _dir, a) = setup().await;
+    for stop in [None, Some(3)] {
+        a.sweep(&mut three_chats(), time(), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE metadata SET value='1' WHERE key='backup_in_progress'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        empty(&db).await;
+        let mut client = three_chats();
+        client.interrupt = stop;
+        let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+        assert_eq!(result.is_err(), stop.is_some());
+        assert_eq!(flag(&db).await, "0");
+    }
+}
+
+/// A database that does not answer holds up the exit for 3 seconds only.
+#[tokio::test]
+async fn a_blocked_reset_does_not_hold_up_the_exit() {
+    let (db, pool, _dir, a) = setup().await;
+    let running = a.begin(time()).await.unwrap();
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    drop(running);
+    let start = std::time::Instant::now();
+    ta_backup::resets().await;
+    let waited = start.elapsed().as_secs_f64();
+    assert!((2.9..6.0).contains(&waited), "{waited}");
+    held.rollback().await.unwrap();
+    a.settle().await;
+    assert_eq!(flag(&db).await, "0");
+}
+
+/// 9.x only logs a flag that it cannot clear. A good backup stays good.
+#[tokio::test]
+async fn a_failed_reset_does_not_fail_the_sweep() {
+    let (_db, pool, _dir, a) = setup().await;
+    sqlx::query(
+        "CREATE TRIGGER keep_flag BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='0' BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    a.sweep(&mut three_chats(), time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(in_progress(&pool).await, "1");
+}
+
 /// The first chat gets a long wait on every run. The others are still saved.
 async fn a_long_wait_costs_one_chat(db: &Database, a: &Archive) {
     empty(db).await;
@@ -4058,7 +4274,9 @@ async fn a_long_wait_costs_one_chat(db: &Database, a: &Archive) {
 async fn a_rejected_session_leaves_the_run_unfinished() {
     let (db, pool, _dir, a) = setup().await;
     let two = 2.try_into().unwrap();
-    a.sweep(&mut three_chats(), time(), two).await.unwrap();
+    a.sweep_with_clock(&mut three_chats(), time(), two, time)
+        .await
+        .unwrap();
     let mut client = Transport::new(vec![message(1), attachment(2, 71)]);
     client.chats = vec![47, 48];
     client.downloads.push_back(Err(Error::Unauthorized));
@@ -4079,36 +4297,82 @@ async fn a_rejected_session_leaves_the_run_unfinished() {
     assert_eq!(flag(&db).await, "0");
 }
 
-/// The server ends the connection once, in the middle of a page.
+/// The server ends the connection at the third message of the first chat. As in
+/// 9.x, one cut costs no chat: it is tried once more after the others.
 #[cfg(unix)]
-async fn a_cut_connection_costs_one_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
-    sql(
-        db,
-        "CREATE SEQUENCE cuts;
-        CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
-            IF nextval(''cuts'')=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
-            RETURN NEW; END';
-        CREATE TRIGGER cut BEFORE INSERT ON messages FOR EACH ROW
-            WHEN (NEW.chat_id=44 AND NEW.id=3) EXECUTE FUNCTION cut()"
-            .into(),
-    )
-    .await;
-    let mut client = three_chats();
+async fn a_cut_connection_costs_no_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
     let two = 2.try_into().unwrap();
-    a.sweep(&mut client, time(), two).await.unwrap();
-    let cuts: i64 = sqlx::query_scalar("SELECT last_value FROM cuts")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let (chats, ..) = saved(db).await;
-    assert_eq!(
-        (cuts, &chats[1..]),
-        (1, &[(45, 5, 5, 5, 5), (46, 5, 5, 5, 5)][..])
-    );
-    a.sweep(&mut client, time(), two).await.unwrap();
-    let full = [44, 45, 46].map(|chat| (chat, 5, 5, 5, 5)).to_vec();
-    assert_eq!(saved(db).await, (full, 15, "0".into()));
-    sql(db, "DROP TRIGGER cut ON messages".into()).await;
+    let full = |chat| (chat, 5, 5, 5, 5);
+    let first_row = "BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=3)";
+    // The moment, how often the server cuts, and what the first chat keeps.
+    for (moment, cuts, kept) in [
+        (first_row, 1, 5),
+        (
+            "BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=4)",
+            1,
+            5,
+        ),
+        (
+            "BEFORE INSERT OR UPDATE ON sync_status FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.last_message_id=4)",
+            1,
+            5,
+        ),
+        (
+            "AFTER INSERT ON messages DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=4)",
+            1,
+            5,
+        ),
+        // A second failure is final until the next backup.
+        (first_row, 2, 2),
+    ] {
+        empty(db).await;
+        let constraint = if moment.contains("DEFERRED") {
+            "CONSTRAINT"
+        } else {
+            ""
+        };
+        sql(
+            db,
+            format!(
+                "CREATE SEQUENCE cuts;
+                CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+                    IF nextval(''cuts'')<={cuts} THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+                    RETURN NEW; END';
+                CREATE {constraint} TRIGGER cut {moment} EXECUTE FUNCTION cut()"
+            ),
+        )
+        .await;
+        let mut client = three_chats();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        let reached: i64 = sqlx::query_scalar("SELECT last_value FROM cuts")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(reached >= cuts, "{moment}");
+        // One more try, from the last stored page.
+        assert_eq!(client.starts, [0, 0, 0, 2], "{moment}");
+        let first = (44, kept, kept, kept, kept as i32);
+        assert_eq!(
+            saved(db).await,
+            (vec![first, full(45), full(46)], kept + 10, "0".into()),
+            "{moment}"
+        );
+        a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(
+            saved(db).await,
+            ([44, 45, 46].map(full).to_vec(), 15, "0".into())
+        );
+        let table = if moment.contains("sync_status") {
+            "sync_status"
+        } else {
+            "messages"
+        };
+        sql(
+            db,
+            format!("DROP TRIGGER cut ON {table}; DROP FUNCTION cut(); DROP SEQUENCE cuts"),
+        )
+        .await;
+    }
     empty(db).await;
 }
 
@@ -4118,7 +4382,7 @@ async fn a_lost_database_ends_the_sweep_at_its_first_chat() {
     let mut client = three_chats();
     client.lost = Some(db);
     let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
-    assert!(matches!(result, Err(Error::Database)), "{result:?}");
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
     assert_eq!(client.starts, [0], "the next chat did start");
 }
 

@@ -45,7 +45,20 @@ pub async fn sweep(
     {
         return Ok(report);
     }
-    let store = Store::new(&db, report.account_id, client.me().id()).await?;
+    // As in 9.x, a check that cannot run costs the backup none of its later
+    // steps. A lost database ends it at the statistics.
+    if let Err(e) = check(&db, client, cfg, &report).await {
+        ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Error checking for deleted and edited messages: {e}."
+        );
+    }
+    Ok(report)
+}
+
+async fn check(db: &Database, client: &Account, cfg: &Config, report: &Report) -> Result<()> {
+    let store = Store::new(db, report.account_id, client.me().id()).await?;
     let source = client.backup();
     let eligible = report.completed.clone();
     let skipped = report.dialogs.saturating_sub(eligible.len());
@@ -64,7 +77,7 @@ pub async fn sweep(
         changes.deferred,
         changes.rotation_flood
     );
-    Ok(report)
+    Ok(())
 }
 
 /// For callers that already have the successful, filtered marked dialog IDs.

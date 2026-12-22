@@ -141,10 +141,18 @@ async fn cleanup(
     report: &ta_capture::Report,
     input: &ta_config::AccountConfig,
     skip: &Ids,
-) -> ta_backup::Result<()> {
+) {
     if !cfg.media.skip_media_delete_existing || skip.is_empty() {
-        return Ok(());
+        return;
     }
+    // As in 9.x, an error costs only the clean-up of its chat.
+    let failure = |e: ta_media_db::Error| {
+        ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Error cleaning up existing media for chat: {e}"
+        );
+    };
     // 9.x deletes before it reads the messages, so also in a chat that failed
     // after its row was saved.
     let saved = [&report.completed[..], &report.unfinished].concat();
@@ -153,16 +161,18 @@ async fn cleanup(
         if !saved.contains(&chat) {
             continue;
         }
-        let (has_media,): (bool,) = rows!(
+        let has_media: Result<(bool,), sqlx::Error> = rows!(
             db,
             fetch_one,
             "SELECT EXISTS(SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2
                  UNION ALL SELECT 1 FROM media_versions WHERE account_id=$1 AND chat_id=$2)",
             i64::from(report.account_id),
             chat,
-        )
-        .map_err(|_| ta_backup::Error::Storage)?;
-        kept += usize::from(has_media);
+        );
+        match has_media {
+            Ok((has_media,)) => kept += usize::from(has_media),
+            Err(e) => failure(e.into()),
+        }
     }
     if kept > 0 {
         ta_say::say!(
@@ -180,7 +190,7 @@ async fn cleanup(
     };
     let mut failed = 0;
     for chat in policy.skip_media_chat_ids.chats() {
-        failed += ta_media_db::cleanup_skipped_chat(
+        match ta_media_db::cleanup_skipped_chat(
             db,
             &cfg.media_path,
             report.account_id.into(),
@@ -188,8 +198,10 @@ async fn cleanup(
             &policy,
         )
         .await
-        .map_err(|_| ta_backup::Error::Storage)?
-        .failed;
+        {
+            Ok(done) => failed += done.failed,
+            Err(e) => failure(e),
+        }
     }
     if failed > 0 {
         ta_say::say!(
@@ -198,11 +210,73 @@ async fn cleanup(
             "Media cleanup could not remove {failed} item(s)."
         );
     }
-    Ok(())
+}
+
+/// As in 9.x, a failed clean-up costs only itself.
+async fn cleanup_youtube(db: &Database, cfg: &ta_config::Config, user: i64) {
+    let policy = CleanupPolicy {
+        youtube_videos_delete_existing: true,
+        ..Default::default()
+    };
+    let done = async {
+        let Some(account) = owner(db, user).await? else {
+            return Ok(Default::default());
+        };
+        ta_media_db::cleanup_youtube_videos(db, &cfg.media_path, account.into(), &policy).await
+    };
+    match done.await {
+        Ok(ta_media_db::CleanupReport { failed: 0, .. }) => {}
+        Ok(done) => ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Media cleanup could not remove {} item(s).",
+            done.failed
+        ),
+        Err(e) => ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Could not scan for YouTube link-preview videos: {e}"
+        ),
+    }
+}
+
+/// As 9.x (db/adapter.py:5638): an old release stored some voice notes a second
+/// time as audio. Only rows go, and only when the downloaded voice row of the
+/// same message names the same file, so the file stays in use.
+async fn remove_voice_twins(db: &Database, user: i64) {
+    let done = async {
+        let Some(account) = owner(db, user).await? else {
+            return Ok(0);
+        };
+        execute!(
+            db,
+            "DELETE FROM media WHERE account_id=$1 AND type='audio' AND downloaded=1
+             AND EXISTS (SELECT 1 FROM media twin WHERE twin.account_id=media.account_id
+                 AND twin.chat_id=media.chat_id AND twin.message_id=media.message_id
+                 AND twin.type='voice' AND twin.downloaded=1 AND twin.file_path=media.file_path)",
+            account
+        )
+    };
+    match done.await {
+        Ok(0) => {}
+        Ok(removed) => ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Removed {removed} duplicate audio row(s) shadowing voice notes"
+        ),
+        Err(e) => ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Could not remove duplicate voice-note rows: {}",
+            ta_media_db::Error::from(e)
+        ),
+    }
 }
 
 // Both one-shot and scheduled backups enter here with the same borrowed
 // account as capture. Never use a configuration index as an archive ID.
+// After a success the caller still drains the transcriptions and then ends
+// the report.
 pub async fn sweep(
     db: Database,
     client: &Account,
@@ -210,45 +284,66 @@ pub async fn sweep(
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
     let cfg = scope.base;
     let media = &cfg.media;
-    if media.youtube_videos_delete_existing
-        && !media.download_youtube_videos
-        && let Some(account) = owner(&db, client.me().id())
-            .await
-            .map_err(ta_backup::Error::from)?
-    {
-        let policy = CleanupPolicy {
-            youtube_videos_delete_existing: true,
-            ..Default::default()
-        };
-        let failed =
-            ta_media_db::cleanup_youtube_videos(&db, &cfg.media_path, account.into(), &policy)
-                .await
-                .map_err(|_| ta_backup::Error::Storage)?
-                .failed;
-        if failed > 0 {
+    if media.youtube_videos_delete_existing && !media.download_youtube_videos {
+        cleanup_youtube(&db, cfg, client.me().id()).await;
+    }
+    remove_voice_twins(&db, client.me().id()).await;
+    let input = scope.account;
+    let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
+    match follow_up(&db, client, cfg, input, &mut report).await {
+        Ok(()) => Ok(report),
+        Err(e) => {
+            report.end().await;
+            Err(e)
+        }
+    }
+}
+
+/// The steps after the messages, in the order of 9.x: the statistics count
+/// what the deletion check and the media clean-up removed.
+async fn follow_up(
+    db: &Database,
+    client: &Account,
+    cfg: &ta_config::Config,
+    input: &ta_config::AccountConfig,
+    report: &mut ta_capture::Report,
+) -> Result<(), ta_capture::CaptureError> {
+    let (index, root) = (input.index, &cfg.media_path);
+    // Never go on with IDs that are not corrected: a skipped chat would get
+    // its media (ledger row 122).
+    let skip = match skipped(db, report.account_id, input).await {
+        Ok(skip) => Some(skip),
+        Err(_) => {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Media cleanup could not remove {failed} item(s)."
+                "Could not check SKIP_MEDIA_CHAT_IDS. This run leaves out the media clean-up, the retry of pending media and VERIFY_MEDIA."
             );
+            None
         }
+    };
+    if let Some(skip) = &skip {
+        cleanup(db, cfg, report, input, skip).await;
     }
-    let index = scope.account.index;
-    let input = scope.account;
-    let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
-    let root = &cfg.media_path;
-    let skip = skipped(&db, report.account_id, input)
-        .await
-        .map_err(ta_backup::Error::from)?;
-    cleanup(&db, cfg, &report, input, &skip).await?;
+    if let Some(running) = &report.running {
+        running
+            .statistics(|| chrono::Utc::now().naive_utc())
+            .await?;
+    }
     let source = pending::reader(client.backup(), cfg);
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
-    if retry_pending(&db, &reader, cfg, index, &mut report, &skip).await? {
-        let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
+    let emoji = match &skip {
+        Some(skip) => retry_pending(db, &reader, cfg, index, report, skip).await?,
+        None => report.dialogs > 0,
+    };
+    if emoji {
+        let _ = ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
             .await;
     }
-    if cfg.verify_media {
-        let r = verify::run(&db, &reader, cfg, report.account_id, skip).await?;
+    if cfg.verify_media
+        && let Some(skip) = skip
+    {
+        let r = verify::run(db, &reader, cfg, report.account_id, skip).await?;
         if r.media_root_not_visible {
             ta_say::say!(
                 Warn,
@@ -269,7 +364,7 @@ pub async fn sweep(
             );
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Every backup retries the media rows still pending, once, after its walk,

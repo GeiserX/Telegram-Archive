@@ -906,6 +906,52 @@ async fn a_database_lost_on_the_last_batch_fails_the_pass() {
     );
 }
 
+/// Messages 3 and 5 hold a damaged value and message 6 an old version that the
+/// database refuses. The other edits and the deletion of the batch are saved.
+async fn damaged_rows_cost_only_themselves(db: &Database, refuse: &'static str) {
+    let seed = "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned,raw_data)
+          VALUES(1,42,3,CURRENT_TIMESTAMP,'before',0,0,'[1]'),(1,42,4,CURRENT_TIMESTAMP,'before',0,0,NULL),
+          (1,42,5,CURRENT_TIMESTAMP,'before',0,0,'{'),(1,42,6,CURRENT_TIMESTAMP,'before',0,0,NULL),
+          (1,42,7,CURRENT_TIMESTAMP,'before',0,0,NULL)";
+    for sql in [seed, refuse] {
+        match db {
+            Database::Sqlite(p) => sqlx::raw_sql(sql).execute(p).await.map(drop),
+            Database::Postgres(p) => sqlx::raw_sql(sql).execute(p).await.map(drop),
+        }
+        .unwrap();
+    }
+    let store = Store::new(db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut page: Vec<e::Message> = (3..=7).map(|id| message(id, "after").into()).collect();
+    page.push(empty(2));
+    s.reply(page);
+    s.access.borrow_mut().push_back(Ok(true));
+    let r = run(&store, &s, &config(), vec![42], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.edited, r.deleted), (0, 3, 1));
+    const READ: &str =
+        "SELECT id FROM messages WHERE account_id=1 AND chat_id=42 AND text='after' ORDER BY id";
+    const VERSIONS: &str = "SELECT message_id FROM message_versions ORDER BY message_id";
+    let mut found: Vec<Vec<i64>> = vec![];
+    for sql in [READ, VERSIONS] {
+        found.push(
+            match db {
+                Database::Sqlite(p) => sqlx::query_scalar(sql).fetch_all(p).await,
+                Database::Postgres(p) => sqlx::query_scalar(sql).fetch_all(p).await,
+            }
+            .unwrap(),
+        );
+    }
+    assert_eq!(found, [vec![4, 6, 7], vec![4, 7]]);
+}
+
+#[tokio::test]
+async fn a_damaged_row_does_not_undo_its_batch() {
+    let (db, _) = fixture().await;
+    let refuse = "CREATE TRIGGER no_version BEFORE INSERT ON message_versions
+        WHEN NEW.message_id=6 BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    damaged_rows_cost_only_themselves(&db, refuse).await;
+}
+
 #[tokio::test]
 async fn a_failed_batch_write_does_not_end_the_recent_scan() {
     let (db, p) = fixture().await;

@@ -586,7 +586,24 @@ impl Tx {
         Ok(())
     }
 
+    /// As in 9.x, a version that cannot be stored costs only itself. The
+    /// message, its batch and the cursor are still written. On a lost
+    /// connection the rollback fails too and ends the transaction.
     async fn keep_version(&mut self, v: &Version<'_>) -> Result<()> {
+        run!(self, "SAVEPOINT message_version");
+        if let Err(e) = self.write_version(v).await {
+            run!(self, "ROLLBACK TO SAVEPOINT message_version");
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version ({e}); message update continues"
+            );
+        }
+        run!(self, "RELEASE SAVEPOINT message_version");
+        Ok(())
+    }
+
+    async fn write_version(&mut self, v: &Version<'_>) -> Result<()> {
         let entities = v
             .raw
             .get("entities")
@@ -1157,14 +1174,6 @@ impl Archive {
         }
         Ok(())
     }
-    pub(super) async fn finish(&self) -> Result<()> {
-        Self::clear(&self.db, self.account).await
-    }
-    pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
-        let mut t = Self::lock(db, account).await?;
-        t.meta("backup_in_progress", "0").await?;
-        t.commit().await
-    }
     /// Clear the flag only while the sweep that wrote `stamp` owns it. A
     /// newer sweep writes its own stamp with its flag.
     pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
@@ -1308,12 +1317,17 @@ impl Archive {
         Ok(row.map(|r| r.0))
     }
 
-    pub(super) async fn statistics(&self, clock: impl FnOnce() -> Time) -> Result<()> {
-        let root = self.media.clone();
+    pub(super) async fn statistics(
+        db: &Database,
+        account: i32,
+        media: &std::path::Path,
+        clock: impl FnOnce() -> Time,
+    ) -> Result<()> {
+        let root = media.to_owned();
         let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root))
             .await
             .map_err(|_| Error::Storage)?;
-        let mut t = self.writer().await?;
+        let mut t = Self::lock(db, account).await?;
         let (chats,): (i64,) = rows!(&mut t, fetch_one, "SELECT COUNT(*) FROM chats");
         let messages: Vec<(i32, i64, i64)> = rows!(
             &mut t,

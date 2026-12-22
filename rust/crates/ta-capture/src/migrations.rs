@@ -79,6 +79,16 @@ fn candidates(
         .collect()
 }
 
+/// As in 9.x, this costs only the new supergroup. It is saved as followed, so
+/// the next run captures it.
+pub(crate) fn not_captured(e: &CaptureError) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Could not capture a newly-followed supergroup: {e}"
+    );
+}
+
 impl<S: Source> TelegramClient<'_, S> {
     // Run after the writer commits the last partial batch. That makes a service
     // action first observed in this sweep as useful as a previously stored one.
@@ -120,7 +130,13 @@ impl<S: Source> TelegramClient<'_, S> {
                 "Could not persist followed migrations. Attempting capture this run."
             );
         }
-        let admitted = self.catalog.admit_followed(&self.source, &new).await?;
+        let admitted = match self.catalog.admit_followed(&self.source, &new).await {
+            Err(e @ CaptureError::Flood { .. }) => {
+                not_captured(&e);
+                Ids::new()
+            }
+            result => result?,
+        };
         self.report.unresolved += new.len() - admitted.len();
         self.catalog.only(&admitted);
         Ok((new.len(), admitted.len()))

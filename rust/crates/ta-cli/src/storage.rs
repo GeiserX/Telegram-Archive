@@ -150,6 +150,8 @@ pub async fn with_open_error<T>(
     let db = target.open(timeout).await.map_err(on_error)?;
     ta_say::say!(Info, "db.base", "Database: {location}");
     let result = f(&db).await;
+    // A stop drops a running backup. Its flag is cleared before the close.
+    ta_backup::resets().await;
     db.close().await;
     result
 }

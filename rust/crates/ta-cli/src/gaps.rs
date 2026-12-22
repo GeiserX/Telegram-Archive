@@ -18,7 +18,7 @@ mod telegram;
 use telegram::{Entity, Source};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Default, Debug)]
 pub(super) struct Summary {

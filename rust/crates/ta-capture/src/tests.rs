@@ -170,8 +170,8 @@ struct Fake {
     /// This many first saves fail with this media location error.
     location: Option<(&'static str, usize)>,
     policy: Option<RefreshPolicy>,
-    /// The followed lookup of this peer fails: with a flood when `flood` is
-    /// set, otherwise with a lost connection.
+    /// The followed lookup of this peer fails: with `refresh_error` when it is
+    /// set, with a flood when `flood` is set, otherwise with a lost connection.
     down: Option<PeerId>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
@@ -182,6 +182,9 @@ impl Source for Fake {
     async fn followed_dialog(&self, id: PeerId, hint: Option<PeerRef>) -> Rpc<Option<Dialog>> {
         self.lookups.lock().unwrap().push((id, hint));
         if self.down == Some(id) {
+            if let Some(error) = self.refresh_error {
+                return Err(error());
+            }
             return Err(if self.flood {
                 RpcError::Flood {
                     seconds: 4000,
@@ -575,6 +578,7 @@ async fn checkpoint_survives_flood_resumes_and_keeps_accounts_separate() {
         .unwrap();
     assert_eq!(before, 0);
     assert_eq!(*first.source.saves.lock().unwrap(), 2);
+    ta_backup::resets().await;
     let flag: String =
         sqlx::query_scalar("SELECT value FROM metadata WHERE key='backup_in_progress'")
             .fetch_one(pool)
@@ -2040,6 +2044,49 @@ fn location(id: i32, lat: f64, hash: i64, live: bool) -> e::Message {
     m.into()
 }
 
+// The last batch is stored before its map previews are, so this failure cannot
+// fail the chat. It still gets the line of a failed chat, not a debug line
+// about pins, and the backup goes on.
+#[tokio::test]
+async fn a_failed_map_preview_of_the_last_batch_is_reported() {
+    const CHILD: &str = "TA_TEST_LAST_MAP";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_failed_map_preview_of_the_last_batch_is_reported",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(err.matches("Error backing up chat").count(), 1, "{err}");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_map BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let rows = scripted(vec![location(1, 1.5, 11, false)]);
+    let mut c = client(rows, &db, archive.account_id(), &config);
+    let report = c.run(&archive).await.unwrap();
+    assert_eq!((report.messages, report.downloads), (1, 0));
+}
+
 #[tokio::test]
 async fn maps_follow_committed_batches_and_pause_without_stopping_history() {
     let temp = tempfile::tempdir().unwrap();
@@ -2524,6 +2571,60 @@ async fn a_deleted_account_dialog_records_the_deletion_on_its_user_row() {
             (43, Some("Bo".into()), None, None, Some("200".into()), stamp),
         ]
     );
+}
+
+// As in 9.x (telegram_backup.py:3227), that user row never costs the chat its
+// messages.
+async fn a_failed_row_of_a_deleted_account(db: Database, refuse: &'static str) {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    match &db {
+        Database::Sqlite(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+        Database::Postgres(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+    }
+    .unwrap();
+    let mut dialog = forum_dialog();
+    (dialog.kind, dialog.forum, dialog.deleted) = (ChatKind::default(), false, true);
+    dialog.peer.id = PeerId::user(8).unwrap();
+    let mut catalog = Catalog::default();
+    catalog.insert(8, dialog);
+    let store = Store {
+        db: db.clone(),
+        account: archive.account_id(),
+    };
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let scope = config.for_account(1).unwrap();
+    let report = run_filter_sweep(&archive, store, scope, catalog, 8, None)
+        .await
+        .unwrap();
+    assert_eq!((report.completed, report.messages), (vec![8], 1));
+    let count = async |sql| people::count(&db, sql).await;
+    // The chat row of the same transaction keeps the deletion.
+    let chats = count("SELECT count(*) FROM chats WHERE account_deleted_at IS NOT NULL").await;
+    let users = count("SELECT count(*) FROM users WHERE account_deleted_at IS NOT NULL").await;
+    assert_eq!((chats, users), (1, 0));
+}
+
+#[tokio::test]
+async fn a_failed_row_of_a_deleted_account_costs_no_message() {
+    let refuse =
+        "CREATE TRIGGER no_user BEFORE INSERT ON users WHEN NEW.account_deleted_at IS NOT NULL
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    a_failed_row_of_a_deleted_account(people::sqlite().await, refuse).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_row_of_a_deleted_account_costs_no_message_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    let refuse = "CREATE FUNCTION no_user() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_user BEFORE INSERT ON users FOR EACH ROW
+        WHEN (NEW.account_deleted_at IS NOT NULL) EXECUTE FUNCTION no_user()";
+    a_failed_row_of_a_deleted_account(db, refuse).await;
 }
 
 // A link preview's photo carries no MIME type, as in 9.x. The YouTube

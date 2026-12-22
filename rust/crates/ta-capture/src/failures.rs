@@ -3,7 +3,7 @@
 //! contain several failures, but only the first unresolved one owns the cursor.
 use crate::Store;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use ta_backup::{Error, Result};
 use ta_db::Database;
 
@@ -179,8 +179,16 @@ impl Progress {
         }
     }
 
-    pub async fn failed(&mut self, store: &Store, chat: i64, id: i64) {
-        if self.retry == 0 {
+    /// Only a failure in a later run lets the cursor pass a message. A second
+    /// try of the chat in the same run (`held`) is no new evidence.
+    pub async fn failed(
+        &mut self,
+        store: &Store,
+        chat: i64,
+        id: i64,
+        held: &mut HashSet<(i64, i64)>,
+    ) {
+        if self.retry == 0 && !held.contains(&(chat, id)) {
             match store.record_failure(chat, id).await {
                 Ok(true) => {
                     self.passed += 1;
@@ -197,6 +205,7 @@ impl Progress {
                 }
             }
         }
+        held.insert((chat, id));
         self.retry += 1;
     }
 

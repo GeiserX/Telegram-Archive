@@ -197,7 +197,7 @@ pub async fn backup_account(
     scope: ta_config::AccountScopedConfig<'_>,
 ) -> Result<(), ta_capture::CaptureError> {
     let config = scope.base;
-    let report = crate::media::sweep(db.clone(), client, scope).await?;
+    let mut report = crate::media::sweep(db.clone(), client, scope).await?;
     if jobs::after_backup(
         db,
         config,
@@ -209,6 +209,7 @@ pub async fn backup_account(
     {
         ta_say::say!(Warn, "telegram_backup", "Transcription drain failed.");
     }
+    report.end().await;
     Ok(())
 }
 
@@ -250,7 +251,25 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
             env: ctx.env,
         };
         let indexes: Vec<usize> = ctx.config.accounts.iter().map(|a| a.index).collect();
-        sweep_with(&live, &indexes, topic, ctx.out, ctx.err).await
+        let interrupted = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending().await
+            }
+        };
+        let done = tokio::select! {
+            done = sweep_with(&live, &indexes, topic, ctx.out, ctx.err) => Some(done),
+            () = interrupted => None,
+        };
+        match done {
+            Some(done) => done,
+            // The dropped sweep still clears its flag, as 9.x does. Then the
+            // process ends with the status of an interrupted command.
+            None => {
+                ta_backup::resets().await;
+                db.close().await;
+                std::process::exit(130)
+            }
+        }
     })
     .await
 }
@@ -421,7 +440,7 @@ async fn sweep_held<S: Sweeps>(
             account_failed = true;
         }
         match result {
-            Ok(r) => {
+            Ok(mut r) => {
                 if sweeps.after_backup(i64::from(r.account_id)).await.is_err() {
                     let _ = ta_say::say_to!(
                         err,
@@ -430,6 +449,7 @@ async fn sweep_held<S: Sweeps>(
                         "Account {i}: transcription drain failed."
                     );
                 }
+                r.end().await;
                 writeln!(
                     out,
                     "Account {i}: {} dialogs, {} new messages ({} read), {} downloads, {} topics, {} unresolved, {} inaccessible.",
@@ -666,7 +686,7 @@ impl BackupJobs for Jobs<'_> {
             return Err(JobError);
         }
         let mut healed = false;
-        let report = loop {
+        let mut report = loop {
             let scope = self.cfg.for_account(i).ok_or(JobError)?;
             let result =
                 crate::media::sweep(self.db.clone(), client.as_deref().ok_or(JobError)?, scope)
@@ -694,16 +714,16 @@ impl BackupJobs for Jobs<'_> {
             }
         };
         drop(client);
-        if i64::from(report.account_id) != account.id {
-            return Err(JobError);
-        }
-        if jobs::after_backup(self.db, &self.cfg, self.env, account.id)
-            .await
-            .is_err()
+        let same = i64::from(report.account_id) == account.id;
+        if same
+            && jobs::after_backup(self.db, &self.cfg, self.env, account.id)
+                .await
+                .is_err()
         {
             self.event(Event::DrainFailed(i));
         }
-        Ok(())
+        report.end().await;
+        if same { Ok(()) } else { Err(JobError) }
     }
 
     fn listener(&self, i: usize) -> Listener {
@@ -762,7 +782,15 @@ impl BackupJobs for Jobs<'_> {
     }
 
     async fn reload_tracked_chats(&self, account: Account) -> JobResult {
-        let scope = self.scope(account).await?;
+        // As in 9.x, a failed read leaves the listener on the chats it has.
+        let Ok(scope) = self.scope(account).await else {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Could not refresh tracked chats; keeping the previous set"
+            );
+            return Ok(());
+        };
         // run() borrows the listener exclusively, and a receiver can be
         // taken only once. Reopen via the watchdog when the scope changes.
         self.slot(account.index).reload(&scope);
