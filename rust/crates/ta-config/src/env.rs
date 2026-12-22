@@ -261,10 +261,19 @@ fn number(raw: &str) -> Option<String> {
     Some(raw.replace('_', ""))
 }
 
+/// A placeholder left in an API ID is a common first mistake.
+pub(crate) fn not_a_number(key: &str) -> &'static str {
+    if key.ends_with("_API_ID") {
+        "expected the numeric API ID from https://my.telegram.org/apps"
+    } else {
+        "expected an integer"
+    }
+}
+
 pub(crate) fn integer(key: &str, raw: &str) -> Result<i64> {
     number(raw.trim())
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ConfigError::invalid(key, "expected an integer"))
+        .ok_or_else(|| ConfigError::invalid(key, not_a_number(key)))
 }
 
 pub(crate) fn csv(raw: &str) -> impl Iterator<Item = &str> {

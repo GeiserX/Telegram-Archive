@@ -170,7 +170,7 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     let transcript_callback = ta_viewer_transcripts::public_router(db.clone())?;
     let listener = TcpListener::bind((host.trim(), port))
         .await
-        .map_err(|_| "Cannot bind viewer address")?;
+        .map_err(|e| format!("Cannot bind viewer address {}:{port}: {e}", host.trim()))?;
     start_statistics(&db, &settings).await?;
     let prepared = ta_viewer_events::prepare(db.clone()).await?;
     // Committed before push delivery starts and before any request is answered.

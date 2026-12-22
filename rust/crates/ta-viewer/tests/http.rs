@@ -1041,12 +1041,13 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
     assert_eq!(count(&file).await, 11);
 
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (viewer, lines) = start(busy.local_addr().unwrap().port());
+    let address = busy.local_addr().unwrap();
+    let (viewer, lines) = start(address.port());
     assert!(viewer.is_none());
-    assert_eq!(
-        lines.last().map(String::as_str),
-        Some("Cannot bind viewer address")
-    );
+    // The reason is the system's own text.
+    let reason = format!("Cannot bind viewer address {address}: ");
+    let last = lines.last().unwrap();
+    assert!(last.starts_with(&reason) && last.contains("os error"), "{last}");
     assert_eq!(count(&file).await, 11);
     drop(busy);
 

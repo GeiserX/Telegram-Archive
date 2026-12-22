@@ -95,13 +95,7 @@ fn session_failure(
             session_failure(source, path, store)
         }
         ta_telegram::Error::File(cause) => {
-            #[cfg(unix)]
-            let user = format!(
-                " This process runs as UID {}. The backup container expects UID 1000.",
-                rustix::process::geteuid().as_raw()
-            );
-            #[cfg(not(unix))]
-            let user = "";
+            let user = ta_config::process_user();
             format!(
                 "Cannot access the session at {} or its store at {}: {cause}.{user} Check that the session file is readable and the session folder is writable.",
                 source.display(),

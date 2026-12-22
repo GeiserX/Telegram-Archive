@@ -1,2 +1,3 @@
 - Stopping the viewer while a download is still open keeps the stored push subscriptions, as in 9.x.
 - Ctrl+C ends `auth`, `import`, `backup` and the other one-shot commands in a container with exit code 130, as in 9.x.
+- Startup errors say what to fix. An API ID that is not a number points to my.telegram.org, a folder that cannot be created is named with the `chown` command it needs, and a viewer port in use shows the address and the reason.
