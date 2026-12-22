@@ -177,7 +177,7 @@ async fn delete_rows(store: &Store, chat: ExactExclusion) -> Result<Option<Vec<S
         }};
     }
     match &store.db {
-        Database::Sqlite(p) => purge!(begin_write(p).await?, ""),
+        Database::Sqlite(p) => purge!(begin_write(p, false).await?, ""),
         Database::Postgres(p) => purge!(p.begin().await?, " FOR UPDATE"),
     }
 }

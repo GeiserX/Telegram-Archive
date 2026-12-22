@@ -73,7 +73,7 @@ impl<'a> Store<'a> {
 
     async fn writer(&self) -> Result<Tx> {
         let mut tx = match self.db {
-            Database::Sqlite(p) => Tx::Lite(begin_write(p).await?),
+            Database::Sqlite(p) => Tx::Lite(begin_write(p, false).await?),
             Database::Postgres(p) => Tx::Pg(p.begin().await?),
         };
         if let Tx::Pg(t) = &mut tx {

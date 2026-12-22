@@ -1147,6 +1147,61 @@ async fn repair_keeps_a_short_file_that_another_attachment_records_as_complete()
     }
 }
 
+/// Another program locks the archive when the file has arrived.
+struct Locked(sqlx::SqlitePool);
+impl Source for Locked {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+impl Transfer for Locked {
+    async fn save(
+        &self,
+        _: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        std::fs::write(path, b"abc").unwrap();
+        let held = self.0.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            held.rollback().await.unwrap();
+        });
+        Ok(FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+#[tokio::test]
+async fn a_finished_download_is_recorded_after_a_lock_longer_than_one_wait() {
+    let (dir, memory) = fixture().await;
+    pending(&memory).await;
+    let file = dir.path().join("archive.db");
+    let Database::Sqlite(memory) = memory else {
+        unreachable!()
+    };
+    sqlx::query("VACUUM INTO $1")
+        .bind(file.to_str().unwrap())
+        .execute(&memory)
+        .await
+        .unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&file);
+    let other = sqlx::SqlitePool::connect_with(options.clone())
+        .await
+        .unwrap();
+    let options = options.busy_timeout(Duration::from_millis(100));
+    let db = Database::Sqlite(sqlx::SqlitePool::connect_with(options).await.unwrap());
+    let cfg = config(&dir);
+    let report = pass(&db, &cfg).drain(&Locked(other), 1).await.unwrap();
+    assert_eq!(report.downloaded, 1);
+    let (saved, attempts): (i32, i32) = rows!(
+        &db,
+        fetch_one,
+        "SELECT downloaded,download_attempts FROM media WHERE account_id=1 AND id='v'"
+    )
+    .unwrap();
+    assert_eq!((saved, attempts), (1, 0));
+}
+
 #[tokio::test]
 async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
     let (dir, db) = fixture().await;

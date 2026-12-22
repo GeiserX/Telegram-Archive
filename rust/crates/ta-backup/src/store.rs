@@ -106,11 +106,9 @@ struct Version<'a> {
 }
 
 impl Tx {
-    /// `live`: one wait for a locked database. See [`Archive::live`].
     async fn begin(db: &Database, live: bool) -> Result<Self> {
         Ok(match db {
-            Database::Sqlite(p) if live => Self::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
-            Database::Sqlite(p) => Self::Lite(begin_write(p).await?),
+            Database::Sqlite(p) => Self::Lite(begin_write(p, live).await?),
             Database::Postgres(p) => Self::Pg(p.begin().await?),
         })
     }

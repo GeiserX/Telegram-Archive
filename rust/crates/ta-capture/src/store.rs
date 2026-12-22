@@ -51,7 +51,7 @@ impl Store {
         // Re-read under the row write lock. A failed initial read or an
         // intervening adoption must not silently replace other decisions.
         with_pool!(self.db, p, {
-            let mut tx = begin_write(p).await?;
+            let mut tx = begin_write(p, false).await?;
             let key = self.followed_key();
             let previous: Option<String> = sqlx::query_scalar(
                 "INSERT INTO metadata(key,value) VALUES($1,'[]')
@@ -156,7 +156,7 @@ impl Store {
         };
         let ([first, last, username], mode) = person.stored();
         with_pool!(self.db, p, {
-            let mut tx = begin_write(p).await?;
+            let mut tx = begin_write(p, false).await?;
             sqlx::query(concat!(
                 "UPDATE chats SET
                 first_name=",

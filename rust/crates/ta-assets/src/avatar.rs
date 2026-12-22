@@ -307,7 +307,8 @@ impl Capture<'_> {
         }
         match self.db {
             Database::Sqlite(p) => record!(
-                p.begin_with("BEGIN IMMEDIATE").await?,
+                // Only the listener passes metadata.
+                ta_db::begin_write(p, meta.is_some()).await?,
                 "",
                 ta_db::Stamp(ta_clock::now().naive_utc())
             ),
