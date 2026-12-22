@@ -575,7 +575,7 @@ async fn reconciliation_rejects_a_mismatched_account_owner_before_any_write() {
 }
 
 #[test]
-fn channel_evidence_requires_exact_counts_and_no_forbidden_entity() {
+fn channel_evidence_ignores_the_count_and_refuses_a_forbidden_entity() {
     let peer = PeerId::channel(8).unwrap().to_ambient_ref();
     let mut r = t::messages::ChannelMessages {
         inexact: false,
@@ -590,9 +590,18 @@ fn channel_evidence_requires_exact_counts_and_no_forbidden_entity() {
     let candidate =
         |r: &t::messages::ChannelMessages| wire::batch(peer, &[1], &r.clone().into()).deleted;
     assert_eq!(candidate(&r), [1]);
-    r.count = 2;
+    // `count` says nothing about a lookup by ids: Telegram may count only the
+    // messages that exist, or every message of the channel.
+    for count in [0, 900] {
+        r.count = count;
+        assert_eq!(candidate(&r), [1]);
+    }
+    r.inexact = true;
     assert!(candidate(&r).is_empty());
-    r.count = 1;
+    r.inexact = false;
+    r.offset_id_offset = Some(1);
+    assert!(candidate(&r).is_empty());
+    r.offset_id_offset = None;
     r.chats.push(
         t::ChannelForbidden {
             broadcast: false,
@@ -612,6 +621,106 @@ fn channel_evidence_requires_exact_counts_and_no_forbidden_entity() {
             .deleted
             .is_empty()
     );
+}
+
+const CHANNEL: i64 = -1_000_000_000_008;
+
+fn posted(id: i32, text: &str) -> t::Message {
+    let mut m = message(id, text);
+    m.peer_id = PeerId::channel(8).unwrap().into();
+    m
+}
+
+fn channel_page(count: i32, messages: Vec<e::Message>) -> t::messages::ChannelMessages {
+    t::messages::ChannelMessages {
+        inexact: false,
+        pts: 1,
+        count,
+        offset_id_offset: None,
+        messages,
+        topics: vec![],
+        chats: vec![],
+        users: vec![],
+    }
+}
+
+async fn channel_fixture() -> (Database, SqlitePool) {
+    let (db, p) = fixture().await;
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+           VALUES(1,-1000000000008,'channel','channel',0);
+         INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
+           SELECT 1,id,-1000000000008,CURRENT_TIMESTAMP,'before',0,0
+           FROM (SELECT 1 id UNION SELECT 2 UNION SELECT 3);",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    (db, p)
+}
+
+async fn channel_states(p: &SqlitePool) -> Vec<(i64, i64, String)> {
+    sqlx::query_as("SELECT id,is_deleted,text FROM messages WHERE chat_id=$1 ORDER BY id")
+        .bind(CHANNEL)
+        .fetch_all(p)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_channel_deletion_is_recorded_whatever_the_count_says() {
+    for count in [2, 900] {
+        let (db, p) = channel_fixture().await;
+        let store = Store::new(&db, 1, 10).await.unwrap();
+        let s = Synthetic::default();
+        s.lookups.borrow_mut().push_back(Ok(channel_page(
+            count,
+            vec![
+                posted(3, "before").into(),
+                empty(2),
+                posted(1, "before").into(),
+            ],
+        )
+        .into()));
+        s.access.borrow_mut().push_back(Ok(true));
+        let r = run(&store, &s, &config(), vec![CHANNEL], false)
+            .await
+            .unwrap();
+        assert_eq!((r.deleted, r.unknown), (1, 0), "count {count}");
+        let deleted: Vec<_> = channel_states(&p).await.iter().map(|m| m.1).collect();
+        assert_eq!(deleted, [0, 1, 0]);
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_channel_reply_records_no_deletion() {
+    let live = |id| e::Message::from(posted(id, "before"));
+    let mut inexact = channel_page(3, vec![live(3), empty(2), live(1)]);
+    inexact.inexact = true;
+    for reply in [
+        channel_page(3, vec![live(3), empty(2)]),
+        channel_page(3, vec![live(3), live(1), empty(2)]),
+        inexact,
+    ] {
+        let (db, p) = channel_fixture().await;
+        let store = Store::new(&db, 1, 10).await.unwrap();
+        let s = Synthetic::default();
+        s.lookups.borrow_mut().push_back(Ok(reply.into()));
+        let mut cfg = config();
+        cfg.listener.deletion_mode = ta_config::DeletionMode::Hard;
+        let r = run(&store, &s, &cfg, vec![CHANNEL], false).await.unwrap();
+        assert_eq!(r.deleted, 0);
+        assert!(channel_states(&p).await.iter().all(|m| m.1 == 0));
+        assert_eq!(channel_states(&p).await.len(), 3);
+    }
+}
+
+#[test]
+fn a_pin_search_still_needs_its_whole_count() {
+    let peer = PeerId::channel(8).unwrap().to_ambient_ref();
+    let pins = |count| wire::pins(peer, &channel_page(count, vec![posted(1, "").into()]).into());
+    assert_eq!(pins(1), Some(BTreeSet::from([1])));
+    assert_eq!(pins(2), None);
 }
 
 #[tokio::test]
