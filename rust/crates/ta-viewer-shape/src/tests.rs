@@ -510,7 +510,10 @@ fn avatar_photo_id_is_sent_as_a_string_of_digits() {
             {"id": 123456791},
         ], "has_more": false}),
     );
-    assert_eq!(list["chats"][0]["avatar_photo_id"], json!("5123456789012345678"));
+    assert_eq!(
+        list["chats"][0]["avatar_photo_id"],
+        json!("5123456789012345678")
+    );
     assert_eq!(list["chats"][0]["id"], json!(123456789));
     assert_eq!(list["chats"][1]["avatar_photo_id"], Value::Null);
     assert!(list["chats"][2].get("avatar_photo_id").is_none());
@@ -528,7 +531,10 @@ fn avatar_photo_id_is_sent_as_a_string_of_digits() {
         let outcome = route_in("GET", "/api/chats/room", &mut body, &Utc);
         assert_eq!(body["avatar_photo_id"], bad);
         assert_eq!(outcome.problems.len(), 1, "{bad}");
-        assert!(outcome.problems[0].starts_with("$.avatar_photo_id: "), "{bad}");
+        assert!(
+            outcome.problems[0].starts_with("$.avatar_photo_id: "),
+            "{bad}"
+        );
     }
 }
 

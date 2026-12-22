@@ -139,11 +139,20 @@ async fn demo_claims_no_running_listener() -> Result<()> {
     };
     for (key, value) in &rows {
         if key.starts_with("listener_heartbeat") {
-            assert!(at(value) <= finished, "{key} is ahead of the generation: {value}");
+            assert!(
+                at(value) <= finished,
+                "{key} is ahead of the generation: {value}"
+            );
         }
     }
-    let listener: Vec<_> = rows.iter().filter(|(k, _)| k.starts_with("listener_")).collect();
-    assert!(listener.is_empty(), "the demo has no listener: {listener:?}");
+    let listener: Vec<_> = rows
+        .iter()
+        .filter(|(k, _)| k.starts_with("listener_"))
+        .collect();
+    assert!(
+        listener.is_empty(),
+        "the demo has no listener: {listener:?}"
+    );
     let backup = rows
         .iter()
         .find(|(k, _)| k == "last_backup_time")

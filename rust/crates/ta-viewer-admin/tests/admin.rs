@@ -367,7 +367,11 @@ async fn token_is_returned_once_and_access_edits_revoke_only_its_sessions() {
 #[tokio::test]
 async fn a_share_link_that_has_already_expired_is_refused() {
     let (pool, app) = setup().await;
-    for past in ["2000-01-01T00:00:00Z", "2000-01-01", "2000-01-01T05:00:00+03:00"] {
+    for past in [
+        "2000-01-01T00:00:00Z",
+        "2000-01-01",
+        "2000-01-01T05:00:00+03:00",
+    ] {
         let refused = call(
             &app,
             "POST",
@@ -388,7 +392,11 @@ async fn a_share_link_that_has_already_expired_is_refused() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(rows, (0, 0), "a refused link leaves no row and no audit entry");
+    assert_eq!(
+        rows,
+        (0, 0),
+        "a refused link leaves no row and no audit entry"
+    );
     let created = call(
         &app,
         "POST",

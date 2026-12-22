@@ -108,9 +108,17 @@ async fn every_hit_names_the_account_of_its_chat() {
     let db = archive().await;
     for (scope, expected) in [
         (all(), &[1, 2][..]),
-        (ChatScope::from_columns([], Some("[2]"), None, false), &[2][..]),
+        (
+            ChatScope::from_columns([], Some("[2]"), None, false),
+            &[2][..],
+        ),
     ] {
-        let page = request(&viewer(&db, scope, false), "/api/search/messages?q=red", 200).await;
+        let page = request(
+            &viewer(&db, scope, false),
+            "/api/search/messages?q=red",
+            200,
+        )
+        .await;
         let mut seen = Vec::new();
         for hit in page["results"].as_array().unwrap() {
             let chat = &hit["chat"];

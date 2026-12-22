@@ -44,12 +44,9 @@ from rust.parity.viewer import __main__ as driver
 from rust.parity.viewer.scenarios import EPOCH, get, post
 from rust.parity.viewer.v10_shapes import (
     OPAQUE_REF,
-    V10_ADDED,
     expect_v10_added,
     expected_response,
-    listed_account,
     listed_accounts,
-    opaque_ref,
 )
 from rust.parity.viewer.wire import Peer
 
