@@ -1453,3 +1453,67 @@ async fn a_short_file_in_the_retry_pass_is_tried_again() {
     assert!(transferred(&source, "2").await.is_err());
     source.done();
 }
+
+// Chat 7 sorts first and its rows can not be written. Chat 8 still gets its
+// file. A refused session ends the pass at once.
+#[tokio::test]
+async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
+    struct Chats(Option<fn() -> Error>);
+    impl Source for Chats {
+        async fn lookup(&self, chat: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let mut m = document(41, 3);
+            m.peer_id = PeerId::user(chat).unwrap().into();
+            Ok([(1, Some(m))].into())
+        }
+    }
+    impl Transfer for Chats {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            if let Some(error) = self.0 {
+                return Err(error());
+            }
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    sql(
+        &db,
+        "UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='document',file_size=NULL
+           WHERE account_id=1;
+         CREATE TRIGGER held BEFORE UPDATE ON media WHEN OLD.chat_id=7
+           BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
+    )
+    .await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let r = p.drain(&Chats(None), 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 1));
+    let left: Vec<(i64, i32)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT chat_id,downloaded FROM media WHERE account_id=1 ORDER BY chat_id"
+    )
+    .unwrap();
+    assert_eq!(left, [(7, 0), (8, 1)]);
+    // The next run repairs it.
+    sql(&db, "DROP TRIGGER held;").await;
+    for error in [
+        || Error::Unauthorized,
+        || Error::Stopped,
+        || Error::Store,
+    ] as [fn() -> Error; 3]
+    {
+        assert!(p.drain(&Chats(Some(error)), 1).await.is_err());
+    }
+    let r = p.drain(&Chats(None), 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0));
+    // A queue that can not be read still ends the run.
+    sql(&db, "ALTER TABLE media RENAME TO held").await;
+    assert!(p.drain(&Chats(None), 1).await.is_err());
+}

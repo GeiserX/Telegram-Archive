@@ -1045,7 +1045,7 @@ impl Pass<'_> {
         mapping.media.download_document_mime_types.clear();
         let mut scope = mapping.for_account(index).ok_or(ArchiveError::Invalid)?;
         scope.filters.skip_media_chat_ids.clone_from(self.skip);
-        for (chat, mut items) in chats {
+        'chats: for (chat, mut items) in chats {
             if self.skip.contains(&chat) {
                 continue;
             }
@@ -1068,20 +1068,37 @@ impl Pass<'_> {
                     // when another row had fewer attempts.
                     group.sort_by(|left, right| left.id.cmp(&right.id));
                     for mut row in group {
-                        match reply {
+                        let done = match reply {
                             Some(m)
                                 if m.id != *id
                                     || PeerId::from(&m.peer_id).bot_api_dialog_id()
-                                        != Some(chat) => {}
+                                        != Some(chat) =>
+                            {
+                                Ok(())
+                            }
                             Some(m) if m.media.is_some() => {
-                                self.process(source, &scope, &mut row, m, &mut report)
-                                    .await?;
+                                self.process(source, &scope, &mut row, m, &mut report).await
                             }
                             _ => {
-                                self.charge(&row).await?;
                                 report.skipped += 1;
+                                self.charge(&row).await.map_err(CaptureError::from)
                             }
+                        };
+                        // As in 9.x (telegram_backup.py:3103), an archive error
+                        // costs the rest of this chat, never the next one.
+                        if let Err(CaptureError::Archive(
+                            e @ (ArchiveError::Database | ArchiveError::Storage),
+                        )) = done
+                        {
+                            ta_say::say!(
+                                Error,
+                                "telegram_backup",
+                                "Error retrying pending media for chat: {e}"
+                            );
+                            report.failed += 1;
+                            continue 'chats;
                         }
+                        done?;
                     }
                 }
             }

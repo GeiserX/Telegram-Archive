@@ -113,11 +113,16 @@ async fn transfer(
                 let Some((file_id, download)) = attachment(&media, limit) else {
                     return Ok(Err(Fetch::Unavailable));
                 };
-                if download.expected_bytes.is_some_and(|n| n > limit)
-                    || !matches_current(db, row, message, file_id)
-                        .await
-                        .map_err(|_| Error::Store)?
-                {
+                // A database error leaves this file as it is, for the next run.
+                let same = matches_current(db, row, message, file_id).await;
+                if same.is_err() {
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Media verification could not check a file: archive database operation failed"
+                    );
+                }
+                if download.expected_bytes.is_some_and(|n| n > limit) || !same.unwrap_or(false) {
                     return Ok(Err(Fetch::Unavailable));
                 }
                 thumb = video_thumb(&row.kind, &media);
@@ -772,5 +777,28 @@ mod tests {
             assert_eq!(done.is_ok(), whole);
             assert!(whole || matches!(done, Err(Fetch::Failed)));
         }
+    }
+
+    // One failed read of the archive must not look like a broken session,
+    // which ends the run.
+    #[tokio::test]
+    async fn a_database_error_in_verification_costs_one_file() {
+        use super::super::tests::{Scripted, sql, strict};
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        sql(&db, "ALTER TABLE media RENAME TO held").await;
+        let source = Scripted::new([("lookup", None)]);
+        let done = transfer(&db, &source, &cfg, &strict("3"), &video(), 1).await;
+        source.done();
+        assert!(matches!(done, Ok(Err(Fetch::Unavailable))));
+        sql(&db, "ALTER TABLE held RENAME TO media").await;
+        let source = Scripted::new([("lookup", None), ("save", None)]);
+        let done = transfer(&db, &source, &cfg, &strict("3"), &video(), 1).await;
+        assert!(matches!(done, Ok(Ok(_))));
+        // A session store that is really broken still ends it.
+        let source = Scripted::new([("lookup", Some(Error::Store))]);
+        let done = transfer(&db, &source, &cfg, &strict("3"), &video(), 1).await;
+        assert!(matches!(done, Err(Error::Store)));
     }
 }
