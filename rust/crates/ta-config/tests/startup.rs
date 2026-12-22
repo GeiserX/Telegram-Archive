@@ -573,7 +573,11 @@ fn a_folder_that_cannot_be_created_is_named() {
             ("BACKUP_PATH", path.to_str().unwrap()),
             ("SESSION_DIR", root.path().to_str().unwrap()),
         ]);
-        config.unwrap().ensure_directories().unwrap_err().to_string()
+        config
+            .unwrap()
+            .ensure_directories()
+            .unwrap_err()
+            .to_string()
     };
     let inside = file.join("backups");
     let message = error(&inside);
@@ -588,8 +592,14 @@ fn a_folder_that_cannot_be_created_is_named() {
         // Root may write anywhere, so this half needs an ordinary user.
         if fs::create_dir(locked.join("probe")).is_err() {
             let message = error(&locked.join("backups"));
-            assert!(message.contains("locked/backups: permission denied. "), "{message}");
-            assert!(message.contains("The backup container expects UID 1000."), "{message}");
+            assert!(
+                message.contains("locked/backups: permission denied. "),
+                "{message}"
+            );
+            assert!(
+                message.contains("The backup container expects UID 1000."),
+                "{message}"
+            );
             assert!(message.contains("sudo chown -R 1000:1000"), "{message}");
         }
     }

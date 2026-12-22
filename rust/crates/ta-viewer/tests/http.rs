@@ -870,7 +870,7 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
          VALUES ('endpoint-2', 'k', 'a', 'reader')";
     let stop_during_download = |child, lines: &[String]| {
         let address = lines.last().unwrap().rsplit(' ').next().unwrap();
-        let download = open_download(address, "/media/room/big");
+        let download = open_download(address, "/media/room/1_document");
         let began = std::time::Instant::now();
         stop(child, "-TERM");
         // The stop did wait for the download and then went on without it.
@@ -1047,7 +1047,10 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
     // The reason is the system's own text.
     let reason = format!("Cannot bind viewer address {address}: ");
     let last = lines.last().unwrap();
-    assert!(last.starts_with(&reason) && last.contains("os error"), "{last}");
+    assert!(
+        last.starts_with(&reason) && last.contains("os error"),
+        "{last}"
+    );
     assert_eq!(count(&file).await, 11);
     drop(busy);
 
