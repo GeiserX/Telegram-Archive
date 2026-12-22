@@ -5,12 +5,14 @@ use crate::{
     storage::{rows, with_db},
 };
 use chrono::Utc;
-use std::io::Write;
+use std::{io::Write, time::Duration};
+use ta_assets::map::{Location, Previews};
 use ta_backup::{Archive, Error, Prepared, Result};
 use ta_command::{Context, Failure, HandlerResult};
-use ta_config::{AccountScopedConfig, ChatKind};
+use ta_config::{AccountScopedConfig, CaptureDecision, ChatKind};
 use ta_db::Database;
-use ta_telegram::{Account, PeerRef};
+use ta_telegram::{Account, PeerRef, tl::enums as e};
+use tokio::time::Instant;
 
 mod telegram;
 use telegram::{Entity, Source};
@@ -140,14 +142,12 @@ pub(super) async fn run(ctx: Context<'_>, chat_id: Option<i64>) -> HandlerResult
 }
 
 /// Borrowed clients remain connected. Only the command owns shutdown.
-pub(super) async fn scan_account(
+async fn open_archive(
     db: &Database,
-    client: &Account,
-    config: AccountScopedConfig<'_>,
-    chat_id: Option<i64>,
-) -> Result<Summary> {
-    let owner = client.me().id();
-    let archive = Archive::open(
+    owner: i64,
+    config: &AccountScopedConfig<'_>,
+) -> Result<Archive> {
+    Ok(Archive::open(
         db.clone(),
         config.base.media_path.clone(),
         owner,
@@ -158,7 +158,19 @@ pub(super) async fn scan_account(
             .map_err(|_| Error::Invalid)?,
         &config.account.label,
     )
-    .await?;
+    .await?
+    .deduplicate_media(config.base.deduplicate_media)
+    .thumbnail_cache(config.base.thumbnail_cache.clone()))
+}
+
+pub(super) async fn scan_account(
+    db: &Database,
+    client: &Account,
+    config: AccountScopedConfig<'_>,
+    chat_id: Option<i64>,
+) -> Result<Summary> {
+    let owner = client.me().id();
+    let archive = open_archive(db, owner, &config).await?;
     Scan {
         db,
         archive: &archive,
@@ -180,39 +192,60 @@ struct Scan<'a, S> {
 
 impl<S: Source> Scan<'_, S> {
     async fn chats(&self, requested: Option<i64>) -> Result<Vec<i64>> {
-        if let Some(id) = requested {
-            return Ok(vec![id]);
-        }
-        let facts: Vec<(i64, String, i32)> = rows!(
+        // Even an empty chat can prevent a correction to a different peer.
+        let facts: Vec<(i64, String, i32, bool)> = rows!(
             self.db,
             fetch_all,
-            "SELECT c.id,c.type,COALESCE(u.is_bot,0) FROM chats c
-             LEFT JOIN users u ON u.id=c.id
-             WHERE c.account_id=$1 AND EXISTS (
+            "SELECT c.id,c.type,COALESCE(u.is_bot,0),EXISTS (
                SELECT 1 FROM messages m WHERE m.account_id=c.account_id AND m.chat_id=c.id
-             ) ORDER BY c.id",
+             ) FROM chats c LEFT JOIN users u ON u.id=c.id
+             WHERE c.account_id=$1 ORDER BY c.id",
             self.archive.account_id()
         )?;
-        Ok(facts
-            .into_iter()
-            .filter_map(|(id, kind, bot)| {
-                let flags = ChatKind {
-                    is_bot: kind == "private" && bot != 0,
-                    is_user: kind == "private" && bot == 0,
-                    is_group: matches!(kind.as_str(), "group" | "supergroup"),
-                    is_channel: kind == "channel",
-                };
-                self.config.should_backup_chat(id, flags).then_some(id)
-            })
-            .collect())
+        let mut filters = self.config.filters.clone();
+        if !filters.whitelist_mode() {
+            filters.normalize_filter_ids(&facts.iter().map(|row| row.0).collect());
+        }
+        if let Some(id) = requested {
+            if let Some((_, kind, bot, _)) = facts.iter().find(|row| row.0 == id)
+                && filters.capture_decision(id, ChatKind::archived(kind, *bot != 0))
+                    == CaptureDecision::Excluded
+            {
+                ta_say::err!(
+                    "The requested chat is in an exclude list. Filling gaps because you named it explicitly."
+                );
+            }
+            return Ok(vec![id]);
+        }
+        let mut selected = Vec::new();
+        let mut excluded = 0;
+        for (id, kind, bot, has_messages) in facts {
+            if !has_messages {
+                continue;
+            }
+            match filters.capture_decision(id, ChatKind::archived(&kind, bot != 0)) {
+                CaptureDecision::Selected => selected.push(id),
+                CaptureDecision::Excluded => excluded += 1,
+                CaptureDecision::Unselected => {}
+            }
+        }
+        if excluded > 0 {
+            ta_say::err!("Gap-fill skipped {excluded} stored chat(s) in exclude lists.");
+        }
+        Ok(selected)
     }
 
     async fn run(&self, requested: Option<i64>) -> Result<Summary> {
         let mut summary = Summary::default();
         let mut signed_out = false;
+        let mut rich_paused: Option<Instant> = None;
+        let mut previews = Previews::history();
         for chat in self.chats(requested).await? {
             summary.chats_scanned += 1;
-            match self.scan_chat(chat, &mut summary).await {
+            match self
+                .scan_chat(chat, &mut summary, &mut rich_paused, &mut previews)
+                .await
+            {
                 Ok(()) => {}
                 // Every later request would be rejected too.
                 Err(Error::Unauthorized) => {
@@ -238,7 +271,13 @@ impl<S: Source> Scan<'_, S> {
         Ok(summary)
     }
 
-    async fn scan_chat(&self, chat: i64, summary: &mut Summary) -> Result<()> {
+    async fn scan_chat(
+        &self,
+        chat: i64,
+        summary: &mut Summary,
+        rich_paused: &mut Option<Instant>,
+        previews: &mut Previews,
+    ) -> Result<()> {
         let Some(Entity { peer, name }) = self.source.resolve(chat).await? else {
             return Ok(());
         };
@@ -292,7 +331,15 @@ impl<S: Source> Scan<'_, S> {
             // As in Python, the summary counts completed ranges. Batches
             // committed before an interruption still narrow the next scan.
             match self
-                .fill_range(peer, chat, lo, hi, &mut summary.skipped_messages)
+                .fill_range(
+                    peer,
+                    chat,
+                    lo,
+                    hi,
+                    &mut summary.skipped_messages,
+                    rich_paused,
+                    previews,
+                )
                 .await
             {
                 Ok(count) => detail.recovered += count,
@@ -313,6 +360,7 @@ impl<S: Source> Scan<'_, S> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fill_range(
         &self,
         peer: PeerRef,
@@ -320,6 +368,8 @@ impl<S: Source> Scan<'_, S> {
         lo: i64,
         hi: i64,
         skipped: &mut usize,
+        rich_paused: &mut Option<Instant>,
+        previews: &mut Previews,
     ) -> Result<usize> {
         let mut recovered = 0;
         let mut after = i32::try_from(lo).map_err(|_| Error::Invalid)?;
@@ -330,13 +380,39 @@ impl<S: Source> Scan<'_, S> {
         while after < before.saturating_sub(1) {
             let page = self.source.page(peer, after, before).await?;
             let mut last = after;
-            for raw in page.messages {
+            for mut raw in page.messages {
                 let id = raw.id();
                 if id <= last || id >= before {
                     return Err(Error::Invalid);
                 }
                 last = id;
-                let mapped =
+                if self
+                    .config
+                    .base
+                    .should_skip_topic(chat, ta_capture::topic(&raw))
+                {
+                    continue;
+                }
+                if let e::Message::Message(m) = &mut raw
+                    && m.message.is_empty()
+                    && let Some(e::RichMessage::Message(r)) = &m.rich_message
+                    && r.part
+                    && rich_paused.is_none_or(|until| Instant::now() >= until)
+                {
+                    match self.source.rich(peer, m.id).await {
+                        Ok(rows) => complete_rich(m, rows),
+                        Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                            *rich_paused =
+                                Some(Instant::now() + Duration::from_secs(seconds.into()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let location = match &raw {
+                    e::Message::Message(m) => Location::from_message(chat, m),
+                    _ => None,
+                };
+                let (mut mapped, mut meta) =
                     match ta_capture::convert(raw, &page.names, &self.config, self.owner, chat) {
                         Ok(Some(row)) => row,
                         Ok(None) => continue,
@@ -345,12 +421,16 @@ impl<S: Source> Scan<'_, S> {
                             continue;
                         }
                     };
+                mapped.message.reactions.get_or_insert_default();
+                meta.sender = page.profiles.get(&mapped.message.sender.id).cloned();
+                let location = location.filter(|_| meta.media.is_some());
                 let mut download = telegram::DownloadOnly {
                     received: page.received,
                     source: &self.source,
                     peer,
                     message: i64::from(id),
                     file: mapped.file,
+                    metadata: Some(meta),
                     config: &self.config.base.media,
                 };
                 let prepared = self
@@ -358,7 +438,10 @@ impl<S: Source> Scan<'_, S> {
                     .prepare_recovery(chat, mapped.message, &mut download)
                     .await;
                 match prepared {
-                    Ok(row) => batch.rows.push(row),
+                    Ok(row) => {
+                        batch.rows.push(row);
+                        batch.maps.extend(location);
+                    }
                     Err(Error::Unauthorized) => return Err(Error::Unauthorized),
                     // A FloodWait from a media refresh ends the range like a
                     // FloodWait on its history page: the uncommitted batch
@@ -369,9 +452,8 @@ impl<S: Source> Scan<'_, S> {
                         continue;
                     }
                 }
-                batch.extras.extend(mapped.extra);
                 if batch.rows.len() >= batch_size {
-                    recovered += self.commit(chat, &mut batch).await?;
+                    recovered += self.commit(chat, &mut batch, previews).await?;
                 }
             }
             match page.next {
@@ -380,24 +462,57 @@ impl<S: Source> Scan<'_, S> {
                 _ => return Err(Error::Invalid),
             }
         }
-        Ok(recovered + self.commit(chat, &mut batch).await?)
+        Ok(recovered + self.commit(chat, &mut batch, previews).await?)
     }
 
-    async fn commit(&self, chat: i64, batch: &mut Batch) -> Result<usize> {
+    async fn commit(&self, chat: i64, batch: &mut Batch, previews: &mut Previews) -> Result<usize> {
         let count = batch.rows.len();
         if count > 0 {
             self.archive
-                .recover_enriched(chat, &batch.rows, &batch.extras, Utc::now().naive_utc())
+                .recover(chat, &batch.rows, Utc::now().naive_utc())
                 .await?;
             batch.rows.clear();
-            batch.extras.clear();
+            for location in batch.maps.drain(..) {
+                let _ = previews
+                    .capture(
+                        self.db,
+                        self.archive.account_id(),
+                        &self.config,
+                        Some(&self.source),
+                        location,
+                    )
+                    .await;
+            }
         }
         Ok(count)
+    }
+}
+
+fn complete_rich(original: &mut ta_telegram::tl::types::Message, rows: Vec<e::Message>) {
+    let Some(tree) = &original.rich_message else {
+        return;
+    };
+    let prefix = ta_messages::render_rich_message(&ta_capture::rich_message(tree)).0;
+    for row in rows {
+        if let e::Message::Message(m) = row
+            && m.id == original.id
+            && m.peer_id == original.peer_id
+            && m.edit_date == original.edit_date
+            && m.message.is_empty()
+            && let Some(tree @ e::RichMessage::Message(r)) = &m.rich_message
+            && !r.part
+            && ta_messages::render_rich_message(&ta_capture::rich_message(tree))
+                .0
+                .starts_with(&prefix)
+        {
+            original.rich_message = m.rich_message;
+            break;
+        }
     }
 }
 
 #[derive(Default)]
 struct Batch {
     rows: Vec<Prepared>,
-    extras: Vec<ta_capture::Extra>,
+    maps: Vec<Location>,
 }

@@ -49,7 +49,7 @@ impl DatabaseProbe {
 
     /// Accept SQLAlchemy URLs, where three slashes precede a relative SQLite path.
     pub fn from_url(url: &str) -> Result<Self, &'static str> {
-        const INVALID: &str = "Invalid DATABASE_URL";
+        const INVALID: &str = "Invalid DATABASE_URL (percent-encode @ / ? # in the password)";
         if let Some((scheme, rest)) = url.split_once(':')
             && matches!(scheme, "sqlite" | "sqlite+aiosqlite")
         {
@@ -122,5 +122,18 @@ pub(super) async fn check(State(config): State<Shared>) -> Response {
             Json(json!({"status":"degraded","database":"unreachable"})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_database_url_includes_percent_encode_advice() {
+        assert_eq!(
+            DatabaseProbe::from_url("not-a-url").err(),
+            Some("Invalid DATABASE_URL (percent-encode @ / ? # in the password)")
+        );
     }
 }

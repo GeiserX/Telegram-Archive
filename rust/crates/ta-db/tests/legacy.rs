@@ -25,13 +25,11 @@ async fn fixture(url: &str) -> (Database, sqlx::SqlitePool) {
     let Database::Sqlite(pool) = db.clone() else {
         unreachable!()
     };
-    let mut conn = pool.acquire().await.unwrap();
     sqlx::raw_sql(include_str!("021.sql"))
-        .execute(&mut *conn)
+        .execute(&pool)
         .await
         .unwrap();
-    sqlx::raw_sql(SEED).execute(&mut *conn).await.unwrap();
-    conn.return_to_pool().await;
+    sqlx::raw_sql(SEED).execute(&pool).await.unwrap();
     (db, pool)
 }
 
@@ -148,112 +146,122 @@ async fn late_failure_restores_legacy_schema_and_rows() {
 
 async fn assert_late_rollback(url: &str) {
     let (db, pool) = fixture(url).await;
-    let mut conn = pool.acquire().await.unwrap();
     if url != "sqlite::memory:" {
         sqlx::query("PRAGMA journal_mode=WAL")
-            .execute(&mut *conn)
+            .execute(&pool)
             .await
             .unwrap();
     }
     sqlx::raw_sql("CREATE TRIGGER deny BEFORE UPDATE ON alembic_version BEGIN SELECT RAISE(ABORT,'failure'); END;")
-        .execute(&mut *conn).await.unwrap();
-    conn.return_to_pool().await;
+        .execute(&pool).await.unwrap();
     assert_eq!(db.migrate().await, Err(Error::Sql));
     let after = db.capabilities().await.unwrap();
     assert_eq!(after.revision.as_deref(), Some("021"));
     assert!(!after.has_column("chats", "ref") && !after.has_table("accounts"));
-    let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chat_folder_members")
-            .fetch_one(&mut *conn)
+            .fetch_one(&pool)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA foreign_keys")
-            .fetch_one(&mut *conn)
+            .fetch_one(&pool)
             .await
             .unwrap(),
         1
     );
-    conn.return_to_pool().await;
-    drop_denial(&pool).await;
+    sqlx::query("DROP TRIGGER deny")
+        .execute(&pool)
+        .await
+        .unwrap();
     db.migrate().await.unwrap();
 }
 
-async fn drop_denial(pool: &sqlx::SqlitePool) {
-    // Pool executors return the WAL handle in a background task. Make
-    // it idle before the exclusive upgrade drains this pool's readers.
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::query("DROP TRIGGER deny")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    conn.return_to_pool().await;
-}
-
 #[tokio::test]
-async fn retry_waits_for_the_wal_connection_to_return() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use tokio::sync::Notify;
+async fn legacy_upgrade_waits_for_returning_wal_readers() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    use tokio::time::{Duration, timeout};
 
     let dir = tempfile::tempdir().unwrap();
-    let url = ta_db::sqlite_url(&dir.path().join("retry.db")).unwrap();
+    let path = dir.path().join("retry.db");
+    let url = ta_db::sqlite_url(&path).unwrap();
     let (setup, _) = fixture(&url).await;
     setup.close().await;
-    let armed = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .after_release({
-            let (armed, entered, release) = (armed.clone(), entered.clone(), release.clone());
+            let (entered, release) = (entered.clone(), release.clone());
             move |_, _| {
-                let pause = armed.swap(false, Ordering::SeqCst);
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
-                    if pause {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
+                    entered.add_permits(1);
+                    release.acquire().await.unwrap().forget();
                     Ok(true)
                 })
             }
         })
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("retry.db")),
-        )
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
         .await
         .unwrap();
     let db = Database::Sqlite(pool.clone());
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::raw_sql("PRAGMA journal_mode=WAL;
-        CREATE TRIGGER deny BEFORE UPDATE ON alembic_version BEGIN SELECT RAISE(ABORT,'failure'); END;")
-        .execute(&mut *conn).await.unwrap();
-    conn.return_to_pool().await;
-    assert_eq!(db.migrate().await, Err(Error::Sql));
 
-    // Pause the transaction-free WAL connection while sqlx returns it.
-    armed.store(true, Ordering::SeqCst);
-    let drop = drop_denial(&pool);
-    tokio::pin!(drop);
-    let early = tokio::select! {
-        biased;
-        () = &mut drop => { entered.notified().await; true },
-        () = entered.notified() => false,
-    };
-    let busy = db.migrate().await;
-    assert_eq!(busy, Err(Error::UpgradeBusy));
-    release.notify_one();
-    assert!(
-        !early,
-        "DROP TRIGGER returned before the WAL connection was idle: {busy:?}"
+    // Both reads have finished, but neither WAL handle is idle yet.
+    for _ in 0..2 {
+        sqlx::query("SELECT count(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    }
+    entered.acquire_many(2).await.unwrap().forget();
+    assert_eq!((pool.size(), pool.num_idle()), (2, 0));
+
+    // Keep polling the same upgrade while the two readers return separately.
+    let mut upgrade = std::pin::pin!(db.migrate());
+    for _ in 0..2 {
+        if let Ok(early) = timeout(Duration::from_millis(30), &mut upgrade).await {
+            panic!("upgrade finished with a WAL reader still returning: {early:?}");
+        }
+        release.add_permits(1);
+    }
+    assert_eq!(upgrade.await, Ok(()));
+}
+
+#[tokio::test]
+async fn checked_out_wal_reader_cannot_stall_upgrade_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&dir.path().join("held.db")).unwrap();
+    let (db, pool) = fixture(&url).await;
+    let mut reader = pool.acquire().await.unwrap();
+    sqlx::query("SELECT id FROM chats")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), db.migrate())
+        .await
+        .expect("upgrade waited indefinitely for its own reader");
+    assert_eq!(result, Err(Error::UpgradeBusy));
+    reader.close().await.unwrap();
+    db.migrate().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_wal_connection_still_blocks_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&dir.path().join("reader.db")).unwrap();
+    let (db, _) = fixture(&url).await;
+    let reader = Database::connect(&url).await.unwrap();
+    assert_eq!(db.migrate().await, Err(Error::UpgradeBusy));
+    assert_eq!(
+        reader.capabilities().await.unwrap().revision.as_deref(),
+        Some("021")
     );
-    drop.await;
-    assert_eq!(db.migrate().await, Ok(()));
+    reader.close().await;
+    db.migrate().await.unwrap();
 }
 
 // Python never enforces foreign keys on SQLite. A folder delete leaves its

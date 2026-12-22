@@ -15,7 +15,7 @@ pub use wire::{giveaway_until, rich as rich_message};
 
 use chrono::Utc;
 use dialogs::{Catalog, Dialog};
-pub use mapping::{Attachment, Extra, Mapped, Names, convert, names};
+pub use mapping::{Attachment, Extra, Mapped, Names, convert, map_content, names, topic};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     num::NonZeroUsize,
@@ -129,12 +129,7 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String
     let mut excluded = ta_config::Ids::new();
     if !config.whitelist_mode() {
         for (id, kind) in chats {
-            let kind = ta_config::ChatKind {
-                is_user: kind == "private",
-                is_bot: kind == "bot",
-                is_group: matches!(kind.as_str(), "group" | "supergroup"),
-                is_channel: kind == "channel",
-            };
+            let kind = ta_config::ChatKind::archived(kind, false);
             if config.explicitly_excluded(*id, kind) {
                 excluded.insert(*id);
             }
