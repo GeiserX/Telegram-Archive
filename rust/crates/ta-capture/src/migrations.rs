@@ -79,13 +79,13 @@ fn candidates(
         .collect()
 }
 
-/// As in 9.x, this costs only the new supergroup. It is saved as followed, so
+/// As in 9.x, this costs only that supergroup. It is saved as followed, so
 /// the next run captures it.
 pub(crate) fn not_captured(e: &CaptureError) {
     ta_say::say!(
         Warn,
         "telegram_backup",
-        "Could not capture a newly-followed supergroup: {e}"
+        "Could not capture a followed supergroup: {e}"
     );
 }
 
@@ -130,13 +130,7 @@ impl<S: Source> TelegramClient<'_, S> {
                 "Could not persist followed migrations. Attempting capture this run."
             );
         }
-        let admitted = match self.catalog.admit_followed(&self.source, &new).await {
-            Err(e @ CaptureError::Flood { .. }) => {
-                not_captured(&e);
-                Ids::new()
-            }
-            result => result?,
-        };
+        let admitted = self.catalog.admit_followed(&self.source, &new).await?;
         self.report.unresolved += new.len() - admitted.len();
         self.catalog.only(&admitted);
         Ok((new.len(), admitted.len()))
