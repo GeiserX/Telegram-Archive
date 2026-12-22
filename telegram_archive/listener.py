@@ -1223,9 +1223,8 @@ class TelegramListener:
                 "downloaded": True,
             }
         except Exception as e:
-            logger.warning(
-                f"Failed to download media for message {message.id}: {safe_detail(e, describe_exception(e))}"
-            )
+            detail = safe_detail(e, describe_exception(e))
+            logger.warning(f"Failed to download media for message {message.id}: {detail}")
             return None
 
     async def _store_map_preview(self, message, chat_id: int, media_type: str, existing: dict | None) -> dict | None:
