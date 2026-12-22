@@ -2119,8 +2119,11 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         vec![dig_tail],
     ));
     // Query secrets: sslpassword, options, passfile, password
-    for key in ["password", "sslpassword", "options", "passfile"] {
-        let tok = format!("qk{tag}{key}");
+    for (i, key) in ["password", "sslpassword", "options", "passfile"]
+        .iter()
+        .enumerate()
+    {
+        let tok = format!("qk{tag}v{i}z");
         url_cases.push((
             format!("postgresql://alice@127.0.0.1:1/archive?{key}={tok}"),
             vec![tok],

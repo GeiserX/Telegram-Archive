@@ -110,7 +110,7 @@ impl Target {
                         Some(socket) => socket.display().to_string(),
                         None => {
                             let h = opts.get_host();
-                            if h.contains(':') {
+                            if h.contains(':') && !h.starts_with('[') {
                                 format!("[{h}]")
                             } else {
                                 h.to_owned()
