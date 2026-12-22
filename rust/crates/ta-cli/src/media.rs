@@ -205,6 +205,8 @@ pub async fn sweep(
     client: &Account,
     scope: AccountScopedConfig<'_>,
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+    let started = std::time::Instant::now();
+    ta_say::say!(Info, "telegram_backup", "Starting backup process...");
     let cfg = scope.base;
     let media = &cfg.media;
     if media.youtube_videos_delete_existing
@@ -238,6 +240,12 @@ pub async fn sweep(
         .await
         .map_err(ta_backup::Error::from)?;
     cleanup(&db, cfg, &report, input, &skip).await?;
+    if report.dialogs > 0 {
+        let took = started.elapsed().as_secs_f64();
+        for line in finished(&db, took, report.messages).await {
+            ta_say::say!(Info, "telegram_backup", "{line}");
+        }
+    }
     let source = client.backup().with_retry(Retry {
         retries: 3,
         max_wait: std::time::Duration::from_secs(media.media_flood_sleep_threshold.max(0) as u64),
@@ -271,6 +279,37 @@ pub async fn sweep(
         }
     }
     Ok(report)
+}
+
+/// The result of a backup and the totals its last step stored.
+async fn finished(db: &Database, seconds: f64, messages: usize) -> Vec<String> {
+    let rule = "=".repeat(60);
+    let mut lines = vec![
+        rule.clone(),
+        "Backup completed successfully!".to_owned(),
+        format!("Duration: {seconds:.2} seconds"),
+        format!("New messages: {messages}"),
+    ];
+    let stored: Result<Option<(String,)>, sqlx::Error> = async {
+        Ok(rows!(
+            db,
+            fetch_optional,
+            "SELECT value FROM metadata WHERE key='cached_stats'"
+        )?)
+    }
+    .await;
+    if let Ok(Some((raw,))) = stored
+        && let Ok(stats) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        lines.extend([
+            format!("Total chats: {}", stats["chats"]),
+            format!("Total messages: {}", stats["messages"]),
+            format!("Total media files: {}", stats["media_files"]),
+            format!("Total storage: {} MB", stats["total_size_mb"]),
+        ]);
+    }
+    lines.push(rule);
+    lines
 }
 
 /// Every backup retries the media rows still pending, once, after its walk,
