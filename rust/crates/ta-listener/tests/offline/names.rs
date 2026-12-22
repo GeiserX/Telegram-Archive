@@ -1552,6 +1552,54 @@ async fn live_service_messages_keep_their_titles_and_migration_ids() {
     );
 }
 
+/// An import stores a service message without its action (ta-import, convert.rs).
+/// The live copy of a group's migration adds the action, which a backup reads to
+/// follow the group (ta-capture, migrations.rs). Text and sender stay.
+#[tokio::test]
+async fn a_live_migration_reaches_an_imported_message() {
+    let cfg = config(ACTIONS);
+    let migrated = json!({"service_type":"service","action_type":"chat_migrate_to",
+        "migrate_to_id":-1_000_000_000_007_i64});
+    let other = json!({"service_type":"service","action_type":"pin_message"});
+    for (raw, expected) in [
+        (Some("{}".to_owned()), &migrated),
+        (None, &migrated),
+        // A row about another action stays as it is.
+        (Some(other.to_string()), &other),
+    ] {
+        let (mut l, p) = setup(&cfg).await;
+        let text = "Imported Name upgraded to supergroup";
+        let chat = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,-9,'test','group',0)";
+        run(&p, chat).await;
+        sqlx::query(
+            "INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,raw_data,
+             created_at,is_outgoing,is_pinned)
+             VALUES(1,-9,1,$1,'Imported Name','2025-01-01 00:00:00',$2,$3,'2025-01-01 00:00:00',0,0)",
+        )
+        .bind(USER)
+        .bind(text)
+        .bind(&raw)
+        .execute(&p)
+        .await
+        .unwrap();
+        let live = t::MessageActionChatMigrateTo { channel_id: 7 };
+        let update = batch(vec![action_by(1, USER, live.into())]);
+        l.apply(&mut Offline, &update).await.unwrap();
+        let client = Client::default();
+        l.sender_lookup().unwrap().settle(&client).await;
+        assert!(client.users().is_empty());
+        let (stored,): (Option<String>,) = sqlx::query_as("SELECT raw_data FROM messages")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+        let stored: Value = serde_json::from_str(&stored.unwrap_or_default()).unwrap_or_default();
+        assert_eq!(&stored, expected);
+        assert_eq!(texts(&p).await, lines(&[(1, text)]));
+        assert_eq!(names(&p).await, [named(1, "Imported Name")]);
+    }
+}
+
 /// Closing a topic has no line to complete, so nobody asks for its sender when
 /// the archive knows the name.
 #[tokio::test]
