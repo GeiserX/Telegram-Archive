@@ -696,7 +696,17 @@ impl Config {
         }
         let hook = &self.event_webhook;
         if hook.enabled {
-            lines.push("EVENT_WEBHOOK enabled".into());
+            // Never the URL: it can be a credential.
+            let events: Vec<_> = hook.events.iter().map(String::as_str).collect();
+            let restriction = match hook.chat_ids.len() {
+                0 => String::new(),
+                n => format!(", restricted to {n} chat(s)"),
+            };
+            lines.push(format!(
+                "EVENT_WEBHOOK enabled - {} on {}{restriction}",
+                hook.method,
+                events.join(", ")
+            ));
             if !listener.enable_listener {
                 lines.push("EVENT_WEBHOOK_ENABLED has no effect with ENABLE_LISTENER=false".into());
             } else {

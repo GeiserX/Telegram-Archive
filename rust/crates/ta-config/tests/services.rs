@@ -99,6 +99,53 @@ fn webhook_new_messages_are_opt_in_and_need_their_listener_switch() {
     assert!(summary.contains("message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false"));
 }
 
+/// The start line of 9.x, without the URL.
+#[test]
+fn the_webhook_start_line_names_the_method_events_and_chat_count() {
+    let mut env = BTreeMap::from([
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_URL", "https://private.invalid/secret"),
+    ]);
+    let line = |env: &BTreeMap<_, _>| {
+        let lines = Config::from_map(env).unwrap().listener_summary();
+        assert!(!lines.join(" ").contains("private.invalid"));
+        let mut lines = lines.into_iter();
+        lines.find(|l| l.starts_with("EVENT_WEBHOOK enabled"))
+    };
+    let all = "EVENT_WEBHOOK enabled - POST on message_deleted, message_edited";
+    assert_eq!(line(&env).unwrap(), all);
+    env.insert("EVENT_WEBHOOK_METHOD", "put");
+    env.insert("EVENT_WEBHOOK_EVENTS", "message_new,message_deleted");
+    env.insert("EVENT_WEBHOOK_CHAT_IDS", "-2,1,-2");
+    let some =
+        "EVENT_WEBHOOK enabled - PUT on message_deleted, message_new, restricted to 2 chat(s)";
+    assert_eq!(line(&env).unwrap(), some);
+}
+
+#[test]
+fn each_bad_webhook_setting_says_that_the_event_webhook_is_disabled() {
+    for (key, bad) in [
+        ("EVENT_WEBHOOK_URL", "ftp://private.invalid/secret"),
+        ("EVENT_WEBHOOK_METHOD", "secret"),
+        ("EVENT_WEBHOOK_HEADERS", "secret"),
+        ("EVENT_WEBHOOK_EVENTS", "secret"),
+        ("EVENT_WEBHOOK_CHAT_IDS", "secret"),
+    ] {
+        let mut env = BTreeMap::from([
+            ("EVENT_WEBHOOK_ENABLED", "true"),
+            ("EVENT_WEBHOOK_URL", "https://private.invalid/secret"),
+        ]);
+        env.insert(key, bad);
+        let warnings = Config::from_map(&env).unwrap().warnings;
+        let [warning] = &warnings[..] else {
+            panic!("{warnings:?}")
+        };
+        assert!(warning.starts_with(key), "{warning}");
+        assert!(warning.ends_with(" - event webhook disabled"), "{warning}");
+        assert!(!warning.contains("secret") && !warning.contains("private.invalid"));
+    }
+}
+
 #[test]
 fn transcription_defaults_deferred_checks_and_bad_url_ordering() {
     let mut env = BTreeMap::new();
