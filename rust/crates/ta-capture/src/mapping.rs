@@ -304,7 +304,7 @@ pub(crate) fn map_history(
 }
 
 /// Only for a validated, in-scope message. No transport or storage operations.
-pub(crate) fn map_content(
+pub fn map_content(
     raw: e::Message,
     names: &Names,
     config: &AccountScopedConfig<'_>,

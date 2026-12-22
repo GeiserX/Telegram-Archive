@@ -1208,7 +1208,7 @@ mod parity_1029 {
     }
 
     impl BackupClient {
-        /// Runs the real `ta_capture::convert` mapper (same mapper `TelegramClient` runs),
+        /// Runs the real `ta_capture::map_content` mapper (same mapper `TelegramClient` runs),
         /// not a hand-rolled test copy.
         fn from_tl(
             messages: &[e::Message],
@@ -1226,7 +1226,7 @@ mod parity_1029 {
                     m.rich_message = Some(rich_tree("cut-off full text", false));
                 }
                 let Some((mut mapped, mut meta)) =
-                    ta_capture::convert(raw, names, config, owner, GROUP).unwrap()
+                    ta_capture::map_content(raw, names, config, owner, GROUP).unwrap()
                 else {
                     continue;
                 };
@@ -1505,7 +1505,7 @@ mod parity_1029 {
             .unwrap()
             .naive_utc();
 
-        // 1) Normal backup (with real ta_capture::convert mapper + map preview capture)
+        // 1) Normal backup (with real ta_capture::map_content mapper + map preview capture)
         let mut config_b = Config::from_map([
             ("BATCH_SIZE", "50"),
             ("GAP_THRESHOLD", "1"),
@@ -2333,8 +2333,8 @@ mod parity_1029 {
             "THUMBNAIL_CACHE_DIR must receive pre-generated thumbnails"
         );
         assert!(
-            !config.media_path.join(".thumbnails").exists(),
-            "default media/.thumbnails must not be used when THUMBNAIL_CACHE_DIR is set"
+            !config.media_path.join(".thumbs").exists(),
+            "default media/.thumbs must not be used when THUMBNAIL_CACHE_DIR is set"
         );
     }
 
