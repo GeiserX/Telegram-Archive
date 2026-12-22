@@ -531,6 +531,9 @@ async fn a_locked_archive_holds_the_listener_for_one_wait() {
     let mut listener = Listener::open(Database::Sqlite(pool), cfg.for_account(1).unwrap(), 100)
         .await
         .unwrap();
+    // The listener takes a reaction only for a chat of the archive.
+    let message = batch(vec![new(msg(7, 2, "two"))]);
+    listener.apply(&mut Offline, &message).await.unwrap();
     let reaction = batch(vec![react(3, false)]);
     let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let start = std::time::Instant::now();
@@ -538,4 +541,5 @@ async fn a_locked_archive_holds_the_listener_for_one_wait() {
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
     held.rollback().await.unwrap();
     listener.apply(&mut Offline, &reaction).await.unwrap();
+    assert_eq!(scalar(&other, "SELECT count FROM reactions").await, 3);
 }

@@ -48,7 +48,11 @@ mod tests {
         let pool = SqlitePool::connect_with(options.busy_timeout(Duration::from_millis(100)))
             .await
             .unwrap();
-        (dir, other.begin_with("BEGIN IMMEDIATE").await.unwrap(), pool)
+        (
+            dir,
+            other.begin_with("BEGIN IMMEDIATE").await.unwrap(),
+            pool,
+        )
     }
 
     #[tokio::test]

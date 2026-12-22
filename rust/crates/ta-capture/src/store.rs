@@ -3,7 +3,7 @@
 use crate::{dialogs::Dialog, migrations};
 use ta_backup::Result;
 use ta_config::Ids;
-use ta_db::{Database, SenderProfile, Stamp, fill, update, begin_write};
+use ta_db::{Database, SenderProfile, Stamp, begin_write, fill, update};
 
 pub(crate) struct Store {
     pub db: Database,

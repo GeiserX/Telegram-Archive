@@ -130,10 +130,11 @@ async fn backup(
             .fetch_all(&other)
             .await
             .unwrap();
-    let counted = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM metadata WHERE key='cached_stats')")
-        .fetch_one(&other)
-        .await
-        .unwrap();
+    let counted =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM metadata WHERE key='cached_stats')")
+            .fetch_one(&other)
+            .await
+            .unwrap();
     (result, stored, counted)
 }
 
