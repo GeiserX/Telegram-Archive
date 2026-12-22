@@ -2931,11 +2931,17 @@
         .lightbox-video-stage:fullscreen,
         .lightbox-video-stage:-webkit-full-screen {
             background: #000;
+            width: 100vw;
+            height: 100vh;
+            width: 100dvw;
+            height: 100dvh;
         }
         .lightbox-video-stage:fullscreen .lightbox-video,
         .lightbox-video-stage:-webkit-full-screen .lightbox-video {
             max-height: 100vh;
+            max-height: 100dvh;
             max-width: 100vw;
+            max-width: 100dvw;
         }
         .lightbox-video-center {
             pointer-events: auto;
@@ -3040,7 +3046,7 @@
             right: 0;
             bottom: 0;
             z-index: 70;
-            padding: 0 12px calc(env(safe-area-inset-bottom, 0px) + 8px);
+            padding: 0 max(12px, env(safe-area-inset-right, 0px)) calc(env(safe-area-inset-bottom, 0px) + 8px) max(12px, env(safe-area-inset-left, 0px));
             pointer-events: none;
             transition: opacity .2s ease, transform .2s ease;
         }
@@ -23452,9 +23458,40 @@
                     }
                     showLightboxVideoControls()
                 }
+                // Telegram Android enters fullscreen video in sensor landscape even
+                // when auto-rotate is off (SCREEN_ORIENTATION_SENSOR_LANDSCAPE).
+                // The Web equivalent is the Screen Orientation API, which the
+                // browser only allows while an element is fullscreen. iOS Safari
+                // refuses element fullscreen and uses its native player instead,
+                // which already rotates by itself.
+                let fullscreenOrientationLocked = false
+                const fullscreenWantsLandscape = () =>
+                    window.matchMedia?.('(pointer: coarse)')?.matches === true ||
+                    (navigator.maxTouchPoints || 0) > 0
+                const lockLandscapeForFullscreen = async () => {
+                    if (fullscreenOrientationLocked || !fullscreenWantsLandscape()) return
+                    const orientation = screen.orientation
+                    if (!orientation || typeof orientation.lock !== 'function') return
+                    try {
+                        await orientation.lock('landscape')
+                        fullscreenOrientationLocked = true
+                        // The reader may have left fullscreen while the lock was pending.
+                        if (document.fullscreenElement !== lightboxVideoStage.value) {
+                            unlockFullscreenOrientation()
+                        }
+                    } catch (e) { /* unsupported or refused: the user can still rotate */ }
+                }
+                const unlockFullscreenOrientation = () => {
+                    if (!fullscreenOrientationLocked) return
+                    fullscreenOrientationLocked = false
+                    try { screen.orientation?.unlock?.() } catch (e) { /* ignore */ }
+                }
                 const onLightboxFullscreenChange = () => {
-                    lightboxVideoFullscreen.value = !!document.fullscreenElement &&
+                    const stageFullscreen = !!document.fullscreenElement &&
                         document.fullscreenElement === lightboxVideoStage.value
+                    lightboxVideoFullscreen.value = stageFullscreen
+                    if (stageFullscreen) lockLandscapeForFullscreen()
+                    else unlockFullscreenOrientation()
                 }
                 const toggleLightboxVideoFullscreen = async () => {
                     const stage = lightboxVideoStage.value
@@ -23464,6 +23501,7 @@
                             await document.exitFullscreen()
                         } else if (stage?.requestFullscreen) {
                             await stage.requestFullscreen()
+                            await lockLandscapeForFullscreen()
                         } else if (video?.webkitEnterFullscreen) {
                             video.webkitEnterFullscreen()
                         }
@@ -23519,6 +23557,7 @@
                     if (document.fullscreenElement && document.fullscreenElement === stage) {
                         document.exitFullscreen().catch(() => {})
                     }
+                    unlockFullscreenOrientation()
                     if (document.pictureInPictureElement === video) {
                         document.exitPictureInPicture().catch(() => {})
                     }
