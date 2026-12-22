@@ -243,6 +243,20 @@ async def test_each_message_is_named_by_its_own_account(archive):
     assert own[0]["sender"] == {"name": "Onefirst Onelast", "username": "one_user"}
 
 
+async def test_a_group_that_posts_as_itself_gets_no_personal_details(archive):
+    """An anonymous admin's message has the group's id as its sender: no person, so no username."""
+    await seed(archive)
+    async with archive.db_manager.async_session_factory() as session:
+        group = await session.get(Chat, {"account_id": 2, "id": GROUP[2]})
+        group.username = "the_group"
+        message = await session.get(Message, {"account_id": 2, "chat_id": GROUP[2], "id": 4})
+        message.sender_id = GROUP[2]
+        await session.commit()
+    for grant in ({}, {"allowed_accounts": {2}}):
+        newest = (await get(places(2)["messages"], **grant)).json()[0]
+        assert (newest["id"], newest["sender_name"], newest["username"]) == (4, "Storedname", None)
+
+
 async def test_the_own_deleted_date_stays(archive):
     await seed(archive)
     async with archive.db_manager.async_session_factory() as session:
