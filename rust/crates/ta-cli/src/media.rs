@@ -17,7 +17,7 @@ macro_rules! execute {
             Database::Sqlite(pool) => {
                 let query = sqlx::query::<sqlx::Sqlite>($sql)$(.bind($arg))*;
                 async {
-                    let mut tx = ta_db::begin_write(pool, false).await?;
+                    let mut tx = ta_db::begin_write(pool).await?;
                     let done = query.execute(&mut *tx).await?;
                     tx.commit().await.map(|()| done.rows_affected())
                 }.await

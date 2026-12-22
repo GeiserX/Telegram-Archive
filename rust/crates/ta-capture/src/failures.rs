@@ -93,7 +93,7 @@ impl Store {
         let key = self.failure_key(chat);
         with_pool!(self.db, pool, {
             // Serialize the read/modify/write. No lock spans a Telegram call.
-            let mut tx = begin_write(pool, false).await?;
+            let mut tx = begin_write(pool).await?;
             let raw: Option<String> = sqlx::query_scalar(
                 "INSERT INTO metadata(key,value) VALUES($1,'{}')
                  ON CONFLICT(key) DO UPDATE SET value=metadata.value RETURNING value",
@@ -144,7 +144,7 @@ impl Store {
             if record.frozen_id > 0 && record.frozen_id <= through {
                 record.clear();
                 // Don't replace a newer freeze or give-up recorded since the read.
-                let mut tx = begin_write(pool, false).await?;
+                let mut tx = begin_write(pool).await?;
                 sqlx::query("UPDATE metadata SET value=$1 WHERE key=$2 AND value=$3")
                     .bind(record.encode())
                     .bind(&key)

@@ -41,7 +41,7 @@ impl Store {
             is_closed=0,is_pinned=0,is_hidden=0,updated_at=excluded.updated_at";
         let now = Utc::now().naive_utc();
         with_pool!(self.db, pool, {
-            let mut tx = begin_write(pool, false).await?;
+            let mut tx = begin_write(pool).await?;
             sqlx::query(SQL)
                 .bind(self.account)
                 .bind(chat)

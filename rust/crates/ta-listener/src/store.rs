@@ -107,7 +107,7 @@ impl Tx {
 
 async fn writer(db: &Database, account: i32) -> Result<Tx> {
     Ok(match db {
-        Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Sqlite(p) => Tx::Lite(ta_db::begin_write(p).await?),
         Database::Postgres(p) => {
             let mut tx = p.begin().await?;
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")

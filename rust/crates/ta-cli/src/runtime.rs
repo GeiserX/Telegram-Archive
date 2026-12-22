@@ -498,6 +498,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
@@ -1008,6 +1009,7 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
         tokio::select! { _=tokio::signal::ctrl_c()=>(), _=term.recv()=>() }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;

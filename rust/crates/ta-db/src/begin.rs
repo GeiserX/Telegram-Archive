@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The start of a backup write.
+//! The start of a write of the backup or the listener.
 use sqlx::{Database, Pool, Result, Transaction};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
+
+/// Set on a stop signal. A write that waits for a lock then does not repeat.
+pub static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Start a write as 9.x does (db/adapter.py:1085, `retry_on_locked`). Another
 /// program can hold the SQLite write lock longer than DATABASE_TIMEOUT: wait
-/// for it up to six times. Nothing is written yet, so a repeat is safe. With
-/// `live` it waits once: the update loop of the listener must not stop so long.
-pub async fn begin_write<D: Database>(db: &Pool<D>, live: bool) -> Result<Transaction<'static, D>> {
+/// for it up to six times. Nothing is written yet, so a repeat is safe. The
+/// listener waits too: it can store no update meanwhile, and a write that fails
+/// ends its connection, which loses reactions and polls. Not for the viewer.
+pub async fn begin_write<D: Database>(db: &Pool<D>) -> Result<Transaction<'static, D>> {
     let mut pauses = [100, 200, 400, 800, 1600].into_iter().enumerate();
     loop {
         let started = if D::NAME == "SQLite" {
@@ -15,8 +20,9 @@ pub async fn begin_write<D: Database>(db: &Pool<D>, live: bool) -> Result<Transa
         } else {
             db.begin().await
         };
-        let locked = matches!(&started, Err(e) if crate::sqlite_code(e).is_some_and(|c| matches!(c & 0xff, 5 | 6)));
-        let Some((attempt, pause)) = pauses.next().filter(|_| locked && !live) else {
+        let locked = !STOPPING.load(Relaxed)
+            && matches!(&started, Err(e) if crate::sqlite_code(e).is_some_and(|c| matches!(c & 0xff, 5 | 6)));
+        let Some((attempt, pause)) = pauses.next().filter(|_| locked) else {
             return started;
         };
         let pause = Duration::from_millis(pause);
@@ -58,7 +64,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_waits_for_a_lock_longer_than_one_wait() {
         let (_dir, held, pool) = locked().await;
-        let (started, ()) = tokio::join!(begin_write(&pool, false), async {
+        let (started, ()) = tokio::join!(begin_write(&pool), async {
             tokio::time::sleep(Duration::from_millis(600)).await;
             held.rollback().await.unwrap();
         });
@@ -69,11 +75,10 @@ mod tests {
     async fn a_lock_that_stays_fails_after_six_waits_and_a_stop_ends_them_at_once() {
         let (_dir, _held, pool) = locked().await;
         let start = Instant::now();
-        let stopped =
-            tokio::time::timeout(Duration::from_millis(250), begin_write(&pool, false)).await;
+        let stopped = tokio::time::timeout(Duration::from_millis(250), begin_write(&pool)).await;
         assert!(stopped.is_err() && start.elapsed() < Duration::from_secs(1));
         let start = Instant::now();
-        let error = begin_write(&pool, false).await.unwrap_err();
+        let error = begin_write(&pool).await.unwrap_err();
         assert_eq!(crate::sqlite_code(&error), Some(5));
         // Six waits of 100 ms and pauses of 3.1 s.
         assert!(start.elapsed() >= Duration::from_millis(3600));
@@ -85,7 +90,7 @@ mod tests {
         drop(held);
         pool.close().await;
         let start = Instant::now();
-        let error = begin_write(&pool, false).await.unwrap_err();
+        let error = begin_write(&pool).await.unwrap_err();
         assert!(matches!(error, sqlx::Error::PoolClosed), "{error}");
         assert!(start.elapsed() < Duration::from_millis(90));
     }

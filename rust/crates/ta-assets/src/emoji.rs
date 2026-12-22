@@ -191,7 +191,7 @@ async fn fetch<D: Future<Output = Rpc<Vec<e::Document>>>, F: Future<Output = Rpc
 }
 
 async fn charge(db: &Database, id: i64, reason: &str, below: i32) -> Result<usize, sqlx::Error> {
-    let attempt: Option<i32> = with_pool!(db, live false, tx, sqlx::query_scalar(
+    let attempt: Option<i32> = with_pool!(db, write tx, sqlx::query_scalar(
         "UPDATE custom_emoji SET attempts=attempts+1,skip_reason=CASE WHEN attempts>=2 THEN $2 ELSE NULL END
          WHERE document_id=$1 AND downloaded=0 AND skip_reason IS NULL AND attempts<$3 RETURNING attempts")
         .bind(id).bind(reason).bind(below).fetch_optional(&mut *tx).await?);
@@ -235,7 +235,7 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
     } else {
         None
     };
-    let updated = with_pool!(db, live false, tx, sqlx::query(
+    let updated = with_pool!(db, write tx, sqlx::query(
         "UPDATE custom_emoji SET mime_type=$2,width=$3,height=$4,alt=$5,text_color=$6,skip_reason=$7
          WHERE document_id=$1 AND downloaded=0 AND skip_reason IS NULL AND attempts<$8")
         .bind(doc.id).bind(mime).bind(dimensions.0).bind(dimensions.1).bind(alt)
@@ -277,8 +277,7 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
     if dir.canonicalize().is_ok_and(|p| p == dir) && complete(&path, minimum) {
         let changed = with_pool!(
             db,
-            live false,
-            tx,
+            write tx,
             sqlx::query(
                 "UPDATE custom_emoji SET downloaded=1,download_date=$3,file_name=$2
              WHERE document_id=$1 AND downloaded=0 AND skip_reason IS NULL"

@@ -17,7 +17,7 @@ mod viewer;
 #[doc(hidden)]
 pub mod viewer_log;
 
-pub use begin::begin_write;
+pub use begin::{STOPPING, begin_write};
 pub use connect::safe_database_location;
 pub use connect::{
     MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
