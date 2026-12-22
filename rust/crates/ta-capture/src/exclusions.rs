@@ -475,9 +475,10 @@ mod tests {
                 (if id==7 {"GROUPS_EXCLUDE_CHAT_IDS"} else {"PRIVATE_EXCLUDE_CHAT_IDS"}, id.to_string().as_str(),("CHAT_TYPES","private,groups,channels"),false),
                 (typed,other,("CHAT_TYPES","private,groups,channels"),true),
             ] {
-                let cfg = config(root,key,id,value,extra);
+                let mut cfg = config(root,key,id,value,extra);
                 let store = Store {db:db.clone(), account:2};
-                for _ in 0..2 {
+                for enabled in [false, true, true] {
+                    cfg.exclude_delete_existing=enabled;
                     let mut scope = cfg.for_account(2).unwrap();
                     scope.normalize_filter_ids(&store.chat_ids().await.unwrap());
                     let mut catalog = Catalog::default();
@@ -498,7 +499,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_exact_exclusions() { exact_exclusions(false).await; }
+    async fn sqlite_exact_exclusions() {
+        if !delete_fixture::inspect_warnings("dialogs::exclusions::tests::sqlite_exact_exclusions","EXCLUDE_DELETE_EXISTING",12) {
+            exact_exclusions(false).await;
+        }
+    }
     #[tokio::test]
     #[ignore = "requires the private databases from ci/integration.sh"]
     async fn postgres_exact_exclusions() { exact_exclusions(true).await; }

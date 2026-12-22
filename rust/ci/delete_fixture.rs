@@ -65,3 +65,21 @@ pub async fn check(db: &Database, root: &Path, id: i64, media: i64, chats: i64) 
     assert_eq!((rows,files),((chats,chats,media,media,media),[media==2,media==2,true,true,true]),"only the exact account may remove data for {id}");
     assert!(root.join(format!("avatars/chats/{id}.jpg")).is_file());
 }
+
+// Re-run a real cleanup in a child so the test can inspect both stderr
+// writers. The scheduler calls the same sweep again on each tick.
+pub fn inspect_warnings(test: &str, option: &str, count: usize) -> bool {
+    const CHILD: &str = "TA_TEST_EXACT_DELETE_WARNINGS";
+    if std::env::var_os(CHILD).is_some() {return false;}
+    let out=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact",test,"--nocapture"]).env(CHILD,"1").output().unwrap();
+    let err=String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(),"{err}");
+    let warnings: Vec<_>=err.lines().filter(|line|line.contains(option)).collect();
+    assert_eq!(warnings.len(),count,"expected one warning per corrected run: {err}");
+    for line in warnings {
+        assert!(line.contains("WARNING") && line.contains("1 ") && line.contains("full ID") &&
+            line.contains("-100...") && line.contains("basic group") && !line.contains('7') && !line.contains("Room"),"{line}");
+    }
+    true
+}

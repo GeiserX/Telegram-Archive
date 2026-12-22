@@ -474,8 +474,10 @@ async fn exact_skip_deletes(postgres: bool) {
         let both = format!("{other},{id}");
         for (extra, skip) in [(("CHAT_IDS",other),true),(("CHAT_IDS",both.as_str()),false),
             (("PRIORITY_CHAT_IDS",exact.as_str()),false),(("GROUPS_INCLUDE_CHAT_IDS",exact.as_str()),false)] {
-            let cfg = config(root,"SKIP_MEDIA_CHAT_IDS",id,other,extra);
-            for account in [2,2] {
+            let mut cfg = config(root,"SKIP_MEDIA_CHAT_IDS",id,other,extra);
+            for enabled in [false, true, true] {
+                cfg.media.skip_media_delete_existing = enabled;
+                let account = 2;
                 let scope = cfg.for_account(account).unwrap();
                 let report = ta_capture::Report { account_id: account as i32, completed: vec![id], ..Default::default() };
                 let resolved = skipped(&db, report.account_id, scope.skip_media_chat_ids.clone()).await.unwrap();
@@ -494,7 +496,11 @@ async fn exact_skip_deletes(postgres: bool) {
 }
 
 #[tokio::test]
-async fn sqlite_exact_skip_deletes() { exact_skip_deletes(false).await; }
+async fn sqlite_exact_skip_deletes() {
+    if !delete_fixture::inspect_warnings("media::tests::sqlite_exact_skip_deletes","SKIP_MEDIA_DELETE_EXISTING",6) {
+        exact_skip_deletes(false).await;
+    }
+}
 #[tokio::test]
 #[ignore = "requires the private databases from ci/integration.sh"]
 async fn postgres_exact_skip_deletes() { exact_skip_deletes(true).await; }
