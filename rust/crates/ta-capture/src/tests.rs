@@ -2573,6 +2573,60 @@ async fn a_deleted_account_dialog_records_the_deletion_on_its_user_row() {
     );
 }
 
+// As in 9.x (telegram_backup.py:3227), that user row never costs the chat its
+// messages.
+async fn a_failed_row_of_a_deleted_account(db: Database, refuse: &'static str) {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    match &db {
+        Database::Sqlite(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+        Database::Postgres(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+    }
+    .unwrap();
+    let mut dialog = forum_dialog();
+    (dialog.kind, dialog.forum, dialog.deleted) = (ChatKind::default(), false, true);
+    dialog.peer.id = PeerId::user(8).unwrap();
+    let mut catalog = Catalog::default();
+    catalog.insert(8, dialog);
+    let store = Store {
+        db: db.clone(),
+        account: archive.account_id(),
+    };
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let scope = config.for_account(1).unwrap();
+    let report = run_filter_sweep(&archive, store, scope, catalog, 8, None)
+        .await
+        .unwrap();
+    assert_eq!((report.completed, report.messages), (vec![8], 1));
+    let count = async |sql| people::count(&db, sql).await;
+    // The chat row of the same transaction keeps the deletion.
+    let chats = count("SELECT count(*) FROM chats WHERE account_deleted_at IS NOT NULL").await;
+    let users = count("SELECT count(*) FROM users WHERE account_deleted_at IS NOT NULL").await;
+    assert_eq!((chats, users), (1, 0));
+}
+
+#[tokio::test]
+async fn a_failed_row_of_a_deleted_account_costs_no_message() {
+    let refuse =
+        "CREATE TRIGGER no_user BEFORE INSERT ON users WHEN NEW.account_deleted_at IS NOT NULL
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    a_failed_row_of_a_deleted_account(people::sqlite().await, refuse).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_row_of_a_deleted_account_costs_no_message_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    let refuse = "CREATE FUNCTION no_user() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_user BEFORE INSERT ON users FOR EACH ROW
+        WHEN (NEW.account_deleted_at IS NOT NULL) EXECUTE FUNCTION no_user()";
+    a_failed_row_of_a_deleted_account(db, refuse).await;
+}
+
 // A link preview's photo carries no MIME type, as in 9.x. The YouTube
 // cleanup deletes only preview rows with one, the video files.
 #[tokio::test]
