@@ -56,8 +56,9 @@ INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,reply
  (3,-31,2,102,NULL,'2026-01-03 10:02:00','needle',1,0,0,0,'{}');
 -- Two copies of one group: the same message ids in both accounts. Message 3
 -- is the group posting as itself.
-INSERT INTO chats(account_id,id,ref,type,title,username,last_synced_message_id) VALUES
- (1,-41,'both-1','group','Test Group Five','own_group',0),(2,-41,'both-2','group','Test Group Five','own_group',0);
+INSERT INTO chats(account_id,id,ref,type,title,first_name,username,last_synced_message_id) VALUES
+ (1,-41,'both-1','group','Test Group Five','OwnGroup','own_group',0),
+ (2,-41,'both-2','group','Test Group Five','OwnGroup','own_group',0);
 INSERT INTO messages(account_id,chat_id,id,sender_id,date,text,reply_to_msg_id,is_outgoing,is_pinned,is_deleted,raw_data)
  SELECT account_id,-41,n,sender,'2026-01-04 10:00:00','needle',reply,0,0,0,'{}' FROM chats
  JOIN (SELECT 1 AS n,101 AS sender,NULL AS reply UNION ALL SELECT 2,102,1 UNION ALL SELECT 3,-41,2) m ON 1=1
@@ -546,6 +547,12 @@ async fn check(root: &Path, url: &str) {
         }
         if matches!(name, "two" | "pair" | "every") && preview(&answers, "other-2") != "OwnStored" {
             wrong.push(format!("{name} chat list other-2"));
+        }
+        // The last message there is the group's own. A group is no sender.
+        for (login, reference) in [("one", "both-1"), ("two", "both-2")] {
+            if name == login && preview(&answers, reference) != Value::Null {
+                wrong.push(format!("{name} chat list {reference}"));
+            }
         }
         // Each message takes its own account's row, not another granted one's.
         for (reference, id, value) in [

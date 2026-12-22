@@ -256,6 +256,34 @@ async fn cached_whitelist_peers_survive_without_channel_checkpoints() {
 }
 
 #[tokio::test]
+async fn the_names_of_a_session_file_are_kept() {
+    let mut db = connect(Path::new(":memory:")).await;
+    assert!(known_names(&mut db).await.is_err());
+    sqlx::raw_sql(
+        "CREATE TABLE entities (id INTEGER PRIMARY KEY, hash INTEGER NOT NULL,
+                                username TEXT, phone INTEGER, name TEXT, date INTEGER);
+         INSERT INTO entities VALUES (0, 42, NULL, NULL, NULL, 1),
+                                     (5, 1, 'sample', NULL, 'Sample Person', 1),
+                                     (6, 2, 'only_username', NULL, NULL, 1),
+                                     (7, 3, NULL, NULL, NULL, 1),
+                                     (-9, 0, NULL, NULL, 'Group', 1),
+                                     (-100555, 4, NULL, NULL, 'Old mark', 1),
+                                     (-1000000000008, 5, NULL, NULL, 'Channel', 1);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let names = BTreeMap::from_iter(known_names(&mut db).await.unwrap());
+    let expected = [
+        (-1_000_000_000_008, "Channel"),
+        (-9, "Group"),
+        (5, "Sample Person"),
+        (6, "only_username"),
+    ];
+    assert_eq!(names, expected.map(|(id, n)| (id, n.to_owned())).into());
+}
+
+#[tokio::test]
 async fn long_legacy_channel_marks_keep_the_modern_hash_when_both_exist() {
     let mut db = connect(Path::new(":memory:")).await;
     sqlx::raw_sql(
@@ -808,6 +836,7 @@ fn a_test_session_on_ipv6_keeps_only_test_routes() {
         auth_key: Zeroizing::new([7; 256]),
         state: None,
         peers: vec![],
+        names: vec![],
     });
     assert_eq!(options.len(), 3);
     assert_eq!(options[&2].ipv6, SocketAddrV6::new(address, 443, 0, 0));

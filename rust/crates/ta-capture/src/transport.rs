@@ -34,6 +34,10 @@ pub(crate) trait Source: Send + Sync + ta_assets::map::Source {
         hint: Option<PeerRef>,
     ) -> impl Future<Output = Result<Option<Dialog>>> + Send;
     fn page(&self, peer: PeerRef, after: i32) -> impl Future<Output = Result<HistoryPage>> + Send;
+    /// What the account's own session knows these ids as, without a request.
+    fn session_names(&self, _ids: &[i64]) -> impl Future<Output = Names> + Send {
+        std::future::ready(Names::new())
+    }
     fn description(
         &self,
         peer: PeerRef,
@@ -192,6 +196,10 @@ impl Source for Backup<'_> {
             profiles: mapping::profiles(users),
             next: history.next_after,
         })
+    }
+
+    async fn session_names(&self, ids: &[i64]) -> Names {
+        crate::session_names(self, ids).await
     }
 
     async fn description(&self, peer: PeerRef) -> Result<(Option<String>, Option<i32>)> {

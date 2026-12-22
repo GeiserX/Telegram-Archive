@@ -36,6 +36,8 @@ pub fn names(users: &[e::User], chats: &[e::Chat]) -> Names {
         let (id, title) = match chat {
             e::Chat::Chat(c) => (PeerId::chat(c.id), &c.title),
             e::Chat::Channel(c) => (PeerId::channel(c.id), &c.title),
+            e::Chat::Forbidden(c) => (PeerId::chat(c.id), &c.title),
+            e::Chat::ChannelForbidden(c) => (PeerId::channel(c.id), &c.title),
             _ => continue,
         };
         if let Some(id) = id.and_then(PeerId::bot_api_dialog_id) {

@@ -8,6 +8,7 @@ mod migrations;
 #[macro_use]
 mod store;
 mod failures;
+mod forwards;
 mod topics;
 mod transport;
 mod wire;
@@ -15,6 +16,7 @@ pub use wire::{giveaway_until, rich as rich_message, service_action};
 
 use chrono::Utc;
 use dialogs::{Catalog, Dialog};
+pub use forwards::{name_forwards, session_names, unnamed_forwards};
 pub use mapping::{Attachment, Extra, Mapped, Names, convert, map_content, names, profiles, topic};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -385,7 +387,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             tokio::time::sleep_until(earliest).await;
         }
         h.earliest = Some(Instant::now() + Duration::from_secs(1));
-        let page = match self.source.page(h.peer, after).await {
+        let mut page = match self.source.page(h.peer, after).await {
             Ok(p) => p,
             Err(err) if transport::inaccessible(&err) => {
                 h.after = None;
@@ -406,6 +408,12 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 return Err(Error::Invalid);
             }
             previous = raw.id();
+        }
+        let unnamed = unnamed_forwards(&page.messages, &page.names);
+        if !unnamed.is_empty() {
+            let session = self.source.session_names(&unnamed).await;
+            let (db, account) = (&self.store.db, self.store.account);
+            name_forwards(db, account, &mut page.messages, &page.names, &session).await;
         }
         // Only fetch a new page after draining the previous one. A slow
         // transfer must not make later rows on the page look newly observed.

@@ -9,6 +9,7 @@ use ta_telegram::{
 use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
+mod forwards;
 mod migration;
 mod receipt;
 mod staging;
@@ -136,6 +137,8 @@ struct Fake {
     script: Option<Vec<e::Message>>,
     /// The people a scripted page names, instead of its fixed author.
     people: Option<Vec<e::User>>,
+    /// What the account's own session knows people as.
+    session: Names,
     whole: Vec<e::Message>,
     check_options: bool,
     /// One message for the target and an earlier, optionally interrupted chat.
@@ -297,6 +300,11 @@ impl Source for Fake {
             names: [(8, "Author".into())].into(),
             profiles: Default::default(),
         })
+    }
+
+    async fn session_names(&self, ids: &[i64]) -> Names {
+        let known = |id| Some((id, self.session.get(&id)?.clone()));
+        ids.iter().filter_map(|&id| known(id)).collect()
     }
 
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
@@ -1845,7 +1853,8 @@ async fn postgres_atomic_history() {
         sqlx::raw_sql(ddl).execute(pool).await.unwrap();
     }
     history_scenario(db.clone(), &socket).await;
-    stored_texts_name_only_whom_the_page_names(db, &socket).await;
+    stored_texts_name_only_whom_the_page_names(db.clone(), &socket).await;
+    forwards::scenario(&db, &socket).await;
 }
 
 fn webpage(url: &str, title: &str, document: Option<e::Document>) -> e::MessageMedia {

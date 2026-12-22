@@ -45,6 +45,8 @@ struct Fake {
     downloads: Mutex<Vec<i64>>,
     /// The first downloads fail with these errors, in order.
     download_errors: Mutex<VecDeque<Error>>,
+    /// What the account's own session knows people as.
+    session: ta_capture::Names,
 }
 
 impl ta_assets::map::Source for Fake {
@@ -64,6 +66,9 @@ impl ta_assets::map::Source for Fake {
 impl Source for Fake {
     async fn rich(&self, _: PeerRef, _: i32) -> ta_telegram::Result<Vec<e::Message>> {
         Ok(vec![])
+    }
+    async fn session_names(&self, _: &[i64]) -> ta_capture::Names {
+        self.session.clone()
     }
     async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
         self.resolved.lock().unwrap().push(chat);
@@ -277,6 +282,51 @@ async fn failed_transaction_rolls_back_a_whole_batch_and_leaves_retryable_interv
         .unwrap();
     assert_eq!((retry.total_recovered, retry.errors), (2, 0));
     assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6]);
+}
+
+/// The gap fill names a forward by the same rule as the backup.
+#[tokio::test]
+async fn a_recovered_forward_takes_only_a_name_that_its_account_knows() {
+    let f = Fixture::new(&[1, 5]).await;
+    f.seed(1, 21, &[]).await;
+    f.seed(2, 23, &[]).await;
+    sqlx::raw_sql(
+        "UPDATE chats SET first_name='Own Contact' WHERE id=21;
+         UPDATE chats SET first_name='Foreign' WHERE id=23;
+         INSERT INTO users(id,first_name,is_bot) VALUES(21,'Shared',0),(22,'Shared',0),(23,'Shared',0);",
+    )
+    .execute(f.pool())
+    .await
+    .unwrap();
+    let forward = |id, user| {
+        let mut header = t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        header.from_id = Some(PeerId::user(user).unwrap().into());
+        let mut m = message(id);
+        m.fwd_from = Some(header.into());
+        m.into()
+    };
+    let mut found = page(&[], None).unwrap();
+    found.messages = vec![forward(2, 21), forward(3, 22), forward(4, 23)];
+    let mut scan = f.scan([(1, 5, Ok(found))]);
+    scan.source.session = [(22, "Session Only".to_owned())].into();
+    let report = scan.run(Some(CHAT)).await.unwrap();
+    assert_eq!((report.total_recovered, report.errors), (3, 0));
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT raw_data FROM messages WHERE account_id=1 AND id BETWEEN 2 AND 4 ORDER BY id",
+    )
+    .fetch_all(f.pool())
+    .await
+    .unwrap();
+    let names: Vec<_> = rows
+        .iter()
+        .map(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw).unwrap()["forward_from_name"].take()
+        })
+        .collect();
+    assert_eq!(
+        serde_json::json!(names),
+        serde_json::json!(["Own Contact", "Session Only", null])
+    );
 }
 
 #[tokio::test]
