@@ -153,8 +153,7 @@ fn no_other_library_record_is_enabled() {
     for level in Level::iter() {
         for target in [
             "sqlx::query",
-            "ta_db",
-            "ta_db::connect",
+            "ta_export",
             "grammers_mtsender::sender",
             "grammers_session",
             "grammers_session::message_box::adaptor",
