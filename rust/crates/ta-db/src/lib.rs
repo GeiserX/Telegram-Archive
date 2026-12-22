@@ -55,7 +55,7 @@ impl Database {
         migrate_report(self).await
     }
 
-    /// [Database::migrate_report], calling `progress` while SQLite works.
+    /// [Database::migrate_report], with SQLite and PostgreSQL index progress.
     /// See [migrate_report_with_progress].
     pub async fn migrate_report_with_progress(
         &self,
