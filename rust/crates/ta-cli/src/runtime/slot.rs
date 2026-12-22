@@ -16,7 +16,7 @@ use std::{
 };
 use ta_schedule::runtime::{Connection, JobError, JobResult, Listener};
 use tokio::{
-    sync::{Mutex as AsyncMutex, oneshot},
+    sync::{Mutex as AsyncMutex, Notify, oneshot},
     task::AbortHandle,
     time::Instant,
 };
@@ -63,7 +63,7 @@ struct Worker {
     // for teardown, so its client reference is never detached.
     done: Shared<BoxFuture<'static, Outcome>>,
     handle: AbortHandle,
-    scope: Vec<(i64,)>,
+    reload: Arc<Notify>,
     generation: u64,
     listened: Arc<AtomicBool>,
     requested: bool,
@@ -145,7 +145,7 @@ impl<C> Slot<C> {
         task: impl Future<Output = Outcome> + Send + 'static,
         stop: oneshot::Sender<()>,
         ready: oneshot::Receiver<()>,
-        scope: Vec<(i64,)>,
+        reload: Arc<Notify>,
         listened: Arc<AtomicBool>,
     ) -> JobResult {
         let mut state = self.state();
@@ -163,7 +163,7 @@ impl<C> Slot<C> {
             ready: Some(ready),
             done,
             handle,
-            scope,
+            reload,
             generation: state.generation,
             listened,
             requested: false,
@@ -175,14 +175,12 @@ impl<C> Slot<C> {
         self.state().worker.as_mut().and_then(|w| w.ready.take())
     }
 
-    /// A listener reads its tracked chats once, at open. Ask it to stop when
-    /// the scope changed; the watchdog reopens it and it is not a failure.
-    pub(super) fn reload(&self, scope: &[(i64,)]) {
-        if let Some(w) = &mut self.state().worker
-            && w.scope != scope
-        {
-            w.requested = true;
-            drop(w.stop.take());
+    /// Ask the listener to read its tracked chats again, as 9.x does after
+    /// each backup. It keeps its connection, so no reaction is missed. A
+    /// request made while it starts is kept until it runs.
+    pub(super) fn reload(&self) {
+        if let Some(w) = &self.state().worker {
+            w.reload.notify_one();
         }
     }
 
@@ -246,7 +244,7 @@ mod tests {
             },
             stop,
             ready,
-            vec![(1,)],
+            Arc::default(),
             Arc::new(AtomicBool::new(listened)),
         )
         .unwrap();
@@ -329,7 +327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_reload_is_a_clean_stop_and_a_self_ended_listener_is_not() {
+    async fn a_scope_reload_keeps_the_listener_and_a_self_ended_one_failed() {
         let slot = connected().await;
         worker(&slot, true, |_| async { Ok(()) }.boxed())
             .await
@@ -347,10 +345,14 @@ mod tests {
         })
         .await;
         gate.send(()).unwrap();
-        slot.reload(&[(1,)]);
-        assert_eq!(slot.listener(), Listener::Running, "same scope keeps it");
-        slot.reload(&[(1,), (2,)]);
-        settle(&slot).await;
+        slot.reload();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(slot.listener(), Listener::Running);
+        let reload = slot.state().worker.as_ref().unwrap().reload.clone();
+        let asked = tokio::time::timeout(Duration::from_secs(1), reload.notified());
+        assert!(asked.await.is_ok(), "the listener gets the request");
         assert_eq!(slot.close().await, Ok(()));
         assert_eq!(slot.listener(), Listener::Absent);
     }

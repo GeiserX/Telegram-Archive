@@ -1814,6 +1814,38 @@ async fn a_scope_change_with_the_envelope_applies_to_it() {
     );
 }
 
+// A reaction carries no update counter, so a stop during the reload would lose
+// it. The one that arrives with the reload is stored.
+#[tokio::test]
+async fn a_reaction_that_arrives_during_a_scope_reload_is_stored() {
+    for yields in [false, true] {
+        let config = config(&[("INCLUDE_CHAT_IDS", "7")]);
+        let (mut l, p) = setup(&config).await;
+        let update = t::UpdateMessageReactions {
+            peer: PeerId::from_bot_api_dialog_id(7).unwrap().into(),
+            msg_id: 1,
+            top_msg_id: None,
+            saved_peer_id: None,
+            reactions: aggregate(2, false),
+        };
+        let mut sweep = Sweep {
+            steps: VecDeque::from([
+                Step::Envelope(batch(vec![new(msg(7, 1, "a"))])),
+                Step::NewChat(9),
+                Step::Envelope(batch(vec![update.into()])),
+            ]),
+            pool: p.clone(),
+            reload: l.scope_reload(),
+            held: None,
+            yields,
+        };
+        assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+        assert!(sweep.steps.is_empty());
+        let q = "SELECT count(*) FROM reactions WHERE message_id=1 AND count=2";
+        assert_eq!(scalar(&p, q).await, 1, "{yields}");
+    }
+}
+
 // A reload that fails is not lost: the driver's retry on the same listener
 // applies it before the next envelope.
 #[tokio::test]
