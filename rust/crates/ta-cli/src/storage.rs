@@ -288,6 +288,22 @@ mod tests {
     }
 
     #[test]
+    fn redact_database_url_handles_at_in_password_and_unparseable_strings() {
+        let with_at =
+            Target::Url("postgresql://alice:p@ssword@db.internal:badport/archive".into())
+                .safe_location();
+        assert_eq!(with_at, "postgresql://***@db.internal:badport/archive");
+        assert!(!with_at.contains("ssword"), "leaked password tail: {with_at}");
+
+        let no_scheme = Target::Url("host=db.internal password=topsecret".into()).safe_location();
+        assert_eq!(no_scheme, "<database URL hidden>");
+
+        let no_at =
+            Target::Url("postgresql://bad[host/archive?password=leak".into()).safe_location();
+        assert_eq!(no_at, "<database URL hidden>");
+    }
+
+    #[test]
     fn padded_db_type_is_rejected_without_trimming() {
         let env = Environment::from_map([("DB_TYPE", " postgresql")]);
         let err = Target::resolve(&env)
