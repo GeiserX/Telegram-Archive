@@ -42,9 +42,9 @@ With several accounts, append `--account N` for the matching `TG_ACCOUNT_<N>_*` 
 
 Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `archive-tg auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
 
-At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr`. Use an unused session name if the first attempt created a store.
+At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr` and the same session name. Without a login, `auth` deletes the store it has just created. It keeps the store when Telegram may have accepted the login, for example after Ctrl+C while a QR code is on the screen. It also keeps it on Windows and after a forced stop. The message then says what to do.
 
-`auth` stops at the first failed login. Keep the completed stores. Retry with only the failed account configured and an unused session name. Then run `auth` separately for each account that came after it, using a fresh name for each. For each run, use the single-account settings or index the account as `TG_ACCOUNT_1_*`. Restore the full list with the working session names before running `backup` or `schedule`.
+`auth` stops at the first failed login. Keep the completed stores. Retry with only the failed account configured. If its store was kept, delete that folder first or use an unused session name. Then run `auth` separately for each account that came after it, using a fresh name for each. For each run, use the single-account settings or index the account as `TG_ACCOUNT_1_*`. Restore the full list with the working session names before running `backup` or `schedule`.
 
 Keep each session store directory, `SESSION_DIR/<name>/` with `SESSION_NAME` minus a `.session` ending, private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
 

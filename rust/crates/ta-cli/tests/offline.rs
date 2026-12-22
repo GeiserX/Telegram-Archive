@@ -754,7 +754,8 @@ fn auth_refuses_redirected_qr_and_existing_store_without_opening_transport() {
             1,
         );
         assert!(!err.contains("test-value"));
-        assert!(err.contains("QR authorization") || err.contains("Authorization failed"));
+        assert!(err.contains("Authorization failed"));
+        assert!(err.contains("terminal for interactive QR") || err.contains("SESSION_NAME"));
     }
     assert_eq!(
         fs::read_dir(f.0.path().join("session/existing"))
@@ -1129,6 +1130,63 @@ async fn html_import_warns_on_stderr_about_a_missing_page() {
         err.contains("\nwarning: messages2.html is missing from the export\n"),
         "{err}"
     );
+}
+
+/// A first `auth` that fails or gets Ctrl+C must not block the next one with
+/// the same name. Every connection goes to a local listener, never to Telegram.
+#[cfg(unix)]
+#[test]
+fn a_failed_or_interrupted_auth_leaves_its_session_name_free() {
+    let f = Fixture::new();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy.local_addr().unwrap().port().to_string();
+    let store = f.0.path().join("session/synthetic");
+    let auth = |port: &str| {
+        let mut command = f.command();
+        command
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .env("SESSION_NAME", "synthetic")
+            .env("TELEGRAM_PROXY_TYPE", "socks5")
+            .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+            .env("TELEGRAM_PROXY_PORT", port)
+            .arg("auth");
+        command
+    };
+    for _ in 0..2 {
+        let mut child = auth(&port)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The login waits for this silent proxy, so its store exists.
+        let _connection = proxy.accept().unwrap();
+        assert!(store.join("session.sqlite").exists());
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(!store.exists());
+    }
+    drop(proxy);
+    for _ in 0..2 {
+        let (_, err) = invoke(&mut auth(&port), 1);
+        assert!(
+            err.contains("Authorization failed for account 1: ") && !err.contains("SESSION_NAME"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("test-value") && !err.contains("00001"),
+            "{err}"
+        );
+        assert!(!store.exists());
+    }
 }
 
 /// A reader that goes away, as with `| head`, ends the command quietly with

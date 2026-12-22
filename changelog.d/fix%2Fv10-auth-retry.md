@@ -1,0 +1,1 @@
+- A first `auth` that fails or is stopped with Ctrl+C no longer blocks the next one with the same session name. The message now says what went wrong. The new session folder stays when Telegram may have accepted the login.

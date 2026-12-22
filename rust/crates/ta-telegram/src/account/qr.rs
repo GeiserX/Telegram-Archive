@@ -1,12 +1,13 @@
 //! Fresh-device side of https://core.telegram.org/api/qr-login.
 //! The owner approves the scan in Telegram on their other device.
-use super::{Account, Inbox, Options, PasswordToken, PhoneLogin, Prompt, interactive};
+use super::{Account, Inbox, Options, PasswordToken, PhoneLogin, Prompt, interactive, settle};
 use crate::{Backup, Error, Result, tl};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use grammers_session::updates::UpdatesLike;
 use std::{
     io::{self, IsTerminal},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tl::{
@@ -41,7 +42,7 @@ impl Account {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(Error::Invalid("terminal for interactive QR login"));
         }
-        let account = Self::fresh(dir, options, phone, api_hash).await?;
+        let (store, account) = Self::fresh(dir, options, phone, api_hash).await?;
         // Borrow the pre-existing receiver so even a scan during rendering is
         // observed. Leave the receiver in place for Account::listen.
         let finish = {
@@ -52,6 +53,7 @@ impl Account {
                 api_hash,
                 slot.as_mut().ok_or(Error::Stopped)?,
                 show_qr,
+                &store.pending,
             )
             .await?
         };
@@ -80,6 +82,7 @@ impl Account {
                     phone,
                     hash: zeroize::Zeroizing::new(String::new()),
                 },
+                &store.pending,
                 Some(PasswordToken::new(info)),
                 prompt,
             )
@@ -114,6 +117,7 @@ async fn scan(
     api_hash: &str,
     updates: &mut Inbox,
     mut show_qr: impl FnMut(&str) -> bool,
+    pending: &AtomicBool,
 ) -> Result<Finish> {
     let mut export = ExportLoginToken {
         api_id,
@@ -123,10 +127,11 @@ async fn scan(
     let request = Zeroizing::new(export.to_bytes());
     export.api_hash.zeroize();
 
+    let open = |reply: &_| matches!(reply, None | Some(LoginToken::Token(_)));
     // One final export after the last wait catches approval at the expiry boundary.
     let mut shown = false;
     for attempt in 0..=MAX_CODES {
-        let mut reply = exchange(backup, request.to_vec()).await?;
+        let mut reply = settle(pending, exchange(backup, request.to_vec()).await, open)?;
         if let Some(LoginToken::Token(code)) = reply {
             let token = Zeroizing::new(code.token);
             if attempt == MAX_CODES {
@@ -146,6 +151,8 @@ async fn scan(
                 return Err(Error::Cancelled);
             }
             shown = true;
+            // The owner can approve this code from now on.
+            pending.store(true, Relaxed);
             drop(uri);
             drop(token);
             if let Ok(result) = timeout_at(deadline, wait_for_scan(updates)).await {
@@ -155,10 +162,11 @@ async fn scan(
         }
         // A fresh, unscanned client cannot already be signed in.
         if !shown {
+            pending.store(true, Relaxed);
             return Err(Error::Protocol);
         }
         if let Some(LoginToken::MigrateTo(migration)) = reply {
-            reply = migrate(backup, migration).await?;
+            reply = settle(pending, migrate(backup, migration).await, open)?;
         }
         return match reply {
             None => Ok(Finish::Password),

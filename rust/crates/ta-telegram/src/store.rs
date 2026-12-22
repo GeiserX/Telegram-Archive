@@ -264,6 +264,27 @@ pub(crate) fn still_at(lock: &File, marker: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+/// The folder a login has just created. Dropping it deletes the folder, unless
+/// `pending` says that Telegram may have accepted the login.
+pub(crate) struct NewStore {
+    dir: PathBuf,
+    marker: File,
+    pub(crate) pending: AtomicBool,
+}
+
+impl Drop for NewStore {
+    fn drop(&mut self) {
+        // Never a folder that replaced ours. Windows keeps it: SQLite still
+        // has its files open.
+        if cfg!(unix)
+            && !*self.pending.get_mut()
+            && still_at(&self.marker, &self.dir.join(MARKER)).is_ok()
+        {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 // Keep diagnostics opaque even when grammers wraps the storage error.
 #[derive(Debug, thiserror::Error)]
 #[error("cannot access the account store")]
@@ -321,6 +342,15 @@ impl Store {
         db.into_inner().close().await?;
         drop(lease);
         Ok(())
+    }
+
+    /// Guard the folder `dir` that this store was created in.
+    pub(crate) fn guard(&self, dir: PathBuf) -> std::io::Result<NewStore> {
+        Ok(NewStore {
+            dir,
+            marker: self._lock.0.try_clone()?,
+            pending: AtomicBool::new(false),
+        })
     }
 
     async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {

@@ -218,11 +218,14 @@ fn main() -> ExitCode {
         if role == Role::Viewer {
             return ta_viewer::serve();
         }
-        // These two install their own handlers and shut down cleanly.
-        let service = matches!(command, Some(ta_command::Command::Schedule))
-            || ta_cli::entry_point()
-                .is_some_and(|e| e.ends_with(".scheduler") || e.ends_with(".listener"));
-        if !service {
+        // Services shut down cleanly on Ctrl+C. A login deletes its new store.
+        use ta_command::Command::{Auth, Schedule};
+        let module = ta_cli::entry_point().unwrap_or_default();
+        let handled = matches!(command, Some(Schedule | Auth { action: None, .. }))
+            || module.ends_with(".scheduler")
+            || module.ends_with(".listener")
+            || module.ends_with(".setup_auth");
+        if !handled {
             end_on_interrupt();
         }
         ta_command::Environment::from_map(loaded.effective())

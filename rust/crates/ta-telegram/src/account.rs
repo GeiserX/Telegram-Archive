@@ -1,7 +1,7 @@
 use crate::{
     Backup, Error, Listener, Result, Retry,
     mtproxy::{Bridge, Endpoint, Padded, Route, Socks},
-    store::Store,
+    store::{NewStore, Store},
     tl,
     updates::Inbox,
 };
@@ -13,6 +13,7 @@ use grammers_client::{
     },
 };
 use grammers_session::{Session, types::ChannelState};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use ta_config::TelegramProxy;
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -269,8 +270,23 @@ impl Login for PhoneLogin<'_> {
     }
 }
 
+/// `pending` is set before anything that can complete a login. Clear it only
+/// when Telegram's answer rules a login out: after a lost connection or a
+/// server error the request may still have signed in.
+fn settle<T>(pending: &AtomicBool, reply: Result<T>, open: fn(&T) -> bool) -> Result<T> {
+    let ruled_out = match &reply {
+        Ok(answer) => open(answer),
+        Err(Error::Rpc { code, .. }) => (400..500).contains(code),
+        Err(Error::Flood { .. } | Error::CodeExpired | Error::Unauthorized | Error::SignUp) => true,
+        Err(_) => false,
+    };
+    pending.fetch_and(!ruled_out, Relaxed);
+    reply
+}
+
 async fn interactive<L: Login, F: Future<Output = Option<String>>>(
     login: L,
+    pending: &AtomicBool,
     mut password: Option<L::Token>,
     mut prompt: impl FnMut(Prompt) -> F,
 ) -> Result<()> {
@@ -283,7 +299,9 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
         };
         let answer = Zeroizing::new(prompt(kind).await.ok_or(Error::Cancelled)?);
         attempts += 1;
-        match login.submit(password.take(), &answer).await? {
+        pending.store(true, Relaxed);
+        let step = login.submit(password.take(), &answer).await;
+        match settle(pending, step, |step| !matches!(step, Step::Done))? {
             Step::Done => return Ok(()),
             Step::RetryCode if kind == Prompt::Code => {}
             Step::RetryCode => return Err(Error::Protocol),
@@ -341,7 +359,8 @@ pub struct Account {
 
 impl Account {
     /// Initial authorization and explicit reauthorization both require a NEW
-    /// directory. Never pass an existing session as a login source.
+    /// directory. Never pass an existing session as a login source. A failed or
+    /// dropped login deletes it, unless Telegram may have accepted the login.
     pub async fn authorize_new<F: Future<Output = Option<String>>>(
         dir: &Path,
         options: Options,
@@ -349,7 +368,7 @@ impl Account {
         api_hash: &str,
         prompt: impl FnMut(Prompt) -> F,
     ) -> Result<Self> {
-        let account = Self::fresh(dir, options, phone, api_hash).await?;
+        let (store, account) = Self::fresh(dir, options, phone, api_hash).await?;
         let hash = account.request_code(phone, api_hash).await?;
         interactive(
             PhoneLogin {
@@ -357,6 +376,7 @@ impl Account {
                 phone,
                 hash,
             },
+            &store.pending,
             None,
             prompt,
         )
@@ -364,12 +384,20 @@ impl Account {
         account.finish_login(phone).await
     }
 
-    async fn fresh(dir: &Path, options: Options, phone: &str, api_hash: &str) -> Result<Self> {
+    async fn fresh(
+        dir: &Path,
+        options: Options,
+        phone: &str,
+        api_hash: &str,
+    ) -> Result<(NewStore, Self)> {
         if api_hash.is_empty() {
             return Err(Error::Invalid("API hash"));
         }
         Self::check(&options, phone)?;
-        Self::start(dir, &options, true).await
+        let dir = crate::telethon::store_dir(dir);
+        let session = crate::store::open(&dir, true).await?;
+        let store = session.guard(dir)?;
+        Ok((store, Self::start_prepared(session, &options).await?))
     }
 
     async fn finish_login(mut self, phone: &str) -> Result<Self> {
@@ -722,7 +750,7 @@ mod tests {
     #[tokio::test]
     async fn expiration_ends_the_challenge_immediately() {
         let mut prompts = 0;
-        let result = interactive(FakeLogin, None, |_| {
+        let result = interactive(FakeLogin, &AtomicBool::new(false), None, |_| {
             prompts += 1;
             ready(Some("expired".into()))
         })
@@ -757,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn password_only_login_never_prompts_for_a_code() {
         let mut attempts = 0;
-        let result = interactive(FakeLogin, Some(false), |kind| {
+        let result = interactive(FakeLogin, &AtomicBool::new(false), Some(false), |kind| {
             assert_eq!(kind, Prompt::Password);
             attempts += 1;
             ready(Some("invalid".into()))
@@ -766,7 +794,10 @@ mod tests {
         assert!(matches!(result, Err(Error::Attempts)));
         assert_eq!(attempts, 3);
         assert!(matches!(
-            interactive(FakeLogin, Some(false), |_| ready(None)).await,
+            interactive(FakeLogin, &AtomicBool::new(false), Some(false), |_| ready(
+                None
+            ))
+            .await,
             Err(Error::Cancelled)
         ));
     }
@@ -780,7 +811,7 @@ mod tests {
             (Prompt::Password, " padded "),
         ]
         .into_iter();
-        interactive(FakeLogin, None, |kind| {
+        interactive(FakeLogin, &AtomicBool::new(false), None, |kind| {
             let (want, answer) = replies.next().unwrap();
             assert_eq!(kind, want);
             ready(Some(answer.into()))
@@ -789,11 +820,14 @@ mod tests {
         .unwrap();
         assert_eq!(replies.len(), 0);
         assert!(matches!(
-            interactive(FakeLogin, None, |_| ready(None)).await,
+            interactive(FakeLogin, &AtomicBool::new(false), None, |_| ready(None)).await,
             Err(Error::Cancelled)
         ));
         assert!(matches!(
-            interactive(FakeLogin, None, |_| ready(Some("invalid".into()))).await,
+            interactive(FakeLogin, &AtomicBool::new(false), None, |_| ready(Some(
+                "invalid".into()
+            )))
+            .await,
             Err(Error::Attempts)
         ));
     }
@@ -815,6 +849,146 @@ mod tests {
         assert!(
             matches!(attempt.await, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
         );
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    // A route that refuses every connection, so nothing reaches Telegram.
+    async fn fresh(dir: &Path) -> (NewStore, Account) {
+        let mut options = Options::new(1);
+        options.proxy_url = Some("socks5://127.0.0.1:1".into());
+        let made = Account::fresh(dir, options, "123", "synthetic").await;
+        let made = made.unwrap();
+        assert!(dir.join("session.sqlite").exists());
+        made
+    }
+
+    /// Fails with the given error, or never answers.
+    struct Failing(Option<fn() -> Error>);
+
+    impl Login for Failing {
+        type Token = bool;
+        async fn submit(&self, _: Option<bool>, _: &str) -> Result<Step<bool>> {
+            match self.0 {
+                Some(error) => Err(error()),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_that_cannot_be_signed_in_leaves_its_name_free() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        // Every attempt creates the same folder, so the one before deleted it.
+        for (password, answer) in [
+            (None, Some("invalid")),
+            (None, Some("expired")),
+            (None, None),
+            (Some(false), Some("invalid")),
+            (Some(false), None),
+        ] {
+            let (store, _account) = fresh(&dir).await;
+            let answer = |_| ready(answer.map(str::to_owned));
+            let failed = interactive(FakeLogin, &store.pending, password, answer).await;
+            assert!(failed.is_err());
+        }
+        // Ctrl+C at a prompt, also after a correct code.
+        for answers in [0, 1] {
+            let (store, _account) = fresh(&dir).await;
+            let mut left = answers;
+            let login = interactive(FakeLogin, &store.pending, None, |_| {
+                left -= 1;
+                async move {
+                    if left < 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Some("code".into())
+                }
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), login)
+                    .await
+                    .is_err()
+            );
+        }
+        let (_store, _account) = fresh(&dir).await;
+        drop((_account, _store));
+        assert!(!dir.exists());
+        // The real login without a network, twice with one name.
+        for _ in 0..2 {
+            let mut options = Options::new(1);
+            options.proxy_url = Some("socks5://127.0.0.1:1".into());
+            let no_prompt =
+                |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
+            let error = Account::authorize_new(&dir, options, "123", "synthetic", no_prompt).await;
+            assert!(!matches!(error, Err(Error::File(_)) | Ok(_)));
+            assert!(!dir.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_never_deletes_a_store_that_existed_before() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        drop(crate::store::open(&dir, true).await.unwrap());
+        std::fs::write(dir.join("sentinel"), "kept").unwrap();
+        let mut options = Options::new(1);
+        options.proxy_url = Some("socks5://127.0.0.1:1".into());
+        let no_prompt = |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
+        let result = Account::authorize_new(&dir, options, "123", "synthetic", no_prompt).await;
+        assert!(dir.join("sentinel").exists(), "deleted");
+        assert!(
+            matches!(result, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_login_that_telegram_may_have_accepted_keeps_its_store() {
+        let root = tempfile::tempdir().unwrap();
+        let server = || Error::Rpc {
+            code: 500,
+            name: "INTERNAL".into(),
+            value: None,
+        };
+        for (name, failure) in [
+            ("lost", Some((|| Error::Disconnected) as fn() -> Error)),
+            ("server", Some(server)),
+            ("interrupted", None),
+        ] {
+            let dir = root.path().join(name);
+            let (store, account) = fresh(&dir).await;
+            let login = interactive(Failing(failure), &store.pending, None, |_| {
+                ready(Some("code".into()))
+            });
+            let ended = tokio::time::timeout(Duration::from_millis(50), login).await;
+            assert!(!matches!(ended, Ok(Ok(()))));
+            account.shutdown_and_close().await.unwrap();
+            drop(store);
+            crate::store::open(&dir, false).await.unwrap();
+        }
+        let dir = root.path().join("accepted");
+        let (store, account) = fresh(&dir).await;
+        interactive(FakeLogin, &store.pending, Some(true), |_| {
+            ready(Some(" padded ".into()))
+        })
+        .await
+        .unwrap();
+        account.shutdown_and_close().await.unwrap();
+        drop(store);
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_login_leaves_a_store_that_replaced_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        let (store, account) = fresh(&dir).await;
+        std::fs::rename(&dir, root.path().join("moved")).unwrap();
+        drop(crate::store::open(&dir, true).await.unwrap());
+        drop((account, store));
         crate::store::open(&dir, false).await.unwrap();
     }
 

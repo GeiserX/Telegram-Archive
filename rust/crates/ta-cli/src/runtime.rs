@@ -20,7 +20,7 @@ use ta_schedule::{
         Settings,
     },
 };
-use ta_telegram::{Account as Client, Options};
+use ta_telegram::{Account as Client, Error, Options};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 mod handoff;
@@ -899,14 +899,30 @@ pub async fn import_telethon(
     }
 }
 
+/// The real cause and what to do next. No phone number, code or password.
+fn login_failure(index: usize, error: &Error, store: &dyn std::fmt::Display, kept: bool) -> String {
+    let cause = match error {
+        Error::File(e) if e.kind() == std::io::ErrorKind::AlreadyExists => format!(
+            "{store} already exists and was not changed. Set SESSION_NAME (TG_ACCOUNT_<N>_SESSION_NAME with several accounts) to an unused name, or delete that folder if its login never worked."
+        ),
+        Error::File(e) => format!("cannot create {store}: {e}.{}", ta_config::process_user()),
+        Error::Disconnected | Error::Stopped => "no connection to Telegram.".into(),
+        Error::Attempts => "three wrong codes or passwords.".into(),
+        Error::WrongAccount => format!(
+            "this login does not have the configured phone number. Check TELEGRAM_PHONE. To go on with the same SESSION_NAME, delete {store} and run auth again."
+        ),
+        _ if kept => format!(
+            "{error}. Telegram may have accepted this login, so {store} was kept. Try backup. If it asks for a login, delete that folder and run auth again."
+        ),
+        error => format!("{error}."),
+    };
+    format!("Authorization failed for account {index}: {cause}")
+}
+
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
     for account in &ctx.config.accounts {
         let index = account.index;
-        let failed = || {
-            Failure::Failed(format!(
-                "Authorization failed for account {index}. Check settings and use a new session directory."
-            ))
-        };
+        let failed = || Failure::Failed(format!("Check the settings of account {index}."));
         let opts = options(ctx.config, index).map_err(|_| failed())?;
         let phone = account.phone.as_deref().ok_or_else(failed)?;
         let hash = account.api_hash.as_deref().ok_or_else(failed)?;
@@ -916,34 +932,48 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
                 ta_telegram::Prompt::Code => "Login code: ",
                 ta_telegram::Prompt::Password => "Two-step password: ",
             };
-            tokio::task::spawn_blocking(move || rpassword::prompt_password(label))
+            let answer = tokio::task::spawn_blocking(move || rpassword::prompt_password(label))
                 .await
-                .ok()?
-                .ok()
-                .filter(|v| !v.is_empty())
+                .ok()?;
+            // A prompt turns Ctrl+C into the signal that ends the login below.
+            if matches!(&answer, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                std::future::pending::<()>().await;
+            }
+            answer.ok().filter(|v| !v.is_empty())
         };
-        let client = if qr {
+        if qr {
             writeln!(
                 ctx.err,
                 "Scan the QR code in Telegram under Settings > Devices."
             )?;
-            Client::authorize_new_qr(&account.session_path, opts, phone, hash, show_qr, prompt)
-                .await
-        } else {
-            Client::authorize_new(&account.session_path, opts, phone, hash, prompt).await
         }
-        .map_err(|error| match error {
-            ta_telegram::Error::CodeExpired => {
-                Failure::failed("Login code expired. Retry auth with just this account and an unused session name.")
+        let dir = &account.session_path;
+        let store = ta_telegram::telethon::store_dir(dir);
+        let existed = store.exists();
+        let login = async {
+            let client = if qr {
+                Client::authorize_new_qr(dir, opts, phone, hash, show_qr, prompt).await
+            } else {
+                Client::authorize_new(dir, opts, phone, hash, prompt).await
+            }?;
+            Ok::<_, Error>(client.shutdown().await)
+        };
+        let result = tokio::select! {
+            biased;
+            Ok(()) = tokio::signal::ctrl_c() => None,
+            result = login => Some(result),
+        };
+        // Leaving the login above has deleted a store that cannot be signed in.
+        let kept = !existed && store.exists();
+        let reason = |error: &_| login_failure(index, error, &store.display(), kept);
+        let Some(result) = result else {
+            if kept {
+                ta_say::err!("{}", reason(&Error::Cancelled));
             }
-            ta_telegram::Error::QrExpired => {
-                Failure::failed("QR code expired. Retry auth --qr with just this account and an unused session name.")
-            }
-            _ => failed(),
-        })?;
-        client
-            .shutdown()
-            .await
+            std::process::exit(130);
+        };
+        result
+            .map_err(|e| Failure::Failed(reason(&e)))?
             .map_err(|_| Failure::failed("Telegram shutdown failed."))?;
         writeln!(ctx.out, "Account {index} authorized.")?;
     }
@@ -1120,14 +1150,14 @@ mod probe_tests {
     #[tokio::test]
     async fn a_flooded_probe_records_its_wait() {
         let held = slot::Slot::<()>::default();
-        let flood = ta_telegram::Error::Flood {
+        let flood = Error::Flood {
             seconds: 300,
             premium: false,
         };
         assert!(!probed(&held, Err::<(), _>(flood)));
         assert!(held.flooded());
         let fresh = slot::Slot::<()>::default();
-        assert!(probed(&fresh, Err::<(), _>(ta_telegram::Error::Stopped)));
+        assert!(probed(&fresh, Err::<(), _>(Error::Stopped)));
         assert!(!probed(&fresh, Ok(())));
         assert!(!fresh.flooded());
     }
