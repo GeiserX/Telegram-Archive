@@ -1635,3 +1635,16 @@ async fn pending_index_keeps_alembic_current_stdout_stable() {
     assert_eq!(status, "044 (head)\n");
     assert!(notice.contains("1 index pending: ix_message_versions_event_at\n"), "{notice}");
 }
+
+
+#[test]
+fn damaged_authenticated_backup_names_the_candidate() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let name = "telegram_backup.session.authenticated";
+    fs::write(folder.join(name), vec![0xa5; 3000]).unwrap();
+    let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+    assert!(err.contains(name) && err.contains("damaged"), "{err}");
+}
