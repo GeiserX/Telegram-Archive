@@ -1683,16 +1683,15 @@ mod tests {
                 "missing notice {message}: {err}"
             );
         }
+        // Only the first sweep actually saw the excluded group or channel.
+        // A dormant user on the next sweep still deserves the scan advice.
         assert_eq!(
-            err.matches("in an exclude list").count(),
-            4,
-            "missing excluded alternative advice: {err}"
+            err.matches("raise WHITELIST_RESOLVE_DIALOG_LIMIT").count(),
+            2,
+            "an unobserved exclusion suppressed scan advice: {err}"
         );
-        assert_eq!(err.matches("full ID in CHAT_IDS").count(), 4, "{err}");
-        assert!(
-            !err.contains("raise WHITELIST_RESOLVE_DIALOG_LIMIT"),
-            "{err}"
-        );
+        assert_eq!(err.matches("in an exclude list").count(), 2, "{err}");
+        assert_eq!(err.matches("full ID in CHAT_IDS").count(), 2, "{err}");
         assert!(
             !err.contains('7') && !err.contains("DELETE_EXISTING"),
             "{err}"

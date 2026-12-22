@@ -1819,6 +1819,43 @@ async fn postgres_migrate_reports_index_owned_by_another_table() {
         ).fetch_one(pool).await.unwrap();
         assert_eq!(owner, "unrelated");
     }
+    sqlx::query("DROP INDEX ix_media_transcripts_event_at")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (create, drop_object) in [
+        (
+            "CREATE TABLE ix_media_transcripts_event_at (id bigint)",
+            "DROP TABLE ix_media_transcripts_event_at",
+        ),
+        (
+            "CREATE VIEW ix_media_transcripts_event_at AS SELECT 1 AS id",
+            "DROP VIEW ix_media_transcripts_event_at",
+        ),
+        (
+            "CREATE SEQUENCE ix_media_transcripts_event_at",
+            "DROP SEQUENCE ix_media_transcripts_event_at",
+        ),
+    ] {
+        sqlx::query(create).execute(pool).await.unwrap();
+        let (_, err) = invoke(
+            f.base_command()
+                .env("DATABASE_URL", &url)
+                .env("BACKUP_PATH", f.0.path())
+                .arg("migrate"),
+            0,
+        );
+        assert!(
+            !err.contains("Built index ix_media_transcripts_event_at"),
+            "false build for {create}: {err}"
+        );
+        assert!(
+            err.contains("ix_media_transcripts_event_at") && err.contains("rename or drop"),
+            "{err}"
+        );
+        // Dropping it by its original type also proves migration left it alone.
+        sqlx::query(drop_object).execute(pool).await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -801,3 +801,66 @@ fn row_four_only_exact_entries_authorize_deletion() {
         );
     }
 }
+
+#[test]
+fn row_two_same_exclusion_list_preserves_each_spelling_and_rejects_a_third() {
+    let channel = -1_000_000_000_007_i64;
+    for key in ["GLOBAL_EXCLUDE_CHAT_IDS", "GROUPS_EXCLUDE_CHAT_IDS"] {
+        let cfg = Config::from_map([(key, "7,-7")]).unwrap();
+        for present in [-7, channel] {
+            let mut view = cfg.for_account(1).unwrap();
+            view.normalize_filter_ids(&Ids::from([present]));
+            let scope = if key.starts_with("GLOBAL") {
+                &view.global
+            } else {
+                &view.groups
+            };
+            assert_eq!(
+                scope.exclude_ids,
+                Ids::from([-7, 7]),
+                "same-list exclusions collapsed for {present}"
+            );
+            if key.starts_with("GLOBAL") {
+                assert!(!view.should_backup_chat(7, USER));
+                assert!(!view.should_backup_chat(-7, GROUP));
+                assert!(view.should_backup_chat(
+                    channel,
+                    ChatKind {
+                        is_channel: true,
+                        ..Default::default()
+                    }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn row_two_exclusion_correction_adds_the_match_and_retains_the_original() {
+    for (raw, other, first) in [("7", "-7", -7), ("-7", "7", 7)] {
+        let cfg = Config::from_map([
+            ("GLOBAL_EXCLUDE_CHAT_IDS", raw),
+            ("PRIVATE_EXCLUDE_CHAT_IDS", other),
+        ])
+        .unwrap();
+        for archive in [Ids::from([first]), Ids::from([7, -7])] {
+            let mut view = cfg.for_account(1).unwrap();
+            view.normalize_filter_ids(&archive);
+            let original = raw.parse::<i64>().unwrap();
+            assert!(
+                view.global.exclude_ids.contains(&original),
+                "correction dropped the original exclusion {raw}"
+            );
+            if archive.len() == 1 {
+                assert!(view.global.exclude_ids.contains(&first));
+                assert_eq!(view.private.exclude_ids, Ids::from([first]));
+            } else {
+                assert_eq!(view.global.exclude_ids, Ids::from([original]));
+            }
+            assert_eq!(
+                view.account.filters.global.exclude_ids,
+                Ids::from([original])
+            );
+        }
+    }
+}
