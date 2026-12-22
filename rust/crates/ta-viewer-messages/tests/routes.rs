@@ -1071,6 +1071,19 @@ async fn integer_params_use_the_shared_python_rule() {
     let path = get(&viewer, "sample-room/messages/1__0/versions", 422).await;
     assert_eq!(path["detail"][0]["loc"], json!(["path", "message_id"]));
     assert_eq!(path["detail"][0]["type"], "int_parsing");
+    for url in [
+        "sample-room/messages?limit=99999999999999999999",
+        "sample-room/messages/1/versions?limit=99999999999999999999",
+    ] {
+        let overflow = get(&viewer, url, 422).await;
+        assert_eq!(overflow["detail"][0]["type"], "less_than_equal", "{url}");
+        assert_eq!(
+            overflow["detail"][0]["loc"],
+            json!(["query", "limit"]),
+            "{url}"
+        );
+        assert_eq!(overflow["detail"][0]["ctx"], json!({"le": 500}), "{url}");
+    }
 }
 
 // F015: a pending media row whose message is gone hides nothing.

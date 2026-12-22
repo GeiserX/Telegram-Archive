@@ -279,6 +279,9 @@ async fn gallery(app: &Router, restricted: &Router) {
     let first = data(app, "/api/chats/room/media?limit=1").await;
     assert_eq!(first["has_more"], true);
     assert_eq!(first["items"][0]["id"], "2_photo");
+    let decimal = data(app, "/api/chats/room/media?limit=1.0").await;
+    assert_eq!(decimal["has_more"], true);
+    assert_eq!(decimal["items"][0]["id"], "2_photo");
     let next = data(app, "/api/chats/room/media?before_id=2_photo").await;
     let voice = &next["items"][0];
     assert_eq!(voice["media_url"], "/media/room/1_voice?v=2");

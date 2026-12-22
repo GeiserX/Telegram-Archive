@@ -105,6 +105,8 @@ def test_password_form_translates_known_503_details_and_keeps_unknown_verbatim()
             "TR:Database temporarily unavailable, please try again later",
         ),
         ("Custom upstream maintenance", "Custom upstream maintenance"),
+        ("toString", "toString"),
+        ("constructor", "constructor"),
     ]
     for detail, expected in cases:
         prelude = (

@@ -166,9 +166,14 @@ fn forbidden(what: &str) -> Error {
 }
 
 fn integer(loc: &str, name: &str, raw: &str) -> Result<i64> {
-    raw.trim().parse().map_err(|_|Error::new(StatusCode::UNPROCESSABLE_ENTITY,json!([{
-        "type":"int_parsing","loc":[loc,name],"msg":"Input should be a valid integer, unable to parse string as an integer","input":raw
-    }])))
+    ta_scope::query::integer(raw).ok_or_else(|| {
+        Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!([{
+                "type":"int_parsing","loc":[loc,name],"msg":"Input should be a valid integer, unable to parse string as an integer","input":raw
+            }]),
+        )
+    })
 }
 fn iso(time: NaiveDateTime) -> String {
     time.format(if time.and_utc().timestamp_subsec_micros() == 0 {

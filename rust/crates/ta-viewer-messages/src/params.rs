@@ -64,25 +64,22 @@ impl Params {
         }
     }
     pub fn int(&mut self, key: &str) -> Option<i64> {
-        let (location, raw) = if key == "message_id" {
-            ("path", self.message_id.take()?)
-        } else {
-            ("query", self.string(key)?)
-        };
-        let Some(n) = ta_scope::query::integer(&raw) else {
-            self.errors.push(json!({"type":"int_parsing","loc":[location,key],
-                "msg":"Input should be a valid integer, unable to parse string as an integer","input":raw}));
-            return None;
-        };
-        let minimum = if key == "limit" { 1 } else { 0 };
-        if matches!(key, "limit" | "offset") && n < minimum {
-            self.errors.push(json!({"type":"greater_than_equal","loc":[location,key],
-                "msg":format!("Input should be greater than or equal to {minimum}"),"input":raw,"ctx":{"ge":minimum}}));
-        } else if key == "limit" && n > 500 {
-            self.errors
-                .push(json!({"type":"less_than_equal","loc":[location,key],
-                "msg":"Input should be less than or equal to 500","input":raw,"ctx":{"le":500}}));
+        if key == "message_id" {
+            let raw = self.message_id.take()?;
+            let Some(n) = ta_scope::query::integer(&raw) else {
+                self.errors.push(json!({"type":"int_parsing","loc":["path",key],
+                    "msg":"Input should be a valid integer, unable to parse string as an integer","input":raw}));
+                return None;
+            };
+            return Some(n);
         }
-        Some(n)
+        let (min, max) = match key {
+            "limit" => (Some(1), Some(500)),
+            "offset" => (Some(0), None),
+            _ => (None, None),
+        };
+        let value = ta_scope::query::number(&self.query, key, min, max, &mut self.errors);
+        self.query.remove(key);
+        value
     }
 }

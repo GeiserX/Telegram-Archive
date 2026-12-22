@@ -497,6 +497,7 @@ fn single_line(value: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+        .replace('\u{0085}', "\\u0085")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
@@ -1877,7 +1878,12 @@ mod tests {
 
     #[test]
     fn migrate_escapes_line_breaks_in_redacted_url_comment() {
-        for (label, sep) in [("lf", "\n"), ("cr", "\r"), ("u2028", "\u{2028}")] {
+        for (label, sep) in [
+            ("lf", "\n"),
+            ("cr", "\r"),
+            ("u0085", "\u{0085}"),
+            ("u2028", "\u{2028}"),
+        ] {
             let raw = format!("https://u:p@host.example/api{sep}VIEWER_PORT=9000{sep}#");
             let r = report(Role::Backup, &[("TRANSCRIPTION_URL", &raw, "env")]);
             let (_, out, _) = call_real(&r, &["migrate"]);
@@ -1890,6 +1896,10 @@ mod tests {
             assert!(
                 !out.contains('\r'),
                 "{label}: raw CR remained in migrate output:\n{out:?}"
+            );
+            assert!(
+                !out.contains('\u{0085}'),
+                "{label}: raw U+0085 remained in migrate output:\n{out:?}"
             );
             assert!(
                 !out.contains('\u{2028}'),

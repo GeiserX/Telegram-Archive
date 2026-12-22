@@ -740,7 +740,7 @@ Errors come back as `{"detail": "..."}`.
 | 413 | A transcription callback body over 256 KiB |
 | 415 | `/media/open` on a type the viewer does not show inline |
 | 429 | Login rate limit, or a transcript ask limit. Comes with `Retry-After` on transcript asks |
-| 500 | Any other failure. On data routes, this includes a missing database table, a read-only database (SQLite code 8) or a full disk (SQLite code 13) on either SQLite or PostgreSQL (9.15.1 returned 503 for every SQLite `OperationalError`). The detail is always `Internal server error` |
-| 503 | Database unreachable, locked, busy or hitting a disk I/O error (SQLite code 10), database errors on authentication routes (including `POST /auth/token`) and push subscription routes (`POST /api/push/subscribe`, `POST /api/push/unsubscribe`), or no login mode configured |
+| 500 | Any other failure. On data routes, this includes a missing database table, a read-only database (SQLite code 8) or a full disk (SQLite code 13) on either SQLite or PostgreSQL (9.15.1 returned 503 for every SQLite `OperationalError`). The detail is `Internal server error`, except `POST /api/push/subscribe`, which answers `Failed to store subscription` when storing the subscription fails |
+| 503 | Database unreachable, locked, busy or hitting a disk I/O error (SQLite code 10), database errors on authentication routes (including `POST /auth/token`), `POST /api/push/unsubscribe`, and pre-write checks on `POST /api/push/subscribe`, or no login mode configured |
 
 `CORS_ORIGINS` defaults to `*` with credentials off, so a browser page on another origin cannot send the cookie. List explicit origins to turn credentials on for them. Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin` and a same-origin `Content-Security-Policy`.
