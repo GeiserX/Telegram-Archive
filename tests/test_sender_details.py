@@ -15,12 +15,15 @@ import os
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from email.utils import formatdate
 from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from PIL import Image
 from sqlalchemy import insert
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import (
     Account,
     AvatarHistory,
@@ -167,11 +170,11 @@ def photo_file(user: int, photo: int, body: bytes | None = None, mtime: int = 1_
     return path.read_bytes()
 
 
-async def get(url: str, headers: dict | None = None, **grant):
+async def get(url: str, headers: dict | None = None, method: str = "GET", **grant):
     user = web_main.UserContext(username="reader", role=grant.pop("role", "viewer"), **grant)
     web_main.app.dependency_overrides[web_main.require_auth] = lambda: user
     async with AsyncClient(transport=ASGITransport(app=web_main.app), base_url="http://test") as http:
-        return await http.get(url, headers=headers)
+        return await http.request(method, url, headers=headers)
 
 
 def places(account: int) -> dict[str, str]:
@@ -407,6 +410,103 @@ class TestPhotos:
         assert (await get(f"/media/avatar/{ref(2)}/1", kept, allowed_accounts={2})).status_code == 404
 
 
+class TestPhotoValidators:
+    """One photo URL can mean another file for another reader, so only the ETag may confirm a kept copy."""
+
+    URLS = {"sender": f"/media/avatar/{ref(1)}/1", "chat": f"/media/avatar/{ref(1, 'p')}"}
+    OLD, NEW = 1_750_000_000, 1_770_000_000
+
+    async def seed(self, archive, own: int, other: int) -> None:
+        """Account 1's own photo and a photo of account 3, which a reader without a grant gets."""
+        await seed(archive)
+        photo_file(SENDER, PHOTO[1], body=b"own-photo", mtime=own)
+        photo_file(SENDER, PHOTO[3], body=b"other-photo", mtime=other)
+        async with archive.db_manager.async_session_factory() as session:
+            chat = await session.get(Chat, {"account_id": 1, "id": SENDER})
+            chat.avatar_photo_id = None
+            session.add(AvatarHistory(account_id=1, chat_id=SENDER, photo_id=PHOTO[1], seen_at=WHEN))
+            await session.commit()
+
+    @pytest.mark.parametrize("kind", URLS)
+    @pytest.mark.parametrize("own,other", [(OLD, NEW), (NEW, OLD), (OLD, OLD)])
+    async def test_a_date_never_confirms_a_kept_photo(self, archive, kind, own, other):
+        await self.seed(archive, own, other)
+        url, grant = self.URLS[kind], {"allowed_accounts": {1}}
+        for date in (formatdate(self.OLD, usegmt=True), formatdate(self.NEW, usegmt=True)):
+            answer = await get(url, {"If-Modified-Since": date}, **grant)
+            assert (answer.status_code, answer.content) == (200, b"own-photo")
+            assert "last-modified" not in answer.headers
+            assert answer.headers["cache-control"] == "private, no-cache"
+        again = await get(url, {"If-None-Match": answer.headers["etag"], "If-Modified-Since": date}, **grant)
+        assert (again.status_code, again.content) == (304, b"")
+        assert "last-modified" not in again.headers
+
+    @pytest.mark.parametrize("kind", URLS)
+    async def test_a_copy_with_only_a_date_after_the_other_reader(self, archive, kind):
+        """Both directions: a date kept from one reader's photo, sent by the other."""
+        await self.seed(archive, self.OLD, self.NEW)
+        url, grant = self.URLS[kind], {"allowed_accounts": {1}}
+        open_reader = await get(url)
+        assert open_reader.content == b"other-photo"
+        limited = await get(url, {"If-Modified-Since": open_reader.headers["last-modified"]}, **grant)
+        assert (limited.status_code, limited.content) == (200, b"own-photo")
+        kept = {"If-None-Match": limited.headers["etag"]}
+        assert "last-modified" not in limited.headers
+        back = await get(url, kept)
+        assert (back.status_code, back.content) == (200, b"other-photo")
+
+    @pytest.mark.parametrize("kind", URLS)
+    async def test_a_part_is_only_added_to_a_copy_of_the_same_photo(self, archive, kind):
+        await self.seed(archive, self.OLD, self.OLD)
+        url, grant = self.URLS[kind], {"allowed_accounts": {1}}
+        open_reader, own = await get(url), await get(url, **grant)
+        rest = {"Range": "bytes=4-"}
+        for kept in (open_reader.headers["last-modified"], open_reader.headers["etag"], f"W/{own.headers['etag']}"):
+            answer = await get(url, rest | {"If-Range": kept}, **grant)
+            assert (answer.status_code, answer.content) == (200, b"own-photo"), kept
+        same = await get(url, rest | {"If-Range": own.headers["etag"]}, **grant)
+        assert (same.status_code, same.content) == (206, b"photo")
+        assert same.headers["etag"] == own.headers["etag"] and "last-modified" not in same.headers
+        assert (await get(url, rest, **grant)).content == b"photo"
+
+    @pytest.mark.parametrize("kind", URLS)
+    async def test_an_etag_from_before_the_update(self, archive, kind):
+        """9.15.1 built it from the file's time and size, which another photo can share."""
+        await self.seed(archive, self.OLD, self.OLD)
+        photo_file(SENDER, PHOTO[3], body=b"xyz-photo", mtime=self.OLD)
+        url = self.URLS[kind]
+        before = (await get(url)).headers
+        kept = {"If-None-Match": before["etag"], "If-Modified-Since": before["last-modified"]}
+        answer = await get(url, kept, allowed_accounts={1})
+        assert (answer.status_code, answer.content) == (200, b"own-photo")
+
+    async def test_an_open_reader_and_one_account_keep_both_validators(self, archive):
+        await seed(archive, accounts=(1,))
+        photo_file(SENDER, PHOTO[1], mtime=self.OLD)
+        for grant in ({}, {"allowed_accounts": {1}}):
+            for url in self.URLS.values():
+                first = await get(url, **grant)
+                assert first.headers["last-modified"] == formatdate(self.OLD, usegmt=True)
+                date_only = {"If-Modified-Since": first.headers["last-modified"]}
+                assert (await get(url, date_only, **grant)).status_code == 304
+
+    async def test_media_and_thumbnails_are_one_file_for_every_reader(self, archive):
+        await seed(archive)
+        folder = web_main._media_root / str(GROUP[2])
+        folder.mkdir()
+        Image.new("RGB", (64, 64), "navy").save(folder / "p.jpg")
+        for url in (f"/media/{ref(2)}/3_photo", f"/media/thumb/320/{ref(2)}/3_photo"):
+            answers = [await get(url, **grant) for grant in ({}, *(GRANTS[k] for k in GRANTS if k != "account 1"))]
+            assert {a.status_code for a in answers} == {200}, url
+            assert len({(a.content, a.headers["etag"], a.headers["last-modified"]) for a in answers}) == 1, url
+
+    async def test_photo_routes_answer_get_only(self, archive):
+        await self.seed(archive, self.OLD, self.NEW)
+        for grant in ({}, {"allowed_accounts": {1}}):
+            for url in self.URLS.values():
+                assert (await get(url, method="HEAD", **grant)).status_code == 405
+
+
 async def test_one_reader_after_another_gets_its_own_answer(archive):
     """No server-side copy of a page, a list or a photo link passes between readers."""
     await seed(archive)
@@ -510,3 +610,67 @@ async def test_a_name_in_the_event_goes_to_everyone(push):
     assert set((await push(first_name="Livefirst")).values()) == {"Livefirst: hello"}
     assert set((await push(sender_name="Livename")).values()) == {"Livename: hello"}
     assert set((await push(sender_id=None)).values()) == {"hello"}
+
+
+async def test_a_sender_that_is_no_person_gets_no_name(archive, push):
+    """A group posting as itself has a negative id, and a flag is not an id; neither names a private chat."""
+    async with archive.db_manager.async_session_factory() as session:
+        group = await session.get(Chat, {"account_id": 2, "id": GROUP[2]})
+        group.username = "the_group"
+        group.first_name = "Groupfirst"
+        await session.execute(
+            insert(Chat).values(
+                account_id=2,
+                id=1,
+                ref="refone".ljust(22, "x"),
+                type="private",
+                first_name="Numberone",
+                last_synced_message_id=0,
+                is_forum=0,
+                is_archived=0,
+            )
+        )
+        await session.commit()
+    assert set((await push(sender_id=GROUP[2])).values()) == {"hello"}
+    assert (await push(sender_id=1))["account"] == "Numberone: hello"
+    assert (await push(sender_id=True))["account"] == "hello"
+
+
+async def test_a_reply_quote_without_an_account_filter_stays_with_its_own_account(archive):
+    """Two accounts hold the same chat and ids; each reply quotes its own account's message."""
+    await seed(archive, accounts=(1, 3))
+    async with archive.db_manager.async_session_factory() as session:
+        for account, name, text in ((1, "Quotedone", "from one"), (3, "Quotedthree", "from three")):
+            await session.execute(
+                insert(Chat).values(
+                    account_id=account,
+                    id=-1001000000099,
+                    ref=f"ref{account}s".ljust(22, "x"),
+                    type="group",
+                    title="Shared",
+                    last_synced_message_id=0,
+                    is_forum=0,
+                    is_archived=0,
+                )
+            )
+            common = {"account_id": account, "chat_id": -1001000000099, "raw_data": "{}", "is_outgoing": 0}
+            for number, extra in (
+                (1, {"sender_id": SENDER, "sender_name": name, "text": text, "is_pinned": 0}),
+                (2, {"sender_id": OTHER, "text": "answer", "reply_to_msg_id": 1, "is_pinned": 1}),
+            ):
+                await session.execute(
+                    insert(Message).values(
+                        **common, id=number, date=WHEN + timedelta(minutes=number * 10 + account), **extra
+                    )
+                )
+        await session.commit()
+    expected = {("Quotedone", "from one"), ("Quotedthree", "from three")}
+    for source in SenderSource:
+        for read in (archive.get_messages_paginated, archive.get_pinned_messages):
+            rows = [m for m in await read(-1001000000099, senders=source) if m["reply_to_msg_id"]]
+            assert {(m["reply_to_sender_name"], m["reply_to_text"]) for m in rows} == expected
+        for minutes, name in ((21, "Quotedone"), (23, "Quotedthree")):
+            found = await archive.find_message_by_date_with_joins(
+                -1001000000099, WHEN + timedelta(minutes=minutes), senders=source
+            )
+            assert found["reply_to_sender_name"] == name
