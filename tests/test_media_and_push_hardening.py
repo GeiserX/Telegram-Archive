@@ -17,6 +17,7 @@ module-level guard skips those tests gracefully (they run on CI).
 """
 
 import asyncio
+import contextlib
 import io
 import resource
 import shutil
@@ -24,6 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
@@ -384,34 +386,44 @@ class TestPushFanout(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(timeout, 0)
 
     async def test_slow_endpoints_neither_block_the_loop_nor_serialize(self):
-        """A hung push service must not freeze the event loop or the other sends."""
+        """A hung push service must not freeze the event loop or the other sends.
+
+        No send can finish until this coroutine lets it, and it does so only
+        after all four have started. A fan-out that sends one after the other
+        never gets that far, and one that sends on the event loop leaves
+        nobody to release it. The timeouts only end a test that would hang.
+        """
         mgr = _make_enabled_manager()
         mgr.get_subscriptions = AsyncMock(return_value=self._subs(4))
 
-        ticks = 0
+        started, finished, never_released = [], [], []
+        release = threading.Event()
 
-        async def heartbeat():
-            nonlocal ticks
-            while True:
-                await asyncio.sleep(0.01)
-                ticks += 1
+        def held_webpush(**kwargs):
+            endpoint = kwargs["subscription_info"]["endpoint"]
+            started.append(endpoint)
+            if not release.wait(timeout=20):
+                never_released.append(endpoint)
+                release.set()  # one timeout is enough, let the others go
+            finished.append(endpoint)
 
-        def slow_webpush(**kwargs):
-            time.sleep(0.15)
+        with patch("telegram_archive.web.push.webpush", held_webpush):
+            sending = asyncio.create_task(
+                mgr.send_notification("Title", "Body", chat_id=1, account_body="account body")
+            )
+            try:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(10):
+                        while len(started) < 4:
+                            await asyncio.sleep(0.01)
+                started_while_held, finished_while_held = len(started), len(finished)
+            finally:
+                release.set()
+                sent = await sending
 
-        beat = asyncio.create_task(heartbeat())
-        try:
-            with patch("telegram_archive.web.push.webpush", slow_webpush):
-                started = time.monotonic()
-                sent = await mgr.send_notification("Title", "Body", chat_id=1, account_body="account body")
-                elapsed = time.monotonic() - started
-        finally:
-            beat.cancel()
-
+        self.assertEqual(never_released, [], "a send blocked the event loop")
+        self.assertEqual((started_while_held, finished_while_held), (4, 0), "the sends did not run concurrently")
         self.assertEqual(sent, 4)
-        # Sequential on-loop sends would be 4 x 0.15s = 0.6s with zero heartbeats.
-        self.assertLess(elapsed, 0.45, f"sends did not run concurrently (took {elapsed:.2f}s)")
-        self.assertGreater(ticks, 0, "the event loop was blocked for the whole fan-out")
 
     async def test_one_failing_endpoint_does_not_stop_the_others(self):
         """Delivery to healthy subscribers survives a broken one."""
