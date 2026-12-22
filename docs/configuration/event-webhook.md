@@ -23,7 +23,7 @@ The webhook never fires for:
 
 An album is several messages in Telegram, one per photo or video, so it fires `message_new` once for each item.
 
-`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. One case waits a little longer: when Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. If that message is edited or deleted meanwhile, those events wait behind it. They go out without the name when Telegram does not answer with one, or when about 2,000 messages already wait for a name. A restart can lose an event that waits.
+`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. Two cases wait a little longer. When Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. If that message is edited or deleted meanwhile, those events wait behind it. They go out without the name when Telegram does not answer with one, or when about 2,000 messages already wait for a name. The event of a very long formatted message also waits, because Telegram first sends only the start of its text. The event goes out with the whole text, or with the start if the request for the rest fails. An edit with such a text waits the same way. A restart can lose an event that waits.
 
 ## Prerequisites
 

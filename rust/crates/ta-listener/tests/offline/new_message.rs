@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The `message_new` webhook (#1040). The expected bodies are those that the
 //! 9.x listener sent for the same updates, with Telethon's own dispatch.
-use super::files::{Open, Slow, rich};
+use super::files::{Open, Slow as Files, rich};
 use super::names::{from, joined, user};
 use super::*;
 use serde_json::json;
@@ -976,7 +976,7 @@ async fn a_cut_text_goes_out_whole_and_once() {
             (m.peer_id, m.from_id) = (peer.peer_id.clone(), peer.from_id.clone());
             m
         };
-        let mut files = Slow::new(0);
+        let mut files = Files::new(0);
         files.texts = vec![place(rich(2, "The north lot", false, None))];
         files.broken = broken;
         let feed = [
