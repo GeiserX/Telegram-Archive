@@ -271,7 +271,9 @@ mod sqlite_codes {
             .execute(&mut *conn)
             .await
             .unwrap();
-        // Block rollback-journal creation with a directory of the same name so SQLite returns SQLITE_IOERR (code 10).
+        // Block rollback-journal creation with a directory of the same name. SQLite
+        // returns SQLITE_IOERR (10), and on Windows SQLITE_CANTOPEN (14).
+        let expected = if cfg!(windows) { 14 } else { 10 };
         let journal = dir.path().join("ioerr.db-journal");
         std::fs::create_dir(&journal).unwrap();
         let err = sqlx::query("INSERT INTO filler (id) VALUES (1)")
@@ -281,12 +283,12 @@ mod sqlite_codes {
         let code = crate::sqlite_code(&err);
         assert_eq!(
             code.map(|c| c & 0xff),
-            Some(10),
-            "expected SQLite IOERR (primary code 10), got code={code:?} err={err}"
+            Some(expected),
+            "expected primary code {expected}, got code={code:?} err={err}"
         );
         assert!(
             crate::is_unavailable_sqlx_error(&err),
-            "SQLite IOERR (code {code:?}) must map to 503 unavailable"
+            "SQLite code {code:?} must map to 503 unavailable"
         );
     }
 }
