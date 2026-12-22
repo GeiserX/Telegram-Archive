@@ -122,12 +122,22 @@ pub(crate) async fn stage_if_missing(
         return Ok(None);
     }
     let files = telethon_files(session_path);
+    let candidate_error = |path: &Path, error: Error| {
+        if path == files[0] {
+            error
+        } else {
+            Error::SessionCandidate {
+                path: path.to_owned(),
+                source: Box::new(error),
+            }
+        }
+    };
     // Probe in 9.x's order and stop at the first file present: a backup name
     // is looked at only when the files before it cannot be used, so a name
     // too long for the backup suffix never blocks the live file.
     let mut present = false;
     for file in &files {
-        if exists(file)? {
+        if exists(file).map_err(|e| candidate_error(file, e))? {
             present = true;
             break;
         }
@@ -153,7 +163,7 @@ pub(crate) async fn stage_if_missing(
     }
     let (mut damaged, mut keyless) = (None, false);
     for source in &files {
-        if !exists(source)? {
+        if !exists(source).map_err(|e| candidate_error(source, e))? {
             continue;
         }
         #[cfg(test)]
@@ -175,13 +185,14 @@ pub(crate) async fn stage_if_missing(
             // Mirror 9.x: an empty, damaged or logged-out file falls through
             // to its backups. Report the first damage if none can be used.
             Err(e @ Error::InvalidSession(_)) => {
-                damaged.get_or_insert(e);
+                damaged.get_or_insert_with(|| candidate_error(source, e));
             }
             Err(Error::Unauthorized) => keyless = true,
             // Another process finished the same import first.
             Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Ok(None);
             }
+            Err(e @ Error::File(_)) => return Err(candidate_error(source, e)),
             Err(e) => return Err(e),
         }
     }

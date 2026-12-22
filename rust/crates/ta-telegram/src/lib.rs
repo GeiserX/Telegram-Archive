@@ -43,6 +43,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("{0}")]
     InvalidSession(&'static str),
+    #[error("{}: {source}", path.display())]
+    SessionCandidate {
+        path: std::path::PathBuf,
+        source: Box<Error>,
+    },
     #[error("{0}")]
     SessionInUse(&'static str),
     #[error("invalid {0}")]
