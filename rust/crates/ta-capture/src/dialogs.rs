@@ -592,9 +592,9 @@ impl Catalog {
             ""
         };
         self.report_missing(&pending, wanted, advice);
-        // Only a completed walk proves absence. Keep exact misses in the
-        // proof even when an alternate spelling was admitted or reported.
-        if completed == Some(ScanEnd::Complete) {
+        // Reaching the limit proves absence up to that bound. Only a
+        // larger limit or a new miss needs another scan.
+        if completed.is_some() {
             proof = Proof {
                 limit,
                 ids: pending,
@@ -1607,15 +1607,29 @@ mod tests {
         for _ in 0..2 {
             let mut catalog = Catalog::default();
             catalog.insert(-7, group(7));
-            catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
-            assert_eq!(source.pages.borrow().len(), 2, "the same limit started another dialog walk");
+            catalog
+                .fallback(&source, &store, &wanted, &Ids::new(), 1)
+                .await;
+            assert_eq!(
+                source.pages.borrow().len(),
+                2,
+                "the same limit started another dialog walk"
+            );
         }
         assert_eq!(*source.retries.borrow(), [Ids::from([7]), Ids::from([7])]);
-        assert_eq!(Proof::load(&store).await, Proof { limit: 1, ids: Ids::from([7]) });
+        assert_eq!(
+            Proof::load(&store).await,
+            Proof {
+                limit: 1,
+                ids: Ids::from([7])
+            }
+        );
 
         let mut catalog = Catalog::default();
         catalog.insert(-7, group(7));
-        catalog.fallback(&source, &store, &wanted, &Ids::new(), 2).await;
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 2)
+            .await;
         assert!(source.pages.borrow().is_empty());
         assert!(catalog.peers.contains_key(&7));
         assert_eq!(catalog.primary, wanted);
@@ -1633,9 +1647,13 @@ mod tests {
         ]);
         let mut catalog = Catalog::default();
         catalog.insert(-7, group(7));
-        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 1)
+            .await;
         assert!(Proof::load(&store).await.ids.is_empty());
-        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 1)
+            .await;
         assert_eq!(catalog.primary, wanted);
         assert!(catalog.peers.contains_key(&7));
     }
@@ -1689,7 +1707,11 @@ mod tests {
         if let Ok(mode) = std::env::var(CHILD) {
             let store = store().await;
             let source = Script::default();
-            let first = if mode == "limited" { page(&[19], true) } else { page(&[], false) };
+            let first = if mode == "limited" {
+                page(&[19], true)
+            } else {
+                page(&[], false)
+            };
             source.pages.borrow_mut().push_back(Ok(first));
             let wanted = if mode == "alone" {
                 Ids::from([-7, 7])
