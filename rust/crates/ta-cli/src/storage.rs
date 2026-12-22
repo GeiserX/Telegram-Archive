@@ -104,7 +104,40 @@ impl Target {
     pub fn safe_location(&self) -> String {
         match self {
             Self::File(file) => file.display().to_string(),
-            Self::Url(url) => redact_database_url(url),
+            Self::Url(url) => {
+                if let Ok(opts) = ta_db::postgres_options(url) {
+                    let host = match opts.get_socket() {
+                        Some(socket) => socket.display().to_string(),
+                        None => {
+                            let h = opts.get_host();
+                            if h.contains(':') {
+                                format!("[{h}]")
+                            } else {
+                                h.to_owned()
+                            }
+                        }
+                    };
+                    return format!(
+                        "postgresql://{}:***@{host}:{}/{}",
+                        opts.get_username(),
+                        opts.get_port(),
+                        opts.get_database().unwrap_or_default()
+                    );
+                }
+                if let Some(("sqlite" | "sqlite+aiosqlite", rest)) = url.split_once(':') {
+                    let target = rest
+                        .strip_prefix("///")
+                        .or_else(|| rest.strip_prefix("//"))
+                        .unwrap_or(rest);
+                    let path = target.split_once('?').map_or(target, |(p, _)| p);
+                    if !path.is_empty()
+                        && let Ok(opts) = path.parse::<sqlx::sqlite::SqliteConnectOptions>()
+                    {
+                        return opts.get_filename().display().to_string();
+                    }
+                }
+                "<database URL hidden>".to_owned()
+            }
         }
     }
 
@@ -118,37 +151,6 @@ impl Target {
     async fn open(self, timeout: f64) -> ta_db::Result<Database> {
         Database::connect_with_timeout(&self.database_url()?, timeout).await
     }
-}
-
-fn redact_database_url(raw: &str) -> String {
-    if let Ok(mut url) = Url::parse(raw) {
-        if url.password().is_some() {
-            let _ = url.set_password(Some("***"));
-        }
-        if url.query().is_some() {
-            let pairs: Vec<(String, String)> = url
-                .query_pairs()
-                .map(|(k, v)| {
-                    if k.eq_ignore_ascii_case("password") {
-                        (k.into_owned(), "***".to_owned())
-                    } else {
-                        (k.into_owned(), v.into_owned())
-                    }
-                })
-                .collect();
-            url.query_pairs_mut().clear().extend_pairs(pairs);
-        }
-        return url.to_string();
-    }
-    if let Some((scheme, rest)) = raw.split_once("://") {
-        let head = rest.split_once("?").map_or(rest, |(h, _)| h);
-        if let Some((_, host)) = head.rsplit_once("@")
-            && !host.is_empty()
-        {
-            return format!("{scheme}://***@{host}");
-        }
-    }
-    "<database URL hidden>".to_owned()
 }
 
 fn logs_info(env: &Environment) -> bool {
@@ -294,7 +296,7 @@ mod tests {
     fn redact_database_url_handles_at_in_password_and_unparseable_strings() {
         let with_at = Target::Url("postgresql://alice:p@ssword@db.internal:badport/archive".into())
             .safe_location();
-        assert_eq!(with_at, "postgresql://***@db.internal:badport/archive");
+        assert_eq!(with_at, "<database URL hidden>");
         assert!(
             !with_at.contains("ssword"),
             "leaked password tail: {with_at}"
@@ -312,9 +314,7 @@ mod tests {
     fn safe_location_never_leaks_derived_passwords_or_query_secrets() {
         let tag = std::process::id();
         let mut secrets = Vec::new();
-        let make_secret = |label: &str, sep: &str| {
-            format!("sec{tag}{label}{sep}tail{tag}")
-        };
+        let make_secret = |label: &str, sep: &str| format!("sec{tag}{label}{sep}tail{tag}");
         let mut cases = Vec::new();
         for (label, raw_sep, enc_sep) in [
             ("sl", "/", "%2F"),
@@ -330,8 +330,12 @@ mod tests {
             secrets.push(raw_pw.clone());
             secrets.push(format!("sec{tag}{label}"));
             secrets.push(format!("tail{tag}"));
-            cases.push(format!("postgresql://alice:{raw_pw}@db.invalid:5433/archive"));
-            cases.push(format!("postgresql://alice:{enc_pw}@db.invalid:5433/archive"));
+            cases.push(format!(
+                "postgresql://alice:{raw_pw}@db.invalid:5433/archive"
+            ));
+            cases.push(format!(
+                "postgresql://alice:{enc_pw}@db.invalid:5433/archive"
+            ));
         }
         // Specific CodeRabbit repro: numeric prefix + `/` before `@`
         let slash_pw = format!("1234/abc{tag}");
@@ -363,7 +367,11 @@ mod tests {
                 for start in 0..bytes.len().saturating_sub(2) {
                     let piece = &secret[start..start + 3];
                     if piece.chars().all(|c| c.is_ascii_alphanumeric())
-                        && !["sec", "tai", "ail", "abc", "val", "opt", "ion", "pas", "ass", "swo", "wor", "ord", "ssl", "fil", "ile"].contains(&piece)
+                        && ![
+                            "sec", "tai", "ail", "abc", "val", "opt", "ion", "pas", "ass", "swo",
+                            "wor", "ord", "ssl", "fil", "ile",
+                        ]
+                        .contains(&piece)
                     {
                         assert!(
                             !shown.contains(piece),
@@ -375,15 +383,18 @@ mod tests {
         }
         // Verify exact normalized shapes
         assert_eq!(
-            Target::Url(format!("postgresql://alice:{slash_pw}@db.invalid/archive")).safe_location(),
+            Target::Url(format!("postgresql://alice:{slash_pw}@db.invalid/archive"))
+                .safe_location(),
             "postgresql://alice:***@db.invalid:5432/archive"
         );
         assert_eq!(
-            Target::Url("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".into()).safe_location(),
+            Target::Url("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".into())
+                .safe_location(),
             "postgresql://alice:***@/tmp/pg:5432/archive"
         );
         assert_eq!(
-            Target::Url(format!("postgresql://alice:ipv6pw{tag}@[::1]:5433/archive")).safe_location(),
+            Target::Url(format!("postgresql://alice:ipv6pw{tag}@[::1]:5433/archive"))
+                .safe_location(),
             "postgresql://alice:***@[::1]:5433/archive"
         );
         assert_eq!(

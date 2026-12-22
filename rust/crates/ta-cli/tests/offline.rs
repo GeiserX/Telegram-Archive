@@ -2086,3 +2086,124 @@ async fn explicit_import_names_the_dangling_live_link() {
         "{err}"
     );
 }
+
+#[test]
+fn shipped_binary_never_leaks_database_secrets_in_any_command() {
+    let f = Fixture::new();
+    let tag = std::process::id();
+    let mut url_cases: Vec<(String, Vec<String>)> = Vec::new();
+    for (label, raw_sep, enc_sep) in [
+        ("sl", "/", "%2F"),
+        ("at", "@", "%40"),
+        ("co", ":", "%3A"),
+        ("qm", "?", "%3F"),
+        ("hs", "#", "%23"),
+        ("pc", "%", "%25"),
+        ("sp", " ", "%20"),
+    ] {
+        let head = format!("kx{tag}{label}");
+        let tail = format!("zq{tag}{label}");
+        url_cases.push((
+            format!("postgresql://alice:{head}{raw_sep}{tail}@127.0.0.1:1/archive"),
+            vec![head.clone(), tail.clone()],
+        ));
+        url_cases.push((
+            format!("postgresql://alice:{head}{enc_sep}{tail}@127.0.0.1:1/archive"),
+            vec![head, tail],
+        ));
+    }
+    // Digits-only password prefix with raw `/`
+    let dig_tail = format!("dg{tag}pw");
+    url_cases.push((
+        format!("postgresql://alice:1234/{dig_tail}@127.0.0.1:1/archive"),
+        vec![dig_tail],
+    ));
+    // Query secrets: sslpassword, options, passfile, password
+    for key in ["password", "sslpassword", "options", "passfile"] {
+        let tok = format!("qk{tag}{key}");
+        url_cases.push((
+            format!("postgresql://alice@127.0.0.1:1/archive?{key}={tok}"),
+            vec![tok],
+        ));
+    }
+    // Unix socket + unparseable address
+    let sock_pw = format!("sk{tag}pw");
+    url_cases.push((
+        format!("postgresql+asyncpg://alice:{sock_pw}@/archive?host=%2Fnonexistent%2Fpg"),
+        vec![sock_pw],
+    ));
+    let bad_pw = format!("bd{tag}pw");
+    url_cases.push((format!("host=127.0.0.1 password={bad_pw}"), vec![bad_pw]));
+
+    let check_no_leak = |out: &std::process::Output, secrets: &[String], ctx: &str| {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for s in secrets {
+            let bytes = s.as_bytes();
+            for start in 0..bytes.len().saturating_sub(2) {
+                let piece = &s[start..start + 3];
+                if piece.chars().all(|c| c.is_ascii_alphanumeric())
+                    && ![
+                        "pas", "ass", "swo", "wor", "ord", "ssl", "opt", "ion", "fil", "ile",
+                    ]
+                    .contains(&piece)
+                {
+                    assert!(
+                        !combined.contains(piece),
+                        "secret piece {piece:?} from {s:?} leaked in {ctx}: {combined}"
+                    );
+                }
+            }
+        }
+    };
+
+    for (url, secrets) in &url_cases {
+        for args in [
+            &["config", "check"][..],
+            &["config", "show"][..],
+            &["config", "show", "--json"][..],
+            &["viewer", "config", "check"][..],
+        ] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+            cmd.current_dir(f.0.path()).env_clear();
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
+            }
+            cmd.env("TZ", "UTC")
+                .env("TA_CONTAINER", "1")
+                .env("DATABASE_URL", url)
+                .env("TELEGRAM_API_ID", "12345")
+                .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+                .env("TELEGRAM_PHONE", "+15550100")
+                .env("ALLOW_ANONYMOUS_VIEWER", "true")
+                .args(args);
+            let out = cmd.output().unwrap();
+            check_no_leak(&out, secrets, &format!("{args:?} url={url}"));
+        }
+    }
+
+    // Failing connection path via `stats` (exercises driver connect error)
+    for idx in [0usize, 14, 15, 19, 20] {
+        let (url, secrets) = &url_cases[idx];
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+        cmd.current_dir(f.0.path()).env_clear();
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("TZ", "UTC")
+            .env("TA_CONTAINER", "1")
+            .env("DATABASE_TIMEOUT", "1")
+            .env("DATABASE_URL", url)
+            .args(["stats"]);
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "unreachable DB should fail: {url}");
+        check_no_leak(&out, secrets, &format!("stats url={url}"));
+    }
+}
