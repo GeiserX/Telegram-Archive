@@ -344,6 +344,7 @@ def scoped_chat_source(rows: list[dict]):
         scope=None,
         fold_shared=False,
         with_preview=False,
+        senders=None,
     ):
         visible = _visible(scope, fold_shared)
         return visible[offset:] if limit is None else visible[offset : offset + limit]

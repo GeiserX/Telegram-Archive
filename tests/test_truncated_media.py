@@ -48,6 +48,7 @@ from telethon.tl.types import (
 )
 
 from telegram_archive.__main__ import create_parser, run_check_media
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import Media
 from telegram_archive.listener import TelegramListener
 from telegram_archive.media_integrity import (
@@ -1043,17 +1044,19 @@ class TestTheMessagePayloadSaysWhetherTheFileIsDownloaded:
         def media_of(messages):
             return [m["media"] for m in messages if m["id"] == MESSAGE_ID][0]
 
-        page = await real_adapter.get_messages_paginated(CHAT, limit=10, account_id=1)
+        page = await real_adapter.get_messages_paginated(CHAT, limit=10, account_id=1, senders=SenderSource.ARCHIVE)
         assert media_of(page)["downloaded"] is True
         await check_media(real_adapter, media, repair=True)
-        page = await real_adapter.get_messages_paginated(CHAT, limit=10, account_id=1)
+        page = await real_adapter.get_messages_paginated(CHAT, limit=10, account_id=1, senders=SenderSource.ARCHIVE)
         assert media_of(page)["downloaded"] is False
         assert media_of(page)["file_path"] == link  # the path stays, so the bytes can still be served
 
-        found = await real_adapter.find_message_by_date_with_joins(CHAT, datetime(2025, 12, 6, 12), account_id=1)
+        found = await real_adapter.find_message_by_date_with_joins(
+            CHAT, datetime(2025, 12, 6, 12), account_id=1, senders=SenderSource.ARCHIVE
+        )
         assert found["media"]["downloaded"] is False
         await real_adapter.update_message_pinned(CHAT, MESSAGE_ID, True, account_id=1)
-        pinned = await real_adapter.get_pinned_messages(CHAT, account_id=1)
+        pinned = await real_adapter.get_pinned_messages(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
         assert media_of(pinned)["downloaded"] is False
 
 

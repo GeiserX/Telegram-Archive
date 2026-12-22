@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import update
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 from telegram_archive.db.models import Media, Message
 
 BASE = datetime(2026, 1, 1, 12, 0, 0)
@@ -78,7 +78,7 @@ async def _set_raw_data(adapter, message_id: int, raw: str | None) -> None:
 
 async def _rows(adapter, **filters) -> list[int]:
     page = await adapter.get_messages_paginated(
-        CHAT, limit=500, account_id=1, pending_media_max_attempts=CAP, **filters
+        CHAT, limit=500, account_id=1, pending_media_max_attempts=CAP, **filters, senders=SenderSource.ARCHIVE
     )
     return sorted(row["id"] for row in page)
 
@@ -180,7 +180,9 @@ class TestHidePendingMedia:
     async def test_without_a_cap_every_attempt_count_is_pending(self, real_adapter):
         await _seed_pending_cases(real_adapter)
 
-        page = await real_adapter.get_messages_paginated(CHAT, limit=500, account_id=1, hide_pending_media=True)
+        page = await real_adapter.get_messages_paginated(
+            CHAT, limit=500, account_id=1, hide_pending_media=True, senders=SenderSource.ARCHIVE
+        )
         assert sorted(row["id"] for row in page) == [1, 2, 4, 7, 8]
 
     async def test_another_accounts_pending_copy_hides_nothing_here(self, real_adapter):
@@ -193,7 +195,12 @@ class TestHidePendingMedia:
 
         assert await _rows(real_adapter, hide_pending_media=True) == [10]
         other = await real_adapter.get_messages_paginated(
-            CHAT, limit=50, account_id=2, hide_pending_media=True, pending_media_max_attempts=CAP
+            CHAT,
+            limit=50,
+            account_id=2,
+            hide_pending_media=True,
+            pending_media_max_attempts=CAP,
+            senders=SenderSource.ARCHIVE,
         )
         assert other == []
 
@@ -270,7 +277,13 @@ class TestPaginationStaysAligned:
         before_date = before_id = None
         while True:
             page = await real_adapter.get_messages_paginated(
-                CHAT, limit=4, account_id=1, before_date=before_date, before_id=before_id, **filters
+                CHAT,
+                limit=4,
+                account_id=1,
+                before_date=before_date,
+                before_id=before_id,
+                **filters,
+                senders=SenderSource.ARCHIVE,
             )
             if not page:
                 break
@@ -287,13 +300,19 @@ class TestPaginationStaysAligned:
 
         offset_walk: list[int] = []
         for offset in range(0, 40, 6):
-            page = await real_adapter.get_messages_paginated(CHAT, limit=6, offset=offset, account_id=1, **filters)
+            page = await real_adapter.get_messages_paginated(
+                CHAT, limit=6, offset=offset, account_id=1, **filters, senders=SenderSource.ARCHIVE
+            )
             offset_walk.extend(row["id"] for row in page)
         assert offset_walk == kept
 
-        newer = await real_adapter.get_messages_paginated(CHAT, limit=50, after_id=20, account_id=1, **filters)
+        newer = await real_adapter.get_messages_paginated(
+            CHAT, limit=50, after_id=20, account_id=1, **filters, senders=SenderSource.ARCHIVE
+        )
         assert [row["id"] for row in newer] == [mid for mid in kept if mid > 20]
-        older = await real_adapter.get_messages_paginated(CHAT, limit=50, before_id=10, account_id=1, **filters)
+        older = await real_adapter.get_messages_paginated(
+            CHAT, limit=50, before_id=10, account_id=1, **filters, senders=SenderSource.ARCHIVE
+        )
         assert [row["id"] for row in older] == [mid for mid in kept if mid < 10]
 
 

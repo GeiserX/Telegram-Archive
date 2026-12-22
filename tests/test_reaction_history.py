@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import Account, Reaction, ReactionHistory
 from telegram_archive.export_backup import BackupExporter
 
@@ -399,7 +400,10 @@ class TestBothExportsCarryTheHistory:
 
     async def test_the_viewer_export_lists_each_state_in_iso_8601(self, real_adapter, clock):
         await self._seed_history(real_adapter)
-        exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)}
+        exported = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+        }
 
         assert exported[1]["reaction_history"] == [
             {"emoji": "❤️", "count": 7, "previous_count": None, "observed_at": _at(1).isoformat(), "source": "backup"},
@@ -410,7 +414,12 @@ class TestBothExportsCarryTheHistory:
     async def test_the_viewer_export_keeps_a_messages_states_dated_after_the_window(self, real_adapter, clock):
         await self._seed_history(real_adapter)
         window = {"from_date": BASE_DATE, "to_date": BASE_DATE + timedelta(minutes=1, seconds=30)}
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, **window)]
+        exported = [
+            m
+            async for m in real_adapter.get_messages_for_export(
+                CHAT_ID, account_id=1, **window, senders=SenderSource.ARCHIVE
+            )
+        ]
         assert [(m["id"], [h["count"] for h in m["reaction_history"]]) for m in exported] == [(1, [7, 5])]
 
     async def test_a_message_with_two_media_is_listed_once_with_its_history(self, real_adapter, clock):
@@ -419,7 +428,9 @@ class TestBothExportsCarryTheHistory:
             await real_adapter.insert_media(
                 {"id": media_id, "message_id": 1, "chat_id": CHAT_ID, "type": "photo"}, account_id=1
             )
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)]
+        exported = [
+            m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert [(m["id"], len(m["media"]), [h["count"] for h in m["reaction_history"]]) for m in exported] == [
             (1, 2, [7, 5]),
             (2, 0, []),
@@ -427,7 +438,7 @@ class TestBothExportsCarryTheHistory:
 
     async def test_an_unscoped_export_gives_each_account_its_own_history(self, real_adapter, clock):
         await self._seed_history(real_adapter)
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT_ID)]
+        exported = [m async for m in real_adapter.get_messages_for_export(CHAT_ID, senders=SenderSource.ARCHIVE)]
         histories = {
             (m["id"], tuple(h["emoji"] for h in m["reaction_history"])) for m in exported if m["reaction_history"]
         }
@@ -445,7 +456,10 @@ class TestBothExportsCarryTheHistory:
             patch.object(real_adapter, "_reaction_history_of_messages_query", newest_message_first),
             pytest.raises(RuntimeError, match="out of step"),
         ):
-            _ = [m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)]
+            _ = [
+                m
+                async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+            ]
 
     async def test_the_command_export_lists_each_state_on_its_message(self, real_adapter, clock, tmp_path):
         await self._seed_history(real_adapter)

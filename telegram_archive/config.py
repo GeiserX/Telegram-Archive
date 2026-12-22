@@ -1542,8 +1542,7 @@ class Config:
         # LAN targets (ntfy, Gotify, Apprise) are plain http, so both schemes
         # pass — but a bare scheme ("https://") must not: parse and require a
         # hostname, or the sender would fire doomed requests forever.
-        parsed = urllib.parse.urlparse(self.event_webhook_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        if not _is_http_url(self.event_webhook_url):
             _disable("EVENT_WEBHOOK_URL must be an http:// or https:// URL with a hostname")
             return
         if self.event_webhook_method not in {"POST", "PUT"}:

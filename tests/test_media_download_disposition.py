@@ -311,7 +311,7 @@ class TestMediaUrlEncoding:
         chat = main_mod.ChatContext(account_id=1, chat_id=-1001, ref=CHAT_REF, type="channel")
         message = {"id": 7, "sender_id": 42}
         with patch.object(main_mod, "_get_cached_avatar_path", return_value="avatars/users/42_a?b.jpg"):
-            main_mod._attach_message_payload_urls([message], chat)
+            main_mod._attach_message_payload_urls([message], chat, main_mod._get_cached_avatar_path)
         assert message["sender_avatar_url"] == f"/media/avatar/{CHAT_REF}/7"
 
     def test_thumb_url_resolves_folder_and_filename_from_the_row(self) -> None:

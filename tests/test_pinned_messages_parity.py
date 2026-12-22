@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import event
 
+from telegram_archive.db.adapter import SenderSource
+
 os.environ.setdefault("BACKUP_PATH", tempfile.mkdtemp(prefix="ta_pinned_parity_"))
 
 pytest.importorskip("fastapi")
@@ -150,7 +152,7 @@ async def _select_count(adapter, account_id: int) -> int:
     sync_engine = adapter.db_manager.engine.sync_engine
     event.listen(sync_engine, "before_cursor_execute", capture)
     try:
-        await adapter.get_pinned_messages(CHAT_ID, account_id=account_id)
+        await adapter.get_pinned_messages(CHAT_ID, account_id=account_id, senders=SenderSource.ARCHIVE)
     finally:
         event.remove(sync_engine, "before_cursor_execute", capture)
     return sum(1 for statement in statements if statement.lstrip().upper().startswith("SELECT"))

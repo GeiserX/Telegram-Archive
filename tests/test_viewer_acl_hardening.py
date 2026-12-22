@@ -528,6 +528,7 @@ class TestGatedMediaRevalidates(unittest.IsolatedAsyncioTestCase):
         )
         web_main.db.get_avatar_photo_id = AsyncMock(return_value=7)
         web_main.db.get_message_sender_id = AsyncMock(return_value=555)
+        web_main.db.get_account_ids = AsyncMock(return_value=[1])
         self.session = web_main.SessionData(username="fake-viewer", role="viewer", allowed_chat_refs={self.REF})
         web_main._sessions[self.COOKIE] = self.session
         web_main._avatar_cache.clear()

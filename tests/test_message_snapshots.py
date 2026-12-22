@@ -32,6 +32,7 @@ from telethon.tl.types import (
 )
 
 from telegram_archive.db.adapter import (
+    SenderSource,
     _keep_archived_snapshot_keys,
     _merge_poll_state,
     _snapshot_plan,
@@ -368,7 +369,7 @@ class TestReads:
 
     async def test_the_page_carries_the_newest_state_of_each_kind(self, real_adapter):
         await self._two_states(real_adapter)
-        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1)
+        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
         poll = msg["snapshots"]["poll"]
         assert poll["payload"]["closed"] is True
         assert poll["payload"]["results"]["total_voters"] == 7
@@ -383,26 +384,29 @@ class TestReads:
             await real_adapter.record_message_snapshots(
                 CHAT_ID, MESSAGE_ID, {"poll": state}, account_id=1, source="listener"
             )
-        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1)
+        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
         assert msg["snapshots"]["poll"]["differs_from_first"] is False
 
     async def test_a_message_without_rows_carries_an_empty_map(self, real_adapter):
         await _seed(real_adapter, {"poll": _poll_state(3, 1)})
-        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1)
+        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
         assert msg["snapshots"] == {}
 
     async def test_the_page_of_one_account_never_shows_another_accounts_rows(self, real_adapter):
         await _seed(real_adapter, {"poll": _poll_state(3, 1)}, account_id=1)
         await self._two_states(real_adapter, account_id=2)
-        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1)
+        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
         assert msg["snapshots"] == {}
-        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=2)
+        (msg,) = await real_adapter.get_messages_paginated(CHAT_ID, account_id=2, senders=SenderSource.ARCHIVE)
         assert msg["snapshots"]["poll"]["count"] == 2
 
     async def test_the_viewer_export_lists_every_state_oldest_first(self, real_adapter):
         await self._two_states(real_adapter)
         await _seed(real_adapter, {"poll": _poll_state(3, 1)}, account_id=2)
-        exported = [msg async for msg in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)]
+        exported = [
+            msg
+            async for msg in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         (msg,) = exported
         totals = [s["payload"]["results"]["total_voters"] for s in msg["snapshots"]]
         assert totals == [5, 7]
