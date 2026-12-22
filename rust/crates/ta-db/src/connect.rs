@@ -4,7 +4,11 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
-use std::{str::FromStr, time::Duration};
+use std::{
+    str::FromStr,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::Duration,
+};
 
 fn busy_timeout(seconds: f64) -> Duration {
     let secs = if seconds.is_finite() && seconds > 0.0 {
@@ -162,8 +166,9 @@ const SSL_MODES: [&str; 6] = [
 
 /// Keep only the query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
 /// SQLx logs any other key at WARN with its value, so a key such as
-/// `sslpassword` would print a secret once a logger is installed. A dropped
-/// key is logged here by name only.
+/// `sslpassword` would print a secret once a logger is installed. The line
+/// logged here does not print parts of the database URL. A command can read
+/// the URL more than once, so the line comes once per process.
 ///
 /// 9.x archives ask for TLS with asyncpg's `?ssl=require`, which SQLx does
 /// not read. It becomes `sslmode`, so TLS stays enforced. 9.x could not
@@ -174,38 +179,24 @@ fn recognized_query(rest: &str) -> Result<String> {
     let Some((base, query)) = rest.split_once('?') else {
         return Ok(rest.to_owned());
     };
-    // A URL that ta-db could not read as SQLAlchemy does may still hold
-    // password text before its last `@`. A key that starts there may be
-    // password text: never log it.
-    let userinfo = rest
-        .rfind('@')
-        .map_or(0, |at| at.saturating_sub(base.len() + 1));
     let query = query.split_once('#').map_or(query, |(query, _)| query);
-    let mut pairs = Vec::new();
-    let mut start = 0;
-    for segment in query.split('&') {
-        let private = start < userinfo;
-        pairs.extend(
-            url::form_urlencoded::parse(segment.as_bytes())
-                .map(|(key, value)| (key, value, private)),
-        );
-        start += segment.len() + 1;
-    }
+    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
     let mut modes = pairs
         .iter()
-        .filter(|(key, ..)| matches!(&**key, "ssl" | "sslmode" | "ssl-mode"));
-    if let Some((_, first, _)) = modes.next()
-        && modes.any(|(_, value, _)| value != first)
+        .filter(|(key, _)| matches!(&**key, "ssl" | "sslmode" | "ssl-mode"));
+    if let Some((_, first)) = modes.next()
+        && modes.any(|(_, value)| value != first)
     {
         return Err(Error::InvalidSsl);
     }
-    let ssl = match pairs.iter().find(|(key, ..)| key == "ssl") {
-        Some((_, mode, _)) if SSL_MODES.contains(&&**mode) => Some(mode),
+    let ssl = match pairs.iter().find(|(key, _)| key == "ssl") {
+        Some((_, mode)) if SSL_MODES.contains(&&**mode) => Some(mode),
         Some(_) => return Err(Error::InvalidSsl),
         None => None,
     };
+    static SAID: AtomicBool = AtomicBool::new(false);
     let mut kept = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value, private) in &pairs {
+    for (key, value) in &pairs {
         let known = sqlx_option(key);
         let replaced = ssl.is_some() && matches!(&**key, "sslmode" | "ssl-mode");
         if key == "ssl" || replaced {
@@ -213,10 +204,8 @@ fn recognized_query(rest: &str) -> Result<String> {
         }
         if known {
             kept.append_pair(key, value);
-        } else if *private {
+        } else if log::log_enabled!(log::Level::Warn) && !SAID.swap(true, Relaxed) {
             log::warn!("ignoring an archive database URL option: it has no effect here");
-        } else {
-            log::warn!("ignoring archive database URL option {key:?}: it has no effect here");
         }
     }
     if let Some(mode) = ssl {
@@ -1438,8 +1427,8 @@ mod tests {
     }
 
     // SQLx reports an unrecognized URL key, with its value, through tracing,
-    // which forwards to `log` when no tracing subscriber is set. The process
-    // logger prints third-party warnings, so a secret there would be printed.
+    // which forwards to `log` when no tracing subscriber is set. The secret
+    // must not even reach a logger.
     #[test]
     fn no_log_record_carries_an_unrecognized_url_secret() {
         static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1472,9 +1461,9 @@ mod tests {
         );
         let secret = "pwzvxqj";
         postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
-        // The dropped key is named, so a typo or an asyncpg-only option shows.
+        // Do not print parts of the database URL, a key included.
         assert!(
-            seen("\"sslpassword\""),
+            !seen("sslpassword"),
             "{:?}",
             RECORDS.lock().unwrap_or_else(|e| e.into_inner())
         );

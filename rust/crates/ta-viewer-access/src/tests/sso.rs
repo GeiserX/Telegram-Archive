@@ -56,7 +56,7 @@ async fn agents(client: reqwest::ClientBuilder) -> Vec<String> {
         socket.write_all(ok).await.unwrap();
         String::from_utf8(head).unwrap()
     };
-    let client = client.https_only(false).build().unwrap();
+    let client = client.https_only(false).no_proxy().build().unwrap();
     let (head, sent) = tokio::join!(receive, client.get(url).send());
     assert_eq!(sent.unwrap().status(), 204);
     head.lines()
