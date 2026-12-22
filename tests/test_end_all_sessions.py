@@ -601,7 +601,8 @@ def _end_all_script(body: str) -> str:
     function = _extract_const_arrow_function(html, "endAllSessions", asynchronous=True)
     refs = "const adminSessionsError = ref('');\nconst adminSessionsMessage = ref('');\n"
     runner = f"(async () => {{\n{body}\n}})().catch(error => {{ process.stderr.write(`${{error.stack}}\\n`); process.exitCode = 1; }});"
-    return "\n".join([_JS_PRELUDE, refs, function, runner])
+    ended = _extract_const_arrow_function(html, "adminSessionEnded", asynchronous=False)
+    return "\n".join([_JS_PRELUDE, refs, ended + ";", function, runner])
 
 
 def test_admin_panel_has_the_sessions_tab():
