@@ -1398,3 +1398,64 @@ fn direct_run_warns_once_before_a_folder_error() {
     assert_warned_once_before(&stderr, "Stats failed: ");
     assert!(f.handler.calls.is_empty());
 }
+
+#[test]
+fn loaded_warnings_are_printed_once_whatever_the_command_does() {
+    use ta_config::v10::{Loaded, Role};
+    let mut f = Fixture::new(&BAD_URLS);
+    let mut values = f.env.values().clone();
+    // Only the loader reports this one, so it shows whose warnings are printed.
+    values.insert("ENABLE_LISTENER".into(), "false".into());
+    let loaded = Loaded::read(Role::Backup, values, None, false);
+    let loader_only = "EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER";
+    for (args, code) in [
+        (&["stats"][..], 0),
+        (&["backup"], 1),
+        (&["migrate"], 0),
+        (&["no-such-command"], 2),
+    ] {
+        f.env = Environment::from_loaded(&loaded);
+        let (_, stderr) = f.expect(BIN, args, code);
+        assert_eq!(stderr.matches(loader_only).count(), 1, "{args:?}: {stderr}");
+        for warning in URL_WARNINGS {
+            assert_eq!(stderr.matches(warning).count(), 1, "{args:?}: {stderr}");
+        }
+    }
+    // The same environment in a second run: its own parse, again once.
+    let (_, stderr) = f.expect(BIN, &["backup"], 1);
+    assert_warned_once_before(&stderr, "missing required Telegram credentials");
+}
+
+#[test]
+fn a_warning_that_cannot_be_written_does_not_stop_the_command() {
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // At WARNING the settings summary, which is not best effort, is not written.
+    let mut f = Fixture::new(&BAD_URLS);
+    f.env = Environment::from_map(
+        f.env
+            .values()
+            .clone()
+            .into_iter()
+            .chain([("LOG_LEVEL".to_owned(), "WARNING".to_owned())]),
+    );
+    let code = block_on(run(
+        BIN,
+        ["stats"],
+        &mut f.env,
+        &mut f.handler,
+        &mut vec![],
+        &mut Broken,
+    ));
+    assert_eq!(
+        (code, f.handler.calls.as_slice()),
+        (0, &["stats".to_owned()][..])
+    );
+}

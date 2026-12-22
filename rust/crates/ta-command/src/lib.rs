@@ -39,6 +39,8 @@ pub async fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    let mut warnings = Warnings::new(env);
+    warnings.report(None, err);
     let result = match startup(entry, args, env, out, err) {
         // backfill-topics overrides apply to this invocation only: its
         // cursor reset and follow-up backup, never later commands on `env`.
@@ -47,7 +49,8 @@ pub async fn run(
                 Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
                 _ => None,
             };
-            dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await
+            let env = local.as_ref().unwrap_or(&*env);
+            dispatch(cmd, env, &mut warnings, handlers, out, err).await
         }
         Ok(None) => return 0,
         Err(failure) => Err(failure),
@@ -61,6 +64,38 @@ pub async fn run(
     };
     let _ = writeln!(err, "{message}");
     code
+}
+
+/// The configuration warnings of one invocation. Every command prints them
+/// here, and only the first report that has them prints anything.
+enum Warnings {
+    /// The caller's loader found these, the typed parser's included.
+    Loaded(Vec<String>),
+    /// Nothing is known until the configuration parses.
+    Unparsed,
+    Reported,
+}
+
+impl Warnings {
+    fn new(env: &mut Environment) -> Self {
+        env.take_loaded_warnings()
+            .map_or(Self::Unparsed, Self::Loaded)
+    }
+
+    /// Best effort, as [ta_say::err_line]: a lost warning never stops a command.
+    fn report(&mut self, parsed: Option<&Config>, err: &mut dyn Write) {
+        let warnings = match (&mut *self, parsed) {
+            (Self::Loaded(warnings), _) => std::mem::take(warnings),
+            (Self::Unparsed, Some(config)) => {
+                config.warnings.iter().map(ToString::to_string).collect()
+            }
+            (Self::Unparsed, None) | (Self::Reported, _) => return,
+        };
+        *self = Self::Reported;
+        for warning in warnings {
+            let _ = writeln!(err, "warning: {warning}");
+        }
+    }
 }
 
 impl From<io::Error> for Failure {
@@ -164,17 +199,7 @@ fn config_message(error: &ConfigError) -> String {
     error.to_string()
 }
 
-fn diagnostics(
-    config: &Config,
-    cmd: &Command,
-    warnings_reported: bool,
-    err: &mut dyn Write,
-) -> io::Result<()> {
-    if !warnings_reported {
-        for warning in &config.warnings {
-            writeln!(err, "{warning}")?;
-        }
-    }
+fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
     if !matches!(
         config.log_level,
         LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
@@ -214,6 +239,7 @@ fn diagnostics(
 async fn dispatch(
     cmd: Command,
     env: &Environment,
+    warnings: &mut Warnings,
     handlers: &mut impl Handlers,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -258,6 +284,8 @@ async fn dispatch(
         }
         Err(e) => return Err(config_failure(&cmd, e)),
     };
+    // Before the folders and credentials, which can stop the command.
+    warnings.report(Some(&config), err);
     config
         .ensure_directories()
         .map_err(|e| config_failure(&cmd, e))?;
@@ -283,7 +311,7 @@ async fn dispatch(
             .validate_credentials()
             .map_err(|e| config_failure(&cmd, e))?;
     }
-    diagnostics(&config, &cmd, env.warnings_reported(), err)?;
+    diagnostics(&config, &cmd, err)?;
     // backfill-topics runs this inside its handler, once every store is held
     // and the chat is known, so a refused run leaves the media untouched.
     if matches!(cmd, Command::Backup | Command::Schedule) {
