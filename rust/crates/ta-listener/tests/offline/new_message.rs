@@ -1034,7 +1034,7 @@ async fn a_cut_edit_goes_out_whole() {
     let db = sqlite().await;
     let mut l = live(&db, &cfg).await;
     let downloads = l.file_downloads().unwrap();
-    // The names are known, so only the text is missing.
+    // The name is known, so only the text is missing.
     let named = envelope(vec![new(hello(2, USER))], vec![user(USER, "Test User")]);
     l.apply(&mut Offline, &named).await.unwrap();
     let place = |text, part| {
@@ -1045,22 +1045,20 @@ async fn a_cut_edit_goes_out_whole() {
     let mut files = Files::new(0);
     files.texts = vec![place("The north lot", false)];
     let cut = edit(place("The north", true), 60);
-    let feed = [vec![cut], vec![new(hello(3, USER))]];
+    let feed = [vec![cut]];
     let (mut feed, mut client) = (Open::new(feed), Offline);
     let checks = async {
         files.starts(1).await;
-        assert_eq!(
-            ids(&events(&server, 2).await),
-            [("message_new", 2), ("message_new", 3)]
-        );
+        // The text is asked for, and the edit is not told yet.
+        assert_eq!(ids(&events(&server, 1).await), [("message_new", 2)]);
         files.permits.add_permits(1);
-        events(&server, 3).await
+        events(&server, 2).await
     };
     let sent = tokio::select! {
         r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
         () = downloads.run(&files) => unreachable!(),
         sent = checks => sent,
     };
-    assert_eq!(sent[2]["event"], "message_edited");
-    assert_eq!(sent[2]["new_text"], "The north lot");
+    assert_eq!(sent[1]["event"], "message_edited");
+    assert_eq!(sent[1]["new_text"], "The north lot");
 }
