@@ -27,6 +27,13 @@ export TA_VIEWER_STATS_TEST_POSTGRES="postgresql+asyncpg:///stats_test?host=$soc
 createdb exports_test
 createdb merge_first
 createdb merge_second
+for suite in skip_media exclude_chat; do
+    for kind in private group channel; do
+        createdb "${suite}_${kind}"
+    done
+done
+touch "$socket/delete-fixture"
+export TA_DELETE_TEST_SOCKET="$socket"
 createdb media_test
 touch "$socket/media-fixture"
 export TA_MEDIA_TEST_SOCKET="$socket"

@@ -296,6 +296,10 @@ async fn remove_avatars(avatars: &Path, chat: i64) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../../ci/delete_fixture.rs"]
+mod delete_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dialogs::DialogPage;
@@ -449,6 +453,52 @@ mod tests {
         assert!(catalog.excluded.is_empty());
         assert_eq!(catalog.list(false, &direct)[0].id, 1);
     }
+
+    async fn exact_exclusions(postgres: bool) {
+        use delete_fixture::{CHANNEL,check,config,fixture};
+        for (id, other, typed) in [(-7,"7","GROUPS_EXCLUDE_CHAT_IDS"), (CHANNEL,"7","CHANNELS_EXCLUDE_CHAT_IDS"), (7,"-7","PRIVATE_EXCLUDE_CHAT_IDS")] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            let db = fixture(postgres,"exclude_chat",root,id).await;
+            let mut peer = crate::dialogs::tests::test_peer(id);
+            if id == CHANNEL {
+                peer.kind = ta_config::ChatKind { is_channel:true,..Default::default() };
+            }
+            // Both backup entry points observe fresh dialogs every run.
+            for (key, value, extra, excluded) in [
+                ("EXCLUDE_CHAT_IDS", "", ("EXCLUDE_FOLDER_IDS","7"), false),
+                ("EXCLUDE_CHAT_IDS", "", ("TG_ACCOUNT_2_INCLUDE_FOLDER_IDS","7"), false),
+                ("EXCLUDE_CHAT_IDS",other,("PRIORITY_CHAT_IDS",id.to_string().as_str()),false),
+                ("EXCLUDE_CHAT_IDS",other,("CHAT_TYPES","private,groups,channels"),true),
+                (typed,other,("CHAT_TYPES","private,groups,channels"),true),
+            ] {
+                let cfg = config(root,key,id,value,extra);
+                let store = Store {db:db.clone(), account:2};
+                for _ in 0..2 {
+                    let mut scope = cfg.for_account(2).unwrap();
+                    scope.normalize_filter_ids(&store.chat_ids().await.unwrap());
+                    let mut catalog = Catalog::default();
+                    catalog.observe_exclusion(&scope,id,&peer);
+                    catalog.apply_exclusions(&store,&scope).await;
+                    check(&db,root,id,2,2).await;
+                    assert_eq!(catalog.excluded.contains(&id),excluded,"{key}");
+                }
+            }
+            let cfg = config(root,typed,id,other,("CHAT_TYPES","private,groups,channels"));
+            let store = Store {db:db.clone(), account:1};
+            let scope = cfg.for_account(1).unwrap();
+            let mut catalog = Catalog::default();
+            catalog.observe_exclusion(&scope,id,&peer);
+            catalog.apply_exclusions(&store,&scope).await;
+            check(&db,root,id,1,1).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_exact_exclusions() { exact_exclusions(false).await; }
+    #[tokio::test]
+    #[ignore = "requires the private databases from ci/integration.sh"]
+    async fn postgres_exact_exclusions() { exact_exclusions(true).await; }
 
     async fn sqlite() -> Database {
         let db = Database::connect("sqlite::memory:").await.unwrap();

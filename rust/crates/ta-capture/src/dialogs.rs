@@ -1234,7 +1234,7 @@ mod tests {
         t::User::from_bytes(&raw).unwrap().into()
     }
 
-    fn test_peer(id: i64) -> Dialog {
+    pub(super) fn test_peer(id: i64) -> Dialog {
         let peer = PeerId::from_bot_api_dialog_id(id).unwrap();
         if id > 0 {
             return Dialog::entity(&peer.into(), &[user(id)], &[]).unwrap();
