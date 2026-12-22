@@ -522,7 +522,10 @@ async fn replay(
             }
         };
         client.with_reactions.extend(ids);
-        match archive.sweep(&mut client, now, 2.try_into().unwrap()).await {
+        match archive
+            .sweep_with_clock(&mut client, now, 2.try_into().unwrap(), || now)
+            .await
+        {
             Ok(()) if step.interrupt_after.is_some() => return Err(Error::Invalid),
             Err(Error::Interrupted) if client.interrupted => {}
             other => other?,
@@ -699,6 +702,26 @@ mod tests {
 #[cfg(test)]
 mod replay_record_tests {
     use super::*;
+    #[tokio::test]
+    async fn replay_statistics_use_the_step_clock() {
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../../parity/backup/fixtures/shared_document.json"
+        ))
+        .unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        replay(&db, root.path(), fixture, 0).await.unwrap();
+        let Database::Sqlite(pool) = db else {
+            unreachable!()
+        };
+        let stamp: String =
+            sqlx::query_scalar("SELECT value FROM metadata WHERE key='stats_calculated_at'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stamp, "2025-08-01T09:01:00");
+    }
+
     #[tokio::test]
     async fn private_owner_and_reused_document_keep_their_record_flags() {
         let mut fixture: Fixture = serde_json::from_str(include_str!(

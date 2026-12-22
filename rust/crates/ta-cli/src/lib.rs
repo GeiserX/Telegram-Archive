@@ -29,8 +29,17 @@ struct Commands;
 impl Handlers for Commands {
     async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
         let url = Target::resolve(env)?.database_url().map_err(db_error)?;
-        let stamp = ta_db::read_stamp(&url).await.map_err(db_error)?;
-        Ok(match stamp {
+        let status = ta_db::read_migration_status(&url).await.map_err(db_error)?;
+        let pending = status.pending_indexes;
+        if !pending.is_empty() {
+            let noun = if pending.len() == 1 {
+                "index"
+            } else {
+                "indexes"
+            };
+            ta_say::err!("{} {noun} pending: {}", pending.len(), pending.join(", "));
+        }
+        Ok(match status.revision {
             Some(current) if current == ta_db::HEAD => format!("{current} (head)"),
             Some(current) => current,
             None => "unstamped".to_owned(),
@@ -45,8 +54,8 @@ impl Handlers for Commands {
             .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
         // The container launcher migrates before the scheduler writes its
         // heartbeat, and the image's health check reads only that file. Keep
-        // it fresh while SQLite works, so a long first-start migrate is not
-        // reported unhealthy. A migrate that stops working lets it go stale.
+        // it fresh while SQLite works or PostgreSQL builds its concurrent
+        // index, so a long first-start migration stays healthy.
         let beat = (env.get("TA_CONTAINER_MIGRATE") == Some("1"))
             .then(|| migrate_heartbeat(heartbeat(env).to_owned()));
         with_db(env, async |db| {
@@ -176,7 +185,12 @@ impl Handlers for Commands {
                 ta_merge::MergeError::Refused(reason) => {
                     Failure::Failed(format!("Merge refused: {reason}"))
                 }
-                _ => Failure::Failed(format!("Merge failed: {e}.")),
+                ta_merge::MergeError::CommitUnconfirmed => {
+                    Failure::Failed(format!("Merge failed: {e}."))
+                }
+                _ => Failure::Failed(format!(
+                    "Merge failed: {e}. Nothing was committed to the target database."
+                )),
             })?;
         for line in ta_merge::format_report(&report) {
             writeln!(ctx.out, "{line}")?;
@@ -203,7 +217,7 @@ impl Handlers for Commands {
                 .await
                 .map_err(|e| match e {
                     ta_import::Error::Io(_) | ta_import::Error::Storage(_) => {
-                        Failure::failed("Import failed while reading or storing the export.")
+                        Failure::failed("Cannot read or store the export.")
                     }
                     _ => Failure::Failed(format!("Import failed: {e}")),
                 })

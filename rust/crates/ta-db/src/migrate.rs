@@ -46,17 +46,17 @@ pub async fn migrate_report(db: &Database) -> Result<Migrated> {
     migrate_report_with_progress(db, None).await
 }
 
-/// Called every [PROGRESS_STEPS] SQLite virtual machine steps while a
-/// migration of a SQLite file runs.
+/// Called every [PROGRESS_STEPS] SQLite virtual machine steps on a file
+/// or periodically during a concurrent PostgreSQL index build.
 pub type Progress = Box<dyn FnMut() + Send>;
 
 /// SQLite virtual machine steps between two [Progress] calls.
 const PROGRESS_STEPS: i32 = 10_000;
 
-/// [migrate_report], and call `progress` while SQLite works on the file.
-/// SQLite calls it only while it executes, so a migration that waits on a
-/// lock or hangs stops calling it. PostgreSQL and in-memory archives never
-/// call it.
+/// [migrate_report] with a progress callback. SQLite file migrations call it
+/// only while executing, so a lock wait produces no heartbeat. PostgreSQL
+/// calls it while CREATE INDEX CONCURRENTLY is in flight, including the
+/// wait for pre-existing writers. In-memory archives never call it.
 pub async fn migrate_report_with_progress(
     db: &Database,
     progress: Option<Progress>,
@@ -151,7 +151,7 @@ pub async fn migrate_report_with_progress(
             tx.commit().await?;
             // CONCURRENTLY needs autocommit. Release the Alembic lock and
             // all schema locks before waiting for any existing writers.
-            Session::Postgres(&mut conn).extend(true).await?
+            Session::Postgres(&mut conn).extend(true, progress).await?
         }
     };
     Ok(Migrated { skipped_indexes })
@@ -299,7 +299,7 @@ macro_rules! sqlite_event_at {
 // One index per change stream: its fixed-width time, then its tie-break keys,
 // limited to the rows the stream reads. Transcripts lead with their status,
 // or the planner prefers the plain status index and sorts.
-const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
+pub(super) const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
     (
         "message_versions",
         "captured_at",
@@ -340,20 +340,34 @@ const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
             ", id) WHERE completed_at IS NOT NULL"
         ),
     ),
+    #[cfg(test)]
+    (
+        "status_fixture",
+        "event_at",
+        "ix_status_fixture_event_at",
+        "CREATE INDEX ix_status_fixture_event_at ON status_fixture (event_at)",
+    ),
 ];
 
 /// The optional indexes v10 adds to a SQLite archive at the head revision.
-pub const OPTIONAL_INDEXES: [&str; 4] = [
-    CHANGE_INDEXES[0].2,
-    CHANGE_INDEXES[1].2,
-    CHANGE_INDEXES[2].2,
-    CHANGE_INDEXES[3].2,
-];
+pub const OPTIONAL_INDEXES: [&str; CHANGE_INDEXES.len()] = {
+    let mut names = [""; CHANGE_INDEXES.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = CHANGE_INDEXES[i].2;
+        i += 1;
+    }
+    names
+};
 
 /// Optional PostgreSQL change indexes. Check readiness with [Capabilities::has_index].
 pub const POSTGRES_CHANGE_INDEXES: [&str; 1] = ["ix_media_transcripts_event_at"];
 
-async fn build_transcript_index(conn: &mut sqlx::PgConnection, name: &str) -> sqlx::Result<()> {
+async fn build_transcript_index(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    progress: Option<&mut Progress>,
+) -> sqlx::Result<()> {
     // A concurrent build is itself INVALID until its last phase. Only
     // one migrator may decide whether an invalid entry is stale. Other
     // processes can start using the archive while this one builds.
@@ -361,20 +375,27 @@ async fn build_transcript_index(conn: &mut sqlx::PgConnection, name: &str) -> sq
     let sqlx::Either::Left(mut guard) = lock.try_acquire(conn).await? else {
         return Ok(());
     };
-    let state: Option<bool> = sqlx::query_scalar(
-        "SELECT indisvalid FROM pg_index
-         WHERE indrelid=to_regclass('media_transcripts') AND indexrelid=to_regclass($1)",
+    // Resolving the index by name could find a namesake earlier on search_path.
+    // Let PostgreSQL quote both identifiers for the standalone DROP statement.
+    let state: Option<(bool, String)> = sqlx::query_as(
+        "SELECT x.indisvalid, pg_catalog.format('%I.%I', n.nspname, i.relname)
+         FROM pg_catalog.pg_index x
+         JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace
+         WHERE x.indrelid = to_regclass('media_transcripts') AND i.relname::text = $1",
     )
     .bind(name)
     .fetch_optional(guard.as_mut())
     .await?;
     match state {
-        Some(true) => return Ok(()),
-        Some(false) => {
+        Some((true, _)) => return Ok(()),
+        Some((false, qualified)) => {
             // IF NOT EXISTS alone would silently keep the failed build.
-            sqlx::query("DROP INDEX CONCURRENTLY IF EXISTS ix_media_transcripts_event_at")
-                .execute(guard.as_mut())
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {qualified}"
+            )))
+            .execute(guard.as_mut())
+            .await?;
         }
         None => {}
     }
@@ -382,12 +403,26 @@ async fn build_transcript_index(conn: &mut sqlx::PgConnection, name: &str) -> sq
         "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
     );
     let started = std::time::Instant::now();
-    sqlx::query(
+    // PostgreSQL creates the index in the resolved table's schema.
+    let build = sqlx::query(
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at
          ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
     )
-    .execute(guard.as_mut())
-    .await?;
+    .execute(guard.as_mut());
+    if let Some(beat) = progress {
+        // Only the borrow times out. Keep polling the original statement
+        // under the same advisory lock until PostgreSQL finishes.
+        let mut build = std::pin::pin!(build);
+        let interval = std::time::Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout(interval, build.as_mut()).await {
+                Ok(result) => break result?,
+                Err(_) => beat(),
+            }
+        }
+    } else {
+        build.await?
+    };
     ta_say::err!(
         "Built index {name} in {:.1} s.",
         started.elapsed().as_secs_f64()
@@ -475,7 +510,7 @@ impl Session<'_> {
             // At the head only the optional indexes can be missing, so a
             // read-only archive keeps working without them, as on 9.x.
             return if sqlite {
-                self.extend(true).await
+                self.extend(true, None).await
             } else {
                 Ok(Vec::new())
             };
@@ -627,7 +662,7 @@ impl Session<'_> {
         .await?;
         self.add_columns(&before).await?;
         if sqlite {
-            self.extend(false).await?;
+            self.extend(false, None).await?;
         }
         self.run(include_str!("../sql/indexes.sql")).await?;
         self.search(&before).await?;
@@ -787,7 +822,11 @@ impl Session<'_> {
     /// The change feed indexes v10 adds to a 9.x archive. Python 9.x ignores them,
     /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
     /// archive. Writes only when an index is missing.
-    async fn extend(&mut self, allow_read_only: bool) -> Result<Vec<&'static str>> {
+    async fn extend(
+        &mut self,
+        allow_read_only: bool,
+        mut progress: Option<Progress>,
+    ) -> Result<Vec<&'static str>> {
         let schema = self.inspect().await?;
         let mut skipped = Vec::new();
         if let Self::Sqlite(c) = self {
@@ -807,9 +846,18 @@ impl Session<'_> {
                 // prints nothing else. Say what runs, so nobody stops it as
                 // a hang. Stopping it is safe: the migration's transaction
                 // rolls back and the next start builds the index again.
-                ta_say::err!(
-                    "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
-                );
+                // Bound this check to 10,000 rows even on a large archive.
+                // Table names come only from the static CHANGE_INDEXES list.
+                let large: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT EXISTS(SELECT 1 FROM main.{table} LIMIT 1 OFFSET 9999)"
+                )))
+                .fetch_one(&mut **c)
+                .await?;
+                if large {
+                    ta_say::err!(
+                        "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
+                    );
+                }
                 let started = std::time::Instant::now();
                 match sqlx::raw_sql(*sql).execute(&mut **c).await {
                     Ok(_) => ta_say::err!(
@@ -826,7 +874,7 @@ impl Session<'_> {
                 {
                     continue;
                 }
-                match build_transcript_index(c, name).await {
+                match build_transcript_index(c, name, progress.as_mut()).await {
                     Ok(()) => {}
                     Err(sqlx::Error::Database(e))
                         if allow_read_only
@@ -997,6 +1045,60 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 1);
         });
+    }
+
+    #[tokio::test]
+    async fn sqlite_change_indexes_must_belong_to_the_registered_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = crate::sqlite_url(&dir.path().join("archive.db")).unwrap();
+        let db = crate::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("CREATE TABLE unrelated (id INTEGER)")
+            .execute(pool)
+            .await
+            .unwrap();
+        for name in OPTIONAL_INDEXES {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX IF EXISTS {name}; CREATE INDEX {name} ON unrelated(id)"
+            )))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let status = crate::read_migration_status(&url).await.unwrap();
+        let schema = db.capabilities().await.unwrap();
+        let ready: Vec<_> = OPTIONAL_INDEXES
+            .into_iter()
+            .filter(|name| schema.has_index(name))
+            .collect();
+        assert_eq!(
+            (status.pending_indexes, ready),
+            (OPTIONAL_INDEXES.to_vec(), vec![]),
+            "unrelated SQLite indexes must stay pending in status and capabilities"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_follows_an_extra_registered_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = crate::sqlite_url(&dir.path().join("archive.db")).unwrap();
+        let db = crate::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("CREATE TABLE status_fixture (event_at TEXT)")
+            .execute(pool)
+            .await
+            .unwrap();
+        let status = crate::read_migration_status(&url).await.unwrap();
+        assert_eq!(status.pending_indexes, ["ix_status_fixture_event_at"]);
+        db.migrate().await.unwrap();
+        let status = crate::read_migration_status(&url).await.unwrap();
+        assert!(status.pending_indexes.is_empty());
     }
 
     #[tokio::test]

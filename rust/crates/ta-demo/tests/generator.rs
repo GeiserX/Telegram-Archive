@@ -56,7 +56,7 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(
         String::from_utf8(output.stdout)?.trim(),
-        "Demo archive ready: 16 chats, 409 messages, 49 media"
+        "Demo archive ready: 16 account-chat pairs, 409 messages, 49 media rows"
     );
     assert!(backup.join("keep").exists());
     assert_eq!(fs::read(backup.join("media/_demo/keep"))?, b"old");
@@ -68,6 +68,15 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
             .await?,
         "ok"
     );
+    for name in ta_db::OPTIONAL_INDEXES {
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=$1)",
+        )
+        .bind(name)
+        .fetch_one(&mut *db)
+        .await?;
+        assert!(present, "missing demo index {name}");
+    }
     let checks = [
         ("SELECT count(*) FROM pragma_foreign_key_check", 0),
         ("SELECT count(*) FROM alembic_version WHERE version_num='044'", 1),

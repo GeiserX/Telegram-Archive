@@ -97,7 +97,7 @@ async fn run(
         }
         let (code, err) = worker
             .await
-            .map_err(|_| Failure::failed("Export failed."))?;
+            .map_err(|_| Failure::failed("Cannot finish the export."))?;
         if code == 2 {
             return Err(Failure::Refused(
                 String::from_utf8_lossy(&err).trim_end().into(),

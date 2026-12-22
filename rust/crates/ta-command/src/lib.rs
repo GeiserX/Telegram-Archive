@@ -24,7 +24,7 @@ use std::{
     ffi::OsString,
     io::{self, Write},
 };
-use ta_config::{Config, ConfigError, LogLevel};
+use ta_config::{ChatType, Config, ConfigError, LogLevel};
 
 const DEPRECATED: &str = "Note: the 'src' module name is deprecated and will keep working for now. Use 'python -m telegram_archive' or 'telegram_archive.web.main:app' instead.";
 
@@ -47,7 +47,14 @@ pub async fn run(
                 Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
                 _ => None,
             };
-            dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await
+            let diagnostic = cmd.diagnostic();
+            let result = dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await;
+            match (diagnostic, result) {
+                (Some(format), Err(Failure::Failed(message))) => {
+                    Err(Failure::Failed(format.operation(message)))
+                }
+                (_, result) => result,
+            }
         }
         Ok(None) => return 0,
         Err(failure) => Err(failure),
@@ -132,29 +139,93 @@ fn narrow(value: &Integer) -> HandlerResult<i64> {
     i64::try_from(value).map_err(|_| Failure::failed("Integer outside the supported 64-bit range."))
 }
 
+/// One policy for settings validation, container migration and execution.
+#[derive(Clone, Copy)]
+enum Diagnostic {
+    Detail(&'static str),
+    TypeOnly(&'static str),
+    Merge,
+}
+
+impl Diagnostic {
+    fn render(self, detail: &str, kind: &str) -> String {
+        match self {
+            Self::Detail(prefix) => format!("{prefix} {detail}"),
+            Self::TypeOnly(prefix) => format!("{prefix} {kind}"),
+            Self::Merge => {
+                format!("Merge failed: {kind}. Nothing was committed to the target database.")
+            }
+        }
+    }
+
+    fn operation(self, message: String) -> String {
+        // Explicit refusals, typed failures and command summaries already
+        // have their final text. A lost commit acknowledgement is one of them.
+        let complete = match self {
+            Self::Detail(prefix) | Self::TypeOnly(prefix) => message.starts_with(prefix),
+            Self::Merge => {
+                message.starts_with("Merge refused:") || message.starts_with("Merge failed:")
+            }
+        };
+        if complete
+            || matches!(
+                message.as_str(),
+                "Chat not found." | "Gap-fill failed for all configured accounts."
+            )
+        {
+            return message;
+        }
+        let kind = if message.starts_with("Database error:") {
+            "DatabaseError"
+        } else if message.starts_with("I/O error") {
+            "OSError"
+        } else if message.starts_with("Invalid ") {
+            "ValueError"
+        } else {
+            "RuntimeError"
+        };
+        self.render(&message, kind)
+    }
+}
+
+impl Command {
+    fn diagnostic(&self) -> Option<Diagnostic> {
+        use Diagnostic::{Detail, TypeOnly};
+        Some(match self {
+            Self::Export(_) => Detail("Export failed:"),
+            Self::ExportChat(_) => TypeOnly("Export failed:"),
+            Self::Stats => Detail("Stats failed:"),
+            Self::Status { .. } => Detail("Status failed:"),
+            Self::CheckMedia { .. } => TypeOnly("Media check failed:"),
+            Self::ListChats => Detail("List chats failed:"),
+            Self::Import(_) => Detail("Import failed:"),
+            Self::Merge(_) => Diagnostic::Merge,
+            Self::FillGaps { .. } => Detail("Gap-fill failed:"),
+            Self::BackfillTopics { .. } => Detail("Topic backfill failed:"),
+            Self::ReclassifyRoundVideos { .. } => Detail("Reclassification failed:"),
+            Self::BackfillDetails { .. } => TypeOnly("Details backfill failed:"),
+            _ => return None,
+        })
+    }
+
+    /// Report invalid settings before a command has an installed environment.
+    pub fn settings_failure(&self, error: &str) -> String {
+        self.diagnostic()
+            .unwrap_or(Diagnostic::Detail("error:"))
+            .render(error, "ValueError")
+    }
+}
+
 fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
-    let prefix = match cmd {
-        Command::ExportChat(_) => return Failure::failed("Export failed: ConfigError"),
-        Command::CheckMedia { .. } => return Failure::failed("Media check failed: ConfigError"),
-        Command::BackfillDetails { .. } => {
-            return Failure::failed("Details backfill failed: ConfigError");
-        }
-        Command::Merge(_) => {
-            return Failure::failed(
-                "Merge failed: ConfigError. Nothing was committed to the target database.",
-            );
-        }
-        Command::Export(_) => "Export failed",
-        Command::Stats => "Stats failed",
-        Command::Status { .. } => "Status failed",
-        Command::ListChats => "List chats failed",
-        Command::FillGaps { .. } => "Gap-fill failed",
-        Command::BackfillTopics { .. } => "Topic backfill failed",
-        Command::Import(_) => "Import failed",
-        Command::ReclassifyRoundVideos { .. } => "Reclassification failed",
-        _ => "Configuration error",
+    let diagnostic = cmd
+        .diagnostic()
+        .unwrap_or(Diagnostic::Detail("Configuration error:"));
+    let kind = if matches!(error, ConfigError::Invalid { .. }) {
+        "ValueError"
+    } else {
+        "ConfigError"
     };
-    Failure::Failed(format!("{prefix}: {}", config_message(&error)))
+    Failure::Failed(diagnostic.render(&config_message(&error), kind))
 }
 
 fn config_message(error: &ConfigError) -> String {
@@ -178,6 +249,10 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
         Command::Merge(_) => (),
         Command::Config => {
             writeln!(err, "Configuration test successful")?;
+            match config.api_id {
+                Some(id) => writeln!(err, "API ID: {id}")?,
+                None => writeln!(err, "API ID: None")?,
+            }
             writeln!(
                 err,
                 "Phone configured: {}",
@@ -188,7 +263,18 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
                 }
             )?;
             writeln!(err, "Schedule: {}", config.listener.schedule)?;
-            writeln!(err, "Chat types: {:?}", config.filters.chat_types)?;
+            let types = config
+                .filters
+                .chat_types
+                .iter()
+                .map(|kind| match kind {
+                    ChatType::Private => "'private'",
+                    ChatType::Groups => "'groups'",
+                    ChatType::Channels => "'channels'",
+                    ChatType::Bots => "'bots'",
+                })
+                .collect::<Vec<_>>();
+            writeln!(err, "Chat types: [{}]", types.join(", "))?;
         }
         _ => {
             for line in config.summary() {
@@ -300,10 +386,7 @@ async fn dispatch(
             err,
         };
         if !handlers.backfill_topics(ctx, chat_id).await? {
-            writeln!(
-                out,
-                "That chat is not in the archive yet — import or back it up first."
-            )?;
+            writeln!(out, "Chat not found.")?;
             return Err(Failure::Reported);
         }
         return Ok(());

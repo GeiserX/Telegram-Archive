@@ -627,9 +627,28 @@ impl Listener<'_> {
             self.update_text(&mut tx, msg, row, prior, edit, replaced)
                 .await?
         } else {
+            // Store the sender name the receiving account saw.
+            let mut sender_name = row["sender_name"].as_str().map(str::to_owned);
+            if sender_name.is_none()
+                && let Some(uid) = sender.filter(|id| *id > 0)
+            {
+                let known: Option<(Option<String>, Option<String>, Option<String>)> = rows!(
+                    &mut tx,
+                    fetch_optional,
+                    "SELECT first_name,last_name,username FROM chats
+                     WHERE account_id=$1 AND id=$2 AND type='private'",
+                    a,
+                    uid
+                );
+                if let Some((first, last, username)) = known {
+                    sender_name = ta_messages::sender_display_name(&json!({
+                        "first_name": first, "last_name": last, "username": username
+                    }));
+                }
+            }
             write!(&mut tx,"INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,reply_to_msg_id,
                     reply_to_top_id,edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned)
-                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0)",a,c,id,sender,row["sender_name"].as_str(),
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0)",a,c,id,sender,sender_name.as_deref(),
                     Stamp(msg.date()),text,reply,msg.topic(),msg.edit_date().map(Stamp),hidden,archive_json(incoming),Stamp(now),outgoing);
             Outcome::Inserted
         };

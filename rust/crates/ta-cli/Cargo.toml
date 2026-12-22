@@ -42,6 +42,7 @@ ta-reconcile = { path = "../ta-reconcile" }
 ta-schedule = { path = "../ta-schedule" }
 ta-telegram = { path = "../ta-telegram" }
 ta-thumbnails = { path = "../ta-thumbnails" }
+ta-viewer-shape = { path = "../ta-viewer-shape" }
 ta-viewer-stats = { path = "../ta-viewer-stats" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync", "time"] }
@@ -51,3 +52,6 @@ url = "2"
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

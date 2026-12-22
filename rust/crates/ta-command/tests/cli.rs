@@ -704,7 +704,7 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     assert!(anonymous.handler.calls.is_empty());
     let mut f = Fixture::new(&[&topics[..], LOGIN].concat());
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
+    assert_eq!(out, "Chat not found.\n");
     assert_eq!(f.handler.calls, ["reset -5"]);
     assert_eq!(f.env.get("CHAT_IDS"), None);
     assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
@@ -718,7 +718,7 @@ fn topic_overrides_stay_in_their_invocation() {
     extra.extend_from_slice(LOGIN);
     let mut f = Fixture::new(&extra);
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
+    assert_eq!(out, "Chat not found.\n");
     for (key, value) in [
         ("CHAT_IDS", None),
         ("DOWNLOAD_MEDIA", Some("true")),
@@ -1122,14 +1122,15 @@ fn disabled_dotenv_and_repeated_startup() {
 
 #[test]
 fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
-    const USAGE: &str = "usage: archive-tg [-h] [--data-dir PATH] <command> ...\n";
+    const USAGE: &str =
+        "usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...\n";
     let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
     for (args, expected) in [
         (&["--data-d", "--help"][..], format!("{USAGE}archive-tg: error: argument --data-dir: expected one argument\n")),
         (&["--bad", "stats", "--late", "one", "two"], format!("{USAGE}archive-tg: error: unrecognized arguments: --bad --late one two\n")),
         (&["status", "--", "--help"], format!("{USAGE}archive-tg: error: unrecognized arguments: -- --help\n")),
         (&["export", "--unknown"], "usage: archive-tg export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]\n                         [-e END_DATE] [--changed-since TIMESTAMP]\narchive-tg export: error: the following arguments are required: -o/--output\n".into()),
-        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
+        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
         (&["fill-gaps", "--thres=1.5"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
         (&["fill-gaps", "-t", "1.5", "-c"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
     ] {
@@ -1323,4 +1324,14 @@ fn migrate_status_reports_the_stamp_without_migrating() {
     f.handler.calls.clear();
     f.expect(BIN, &["migrate"], 0);
     assert_eq!(f.handler.calls, ["migrate default"]);
+}
+
+#[test]
+fn legacy_config_preserves_the_self_check_summary() {
+    let (_, err) = Fixture::new(LOGIN).expect("telegram_archive.config", &[], 0);
+    assert!(err.contains("API ID: 42"));
+    assert!(err.contains("Chat types: ['private', 'groups', 'channels']"));
+    let mut custom = Fixture::new(&[LOGIN, &[("CHAT_TYPES", "bots,private")]].concat());
+    let (_, err) = custom.expect("src.config", &[], 0);
+    assert!(err.contains("Chat types: ['bots', 'private']"));
 }

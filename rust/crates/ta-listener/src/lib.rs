@@ -414,6 +414,17 @@ impl<'a> Listener<'a> {
                 file.as_ref().map(|f| (f, replacing)),
             )
             .await?;
+        // The insert has committed. Media and snapshots can fail and
+        // replay this same envelope without inserting a second row.
+        if !service && matches!(outcome, store::Outcome::Inserted) {
+            if edit {
+                self.tracked.insert(chat);
+                self.stats.edits_stored_as_new += 1;
+            } else {
+                self.stats.new_messages_saved += 1;
+            }
+            self.log_save(msg, file.as_ref(), edit);
+        }
         let replacement = storage
             .clone()
             .filter(|_| edit && matches!(outcome, store::Outcome::Applied { .. }));
@@ -485,14 +496,8 @@ impl<'a> Listener<'a> {
                         .await;
                 }
             }
-            store::Outcome::Inserted if edit => {
-                self.tracked.insert(chat);
-                self.stats.edits_stored_as_new += 1;
-                self.log_save(msg, file.as_ref(), edit);
-            }
+            store::Outcome::Inserted if edit => {}
             _ if !edit => {
-                self.stats.new_messages_saved += 1;
-                self.log_save(msg, file.as_ref(), edit);
                 row["version_source"] = "listener".into();
                 if row.get("media").is_none() {
                     row["media"] = Value::Null;
@@ -577,6 +582,10 @@ impl<'a> Listener<'a> {
         let before = self.stats.clone();
         if let Err(e) = self.dispatch(client, batch, at, window, own).await {
             self.stats = Stats {
+                // Inserts commit before media and snapshots. A retry
+                // finds those rows and cannot count them again.
+                new_messages_saved: self.stats.new_messages_saved,
+                edits_stored_as_new: self.stats.edits_stored_as_new,
                 // A capacity drain can commit older, checkpointed work
                 // even when the current envelope then fails.
                 reactions_applied: self.stats.reactions_applied,

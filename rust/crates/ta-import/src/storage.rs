@@ -100,7 +100,10 @@ pub struct SyncStatus {
 pub trait Storage {
     fn metadata(&mut self, key: &str) -> Result<Option<String>>;
     fn set_metadata(&mut self, key: &str, value: &str) -> Result<()>;
-    fn has_messages(&mut self, key: ChatKey) -> Result<bool>;
+    fn message_count(&mut self, key: ChatKey) -> Result<i64>;
+    fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
+        Ok(self.message_count(key)? > 0)
+    }
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>>;
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()>;
     /// Set the chat's title only while it still is `placeholder`, as one
@@ -203,8 +206,8 @@ impl Storage for MemoryStore {
         Ok(())
     }
 
-    fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
-        Ok(self.messages.get(&key).is_some_and(|rows| !rows.is_empty()))
+    fn message_count(&mut self, key: ChatKey) -> Result<i64> {
+        Ok(self.messages.get(&key).map_or(0, |rows| rows.len() as i64))
     }
 
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>> {

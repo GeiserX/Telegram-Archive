@@ -206,7 +206,9 @@ pub fn timestamp<Z: TimeZone>(text: &str, local: bool, zone: &Z) -> Result<Strin
 /// offset in force before the transition.
 fn local_to_utc<Z: TimeZone>(naive: NaiveDateTime, zone: &Z) -> NaiveDateTime {
     match zone.from_local_datetime(&naive) {
-        LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => at.naive_utc(),
+        LocalResult::Single(at) => at.naive_utc(),
+        // Local and chrono-tz can return the two offsets in opposite orders.
+        LocalResult::Ambiguous(a, b) => a.naive_utc().min(b.naive_utc()),
         LocalResult::None => {
             // No zone changes its offset twice within two days, so the offset a day
             // and a bit before this wall time is the one in force before the gap.
