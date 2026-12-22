@@ -2862,3 +2862,64 @@ fn third_form_exclusion_warning() {
         "2 entries in the exclude lists",
     );
 }
+
+fn check_two_archived_forms(test: &str, key: &str) {
+    const CHILD: &str = "TA_TEST_TWO_ARCHIVED_FORMS";
+    if let Ok(key) = std::env::var(CHILD) {
+        let include = if key == "SKIP_MEDIA_CHAT_IDS" {
+            "CHAT_IDS"
+        } else {
+            "GLOBAL_INCLUDE_CHAT_IDS"
+        };
+        let cfg = Config::from_map([
+            (include, "-7"),
+            (key.as_str(), "7"),
+            ("DOWNLOAD_MEDIA", "true"),
+        ])
+        .unwrap();
+        for _ in 0..2 {
+            let mut scope = cfg.for_account(1).unwrap();
+            normalize_capture(
+                &mut scope,
+                &[(-7, "group".into()), (-1_000_000_000_007, "channel".into())],
+            );
+            assert!(scope.should_backup_chat(
+                -7,
+                ta_config::ChatKind {
+                    is_group: true,
+                    ..Default::default()
+                }
+            ));
+            assert!(scope.should_download_media_for_chat(-7));
+        }
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("tests::{test}"), "--nocapture"])
+        .env(CHILD, key)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        ["Capture filters: 1 configured ID(s) not in the archive yet."; 2],
+        "{key} was silent for two archived forms"
+    );
+}
+#[test]
+fn two_archived_forms_report_an_unresolved_media_skip() {
+    check_two_archived_forms(
+        "two_archived_forms_report_an_unresolved_media_skip",
+        "SKIP_MEDIA_CHAT_IDS",
+    );
+}
+
+#[test]
+fn two_archived_forms_report_an_unresolved_exclusion() {
+    check_two_archived_forms(
+        "two_archived_forms_report_an_unresolved_exclusion",
+        "GLOBAL_EXCLUDE_CHAT_IDS",
+    );
+}
