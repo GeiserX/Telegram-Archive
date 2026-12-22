@@ -1005,7 +1005,9 @@ async fn postgres_all_time_changes_use_ordered_events() {
 #[tokio::test]
 #[ignore = "requires a separate empty PostgreSQL database from ci/integration.sh"]
 async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
-    let url = std::env::var("TA_VIEWER_INDEX_TEST_POSTGRES").unwrap();
+    let mut url = std::env::var("TA_VIEWER_INDEX_TEST_POSTGRES").unwrap();
+    url.push_str(if url.contains('?') { "&" } else { "?" });
+    url.push_str("options%5Bsearch_path%5D=public%2Caux");
     let db = Database::connect(&url).await.unwrap();
     let Database::Postgres(pg) = &db else {
         panic!("expected PostgreSQL");
@@ -1021,7 +1023,10 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
          VALUES (1,-123456789,1,'voice',0);
          INSERT INTO media_transcripts (account_id,media_id,status,created_at,requested_at,completed_at,text)
          VALUES (1,'voice','done',now(),now(),now(),'Test voice');
-         DROP INDEX ix_media_transcripts_event_at;",
+         DROP INDEX ix_media_transcripts_event_at;
+         CREATE SCHEMA aux;
+         CREATE TABLE aux.notes (id bigint);
+         CREATE INDEX ix_media_transcripts_event_at ON aux.notes(id);",
     )
     .execute(pg)
     .await
@@ -1036,6 +1041,8 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     };
     let without = page().await;
     let missing = ta_db::read_migration_status(&url).await.unwrap();
+    assert!(!db.capabilities().await.unwrap().has_index("ix_media_transcripts_event_at"),
+        "a same-named index on aux.notes cannot serve the change feed");
     let options = ta_db::postgres_options(&url)
         .unwrap()
         .options([("default_transaction_read_only", "on")]);
