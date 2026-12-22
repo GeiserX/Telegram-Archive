@@ -363,7 +363,11 @@ pub const OPTIONAL_INDEXES: [&str; CHANGE_INDEXES.len()] = {
 /// Optional PostgreSQL change indexes. Check readiness with [Capabilities::has_index].
 pub const POSTGRES_CHANGE_INDEXES: [&str; 1] = ["ix_media_transcripts_event_at"];
 
-async fn build_transcript_index(conn: &mut sqlx::PgConnection, name: &str, progress: Option<&mut Progress>) -> sqlx::Result<()> {
+async fn build_transcript_index(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    progress: Option<&mut Progress>,
+) -> sqlx::Result<()> {
     // A concurrent build is itself INVALID until its last phase. Only
     // one migrator may decide whether an invalid entry is stale. Other
     // processes can start using the archive while this one builds.
@@ -810,7 +814,11 @@ impl Session<'_> {
     /// The change feed indexes v10 adds to a 9.x archive. Python 9.x ignores them,
     /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
     /// archive. Writes only when an index is missing.
-    async fn extend(&mut self, allow_read_only: bool, mut progress: Option<Progress>) -> Result<Vec<&'static str>> {
+    async fn extend(
+        &mut self,
+        allow_read_only: bool,
+        mut progress: Option<Progress>,
+    ) -> Result<Vec<&'static str>> {
         let schema = self.inspect().await?;
         let mut skipped = Vec::new();
         if let Self::Sqlite(c) = self {

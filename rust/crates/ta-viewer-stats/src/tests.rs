@@ -1071,7 +1071,10 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     let invalid = ta_db::read_migration_status(&url).await.unwrap();
     assert_eq!(
         (missing.pending_indexes, invalid.pending_indexes),
-        (ta_db::POSTGRES_CHANGE_INDEXES.to_vec(), ta_db::POSTGRES_CHANGE_INDEXES.to_vec()),
+        (
+            ta_db::POSTGRES_CHANGE_INDEXES.to_vec(),
+            ta_db::POSTGRES_CHANGE_INDEXES.to_vec()
+        ),
         "status must list both missing and invalid PostgreSQL indexes"
     );
     assert_eq!(page().await, without);
@@ -1083,7 +1086,13 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     .await
     .unwrap();
     assert!(ready, "migrate must rebuild an invalid transcript index");
-    assert!(ta_db::read_migration_status(&url).await.unwrap().pending_indexes.is_empty());
+    assert!(
+        ta_db::read_migration_status(&url)
+            .await
+            .unwrap()
+            .pending_indexes
+            .is_empty()
+    );
     assert!(db.capabilities().await.unwrap().has_index(index));
     assert_eq!(page().await, without);
     check_concurrent_index_heartbeat(&db, pg).await;
@@ -1095,10 +1104,15 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool) {
     use std::time::Duration;
     use tokio::time::{self, Instant};
 
-    sqlx::query("DROP INDEX ix_media_transcripts_event_at").execute(pg).await.unwrap();
+    sqlx::query("DROP INDEX ix_media_transcripts_event_at")
+        .execute(pg)
+        .await
+        .unwrap();
     let mut writer = pg.begin().await.unwrap();
     sqlx::query("LOCK TABLE media_transcripts IN ROW EXCLUSIVE MODE")
-        .execute(&mut *writer).await.unwrap();
+        .execute(&mut *writer)
+        .await
+        .unwrap();
     let (beat, mut beats) = tokio::sync::mpsc::unbounded_channel();
     let migration = db.migrate_report_with_progress(move || {
         beat.send(Instant::now()).unwrap();
@@ -1125,7 +1139,10 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool) {
         let fresh = last.is_some_and(|at| at.elapsed() < Duration::from_secs(180));
         time::resume();
         writer.rollback().await.unwrap();
-        assert!(fresh, "PostgreSQL index build lost its heartbeat past the 300s startup grace");
+        assert!(
+            fresh,
+            "PostgreSQL index build lost its heartbeat past the 300s startup grace"
+        );
     };
     let (result, ()) = tokio::join!(migration, watch);
     assert!(result.unwrap().skipped_indexes.is_empty());

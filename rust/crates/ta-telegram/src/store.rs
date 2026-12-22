@@ -98,10 +98,17 @@ fn protect(dir: &Path, destination: &Path) {
         ("session.sqlite-shm", 0o600, true),
         ("session.sqlite-journal", 0o600, true),
     ] {
-        let entry = |root: &Path| if name.is_empty() { root.to_owned() } else { root.join(name) };
+        let entry = |root: &Path| {
+            if name.is_empty() {
+                root.to_owned()
+            } else {
+                root.join(name)
+            }
+        };
         match tighten(&entry(dir), target) {
             Ok(Some(old)) => changed.push(format!(
-                "{} from {old:04o} to {target:04o}", entry(destination).display()
+                "{} from {old:04o} to {target:04o}",
+                entry(destination).display()
             )),
             Ok(None) => {}
             Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {}

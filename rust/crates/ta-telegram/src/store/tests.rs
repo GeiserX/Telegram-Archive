@@ -269,12 +269,17 @@ async fn owned_store_repairs_group_and_world_access() {
     }
 }
 
-
 #[cfg(unix)]
 #[test]
 fn protect_covers_existing_sidecars_and_names_each_change() {
     use std::os::unix::fs::PermissionsExt;
-    let names = [MARKER, DATABASE, "session.sqlite-wal", "session.sqlite-shm", "session.sqlite-journal"];
+    let names = [
+        MARKER,
+        DATABASE,
+        "session.sqlite-wal",
+        "session.sqlite-shm",
+        "session.sqlite-journal",
+    ];
     if let Some(path) = std::env::var_os("TA_TEST_SIDECAR_DIR") {
         let dir = Path::new(&path);
         protect(dir, dir);
@@ -290,21 +295,39 @@ fn protect_covers_existing_sidecars_and_names_each_change() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "store::tests::protect_covers_existing_sidecars_and_names_each_change", "--nocapture"])
+        .args([
+            "--exact",
+            "store::tests::protect_covers_existing_sidecars_and_names_each_change",
+            "--nocapture",
+        ])
         .env("TA_TEST_SIDECAR_DIR", dir)
-        .output().unwrap();
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
-    let line = err.lines().find(|s| s.contains("INFO: Tightened session store")).unwrap();
+    let line = err
+        .lines()
+        .find(|s| s.contains("INFO: Tightened session store"))
+        .unwrap();
     assert_eq!(err.matches("INFO: Tightened").count(), 1, "{err}");
-    assert!(line.contains(&format!("{} from 0755 to 0700", dir.display())), "{err}");
+    assert!(
+        line.contains(&format!("{} from 0755 to 0700", dir.display())),
+        "{err}"
+    );
     for name in names {
         let path = dir.join(name);
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{name} still accessible");
+        assert_eq!(
+            path.metadata().unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{name} still accessible"
+        );
     }
     for name in names {
         let path = dir.join(name);
-        assert!(line.contains(&format!("{} from 0644 to 0600", path.display())), "missing {name}: {err}");
+        assert!(
+            line.contains(&format!("{} from 0644 to 0600", path.display())),
+            "missing {name}: {err}"
+        );
     }
 }
 

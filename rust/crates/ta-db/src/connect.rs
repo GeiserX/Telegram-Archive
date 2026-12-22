@@ -834,14 +834,20 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
             // Avoid probing legacy tables for an unstamped or older archive.
             let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
                 let schema = session.inspect().await?;
-                pending_indexes(revision.as_deref(), crate::POSTGRES_CHANGE_INDEXES, async |name| {
-                    Ok(schema.has_index(name))
-                }).await?
+                pending_indexes(
+                    revision.as_deref(),
+                    crate::POSTGRES_CHANGE_INDEXES,
+                    async |name| Ok(schema.has_index(name)),
+                )
+                .await?
             } else {
                 Vec::new()
             };
             tx.commit().await?;
-            Ok(MigrationStatus { revision, pending_indexes })
+            Ok(MigrationStatus {
+                revision,
+                pending_indexes,
+            })
         }
         _ => Err(Error::InvalidUrl),
     }
