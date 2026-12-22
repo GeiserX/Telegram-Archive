@@ -735,10 +735,7 @@ async fn poll_miss_then_local_insert_results_only_and_duplicate() {
     );
 }
 
-#[tokio::test]
-async fn service_and_pin_use_the_real_group_and_message_id() {
-    let cfg = config(&[("INCLUDE_CHAT_IDS", "-11")]);
-    let (mut l, p) = setup(&cfg).await;
+fn rename_and_pin() -> UpdateAndPeers {
     let group = e::Peer::Chat(t::PeerChat { chat_id: 11 });
     let m = t::MessageService {
         out: false,
@@ -775,10 +772,35 @@ async fn service_and_pin_use_the_real_group_and_message_id() {
         pts_count: 1,
     }
     .into();
+    batch(vec![service, pins])
+}
+
+#[tokio::test]
+async fn stored_exclusions_stop_service_and_pin_updates() {
+    let cfg = config(&[
+        ("GROUPS_EXCLUDE_CHAT_IDS", "11"),
+        ("GROUPS_INCLUDE_CHAT_IDS", "11"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    sqlx::query("INSERT INTO chats(account_id,id,type,ref,title,last_synced_message_id) VALUES(1,-11,'group','room','original',0)").execute(&p).await.unwrap();
+    l.reload_scope().await.unwrap();
     let mut rx = l.subscribe();
-    l.apply(&mut Offline, &batch(vec![service, pins]))
-        .await
-        .unwrap();
+    l.apply(&mut Offline, &rename_and_pin()).await.unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM chats WHERE title='original'").await,
+        1
+    );
+    assert_eq!(scalar(&p, "SELECT count(*) FROM messages").await, 0);
+    assert_eq!((l.stats().pins, l.stats().chat_actions), (0, 0));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn service_and_pin_use_the_real_group_and_message_id() {
+    let cfg = config(&[("INCLUDE_CHAT_IDS", "-11")]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &rename_and_pin()).await.unwrap();
     assert_eq!(scalar(&p,"SELECT count(*) FROM messages WHERE chat_id=-11 AND id=88 AND sender_id=7 AND is_pinned=1").await,1);
     assert_eq!(
         scalar(
