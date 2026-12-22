@@ -302,7 +302,7 @@ With `--json`, each entry of `listeners` also carries these fields. See [Checkin
 - `last_update_at`: when the listener last handled any Telegram update for the account, UTC.
 - `deletions_blocked`: deletions the rate limiter refused since the listener last started.
 - `last_rate_limit_at`: when the rate limiter last tripped for the account, UTC.
-- `active_since`: when the listener started, in the backup's local time with no UTC offset.
+- `active_since`: when the listener started, in UTC with a trailing `Z`. If the local clock repeated an hour, the first occurrence is used.
 
 By default it prints:
 
