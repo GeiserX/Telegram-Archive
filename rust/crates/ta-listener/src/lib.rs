@@ -363,7 +363,7 @@ impl<'a> Listener<'a> {
             };
             drop(held);
             self.stats.deletions_applied += 1;
-            self.emit(NotificationType::Delete, chat, data).await;
+            self.emit(NotificationType::Delete, chat, data);
             if let Some(mut prior) = prior {
                 prior.date = Some(date);
                 self.webhook(Hook::MessageDeleted, (chat, id), prior, None)
@@ -621,7 +621,7 @@ impl<'a> Listener<'a> {
                     data["name_pending"] = true.into();
                     unnamed.iter_mut().for_each(|r| r.shown = true);
                 }
-                self.emit(NotificationType::NewMessage, chat, data).await;
+                self.emit(NotificationType::NewMessage, chat, data);
             }
             store::Outcome::Applied {
                 preserved,
@@ -640,7 +640,7 @@ impl<'a> Listener<'a> {
                 if !media.is_null() {
                     data["media"] = media;
                 }
-                self.emit(NotificationType::Edit, chat, data).await;
+                self.emit(NotificationType::Edit, chat, data);
                 if self.wants(Hook::MessageEdited, chat) {
                     prior.media_type = kind.or_else(|| msg.metadata_kind()).map(str::to_owned);
                     // 9.x sends Telegram's edit time with its UTC offset.
@@ -845,8 +845,7 @@ impl<'a> Listener<'a> {
                             NotificationType::Pin,
                             chat,
                             json!({"chat_id":chat,"message_ids":ids,"pinned":pinned}),
-                        )
-                        .await;
+                        );
                     }
                 }
                 Event::Reactions(r) if cfg.listen_reactions => {
@@ -913,8 +912,7 @@ impl<'a> Listener<'a> {
                 NotificationType::Reaction,
                 chat,
                 json!({"chat_id":chat,"message_id":id,"reactions":reactions}),
-            )
-            .await;
+            );
         }
         Ok(())
     }

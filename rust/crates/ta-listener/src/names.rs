@@ -285,10 +285,8 @@ impl SenderLookup {
                 let event = event.unwrap_or_else(
                     || json!({"chat_id":row.chat,"message_id":row.message,"name_pending":false}),
                 );
-                let outlet = Outlet::of(&self.outlet);
-                outlet
-                    .send(self.account.into(), NotificationType::Edit, row.chat, event)
-                    .await;
+                let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
+                outlet.send(self.account.into(), NotificationType::Edit, row.chat, event);
             }
         }
     }
@@ -309,17 +307,6 @@ fn sender_name(event: &Value) -> Option<&str> {
     event["sender_name"]
         .as_str()
         .filter(|name| !name.is_empty())
-}
-
-impl Outlet {
-    pub(crate) fn of(shared: &Mutex<Self>) -> Self {
-        let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        Self {
-            local: shared.local.clone(),
-            realtime: shared.realtime.clone(),
-            ..Self::default()
-        }
-    }
 }
 
 #[cfg(test)]

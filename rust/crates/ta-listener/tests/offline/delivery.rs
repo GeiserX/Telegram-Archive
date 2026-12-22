@@ -384,6 +384,44 @@ async fn shutdown_finishes_the_started_envelope_and_bounds_stalled_hooks() {
     assert_eq!(meta(&p, "listener_active_since").await, "");
 }
 
+// The viewer answers late, or never within the test. The listener stores every
+// update meanwhile and ends within its bound. What the viewer gets is in order.
+#[tokio::test]
+async fn a_slow_viewer_delays_no_update_and_gets_its_events_in_order() {
+    for (delay, received) in [(100, 3), (30_000, 1)] {
+        let server = MockServer::start().await;
+        Mock::given(path("/internal/push"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(delay)))
+            .mount(&server)
+            .await;
+        let cfg = config(&[("LISTEN_DELETIONS", "true")]);
+        let (listener, p) = setup(&cfg).await;
+        let mut live = listener.with_delivery(viewer(&server)).unwrap();
+        let mut feed = Feed {
+            queue: VecDeque::from([
+                batch(vec![new(msg(7, 2, "first"))]),
+                batch(vec![edit(msg(7, 2, "second"), 50)]),
+                batch(vec![delete(&[2])]),
+            ]),
+            acks: 0,
+            fail_ack: false,
+            held: None,
+        };
+        // The feed ends after its last update. A push in turn waits 5 seconds
+        // for each of the three.
+        let mut client = Offline;
+        let drive = live.drive(&mut feed, &mut client, pending());
+        let ended = tokio::time::timeout(Duration::from_secs(4), drive).await;
+        assert!(ended.expect("no update waits for the viewer").is_err());
+        assert_eq!(feed.acks, 3);
+        let q = "SELECT count(*) FROM messages WHERE text='second' AND is_deleted=1";
+        assert_eq!(scalar(&p, q).await, 1);
+        let frames = bodies(&server, "/internal/push").await;
+        let kinds: Vec<_> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["new_message", "edit", "delete"][..received]);
+    }
+}
+
 // Each value passes config validation but cannot build an HTTP client. The
 // optional part turns off and archive capture continues.
 #[tokio::test]
