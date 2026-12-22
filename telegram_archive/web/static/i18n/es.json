@@ -817,5 +817,16 @@
   "Hide messages with pending media": "Ocultar mensajes con multimedia pendiente",
   "Hide service messages": "Ocultar mensajes de servicio",
   "On": "Activado",
-  "Some messages are hidden by your viewer settings.": "Algunos mensajes están ocultos por la configuración del visor."
+  "Some messages are hidden by your viewer settings.": "Algunos mensajes están ocultos por la configuración del visor.",
+  "This link has expired or was revoked.": "Este enlace ha caducado o se ha revocado.",
+  "Your session ended. Sign in again.": "Tu sesión ha terminado. Vuelve a iniciar sesión.",
+  "Match system, now {theme}": "Seguir el sistema, ahora {theme}",
+  "Save signs this viewer out on every device.": "Al guardar, este lector cierra sesión en todos sus dispositivos.",
+  "Sign in to Telegram on the backup service to start the first backup.": "Inicia sesión en Telegram en el servicio de copias de seguridad para empezar la primera copia.",
+  "First backup guide": "Guía de la primera copia de seguridad",
+  "Install app": "Instalar la aplicación",
+  "In the browser, tap Share or the menu, then Add to Home Screen.": "En el navegador, toca Compartir o el menú y luego Añadir a pantalla de inicio.",
+  "Copy chat link": "Copiar enlace del chat",
+  "Pick an expiry time in the future.": "Elige una fecha de caducidad futura.",
+  "Enter both the date and the time, or clear the field.": "Introduce la fecha y la hora, o deja el campo vacío."
 }

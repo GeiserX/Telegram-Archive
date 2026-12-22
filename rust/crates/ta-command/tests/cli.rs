@@ -17,6 +17,7 @@ struct Recorder {
     migrate_warnings: Vec<String>,
     migrate_fails: bool,
     flood: Option<u64>,
+    merge_fails: Option<String>,
 }
 
 impl Recorder {
@@ -143,6 +144,9 @@ impl Handlers for Recorder {
         self.record(format!("gaps {id:?} {}", ctx.config.gap_threshold))
     }
     async fn merge(&mut self, _: Context<'_>, a: Merge) -> HandlerResult {
+        if let Some(message) = &self.merge_fails {
+            return Err(Failure::Failed(message.clone()));
+        }
         self.record(format!(
             "merge {} {:?} {:?} {} {}",
             a.source, a.source_media, a.account, a.add_missing_parents, a.dry_run
@@ -704,7 +708,7 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     assert!(anonymous.handler.calls.is_empty());
     let mut f = Fixture::new(&[&topics[..], LOGIN].concat());
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
+    assert_eq!(out, "Chat not found.\n");
     assert_eq!(f.handler.calls, ["reset -5"]);
     assert_eq!(f.env.get("CHAT_IDS"), None);
     assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
@@ -718,7 +722,7 @@ fn topic_overrides_stay_in_their_invocation() {
     extra.extend_from_slice(LOGIN);
     let mut f = Fixture::new(&extra);
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
+    assert_eq!(out, "Chat not found.\n");
     for (key, value) in [
         ("CHAT_IDS", None),
         ("DOWNLOAD_MEDIA", Some("true")),
@@ -1122,14 +1126,15 @@ fn disabled_dotenv_and_repeated_startup() {
 
 #[test]
 fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
-    const USAGE: &str = "usage: archive-tg [-h] [--data-dir PATH] <command> ...\n";
+    const USAGE: &str =
+        "usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...\n";
     let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
     for (args, expected) in [
         (&["--data-d", "--help"][..], format!("{USAGE}archive-tg: error: argument --data-dir: expected one argument\n")),
         (&["--bad", "stats", "--late", "one", "two"], format!("{USAGE}archive-tg: error: unrecognized arguments: --bad --late one two\n")),
         (&["status", "--", "--help"], format!("{USAGE}archive-tg: error: unrecognized arguments: -- --help\n")),
         (&["export", "--unknown"], "usage: archive-tg export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]\n                         [-e END_DATE] [--changed-since TIMESTAMP]\narchive-tg export: error: the following arguments are required: -o/--output\n".into()),
-        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
+        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
         (&["fill-gaps", "--thres=1.5"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
         (&["fill-gaps", "-t", "1.5", "-c"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
     ] {
@@ -1342,4 +1347,38 @@ fn uncreatable_data_dir_names_option_and_path() {
         err.contains("--data-dir") && err.contains(&expected.display().to_string()),
         "uncreatable --data-dir error dropped option or path: {err}"
     );
+}
+
+#[test]
+fn legacy_config_preserves_the_self_check_summary() {
+    let (_, err) = Fixture::new(LOGIN).expect("telegram_archive.config", &[], 0);
+    assert!(err.contains("API ID: 42"));
+    assert!(err.contains("Chat types: ['private', 'groups', 'channels']"));
+    let mut custom = Fixture::new(&[LOGIN, &[("CHAT_TYPES", "bots,private")]].concat());
+    let (_, err) = custom.expect("src.config", &[], 0);
+    assert!(err.contains("Chat types: ['bots', 'private']"));
+}
+
+#[test]
+fn only_a_merge_that_did_not_commit_says_so() {
+    for (failure, shown) in [
+        (
+            "Database error: synthetic",
+            "Merge failed: DatabaseError. Nothing was committed to the target database.",
+        ),
+        (
+            "Merge failed: the database did not confirm the commit. Check the target archive before retrying.",
+            "Merge failed: the database did not confirm the commit. Check the target archive before retrying.",
+        ),
+        // The merge is done; only its report could not be written.
+        (
+            "Merge report failed: I/O error (no storage space)",
+            "Merge report failed: I/O error (no storage space)",
+        ),
+    ] {
+        let mut f = Fixture::new(&[]);
+        f.handler.merge_fails = Some(failure.into());
+        let (_, err) = f.expect(BIN, &["merge", "--source", "other"], 1);
+        assert_eq!(err.lines().last(), Some(shown));
+    }
 }

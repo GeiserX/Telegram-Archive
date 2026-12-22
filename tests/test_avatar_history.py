@@ -376,7 +376,7 @@ def _avatar_script(body: str) -> str:
     html = INDEX_HTML.read_text(encoding="utf-8")
     # The lightbox lives outside the panel block; openPreviousAvatar reaches it by name.
     lightbox = (
-        "const lightboxList = ref([]); const lightboxIndex = ref(0); const lightboxMedia = ref(null);\n"
+        "const lightboxList = ref([]); const lightboxIndex = ref(0); const lightboxMedia = ref(null); const lightboxTotal = ref(0);\n"
         "const handleLightboxKeydown = () => {};\n"
         "const showLightbox = () => { lightboxOpen.value = true; };"
     )

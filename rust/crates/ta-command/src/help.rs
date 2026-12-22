@@ -5,7 +5,7 @@
 pub(super) fn text(export_only: bool, name: &str) -> &'static str {
     match (export_only, name) {
         (false, "archive-tg") => {
-            r#"usage: archive-tg [-h] [--data-dir PATH] <command> ...
+            r#"usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...
 
 Archive-TG - Automated Telegram Backup (also available as telegram-archive)
 
@@ -27,8 +27,7 @@ positional arguments:
     fill-gaps           Detect and fill message gaps from failed backups
     backfill-topics     Re-sweep one chat so imported forum messages regain
                         their topic
-    migrate             Create or upgrade the database schema (alembic upgrade
-                        head)
+    migrate             Create or upgrade the database schema
     merge               Merge another archive's accounts into this archive
     reclassify-round-videos
                         Re-type archived round videos ('video notes') captured
@@ -40,8 +39,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --data-dir PATH       Base data directory (default: /data). Sets BACKUP_PATH
-                        to PATH/backups
+  --version             show the installed version and exit
+  --env-file PATH       read settings from PATH before the command
+  --data-dir PATH       use PATH/backups and PATH/session for backup commands
 
 GETTING STARTED:
 
@@ -84,9 +84,12 @@ For more information, visit: https://github.com/GeiserX/Archive-TG
 "#
         }
         (false, "auth") => {
-            r#"usage: archive-tg auth [-h] [--qr]
+            r#"usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]
 
 Set up Telegram authentication. Creates a session file for future use.
+
+  archive-tg auth import-telethon --from PATH [--account N]
+      Reuse a 9.x Telethon session after stopping 9.x.
 
 options:
   -h, --help  show this help message and exit
@@ -289,9 +292,8 @@ options:
         (false, "migrate") => {
             r#"usage: archive-tg migrate [-h] [--status]
 
-Apply every database migration the archive has not seen yet. Run it once
-before the first backup and again after each upgrade when installed with pip.
-The Docker image does this itself on start.
+Create or upgrade the database schema. Run once before the first backup and
+again after each upgrade. The Docker image does this itself on start.
 
 options:
   -h, --help  show this help message and exit

@@ -50,7 +50,7 @@ def test_no_video_element_fetches_its_file_when_drawn():
 
 
 def test_chat_video_draws_a_lazy_still():
-    branch = _branch("<div v-else-if=\"msg.media?.type === 'video'\">")
+    branch = _branch("<div v-else-if=\"msg.media?.type === 'video'\">", 3500)
     assert '<img v-if="!videoStillFailed(msg)"' in branch
     assert ':src="videoStillUrl(msg)"' in branch
     assert 'loading="lazy"' in branch

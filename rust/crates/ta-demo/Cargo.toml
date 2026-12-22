@@ -28,4 +28,3 @@ tokio = { version = "1", features = ["rt", "macros"] }
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
-

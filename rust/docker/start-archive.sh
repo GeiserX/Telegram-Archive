@@ -28,15 +28,15 @@ no_sign_in() {
     refuse "Sign-in does not run under this command name. Follow the sign-in steps in the upgrade guide."
 }
 
-# Print the command word after the global --data-dir option, in any spelling
-# the 9.x parser accepted.
+# Skip root options in either order for the exec allowlist. The native
+# parser still receives the original arguments and validates their values.
 command_word() {
     while [ $# -gt 0 ]; do
         case $1 in
-            --d|--da|--dat|--data|--data-|--data-d|--data-di|--data-dir)
+            --d|--da|--dat|--data|--data-|--data-d|--data-di|--data-dir|--env-file)
                 [ $# -ge 2 ] || return 0
                 shift 2 ;;
-            --d=*|--da=*|--dat=*|--data=*|--data-=*|--data-d=*|--data-di=*|--data-dir=*) shift ;;
+            --d=*|--da=*|--dat=*|--data=*|--data-=*|--data-d=*|--data-di=*|--data-dir=*|--env-file=*) shift ;;
             *) printf '%s\n' "$1"; return 0 ;;
         esac
     done
@@ -64,14 +64,9 @@ case "${1:-}" in
         shift 3
         case $module in
             telegram_archive|src)
-                word=$(command_word "$@")
-                if [ "$word" = config ] && [ "${1:-}" != config ]; then
-                    refuse "config does not take --data-dir. Use archive-tg config <command>."
-                fi
-                # Exec runs stock 9.x commands only. Anything else exits 2 here,
-                # so a mistyped command never reaches the scheduler.
+                # Refuse unknown exec commands before they can reach the scheduler.
                 if [ -n "$exec_alias" ]; then
-                    case $word in
+                    case $(command_word "$@") in
                         auth) no_sign_in ;;
                         ""|-h|--help|--version|config|backup|schedule|export|export-chat|stats|status|check-media|list-chats|import|fill-gaps|backfill-topics|migrate|merge|reclassify-round-videos|backfill-details) ;;
                         *) unsupported_python ;;

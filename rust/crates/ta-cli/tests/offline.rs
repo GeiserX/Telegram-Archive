@@ -2310,3 +2310,583 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         }
     }
 }
+
+impl Fixture {
+    fn native(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+        for (key, _) in std::env::vars_os() {
+            if !["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH", "TMPDIR"]
+                .iter()
+                .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+            {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.current_dir(self.0.path())
+            .env("TA_CONTAINER", "1")
+            .env("TZ", "UTC");
+        cmd
+    }
+
+    fn configured_native(&self) -> Command {
+        let mut cmd = self.native();
+        cmd.env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "x".repeat(32))
+            .env("TELEGRAM_PHONE", "+10000000000");
+        cmd
+    }
+}
+
+#[tokio::test]
+async fn html_export_uses_the_viewer_timezone() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (123456789,'demo','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,123456789,1,'2018-02-01 10:29:05','hello',0,0);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    for (zone, expected) in [
+        ("Asia/Tokyo", "19:29:05 UTC+09:00"),
+        ("UTC", "10:29:05 UTC+00:00"),
+        ("America/New_York", "05:29:05 UTC-05:00"),
+        ("unknown/zone", "10:29:05 UTC+00:00"),
+    ] {
+        let (_, err) = invoke(
+            f.native().env("VIEWER_TIMEZONE", zone).args([
+                "--data-dir",
+                ".",
+                "export-chat",
+                "--chat",
+                "123456789",
+                "--format",
+                "html",
+                "-o",
+                "x.zip",
+                "--force",
+            ]),
+            0,
+        );
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(f.0.path().join("x.zip")).unwrap()).unwrap();
+        assert!(
+            (0..zip.len()).any(|i| {
+                let mut page = zip.by_index(i).unwrap();
+                page.name().unwrap().ends_with(".html")
+                    && std::io::read_to_string(&mut page)
+                        .unwrap()
+                        .contains(expected)
+            }),
+            "{zone}: missing {expected}"
+        );
+        assert_eq!(
+            err.contains("Unknown VIEWER_TIMEZONE, using UTC"),
+            zone == "unknown/zone"
+        );
+    }
+    let (out, _) = invoke(f.configured_native().args(["config", "show", "--all"]), 0);
+    assert!(out.contains("VIEWER_TIMEZONE"));
+}
+
+#[test]
+fn command_failure_prefixes_survive_startup_and_database_errors() {
+    let f = Fixture::new();
+    for (args, prefix) in [
+        (&["status", "--json"][..], "Status failed:"),
+        (&["stats"], "Stats failed:"),
+        (&["list-chats"], "List chats failed:"),
+        (&["check-media"], "Media check failed:"),
+        (&["export", "-o", "backup.json"], "Export failed:"),
+        (
+            &["export-chat", "--chat", "7", "-o", "x.json"],
+            "Export failed:",
+        ),
+        (&["import", "-p", "missing"], "Import failed:"),
+        (&["merge", "--source", "missing"], "Merge failed:"),
+        (&["fill-gaps"], "Gap-fill failed:"),
+        (&["backfill-topics", "-c", "7"], "Topic backfill failed:"),
+        (&["reclassify-round-videos"], "Reclassification failed:"),
+        (&["backfill-details"], "Details backfill failed:"),
+    ] {
+        for (key, value) in [
+            ("DATABASE_URL", "invalid://synthetic"),
+            ("CHAT_TYPES", "private,bogus"),
+        ] {
+            for migrate in ["0", "1"] {
+                let (out, err) = invoke(
+                    f.native()
+                        .env("TELEGRAM_API_ID", "1")
+                        .env("TELEGRAM_API_HASH", "x".repeat(32))
+                        .env("TELEGRAM_PHONE", "+10000000000")
+                        .env(key, value)
+                        .env("TA_CONTAINER_MIGRATE", migrate)
+                        .args(["--data-dir", "."])
+                        .args(args),
+                    1,
+                );
+                assert!(out.is_empty());
+                assert!(
+                    err.lines().any(|line| line.starts_with(prefix)),
+                    "missing {prefix} for {key}"
+                );
+                assert!(!err.contains("synthetic"));
+                if prefix == "Merge failed:" {
+                    assert!(
+                        err.trim_end()
+                            .ends_with("Nothing was committed to the target database.")
+                    );
+                }
+                assert!(!err.contains(&format!("{prefix} {prefix}")));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_json_uses_api_timestamps() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT OR IGNORE INTO accounts(id) VALUES (1);
+             INSERT INTO metadata(key,value) VALUES
+             ('listener_active_since','2026-07-01T08:00:00.000000'),
+             ('listener_last_update','2026-07-01T12:00:30.123456789+00:00'),
+             ('stats_calculated_at','2026-07-01T12:00:00');",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let (out, _) = invoke(
+        f.native()
+            .env("TZ", "America/New_York")
+            .args(["--data-dir", ".", "status", "--json"]),
+        1,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["listeners"][0]["active_since"],
+        "2026-07-01T12:00:00Z"
+    );
+    assert_eq!(
+        report["listeners"][0]["last_update_at"],
+        "2026-07-01T12:00:30.123456Z"
+    );
+    assert_eq!(report["stats_calculated_at"], "2026-07-01T12:00:00Z");
+    assert_eq!(report["healthy"], false);
+    assert_eq!(report["problems"][0], "no backup has run yet");
+}
+
+#[test]
+fn native_help_and_config_accept_the_documented_globals() {
+    let f = Fixture::new();
+    let (root, _) = invoke(f.native().arg("--help"), 0);
+    let options = root
+        .split_once("options:")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
+    for option in ["--version", "--env-file PATH", "--data-dir PATH"] {
+        assert!(options.contains(option), "missing {option} in root options");
+    }
+    assert!(!root.to_lowercase().contains("alembic"));
+    let (auth, _) = invoke(f.native().args(["auth", "--help"]), 0);
+    assert!(auth.contains("import-telethon"));
+    let (_, err) = invoke(f.native().arg("frobnicate"), 2);
+    assert!(err.contains("'config'") && err.contains("'viewer'"));
+    for args in [
+        &["--data-dir", "sample", "config", "show"][..],
+        &["--data-dir=sample", "config", "show"],
+    ] {
+        let (out, _) = invoke(f.configured_native().args(args), 0);
+        assert!(out.contains("BACKUP_PATH") && out.contains("sample"));
+        assert!(out.contains("SESSION_DIR"));
+        assert!(!f.0.path().join("sample").exists());
+    }
+}
+
+#[tokio::test]
+async fn chat_filters_refuse_unknown_ids_before_writing() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::query(
+        "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (7,'empty','private',0)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let media = f.0.path().join("backups/media");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("marker"), b"visible").unwrap();
+    let path = f.0.path().join("out.json");
+    for args in [
+        &["export", "-c", "-1001234567890", "-o", "out.json"][..],
+        &["export", "-c", "0", "-o", "out.json"],
+        &["check-media", "-c", "123456789"],
+        &["check-media", "--repair", "-c", "123456789"],
+        &["export-chat", "--chat", "123456789", "-o", "out.json"],
+    ] {
+        let result = f
+            .native()
+            .args(["--data-dir", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "{args:?} accepted an unknown chat"
+        );
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .lines()
+                .any(|line| line == "Chat not found.")
+        );
+        assert!(!path.exists());
+    }
+    f.run(&["export", "-c", "7", "-o", "out.json"], 0);
+    assert!(path.exists());
+    f.run(&["check-media", "-c", "7"], 0);
+}
+
+#[test]
+fn cli_reference_explains_json_and_search() {
+    let page = include_str!("../../../../docs/reference/cli.md");
+    assert!(page.contains("Only `status --json` and `config show --json`"));
+    assert!(page.contains("Search is available in the viewer"));
+    assert!(page.contains("no `search` command"));
+}
+
+#[cfg(unix)]
+#[test]
+fn maintenance_checks_the_chat_before_opening_a_session() {
+    let f = Fixture::new();
+    f.migrate();
+    let _held = hold_default_store(f.0.path());
+    for command in [
+        "fill-gaps",
+        "backfill-topics",
+        "reclassify-round-videos",
+        "backfill-details",
+    ] {
+        let (out, err) = invoke(
+            f.native()
+                .env("TELEGRAM_API_ID", "1")
+                .env("TELEGRAM_API_HASH", "x".repeat(32))
+                .env("TELEGRAM_PHONE", "+10000000000")
+                .args(["--data-dir", ".", command, "-c", "123456789"]),
+            1,
+        );
+        let message = if command == "backfill-topics" {
+            out
+        } else {
+            err
+        };
+        assert!(
+            message.lines().any(|line| line == "Chat not found."),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_reports_a_missing_table_once() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::query("DROP TABLE media").execute(&db).await.unwrap();
+    db.close().await;
+    fs::write(f.0.path().join("settings"), "LOG_LEVEL=INFO\n").unwrap();
+    for options in [
+        ["--data-dir", ".", "--env-file", "settings"],
+        ["--env-file", "settings", "--data-dir", "."],
+    ] {
+        let (out, err) = invoke(f.native().args(options).args(["status", "--json"]), 1);
+        assert!(out.is_empty());
+        let mut locations = err.lines().filter(|line| line.starts_with("Database: "));
+        assert!(locations.next().unwrap().ends_with("telegram_backup.db"));
+        assert!(locations.next().is_none());
+        assert_eq!(err.matches("Status failed").count(), 1);
+        assert!(err.contains("Status failed: Check the archive schema with migrate."));
+    }
+}
+
+#[test]
+fn sensitive_commands_report_only_the_error_type() {
+    let f = Fixture::new();
+    let password = "p".repeat(12);
+    let url = format!("postgresql://user:{password}@127.0.0.1:1/x");
+    for (args, prefix) in [
+        (
+            &["export-chat", "--chat", "7", "-o", "x.json"][..],
+            "Export failed:",
+        ),
+        (&["check-media"], "Media check failed:"),
+        (&["backfill-details"], "Details backfill failed:"),
+        (&["merge", "--source", "missing"], "Merge failed:"),
+    ] {
+        for (key, value, kind) in [
+            ("CHAT_TYPES", "private,bogus", "ValueError"),
+            ("DATABASE_URL", url.as_str(), "DatabaseError"),
+        ] {
+            if args[0] == "merge" && key == "DATABASE_URL" {
+                // A missing source is a refusal before the target opens.
+                continue;
+            }
+            for migrate in ["0", "1"] {
+                // PostgreSQL retries a refused connection for 30 seconds. Exercise
+                // that path once and use an invalid URL for the remaining opens.
+                let value = if key == "DATABASE_URL" && (args[0] != "export-chat" || migrate != "0")
+                {
+                    "invalid://synthetic"
+                } else {
+                    value
+                };
+                let result = f
+                    .native()
+                    .env("TELEGRAM_API_ID", "1")
+                    .env("TELEGRAM_API_HASH", "x".repeat(32))
+                    .env("TELEGRAM_PHONE", "+10000000000")
+                    .env("TA_CONTAINER_MIGRATE", migrate)
+                    .env(key, value)
+                    .args(["--data-dir", "."])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(1));
+                assert!(result.stdout.is_empty());
+                let err = String::from_utf8(result.stderr).unwrap();
+                assert!(!err.contains(&password));
+                assert!(!err.contains("127.0.0.1") && !err.contains("user:"));
+                let suffix = if args[0] == "merge" {
+                    ". Nothing was committed to the target database."
+                } else {
+                    ""
+                };
+                assert!(
+                    err.lines().any(|s| s == format!("{prefix} {kind}{suffix}")),
+                    "{} must report only {kind} for {key}",
+                    args[0]
+                );
+            }
+        }
+    }
+}
+
+async fn retained_chat_data() -> Fixture {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    let mut conn = db.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,'2018-02-01 10:29:05','retained',0,0);
+         INSERT INTO media(id,chat_id,type,downloaded,download_attempts)
+         VALUES ('attachment',8,'document',0,0);",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    db.close().await;
+    f
+}
+
+#[tokio::test]
+async fn export_accepts_retained_data() {
+    let f = retained_chat_data().await;
+    for id in ["7", "8"] {
+        let name = format!("{id}.json");
+        invoke(
+            f.native()
+                .args(["--data-dir", ".", "export", "-c", id, "-o", &name]),
+            0,
+        );
+        let backup: Value =
+            serde_json::from_slice(&fs::read(f.0.path().join(name)).unwrap()).unwrap();
+        assert_eq!(
+            backup["messages"].as_array().unwrap().len(),
+            usize::from(id == "7")
+        );
+    }
+}
+
+#[cfg(unix)]
+async fn check_retained_data(command: &str, expected: &str) {
+    let f = retained_chat_data().await;
+    let _held = hold_default_store(f.0.path());
+    for id in ["7", "8"] {
+        let (out, err) = invoke(
+            f.native()
+                .env("TELEGRAM_API_ID", "1")
+                .env("TELEGRAM_API_HASH", "x".repeat(32))
+                .env("TELEGRAM_PHONE", "+10000000000")
+                .args(["--data-dir", ".", command, "-c", id]),
+            1,
+        );
+        if command == "backfill-topics" {
+            assert_eq!(out, "Chat not found.\n");
+            assert!(!err.contains("Chat not found."));
+        } else {
+            assert!(out.is_empty());
+            assert!(
+                err.lines().any(|line| line.ends_with(expected)),
+                "{command} -c {id} expected {expected}"
+            );
+            assert!(!err.contains("Gap-fill failed: Gap-fill failed"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fill_gaps_accepts_retained_data() {
+    check_retained_data("fill-gaps", "Gap-fill failed for all configured accounts.").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reclassification_accepts_retained_data() {
+    check_retained_data(
+        "reclassify-round-videos",
+        "could not resume an authorized Telegram account.",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backfills_still_require_metadata() {
+    check_retained_data("backfill-details", "Chat not found.").await;
+    check_retained_data("backfill-topics", "Chat not found.").await;
+}
+
+#[test]
+fn document_zero_filter() {
+    assert!(include_str!("../../../../docs/reference/cli.md").contains("rejects `export -c 0`"));
+}
+
+#[test]
+fn viewer_rejects_a_data_directory_explicitly() {
+    let f = Fixture::new();
+    for args in [
+        ["--data-dir", "sample", "viewer"],
+        ["viewer", "--data-dir", "sample"],
+    ] {
+        let (_, err) = invoke(f.native().args(args), 2);
+        assert!(err.contains("viewer does not accept --data-dir"), "{err}");
+    }
+}
+
+#[test]
+fn version_accepts_global_options_in_any_order() {
+    let f = Fixture::new();
+    let (version, _) = invoke(f.native().arg("--version"), 0);
+    for args in [
+        &["--data-dir", "sample", "--version"][..],
+        &["--env-file", "absent", "--version"],
+        &["--data-dir=sample", "--env-file=absent", "--version"],
+        &["--version", "--env-file", "absent", "--data-dir", "sample"],
+    ] {
+        assert_eq!(invoke(f.native().args(args), 0).0, version);
+    }
+    assert!(!f.0.path().join("sample").exists());
+}
+
+#[test]
+fn config_accepts_global_options_in_any_order() {
+    let f = Fixture::new();
+    fs::write(f.0.path().join("settings"), "VIEWER_TIMEZONE=Asia/Tokyo\n").unwrap();
+    for args in [
+        &["--data-dir", "sample", "--env-file", "settings"][..],
+        &["--env-file=settings", "--data-dir=sample"],
+        &["--data-d", "sample", "--env-file=settings"],
+    ] {
+        let (out, _) = invoke(
+            f.configured_native()
+                .args(args)
+                .args(["config", "show", "--all"]),
+            0,
+        );
+        assert!(out.contains("Asia/Tokyo") && out.contains("sample"));
+    }
+    for name in ["config", "viewer"] {
+        invoke(f.native().args(["--data-dir", name, "--help"]), 0);
+    }
+}
+
+#[test]
+fn usage_lists_global_and_auth_options() {
+    let f = Fixture::new();
+    for (args, invalid, options) in [
+        (
+            &[][..],
+            "--unknown",
+            &["--version", "--env-file PATH", "--data-dir PATH"][..],
+        ),
+        (&["auth"], "--qr=no", &["import-telethon"]),
+    ] {
+        let (help, _) = invoke(f.native().args(args).arg("--help"), 0);
+        let (_, error) = invoke(f.native().args(args).arg(invalid), 2);
+        for option in options {
+            assert!(
+                help.lines().next().unwrap().contains(option),
+                "help usage lacks {option}"
+            );
+            assert!(
+                error.lines().next().unwrap().contains(option),
+                "error usage lacks {option}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_uses_the_first_occurrence_in_autumn() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT OR IGNORE INTO accounts(id) VALUES (1);
+         INSERT INTO metadata(key,value) VALUES ('listener_active_since','2026-10-25T02:30:00');",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let (out, _) = invoke(
+        f.native()
+            .env("TZ", "Europe/Madrid")
+            .args(["--data-dir", ".", "status", "--json"]),
+        1,
+    );
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        status["listeners"][0]["active_since"],
+        "2026-10-25T00:30:00Z"
+    );
+}
+
+#[test]
+fn listener_docs_describe_utc() {
+    for page in [
+        include_str!("../../../../docs/reference/cli.md"),
+        include_str!("../../../../docs/configuration/listener.md"),
+    ] {
+        assert!(page.lines().any(|line| line.contains("`active_since`")
+            && line.contains("UTC")
+            && line.contains("`Z`")));
+    }
+}
