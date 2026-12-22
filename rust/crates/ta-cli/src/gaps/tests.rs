@@ -1811,6 +1811,8 @@ mod parity_1029 {
                 1,
                 60,
                 &mut skipped,
+                &mut 0,
+                &mut false,
                 &mut None,
                 &mut Previews::history(),
             )
@@ -2171,6 +2173,8 @@ mod parity_1029 {
                 1,
                 10,
                 &mut skipped,
+                &mut 0,
+                &mut false,
                 &mut None,
                 &mut Previews::history(),
             )

@@ -30,6 +30,7 @@ pub(super) struct Summary {
     pub(super) errors: usize,
     skipped_messages: usize,
     stats_failed: bool,
+    map_preview_failed: bool,
     details: Vec<Detail>,
 }
 
@@ -52,6 +53,7 @@ impl Summary {
         self.errors += other.errors;
         self.skipped_messages += other.skipped_messages;
         self.stats_failed |= other.stats_failed;
+        self.map_preview_failed |= other.map_preview_failed;
         self.details.extend(other.details);
     }
 
@@ -64,6 +66,12 @@ impl Summary {
                 err,
                 "Gap-fill skipped {} unprocessable message(s).",
                 self.skipped_messages
+            )?;
+        }
+        if self.map_preview_failed {
+            writeln!(
+                err,
+                "Could not store one or more map previews during gap-fill; run backfill-details to retry."
             )?;
         }
         if self.stats_failed {
@@ -321,6 +329,8 @@ impl<S: Source> Scan<'_, S> {
                     lo,
                     hi,
                     &mut summary.skipped_messages,
+                    &mut summary.errors,
+                    &mut summary.map_preview_failed,
                     rich_paused,
                     previews,
                 )
@@ -352,6 +362,8 @@ impl<S: Source> Scan<'_, S> {
         lo: i64,
         hi: i64,
         skipped: &mut usize,
+        errors: &mut usize,
+        map_preview_failed: &mut bool,
         rich_paused: &mut Option<Instant>,
         previews: &mut Previews,
     ) -> Result<usize> {
@@ -440,7 +452,9 @@ impl<S: Source> Scan<'_, S> {
                     }
                 }
                 if batch.rows.len() >= batch_size {
-                    recovered += self.commit(chat, &mut batch, previews).await?;
+                    recovered += self
+                        .commit(chat, &mut batch, previews, errors, map_preview_failed)
+                        .await?;
                 }
             }
             match page.next {
@@ -449,10 +463,20 @@ impl<S: Source> Scan<'_, S> {
                 _ => return Err(Error::Invalid),
             }
         }
-        Ok(recovered + self.commit(chat, &mut batch, previews).await?)
+        Ok(recovered
+            + self
+                .commit(chat, &mut batch, previews, errors, map_preview_failed)
+                .await?)
     }
 
-    async fn commit(&self, chat: i64, batch: &mut Batch, previews: &mut Previews) -> Result<usize> {
+    async fn commit(
+        &self,
+        chat: i64,
+        batch: &mut Batch,
+        previews: &mut Previews,
+        errors: &mut usize,
+        map_preview_failed: &mut bool,
+    ) -> Result<usize> {
         let count = batch.rows.len();
         if count > 0 {
             self.archive
@@ -460,7 +484,7 @@ impl<S: Source> Scan<'_, S> {
                 .await?;
             batch.rows.clear();
             for location in batch.maps.drain(..) {
-                previews
+                if previews
                     .capture(
                         self.db,
                         self.archive.account_id(),
@@ -468,7 +492,12 @@ impl<S: Source> Scan<'_, S> {
                         Some(&self.source),
                         location,
                     )
-                    .await?;
+                    .await
+                    .is_err()
+                {
+                    *errors += 1;
+                    *map_preview_failed = true;
+                }
             }
         }
         Ok(count)
