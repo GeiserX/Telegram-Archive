@@ -8,6 +8,7 @@ mod delivery;
 mod driver;
 mod guard;
 mod media;
+mod names;
 mod reactions;
 mod store;
 mod wire;
@@ -27,6 +28,7 @@ use wire::{Message, Peers, marked};
 
 pub use delivery::DisabledDelivery;
 pub use driver::Source;
+pub use names::{SenderLookup, Senders};
 pub use ta_notify::realtime::RealtimeConfig;
 
 /// Asks a running listener to reload the archived chats it follows, between
@@ -106,6 +108,7 @@ pub struct Listener<'a> {
     stats: Stats,
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
+    lookup: Option<SenderLookup>,
     scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
     receipt: Option<(u64, NaiveDateTime)>,
@@ -159,6 +162,7 @@ impl<'a> Listener<'a> {
             stats: Stats::default(),
             delivery: None,
             notify: None,
+            lookup: Some(SenderLookup),
             scope: Arc::default(),
             receipt: None,
             replacing: HashSet::new(),
@@ -177,6 +181,12 @@ impl<'a> Listener<'a> {
     /// A handle that applies a scope change to this listener while it runs.
     pub fn scope_reload(&self) -> ScopeReload {
         ScopeReload(self.scope.clone())
+    }
+
+    /// The lookup of names that updates left out, once, for a caller of `drive`
+    /// or `apply` that serves it with the account's own client.
+    pub fn sender_lookup(&mut self) -> Option<SenderLookup> {
+        self.lookup.take()
     }
 
     /// Best-effort viewer events. Subscribers must enforce their own grants.

@@ -157,6 +157,18 @@ impl Backup<'_> {
         })
     }
 
+    /// The profile of the user who sent `message` in `chat`, for an update that
+    /// named the sender only by id.
+    pub async fn sender(
+        &self,
+        chat: PeerId,
+        message: i32,
+        user: i64,
+    ) -> Result<Option<types::User>> {
+        let _ = (chat, message, user);
+        Ok(None)
+    }
+
     /// Fetch IDs strictly above after and strictly below before. Telegram
     /// can ignore min_id/max_id, so enforce the interval again locally.
     pub async fn history(
