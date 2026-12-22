@@ -745,6 +745,9 @@ async fn the_first_backup_of_an_old_archive_runs_the_clean_ups() {
         ])
         .unwrap();
         cfg.media_path = dir.path().to_owned();
+        // An empty media folder can be a disk that is not mounted: nothing goes.
+        fs::create_dir_all(dir.path().join("8")).unwrap();
+        fs::write(dir.path().join("8/other"), b"abc").unwrap();
         let input = ta_config::AccountConfig {
             index,
             ..cfg.for_account(1).unwrap().account.clone()

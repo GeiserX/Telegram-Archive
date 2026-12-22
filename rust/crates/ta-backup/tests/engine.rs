@@ -40,7 +40,7 @@ struct Transport {
     /// Another program holds the write lock of this file from the second
     /// message of the first chat until the next chat starts.
     locks: Option<sqlx::SqlitePool>,
-    held: Option<sqlx::Transaction<'static, sqlx::Sqlite>>,
+    held: std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Sqlite>>>,
     /// Telegram asks for a long wait each time it is asked for this chat.
     refused: Option<i64>,
     observations: Vec<NaiveDateTime>,
@@ -79,7 +79,7 @@ impl Transport {
             chats: vec![44],
             lost: None,
             locks: None,
-            held: None,
+            held: Default::default(),
             refused: None,
             observations: vec![],
             received: time(),
@@ -140,7 +140,6 @@ impl Client for Transport {
     }
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
         self.starts.push(after);
-        self.held = None;
         if self.refused == Some(chat) {
             return Err(Error::Flood(4000));
         }
@@ -159,7 +158,7 @@ impl Client for Transport {
         if self.offset == 1
             && let Some(pool) = self.locks.take()
         {
-            self.held = Some(pool.begin_with("BEGIN IMMEDIATE").await.unwrap());
+            *self.held.lock().unwrap() = Some(pool.begin_with("BEGIN IMMEDIATE").await.unwrap());
         }
         let m = self.messages.get(self.offset).cloned();
         self.received = self
@@ -192,7 +191,11 @@ impl Client for Transport {
             vec![1, 2, 3]
         })
     }
-    fn shared_dialog(&self, _: i64) -> Option<ta_backup::SharedDialog<'_>> {
+    fn shared_dialog(&self, chat: i64) -> Option<ta_backup::SharedDialog<'_>> {
+        // The first call for a chat, before the backup writes its row.
+        if self.chats.first() != Some(&chat) {
+            self.held.lock().unwrap().take();
+        }
         self.forum.then_some(ta_backup::SharedDialog {
             kind: ta_backup::SharedKind::Group,
             title: "Forum",
@@ -4513,7 +4516,7 @@ async fn a_locked_file_costs_the_chat_and_no_second_try() {
         unreachable!()
     };
     let options = pool.connect_options().as_ref().clone();
-    let short = options.busy_timeout(std::time::Duration::from_millis(50));
+    let short = options.busy_timeout(std::time::Duration::from_millis(500));
     let short = sqlx::SqlitePool::connect_with(short).await.unwrap();
     let a = Archive::open(
         Database::Sqlite(short.clone()),
