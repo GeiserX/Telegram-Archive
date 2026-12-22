@@ -11,3 +11,4 @@
 - As in 9.x, these log lines never name the chat, because the ID of a private chat is a person.
 - The scheduler reconnects and repeats a backup once when the connection to Telegram stopped in the middle of it. Both tries count as one run, so an unreadable message keeps its second chance until the next backup.
 - A rejected session or a stopped connection in the topics, the pinned messages, a chat description or a long formatted message ends the backup with the sign-in message, also in the last chat.
+- An SQLite archive that another program keeps locked costs the backup only the chat that waited for it, as in 9.x. The log says that the archive is locked, not that the connection is lost.

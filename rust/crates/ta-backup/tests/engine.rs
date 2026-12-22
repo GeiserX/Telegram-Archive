@@ -37,6 +37,10 @@ struct Transport {
     chats: Vec<i64>,
     /// This database closes before the second message of the first chat.
     lost: Option<Database>,
+    /// Another program holds the write lock of this file from the second
+    /// message of the first chat until the next chat starts.
+    locks: Option<sqlx::SqlitePool>,
+    held: Option<sqlx::Transaction<'static, sqlx::Sqlite>>,
     /// Telegram asks for a long wait each time it is asked for this chat.
     refused: Option<i64>,
     observations: Vec<NaiveDateTime>,
@@ -74,6 +78,8 @@ impl Transport {
             messages,
             chats: vec![44],
             lost: None,
+            locks: None,
+            held: None,
             refused: None,
             observations: vec![],
             received: time(),
@@ -134,6 +140,7 @@ impl Client for Transport {
     }
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
         self.starts.push(after);
+        self.held = None;
         if self.refused == Some(chat) {
             return Err(Error::Flood(4000));
         }
@@ -148,6 +155,11 @@ impl Client for Transport {
             && let Some(db) = self.lost.take()
         {
             db.close().await;
+        }
+        if self.offset == 1
+            && let Some(pool) = self.locks.take()
+        {
+            self.held = Some(pool.begin_with("BEGIN IMMEDIATE").await.unwrap());
         }
         let m = self.messages.get(self.offset).cloned();
         self.received = self
@@ -4487,6 +4499,46 @@ async fn a_cut_connection_costs_no_chat(pool: &sqlx::PgPool, db: &Database, a: &
         .await;
     }
     empty(db).await;
+}
+
+/// A locked SQLite file is not a lost connection. As in 9.x it costs the chat,
+/// with no second wait for the same lock in this backup.
+#[tokio::test]
+async fn a_locked_file_costs_the_chat_and_no_second_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.sqlite", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let options = pool.connect_options().as_ref().clone();
+    let short = options.busy_timeout(std::time::Duration::from_millis(50));
+    let short = sqlx::SqlitePool::connect_with(short).await.unwrap();
+    let a = Archive::open(
+        Database::Sqlite(short.clone()),
+        dir.path().join("media"),
+        33,
+        1,
+        "Synthetic",
+    )
+    .await
+    .unwrap();
+    let two = 2.try_into().unwrap();
+    let mut client = three_chats();
+    client.locks = Some(pool.clone());
+    a.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(client.starts, [0, 0, 0]);
+    let full = |chat| (chat, 5, 5, 5, 5);
+    let (chats, stats, flag) = saved(&db).await;
+    assert_eq!(chats[1..], [full(45), full(46)]);
+    assert_eq!((chats[0].1, stats, flag), (0, 10, "0".into()));
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let busy = short.begin_with("BEGIN IMMEDIATE").await.err().unwrap();
+    assert!(matches!(Error::from(busy), Error::Locked));
+    held.rollback().await.unwrap();
+    a.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(saved(&db).await.0, [44, 45, 46].map(full));
 }
 
 #[tokio::test]

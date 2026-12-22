@@ -46,6 +46,9 @@ pub enum Error {
     Database,
     #[error("connection to the archive database lost")]
     Disconnected,
+    /// SQLite: another program held the write lock for the whole wait.
+    #[error("the archive database is locked by another program")]
+    Locked,
     #[error("media storage operation failed")]
     Storage,
     #[error("incomplete document")]
@@ -77,7 +80,10 @@ impl Error {
 
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
-        if ta_db::is_unavailable_sqlx_error(&e) {
+        // SQLITE_BUSY and SQLITE_LOCKED. The connection still works.
+        if ta_db::sqlite_code(&e).is_some_and(|code| matches!(code & 0xff, 5 | 6)) {
+            Self::Locked
+        } else if ta_db::is_unavailable_sqlx_error(&e) {
             Self::Disconnected
         } else {
             Self::Database
