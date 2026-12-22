@@ -102,6 +102,39 @@ pub struct ChatScope {
     refs: Option<BTreeSet<String>>,
 }
 
+/// Whether a request's grant leaves out part of the archive. Only
+/// [Limited::of] makes one, so every reader decides it the same way. The
+/// operator's display filter is not a grant and does not count: it applies
+/// to unrestricted logins too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Limited(bool);
+
+impl Limited {
+    /// Limited when any of the request's scopes carries a grant. An unreadable
+    /// grant is an empty one, so it counts, and so does having no scope at all.
+    ///
+    /// ```
+    /// use ta_scope::{ChatScope, Limited};
+    /// let limited = |accounts, refs| {
+    ///     Limited::of([&ChatScope::from_columns([7], accounts, refs, false)]).get()
+    /// };
+    /// assert!(!limited(None, None));
+    /// assert!(limited(Some("[1]"), None) && limited(None, Some("not json")));
+    /// assert!(Limited::of([]).get());
+    /// ```
+    pub fn of<'a>(scopes: impl IntoIterator<Item = &'a ChatScope>) -> Self {
+        let mut scopes = scopes.into_iter().peekable();
+        Self(
+            scopes.peek().is_none()
+                || scopes.any(|scope| scope.accounts.is_some() || scope.refs.is_some()),
+        )
+    }
+
+    pub fn get(self) -> bool {
+        self.0
+    }
+}
+
 /// Key for an archived conversation. The same chat id can occur in multiple accounts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Chat<'a> {
@@ -175,6 +208,11 @@ impl ChatScope {
     /// True only when no active filter restricts this caller.
     pub fn unrestricted(&self) -> bool {
         self.ids.is_none() && self.accounts.is_none() && self.refs.is_none()
+    }
+
+    /// Whether this grant alone leaves out part of the archive.
+    pub fn limited(&self) -> Limited {
+        Limited::of([self])
     }
 
     /// A row is visible only when every active filter permits it.

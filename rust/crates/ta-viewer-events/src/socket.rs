@@ -111,7 +111,11 @@ pub async fn action(
                         json!({"type":"subscribe_denied","chat_ref":name,"reason":"subscription_limit"}),
                     ));
                 }
-                let Ok(stream) = app.feeds.subscribe(&app.db, chat.clone()).await else {
+                let Ok(stream) = app
+                    .feeds
+                    .subscribe(&app.db, chat.clone(), access.limited())
+                    .await
+                else {
                     return Ok(Some(denied));
                 };
                 subscriptions.insert(chat, stream);

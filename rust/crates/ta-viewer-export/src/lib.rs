@@ -102,6 +102,8 @@ async fn export(
     let Extension(user) =
         principal.ok_or_else(|| Error::new(StatusCode::UNAUTHORIZED, "Unauthorized".into()))?;
     let Path(reference) = path.map_err(|_| Error::missing())?;
+    // Read before the snapshot: a pool of one connection has no second one.
+    let sender = db.sender_source(user.scope.limited()).await;
     let mut snapshot = Snapshot::begin(&db).await?;
     let chat = snapshot
         .chat(&reference, &user.scope)
@@ -135,7 +137,7 @@ async fn export(
     };
 
     let body = stream(move |out| {
-        let mut source = Source::new(snapshot, out.0.clone());
+        let mut source = Source::new(snapshot, out.0.clone(), sender);
         if let Some(options) = options {
             HtmlExport {
                 options: &options,

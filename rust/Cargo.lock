@@ -4344,6 +4344,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-say",
+ "ta-scope",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

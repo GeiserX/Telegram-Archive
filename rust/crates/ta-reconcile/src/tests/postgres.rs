@@ -146,3 +146,24 @@ async fn hard_delete_waits_for_the_chat_lock_on_postgres() {
     assert_eq!(ids, [2]);
     db.close().await;
 }
+
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn postgres_edit_recheck_adds_no_name() {
+    let (_cluster, db) = cluster().await;
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "UPDATE accounts SET telegram_user_id=10 WHERE id=1;
+        INSERT INTO accounts(id,telegram_user_id) VALUES(2,20);
+        INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+          (1,42,'first','private',0),(2,42,'second','private',0);
+        INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
+          VALUES (1,1,42,'2020-01-01','before',0,0),(2,1,42,'2020-01-01','before',0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    edits::an_edit_recheck_adds_no_name(db).await;
+}

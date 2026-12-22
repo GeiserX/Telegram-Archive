@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 use sqlx::{Encode, QueryBuilder, Type};
-use ta_db::Database;
+use ta_db::{Database, SenderSource};
 use ta_scope::ChatScope;
 
 use crate::{
@@ -204,11 +204,12 @@ pub(crate) async fn page_and_total(
     db: &Database,
     scope: &ChatScope,
     filter: &Filter,
+    source: SenderSource,
 ) -> Result<(Vec<PageRow>, i64), Error> {
     if filter.folder.is_some() && !has_folder_ref(db).await? {
         return Ok((Vec::new(), 0));
     }
-    listing(db, scope, filter, async || {}).await
+    listing(db, scope, filter, source, async || {}).await
 }
 
 async fn has_folder_ref(db: &Database) -> Result<bool, Error> {
@@ -235,12 +236,13 @@ async fn listing(
     db: &Database,
     scope: &ChatScope,
     filter: &Filter,
+    source: SenderSource,
     between: impl AsyncFnOnce(),
 ) -> Result<(Vec<PageRow>, i64), Error> {
     Ok(match db {
         Database::Sqlite(pool) => {
             let mut tx = pool.begin().await?;
-            let page = page_query(scope, filter)
+            let page = page_query(scope, filter, source)
                 .build_query_as::<PageRow>()
                 .fetch_all(&mut *tx)
                 .await?;
@@ -257,7 +259,7 @@ async fn listing(
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 .execute(&mut *tx)
                 .await?;
-            let page = page_query(scope, filter)
+            let page = page_query(scope, filter, source)
                 .build_query_as::<PageRow>()
                 .fetch_all(&mut *tx)
                 .await?;
@@ -289,7 +291,11 @@ const RECENT: u32 = 64;
 
 // A deleted message still orders its chat, but is never a preview.
 // Only page rows need the preview, sender and media probes.
-fn page_query<D: sqlx::Database>(scope: &ChatScope, filter: &Filter) -> QueryBuilder<D>
+fn page_query<D: sqlx::Database>(
+    scope: &ChatScope,
+    filter: &Filter,
+    source: SenderSource,
+) -> QueryBuilder<D>
 where
     String: Encode<'static, D> + Type<D>,
     i64: Encode<'static, D> + Type<D>,
@@ -327,6 +333,7 @@ where
                 "+latest.account_id",
             )
         };
+        let sender = source.lookup();
         let mut q = matching(scope, filter);
         q.push(format!(
             ", page AS (
@@ -341,9 +348,9 @@ where
             ")
             SELECT c.*,p.last_message_date,m.id AS message_id,m.date AS message_date,
                 SUBSTR(m.text,1,400) AS message_text,m.raw_data,m.is_outgoing,m.sender_name,
-                (SELECT first_name FROM users WHERE id=m.sender_id) AS sender_first,
-                (SELECT last_name FROM users WHERE id=m.sender_id) AS sender_last,
-                (SELECT username FROM users WHERE id=m.sender_id) AS sender_username,
+                (SELECT first_name FROM {sender}) AS sender_first,
+                (SELECT last_name FROM {sender}) AS sender_last,
+                (SELECT username FROM {sender}) AS sender_username,
                 (SELECT media.type FROM media WHERE media.account_id=m.account_id
                     AND media.chat_id=m.chat_id AND media.message_id=m.id LIMIT 1) AS media_type
             FROM page p JOIN chats c ON c.account_id=p.account_id AND c.id=p.id AND c.ref=p.ref
@@ -494,6 +501,11 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    async fn shared(db: &Database) -> SenderSource {
+        let every = ChatScope::from_columns([], None, None, false);
+        db.sender_source(every.limited()).await
+    }
+
     // The archive can sit behind an earlier search_path schema that has no
     // `chat_folders`. The probe must see the table the viewer queries read.
     #[tokio::test]
@@ -580,7 +592,7 @@ mod tests {
             .ok()
             .unwrap();
         let scope = ChatScope::from_columns([], None, None, false);
-        let (page, total) = listing(&db, &scope, &filter, async || {
+        let (page, total) = listing(&db, &scope, &filter, shared(&db).await, async || {
             sqlx::raw_sql("DELETE FROM messages WHERE chat_id=7; DELETE FROM chats WHERE id=7")
                 .execute(&writer)
                 .await
@@ -594,7 +606,10 @@ mod tests {
         // Two chats existed when the page was read, so one more is still to
         // load: has_more stays true for this response.
         assert_eq!(total, 2);
-        let (page, total) = page_and_total(&db, &scope, &filter).await.ok().unwrap();
+        let (page, total) = page_and_total(&db, &scope, &filter, shared(&db).await)
+            .await
+            .ok()
+            .unwrap();
         assert_eq!((page[0].chat.chat_ref.as_str(), total), ("older", 1));
     }
 
@@ -671,13 +686,13 @@ WHERE NOT (a=1 AND c=10 AND i>40) AND NOT (c=40 AND i<=150) AND NOT (c=50 AND i%
         let scope = ChatScope::from_columns([], None, None, false);
         for (limit, offset) in [(50, 0), (1, 0), (2, 1), (3, 3), (4, 6), (2, 8), (5, 20)] {
             let filter = shapes_filter(limit, offset);
-            let sql = page_query::<sqlx::Sqlite>(&scope, &filter)
+            let sql = page_query::<sqlx::Sqlite>(&scope, &filter, shared(&db).await)
                 .sql()
                 .as_str()
                 .to_owned();
             // PostgreSQL still gets the query as it was before #881, and
             // without a scope its text is the same for both databases.
-            let legacy = page_query::<sqlx::Postgres>(&scope, &filter)
+            let legacy = page_query::<sqlx::Postgres>(&scope, &filter, shared(&db).await)
                 .sql()
                 .as_str()
                 .to_owned();
@@ -710,7 +725,7 @@ WHERE NOT (a=1 AND c=10 AND i>40) AND NOT (c=40 AND i<=150) AND NOT (c=50 AND i%
         };
         let scope = ChatScope::from_columns([], None, None, false);
         let filter = shapes_filter(50, 0);
-        let sql = page_query::<sqlx::Sqlite>(&scope, &filter)
+        let sql = page_query::<sqlx::Sqlite>(&scope, &filter, shared(&db).await)
             .sql()
             .as_str()
             .to_owned();
@@ -725,7 +740,7 @@ WHERE NOT (a=1 AND c=10 AND i>40) AND NOT (c=40 AND i<=150) AND NOT (c=50 AND i%
             .unwrap_or_else(|| panic!("{plan:?}"));
         assert!(!plan[walk + 1].starts_with("USE TEMP B-TREE"), "{plan:?}");
         assert!(
-            page_query::<sqlx::Sqlite>(&scope, &filter)
+            page_query::<sqlx::Sqlite>(&scope, &filter, shared(&db).await)
                 .sql()
                 .as_str()
                 .contains(&format!("ORDER BY recent.date DESC LIMIT {RECENT})"))

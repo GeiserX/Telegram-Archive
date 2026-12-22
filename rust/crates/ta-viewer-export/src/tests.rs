@@ -11,6 +11,8 @@ INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id,phone) VAL
  (1,-7,'other','private','Other',0,'hidden'),
  (2,-7,'mine','private','Café Room!',0,'hidden'),
  (2,-8,'sibling','private','Sibling',0,'hidden');
+INSERT INTO chats(account_id,id,ref,type,first_name,last_name,username,last_synced_message_id) VALUES
+ (2,4,'sender','private','Test','Sender','handle',0);
 INSERT INTO users(id,first_name,last_name,username,is_bot) VALUES(4,'Test','Sender','handle',0);
 INSERT INTO users(id,is_bot) VALUES(5,0),(6,0);
 INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,is_outgoing,is_pinned,created_at,raw_data) VALUES

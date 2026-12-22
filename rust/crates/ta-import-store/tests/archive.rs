@@ -603,7 +603,87 @@ async fn exercise(url: &str) {
     if let Database::Postgres(pool) = &db {
         concurrent_recount(pool).await;
     }
+    stored_texts_name_only_whom_the_export_names(&db).await;
     db.close().await;
+}
+
+// Two accounts import the same group. Only the second one's export names the
+// people, and that fills the shared `users` row. What the first one stores
+// before and after it names nobody.
+async fn stored_texts_name_only_whom_the_export_names(db: &Database) {
+    let plain = ensure_account(db, 611, 4, "plain").await.unwrap();
+    let named = ensure_account(db, 612, 5, "named").await.unwrap();
+    let export = |chat: i64, name: Option<&str>| {
+        let origin = if name.is_some() {
+            json!(name)
+        } else {
+            json!("")
+        };
+        json!({"id":chat,"type":"private_group","name":"Group","messages":[
+            {"id":1,"type":"message","from_id":"user31","from":name,"date_unixtime":"3","text":"hello"},
+            {"id":2,"type":"message","from_id":"user32","from":null,"forwarded_from":origin,
+             "date_unixtime":"4","text":"passed on"},
+            {"id":3,"type":"service","actor_id":"user31","actor":name,"action":"join_group_by_link",
+             "date_unixtime":"5","text":""}
+        ]})
+        .to_string()
+    };
+    for (account, chat, name) in [
+        (plain, 61, None),
+        (named, 61, Some("Known Person")),
+        (plain, 62, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("result.json"), export(chat, name)).unwrap();
+        let opts = Options {
+            account_id: account,
+            ..Default::default()
+        };
+        let media = dir.path().join("media");
+        let summary = import(db, dir.path(), &media, &opts).await.unwrap();
+        assert_eq!(summary.total_messages, 3);
+    }
+    let (shared,): (String,) = one!(db, "SELECT first_name FROM users WHERE id=31");
+    assert_eq!(shared, "Known Person");
+    type Row = (i64, Option<String>, Option<String>, Option<String>);
+    const ROWS: &str = "SELECT id,sender_name,text,raw_data FROM messages
+        WHERE account_id=$1 ORDER BY chat_id DESC,id";
+    let stored = async |account: i64| {
+        let rows: Vec<Row> = match db {
+            Database::Sqlite(p) => sqlx::query_as(ROWS).bind(account).fetch_all(p).await,
+            Database::Postgres(p) => sqlx::query_as(ROWS).bind(account).fetch_all(p).await,
+        }
+        .unwrap();
+        rows.into_iter()
+            .map(|(_, sender, text, raw)| {
+                let raw: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}")).unwrap();
+                (
+                    sender.filter(|s| !s.is_empty()),
+                    text.unwrap_or_default(),
+                    raw["forward_from_name"].as_str().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let name = || Some("Known Person".to_owned());
+    assert_eq!(
+        stored(named).await,
+        [
+            (name(), "hello".into(), None),
+            (None, "passed on".into(), name()),
+            (
+                name(),
+                "Known Person joined the group via invite link".into(),
+                None
+            ),
+        ]
+    );
+    let nobody = [
+        (None, "hello".into(), None),
+        (None, "passed on".into(), None),
+        (None, "joined the group via invite link".into(), None),
+    ];
+    assert_eq!(stored(plain).await, [nobody.clone(), nobody].concat());
 }
 
 // The import has backfilled ids 1 through 5. Hold the backup commit for

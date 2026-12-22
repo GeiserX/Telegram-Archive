@@ -216,6 +216,8 @@ A grant that is not set means no restriction. A grant set to an empty list denie
 
 A restricted user never learns about accounts outside its grant. The account list and the account tags on messages hide them, and the statistics are recomputed from that user's own chats.
 
+In an archive with more than one account, a restricted user and a share link see the sender details that the message's own account stored. That is the name kept with the message, or else the name, username and deletion date of that account's private chat with the sender. The viewer shows a profile photo only when that account recorded it, and initials otherwise. An unrestricted login still sees the newest details the archive holds for each sender.
+
 Numeric chat and sender ids stay visible to every login. See [What logged-in users can see](exposing.md#what-logged-in-users-can-see).
 
 ## Anonymous mode

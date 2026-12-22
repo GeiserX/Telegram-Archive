@@ -20,10 +20,10 @@ use std::{
     time::Duration,
 };
 use ta_db::{
-    Claimant, Collision, Database, PushOwner,
+    Claimant, Collision, Database, PushOwner, SenderSource,
     viewer_log::{PUSH, REALTIME},
 };
-use ta_scope::{ChatScope, Principal};
+use ta_scope::{ChatScope, Limited, Principal};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, timeout, timeout_at},
@@ -382,17 +382,20 @@ pub struct Subscription {
     p256dh: String,
     auth: String,
     username: Option<String>,
+    chat_id: Option<i64>,
     allowed_chat_ids: Option<String>,
     allowed_accounts: Option<String>,
     allowed_chat_refs: Option<String>,
 }
 
-pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription>> {
+/// The devices that may receive this chat, each with whether its login is
+/// limited, which decides the sender details its text may name.
+pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<(Subscription, Limited)>> {
     if !app.displayed(chat.id).await? {
         return Ok(vec![]);
     }
     let rows = query!(&app.db,fetch_all,Subscription,
-        "SELECT id, endpoint, p256dh, auth, username, allowed_chat_ids, allowed_accounts, allowed_chat_refs
+        "SELECT id, endpoint, p256dh, auth, username, chat_id, allowed_chat_ids, allowed_accounts, allowed_chat_refs
          FROM push_subscriptions WHERE chat_id IS NULL OR chat_id=$1",chat.id)?;
     let mut out = vec![];
     let mut live = HashMap::new();
@@ -408,11 +411,17 @@ pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription
         }
         let owner = row.username.clone().unwrap_or_default();
         if !live.contains_key(&owner) {
-            let allowed = app.owner_allows(&owner, chat).await?;
-            live.insert(owner.clone(), allowed);
+            let scopes = app.owner_scopes(&owner).await?;
+            live.insert(owner.clone(), scopes);
         }
-        if live[&owner] {
-            out.push(row);
+        if let Some(scopes) = &live[&owner]
+            && scopes.iter().all(|s| chat.allowed(s))
+        {
+            // A channel for one chat stores that chat as its grant, whoever
+            // registered it. Any other stored grant came from the login.
+            let stored = (row.chat_id.is_none() && scope.limited().get()).then_some(&scope);
+            let limited = Limited::of(scopes.iter().chain(stored));
+            out.push((row, limited));
         }
     }
     Ok(out)
@@ -706,8 +715,9 @@ impl Notice {
     }
 
     /// Complete the payload from the database: the chat title, and the
-    /// sender row when the frame named nobody.
-    pub(super) async fn render(&self, app: &App) -> sqlx::Result<Value> {
+    /// sender row when the frame named nobody. A frame's own names are what
+    /// the receiving account's session saw.
+    pub(super) async fn render(&self, app: &App, source: SenderSource) -> sqlx::Result<Value> {
         let title = query!(
             &app.db,
             fetch_optional,
@@ -721,13 +731,25 @@ impl Notice {
         if sender.is_none()
             && let Some(id) = self.sender_id
         {
-            let user = query!(
-                &app.db,
-                fetch_optional,
-                (Option<String>, Option<String>, Option<String>),
-                "SELECT first_name,last_name,username FROM users WHERE id=$1",
-                id
-            )?;
+            type Names = (Option<String>, Option<String>, Option<String>);
+            let user = if source.own() {
+                query!(
+                    &app.db,
+                    fetch_optional,
+                    Names,
+                    "SELECT first_name,last_name,username FROM chats WHERE account_id=$1 AND id=$2 AND id>0",
+                    self.chat.account_id,
+                    id
+                )?
+            } else {
+                query!(
+                    &app.db,
+                    fetch_optional,
+                    Names,
+                    "SELECT first_name,last_name,username FROM users WHERE id=$1",
+                    id
+                )?
+            };
             if let Some((first, last, username)) = user {
                 sender = sender_name(None, first.as_deref(), last.as_deref(), username.as_deref());
             }
@@ -787,6 +809,41 @@ async fn real_http_transport(
     Some(result.status().as_u16())
 }
 
+/// Each device a notice goes to, with its own text: one per kind of login,
+/// never one login's text for another. Scope, display filter and owner
+/// liveness are checked here, and again per device right before its POST
+/// (`Subscription::current`).
+pub(super) async fn addressed(
+    app: &App,
+    notice: &Notice,
+) -> sqlx::Result<Vec<(Subscription, String)>> {
+    let subs = recipients(app, &notice.chat).await.inspect_err(|err| {
+        PUSH.error(format!(
+            "Failed to get push subscriptions: {}",
+            ta_db::describe_sqlx_error(err)
+        ));
+    })?;
+    let mut bodies = HashMap::new();
+    let mut out = Vec::new();
+    for (sub, limited) in subs {
+        let body = match bodies.entry(limited) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let source = app.db.sender_source(limited).await;
+                let payload = notice.render(app, source).await.inspect_err(|err| {
+                    REALTIME.warn(format!(
+                        "Realtime callback failed: {}",
+                        ta_db::describe_sqlx_error(err)
+                    ));
+                })?;
+                new.insert(payload.to_string())
+            }
+        };
+        out.push((sub, body.clone()));
+    }
+    Ok(out)
+}
+
 async fn deliver(app: &App, notice: Notice) {
     deliver_with(
         app,
@@ -811,43 +868,19 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
     let Some(keys) = app.keys().await else {
         return;
     };
-    // Scope, display filter and owner liveness are checked here, and again
-    // per device right before its POST (`Subscription::current`).
-    let subs = match recipients(app, &notice.chat).await {
-        Ok(subs) => subs,
-        Err(err) => {
-            PUSH.error(format!(
-                "Failed to get push subscriptions: {}",
-                ta_db::describe_sqlx_error(&err)
-            ));
-            return;
-        }
-    };
-    if subs.is_empty() {
+    let Ok(subs) = addressed(app, &notice).await else {
         return;
-    }
-    let payload = match notice.render(app).await {
-        Ok(payload) => payload,
-        Err(err) => {
-            REALTIME.warn(format!(
-                "Realtime callback failed: {}",
-                ta_db::describe_sqlx_error(&err)
-            ));
-            return;
-        }
     };
-    let body = payload.to_string();
     let sent = std::sync::atomic::AtomicUsize::new(0);
     let chat = &notice.chat;
-    let body_bytes = body.as_bytes();
     let resolve = &resolve;
     let transport = &transport;
     stream::iter(&subs)
-        .for_each_concurrent(SENDS, |sub| {
+        .for_each_concurrent(SENDS, |(sub, body)| {
             let sent = &sent;
             async move {
                 if sub
-                    .send_with(app, chat, keys, body_bytes, resolve, transport)
+                    .send_with(app, chat, keys, body.as_bytes(), resolve, transport)
                     .await
                 {
                     sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

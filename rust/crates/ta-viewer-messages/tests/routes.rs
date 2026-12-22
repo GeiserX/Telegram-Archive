@@ -14,6 +14,7 @@ const DATA: &str = r#"
 INSERT INTO accounts(id,label,telegram_user_id) VALUES(2,'second',70);
 INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
 VALUES (1,7,'sample-room','private',0),(2,7,'other-room','private',0),(1,8,'empty','private',0);
+INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id) VALUES (1,70,'sender','private','Sample',0);
 INSERT INTO users(id,first_name,is_bot) VALUES(70,'Sample',0),(11,'One',0),(20,'Two',0),(30,'Three',0);
 INSERT INTO messages(account_id,chat_id,id,sender_id,date,text,is_pinned,is_outgoing,is_deleted,edit_date,edit_hide,reply_to_msg_id,reply_to_top_id,raw_data)
 VALUES
@@ -1210,7 +1211,7 @@ async fn sender_avatar_urls_follow_the_account_rule() {
             .map(|row| row["sender_avatar_url"].is_string())
             .collect::<Vec<_>>()
     };
-    // No record and no sighting: a legacy file counts.
+    // No record and no sighting: a legacy file counts without a grant.
     std::fs::write(users.join("70.jpg"), b"legacy").unwrap();
     assert_eq!(urls(read(&viewer, "").await), [true, true]);
     // Account 1 saw photo 4; only account 2's photo 9 and the legacy file exist.
@@ -1239,7 +1240,7 @@ fn router_with_root(db: &Database, root: &std::path::Path) -> Router {
     .layer(Extension(Principal {
         username: "viewer".into(),
         role: "viewer".into(),
-        scope: ChatScope::from_columns([], None, Some(r#"["sample-room"]"#), false),
+        scope: ChatScope::from_columns([], None, None, false),
         no_download: false,
     }))
 }

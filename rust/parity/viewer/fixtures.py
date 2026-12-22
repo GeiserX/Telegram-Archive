@@ -23,7 +23,19 @@ def populate(db, root, legacy):
         if legacy and account == 1:
             continue  # Already present before migration.
         db.add(Account(id=account, label=ref))
-        db.add(Chat(account_id=account, id=7, ref=ref, type="private", title=ref, created_at=stamp, updated_at=stamp))
+        db.add(
+            Chat(
+                account_id=account,
+                id=7,
+                ref=ref,
+                type="private",
+                title=ref,
+                # Account 1 recorded its photo, so its restricted login shows it too.
+                avatar_photo_id=1 if account == 1 else None,
+                created_at=stamp,
+                updated_at=stamp,
+            )
+        )
         db.add(
             Message(
                 account_id=account,

@@ -1,4 +1,5 @@
 use super::*;
+use ta_db::{AvatarPhotos, SenderSource};
 use tokio::fs;
 
 fn avatar_dir(root: &Path, kind: &str) -> PathBuf {
@@ -67,8 +68,30 @@ async fn newest(root: &Path, dir: &Path, id: i64) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+// One link can lead two logins to two photos. The validator then names the
+// photo, so a browser never confirms the copy that another login left.
+async fn serve_photo(
+    source: SenderSource,
+    path: &Path,
+    headers: &HeaderMap,
+    head: bool,
+) -> Result<Response> {
+    let name = path.file_name().and_then(|n| n.to_str());
+    files::serve_as(
+        path,
+        headers,
+        head,
+        "image/jpeg",
+        None,
+        files::PRIVATE,
+        name.filter(|_| source.own()),
+    )
+    .await
+}
+
 async fn avatar_file(
     app: &App,
+    user: &Principal,
     chat: Chat,
     explicit: Option<i64>,
     head: bool,
@@ -95,13 +118,11 @@ async fn avatar_file(
     {
         return Err(no_file());
     }
-    if explicit.is_none() && recorded.is_none() && seen.first().is_some_and(|(p, _)| p.is_none()) {
-        return Err(no_file());
-    }
+    let source = app.db.sender_source(user.scope.limited()).await;
     let photo = |p: i64| dir.join(format!("{}_{p}.jpg", chat.id));
     if let Some(p) = explicit.or(recorded) {
         if let Some(path) = files::contained(&root, &photo(p)).await {
-            return files::serve(&path, headers, head, "image/jpeg", None, files::PRIVATE).await;
+            return serve_photo(source, &path, headers, head).await;
         }
         if explicit.is_some() {
             return Err(no_file());
@@ -110,20 +131,23 @@ async fn avatar_file(
     // The avatar folder is shared by every account. Once this account has
     // recorded a photo for the id, fall back only to photos this account saw,
     // newest sighting first, so another account's photo is never served.
-    let path = if recorded.is_none() && seen.is_empty() {
-        newest(&root, &dir, chat.id).await
-    } else {
-        let mut found = None;
-        for p in seen.iter().filter_map(|(p, _)| *p) {
-            if let Some(path) = files::contained(&root, &photo(p)).await {
-                found = Some(path);
-                break;
+    let path = match AvatarPhotos::of(source, recorded, seen.iter().map(|(p, _)| *p)) {
+        AvatarPhotos::Any => newest(&root, &dir, chat.id).await,
+        AvatarPhotos::Only(allowed) => {
+            let mut found = None;
+            for p in seen.iter().filter_map(|(p, _)| *p) {
+                if allowed.contains(&p)
+                    && let Some(path) = files::contained(&root, &photo(p)).await
+                {
+                    found = Some(path);
+                    break;
+                }
             }
+            found
         }
-        found
     };
     let path = path.ok_or_else(no_file)?;
-    files::serve(&path, headers, head, "image/jpeg", None, files::PRIVATE).await
+    serve_photo(source, &path, headers, head).await
 }
 
 pub(super) async fn avatar(
@@ -139,7 +163,15 @@ pub(super) async fn avatar(
         .get("photo_id")
         .map(|v| integer("query", "photo_id", v))
         .transpose()?;
-    avatar_file(&app, chat, explicit, method == Method::HEAD, &headers).await
+    avatar_file(
+        &app,
+        &user,
+        chat,
+        explicit,
+        method == Method::HEAD,
+        &headers,
+    )
+    .await
 }
 pub(super) async fn sender(
     State(app): State<Shared>,
@@ -171,7 +203,7 @@ pub(super) async fn sender(
     } else {
         return Err(no_file());
     };
-    avatar_file(&app, sender, None, method == Method::HEAD, &headers).await
+    avatar_file(&app, &user, sender, None, method == Method::HEAD, &headers).await
 }
 
 // Emoji are shared UI assets. Restricted principals must still have a visible chat.

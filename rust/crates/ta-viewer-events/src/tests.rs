@@ -83,6 +83,14 @@ async fn fixture() -> (Arc<App>, SqlitePool) {
     (App::new(db, settings()), pool)
 }
 
+fn unlimited() -> ta_scope::Limited {
+    user("reader").scope.limited()
+}
+
+async fn shared(app: &App) -> ta_db::SenderSource {
+    app.db.sender_source(unlimited()).await
+}
+
 async fn request(
     app: &Arc<App>,
     principal: Option<Principal>,
@@ -269,7 +277,7 @@ async fn scoped_upsert_owner_delete_and_prune() {
         .fetch_one(&pool).await.unwrap();
     assert_eq!(row, ("[1]".into(), r#"["one"]"#.into(), "[]".into(), 500));
     assert!(push::recipients(&app, &second).await.unwrap().is_empty());
-    let original = push::recipients(&app, &first).await.unwrap().pop().unwrap();
+    let (original, _) = push::recipients(&app, &first).await.unwrap().pop().unwrap();
     assert!(original.current(&app, &first).await.unwrap());
     assert_eq!(
         request(&app, Some(user("other")), UNSUB, &data.to_string())
@@ -286,7 +294,7 @@ async fn scoped_upsert_owner_delete_and_prune() {
     );
     assert!(!original.current(&app, &first).await.unwrap());
     original.prune(&app, 410).await;
-    let next = push::recipients(&app, &second)
+    let (next, _) = push::recipients(&app, &second)
         .await
         .unwrap()
         .pop()
@@ -536,7 +544,7 @@ async fn share_push_needs_exactly_one_live_link_for_its_name() {
         .await
         .unwrap();
     assert!(push::recipients(&app, &chat).await.unwrap().is_empty());
-    assert!(!live[0].current(&app, &chat).await.unwrap());
+    assert!(!live[0].0.current(&app, &chat).await.unwrap());
     let (status, reply) = subscribe_as(&app, share("token:shared"), cookie).await;
     assert_eq!(status, 403);
     assert!(
@@ -735,9 +743,13 @@ const INSERT: &str = r#"INSERT INTO messages(account_id,chat_id,id,date,is_outgo
 async fn offline_polling_frames_and_redaction() {
     let (app, pool) = fixture().await;
     let chat = app.resolve("one").await.unwrap().unwrap();
-    let empty = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let empty = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
-    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     let events = feed::changes(&chat, &empty, &initial);
     assert_eq!(events.len(), 1);
     let msg = &events[0]["message"];
@@ -761,7 +773,9 @@ async fn offline_polling_frames_and_redaction() {
       INSERT INTO reactions(account_id,chat_id,message_id,emoji,count) VALUES(1,7,5,'ok',2),(2,7,5,'other',3);
       INSERT INTO media_transcripts(account_id,media_id,status,text,created_at,requested_at)
         VALUES(1,'7_5_photo_v2','done','never sent',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"#).execute(&pool).await.unwrap();
-    let after = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let after = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     let events = feed::changes(&chat, &initial, &after);
     assert_eq!(events.len(), 4);
     assert_eq!(events[0]["entities"], json!([]));
@@ -782,7 +796,9 @@ async fn offline_polling_frames_and_redaction() {
         .execute(&pool)
         .await
         .unwrap();
-    let deleted = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let deleted = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     assert_eq!(
         feed::changes(&chat, &after, &deleted)[0]["deletion_mode"],
         "soft"
@@ -809,7 +825,9 @@ async fn snapshot_prefers_the_downloaded_media_row() {
     .execute(&pool)
     .await
     .unwrap();
-    let state = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let state = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     let events = feed::changes(&chat, &Default::default(), &state);
     let media = &events[0]["message"]["media"];
     assert_eq!(media["downloaded"], true, "{media}");
@@ -926,7 +944,7 @@ async fn push_payload_matches_python_sender_title_and_preview() {
         json!({"id":5,"text":"🌐".repeat(101),"sender_name":"  Sender "}),
     )
     .unwrap()
-    .render(&app)
+    .render(&app, shared(&app).await)
     .await
     .unwrap();
     assert_eq!(first["title"], "Room");
@@ -976,7 +994,11 @@ async fn push_payload_matches_python_sender_title_and_preview() {
             "Bob: hi",
         ),
     ] {
-        let payload = notice(chat, message).unwrap().render(&app).await.unwrap();
+        let payload = notice(chat, message)
+            .unwrap()
+            .render(&app, shared(&app).await)
+            .await
+            .unwrap();
         assert_eq!(
             (payload["title"].as_str(), payload["body"].as_str()),
             (Some(title), Some(body))
@@ -985,7 +1007,7 @@ async fn push_payload_matches_python_sender_title_and_preview() {
     // A missing id is 0, as `message.get("id", 0)`.
     let zero = notice(&one, json!({"text":"hi"}))
         .unwrap()
-        .render(&app)
+        .render(&app, shared(&app).await)
         .await
         .unwrap();
     assert_eq!(zero["data"]["url"], "/?chat=one&msg=0");
@@ -1204,7 +1226,9 @@ async fn poll_reports_a_hard_delete_that_left_a_full_window() {
     .execute(&pool)
     .await
     .unwrap();
-    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     assert_eq!(initial.len(), 256);
     let insert = |id: i64| {
         sqlx::query(
@@ -1216,7 +1240,9 @@ async fn poll_reports_a_hard_delete_that_left_a_full_window() {
     };
     // Control: a plain eviction stays silent.
     insert(257).await.unwrap();
-    let (evicted, events) = feed::poll(&app.db, &chat, &initial).await.unwrap();
+    let (evicted, events) = feed::poll(&app.db, &chat, &initial, shared(&app).await)
+        .await
+        .unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "new_message");
     assert_eq!(events[0]["message"]["id"], 257);
@@ -1226,7 +1252,9 @@ async fn poll_reports_a_hard_delete_that_left_a_full_window() {
         .await
         .unwrap();
     insert(258).await.unwrap();
-    let (_, events) = feed::poll(&app.db, &chat, &evicted).await.unwrap();
+    let (_, events) = feed::poll(&app.db, &chat, &evicted, shared(&app).await)
+        .await
+        .unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["message"]["id"], 258);
     assert_eq!(
@@ -1249,7 +1277,9 @@ async fn poll_reports_a_soft_delete_that_left_a_full_window() {
     .execute(&pool)
     .await
     .unwrap();
-    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "UPDATE messages SET is_deleted=1, deleted_at='2024-01-02 03:04:05' WHERE id=1;
         INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
@@ -1258,7 +1288,9 @@ async fn poll_reports_a_soft_delete_that_left_a_full_window() {
     .execute(&pool)
     .await
     .unwrap();
-    let (_, events) = feed::poll(&app.db, &chat, &initial).await.unwrap();
+    let (_, events) = feed::poll(&app.db, &chat, &initial, shared(&app).await)
+        .await
+        .unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["message"]["id"], 257);
     assert_eq!(
@@ -1279,13 +1311,17 @@ async fn window_edges_do_not_replay_or_skip_a_burst() {
     .execute(&pool)
     .await
     .unwrap();
-    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     assert_eq!(initial.len(), 256);
     sqlx::query("DELETE FROM messages WHERE id=20")
         .execute(&pool)
         .await
         .unwrap();
-    let refill = feed::snapshot(&app.db, &chat, Some(260)).await.unwrap();
+    let refill = feed::snapshot(&app.db, &chat, Some(260), shared(&app).await)
+        .await
+        .unwrap();
     let delta = feed::changes(&chat, &initial, &refill);
     assert_eq!(delta.len(), 1);
     assert_eq!(delta[0]["message_id"], 20);
@@ -1297,8 +1333,12 @@ async fn window_edges_do_not_replay_or_skip_a_burst() {
     .execute(&pool)
     .await
     .unwrap();
-    let page = feed::snapshot(&app.db, &chat, Some(260)).await.unwrap();
-    let tail = feed::snapshot(&app.db, &chat, Some(516)).await.unwrap();
+    let page = feed::snapshot(&app.db, &chat, Some(260), shared(&app).await)
+        .await
+        .unwrap();
+    let tail = feed::snapshot(&app.db, &chat, Some(516), shared(&app).await)
+        .await
+        .unwrap();
     let mut events = feed::changes(&chat, &refill, &page);
     events.extend(feed::changes(&chat, &page, &tail));
     assert_eq!(events.len(), 300);
@@ -1425,8 +1465,16 @@ async fn edits_pair_in_either_order_only_within_the_same_account() {
     sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
     let one = app.resolve("one").await.unwrap().unwrap();
     let two = app.resolve("two").await.unwrap().unwrap();
-    let mut first = app.feeds.subscribe(&app.db, one).await.unwrap();
-    let mut second = app.feeds.subscribe(&app.db, two).await.unwrap();
+    let mut first = app
+        .feeds
+        .subscribe(&app.db, one, unlimited())
+        .await
+        .unwrap();
+    let mut second = app
+        .feeds
+        .subscribe(&app.db, two, unlimited())
+        .await
+        .unwrap();
     let notify = |account, text| {
         json!({
             "type":"edit","account_id":account,"chat_id":7,
@@ -1479,7 +1527,11 @@ async fn edits_pair_in_either_order_only_within_the_same_account() {
 async fn only_an_unscoped_notification_can_fall_back_to_a_unique_chat() {
     let (app, _) = fixture().await;
     let chat = app.resolve("three").await.unwrap().unwrap();
-    let mut stream = app.feeds.subscribe(&app.db, chat).await.unwrap();
+    let mut stream = app
+        .feeds
+        .subscribe(&app.db, chat, unlimited())
+        .await
+        .unwrap();
     for (account, text) in [
         (json!("invalid"), "malformed"),
         (json!(2), "wrong account"),
@@ -1506,7 +1558,9 @@ async fn polling_distinguishes_message_content_from_metadata() {
         .execute(&pool)
         .await
         .unwrap();
-    let before = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let before = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
 
     sqlx::raw_sql(
         r#"UPDATE messages SET edit_hide=1,edit_date='2024-01-04 12:00:00'
@@ -1516,7 +1570,9 @@ async fn polling_distinguishes_message_content_from_metadata() {
     .execute(&pool)
     .await
     .unwrap();
-    let hidden = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let hidden = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     let events = feed::changes(&chat, &before, &hidden);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "reaction");
@@ -1525,7 +1581,9 @@ async fn polling_distinguishes_message_content_from_metadata() {
         .execute(&pool)
         .await
         .unwrap();
-    let downloaded = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let downloaded = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     assert!(feed::changes(&chat, &hidden, &downloaded).is_empty());
 
     sqlx::query(
@@ -1536,14 +1594,18 @@ async fn polling_distinguishes_message_content_from_metadata() {
     .execute(&pool)
     .await
     .unwrap();
-    let metadata = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let metadata = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     assert!(feed::changes(&chat, &downloaded, &metadata).is_empty());
 
     sqlx::query(r#"UPDATE messages SET raw_data='{"entities":[]}' WHERE account_id=1"#)
         .execute(&pool)
         .await
         .unwrap();
-    let formatted = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let formatted = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     let events = feed::changes(&chat, &metadata, &formatted);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "edit");
@@ -1553,7 +1615,9 @@ async fn polling_distinguishes_message_content_from_metadata() {
         .execute(&pool)
         .await
         .unwrap();
-    let replaced = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let replaced = feed::snapshot(&app.db, &chat, None, shared(&app).await)
+        .await
+        .unwrap();
     let events = feed::changes(&chat, &formatted, &replaced);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "edit");
@@ -1914,7 +1978,7 @@ async fn delivered(app: &Arc<App>) -> Vec<String> {
         .await
         .unwrap()
         .iter()
-        .map(|s| s.endpoint().to_owned())
+        .map(|(s, _)| s.endpoint().to_owned())
         .collect()
 }
 
@@ -2528,12 +2592,12 @@ async fn the_name_reaches_only_the_sockets_of_its_own_chat() {
     };
     let mut one = app
         .feeds
-        .subscribe(&app.db, chat("one").await)
+        .subscribe(&app.db, chat("one").await, unlimited())
         .await
         .unwrap();
     let mut two = app
         .feeds
-        .subscribe(&app.db, chat("two").await)
+        .subscribe(&app.db, chat("two").await, unlimited())
         .await
         .unwrap();
     // The end of a lookup without a name concerns only the push.
@@ -3028,4 +3092,188 @@ async fn subscription_deleted_during_lookup_sends_no_post() {
         0,
         "subscription ended during DNS lookup must never receive a POST"
     );
+}
+
+// Account 2 stores a private chat with 41 only. The shared rows of 40 and 41
+// say "Common", account 2's own row says "Own".
+const SENDERS: &str = "
+    INSERT INTO accounts(id,label) VALUES(2,'second');
+    INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id) VALUES
+     (1,7,'one','private','Room',0),(2,7,'two','private','Room',0);
+    INSERT INTO chats(account_id,id,ref,type,first_name,last_name,username,last_synced_message_id) VALUES
+     (2,-50,'group-2','group','OwnGroup',NULL,'own_group',0),
+     (1,40,'dm-1','private','OwnOne',NULL,NULL,0),(2,41,'dm-2','private','OwnTwo','OwnLast','own_two',0);
+    INSERT INTO users(id,first_name,last_name,username,is_bot) VALUES
+     (40,'CommonA','CommonB','common_one',0),(41,'CommonC',NULL,'common_two',0);
+    INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs) VALUES
+     ('full','x','x',NULL,NULL),('first','x','x','[1]',NULL),('second','x','x','[2]',NULL),
+     ('both','x','x','[1,2]',NULL),('chat','x','x',NULL,'[\"two\"]'),('broken','x','x','not json',NULL);
+    INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+     VALUES('x','x','link','operator','[]','[\"two\"]');
+    INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,chat_id,allowed_chat_ids,allowed_accounts,allowed_chat_refs) VALUES
+     ('operator','x','x','operator',NULL,NULL,NULL,NULL),('full','x','x','full',NULL,NULL,NULL,NULL),
+     ('full kept','x','x','full',NULL,'[]','[2]',NULL),('full topic','x','x','full',7,'[]',NULL,'[\"two\"]'),('first','x','x','first',NULL,'[]','[1]',NULL),
+     ('second','x','x','second',NULL,'[]','[2]',NULL),('second topic','x','x','second',7,'[]','[2]','[\"two\"]'),
+     ('both','x','x','both',NULL,'[]','[1,2]',NULL),('chat','x','x','chat',NULL,'[]',NULL,'[\"two\"]'),
+     ('link','x','x','token:link',NULL,'[]',NULL,'[\"two\"]'),('broken','x','x','broken',NULL,'[]','not json',NULL),
+     ('nobody','x','x',NULL,NULL,NULL,NULL,NULL);";
+
+async fn execute(db: &Database, sql: &'static str) {
+    match db {
+        Database::Sqlite(pool) => sqlx::raw_sql(sql).execute(pool).await.map(drop),
+        Database::Postgres(pool) => sqlx::raw_sql(sql).execute(pool).await.map(drop),
+    }
+    .unwrap();
+}
+
+// The text each subscriber's device would show for one live message.
+async fn texts(app: &App, chat: &access::Chat, message: Value) -> Vec<(String, String)> {
+    let notice =
+        push::Notice::from_event(chat, &feed::incoming(chat, &live(message)).unwrap()).unwrap();
+    let mut out = Vec::new();
+    for (sub, body) in push::addressed(app, &notice).await.unwrap() {
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        out.push((
+            sub.endpoint().to_owned(),
+            payload["body"].as_str().unwrap().to_owned(),
+        ));
+    }
+    out.sort();
+    out
+}
+
+async fn push_text_uses_each_subscribers_sender_details(db: Database) {
+    execute(&db, SENDERS).await;
+    let app = App::new(db, settings());
+    let two = app.resolve("two").await.unwrap().unwrap();
+    // One event, one queue: the grant decides each text.
+    for (message, shared, own) in [
+        (
+            json!({"text":"hi","sender_id":40}),
+            "CommonA CommonB: hi",
+            "hi",
+        ),
+        (
+            json!({"text":"hi","sender_id":41}),
+            "CommonC: hi",
+            "OwnTwo OwnLast: hi",
+        ),
+        // A group that posts as itself has no personal details.
+        (json!({"text":"hi","sender_id":-50}), "hi", "hi"),
+        (
+            json!({"text":"hi","sender_id":40,"sender_name":"OwnStored"}),
+            "OwnStored: hi",
+            "OwnStored: hi",
+        ),
+    ] {
+        let expected = [
+            ("both", own),
+            ("chat", own),
+            ("full", shared),
+            // Registered under a grant that its login no longer has.
+            ("full kept", own),
+            ("full topic", shared),
+            ("link", own),
+            // A channel without an owner has no grant to read.
+            ("nobody", own),
+            ("operator", shared),
+            ("second", own),
+            ("second topic", own),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.to_owned()));
+        assert_eq!(texts(&app, &two, message).await, expected);
+    }
+    let one = app.resolve("one").await.unwrap().unwrap();
+    let sent = texts(&app, &one, json!({"text":"hi","sender_id":40})).await;
+    assert!(sent.contains(&("first".into(), "OwnOne: hi".into())));
+    assert!(sent.contains(&("both".into(), "OwnOne: hi".into())));
+    assert!(sent.contains(&("full".into(), "CommonA CommonB: hi".into())));
+}
+
+#[tokio::test]
+async fn sqlite_push_text_uses_each_subscribers_sender_details() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    push_text_uses_each_subscribers_sender_details(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_push_text_uses_each_subscribers_sender_details() {
+    push_text_uses_each_subscribers_sender_details(events_postgres().await).await;
+}
+
+type Frames = tokio_stream::wrappers::BroadcastStream<feed::Batch>;
+
+async fn follow(app: &App, chat: &access::Chat, accounts: Option<&str>) -> Frames {
+    let limited = ChatScope::from_columns([], accounts, None, false).limited();
+    app.feeds
+        .subscribe(&app.db, chat.clone(), limited)
+        .await
+        .unwrap()
+}
+
+async fn polled_frames_use_each_subscribers_sender_details(db: Database) {
+    execute(&db, SENDERS).await;
+    let app = App::new(db, settings());
+    let two = app.resolve("two").await.unwrap().unwrap();
+    let mut full = follow(&app, &two, None).await;
+    let mut limited = follow(&app, &two, Some("[2]")).await;
+    let mut broken = follow(&app, &two, Some("not json")).await;
+    // The socket passes its login's own grant on.
+    let mut login = user("second");
+    login.scope = ChatScope::from_columns([], Some("[2]"), None, false);
+    let identity = access::Identity::new(&app, login, &HeaderMap::new());
+    let mut socket = tokio_stream::StreamMap::new();
+    let request = json!({"action":"subscribe","chat_ref":"two"});
+    let reply = socket::action(&app, &identity, &mut socket, request).await;
+    assert_eq!(reply.unwrap().unwrap()["type"], "subscribed");
+    execute(
+        &app.db,
+        "INSERT INTO messages(account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES(2,7,1,40,'2026-01-01 00:00:00','hi',0,0),(2,7,2,41,'2026-01-01 00:00:01','hi',0,0)",
+    )
+    .await;
+    let mut names = Vec::new();
+    let wait = Duration::from_secs(6);
+    let mut batches = Vec::new();
+    for stream in [&mut full, &mut limited, &mut broken] {
+        batches.push(tokio::time::timeout(wait, stream.next()).await.unwrap());
+    }
+    let sent = tokio::time::timeout(wait, socket.next()).await.unwrap();
+    batches.push(sent.map(|(_, batch)| batch));
+    for batch in batches {
+        let batch = batch.unwrap().unwrap();
+        names.push(
+            batch
+                .iter()
+                .map(|e| {
+                    let m = &e["message"];
+                    json!([m["first_name"], m["last_name"], m["username"]])
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let own = vec![
+        json!([null, null, null]),
+        json!(["OwnTwo", "OwnLast", "own_two"]),
+    ];
+    let shared = vec![
+        json!(["CommonA", "CommonB", "common_one"]),
+        json!(["CommonC", null, "common_two"]),
+    ];
+    assert_eq!(names, [shared, own.clone(), own.clone(), own]);
+}
+
+#[tokio::test]
+async fn sqlite_polled_frames_use_each_subscribers_sender_details() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    polled_frames_use_each_subscribers_sender_details(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_polled_frames_use_each_subscribers_sender_details() {
+    polled_frames_use_each_subscribers_sender_details(events_postgres().await).await;
 }
