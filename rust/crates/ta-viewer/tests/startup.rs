@@ -212,6 +212,94 @@ async fn postgres_startup_waits_for_table_locks() {
 }
 
 #[tokio::test]
+async fn unconfigured_viewer_logs_missing_authentication_before_listening() {
+    let root = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&root.path().join("archive.db")).unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    db.close().await;
+    let mut viewer = Viewer::start(root.path(), &url);
+    let output = viewer.until("Viewer listening on").await;
+    viewer.child.kill().await.unwrap();
+    assert!(
+        output.contains("Viewer authentication is not configured"),
+        "expected unconfigured auth log before listening, got:\n{output}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_ctrl_break_records_clean_stop() {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&root.path().join("archive.db")).unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    db.close().await;
+
+    let mut command = viewer_command();
+    command
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("VIEWER_PORT", "0")
+        .env("BACKUP_PATH", root.path())
+        .env("DATABASE_URL", &url)
+        .env("ALLOW_ANONYMOUS_VIEWER", "true")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().unwrap();
+    let pid = child.id().expect("viewer child pid");
+    let stderr = child.stderr.take().unwrap();
+    let mut lines = BufReader::new(stderr).lines();
+    let mut output = String::new();
+    timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            output.push_str(&line);
+            output.push('\n');
+            if line.contains("Viewer listening on") {
+                return;
+            }
+        }
+        panic!("viewer exited before listening:\n{output}");
+    })
+    .await
+    .unwrap();
+
+    // Send CTRL_BREAK_EVENT to the child process group.
+    let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
+    assert_ne!(ok, 0, "GenerateConsoleCtrlEvent failed");
+
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status.success(),
+        "expected exit code 0 after CTRL_BREAK_EVENT, got {status:?}"
+    );
+
+    let db = Database::connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM metadata WHERE key = 'viewer_clean_stop'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 1,
+        "expected viewer_clean_stop metadata row after CTRL_BREAK_EVENT"
+    );
+}
+
+#[tokio::test]
 async fn first_heartbeat_is_progress_before_the_busy_timeout() {
     let root = tempfile::tempdir().unwrap();
     let url = ta_db::sqlite_url(&root.path().join("archive.db")).unwrap();

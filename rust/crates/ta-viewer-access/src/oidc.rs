@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const CALLBACK: &str = "/api/oidc/callback";
 const TTL: u64 = 600;
-const DISABLED: Failure = Failure(404, "Single sign-on is not configured");
+const DISABLED: Failure = Failure::fixed(404, "Single sign-on is not configured");
 
 pub(super) struct Oidc {
     issuer: String,
@@ -43,6 +43,19 @@ struct Pending {
 }
 
 impl Oidc {
+    pub(crate) fn issuer_for_log(&self) -> String {
+        match reqwest::Url::parse(&self.issuer) {
+            Ok(mut url) => {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.as_str().trim_end_matches('/').to_owned()
+            }
+            Err(_) => "(invalid issuer URL)".to_owned(),
+        }
+    }
+
     pub(super) fn from_vars(get: impl Fn(&str) -> String) -> Option<Self> {
         let issuer = get("OIDC_ISSUER").trim_end_matches('/').to_owned();
         let client_id = get("OIDC_CLIENT_ID");
@@ -174,9 +187,13 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     if auth.attempt(&meta.ip, false, false).is_err() {
         return Ok(failure("rate_limited"));
     }
-    let Some((url, pending)) = oidc.authorize().await else {
-        let _ = auth.attempt(&meta.ip, true, false);
-        return Ok(failure("provider_unavailable"));
+    let (url, pending) = match oidc.authorize().await {
+        Ok(result) => result,
+        Err(err) => {
+            crate::log::warn(format!("OIDC discovery failed: {err}"));
+            let _ = auth.attempt(&meta.ip, true, false);
+            return Ok(failure("provider_unavailable"));
+        }
     };
     let mut response = redirect(url.as_str());
     routes::set_cookie(
@@ -215,10 +232,19 @@ pub(super) async fn callback(
     else {
         return refuse("expired", "(oidc)").await;
     };
-    let Some(identity) = oidc.exchange(pending, code.to_string()).await else {
-        return refuse("invalid_token", "(oidc)").await;
+    let identity = match oidc.exchange(pending, code.to_string()).await {
+        Ok(identity) => identity,
+        Err(err) => {
+            let ip = meta
+                .ip
+                .parse::<std::net::IpAddr>()
+                .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+            crate::log::warn(format!("OIDC login failed from {ip}: {err}"));
+            return refuse("invalid_token", "(oidc)").await;
+        }
     };
     let Some(login) = oidc.account(&auth.cfg, &identity, meta.viewer_only) else {
+        crate::log::warn("OIDC login refused for a configured identity");
         return refuse("refused", &identity).await;
     };
     let Ok(key) = routes::session_key() else {
@@ -226,9 +252,18 @@ pub(super) async fn callback(
     };
     let user = match auth.issue(&key, login).await {
         Ok(user) => user,
-        Err(Failure(403, "Account disabled")) => return refuse("disabled", &identity).await,
-        Err(Failure::DENIED) => return refuse("refused", &identity).await,
-        Err(_) => return refuse("unavailable", &identity).await,
+        Err(Failure(403, "Account disabled", _)) => {
+            crate::log::warn("OIDC login refused for a configured identity");
+            return refuse("disabled", &identity).await;
+        }
+        Err(Failure::DENIED) => {
+            crate::log::warn("OIDC login refused for a configured identity");
+            return refuse("refused", &identity).await;
+        }
+        Err(_) => {
+            crate::log::warn("OIDC login failed while resolving the account");
+            return refuse("unavailable", &identity).await;
+        }
     };
     let mut response = redirect("/");
     routes::set_session(&mut response, &auth, &meta, &key);

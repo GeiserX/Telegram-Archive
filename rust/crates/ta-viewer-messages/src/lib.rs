@@ -135,7 +135,7 @@ impl FromRequestParts<Arc<Viewer>> for Chat {
     async fn from_request_parts(parts: &mut Parts, viewer: &Arc<Viewer>) -> Result<Self> {
         let Extension(principal) = Extension::<Principal>::from_request_parts(parts, viewer)
             .await
-            .map_err(|_| Error(StatusCode::UNAUTHORIZED, json!("Unauthorized")))?;
+            .map_err(|_| Error::new(StatusCode::UNAUTHORIZED, json!("Unauthorized")))?;
         let missing = || Error::missing("Chat not found");
         let Path(mut path) = Path::<HashMap<String, String>>::from_request_parts(parts, viewer)
             .await
@@ -168,17 +168,28 @@ impl FromRequestParts<Arc<Viewer>> for Chat {
 }
 
 type Result<T> = std::result::Result<T, Error>;
-struct Error(StatusCode, Value);
+struct Error {
+    status: StatusCode,
+    detail: Value,
+    cause: Option<String>,
+}
 
 impl Error {
+    fn new(status: StatusCode, detail: Value) -> Self {
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
+    }
     fn missing(detail: &str) -> Self {
-        Self(StatusCode::NOT_FOUND, json!(detail))
+        Self::new(StatusCode::NOT_FOUND, json!(detail))
     }
     fn bad(detail: &str) -> Self {
-        Self(StatusCode::BAD_REQUEST, json!(detail))
+        Self::new(StatusCode::BAD_REQUEST, json!(detail))
     }
     fn internal() -> Self {
-        Self(
+        Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!("Internal server error"),
         )
@@ -186,29 +197,28 @@ impl Error {
 }
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
-        let unavailable = match err {
-            sqlx::Error::Io(_)
-            | sqlx::Error::PoolTimedOut
-            | sqlx::Error::PoolClosed
-            | sqlx::Error::Tls(_) => true,
-            sqlx::Error::Database(e) => e.code().is_some_and(|code| {
-                code.starts_with("08")
-                    || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "53300" | "14")
-            }),
-            _ => false,
-        };
-        if unavailable {
-            Self(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!("Database temporarily unavailable"),
-            )
+        let cause = ta_db::describe_sqlx_error(&err);
+        if ta_db::is_unavailable_sqlx_error(&err) {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: json!("Database temporarily unavailable"),
+                cause: Some(cause),
+            }
         } else {
-            Self::internal()
+            Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: json!("Internal server error"),
+                cause: Some(cause),
+            }
         }
     }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail":self.1}))).into_response()
+        let mut resp = (self.status, Json(json!({"detail": self.detail}))).into_response();
+        if let Some(cause) = self.cause {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }

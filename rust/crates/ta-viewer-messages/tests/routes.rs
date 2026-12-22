@@ -1418,3 +1418,79 @@ async fn transcript_page_lookup_matches_legacy_or_query_on_every_branch() {
     assert_eq!(actual.get(&7), None);
     assert!(by_msg[&1]["media"].get("content_hash").is_none());
 }
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_nul_byte_and_permission_denied_return_500_not_503() {
+    let socket = std::env::var("TA_MESSAGES_TEST_SOCKET").unwrap();
+    let opts = sqlx::postgres::PgConnectOptions::new()
+        .socket(&socket)
+        .username("fixture")
+        .database("messages_test");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(DATA).execute(&pool).await.unwrap();
+
+    // 22021 (NUL byte in UTF-8 text): 22021 & 0xff == 5, must NOT map to 503.
+    let viewer = app(&db, false);
+    let res = viewer
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/chats/%00/messages")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        500,
+        "GET /api/chats/%00/messages on PostgreSQL (22021) must return 500, not 503"
+    );
+
+    // 42501 (insufficient_privilege): 42501 & 0xff == 5, must NOT map to 503.
+    sqlx::raw_sql(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fixture_noperm') THEN CREATE ROLE fixture_noperm LOGIN; END IF; END $$;
+         REVOKE ALL ON ALL TABLES IN SCHEMA public FROM fixture_noperm;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let noperm_opts = sqlx::postgres::PgConnectOptions::new()
+        .socket(&socket)
+        .username("fixture_noperm")
+        .database("messages_test");
+    let noperm_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(noperm_opts)
+        .await
+        .unwrap();
+    let err = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chats")
+        .fetch_one(&noperm_pool)
+        .await
+        .unwrap_err();
+    assert!(
+        !ta_db::is_unavailable_sqlx_error(&err),
+        "PostgreSQL 42501 must not be classified as unavailable (503): {err}"
+    );
+    let noperm_db = Database::Postgres(noperm_pool);
+    let noperm_viewer = app(&noperm_db, false);
+    let res_42501 = noperm_viewer
+        .oneshot(
+            Request::builder()
+                .uri("/api/chats/sample-room/messages")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res_42501.status(),
+        500,
+        "PostgreSQL 42501 must return 500, not 503"
+    );
+}

@@ -16703,6 +16703,15 @@
                                 loginError.value = t('Share login is unavailable in this setup')
                                 return
                             }
+                            if (res.status === 503) {
+                                const errData = await res.json().catch(() => null)
+                                if (errData?.detail === 'Viewer authentication is not configured') {
+                                    loginError.value = t('Viewer authentication is not configured')
+                                } else {
+                                    loginError.value = errData?.detail || t('Unexpected error, please try again')
+                                }
+                                return
+                            }
                             throw new Error('Login failed')
                         }
 

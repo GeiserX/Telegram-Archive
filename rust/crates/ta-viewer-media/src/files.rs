@@ -451,7 +451,7 @@ pub(super) async fn serve(
             } else {
                 let mut random = [0u8; 13];
                 getrandom::fill(&mut random).map_err(|_| {
-                    Error(
+                    Error::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!("Internal server error"),
                     )

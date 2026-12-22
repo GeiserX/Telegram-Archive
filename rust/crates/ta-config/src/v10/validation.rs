@@ -461,9 +461,20 @@ impl Report {
                     self.warnings.push("Viewer SQLite file not found. Check the backup database location and the archive mount.".into());
                 }
             }
-            if self.present("VIEWER_USERNAME") && !self.present("VIEWER_PASSWORD") {
+            let get = |key: &str| self.values.get(key).map_or("", String::as_str);
+            if !get("VIEWER_USERNAME").trim().is_empty() && get("VIEWER_PASSWORD").trim().is_empty()
+            {
                 self.warnings
                     .push("Set VIEWER_PASSWORD with VIEWER_USERNAME.".into());
+            }
+            if !crate::viewer_auth_configured(
+                get("VIEWER_USERNAME"),
+                get("VIEWER_PASSWORD"),
+                get("AUTH_PROXY_HEADER"),
+                get("ALLOW_ANONYMOUS_VIEWER"),
+            ) {
+                self.warnings
+                    .push(crate::VIEWER_AUTH_UNCONFIGURED_WARNING.into());
             }
             let oidc = [
                 "OIDC_ISSUER",

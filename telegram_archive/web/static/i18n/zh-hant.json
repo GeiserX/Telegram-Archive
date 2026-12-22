@@ -828,5 +828,6 @@
   "In the browser, tap Share or the menu, then Add to Home Screen.": "在瀏覽器中，點一下「分享」或選單，然後選擇「加入主畫面」。",
   "Copy chat link": "複製聊天連結",
   "Pick an expiry time in the future.": "請選擇未來的到期時間。",
-  "Enter both the date and the time, or clear the field.": "請同時輸入日期和時間，或清空此欄位。"
+  "Enter both the date and the time, or clear the field.": "請同時輸入日期和時間，或清空此欄位。",
+  "Viewer authentication is not configured": "未設定檢視器驗證"
 }

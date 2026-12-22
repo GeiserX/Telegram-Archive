@@ -103,7 +103,7 @@ pub(super) async fn check(
                 body["proxy_auth"] = json!(true)
             }
         }
-        Err(Failure::DB) => return Err(Failure::DB),
+        Err(e) if e.is_db() => return Err(e),
         Err(Failure::SETUP) => body["setup_required"] = json!(true),
         Err(_) if meta.proxy.is_none() && auth.cfg.passwords() => {
             body["oidc_enabled"] = json!(auth.cfg.oidc.is_some())
@@ -121,7 +121,7 @@ impl Auth {
         if let Some(times) = attempts.get_mut(ip) {
             times.retain(|t| t.elapsed().as_secs() < 300);
             if times.len() >= 15 {
-                return Err(Failure(
+                return Err(Failure::fixed(
                     429,
                     if is_share {
                         "Too many attempts. Try again later."
@@ -215,12 +215,12 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     let username = field(&data, "username")?;
     let password = field(&data, "password")?;
     if username.is_empty() || password.is_empty() {
-        return Err(Failure(400, "Username and password required"));
+        return Err(Failure::fixed(400, "Username and password required"));
     }
     auth.attempt(&meta.ip, true, false)?;
     let db = &auth.db;
     let row = store::viewer(db, username).await;
-    let unavailable = row.is_err();
+    let db_cause = row.as_ref().err().map(ta_db::describe_sqlx_error);
     let mut verified = None;
     if let Ok(Some((hash, salt, 1, ..))) = row {
         let input = password.to_owned();
@@ -245,16 +245,17 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
         }
         match auth.issue(&key, Login::Master(username)).await {
             Ok(user) => user,
-            Err(Failure::DB) => {
+            Err(ref e) if e.is_db() => {
                 auth.remember_master(key.clone());
                 Identity::new(username, "master")
             }
             Err(e) => return Err(e),
         }
-    } else if unavailable {
+    } else if let Some(cause) = db_cause {
         return Err(Failure(
             503,
             "Database temporarily unavailable, please try again later",
+            Some(cause),
         ));
     } else {
         store::audit(db, &meta, username, "unknown", "login_failed", LOGIN).await;
@@ -279,7 +280,7 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
     let data = payload(req).await?;
     let input = field(&data, "token")?.to_owned();
     if input.is_empty() {
-        return Err(Failure(400, "Token required"));
+        return Err(Failure::fixed(400, "Token required"));
     }
     auth.attempt(&meta.ip, true, true)?;
     let db = &auth.db;
@@ -381,14 +382,14 @@ async fn keep_current(req: Request) -> Result<bool, Response> {
         return Ok(false);
     }
     let body: Value = serde_json::from_slice(&raw)
-        .map_err(|_| Failure(400, "Body must be JSON").into_response())?;
+        .map_err(|_| Failure::fixed(400, "Body must be JSON").into_response())?;
     let object = body
         .as_object()
-        .ok_or_else(|| Failure(400, "Body must be a JSON object").into_response())?;
+        .ok_or_else(|| Failure::fixed(400, "Body must be a JSON object").into_response())?;
     match object.get("keep_current") {
         None => Ok(false),
         Some(Value::Bool(v)) => Ok(*v),
-        _ => Err(Failure(400, "keep_current must be true or false").into_response()),
+        _ => Err(Failure::fixed(400, "keep_current must be true or false").into_response()),
     }
 }
 
@@ -399,7 +400,7 @@ pub(super) async fn end_all(
 ) -> Result<Response, Response> {
     let meta = RequestInfo::read(&req, &auth.cfg);
     if user.role != "master" || meta.viewer_only {
-        return Err(Failure(403, "Admin access required").into_response());
+        return Err(Failure::fixed(403, "Admin access required").into_response());
     }
     let keep = keep_current(req).await?;
     let caller = meta.key.as_deref().filter(|_| meta.proxy.is_none());
@@ -418,7 +419,7 @@ pub(super) async fn end_all(
     let in_memory = retained.is_some_and(|key| auth.temporary.lock().unwrap().contains_key(key));
     let (mut ended, kept) = store::end_all(&auth.db, retained, extra, in_memory)
         .await
-        .map_err(|_| Failure::DB.into_response())?;
+        .map_err(|err| Failure::from(err).into_response())?;
     {
         auth.revoke_cached(|key, _| !(kept && Some(key) == retained));
         let mut temporary = auth.temporary.lock().unwrap();

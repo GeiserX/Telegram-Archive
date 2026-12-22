@@ -130,7 +130,7 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
 }
 
 fn missing() -> Error {
-    Error(StatusCode::NOT_FOUND, json!("Token not found"))
+    Error::new(StatusCode::NOT_FOUND, json!("Token not found"))
 }
 
 const DELETE_SESSIONS: &str =

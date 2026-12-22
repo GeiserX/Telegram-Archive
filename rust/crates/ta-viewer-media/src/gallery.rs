@@ -130,7 +130,7 @@ fn limit(args: &Args) -> Result<i64> {
     } else {
         return Ok(value);
     };
-    Err(Error(
+    Err(Error::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         json!([{"type":kind,"loc":["query","limit"],"msg":msg,"input":raw,"ctx":ctx}]),
     ))
@@ -147,7 +147,7 @@ pub(super) async fn page(
     let before = args.get("before_id").filter(|s| !s.is_empty());
     let after = args.get("after_id").filter(|s| !s.is_empty());
     if before.is_some() && after.is_some() {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::BAD_REQUEST,
             json!("before_id and after_id are mutually exclusive"),
         ));

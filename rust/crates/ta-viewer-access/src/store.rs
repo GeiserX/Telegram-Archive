@@ -64,9 +64,10 @@ pub(super) async fn proxy(db: &Database, username: &str, all: bool) -> Result<Id
         // Concurrent provisioning must use the winning row's grants.
         row = viewer(db, username).await?;
     }
-    let (_, _, active, accounts, refs, legacy, no_download) = row.ok_or(Failure::DB)?;
+    let (_, _, active, accounts, refs, legacy, no_download) =
+        row.ok_or_else(|| Failure::db_cause("RowNotFound"))?;
     if active != 1 {
-        return Err(Failure(403, "Account disabled"));
+        return Err(Failure::fixed(403, "Account disabled"));
     }
     Ok(Identity::viewer(
         username,
@@ -141,7 +142,7 @@ pub(super) async fn issue(
                         FROM viewer_accounts WHERE username=$1 AND ($2 OR (created_by='oidc' AND password_hash=''))", $row_lock))
                         .bind(username).bind(mapped).fetch_optional(&mut *$tx).await?.ok_or(Failure::DENIED)?;
                     let (active, accounts, refs, legacy, no_download) = row;
-                    if active != 1 { return Err(Failure(403, "Account disabled")); }
+                    if active != 1 { return Err(Failure::fixed(403, "Account disabled")); }
                     (Identity::viewer(username, (accounts, refs, legacy, no_download)), None)
                 }
                 Login::Share((id, salt, hash)) => {
@@ -246,7 +247,7 @@ pub(super) async fn session(
     let timestamp = now();
     if !created.is_finite() || created > timestamp || timestamp - created > cfg.lifetime as f64 {
         let _ = remove(db, key).await;
-        return Err(Failure(401, "Session expired"));
+        return Err(Failure::fixed(401, "Session expired"));
     }
     let mut user = Identity::viewer(&username, (accounts, refs, legacy, no_download));
     user.role = match (role.as_str(), source) {
@@ -536,23 +537,6 @@ pub(super) async fn sweep(db: &Database, cutoff: f64) {
             .execute(pool)
             .await;
     })
-}
-
-pub(super) async fn normalize(db: &Database, ids: &[i64]) -> Result<Vec<i64>, Error> {
-    let mut normalized = ids.to_vec();
-    for id in &mut normalized {
-        if *id > 0
-            && let Some(marked) = (-1_000_000_000_000i64).checked_sub(*id)
-        {
-            let replace:bool=on_pool!(db,pool,sqlx::query_scalar(
-                "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)"
-            ).bind(*id).bind(marked).fetch_one(pool).await)?;
-            if replace {
-                *id = marked
-            }
-        }
-    }
-    Ok(normalized)
 }
 
 pub(super) async fn audit(

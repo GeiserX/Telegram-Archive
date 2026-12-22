@@ -340,6 +340,112 @@ fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
 }
 
 #[test]
+fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let db_path = root.join("telegram_backup.db");
+    let db_url = ta_db::sqlite_url(&db_path).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = ta_db::Database::connect(&db_url).await.unwrap();
+            db.migrate().await.unwrap();
+            db.close().await;
+        });
+
+    let keep_win = |cmd: &mut Command| {
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    };
+
+    // 1. `viewer config check` reports the warning once.
+    let mut check_cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    check_cmd
+        .current_dir(root)
+        .env_clear()
+        .env("TZ", "UTC")
+        .env("BACKUP_PATH", root)
+        .env("DATABASE_URL", &db_url)
+        .env("DB_PATH", &db_path)
+        .args(["viewer", "config", "check"]);
+    keep_win(&mut check_cmd);
+    let check = check_cmd.output().unwrap();
+    let check_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(
+        check_out
+            .matches("Viewer authentication is not configured")
+            .count(),
+        1,
+        "expected config check to warn once, got:
+{check_out}"
+    );
+
+    // 2. `viewer` startup emits ONLY the single ERROR line (not warning + ERROR).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut viewer_cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    viewer_cmd
+        .current_dir(root)
+        .env_clear()
+        .env("TZ", "UTC")
+        .env("BACKUP_PATH", root)
+        .env("DATABASE_URL", &db_url)
+        .env("VIEWER_HOST", "127.0.0.1")
+        .env("VIEWER_PORT", port.to_string())
+        .arg("viewer")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    keep_win(&mut viewer_cmd);
+    let mut child = viewer_cmd.spawn().unwrap();
+
+    let mut stderr_buf = String::new();
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = std::io::BufReader::new(stderr);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match std::io::BufRead::read_line(&mut reader, &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                stderr_buf.push_str(&line);
+                if line.contains("Viewer listening on") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        stderr_buf
+            .matches("Viewer authentication is not configured")
+            .count(),
+        1,
+        "expected viewer startup to log unconfigured auth once, got:
+{stderr_buf}"
+    );
+    assert!(
+        stderr_buf.contains("ERROR - Viewer authentication is not configured"),
+        "expected ERROR line at viewer startup, got:
+{stderr_buf}"
+    );
+}
+
+#[test]
 fn missing_env_file_reports_file_does_not_exist() {
     let dir = tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
