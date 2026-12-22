@@ -302,6 +302,59 @@ async fn stored_bot_facts_and_exclusions_apply_only_to_automatic_selection() {
     assert_eq!(*scan.source.resolved.lock().unwrap(), [18, 19, 20, 21]);
 }
 
+#[path = "../../../../ci/capture_exclusions.rs"]
+mod capture_exclusions;
+
+async fn gap_exclusions(db: Database) {
+    db.migrate().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(db.clone(), dir.path().to_owned(), OWNER, 1, "fixture")
+        .await
+        .unwrap();
+    capture_exclusions::seed(&db).await;
+    for (cfg, chat, expected, label) in capture_exclusions::cases() {
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: cfg.for_account(1).unwrap(),
+            owner: OWNER,
+            source: Fake::default(),
+        };
+        assert_eq!(
+            scan.chats(None).await.unwrap().contains(&chat),
+            expected,
+            "gap-fill: {label}"
+        );
+        assert_eq!(scan.chats(Some(chat)).await.unwrap(), [chat]);
+    }
+}
+
+#[tokio::test]
+async fn gap_exclusions_sqlite() {
+    gap_exclusions(Database::connect("sqlite::memory:").await.unwrap()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the isolated integration cluster"]
+async fn gap_exclusions_postgres() {
+    let socket = std::env::var("TA_LISTENER_TEST_SOCKET").unwrap();
+    let url = format!("postgresql://fixture@localhost/gap_exclusions?host={socket}");
+    gap_exclusions(Database::connect(&url).await.unwrap()).await;
+}
+
+#[tokio::test]
+async fn gap_exclusions_skip_automatic_recovery_but_allow_an_explicit_request() {
+    let mut f = Fixture::new(&[1, 5]).await;
+    f.config =
+        Config::from_map([("GAP_THRESHOLD", "1"), ("PRIVATE_EXCLUDE_CHAT_IDS", "-17")]).unwrap();
+    let scan = f.scan([(1, 5, page(&[2, 3, 4], None))]);
+    assert_eq!(scan.run(None).await.unwrap().chats_scanned, 0);
+    assert!(scan.source.resolved.lock().unwrap().is_empty());
+    assert_eq!(f.ids(1).await, [1, 5]);
+    assert_eq!(scan.run(Some(CHAT)).await.unwrap().total_recovered, 3);
+    assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5]);
+}
+
 #[tokio::test]
 async fn skips_excluded_topics_and_bad_rows_but_flushes_good_tail() {
     let f = Fixture::new(&[1, 7]).await;
