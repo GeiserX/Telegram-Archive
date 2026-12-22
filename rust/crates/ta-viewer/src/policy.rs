@@ -267,4 +267,49 @@ mod tests {
             lines[1]
         );
     }
+
+    #[tokio::test]
+    async fn search_db_failure_logs_error_level_and_redacted_database_cause() {
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let ta_db::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("DROP TABLE forum_topics")
+            .execute(pool)
+            .await
+            .unwrap();
+        let search = ta_viewer_search::router(db.clone());
+        let app = router(
+            ViewerConfig::new(WEB),
+            ta_viewer_access::router_from_vars(db, search, |k| {
+                if k == "ALLOW_ANONYMOUS_VIEWER" {
+                    "true".to_owned()
+                } else {
+                    String::new()
+                }
+            }),
+        );
+        let lines = ta_db::viewer_log::capture(|| async {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/search/messages?q=hello")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 500);
+        })
+        .await;
+        assert_eq!(lines.len(), 1, "expected 1 log line, got: {lines:?}");
+        assert!(
+            lines[0].starts_with("ERROR - Viewer HTTP 500")
+                && lines[0].contains("on /api/search/messages: DatabaseError (code 1)"),
+            "expected ERROR with DatabaseError (code 1) on /api/search/messages, got: {:?}",
+            lines[0]
+        );
+    }
 }
