@@ -1751,3 +1751,77 @@ fn round2_sensitive_commands_report_only_the_error_type() {
         }
     }
 }
+
+async fn retained_chat_data() -> Fixture {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    let mut conn = db.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,'2018-02-01 10:29:05','retained',0,0);
+         INSERT INTO media(id,chat_id,type,downloaded,download_attempts)
+         VALUES ('attachment',8,'document',0,0);",
+    ).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    db.close().await;
+    f
+}
+
+#[tokio::test]
+async fn round2_export_accepts_retained_data() {
+    let f = retained_chat_data().await;
+    for id in ["7", "8"] {
+        let name = format!("{id}.json");
+        invoke(f.native().args(["--data-dir", ".", "export", "-c", id, "-o", &name]), 0);
+        let backup: Value = serde_json::from_slice(&fs::read(f.0.path().join(name)).unwrap()).unwrap();
+        assert_eq!(backup["messages"].as_array().unwrap().len(), usize::from(id == "7"));
+    }
+}
+
+#[cfg(unix)]
+async fn check_retained_data(command: &str, expected: &str) {
+    let f = retained_chat_data().await;
+    let _held = hold_default_store(f.0.path());
+    for id in ["7", "8"] {
+        let (out, err) = invoke(
+            f.native()
+                .env("TELEGRAM_API_ID", "1")
+                .env("TELEGRAM_API_HASH", "x".repeat(32))
+                .env("TELEGRAM_PHONE", "+10000000000")
+                .args(["--data-dir", ".", command, "-c", id]), 1);
+        if command == "backfill-topics" {
+            assert_eq!(out, "Chat not found.\n");
+            assert!(!err.contains("Chat not found."));
+        } else {
+            assert!(out.is_empty());
+            assert!(err.lines().any(|line| line.ends_with(expected)), "{command} -c {id} expected {expected}");
+            assert!(!err.contains("Gap-fill failed: Gap-fill failed"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round2_fill_gaps_accepts_retained_data() {
+    check_retained_data("fill-gaps", "Gap-fill failed for all configured accounts.").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round2_reclassification_accepts_retained_data() {
+    check_retained_data("reclassify-round-videos", "could not resume an authorized Telegram account.").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round2_backfills_still_require_metadata() {
+    check_retained_data("backfill-details", "Chat not found.").await;
+    check_retained_data("backfill-topics", "Chat not found.").await;
+}
+
+#[test]
+fn round2_document_zero_filter() {
+    assert!(include_str!("../../../../docs/reference/cli.md").contains("rejects `export -c 0`"));
+}
