@@ -1772,6 +1772,56 @@ async fn explicit_import_names_the_dangling_live_link() {
 }
 
 #[tokio::test]
+#[ignore = "requires the PostgreSQL cluster from ci/integration.sh"]
+async fn postgres_migrate_reports_index_owned_by_another_table() {
+    let socket = std::env::var("TA_CLI_IDENTITY_TEST_SOCKET").unwrap();
+    let url = format!("postgresql://fixture@localhost/index_conflict?host={socket}");
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Postgres(pool) = &db else {
+        panic!()
+    };
+    sqlx::raw_sql(
+        "DROP INDEX ix_media_transcripts_event_at;
+         CREATE TABLE unrelated (id bigint);
+         CREATE INDEX ix_media_transcripts_event_at ON unrelated(id);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let f = Fixture::new();
+    for _ in 0..2 {
+        let (_, err) = invoke(
+            f.base_command()
+                .env("DATABASE_URL", &url)
+                .env("BACKUP_PATH", f.0.path())
+                .arg("migrate"),
+            0,
+        );
+        assert!(
+            !err.contains("Built index ix_media_transcripts_event_at"),
+            "reported a PostgreSQL build on the wrong table: {err}"
+        );
+        assert!(
+            err.contains("ix_media_transcripts_event_at")
+                && err.contains("unrelated")
+                && err.contains("rename or drop"),
+            "{err}"
+        );
+        assert!(
+            !db.capabilities()
+                .await
+                .unwrap()
+                .has_index("ix_media_transcripts_event_at")
+        );
+        let owner: String = sqlx::query_scalar(
+            "SELECT indrelid::regclass::text FROM pg_index WHERE indexrelid='ix_media_transcripts_event_at'::regclass",
+        ).fetch_one(pool).await.unwrap();
+        assert_eq!(owner, "unrelated");
+    }
+}
+
+#[tokio::test]
 async fn migrate_reports_an_index_name_owned_by_another_table() {
     let f = Fixture::new();
     f.migrate();
