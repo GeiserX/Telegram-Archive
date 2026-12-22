@@ -13,6 +13,7 @@ import io
 import json
 import os
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -483,6 +484,26 @@ async def test_one_event_gives_each_subscriber_its_own_text(push):
         "both": "Onefirst Onelast: hello",
         "elsewhere": "Onefirst Onelast: hello",
     }
+
+
+async def test_reading_the_subscriptions_holds_one_connection_at_a_time(archive, push):
+    """A second connection taken while holding the first could drain the pool in a burst of messages."""
+    factory, open_now, most = archive.db_manager.async_session_factory, 0, 0
+
+    @asynccontextmanager
+    async def counted():
+        nonlocal open_now, most
+        open_now += 1
+        most = max(most, open_now)
+        try:
+            async with factory() as session:
+                yield session
+        finally:
+            open_now -= 1
+
+    with patch.object(archive.db_manager, "async_session_factory", counted):
+        subscriptions = await web_main.push_manager.get_subscriptions(GROUP[2], account_id=2, chat_ref=ref(2))
+    assert (len(subscriptions), most) == (4, 1)
 
 
 async def test_a_name_in_the_event_goes_to_everyone(push):
