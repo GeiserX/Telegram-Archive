@@ -202,13 +202,21 @@ impl Source for Fake {
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
         if let Some(target) = self.sweep_target {
             if p.id == PeerId::chat(8).unwrap() && self.flood {
-                return Err(RpcError::Flood { seconds: 4000, premium: true });
+                return Err(RpcError::Flood {
+                    seconds: 4000,
+                    premium: true,
+                });
             }
             let mut row = raw(1);
             row.peer_id = p.id.into();
             return Ok(HistoryPage {
-                received: chrono::DateTime::from_timestamp(1735689600, 0).unwrap().naive_utc(),
-                messages: (p.id == target && after == 0).then(|| row.into()).into_iter().collect(),
+                received: chrono::DateTime::from_timestamp(1735689600, 0)
+                    .unwrap()
+                    .naive_utc(),
+                messages: (p.id == target && after == 0)
+                    .then(|| row.into())
+                    .into_iter()
+                    .collect(),
                 names: Names::new(),
                 profiles: Default::default(),
                 next: None,
@@ -471,7 +479,14 @@ pub(super) async fn run_filter_sweep(
         flood,
         ..Default::default()
     };
-    let mut client = TelegramClient::new(source, store, scope, OWNER, catalog, NonZeroUsize::new(2).unwrap());
+    let mut client = TelegramClient::new(
+        source,
+        store,
+        scope,
+        OWNER,
+        catalog,
+        NonZeroUsize::new(2).unwrap(),
+    );
     let result = client.run(archive).await;
     if flood {
         assert!(matches!(result, Err(CaptureError::Flood { seconds: 4000 })));

@@ -175,7 +175,7 @@ To find an id, run one backup first. Then use any of these:
 - The viewer's chat list shows `ID:` on each chat.
 - The chat info panel in the viewer shows the id as **Telegram ID**.
 
-At the start of each backup, the backup rewrites a positive id in your lists to its `-100` form when the archive already holds that chat. The log reports only counts: how many ids it rewrote and how many configured ids are not in the archive yet. It never prints the ids.
+At the start of a backup, a positive id in a filter list is corrected to its `-100` form if that is the only matching chat in the archive and the list does not already contain that form. If you configured both ids, the backup keeps both.
 
 !!! danger "A typo in an id list stops startup"
     Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup with Python's generic `invalid literal for int()` error. The error does not say which variable is wrong, so check every id list when you see it.
