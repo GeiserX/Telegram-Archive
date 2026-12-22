@@ -93,6 +93,8 @@ When `EVENT_WEBHOOK_CHAT_IDS` is set, the line ends with `, restricted to N chat
 | `media_type` | Media type of the message | Media type of the edited message | Archived media type |
 | `is_outgoing` | `1` when the account that runs the archive sent the message, else `0` | Same | Same |
 
+For an edit or a deletion of a message that came from a single-chat import, `is_outgoing` can be `0` for your own message. A JSON export stores the sender's id, so the next backup corrects it. An HTML export has no sender id, so that correction does not reach its messages.
+
 `chat_title` always comes from the archived chat. For a private chat it is `First Last (@username)` when a name is stored, the bare username when only the username is stored, and blank when the archive holds neither. A chat the archive does not hold also renders blank.
 
 ## Template syntax

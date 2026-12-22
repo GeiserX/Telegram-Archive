@@ -6,6 +6,22 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.16.1] - RELEASE-DATE
+
+### Security
+
+- **Sender details follow the account.** In an archive with several accounts, a login limited to some accounts or chats, and a share link, now see a sender's name, username, "deleted account" date and photo only as the message's own account stored them. The name stored with the message comes first, then the private chat that account has with the sender. A sender it stored nothing about shows as `User <id>` in the viewer and "Unknown" in an export, with initials in place of a photo. This covers the chat, the search inside a chat, the jump to a date, the pinned list, reply quotes, the media gallery, the chat list, both exports, push notifications and every photo link.
+- **Names written by a backup follow the account too.** "Forwarded from X" and "X was added to the group" use a name the backing-up account knows, with no extra request to Telegram. If it knows none, the forward has no name and the line says "Someone". Lines stored earlier keep their text, because the archive did not record where their names came from.
+- A photo that can differ between logins is now confirmed only by its ETag, never by its date.
+- Logins without a limit, and archives with one account, see exactly what they saw before.
+- **The logs no longer show parts of the database password.** When the password in `DATABASE_URL` holds a character that must be percent-encoded, such as `/`, `?`, `#` or `@`, a part of it can be read as the host, the port or the database name. The container start, the viewer's live updates, the database health check, `migrate`, `scripts/migrate-sqlite-to-postgres.py` and `scripts/migrate_media_paths.py` could then print that part in an error. They now print the kind of error and what to do: percent-encode the password, or use the `POSTGRES_*` settings. When the address is clear, the reason still shows, for example a wrong password or a refused connection.
+- An `EVENT_WEBHOOK_URL` that cannot be read now switches the webhook off with a warning. Before, the start stopped with an error that could quote the user name and password in it.
+- No migration, no new setting and no new dependency. Some older messages can lose a name for limited logins, because versions before 7.28 stored no name with the message.
+
+### Changed
+
+- **The start line can leave out the server.** With an unencoded `@` in the password of `DATABASE_URL`, the container still connects as before. Its log now says "Connecting to PostgreSQL at the server in DATABASE_URL..." and does not name the host and port. Percent-encode the `@` as `%40` to see them again.
+
 ## [9.16.0] - 2026-12-22
 
 An automation can start when a message arrives: the event webhook can now fire for new messages. No database migration is needed.
