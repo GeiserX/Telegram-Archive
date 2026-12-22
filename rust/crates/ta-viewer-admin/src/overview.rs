@@ -91,41 +91,15 @@ struct Log {
 }
 
 pub async fn audit(admin: Admin, Query(params): Query<Params>) -> Result {
-    let limit = integer(
-        params.get("limit").map_or("100", String::as_str),
-        "query",
-        "limit",
-    )?;
-    let offset = integer(
-        params.get("offset").map_or("0", String::as_str),
-        "query",
-        "offset",
-    )?;
-    for (key, value, lower, upper) in [("limit", limit, 1, Some(500)), ("offset", offset, 0, None)]
-    {
-        let (kind, desc, constraint) = if value < lower {
-            (
-                "greater_than_equal",
-                format!("greater than or equal to {lower}"),
-                json!({"ge":lower}),
-            )
-        } else if let Some(max) = upper
-            && value > max
-        {
-            (
-                "less_than_equal",
-                format!("less than or equal to {max}"),
-                json!({"le":max}),
-            )
-        } else {
-            continue;
-        };
+    let mut errors = Vec::new();
+    let limit = ta_scope::query::number(&params, "limit", Some(1), Some(500), &mut errors)
+        .unwrap_or(100);
+    let offset = ta_scope::query::number(&params, "offset", Some(0), None, &mut errors)
+        .unwrap_or(0);
+    if !errors.is_empty() {
         return Err(crate::Error::new(
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            json!([{
-                "loc":["query",key],"type":kind,"msg":format!("Input should be {desc}"),
-                "input":params.get(key),"ctx":constraint
-            }]),
+            serde_json::Value::Array(errors),
         ));
     }
     let username = params.get("username").filter(|s| !s.is_empty());
