@@ -1770,3 +1770,25 @@ async fn explicit_import_names_the_dangling_live_link() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn migrate_reports_an_index_name_owned_by_another_table() {
+    let f = Fixture::new();
+    f.migrate();
+    let pool = f.db().await;
+    sqlx::raw_sql("DROP INDEX ix_message_versions_event_at;
+        CREATE TABLE unrelated (id INTEGER);
+        CREATE INDEX ix_message_versions_event_at ON unrelated(id);
+        DROP INDEX ix_reaction_history_event_at;")
+        .execute(&pool).await.unwrap();
+    pool.close().await;
+    let (_,err)=invoke(f.command().arg("migrate"),0);
+    assert!(!err.contains("Built index ix_message_versions_event_at"), "reported a build on the wrong table: {err}");
+    assert!(err.contains("ix_message_versions_event_at") && err.contains("unrelated") && err.contains("rename or drop"),"{err}");
+    assert!(err.contains("Built index ix_reaction_history_event_at"),"{err}");
+    let (_,notice)=invoke(f.command().args(["migrate","--status"]),0);
+    assert!(notice.contains("1 index pending: ix_message_versions_event_at"),"{notice}");
+    let pool=f.db().await;
+    let owner:String=sqlx::query_scalar("SELECT tbl_name FROM sqlite_schema WHERE name='ix_message_versions_event_at'").fetch_one(&pool).await.unwrap();
+    assert_eq!(owner,"unrelated");
+}
