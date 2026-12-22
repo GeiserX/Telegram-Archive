@@ -2,6 +2,7 @@
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;
+mod counters;
 mod identity;
 mod legacy;
 mod migrate;

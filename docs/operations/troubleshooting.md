@@ -206,7 +206,7 @@ This prints cached figures. They are all zero until the first backup has complet
 | `missing from the archive disk` in an open tab after `reclassify-round-videos` | The tab holds old media addresses. See [Import and maintenance tasks](maintenance.md#reclassify-round-videos). | Reload the page. |
 | An excluded chat still shows in the viewer | Excluded chats keep their archived data by default. See [Choosing chats](../configuration/choosing-chats.md#changing-filters-later). | Set `EXCLUDE_DELETE_EXISTING=true` to delete it on the next run. This cannot be undone. |
 | Telegram logged the account out after a one-off command | A second process used the same session file while `schedule` ran. See [Log in to Telegram](../getting-started/telegram-login.md#one-client-per-session). | Log in again. From then on, stop the backup service before running commands that connect to Telegram. |
-| `duplicate key value violates unique constraint "reactions_pkey"` on PostgreSQL | The reactions id sequence is out of step with the table, often after a restore. See [Duplicate key errors on reactions](../configuration/database.md#duplicate-key-errors-on-reactions). | The backup resets the sequence and retries on its own. If the error persists, run the statement on that page. |
+| `duplicate key value violates unique constraint "reactions_pkey"`, or the same with another table, on PostgreSQL | The id sequence of that table is behind its rows, often after a move from SQLite. See [Duplicate key errors on PostgreSQL](../configuration/database.md#duplicate-key-errors-on-reactions). | Restart the backup. It moves the sequences at start. If the error persists, check the log for a warning about id counters. |
 
 ## Secrets in diagnostics
 

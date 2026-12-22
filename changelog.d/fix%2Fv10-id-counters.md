@@ -1,0 +1,2 @@
+- On PostgreSQL, the backup now moves an id sequence that is behind its table each time it migrates the database. After the documented move from SQLite, new reactions, edits, accounts, viewer accounts, share links, audit entries and push subscriptions no longer fail with a duplicate key error.
+- The documented command that moves a SQLite archive to PostgreSQL now mounts the whole folder. With only the database file mounted, it failed with "attempt to write a readonly database".
