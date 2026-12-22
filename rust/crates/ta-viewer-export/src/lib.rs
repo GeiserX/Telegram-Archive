@@ -42,36 +42,54 @@ fn routes(db: Database, settings: media::Settings) -> Router {
         .with_state((db, Arc::new(settings)))
 }
 
-struct Error(StatusCode, String);
+struct Error {
+    status: StatusCode,
+    detail: String,
+    cause: Option<String>,
+}
 
 impl Error {
+    fn new(status: StatusCode, detail: String) -> Self {
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
+    }
     fn missing() -> Self {
-        Self(StatusCode::NOT_FOUND, "Chat not found".into())
+        Self::new(StatusCode::NOT_FOUND, "Chat not found".into())
     }
     fn argument(error: io::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, error.to_string())
+        Self::new(StatusCode::BAD_REQUEST, error.to_string())
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        use sqlx::Error::*;
-        match error {
-            Io(_) | PoolTimedOut | PoolClosed | WorkerCrashed => Self(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Database temporarily unavailable".into(),
-            ),
-            _ => Self(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal server error".into(),
-            ),
+        let cause = Some(ta_db::describe_sqlx_error(&error));
+        if ta_db::is_unavailable_sqlx_error(&error) {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: "Database temporarily unavailable".into(),
+                cause,
+            }
+        } else {
+            Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: "Internal server error".into(),
+                cause,
+            }
         }
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail": self.1}))).into_response()
+        let mut resp = (self.status, Json(json!({"detail": self.detail}))).into_response();
+        if let Some(cause) = self.cause {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 
@@ -82,7 +100,7 @@ async fn export(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let Extension(user) =
-        principal.ok_or_else(|| Error(StatusCode::UNAUTHORIZED, "Unauthorized".into()))?;
+        principal.ok_or_else(|| Error::new(StatusCode::UNAUTHORIZED, "Unauthorized".into()))?;
     let Path(reference) = path.map_err(|_| Error::missing())?;
     let mut snapshot = Snapshot::begin(&db).await?;
     let chat = snapshot
@@ -90,7 +108,7 @@ async fn export(
         .await?
         .ok_or_else(Error::missing)?;
     if user.no_download {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::FORBIDDEN,
             "Downloads disabled for this account".into(),
         ));

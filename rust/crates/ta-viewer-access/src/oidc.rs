@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const CALLBACK: &str = "/api/oidc/callback";
 const TTL: u64 = 600;
-const DISABLED: Failure = Failure(404, "Single sign-on is not configured");
+const DISABLED: Failure = Failure::fixed(404, "Single sign-on is not configured");
 
 pub(super) struct Oidc {
     issuer: String,
@@ -239,7 +239,7 @@ pub(super) async fn callback(
     };
     let user = match auth.issue(&key, login).await {
         Ok(user) => user,
-        Err(Failure(403, "Account disabled")) => {
+        Err(Failure(403, "Account disabled", _)) => {
             crate::log::warn("OIDC login refused for a configured identity");
             return refuse("disabled", &identity).await;
         }

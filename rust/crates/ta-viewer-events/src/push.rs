@@ -4,6 +4,7 @@ use crate::{
     vapid,
 };
 use axum::{
+    response::IntoResponse,
     Extension, Json,
     body::Bytes,
     extract::State,
@@ -27,23 +28,28 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
-type Error = (StatusCode, Json<Value>);
+type Error = axum::response::Response;
 type Reply = Result<Json<Value>, Error>;
 
 fn bad(detail: &str) -> Error {
-    (StatusCode::BAD_REQUEST, Json(json!({"detail":detail})))
+    (StatusCode::BAD_REQUEST, Json(json!({"detail":detail}))).into_response()
 }
-fn unavailable(_: sqlx::Error) -> Error {
-    (
+fn unavailable(err: sqlx::Error) -> Error {
+    let mut resp = (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"detail":"Database temporarily unavailable"})),
     )
+        .into_response();
+    resp.extensions_mut()
+        .insert(ta_db::ErrorCause(ta_db::describe_sqlx_error(&err)));
+    resp
 }
 fn unauthorized() -> Error {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({"detail":"Unauthorized"})),
     )
+        .into_response()
 }
 fn field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data[key].as_str().filter(|s| !s.is_empty())
@@ -205,11 +211,15 @@ pub async fn subscribe(
          username=excluded.username, allowed_chat_ids=excluded.allowed_chat_ids, allowed_accounts=excluded.allowed_accounts,
          allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent,
          last_used_at=CURRENT_TIMESTAMP RETURNING id";
-    let failed = |_: sqlx::Error| {
-        (
+    let failed = |err: sqlx::Error| {
+        let mut resp = (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail":"Failed to store subscription"})),
         )
+            .into_response();
+        resp.extensions_mut()
+            .insert(ta_db::ErrorCause(ta_db::describe_sqlx_error(&err)));
+        resp
     };
     macro_rules! register {
         ($tx:expr, $refresh:ident) => {{
@@ -284,8 +294,9 @@ pub async fn subscribe(
 /// so no viewer account session can carry that name then. A refusal says
 /// what to change.
 fn registrable(owner: PushOwner, user: &Principal, source: Option<i32>) -> Result<(), Error> {
-    let refused =
-        |status: StatusCode, detail: &str| Err((status, Json(json!({ "detail": detail }))));
+    let refused = |status: StatusCode, detail: &str| {
+        Err((status, Json(json!({ "detail": detail }))).into_response())
+    };
     let token = user.role == "token";
     match owner {
         PushOwner::Owner(Claimant::Share(id)) if token && source == Some(id) => Ok(()),

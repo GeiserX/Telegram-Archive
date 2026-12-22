@@ -244,7 +244,7 @@ pub(super) async fn emoji_info(
     Query(args): Query<Args>,
 ) -> Result<Json<Value>> {
     let raw = args.get("ids").ok_or_else(|| {
-        Error(
+        Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!([{
                 "type":"missing","loc":["query","ids"],"msg":"Field required","input":null
@@ -259,7 +259,7 @@ pub(super) async fn emoji_info(
         .collect::<Option<Vec<_>>>()
         .filter(|v| v.len() <= 100)
         .ok_or_else(|| {
-            Error(
+            Error::new(
                 StatusCode::BAD_REQUEST,
                 json!("ids must be 1 to 100 document ids"),
             )

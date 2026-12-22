@@ -169,19 +169,19 @@ impl Error {
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        use sqlx::Error::*;
         let cause = Some(ta_db::describe_sqlx_error(&error));
-        match error {
-            PoolClosed | PoolTimedOut | Io(_) | Tls(_) | WorkerCrashed => Self {
+        if ta_db::is_unavailable_sqlx_error(&error) {
+            Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 detail: "Database temporarily unavailable",
                 cause,
-            },
-            _ => Self {
+            }
+        } else {
+            Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 detail: "Internal server error",
                 cause,
-            },
+            }
         }
     }
 }

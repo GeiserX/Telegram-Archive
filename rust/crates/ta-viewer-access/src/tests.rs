@@ -811,7 +811,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     };
     assert_eq!((kept.username.as_str(), kept.role), ("operator", "master"));
     let expired = auth.offline_master("kept", 1001.0 + lifetime);
-    assert!(expired.err() == Some(Failure(401, "Session expired")));
+    assert!(expired.err() == Some(Failure::fixed(401, "Session expired")));
     assert!(auth.temporary.lock().unwrap().is_empty());
     assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
 }

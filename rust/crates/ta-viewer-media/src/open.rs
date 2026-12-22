@@ -69,11 +69,11 @@ enum Refused {
 impl Refused {
     fn response(&self) -> Error {
         match self {
-            Refused::Name => Error(
+            Refused::Name => Error::new(
                 StatusCode::BAD_REQUEST,
                 json!("File name cannot be passed to the command"),
             ),
-            refused => Error(StatusCode::INTERNAL_SERVER_ERROR, json!(refused.reason())),
+            refused => Error::new(StatusCode::INTERNAL_SERVER_ERROR, json!(refused.reason())),
         }
     }
     fn reason(&self) -> String {
@@ -363,7 +363,7 @@ fn command(
 }
 
 fn failed() -> Error {
-    Error(
+    Error::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!("Command failed to start"),
     )
@@ -406,7 +406,7 @@ async fn launch(
     .await
     .ok_or_else(no_file)?;
     if !folder && matches!(files::inline(&path), None | Some("application/x-tgsticker")) {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             json!("File type cannot be opened"),
         ));
@@ -419,7 +419,7 @@ async fn launch(
     let mut child = command.spawn().map_err(|_| failed())?;
     match timeout(Duration::from_millis(500), child.wait()).await {
         Ok(Ok(status)) if !status.success() => {
-            return Err(Error(
+            return Err(Error::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!(format!(
                     "Command exited with status {}",

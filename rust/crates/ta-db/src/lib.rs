@@ -262,3 +262,27 @@ pub fn describe_sqlx_error(err: &sqlx::Error) -> String {
         _ => "SqlxError".to_owned(),
     }
 }
+
+/// Whether a SQLx error represents a transient database availability or
+/// connection failure that should answer HTTP 503 ("Database temporarily
+/// unavailable"). Covers transport/pool failures, PostgreSQL connection and
+/// shutdown SQLSTATEs (`08*`, `53300`, `57P01`, `57P02`, `57P03`), and SQLite
+/// busy/locked/cantopen codes (`5`, `6`, `14`, including extended codes).
+pub fn is_unavailable_sqlx_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Database(db) => db.code().is_some_and(|code| {
+            let code = code.as_ref();
+            code.starts_with("08")
+                || matches!(code, "53300" | "57P01" | "57P02" | "57P03")
+                || code
+                    .parse::<u32>()
+                    .is_ok_and(|n| matches!(n & 0xff, 5 | 6 | 14))
+        }),
+        _ => false,
+    }
+}

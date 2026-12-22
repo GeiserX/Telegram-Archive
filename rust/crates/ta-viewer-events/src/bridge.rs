@@ -98,16 +98,22 @@ async fn internal(
         ));
         return forbidden("INTERNAL_PUSH_SECRET required");
     }
-    if let Ok(payload @ Value::Object(_)) = serde_json::from_slice(&body)
-        && deliver(&bridge.app, payload).await.is_ok()
-    {
-        return Json(json!({"status":"ok"})).into_response();
-    }
-    (
+    let cause = match serde_json::from_slice::<Value>(&body) {
+        Ok(payload @ Value::Object(_)) => match deliver(&bridge.app, payload).await {
+            Ok(()) => return Json(json!({"status":"ok"})).into_response(),
+            Err(err) => Some(ta_db::describe_sqlx_error(&err)),
+        },
+        _ => None,
+    };
+    let mut resp = (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"status":"error","detail":"Internal push processing failed"})),
     )
-        .into_response()
+        .into_response();
+    if let Some(cause) = cause {
+        resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+    }
+    resp
 }
 
 pub(super) async fn deliver(app: &App, payload: Value) -> sqlx::Result<()> {

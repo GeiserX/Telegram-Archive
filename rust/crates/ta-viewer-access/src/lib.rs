@@ -92,31 +92,42 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Failure(u16, &'static str);
+#[derive(Clone, PartialEq, Eq)]
+struct Failure(u16, &'static str, Option<String>);
 impl Failure {
-    const DENIED: Self = Self(401, "Unauthorized");
-    const INVALID: Self = Self(401, "Invalid credentials");
-    const TOKEN: Self = Self(401, "Invalid or expired token");
-    const DB: Self = Self(503, "Database temporarily unavailable");
-    const SETUP: Self = Self(503, "Viewer authentication is not configured");
-    const BAD: Self = Self(400, "Invalid request");
-    const INTERNAL: Self = Self(500, "Internal server error");
-    const NO_SHARE: Self = Self(403, "Share links need password authentication");
+    const DENIED: Self = Self(401, "Unauthorized", None);
+    const INVALID: Self = Self(401, "Invalid credentials", None);
+    const TOKEN: Self = Self(401, "Invalid or expired token", None);
+    const DB: Self = Self(503, "Database temporarily unavailable", None);
+    const SETUP: Self = Self(503, "Viewer authentication is not configured", None);
+    const BAD: Self = Self(400, "Invalid request", None);
+    const INTERNAL: Self = Self(500, "Internal server error", None);
+    const NO_SHARE: Self = Self(403, "Share links need password authentication", None);
+    const fn fixed(status: u16, detail: &'static str) -> Self {
+        Self(status, detail, None)
+    }
 }
 
 impl From<sqlx::Error> for Failure {
-    fn from(_: sqlx::Error) -> Self {
-        Self::DB
+    fn from(err: sqlx::Error) -> Self {
+        Self(
+            503,
+            "Database temporarily unavailable",
+            Some(ta_db::describe_sqlx_error(&err)),
+        )
     }
 }
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (
+        let mut resp = (
             StatusCode::from_u16(self.0).unwrap(),
             Json(json!({"detail":self.1})),
         )
-            .into_response()
+            .into_response();
+        if let Some(cause) = self.2 {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 
@@ -198,7 +209,7 @@ impl Auth {
             }
             Some(_) => {
                 temporary.remove(key);
-                Err(Failure(401, "Session expired"))
+                Err(Failure::fixed(401, "Session expired"))
             }
             None => Err(Failure::DENIED),
         }
@@ -239,7 +250,7 @@ impl Auth {
             let at = now();
             if !temporary_live(created, self.cfg.lifetime, at) {
                 self.temporary.lock().unwrap().remove(key);
-                return Err(Failure(401, "Session expired"));
+                return Err(Failure::fixed(401, "Session expired"));
             }
             if at - created < 60.0 {
                 return Ok(Identity::new(&self.cfg.master, "master"));
@@ -420,7 +431,7 @@ impl Auth {
             Some(entry) if entry.revoked => Err(Failure::DENIED),
             Some(entry) if !temporary_live(entry.created_at, self.cfg.lifetime, at) => {
                 sessions.remove(key);
-                Err(Failure(401, "Session expired"))
+                Err(Failure::fixed(401, "Session expired"))
             }
             Some(entry) if (0.0..=STALE_SECS).contains(&(at - entry.verified_at)) => {
                 Ok(entry.user.clone())
@@ -541,7 +552,7 @@ async fn enforce(
     if request.uri().path().starts_with("/api/admin/")
         && (user.role != "master" || meta.viewer_only)
     {
-        return Err(Failure(403, "Admin access required"));
+        return Err(Failure::fixed(403, "Admin access required"));
     }
     // A cold cache must not turn a database outage into a 503 for sessions
     // that still resolve, such as a temporary master.

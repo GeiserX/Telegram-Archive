@@ -120,7 +120,7 @@ pub async fn audit(admin: Admin, Query(params): Query<Params>) -> Result {
         } else {
             continue;
         };
-        return Err(crate::Error(
+        return Err(crate::Error::new(
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             json!([{
                 "loc":["query",key],"type":kind,"msg":format!("Input should be {desc}"),

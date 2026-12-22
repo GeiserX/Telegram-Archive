@@ -93,7 +93,7 @@ async fn require_master(req: Request, next: Next) -> Result<Response> {
     let user = req
         .extensions()
         .get::<Principal>()
-        .ok_or_else(|| Error(StatusCode::UNAUTHORIZED, json!("Unauthorized")))?;
+        .ok_or_else(|| Error::new(StatusCode::UNAUTHORIZED, json!("Unauthorized")))?;
     if user.role != "master"
         || req
             .headers()
@@ -107,7 +107,7 @@ async fn require_master(req: Request, next: Next) -> Result<Response> {
 }
 
 fn forbidden() -> Error {
-    Error(StatusCode::FORBIDDEN, json!("Admin access required"))
+    Error::new(StatusCode::FORBIDDEN, json!("Admin access required"))
 }
 
 // Only the picker can be filtered by account and ref. A principal with a
@@ -150,39 +150,64 @@ impl Admin {
 type Result<T = Json<Value>> = std::result::Result<T, Error>;
 type Params = HashMap<String, String>;
 
-struct Error(StatusCode, Value);
+struct Error {
+    status: StatusCode,
+    detail: Value,
+    cause: Option<String>,
+}
+
+impl Error {
+    fn new(status: StatusCode, detail: Value) -> Self {
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
+    }
+}
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail": self.1}))).into_response()
+        let mut resp = (self.status, Json(json!({"detail": self.detail}))).into_response();
+        if let Some(cause) = self.cause {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
-        match err {
-            sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => Error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!("Database temporarily unavailable"),
-            ),
-            _ => internal(),
+        let cause = Some(ta_db::describe_sqlx_error(&err));
+        if ta_db::is_unavailable_sqlx_error(&err) {
+            Error {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: json!("Database temporarily unavailable"),
+                cause,
+            }
+        } else {
+            Error {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: json!("Internal server error"),
+                cause,
+            }
         }
     }
 }
 
 fn internal() -> Error {
-    Error(
+    Error::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!("Internal server error"),
     )
 }
 
 fn bad(detail: &str) -> Error {
-    Error(StatusCode::BAD_REQUEST, json!(detail))
+    Error::new(StatusCode::BAD_REQUEST, json!(detail))
 }
 
 fn invalid(location: &str, name: &str, kind: &str, msg: &str) -> Error {
-    Error(
+    Error::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         json!([{"loc":[location, name], "type":kind, "msg":msg}]),
     )
@@ -190,7 +215,7 @@ fn invalid(location: &str, name: &str, kind: &str, msg: &str) -> Error {
 
 fn integer(raw: &str, location: &str, name: &str) -> Result<i64> {
     raw.trim().parse().map_err(|_| {
-        Error(
+        Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!([{
                 "type": "int_parsing",

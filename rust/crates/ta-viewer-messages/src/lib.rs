@@ -198,18 +198,7 @@ impl Error {
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
         let cause = ta_db::describe_sqlx_error(&err);
-        let unavailable = match &err {
-            sqlx::Error::Io(_)
-            | sqlx::Error::PoolTimedOut
-            | sqlx::Error::PoolClosed
-            | sqlx::Error::Tls(_) => true,
-            sqlx::Error::Database(e) => e.code().is_some_and(|code| {
-                code.starts_with("08")
-                    || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "53300" | "14")
-            }),
-            _ => false,
-        };
-        if unavailable {
+        if ta_db::is_unavailable_sqlx_error(&err) {
             Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 detail: json!("Database temporarily unavailable"),

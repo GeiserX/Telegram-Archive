@@ -215,7 +215,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     let username = field(&data, "username")?;
     let password = field(&data, "password")?;
     if username.is_empty() || password.is_empty() {
-        return Err(Failure(400, "Username and password required"));
+        return Err(Failure::fixed(400, "Username and password required"));
     }
     auth.attempt(&meta.ip, true, false)?;
     let db = &auth.db;
@@ -279,7 +279,7 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
     let data = payload(req).await?;
     let input = field(&data, "token")?.to_owned();
     if input.is_empty() {
-        return Err(Failure(400, "Token required"));
+        return Err(Failure::fixed(400, "Token required"));
     }
     auth.attempt(&meta.ip, true, true)?;
     let db = &auth.db;
@@ -381,14 +381,14 @@ async fn keep_current(req: Request) -> Result<bool, Response> {
         return Ok(false);
     }
     let body: Value = serde_json::from_slice(&raw)
-        .map_err(|_| Failure(400, "Body must be JSON").into_response())?;
+        .map_err(|_| Failure::fixed(400, "Body must be JSON").into_response())?;
     let object = body
         .as_object()
-        .ok_or_else(|| Failure(400, "Body must be a JSON object").into_response())?;
+        .ok_or_else(|| Failure::fixed(400, "Body must be a JSON object").into_response())?;
     match object.get("keep_current") {
         None => Ok(false),
         Some(Value::Bool(v)) => Ok(*v),
-        _ => Err(Failure(400, "keep_current must be true or false").into_response()),
+        _ => Err(Failure::fixed(400, "keep_current must be true or false").into_response()),
     }
 }
 
@@ -399,7 +399,7 @@ pub(super) async fn end_all(
 ) -> Result<Response, Response> {
     let meta = RequestInfo::read(&req, &auth.cfg);
     if user.role != "master" || meta.viewer_only {
-        return Err(Failure(403, "Admin access required").into_response());
+        return Err(Failure::fixed(403, "Admin access required").into_response());
     }
     let keep = keep_current(req).await?;
     let caller = meta.key.as_deref().filter(|_| meta.proxy.is_none());
