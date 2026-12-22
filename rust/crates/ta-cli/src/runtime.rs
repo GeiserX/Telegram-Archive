@@ -474,7 +474,7 @@ async fn shutdown_all<S: Sweeps>(sweeps: &S, clients: &mut Vec<Option<S::Client>
 pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
     let cfg = ctx.config;
     let zone = zone(ctx.env)?;
-    let cron = Cron::parse(&cfg.listener.schedule, zone)
+    let cron = Cron::parse(&cfg.listener.schedule, zone.clone())
         .map_err(|e| Failure::Failed(format!("Invalid SCHEDULE: {e}")))?;
     let settings = Settings {
         cron,
@@ -513,6 +513,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
                 "warning: Cannot record the backup database identity for the viewer."
             )?;
         }
+        ta_say::say_to!(ctx.err, Info, "scheduler", "SCHEDULE uses {zone}.")?;
         for line in capture_mode_lines(
             &cfg.listener.schedule,
             cfg.listener.enable_listener,
