@@ -1033,8 +1033,10 @@ async fn a_cut_edit_goes_out_whole() {
     let cfg = settings(&server, ALL, &[]);
     let db = sqlite().await;
     let mut l = live(&db, &cfg).await;
-    let (lookup, downloads) = (l.sender_lookup().unwrap(), l.file_downloads().unwrap());
-    let people = People::default();
+    let downloads = l.file_downloads().unwrap();
+    // The names are known, so only the text is missing.
+    let named = envelope(vec![new(hello(2, USER))], vec![user(USER, "Test User")]);
+    l.apply(&mut Offline, &named).await.unwrap();
     let place = |text, part| {
         let (mut m, peer) = (rich(2, text, part, Some(60)), hello(2, USER));
         (m.peer_id, m.from_id) = (peer.peer_id, peer.from_id);
@@ -1043,11 +1045,7 @@ async fn a_cut_edit_goes_out_whole() {
     let mut files = Files::new(0);
     files.texts = vec![place("The north lot", false)];
     let cut = edit(place("The north", true), 60);
-    let feed = [
-        vec![new(hello(2, USER))],
-        vec![cut],
-        vec![new(hello(3, USER))],
-    ];
+    let feed = [vec![cut], vec![new(hello(3, USER))]];
     let (mut feed, mut client) = (Open::new(feed), Offline);
     let checks = async {
         files.starts(1).await;
@@ -1061,7 +1059,6 @@ async fn a_cut_edit_goes_out_whole() {
     let sent = tokio::select! {
         r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
         () = downloads.run(&files) => unreachable!(),
-        () = lookup.run(&people) => unreachable!(),
         sent = checks => sent,
     };
     assert_eq!(sent[2]["event"], "message_edited");
