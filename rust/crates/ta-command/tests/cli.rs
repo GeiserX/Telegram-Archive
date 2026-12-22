@@ -1349,3 +1349,52 @@ fn direct_run_prints_webhook_and_transcription_warnings_once() {
         "expected transcription warning once on direct run:\n{stderr}"
     );
 }
+
+const BAD_URLS: [(&str, &str); 4] = [
+    ("EVENT_WEBHOOK_ENABLED", "true"),
+    ("EVENT_WEBHOOK_URL", "notaurl"),
+    ("TRANSCRIPTION_ENABLED", "true"),
+    ("TRANSCRIPTION_URL", "notaurl"),
+];
+const URL_WARNINGS: [&str; 2] = [
+    "EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled",
+    "TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled",
+];
+
+/// Each warning once, and all of them before `error`.
+#[track_caller]
+fn assert_warned_once_before(stderr: &str, error: &str) {
+    let counts = URL_WARNINGS.map(|warning| stderr.matches(warning).count());
+    assert_eq!(counts, [1, 1], "{stderr}");
+    let end = stderr.find(error).unwrap_or_else(|| panic!("{stderr}"));
+    for warning in URL_WARNINGS {
+        assert!(stderr.find(warning).unwrap() < end, "{stderr}");
+    }
+}
+
+#[test]
+fn direct_run_warns_once_before_the_credential_error() {
+    let mut f = Fixture::new(&BAD_URLS);
+    // The second run is a new invocation, so it warns again, also once.
+    for _ in 0..2 {
+        let (_, stderr) = f.expect(BIN, &["backup"], 1);
+        assert_warned_once_before(&stderr, "missing required Telegram credentials");
+        assert!(f.handler.calls.is_empty());
+    }
+}
+
+#[test]
+fn direct_run_warns_once_before_a_folder_error() {
+    let mut f = Fixture::new(&[]);
+    let file = f.root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let blocked = file.join("backups");
+    f.env = Environment::from_map(
+        BAD_URLS
+            .into_iter()
+            .chain([("BACKUP_PATH", blocked.to_str().unwrap())]),
+    );
+    let (_, stderr) = f.expect(BIN, &["stats"], 1);
+    assert_warned_once_before(&stderr, "Stats failed: ");
+    assert!(f.handler.calls.is_empty());
+}
