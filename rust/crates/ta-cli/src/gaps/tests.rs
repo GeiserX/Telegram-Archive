@@ -2754,3 +2754,61 @@ mod parity_1029 {
         .await;
     }
 }
+
+#[path = "../../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// A page that gap-fill reads carries the same people as a backup page.
+async fn people_of_a_gap(db: Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_map([("GAP_THRESHOLD", "1")]).unwrap();
+    let archive = Archive::open(db.clone(), dir.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let mut wrong = Vec::new();
+    for case in &people::CASES {
+        people::seed(&db, CHAT, case.stored).await;
+        if case.stored.is_none() {
+            let chat = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+                 VALUES(1,17,'r','private',0)";
+            people::run(&db, chat.into()).await;
+        }
+        let around = "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+             VALUES(1,17,1,CURRENT_TIMESTAMP,0,0),(1,17,3,CURRENT_TIMESTAMP,0,0)";
+        people::run(&db, around.into()).await;
+        let mut bytes = vec![0; 8];
+        bytes.extend(CHAT.to_bytes());
+        let mut user = t::User::from_bytes(&bytes).unwrap();
+        [user.first_name, user.last_name, user.username, user.phone] =
+            case.sent.map(|f| f.map(str::to_owned));
+        (user.min, user.deleted) = (case.min, case.deleted);
+        let mut page = page(&[2], None).unwrap();
+        page.profiles = ta_capture::profiles(&[user.into()]);
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: config.for_account(1).unwrap(),
+            owner: OWNER,
+            source: Fake {
+                requests: Mutex::new([(1, 3, Ok(page))].into()),
+                ..Default::default()
+            },
+        };
+        assert_eq!(scan.run(None).await.unwrap().total_recovered, 1);
+        people::check(&db, CHAT, case, &["users"], &mut wrong).await;
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_gap_fill_empties_no_field_that_a_partial_user_lacks() {
+    people_of_a_gap(people::sqlite().await).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_gap_fill_empties_no_field_that_a_partial_user_lacks_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    people_of_a_gap(db).await;
+}

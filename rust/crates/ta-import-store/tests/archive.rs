@@ -822,3 +822,60 @@ async fn sqlite_import_preserves_creation_microseconds() {
         }
     }
 }
+
+#[path = "../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// An export knows only an id and one display name. It names a person without
+/// a name, adds a missing one, and empties or replaces nothing.
+async fn people_of_an_export(db: Database) {
+    let phone = Some("+10000000000");
+    let full = [Some("First"), Some("Last"), Some("handle"), phone];
+    let mut wrong = Vec::new();
+    for (stored, kept) in [
+        (Some(full), full),
+        (
+            Some([None, None, Some("handle"), phone]),
+            [Some("Export"), None, Some("handle"), phone],
+        ),
+        (
+            Some([Some(" "), None, Some("handle"), None]),
+            [Some("Export"), None, Some("handle"), None],
+        ),
+        (None, [Some("Export"), None, None, None]),
+    ] {
+        people::seed(&db, 8, stored).await;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("result.json"),
+            r#"{"id":5,"type":"private_group","name":"Group","messages":[
+            {"id":1,"date_unixtime":"3","from_id":"user8","from":"Export","text":"x"}]}"#,
+        )
+        .unwrap();
+        let options = Options {
+            account_id: 1,
+            ..Default::default()
+        };
+        import(&db, dir.path(), &dir.path().join("media"), &options)
+            .await
+            .unwrap();
+        let row = people::read(&db, "users", 8).await;
+        if row != (kept.map(|f| f.map(str::to_owned)), false) {
+            wrong.push(format!("{stored:?}: {row:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_import_empties_no_field_of_a_stored_user() {
+    people_of_an_export(people::sqlite().await).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn an_import_empties_no_field_of_a_stored_user_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    people_of_an_export(db).await;
+}

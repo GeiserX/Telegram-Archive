@@ -1629,3 +1629,40 @@ async fn a_service_message_without_a_line_asks_for_no_name() {
     assert!(client.users().is_empty());
     assert_eq!(names(&p).await, [named(1, "Chat Name")]);
 }
+
+#[path = "../../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// The same table as in the backup, gap-fill and import tests.
+async fn people_of_an_update(db: Database) {
+    let cfg = config(&[]);
+    let mut l = Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    let mut wrong = Vec::new();
+    for (id, case) in (1..).zip(&people::CASES) {
+        people::seed(&db, USER, case.stored).await;
+        let mut sent = user(USER, "");
+        [sent.first_name, sent.last_name, sent.username, sent.phone] =
+            case.sent.map(|f| f.map(str::to_owned));
+        (sent.min, sent.deleted) = (case.min, case.deleted);
+        let mut update = batch(vec![new(msg(USER, id, "private"))]);
+        update.1.push(sent.into());
+        l.apply(&mut Offline, &update).await.unwrap();
+        people::check(&db, USER, case, &["users", "chats"], &mut wrong).await;
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_update_empties_no_field_that_a_partial_user_lacks() {
+    people_of_an_update(people::sqlite().await).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn an_update_empties_no_field_that_a_partial_user_lacks_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    people_of_an_update(db).await;
+}

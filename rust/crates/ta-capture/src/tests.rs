@@ -138,6 +138,8 @@ struct Fake {
     check_options: bool,
     /// One message for the target and an earlier, optionally interrupted chat.
     sweep_target: Option<PeerId>,
+    /// The people that page carries.
+    users: Vec<e::User>,
     flood: bool,
     refresh: Option<i64>,
     /// This many first saves fail with an expired reference.
@@ -218,7 +220,7 @@ impl Source for Fake {
                     .into_iter()
                     .collect(),
                 names: Names::new(),
-                profiles: Default::default(),
+                profiles: mapping::profiles(&self.users),
                 next: None,
             });
         }
@@ -2924,4 +2926,64 @@ fn two_archived_forms_report_an_unresolved_exclusion() {
         "two_archived_forms_report_an_unresolved_exclusion",
         "GLOBAL_EXCLUDE_CHAT_IDS",
     );
+}
+
+#[path = "../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// As the gap-fill, listener and import tests do, for a sweep of the person's
+/// private chat: the sender row and the chat row follow one table.
+async fn people_of_a_backup(db: Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_map([("BATCH_SIZE", "50")]).unwrap();
+    let archive = Archive::open(db.clone(), dir.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let mut wrong = Vec::new();
+    for case in &people::CASES {
+        people::seed(&db, 8, case.stored).await;
+        let mut bytes = vec![0; 8];
+        bytes.extend(8_i64.to_bytes());
+        let mut user = t::User::from_bytes(&bytes).unwrap();
+        [user.first_name, user.last_name, user.username, user.phone] =
+            case.sent.map(|f| f.map(str::to_owned));
+        (user.min, user.deleted) = (case.min, case.deleted);
+        let users = vec![e::User::User(user)];
+        let id = PeerId::user(8).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.insert(8, Dialog::entity(&id.into(), &users, &[]).unwrap());
+        TelegramClient::new(
+            Fake {
+                sweep_target: Some(id),
+                users,
+                ..Default::default()
+            },
+            Store {
+                db: db.clone(),
+                account: 1,
+            },
+            config.for_account(1).unwrap(),
+            OWNER,
+            catalog,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .run(&archive)
+        .await
+        .unwrap();
+        people::check(&db, 8, case, &["users", "chats"], &mut wrong).await;
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_backup_empties_no_field_that_a_partial_user_lacks() {
+    people_of_a_backup(people::sqlite().await).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_backup_empties_no_field_that_a_partial_user_lacks_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    people_of_a_backup(db).await;
 }
