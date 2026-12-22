@@ -443,7 +443,9 @@ pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
         }
     };
     let _one = import_lock(lock_folder(session).map_err(live_error)?).await;
-    let live = session_lock(session, std::future::pending()).await.map_err(live_error)?;
+    let live = session_lock(session, std::future::pending())
+        .await
+        .map_err(live_error)?;
     import_watching(source, store_dir, &live).await
 }
 
@@ -529,7 +531,9 @@ impl Stage {
         // path now resolves elsewhere, a 9.x starting now locks another folder.
         let current = resolve_live(&live.given).map_err(|e| self.watched.error(&live.given, e))?;
         if current != live.real {
-            return Err(self.watched.error(&live.given, Error::SessionInUse(CHANGED)));
+            return Err(self
+                .watched
+                .error(&live.given, Error::SessionInUse(CHANGED)));
         }
         // A last look before the rename, for a 9.x that started meanwhile.
         // Metadata cannot prove that no process holds the file: this narrows
@@ -685,12 +689,19 @@ impl Watched {
 
     /// Size, mtime and inode of every watched file and its SQLite sidecars.
     fn stamps(&self) -> Result<Stamps> {
-        self.paths.iter().map(|path| session_stamps(path).map_err(|e| self.error(path, e))).collect()
+        self.paths
+            .iter()
+            .map(|path| session_stamps(path).map_err(|e| self.error(path, e)))
+            .collect()
     }
 
     fn changed(&self, before: &Stamps) -> Result<Option<&Path>> {
         let after = self.stamps()?;
-        Ok(before.iter().zip(&after).position(|(a, b)| a != b).map(|i| self.paths[i].as_path()))
+        Ok(before
+            .iter()
+            .zip(&after)
+            .position(|(a, b)| a != b)
+            .map(|i| self.paths[i].as_path()))
     }
 }
 

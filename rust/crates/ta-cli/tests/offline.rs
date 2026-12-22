@@ -1659,7 +1659,10 @@ async fn unstamped_archive_keeps_alembic_current_stdout_empty() {
     let f = Fixture::new();
     f.migrate();
     let pool = f.db().await;
-    sqlx::query("DROP TABLE alembic_version").execute(&pool).await.unwrap();
+    sqlx::query("DROP TABLE alembic_version")
+        .execute(&pool)
+        .await
+        .unwrap();
     pool.close().await;
     assert_eq!(f.run(&["migrate", "--status"], 0), "unstamped\n");
     let (stdout, stderr) = alembic_current(&f);
@@ -1711,7 +1714,10 @@ fn unreadable_authenticated_backup_names_the_candidate() {
         return;
     }
     let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
-    assert!(err.contains(name) && err.contains("Permission denied"), "{err}");
+    assert!(
+        err.contains(name) && err.contains("Permission denied"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -1726,9 +1732,15 @@ async fn explicit_import_names_the_live_session_with_sidecars() {
         fs::write(folder.join(name), b"busy").unwrap();
         fs::write(folder.join(format!("{name}{suffix}")), b"pending").unwrap();
         let (_, err) = invoke(
-            session_command(&f, "auth").args(["import-telethon", "--from"]).arg(source), 1,
+            session_command(&f, "auth")
+                .args(["import-telethon", "--from"])
+                .arg(source),
+            1,
         );
-        assert!(err.contains(name) && err.contains(suffix) && !err.contains("good.session"), "{err}");
+        assert!(
+            err.contains(name) && err.contains(suffix) && !err.contains("good.session"),
+            "{err}"
+        );
     }
 }
 
@@ -1743,7 +1755,13 @@ async fn explicit_import_names_the_dangling_live_link() {
     let name = "telegram_backup.session";
     std::os::unix::fs::symlink("missing", folder.join(name)).unwrap();
     let (_, err) = invoke(
-        session_command(&f, "auth").args(["import-telethon", "--from"]).arg(source), 1,
+        session_command(&f, "auth")
+            .args(["import-telethon", "--from"])
+            .arg(source),
+        1,
     );
-    assert!(err.contains(name) && err.contains("symbolic link") && !err.contains("good.session"), "{err}");
+    assert!(
+        err.contains(name) && err.contains("symbolic link") && !err.contains("good.session"),
+        "{err}"
+    );
 }

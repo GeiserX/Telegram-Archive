@@ -391,9 +391,11 @@ async fn build_transcript_index(
         Some((true, _)) => return Ok(()),
         Some((false, qualified)) => {
             // IF NOT EXISTS alone would silently keep the failed build.
-            sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX CONCURRENTLY IF EXISTS {qualified}")))
-                .execute(guard.as_mut())
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {qualified}"
+            )))
+            .execute(guard.as_mut())
+            .await?;
         }
         None => {}
     }

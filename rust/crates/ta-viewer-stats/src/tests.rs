@@ -1109,7 +1109,10 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     .fetch_one(pg)
     .await
     .unwrap();
-    assert!(ready, "migrate must rebuild the invalid transcript index behind a namesake");
+    assert!(
+        ready,
+        "migrate must rebuild the invalid transcript index behind a namesake"
+    );
     assert!(
         ta_db::read_migration_status(&url)
             .await

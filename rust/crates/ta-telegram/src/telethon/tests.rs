@@ -3674,7 +3674,12 @@ async fn a_changing_authenticated_backup_stops_before_the_older_backup() {
     fn change(path: &Path) {
         if path.extension().is_some_and(|e| e == "authenticated") {
             use std::io::Write;
-            fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&[0]).unwrap();
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(&[0])
+                .unwrap();
         }
     }
     for hook in [&BEFORE_PUBLISH, &DURING_COPY] {
