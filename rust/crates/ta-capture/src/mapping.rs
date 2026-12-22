@@ -198,6 +198,15 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
         }
         let id = cover.unwrap_or(d.id);
         (id, name, Download::document(d, max).ok()?)
+    } else if let e::MessageMedia::Photo(_) = media {
+        // Telegram no longer gives the photo, for example after its timer. As
+        // in 9.x, its row tells the viewer that there was one.
+        meta.kind = "photo";
+        meta.file_id = photo.map(e::Photo::id);
+        if !config.should_download_media_type(Some(meta.kind)) {
+            meta.skip_reason = Some("filtered");
+        }
+        return Some((meta, None));
     } else {
         return None;
     };

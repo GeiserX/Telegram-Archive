@@ -3177,3 +3177,51 @@ async fn a_stored_file_of_a_covered_preview_is_not_downloaded_again() {
     assert_eq!(after.len(), 2);
     assert_eq!((after[0].3, &*after[0].7), (3, "30.mp4"));
 }
+
+// 9.x keeps a row for a photo that Telegram no longer gives
+// (telegram_backup.py:5483-5491), so the viewer shows that there was one.
+#[tokio::test]
+async fn a_photo_that_is_gone_keeps_its_marker() {
+    for (setting, value, expected) in [
+        ("DOWNLOAD_MEDIA", "true", Some(None)),
+        ("DOWNLOAD_MEDIA_TYPES", "video", Some(Some("filtered"))),
+        ("DOWNLOAD_MEDIA", "false", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let cfg = Config::from_map([(setting, value)]).unwrap();
+        let mut m = raw(8);
+        m.media = Some(
+            t::MessageMediaPhoto {
+                spoiler: false,
+                live_photo: false,
+                photo: None,
+                ttl_seconds: Some(60),
+                video: None,
+            }
+            .into(),
+        );
+        let mut sweep = client(scripted(vec![m.into()]), &db, archive.account_id(), &cfg);
+        assert_eq!(sweep.run(&archive).await.unwrap().downloads, 0);
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        type Row = (String, i32, Option<String>, Option<String>);
+        let found: Vec<Row> = sqlx::query_as(
+            "SELECT type,downloaded,file_path,skip_reason FROM media WHERE message_id=8",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let row = |skip: Option<&str>| ("photo".to_owned(), 0, None, skip.map(str::to_owned));
+        assert_eq!(
+            found,
+            Vec::from_iter(expected.map(row)),
+            "{setting}={value}"
+        );
+    }
+}
