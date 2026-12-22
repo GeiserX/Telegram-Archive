@@ -1189,6 +1189,44 @@ fn a_failed_or_interrupted_auth_leaves_its_session_name_free() {
     }
 }
 
+/// Ctrl+C the moment the store folder appears, so while SQLite still creates
+/// the store. Each try uses the same name, so the one before left nothing.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_while_the_login_store_is_created_leaves_its_name_free() {
+    let f = Fixture::new();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let store = f.0.path().join("session/synthetic");
+    for attempt in 0..10 {
+        let mut child = session_command(&f, "auth")
+            .env("SESSION_NAME", "synthetic")
+            .env("TELEGRAM_PROXY_TYPE", "socks5")
+            .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+            .env(
+                "TELEGRAM_PROXY_PORT",
+                proxy.local_addr().unwrap().port().to_string(),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Shell built-ins only: they are fast enough to hit the creation.
+        let sent = Command::new("sh")
+            .args([
+                "-c",
+                "while [ ! -d \"$1\" ]; do kill -0 $2 || exit 1; done; kill -INT $2",
+                "sh",
+            ])
+            .arg(&store)
+            .arg(child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success(), "attempt {attempt}");
+        assert_eq!(child.wait().unwrap().code(), Some(130), "attempt {attempt}");
+        assert!(!store.exists(), "attempt {attempt}");
+    }
+}
+
 /// Ctrl+C during a large export deletes the unfinished file, as 9.x does. A
 /// second one, or five seconds, ends a command that is blocked on a full pipe.
 #[cfg(unix)]

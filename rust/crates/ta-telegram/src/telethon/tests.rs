@@ -3695,12 +3695,74 @@ async fn a_changing_authenticated_backup_stops_before_the_older_backup() {
     }
 }
 
-/// A staging folder as a killed import leaves it: with a key, without a lock.
+/// A staging folder as a killed import leaves it: its lock file is not locked.
 fn leftover(parent: &Path, name: &str) -> PathBuf {
     let folder = parent.join(format!("{STAGING}{name}"));
     fs::create_dir_all(folder.join("store")).unwrap();
     fs::write(folder.join("telethon.sqlite"), b"synthetic key").unwrap();
+    fs::write(folder.join(STAGING_LOCK), format!("{STAGING}{name}")).unwrap();
     folder
+}
+
+/// Only what an import of ours made goes. Everything else stays as it is.
+#[tokio::test]
+async fn a_folder_that_no_import_made_is_kept() {
+    let root = tempfile::tempdir().unwrap();
+    // A recovery copy that the operator named like a staging folder.
+    let recovered = root.path().join(format!("{STAGING}recovered"));
+    fs::create_dir(&recovered).unwrap();
+    plain_session(&recovered.join("saved")).await;
+    let source = recovered.join("telethon.sqlite");
+    fs::rename(recovered.join("saved.session"), &source).unwrap();
+    fs::write(recovered.join("notes"), b"foreign").unwrap();
+    let only_key = root.path().join(format!("{STAGING}only-key"));
+    fs::create_dir(&only_key).unwrap();
+    fs::copy(&source, only_key.join("telethon.sqlite")).unwrap();
+    let odd = root.path().join(format!("{STAGING}odd"));
+    fs::create_dir_all(odd.join("telethon.sqlite")).unwrap();
+    fs::write(odd.join(STAGING_LOCK), format!("{STAGING}odd")).unwrap();
+    // Ours once, then renamed, or with a foreign file.
+    let renamed = root.path().join(format!("{STAGING}renamed"));
+    fs::rename(leftover(root.path(), "old"), &renamed).unwrap();
+    for (name, file) in [("top", "foreign"), ("inner", "store/foreign")] {
+        fs::write(leftover(root.path(), name).join(file), b"foreign").unwrap();
+    }
+    // Ours, but the source of this import.
+    let used = leftover(root.path(), "used");
+    fs::copy(&source, used.join("telethon.sqlite")).unwrap();
+    let ours = leftover(root.path(), "ours");
+
+    let tree = || {
+        let (mut found, mut dirs) = (Vec::new(), vec![root.path().to_path_buf()]);
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let text = path.to_string_lossy();
+                if text.contains(STAGING) && !path.starts_with(&ours) {
+                    found.push(path.clone());
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = tree();
+    import(&used.join("telethon.sqlite"), &root.path().join("one"))
+        .await
+        .unwrap();
+    assert!(!ours.exists());
+    assert_eq!(tree(), before);
+    import(&source, &root.path().join("two")).await.unwrap();
+    // No source to protect now, so the one that is ours goes at last.
+    assert!(!used.exists());
+    let kept: Vec<_> = before
+        .into_iter()
+        .filter(|path| !path.starts_with(&used))
+        .collect();
+    assert_eq!(tree(), kept);
 }
 
 async fn plain_session(dir: &Path) {

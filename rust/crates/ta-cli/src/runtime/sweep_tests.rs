@@ -402,3 +402,28 @@ async fn rejected_one_shot_backup_explains_how_to_replace_the_login() {
     );
     assert_eq!(sweeps.log(), ["shutdown 1"]);
 }
+
+#[test]
+fn a_failed_login_names_its_setting_and_the_folder_it_kept() {
+    let one = Environment::from_map([("TELEGRAM_PHONE", "00001")]);
+    let many = Environment::from_map([("TG_ACCOUNT_2_PHONE_NUMBER", "00001")]);
+    assert_eq!(phone_setting(&one, 1), "TELEGRAM_PHONE");
+    assert_eq!(phone_setting(&many, 2), "TG_ACCOUNT_2_PHONE_NUMBER");
+    let text = |error, kept| login_failure(2, &error, &"/s/name", &phone_setting(&many, 2), kept);
+    let wrong = text(Error::WrongAccount, true);
+    assert!(
+        wrong.contains("Check TG_ACCOUNT_2_PHONE_NUMBER.") && !wrong.contains("TELEGRAM_PHONE"),
+        "{wrong}"
+    );
+    for error in [
+        || Error::Disconnected,
+        || Error::Stopped,
+        || Error::Attempts,
+        || Error::Cancelled,
+    ] {
+        let kept = text(error(), true);
+        assert!(kept.contains("/s/name was kept"), "{kept}");
+        let gone = text(error(), false);
+        assert!(!gone.contains("/s/name"), "{gone}");
+    }
+}

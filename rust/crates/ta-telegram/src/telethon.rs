@@ -127,7 +127,7 @@ pub(crate) async fn stage_if_missing(
     let store_dir = &store_dir(session_path);
     if exists(store_dir)? {
         // A kill right after the publish leaves the staging folder behind.
-        clean_staging(&parent_of(store_dir));
+        clean_staging(&parent_of(store_dir), &telethon_files(session_path));
         return Ok(None);
     }
     let files = telethon_files(session_path);
@@ -500,13 +500,17 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
         return Err(already_exists());
     }
     let parent = parent_of(store_dir);
-    clean_staging(&parent);
+    clean_staging(&parent, &[source.to_owned(), live.real.clone()]);
     // Private staging on the same file system, so the final rename is atomic
     // and the copied key never lands in a shared temporary directory.
     let holder = staging(&parent)?;
     // Before any key is copied, so a folder with a key and no lock is a leftover.
     let in_use = lock_file(holder.path(), STAGING_LOCK)?;
     let in_use = wait_lock(in_use, std::future::pending()).await?;
+    if let Some(lock) = &in_use {
+        let name = holder.path().file_name().unwrap_or_default();
+        std::io::Write::write_all(&mut &lock.0, name.as_encoded_bytes())?;
+    }
     let source = real_path(source);
     let watched = Watched::new(&source, &live.real);
     let (session, copied) = read(&source, &watched, holder.path()).await?;
@@ -567,23 +571,22 @@ const STAGING_LOCK: &str = "in-use.lock";
 /// hold a copy of a login key. The import locks do not cover them all, because
 /// they belong to the folder of the Telethon file, which can be a link. So an
 /// import locks its own staging folder, and only an unlocked one goes. Where
-/// files cannot be locked, nothing is deleted.
-fn clean_staging(parent: &Path) {
+/// files cannot be locked, nothing is deleted. `keep` are files in use.
+fn clean_staging(parent: &Path, keep: &[PathBuf]) {
     for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
         let folder = entry.path();
-        let name = entry.file_name();
-        if !name.as_encoded_bytes().starts_with(STAGING.as_bytes())
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(STAGING.as_bytes())
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            || !folder.join("telethon.sqlite").exists()
         {
             continue;
         }
-        let removed = match lock_file(&folder, STAGING_LOCK) {
-            Ok(lock) if lock.try_lock().is_ok() => fs::remove_dir_all(&folder),
-            Err(Error::File(e)) => Err(e),
-            _ => continue,
+        let Some(lock) = own_leftover(&folder, keep) else {
+            continue;
         };
-        if let Err(e) = removed
+        if let Err(e) = remove_leftover(&folder, lock)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             ta_say::err!(
@@ -592,6 +595,60 @@ fn clean_staging(parent: &Path) {
             );
         }
     }
+}
+
+const STAGED_COPY: [&str; 4] = [
+    "telethon.sqlite",
+    "telethon.sqlite-wal",
+    "telethon.sqlite-shm",
+    "telethon.sqlite-journal",
+];
+
+/// The lock of a folder that an import made: its lock file names the folder,
+/// so a copied or renamed one does not count. Nothing is created to find out,
+/// and one unknown entry keeps the folder.
+fn own_leftover(folder: &Path, keep: &[PathBuf]) -> Option<fs::File> {
+    let only = |dir: &Path, files: &[&str]| {
+        fs::read_dir(dir).ok()?.try_for_each(|entry| {
+            let entry = entry.ok()?;
+            let (name, kind) = (entry.file_name(), entry.file_type().ok()?);
+            let store = dir == folder && name == "store" && kind.is_dir();
+            (store || kind.is_file() && files.iter().any(|file| name == *file)).then_some(())
+        })
+    };
+    only(folder, &[&STAGED_COPY[..], &[STAGING_LOCK]].concat())?;
+    if exists(&folder.join("store")).ok()? {
+        only(&folder.join("store"), &crate::store::FILES)?;
+    }
+    let real = fs::canonicalize(folder).ok()?;
+    if keep.iter().any(|file| real_path(file).starts_with(&real)) {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    let lock = options
+        .read(true)
+        .write(true)
+        .open(folder.join(STAGING_LOCK))
+        .ok()?;
+    lock.try_lock().ok()?;
+    let mut owner = String::new();
+    std::io::Read::read_to_string(&mut &lock, &mut owner).ok()?;
+    (folder.file_name()? == owner.as_str()).then_some(lock)
+}
+
+/// Delete file by file, never a tree: what appears meanwhile stays.
+fn remove_leftover(folder: &Path, lock: fs::File) -> std::io::Result<()> {
+    use crate::store::{FILES, remove_files};
+    let store = folder.join("store");
+    if store.exists() {
+        remove_files(&store, &FILES)?;
+        fs::remove_dir(&store)?;
+    }
+    remove_files(folder, &STAGED_COPY)?;
+    // Windows deletes a folder only once its files are closed.
+    drop(lock);
+    remove_files(folder, &[STAGING_LOCK])?;
+    fs::remove_dir(folder)
 }
 
 fn staging(parent: &Path) -> Result<tempfile::TempDir> {

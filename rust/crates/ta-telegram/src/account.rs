@@ -213,12 +213,16 @@ struct PhoneLogin<'a> {
     hash: Zeroizing<String>,
 }
 
-fn code_hash(reply: tl::enums::auth::SentCode) -> Result<Zeroizing<String>> {
+fn code_hash(reply: tl::enums::auth::SentCode, pending: &AtomicBool) -> Result<Zeroizing<String>> {
     use tl::enums::auth::SentCode;
     match reply {
         SentCode::Code(code) => Ok(Zeroizing::new(code.phone_code_hash)),
         SentCode::PaymentRequired(_) => Err(Error::PaidLogin),
-        SentCode::Success(_) => Err(Error::Reply("unexpected immediate login")),
+        SentCode::Success(_) => {
+            // The store is signed in now.
+            pending.store(true, Relaxed);
+            Err(Error::Reply("unexpected immediate login"))
+        }
     }
 }
 
@@ -334,6 +338,17 @@ fn report_import(session_path: &Path, imported: crate::telethon::Imported) {
     );
 }
 
+async fn until<T>(
+    stop: impl Future<Output = ()>,
+    login: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = stop => Err(Error::Cancelled),
+        result = login => result,
+    }
+}
+
 // A silent peer must not delay reporting a rejected identity indefinitely.
 async fn reject_login(error: Error, sign_out: impl Future) -> Error {
     if matches!(error, Error::WrongAccount) {
@@ -360,28 +375,36 @@ pub struct Account {
 impl Account {
     /// Initial authorization and explicit reauthorization both require a NEW
     /// directory. Never pass an existing session as a login source. A failed or
-    /// dropped login deletes it, unless Telegram may have accepted the login.
+    /// stopped login deletes it, unless Telegram may have accepted the login.
+    /// `stop` ends the login with `Error::Cancelled` once the store is complete:
+    /// SQLite can still write into one that is cut off while it is created.
     pub async fn authorize_new<F: Future<Output = Option<String>>>(
         dir: &Path,
         options: Options,
         phone: &str,
         api_hash: &str,
+        stop: impl Future<Output = ()>,
         prompt: impl FnMut(Prompt) -> F,
     ) -> Result<Self> {
         let (store, account) = Self::fresh(dir, options, phone, api_hash).await?;
-        let hash = account.request_code(phone, api_hash).await?;
-        interactive(
-            PhoneLogin {
-                client: &account.client,
-                phone,
-                hash,
-            },
-            &store.pending,
-            None,
-            prompt,
-        )
-        .await?;
-        account.finish_login(phone).await
+        let login = async {
+            let hash = account
+                .request_code(phone, api_hash, &store.pending)
+                .await?;
+            interactive(
+                PhoneLogin {
+                    client: &account.client,
+                    phone,
+                    hash,
+                },
+                &store.pending,
+                None,
+                prompt,
+            )
+            .await?;
+            account.finish_login(phone).await
+        };
+        until(stop, login).await
     }
 
     async fn fresh(
@@ -395,8 +418,7 @@ impl Account {
         }
         Self::check(&options, phone)?;
         let dir = crate::telethon::store_dir(dir);
-        let session = crate::store::open(&dir, true).await?;
-        let store = session.guard(dir)?;
+        let (store, session) = crate::store::create(&dir).await?;
         Ok((store, Self::start_prepared(session, &options).await?))
     }
 
@@ -407,7 +429,12 @@ impl Account {
         Ok(self)
     }
 
-    async fn request_code(&self, phone: &str, api_hash: &str) -> Result<Zeroizing<String>> {
+    async fn request_code(
+        &self,
+        phone: &str,
+        api_hash: &str,
+        pending: &AtomicBool,
+    ) -> Result<Zeroizing<String>> {
         let request = tl::functions::auth::SendCode {
             phone_number: phone.to_owned(),
             api_id: self.handle.api_id,
@@ -444,7 +471,7 @@ impl Account {
             }
             other => other?,
         };
-        code_hash(reply)
+        code_hash(reply, pending)
     }
 
     /// Resume only. An unauthorized store never triggers a new code. On the
@@ -727,14 +754,40 @@ mod tests {
             currency: "USD".into(),
             amount: 1,
         };
-        assert!(matches!(code_hash(paid.into()), Err(Error::PaidLogin)));
+        assert!(matches!(
+            code_hash(paid.into(), &AtomicBool::new(false)),
+            Err(Error::PaidLogin)
+        ));
+        // An immediate login keeps its store.
+        let user = tl::types::UserEmpty { id: 1 };
+        let done = tl::types::auth::SentCodeSuccess {
+            authorization: tl::types::auth::Authorization {
+                setup_password_required: false,
+                otherwise_relogin_days: None,
+                tmp_sessions: None,
+                future_auth_token: None,
+                user: user.into(),
+            }
+            .into(),
+        };
+        let pending = AtomicBool::new(false);
+        assert!(matches!(
+            code_hash(done.into(), &pending),
+            Err(Error::Reply(_))
+        ));
+        assert!(pending.into_inner());
         let ordinary = tl::types::auth::SentCode {
             r#type: tl::types::auth::SentCodeTypeApp { length: 5 }.into(),
             phone_code_hash: "synthetic".into(),
             next_type: None,
             timeout: None,
         };
-        assert_eq!(code_hash(ordinary.into()).unwrap().as_str(), "synthetic");
+        assert_eq!(
+            code_hash(ordinary.into(), &AtomicBool::new(false))
+                .unwrap()
+                .as_str(),
+            "synthetic"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -842,6 +895,7 @@ mod tests {
             Options::new(1),
             "123",
             "synthetic",
+            std::future::pending(),
             |_| -> std::future::Ready<Option<String>> {
                 panic!("an existing store must never start a login")
             },
@@ -921,8 +975,43 @@ mod tests {
             options.proxy_url = Some("socks5://127.0.0.1:1".into());
             let no_prompt =
                 |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
-            let error = Account::authorize_new(&dir, options, "123", "synthetic", no_prompt).await;
+            let never = std::future::pending();
+            let error =
+                Account::authorize_new(&dir, options, "123", "synthetic", never, no_prompt).await;
             assert!(!matches!(error, Err(Error::File(_)) | Ok(_)));
+            assert!(!dir.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_deletes_only_the_files_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        let (store, account) = fresh(&dir).await;
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder/foreign"), "kept").unwrap();
+        std::fs::write(dir.join("foreign"), "kept").unwrap();
+        drop((account, store));
+        assert!(dir.join("foreign").exists() && dir.join("folder/foreign").exists());
+        assert!(!dir.join("session.sqlite").exists());
+        assert!(!dir.join("ta-telegram-sqlx-v1").exists());
+    }
+
+    /// A stop that comes first waits until the store is complete.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_the_store_is_created_leaves_its_name_free() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        for _ in 0..2 {
+            let mut options = Options::new(1);
+            options.proxy_url = Some("socks5://127.0.0.1:1".into());
+            let no_prompt =
+                |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
+            let stop = ready(());
+            let ended = Account::authorize_new(&dir, options, "123", "synthetic", stop, no_prompt);
+            assert!(matches!(ended.await, Err(Error::Cancelled)));
             assert!(!dir.exists());
         }
     }
@@ -936,7 +1025,9 @@ mod tests {
         let mut options = Options::new(1);
         options.proxy_url = Some("socks5://127.0.0.1:1".into());
         let no_prompt = |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
-        let result = Account::authorize_new(&dir, options, "123", "synthetic", no_prompt).await;
+        let never = std::future::pending();
+        let result =
+            Account::authorize_new(&dir, options, "123", "synthetic", never, no_prompt).await;
         assert!(dir.join("sentinel").exists(), "deleted");
         assert!(
             matches!(result, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)

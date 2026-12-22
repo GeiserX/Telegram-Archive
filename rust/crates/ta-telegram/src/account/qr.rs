@@ -1,6 +1,8 @@
 //! Fresh-device side of https://core.telegram.org/api/qr-login.
 //! The owner approves the scan in Telegram on their other device.
-use super::{Account, Inbox, Options, PasswordToken, PhoneLogin, Prompt, interactive, settle};
+use super::{
+    Account, Inbox, Options, PasswordToken, PhoneLogin, Prompt, interactive, settle, until,
+};
 use crate::{Backup, Error, Result, tl};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use grammers_session::updates::UpdatesLike;
@@ -36,6 +38,7 @@ impl Account {
         options: Options,
         phone: &str,
         api_hash: &str,
+        stop: impl Future<Output = ()>,
         show_qr: impl FnMut(&str) -> bool,
         prompt: impl FnMut(Prompt) -> F,
     ) -> Result<Self> {
@@ -43,52 +46,55 @@ impl Account {
             return Err(Error::Invalid("terminal for interactive QR login"));
         }
         let (store, account) = Self::fresh(dir, options, phone, api_hash).await?;
-        // Borrow the pre-existing receiver so even a scan during rendering is
-        // observed. Leave the receiver in place for Account::listen.
-        let finish = {
-            let mut slot = account.updates.lock().await;
-            scan(
-                account.backup(),
-                account.handle.api_id,
-                api_hash,
-                slot.as_mut().ok_or(Error::Stopped)?,
-                show_qr,
-                &store.pending,
-            )
-            .await?
-        };
-        if let Finish::Password = finish {
-            let info: tl::types::account::Password = timeout(
-                Duration::from_secs(60),
-                account
-                    .client
-                    .invoke(&tl::functions::account::GetPassword {}),
-            )
-            .await
-            .map_err(|_| Error::Disconnected)?
-            .map_err(Error::from)?
-            .into();
-            if matches!(
-                info.current_algo,
-                None | Some(tl::enums::PasswordKdfAlgo::Unknown)
-            ) || info.srp_id.is_none()
-                || info.srp_b.is_none()
-            {
-                return Err(Error::Protocol);
+        let login = async {
+            // Borrow the pre-existing receiver so even a scan during rendering is
+            // observed. Leave the receiver in place for Account::listen.
+            let finish = {
+                let mut slot = account.updates.lock().await;
+                scan(
+                    account.backup(),
+                    account.handle.api_id,
+                    api_hash,
+                    slot.as_mut().ok_or(Error::Stopped)?,
+                    show_qr,
+                    &store.pending,
+                )
+                .await?
+            };
+            if let Finish::Password = finish {
+                let info: tl::types::account::Password = timeout(
+                    Duration::from_secs(60),
+                    account
+                        .client
+                        .invoke(&tl::functions::account::GetPassword {}),
+                )
+                .await
+                .map_err(|_| Error::Disconnected)?
+                .map_err(Error::from)?
+                .into();
+                if matches!(
+                    info.current_algo,
+                    None | Some(tl::enums::PasswordKdfAlgo::Unknown)
+                ) || info.srp_id.is_none()
+                    || info.srp_b.is_none()
+                {
+                    return Err(Error::Protocol);
+                }
+                interactive(
+                    PhoneLogin {
+                        client: &account.client,
+                        phone,
+                        hash: zeroize::Zeroizing::new(String::new()),
+                    },
+                    &store.pending,
+                    Some(PasswordToken::new(info)),
+                    prompt,
+                )
+                .await?;
             }
-            interactive(
-                PhoneLogin {
-                    client: &account.client,
-                    phone,
-                    hash: zeroize::Zeroizing::new(String::new()),
-                },
-                &store.pending,
-                Some(PasswordToken::new(info)),
-                prompt,
-            )
-            .await?;
-        }
-        account.finish_login(phone).await
+            account.finish_login(phone).await
+        };
+        until(stop, login).await
     }
 }
 

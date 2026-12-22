@@ -6,6 +6,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::FutureExt;
 use std::{
     num::NonZeroUsize,
     sync::{Arc, atomic::AtomicBool},
@@ -899,8 +900,23 @@ pub async fn import_telethon(
     }
 }
 
+/// The setting that holds the phone number of account `index`.
+fn phone_setting(env: &Environment, index: usize) -> String {
+    let indexed = format!("TG_ACCOUNT_{index}_PHONE_NUMBER");
+    match env.get(&indexed) {
+        Some(_) => indexed,
+        None => "TELEGRAM_PHONE".into(),
+    }
+}
+
 /// The real cause and what to do next. No phone number, code or password.
-fn login_failure(index: usize, error: &Error, store: &dyn std::fmt::Display, kept: bool) -> String {
+fn login_failure(
+    index: usize,
+    error: &Error,
+    store: &dyn std::fmt::Display,
+    phone: &str,
+    kept: bool,
+) -> String {
     let cause = match error {
         Error::File(e) if e.kind() == std::io::ErrorKind::AlreadyExists => format!(
             "{store} already exists and was not changed. Set SESSION_NAME (TG_ACCOUNT_<N>_SESSION_NAME with several accounts) to an unused name, or delete that folder if its login never worked."
@@ -909,17 +925,24 @@ fn login_failure(index: usize, error: &Error, store: &dyn std::fmt::Display, kep
         Error::Disconnected | Error::Stopped => "no connection to Telegram.".into(),
         Error::Attempts => "three wrong codes or passwords.".into(),
         Error::WrongAccount => format!(
-            "this login does not have the configured phone number. Check TELEGRAM_PHONE. To go on with the same SESSION_NAME, delete {store} and run auth again."
-        ),
-        _ if kept => format!(
-            "{error}. Telegram may have accepted this login, so {store} was kept. Try backup. If it asks for a login, delete that folder and run auth again."
+            "this login does not have the configured phone number. Check {phone}. To go on with the same session name, delete {store} and run auth again."
         ),
         error => format!("{error}."),
     };
-    format!("Authorization failed for account {index}: {cause}")
+    let kept = if kept && !matches!(error, Error::WrongAccount) {
+        format!(
+            " Telegram may have accepted this login, so {store} was kept. Try backup. If it asks for a login, delete that folder and run auth again."
+        )
+    } else {
+        String::new()
+    };
+    format!("Authorization failed for account {index}: {cause}{kept}")
 }
 
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
+    let stop = crate::ctrl_c().shared();
+    // Listen before the first store is created.
+    let _ = stop.clone().now_or_never();
     for account in &ctx.config.accounts {
         let index = account.index;
         let failed = || Failure::Failed(format!("Check the settings of account {index}."));
@@ -951,27 +974,29 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
         let store = ta_telegram::telethon::store_dir(dir);
         let existed = store.exists();
         let login = async {
+            let end = stop.clone();
             let client = if qr {
-                Client::authorize_new_qr(dir, opts, phone, hash, show_qr, prompt).await
+                Client::authorize_new_qr(dir, opts, phone, hash, end, show_qr, prompt).await
             } else {
-                Client::authorize_new(dir, opts, phone, hash, prompt).await
+                Client::authorize_new(dir, opts, phone, hash, end, prompt).await
             }?;
-            Ok::<_, Error>(client.shutdown().await)
+            tokio::select! {
+                biased;
+                () = stop.clone() => Err(Error::Cancelled),
+                closed = client.shutdown() => Ok(closed),
+            }
         };
-        let result = tokio::select! {
-            biased;
-            Ok(()) = tokio::signal::ctrl_c() => None,
-            result = login => Some(result),
-        };
+        let result = login.await;
         // Leaving the login above has deleted a store that cannot be signed in.
         let kept = !existed && store.exists();
-        let reason = |error: &_| login_failure(index, error, &store.display(), kept);
-        let Some(result) = result else {
+        let phone = phone_setting(ctx.env, index);
+        let reason = |error: &_| login_failure(index, error, &store.display(), &phone, kept);
+        if stop.peek().is_some() {
             if kept {
                 ta_say::err!("{}", reason(&Error::Cancelled));
             }
             std::process::exit(130);
-        };
+        }
         result
             .map_err(|e| Failure::Failed(reason(&e)))?
             .map_err(|_| Failure::failed("Telegram shutdown failed."))?;

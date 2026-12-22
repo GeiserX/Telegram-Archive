@@ -21,6 +21,24 @@ use tokio::sync::Mutex;
 
 const DATABASE: &str = "session.sqlite";
 const MARKER: &str = "ta-telegram-sqlx-v1";
+/// Every file a store can have. The database goes first, the marker last.
+pub(crate) const FILES: [&str; 5] = [
+    DATABASE,
+    "session.sqlite-wal",
+    "session.sqlite-shm",
+    "session.sqlite-journal",
+    MARKER,
+];
+
+pub(crate) fn remove_files(dir: &Path, files: &[&str]) -> std::io::Result<()> {
+    for file in files {
+        match fs::remove_file(dir.join(file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
     open_at(dir, fresh, dir).await
@@ -28,11 +46,30 @@ pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
 
 /// During import the login is tried in a temporary directory. Report the
 /// permanent path so the operator can act on a single warning for that store.
-pub(crate) async fn open_at(dir: &Path, fresh: bool, _destination: &Path) -> crate::Result<Store> {
+pub(crate) async fn open_at(dir: &Path, fresh: bool, destination: &Path) -> crate::Result<Store> {
+    let (store, new) = open_owned(dir, fresh, destination).await?;
+    if let Some(new) = new {
+        new.pending.store(true, Ordering::Relaxed);
+    }
+    Ok(store)
+}
+
+/// Create the store of a new login, which the returned guard owns.
+pub(crate) async fn create(dir: &Path) -> crate::Result<(NewStore, Store)> {
+    let (store, new) = open_owned(dir, true, dir).await?;
+    Ok((new.ok_or(Error::Store)?, store))
+}
+
+/// A failure or a dropped call deletes the files of a new store.
+async fn open_owned(
+    dir: &Path,
+    fresh: bool,
+    _destination: &Path,
+) -> crate::Result<(Store, Option<NewStore>)> {
     let dir = dir.to_owned();
     #[cfg(unix)]
     let destination = _destination.to_owned();
-    let (path, lock) = tokio::task::spawn_blocking(move || {
+    let (path, lock, new) = tokio::task::spawn_blocking(move || {
         let prepared = prepare(&dir, fresh)?;
         #[cfg(unix)]
         protect(&dir, &destination);
@@ -40,9 +77,10 @@ pub(crate) async fn open_at(dir: &Path, fresh: bool, _destination: &Path) -> cra
     })
     .await
     .map_err(|_| Error::Store)??;
-    Store::connect(&path, lock, fresh)
+    let store = Store::connect(&path, lock, fresh)
         .await
-        .map_err(|_| Error::Store)
+        .map_err(|_| Error::Store)?;
+    Ok((store, new))
 }
 
 #[cfg(unix)]
@@ -133,9 +171,10 @@ fn protect(dir: &Path, destination: &Path) {
     }
 }
 
-fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
+fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File, Option<NewStore>)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
+    let mut new = None;
     if fresh {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
@@ -145,6 +184,11 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
             builder.mode(0o700);
         }
         builder.create(dir)?;
+        new = Some(NewStore {
+            dir: dir.to_owned(),
+            marker: None,
+            pending: AtomicBool::new(false),
+        });
     } else {
         // Only a missing directory means no login. A missing file inside
         // an existing store must still be reported as a file error.
@@ -177,6 +221,9 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         files.mode(0o600);
     }
     let lock = files.open(&marker)?;
+    if let Some(new) = &mut new {
+        new.marker = Some(lock.try_clone()?);
+    }
     match try_lock(&lock) {
         Ok(()) => {}
         // Name the database itself: that is the file operators know.
@@ -190,7 +237,7 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         files.open(&db)?;
     }
     // SQLite interprets relative names starting with "file:" as URIs.
-    Ok((fs::canonicalize(dir)?.join(DATABASE), lock))
+    Ok((fs::canonicalize(dir)?.join(DATABASE), lock, new))
 }
 
 #[cfg(test)]
@@ -264,11 +311,13 @@ pub(crate) fn still_at(lock: &File, marker: &Path) -> crate::Result<()> {
     Ok(())
 }
 
-/// The folder a login has just created. Dropping it deletes the folder, unless
-/// `pending` says that Telegram may have accepted the login.
+/// The folder a login has just created. Dropping it deletes the store files and
+/// then the folder if it is empty, unless `pending` says that Telegram may have
+/// accepted the login.
 pub(crate) struct NewStore {
     dir: PathBuf,
-    marker: File,
+    /// None until the marker exists: then the folder is still empty.
+    marker: Option<File>,
     pub(crate) pending: AtomicBool,
 }
 
@@ -276,12 +325,16 @@ impl Drop for NewStore {
     fn drop(&mut self) {
         // Never a folder that replaced ours. Windows keeps it: SQLite still
         // has its files open.
-        if cfg!(unix)
-            && !*self.pending.get_mut()
-            && still_at(&self.marker, &self.dir.join(MARKER)).is_ok()
-        {
-            let _ = fs::remove_dir_all(&self.dir);
+        if cfg!(not(unix)) || *self.pending.get_mut() {
+            return;
         }
+        let _ = match &self.marker {
+            None => fs::remove_dir(&self.dir),
+            Some(marker) if still_at(marker, &self.dir.join(MARKER)).is_ok() => {
+                remove_files(&self.dir, &FILES).and_then(|()| fs::remove_dir(&self.dir))
+            }
+            Some(_) => Ok(()),
+        };
     }
 }
 
@@ -342,15 +395,6 @@ impl Store {
         db.into_inner().close().await?;
         drop(lease);
         Ok(())
-    }
-
-    /// Guard the folder `dir` that this store was created in.
-    pub(crate) fn guard(&self, dir: PathBuf) -> std::io::Result<NewStore> {
-        Ok(NewStore {
-            dir,
-            marker: self._lock.0.try_clone()?,
-            pending: AtomicBool::new(false),
-        })
     }
 
     async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
@@ -865,12 +909,39 @@ mod lock_tests {
             .any(|d| d == dir)
     }
 
+    /// A new store that its login keeps, and its lock.
+    fn prepare_kept(dir: &Path) -> File {
+        let (_, lock, new) = prepare(dir, true).unwrap();
+        new.unwrap().pending.store(true, Ordering::Relaxed);
+        lock
+    }
+
+    /// A failure between the folder and the finished store frees the name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_that_cannot_be_created_leaves_its_name_free() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("half");
+        LOCK_ERROR.with(|e| e.set(Some(libc::EIO)));
+        let failed = prepare(&dir, true);
+        LOCK_ERROR.with(|e| e.set(None));
+        assert!(failed.is_err());
+        assert!(!dir.exists());
+        // Dropped after the database file exists, before the store is ready.
+        drop(prepare(&dir, true).unwrap());
+        assert!(!dir.exists());
+        drop(create(&dir).await.unwrap());
+        assert!(!dir.exists());
+        drop(open(&dir, true).await.unwrap());
+        assert!(dir.join(DATABASE).exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_lock_opens_with_one_warning() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("nolock");
-        drop(prepare(&dir, true).unwrap());
+        drop(prepare_kept(&dir));
         assert!(!unlocked(&dir));
         LOCK_ERROR.with(|e| e.set(Some(libc::ENOLCK)));
         let opened = prepare(&dir, false);
@@ -895,7 +966,7 @@ mod lock_tests {
     fn any_other_lock_error_still_refuses() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("denied");
-        drop(prepare(&dir, true).unwrap());
+        drop(prepare_kept(&dir));
         LOCK_ERROR.with(|e| e.set(Some(libc::EACCES)));
         let opened = prepare(&dir, false);
         LOCK_ERROR.with(|e| e.set(None));
@@ -908,7 +979,7 @@ mod lock_tests {
     fn a_held_lock_still_refuses() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("held");
-        let (_, held) = prepare(&dir, true).unwrap();
+        let held = prepare_kept(&dir);
         let opened = prepare(&dir, false);
         assert!(
             matches!(&opened, Err(Error::StoreHeld(db)) if db.ends_with(DATABASE)),

@@ -24,6 +24,12 @@ use ta_schedule::{
     status::heartbeat_file_fresh,
 };
 
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
+    }
+}
+
 struct Commands;
 
 impl Handlers for Commands {
