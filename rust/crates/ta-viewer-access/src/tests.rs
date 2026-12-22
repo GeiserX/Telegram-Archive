@@ -2408,3 +2408,42 @@ async fn an_old_grant_is_one_line_for_each_session() {
     .await;
     assert_eq!(converted, Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn a_proxy_on_this_machine_without_its_setting_is_one_warning() {
+    let read = |cfg: &Config, peer: &str, forwarded: bool| {
+        let mut req = Request::builder().uri("/");
+        if forwarded {
+            req = req.header("x-forwarded-for", "203.0.113.9");
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        let peer: std::net::SocketAddr = peer.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        RequestInfo::read(&req, cfg).ip
+    };
+    let mut cfg = config();
+    cfg.trust_forwarded = false;
+    let lines = logged(async {
+        read(&cfg, "127.0.0.1:9", false);
+        read(&cfg, "192.0.2.7:9", true);
+    })
+    .await;
+    assert_eq!(lines, Vec::<String>::new());
+    let lines = logged(async {
+        // The address that counts stays the one of the connection.
+        assert_eq!(read(&cfg, "127.0.0.1:9", true), "127.0.0.1");
+        assert_eq!(read(&cfg, "[::1]:9", true), "::1");
+        assert_eq!(read(&cfg, "[::ffff:127.0.0.1]:9", true), "::ffff:127.0.0.1");
+    })
+    .await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("WARNING - "), "{lines:?}");
+    assert!(lines[0].contains("TRUST_PROXY_HEADERS"), "{lines:?}");
+    assert!(!lines[0].contains("127.0.0.1") && !lines[0].contains("203.0"));
+    let trusted = config();
+    let lines = logged(async {
+        assert_eq!(read(&trusted, "127.0.0.1:9", true), "203.0.113.9");
+    })
+    .await;
+    assert_eq!(lines, Vec::<String>::new());
+}

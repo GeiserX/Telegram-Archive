@@ -2,7 +2,11 @@ use axum::{
     extract::{ConnectInfo, Request},
     http::{HeaderMap, HeaderName, header},
 };
-use std::{collections::HashSet, net::SocketAddr};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Default)]
 pub(super) struct Config {
@@ -14,6 +18,8 @@ pub(super) struct Config {
     pub admins: HashSet<String>,
     pub proxy_all: bool,
     pub trust_forwarded: bool,
+    /// The hint about a proxy on this machine comes once per start.
+    pub proxy_hint: AtomicBool,
     pub secure: Option<bool>,
     pub lifetime: u64,
     pub display: Vec<i64>,
@@ -67,6 +73,7 @@ impl Config {
                 .map(str::to_owned)
                 .collect(),
             proxy_all: trimmed("AUTH_PROXY_DEFAULT_ACCESS").eq_ignore_ascii_case("all"),
+            proxy_hint: AtomicBool::new(false),
             trust_forwarded: get("TRUST_PROXY_HEADERS").eq_ignore_ascii_case("true"),
             secure: trimmed("SECURE_COOKIES").to_ascii_lowercase().parse().ok(),
             lifetime,
@@ -133,6 +140,14 @@ impl RequestInfo {
             } else if !header("x-real-ip").is_empty() {
                 ip = header("x-real-ip")
             }
+        } else if headers.contains_key("x-forwarded-for")
+            && (req.extensions().get::<ConnectInfo<SocketAddr>>())
+                .is_some_and(|v| v.0.ip().to_canonical().is_loopback())
+            && !cfg.proxy_hint.swap(true, Ordering::Relaxed)
+        {
+                super::log::warn(
+                    "A proxy on this machine sends X-Forwarded-For, but TRUST_PROXY_HEADERS is off, so all its visitors count as one address. Set TRUST_PROXY_HEADERS=true if visitors reach the viewer only through your proxy.",
+                );
         }
         let proxy = cfg
             .proxy
