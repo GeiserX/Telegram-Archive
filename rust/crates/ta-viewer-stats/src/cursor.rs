@@ -116,7 +116,7 @@ impl Position {
         let mut keys = [0; 3];
         keys[..kind.width()].copy_from_slice(&values);
         Ok(Self {
-            date: parse_date(&date).ok_or(INVALID)?,
+            date: ta_db::parse_iso(&date).ok_or(INVALID)?,
             kind: Reverse(kind),
             keys,
         })

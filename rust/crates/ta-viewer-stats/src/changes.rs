@@ -67,7 +67,7 @@ pub(crate) async fn read(
         params
             .get(name)
             .filter(|v| !v.is_empty())
-            .map(|s| parse_date(s).ok_or(Error::new(StatusCode::BAD_REQUEST, detail)))
+            .map(|s| ta_db::parse_iso(s).ok_or(Error::new(StatusCode::BAD_REQUEST, detail)))
             .transpose()
     };
     let since = date("since", "Invalid since date. Use ISO 8601.")?;
