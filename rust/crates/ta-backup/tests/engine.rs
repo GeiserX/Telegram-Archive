@@ -31,6 +31,10 @@ fn message(id: i64) -> Message {
 
 struct Transport {
     messages: Vec<Message>,
+    /// Every chat has the same messages.
+    chats: Vec<i64>,
+    /// This database closes before the second message of the first chat.
+    lost: Option<Database>,
     observations: Vec<NaiveDateTime>,
     received: NaiveDateTime,
     offset: usize,
@@ -62,6 +66,8 @@ impl Transport {
     fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
+            chats: vec![44],
+            lost: None,
             observations: vec![],
             received: time(),
             offset: 0,
@@ -106,7 +112,7 @@ impl Client for Transport {
         Ok(if archived != self.archived_only {
             vec![]
         } else {
-            vec![user(44)]
+            self.chats.iter().copied().map(user).collect()
         })
     }
     async fn history(&mut self, _: i64, after: i64) -> Result<()> {
@@ -117,6 +123,11 @@ impl Client for Transport {
     async fn next_message(&mut self) -> Result<Option<Message>> {
         if Some(self.offset) == self.interrupt {
             return Err(Error::Interrupted);
+        }
+        if self.offset == 1
+            && let Some(db) = self.lost.take()
+        {
+            db.close().await;
         }
         let m = self.messages.get(self.offset).cloned();
         self.received = self
@@ -489,10 +500,9 @@ async fn cursor_and_rows_roll_back_together_on_failure() {
     sqlx::query("CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_status BEGIN SELECT RAISE(ABORT,'test'); END")
         .execute(&pool).await.unwrap();
     let mut client = Transport::new(vec![message(11)]);
-    assert!(matches!(
-        a.sweep(&mut client, time(), 1.try_into().unwrap()).await,
-        Err(Error::Database)
-    ));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
     let state: (i64, i64) =
         sqlx::query_as("SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM sync_status)")
             .fetch_one(&pool)
@@ -881,6 +891,8 @@ async fn postgres_capture() {
     .await
     .unwrap();
     assert_eq!(remaining, (0, 0));
+    one_chat_fails(&db, &a).await;
+    a_cut_connection_costs_one_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
     db.close().await;
@@ -1486,10 +1498,7 @@ async fn checkpoint_orders_buffered_pages_by_receipt_and_rolls_back_on_failure()
     sqlx::query("CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_status BEGIN SELECT RAISE(ABORT,'test'); END")
         .execute(&pool).await.unwrap();
     let batch = 3.try_into().unwrap();
-    assert!(matches!(
-        a.sweep(&mut client, time(), batch).await,
-        Err(Error::Database)
-    ));
+    a.sweep(&mut client, time(), batch).await.unwrap();
     let state: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM sync_status), (SELECT COUNT(*) FROM reactions WHERE count=3),
          (SELECT COUNT(*) FROM reaction_history), (SELECT COUNT(*) FROM metadata
@@ -3878,4 +3887,192 @@ async fn statistics_are_dated_when_counted() {
         counted.timestamp_micros() >= before,
         "stale statistics: {stamps:?}"
     );
+}
+
+/// Run statements that have no result, on either backend.
+async fn sql(db: &Database, text: String) {
+    let text = sqlx::AssertSqlSafe(text);
+    match db {
+        Database::Sqlite(pool) => sqlx::raw_sql(text).execute(pool).await.map(|_| ()),
+        Database::Postgres(pool) => sqlx::raw_sql(text).execute(pool).await.map(|_| ()),
+    }
+    .unwrap();
+}
+
+/// Per chat: rows, highest id, cursor and counted messages. Then the messages
+/// in the stored statistics and the in-progress flag.
+async fn saved(db: &Database) -> (Vec<(i64, i64, i64, i64, i32)>, i64, String) {
+    let chats = "SELECT c.id,
+        (SELECT COUNT(*) FROM messages m WHERE m.account_id=1 AND m.chat_id=c.id),
+        (SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.account_id=1 AND m.chat_id=c.id),
+        COALESCE(s.last_message_id,0),COALESCE(s.message_count,0)
+        FROM chats c LEFT JOIN sync_status s ON s.account_id=c.account_id AND s.chat_id=c.id
+        WHERE c.account_id=1 AND c.id BETWEEN 44 AND 46 ORDER BY c.id";
+    let meta = "SELECT value FROM metadata WHERE key=$1";
+    let (chats, stats, flag): (_, String, String) = match db {
+        Database::Sqlite(p) => (
+            sqlx::query_as(chats).fetch_all(p).await.unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("cached_stats")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("backup_in_progress")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+        ),
+        Database::Postgres(p) => (
+            sqlx::query_as(chats).fetch_all(p).await.unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("cached_stats")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("backup_in_progress")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+        ),
+    };
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    (chats, stats["messages"].as_i64().unwrap(), flag)
+}
+
+async fn empty(db: &Database) {
+    sql(db, "DELETE FROM messages; DELETE FROM sync_status".into()).await;
+}
+
+fn three_chats() -> Transport {
+    let mut client = Transport::new((1..=5).map(message).collect());
+    client.chats = vec![44, 45, 46];
+    client
+}
+
+/// Three chats with five messages, in pages of two. The database refuses the
+/// rows of some chats from one id on.
+async fn one_chat_fails(db: &Database, a: &Archive) {
+    let two = 2.try_into().unwrap();
+    for (name, broken) in [
+        ("on the first page", &[(44, 1)][..]),
+        ("after a stored page", &[(44, 3)]),
+        ("in the last chat", &[(46, 3)]),
+        ("in two chats", &[(44, 1), (45, 3)]),
+    ] {
+        empty(db).await;
+        for (chat, from) in broken {
+            let when = format!("WHEN (NEW.chat_id={chat} AND NEW.id>={from})");
+            sql(
+                db,
+                match db {
+                    Database::Sqlite(_) => format!(
+                        "CREATE TRIGGER reject_{chat} BEFORE INSERT ON messages {when}
+                     BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+                    ),
+                    Database::Postgres(_) => format!(
+                        "CREATE OR REPLACE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql
+                     AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+                     CREATE TRIGGER reject_{chat} BEFORE INSERT ON messages FOR EACH ROW {when}
+                     EXECUTE FUNCTION reject()"
+                    ),
+                },
+            )
+            .await;
+        }
+        let mut client = three_chats();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        let expected: Vec<_> = [44_i64, 45, 46]
+            .map(|chat| {
+                let from = broken.iter().find(|b| b.0 == chat).map_or(6, |b| b.1);
+                let kept: i64 = from - 1;
+                (chat, kept, kept, kept, kept as i32)
+            })
+            .into();
+        let total = expected.iter().map(|c| c.1).sum();
+        assert_eq!(
+            saved(db).await,
+            (expected.clone(), total, "0".into()),
+            "{name}"
+        );
+        for (chat, _) in broken {
+            let on = if matches!(db, Database::Postgres(_)) {
+                "ON messages"
+            } else {
+                ""
+            };
+            sql(db, format!("DROP TRIGGER reject_{chat} {on}")).await;
+        }
+        // The next sweep goes on at the cursor. It loses and doubles nothing.
+        client.starts.clear();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(
+            client.starts,
+            expected.iter().map(|c| c.3).collect::<Vec<_>>(),
+            "{name}"
+        );
+        let full = [44, 45, 46].map(|chat| (chat, 5, 5, 5, 5)).to_vec();
+        assert_eq!(saved(db).await, (full, 15, "0".into()), "{name}");
+    }
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn an_error_in_one_chat_leaves_the_others() {
+    let (db, _, _dir, a) = setup().await;
+    one_chat_fails(&db, &a).await;
+}
+
+/// The server ends the connection once, in the middle of a page.
+async fn a_cut_connection_costs_one_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
+    sql(
+        db,
+        "CREATE SEQUENCE cuts;
+        CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+            IF nextval(''cuts'')=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+            RETURN NEW; END';
+        CREATE TRIGGER cut BEFORE INSERT ON messages FOR EACH ROW
+            WHEN (NEW.chat_id=44 AND NEW.id=3) EXECUTE FUNCTION cut()"
+            .into(),
+    )
+    .await;
+    let mut client = three_chats();
+    let two = 2.try_into().unwrap();
+    a.sweep(&mut client, time(), two).await.unwrap();
+    let cuts: i64 = sqlx::query_scalar("SELECT last_value FROM cuts")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let (chats, ..) = saved(db).await;
+    assert_eq!(
+        (cuts, &chats[1..]),
+        (1, &[(45, 5, 5, 5, 5), (46, 5, 5, 5, 5)][..])
+    );
+    a.sweep(&mut client, time(), two).await.unwrap();
+    let full = [44, 45, 46].map(|chat| (chat, 5, 5, 5, 5)).to_vec();
+    assert_eq!(saved(db).await, (full, 15, "0".into()));
+    sql(db, "DROP TRIGGER cut ON messages".into()).await;
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn a_lost_database_ends_the_sweep_at_its_first_chat() {
+    let (db, _, _dir, a) = setup().await;
+    let mut client = three_chats();
+    client.lost = Some(db);
+    let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+    assert!(matches!(result, Err(Error::Database)), "{result:?}");
+    assert_eq!(client.starts, [0], "the next chat did start");
+}
+
+#[tokio::test]
+async fn a_stop_in_one_chat_ends_the_sweep() {
+    let (db, _, _dir, a) = setup().await;
+    let mut client = three_chats();
+    client.interrupt = Some(3);
+    let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+    assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+    assert_eq!(client.starts, [0], "the next chat did start");
+    assert_eq!(flag(&db).await, "0");
 }

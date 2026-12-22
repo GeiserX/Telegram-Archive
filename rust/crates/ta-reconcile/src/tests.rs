@@ -772,7 +772,16 @@ async fn a_database_lost_on_the_last_batch_fails_the_pass() {
     let s = Synthetic::default();
     s.reply(vec![message(1, "after").into()]);
     *s.lost.borrow_mut() = Some(p);
-    assert!(run(&store, &s, &config(), vec![42], false).await.is_err());
+    assert!(
+        run(&store, &s, &config(), vec![42, 43], false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        s.requests.borrow().len(),
+        1,
+        "the next chat was still checked"
+    );
 }
 
 #[tokio::test]
@@ -1122,4 +1131,106 @@ async fn a_flood_after_a_failed_batch_resumes_at_the_failed_batch() {
     )
     .unwrap();
     assert_eq!(data["partial"], serde_json::json!({"42": 0}));
+}
+
+/// Two chats with one recent and one old message each. In the first chat one
+/// stored value cannot be read, so its check fails with a database error.
+async fn first_chat_unreadable(sql: &'static str) -> (Database, SqlitePool) {
+    let (db, pool) = fixture().await;
+    sqlx::raw_sql(
+        "DELETE FROM reactions; DELETE FROM messages; DELETE FROM sync_status; DELETE FROM chats;
+         INSERT INTO chats(account_id,id,type,last_synced_message_id) VALUES(1,42,'private',0),(1,43,'private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            SELECT 1,c.id,m.id,m.date,0,0 FROM chats c,
+            (SELECT 7 AS id,datetime('now') AS date UNION SELECT 3,'2020-01-01 00:00:00') m;
+         INSERT INTO sync_status(account_id,chat_id,last_message_id,message_count) VALUES(1,42,7,2),(1,43,7,2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    (db, pool)
+}
+
+async fn passes(pool: &SqlitePool) -> Vec<(i64, bool)> {
+    sqlx::query_as(
+        "SELECT chat_id,full_sync_completed_at IS NOT NULL FROM sync_status ORDER BY chat_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+const RECENT: &str = "UPDATE messages SET id=7.5 WHERE chat_id=42 AND id=7";
+const OLD: &str = "UPDATE messages SET id=3.5 WHERE chat_id=42 AND id=3";
+const CURSOR: &str = "UPDATE sync_status SET full_sync_cursor='x' WHERE chat_id=42";
+
+#[tokio::test]
+async fn an_unreadable_chat_does_not_stop_the_edit_check_or_the_rotation() {
+    let cfg = Config::from_map([
+        ("SYNC_DELETIONS_EDITS", "true"),
+        ("SYNC_DELETIONS_EDITS_DAYS", "30"),
+        ("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", "1000"),
+    ])
+    .unwrap();
+    for (name, broken, requests) in [
+        ("edit check", RECENT, &[vec![7], vec![3]][..]),
+        ("rotation state", CURSOR, &[vec![7], vec![7], vec![3]]),
+        ("rotation", OLD, &[vec![7], vec![7], vec![3]]),
+    ] {
+        for pins in [false, true] {
+            let (db, pool) = first_chat_unreadable(broken).await;
+            let store = Store::new(&db, 1, 10).await.unwrap();
+            let source = Synthetic::default();
+            for _ in requests {
+                source.reply(vec![]);
+            }
+            for _ in 0..2 {
+                source.pins.borrow_mut().push_back(Ok(page(vec![])));
+            }
+            let changes = run(&store, &source, &cfg, vec![42, 43], pins)
+                .await
+                .unwrap();
+            assert_eq!(*source.requests.borrow(), requests, "{name}");
+            assert!(changes.failed_batches > 0, "{name}");
+            assert_eq!(passes(&pool).await, [(42, false), (43, true)], "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_chat_does_not_stop_the_reaction_check_and_is_not_done() {
+    let cfg = Config::from_map([
+        ("REACTION_RESWEEP_DAYS", "30"),
+        ("REACTION_RESWEEP_BATCH_DELAY_SECONDS", "0"),
+    ])
+    .unwrap();
+    let (db, pool) = first_chat_unreadable(RECENT).await;
+    // A third chat waits after a flood, so the progress of the cycle is kept.
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,type,last_synced_message_id) VALUES(1,44,'private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            VALUES(1,44,7,datetime('now'),0,0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let source = Synthetic::default();
+    source
+        .updates
+        .borrow_mut()
+        .extend([reaction_updates(43, 7), Err(flood())]);
+    let changes = run(&store, &source, &cfg, vec![42, 43, 44], false)
+        .await
+        .unwrap();
+    assert_eq!((changes.failed_batches, changes.deferred), (1, 1));
+    assert!(source.updates.borrow().is_empty());
+    let kept = store
+        .meta("reaction_resweep_cycle_done")
+        .await
+        .unwrap()
+        .unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["done"], serde_json::json!([43]));
 }
