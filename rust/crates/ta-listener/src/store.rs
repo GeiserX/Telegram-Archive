@@ -721,11 +721,18 @@ impl Listener<'_> {
                     document: None,
                     reactions: None,
                 };
-                self.archive
+                let inserted = self
+                    .archive
                     .listener()
                     .dispatch(client, &peer, Update::New(m), now)
                     .await?;
-                return Ok((Outcome::Inserted, None, None));
+                // A backup can store the message after the check above.
+                let outcome = if inserted {
+                    Outcome::Inserted
+                } else {
+                    Outcome::Unchanged
+                };
+                return Ok((outcome, None, None));
             }
         }
         // As in 9.x, a service message changes its chat only with a new title. A

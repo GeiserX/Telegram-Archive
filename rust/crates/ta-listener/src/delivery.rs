@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional post-commit delivery. Offline callers never resolve HTTP endpoints.
-use crate::{Error, Hook, Listener, NotificationType, RealtimeConfig, Result};
+use crate::{Error, Hook, Listener, NotificationType, RealtimeConfig, Result, names::LIMIT};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use ta_db::Database;
@@ -9,7 +9,7 @@ use ta_jobs::{
     transcription::{DrainSettings, ProviderOptions, TranscriptionClient, is_transcribable},
 };
 use ta_notify::{
-    event_webhook::{EventWebhookSender, WebhookConfig, WebhookEvent, WebhookStats},
+    event_webhook::{EventWebhookSender, MAX_WAITED, WebhookConfig, WebhookEvent, WebhookStats},
     realtime::RealtimeNotifier,
 };
 use tokio::{
@@ -339,11 +339,13 @@ impl Listener<'_> {
             new_text: new_text.map(str::to_owned),
         };
         let mut outlet = self.outlet();
-        let waits = (notice.message.unnamed || outlet.held.iter().any(|(k, _)| *k == key))
-            && outlet.held.len() < crate::names::LIMIT;
+        // A full wait takes no new message, but still the events of one that waits.
+        let held = outlet.held.iter().any(|(k, _)| *k == key);
+        let limit = if held { MAX_WAITED - 1 } else { LIMIT };
+        let waits = (held || notice.message.unnamed) && outlet.held.len() < limit;
         outlet.held.push((key, notice));
         if !waits {
-            outlet.release(key, None, false);
+            outlet.release(key, None, held);
         }
         waits
     }
@@ -387,6 +389,36 @@ mod tests {
     use super::*;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
     use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn a_full_wait_takes_only_the_events_of_a_message_that_waits() {
+        let cfg = ta_config::Config::from_map([("LISTEN_EDITS", "true")]).unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut l = Listener::open(db, cfg.for_account(1).unwrap(), 100)
+            .await
+            .unwrap();
+        let unnamed = || Before {
+            unnamed: true,
+            ..Before::default()
+        };
+        for id in 1..=LIMIT as i64 {
+            assert!(l.webhook(Hook::MessageNew, (7, id), unnamed(), None).await);
+        }
+        assert!(!l.webhook(Hook::MessageNew, (7, 0), unnamed(), None).await);
+        let mut edits = 0;
+        while l
+            .webhook(Hook::MessageEdited, (7, 1), Before::default(), Some("new"))
+            .await
+        {
+            edits += 1;
+        }
+        // The last edit releases that message, and no other.
+        assert_eq!(edits, MAX_WAITED - 1 - LIMIT);
+        let outlet = l.outlet();
+        assert_eq!(outlet.held.len(), LIMIT - 1);
+        assert!(outlet.held.iter().all(|(key, _)| *key != (7, 1)));
+    }
 
     #[tokio::test]
     async fn a_stalled_viewer_holds_back_nothing_and_each_push_ends_at_its_deadline() {
