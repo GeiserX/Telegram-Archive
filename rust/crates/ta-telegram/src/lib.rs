@@ -190,9 +190,13 @@ impl Backup<'_> {
     fn read_error(&self, error: InvocationError) -> Error {
         // An interrupted connection can drop a pending oneshot while its
         // pool remains healthy. A fresh read then creates a new connection.
-        if matches!(error, InvocationError::Dropped(_))
-            && self.account.is_some_and(Account::running)
-        {
+        // After a refused key, that connection tries the saved key again.
+        let lost = match error {
+            InvocationError::Dropped(_) => self.account.is_some_and(Account::running),
+            InvocationError::Session(_) => self.account.is_some_and(Account::key_refused),
+            _ => false,
+        };
+        if lost {
             Error::Disconnected
         } else {
             error.into()

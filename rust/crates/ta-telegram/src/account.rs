@@ -185,7 +185,7 @@ fn digits(value: &str) -> Zeroizing<String> {
     digits
 }
 
-fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
+pub(crate) fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
     let expected = digits(expected);
     !expected.is_empty() && returned.is_some_and(|s| digits(s) == expected)
 }
@@ -363,7 +363,7 @@ impl Account {
             prompt,
         )
         .await?;
-        account.finish_login(phone).await
+        account.finish_login(dir, phone).await
     }
 
     async fn fresh(dir: &Path, options: Options, phone: &str, api_hash: &str) -> Result<Self> {
@@ -374,10 +374,11 @@ impl Account {
         Self::start(dir, &options, true).await
     }
 
-    async fn finish_login(mut self, phone: &str) -> Result<Self> {
+    async fn finish_login(mut self, dir: &Path, phone: &str) -> Result<Self> {
         if let Err(e) = self.verify(phone).await {
             return Err(reject_login(e, self.client.sign_out()).await);
         }
+        self.keep_copy(dir, phone).await;
         Ok(self)
     }
 
@@ -475,14 +476,18 @@ impl Account {
                 Err(e) => return Err(e),
             }
         }
-        let mut account = Self::start(dir, &options, false).await?;
+        let store = crate::store::resume(&crate::telethon::store_dir(dir), phone).await?;
+        let mut account = Self::start_prepared(store, &options).await?;
         let checked = tokio::select! {
             biased;
             checked = account.verify(phone) => checked,
             () = stop.as_mut() => Err(Error::Cancelled),
         };
         match checked {
-            Ok(()) => Ok(account),
+            Ok(()) => {
+                account.keep_copy(dir, phone).await;
+                Ok(account)
+            }
             Err(e) => {
                 let _ = account.shutdown().await;
                 Err(e)
@@ -584,6 +589,25 @@ impl Account {
         }
         self.me = users.into_iter().next().unwrap();
         Ok(())
+    }
+
+    pub(crate) fn key_refused(&self) -> bool {
+        let store = self.store.as_ref();
+        store.is_some_and(|store| store.key_refused.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Best effort: a login that works must not fail for its copy.
+    async fn keep_copy(&self, dir: &Path, phone: &str) {
+        let dir = crate::telethon::store_dir(dir);
+        let Some(store) = &self.store else { return };
+        if store.keep_copy(&dir, phone).await.is_err() {
+            ta_say::say!(
+                Warn,
+                "connection",
+                "Could not save a copy of the session in {}. The login works without it.",
+                dir.display()
+            );
+        }
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -688,7 +712,8 @@ impl Drop for Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::ready;
+    use crate::store::tests::{home, logged_in};
+    use std::{future::ready, sync::atomic::Ordering};
 
     #[test]
     fn paid_login_is_an_error_and_ordinary_challenges_keep_the_code_hash() {
@@ -989,6 +1014,78 @@ mod tests {
             let result = Account::start(&dir, &options, true).await;
             assert!(matches!(result, Err(Error::Invalid(_))));
             assert!(!dir.exists());
+        }
+    }
+
+    /// Does what grammers does after the transport error 404: it stores a new key
+    /// before it uses the connection (`create_connection` in its sender pool).
+    struct NotFound {
+        store: Arc<Store>,
+        /// How many of the next connections meet the error.
+        times: std::sync::atomic::AtomicUsize,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::Wire for NotFound {
+        fn send(
+            &self,
+            dc: i32,
+            _: Vec<u8>,
+        ) -> futures_util::future::BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            Box::pin(async move {
+                let sent = self.sent.fetch_add(1, Ordering::AcqRel);
+                if sent < self.times.load(Ordering::Acquire) {
+                    let mut dc = self.store.dc_option(dc)?.unwrap();
+                    dc.auth_key = Some([100 + sent as u8; 256]);
+                    self.store.set_dc_option(&dc).await?;
+                    panic!("a new key replaced the login");
+                }
+                Ok(crate::tl::Serializable::to_bytes(&Vec::<
+                    crate::tl::enums::User,
+                >::new()))
+            })
+        }
+    }
+
+    /// Error 404 once: the next attempt uses the old key. Every time: the read
+    /// ends as a lost connection does, after the same number of waits.
+    #[tokio::test]
+    async fn a_refused_key_is_tried_again_with_the_waits_of_a_lost_connection() {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+        let root = tempfile::tempdir().unwrap();
+        for (times, attempts) in [(1, 2), (usize::MAX, 4)] {
+            let dir = root.path().join(attempts.to_string());
+            let store = logged_in(&dir, 7, "+10000000001").await;
+            let before = home(&store).auth_key;
+            store.close().await.unwrap();
+            let account = Account::start(&dir, &Options::new(1), false).await.unwrap();
+            let wire = NotFound {
+                store: account.store.clone().unwrap(),
+                times: times.into(),
+                sent: 0.into(),
+            };
+            let backup = crate::Backup {
+                wire: &wire,
+                session: &*account.handle.session,
+                retry: Retry::quick(3, WAIT),
+                account: Some(&account),
+            };
+            let start = std::time::Instant::now();
+            let read = backup
+                .read(&crate::tl::functions::users::GetUsers { id: vec![] })
+                .await;
+            match read {
+                Ok(_) => assert_eq!(times, 1),
+                Err(e) => assert!(matches!(e, Error::Disconnected), "{e:?}"),
+            }
+            assert_eq!(wire.sent.load(Ordering::Acquire), attempts);
+            assert!(start.elapsed() >= WAIT * (attempts as u32 - 1));
+            assert!(home(&wire.store).auth_key == before);
+            drop(wire);
+            account.shutdown_and_close().await.unwrap();
+            let store = crate::store::open(&dir, false).await.unwrap();
+            assert!(home(&store).auth_key == before);
+            store.close().await.unwrap();
         }
     }
 }

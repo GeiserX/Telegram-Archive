@@ -1,1 +1,2 @@
 - A backup stores the icon of a chat folder again, and updates it when it changes or is removed.
+- A Telegram login survives a damaged session file again. v10 keeps a copy of the last working session and puts it back when the session file is missing or damaged. When Telegram does not recognise the saved key for a moment, the key is kept and tried again ([#715](https://github.com/GeiserX/Telegram-Archive/issues/715)).

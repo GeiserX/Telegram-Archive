@@ -64,6 +64,21 @@ impl Retry {
         backoff: Backoff::FIXED,
     };
 
+    /// A short fixed wait between the attempts.
+    #[cfg(test)]
+    pub(crate) fn quick(retries: u32, wait: Duration) -> Self {
+        let backoff = Backoff {
+            base: wait,
+            cap: wait,
+            ..Backoff::FIXED
+        };
+        Self {
+            retries,
+            max_wait: wait,
+            backoff,
+        }
+    }
+
     /// Snapshot the process settings once per client. Explicit policies can still
     /// override the attempt count and wait ceiling for deferred background work.
     pub fn from_env() -> Self {
