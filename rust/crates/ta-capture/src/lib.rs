@@ -109,7 +109,7 @@ pub async fn sweep(
         db,
         account: archive.account_id(),
     };
-    normalize_capture(&mut config, &store.chat_ids().await?);
+    normalize_capture(&mut config, &store.chat_kinds().await?);
     let source = account.backup();
     let followed = store
         .followed(config.base.follow_chat_migrations)
@@ -123,8 +123,27 @@ pub async fn sweep(
     client.run(&archive).await
 }
 
-fn normalize_capture(config: &mut AccountScopedConfig<'_>, archived: &ta_config::Ids) {
-    let (skips, excludes) = config.filters.conflicting_entries(archived);
+fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String)]) {
+    let archived = chats.iter().map(|(id, _)| *id).collect();
+    let (corrected, unresolved) = config.normalize_filter_ids(&archived);
+    let mut excluded = ta_config::Ids::new();
+    if !config.whitelist_mode() {
+        for (id, kind) in chats {
+            let kind = ta_config::ChatKind {
+                is_user: kind == "private",
+                is_bot: kind == "bot",
+                is_group: matches!(kind.as_str(), "group" | "supergroup"),
+                is_channel: kind == "channel",
+            };
+            if config.explicitly_excluded(*id, kind) {
+                excluded.insert(*id);
+            }
+        }
+    }
+    let (skips, excludes, priorities) = config
+        .account
+        .filters
+        .conflicting_entries(&archived, &excluded);
     if skips > 0 && config.base.media.download_media {
         let noun = if skips == 1 { "entry" } else { "entries" };
         eprintln!(
@@ -137,7 +156,12 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, archived: &ta_config:
             "WARNING: {excludes} {noun} in the exclude lists did not match an archived chat, but another configured chat has the same number. It is still eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
         );
     }
-    let (corrected, unresolved) = config.normalize_filter_ids(archived);
+    if priorities > 0 {
+        let noun = if priorities == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {priorities} {noun} in PRIORITY_CHAT_IDS did not match an archived chat, but another configured chat has the same number. To give that chat priority, write its full ID as shown in the archive."
+        );
+    }
     if corrected > 0 {
         eprintln!("Capture filters: auto-corrected {corrected} configured ID(s).");
     }

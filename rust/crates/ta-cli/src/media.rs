@@ -134,7 +134,22 @@ async fn cleanup(
     if !cfg.media.skip_media_delete_existing || skip.is_empty() {
         return Ok(());
     }
-    let kept = skip.difference(&input.filters.skip_media_chat_ids).count();
+    let mut kept = 0;
+    for &chat in skip.difference(&input.filters.skip_media_chat_ids) {
+        if !report.completed.contains(&chat) {
+            continue;
+        }
+        let (has_media,): (bool,) = rows!(
+            db,
+            fetch_one,
+            "SELECT EXISTS(SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2
+                 UNION ALL SELECT 1 FROM media_versions WHERE account_id=$1 AND chat_id=$2)",
+            i64::from(report.account_id),
+            chat,
+        )
+        .map_err(|_| ta_backup::Error::Storage)?;
+        kept += usize::from(has_media);
+    }
     if kept > 0 {
         ta_say::err!(
             "WARNING: SKIP_MEDIA_DELETE_EXISTING kept media for {kept} skipped chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."

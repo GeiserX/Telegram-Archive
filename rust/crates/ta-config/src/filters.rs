@@ -225,20 +225,17 @@ impl AccountFilters {
         self.should_backup_chat_type(kind)
     }
 
-    fn chat_id_lists(&mut self) -> [&mut Ids; 11] {
-        [
-            &mut self.chat_ids,
-            &mut self.priority_chat_ids,
-            &mut self.skip_media_chat_ids,
-            &mut self.global.include_ids,
-            &mut self.global.exclude_ids,
-            &mut self.private.include_ids,
-            &mut self.private.exclude_ids,
-            &mut self.groups.include_ids,
-            &mut self.groups.exclude_ids,
-            &mut self.channels.include_ids,
-            &mut self.channels.exclude_ids,
-        ]
+    pub fn include_ids(&self) -> Ids {
+        [&self.global, &self.private, &self.groups, &self.channels]
+            .into_iter()
+            .flat_map(|scope| scope.include_ids.iter().copied())
+            .collect()
+    }
+
+    fn requested_ids(&self) -> Ids {
+        let mut requested = self.include_ids();
+        requested.extend(&self.chat_ids);
+        requested
     }
 
     pub fn exclude_ids(&self) -> Ids {
@@ -248,41 +245,61 @@ impl AccountFilters {
             .collect()
     }
 
-    /// Entries protected from correction because a different configured
-    /// spelling already identifies a chat in this account's archive.
-    pub fn conflicting_entries(&mut self, existing: &Ids) -> (usize, usize) {
-        let configured = self
-            .chat_id_lists()
-            .iter()
-            .flat_map(|set| set.iter().copied())
-            .collect::<Ids>();
-        let count = |set: &Ids| {
+    /// Count conflicts in the original lists. A chat already excluded by a
+    /// matching rule is not a missed skip or priority request.
+    pub fn conflicting_entries(&self, existing: &Ids, excluded: &Ids) -> (usize, usize, usize) {
+        let requested = self.requested_ids();
+        let exclusions = self.exclude_ids();
+        let mut all = requested.clone();
+        all.extend(&exclusions);
+        all.extend(&self.priority_chat_ids);
+        all.extend(&self.skip_media_chat_ids);
+        let count = |set: &Ids, reserved: &Ids, covered: &Ids| {
             set.iter()
                 .filter(|&&id| {
                     !existing.contains(&id)
                         && forms(id).any(|other| {
                             existing.contains(&other)
-                                && configured.contains(&other)
-                                && !set.contains(&other)
+                                && reserved.contains(&other)
+                                && !covered.contains(&other)
+                                && !excluded.contains(&other)
                         })
                 })
                 .count()
         };
-        (count(&self.skip_media_chat_ids), count(&self.exclude_ids()))
+        (
+            count(&self.skip_media_chat_ids, &all, &self.skip_media_chat_ids),
+            count(&exclusions, &requested, &self.global.exclude_ids),
+            count(&self.priority_chat_ids, &all, &self.priority_chat_ids),
+        )
     }
 
     pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
-        // Snapshot before changing any list. A repeated ID is one spelling,
-        // even if it appears in both CHAT_IDS and SKIP_MEDIA_CHAT_IDS.
-        let whitelist = self.whitelist_mode();
-        let sets = self.chat_id_lists();
-        let configured: Ids = sets.iter().flat_map(|set| set.iter().copied()).collect();
-        let mut counts = (0, 0);
-        for set in sets {
-            let (corrected, unresolved) = normalize_list(set, existing, &configured, whitelist);
+        // Freeze reservations before editing any list. The same spelling
+        // repeated across lists never competes with itself.
+        let requested = self.requested_ids();
+        let mut selection = requested.clone();
+        selection.extend(self.exclude_ids());
+        let mut all = selection.clone();
+        all.extend(&self.priority_chat_ids);
+        all.extend(&self.skip_media_chat_ids);
+        let mut counts = normalize_list(&mut self.chat_ids, existing, &selection, true);
+        let mut normalize = |set: &mut Ids, reserved: &Ids| {
+            let (corrected, unresolved) = normalize_list(set, existing, reserved, false);
             counts.0 += corrected;
             counts.1 += unresolved;
+        };
+        for scope in [
+            &mut self.global,
+            &mut self.private,
+            &mut self.groups,
+            &mut self.channels,
+        ] {
+            normalize(&mut scope.include_ids, &selection);
+            normalize(&mut scope.exclude_ids, &requested);
         }
+        normalize(&mut self.priority_chat_ids, &all);
+        normalize(&mut self.skip_media_chat_ids, &all);
         counts
     }
 }

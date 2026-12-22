@@ -619,7 +619,8 @@ fn filter_normalization_preserves_separately_configured_peers() {
                     "an archived peer replaced a configured peer"
                 );
                 assert_eq!(view.global.exclude_ids, Ids::from([7, marked]));
-                assert_eq!(counts, (0, 2));
+                // Only the whitelist lookup must retry the missing spelling.
+                assert_eq!(counts, (0, 1));
             }
         }
         let mut lone = Ids::from([7]);
@@ -651,8 +652,9 @@ fn account_wide_corrections_never_merge_distinct_configured_peers() {
         "GROUPS_EXCLUDE_CHAT_IDS",
         "CHANNELS_EXCLUDE_CHAT_IDS",
     ] {
+        // Both auxiliary lists still respect every configured spelling.
         let anchor = if key == "PRIORITY_CHAT_IDS" {
-            "CHAT_IDS"
+            "SKIP_MEDIA_CHAT_IDS"
         } else {
             "PRIORITY_CHAT_IDS"
         };
@@ -661,8 +663,8 @@ fn account_wide_corrections_never_merge_distinct_configured_peers() {
             let mut scope = cfg.for_account(1).unwrap();
             scope.normalize_filter_ids(&Ids::from([channel]));
             assert_eq!(
-                if anchor == "CHAT_IDS" {
-                    &scope.chat_ids
+                if anchor == "SKIP_MEDIA_CHAT_IDS" {
+                    &scope.skip_media_chat_ids
                 } else {
                     &scope.priority_chat_ids
                 },

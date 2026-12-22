@@ -2755,7 +2755,7 @@ fn capture_reports_only_filter_counts_on_each_run() {
         for _ in 0..2 {
             normalize_capture(
                 &mut cfg.for_account(1).unwrap(),
-                &ta_config::Ids::from([-123456789]),
+                &[(-123456789, "group".into())],
             );
         }
         return;
