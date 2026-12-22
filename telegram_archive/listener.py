@@ -38,6 +38,7 @@ from .avatar_utils import avatar_photo_id, get_avatar_paths
 from .config import AccountConfig, Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .custom_emoji import CUSTOM_EMOJI_BATCH, fetch_custom_emoji
 from .db import DatabaseAdapter, create_adapter
+from .db.cleaning import error_class, is_data_error, log_set_aside, safe_detail
 from .db.models import account_metadata_key
 from .event_webhook import EventWebhookSender
 from .map_preview import fetch_map_preview
@@ -1222,7 +1223,8 @@ class TelegramListener:
                 "downloaded": True,
             }
         except Exception as e:
-            logger.warning(f"Failed to download media for message {message.id}: {describe_exception(e)}")
+            detail = safe_detail(e, describe_exception(e))
+            logger.warning(f"Failed to download media for message {message.id}: {detail}")
             return None
 
     async def _store_map_preview(self, message, chat_id: int, media_type: str, existing: dict | None) -> dict | None:
@@ -1779,7 +1781,7 @@ class TelegramListener:
 
             except Exception as e:
                 self.stats["errors"] += 1
-                logger.error(f"Error processing edit event: {e}", exc_info=True)
+                logger.error(f"Error processing edit event: {safe_detail(e, e)}", exc_info=not is_data_error(e))
 
         @self.client.on(events.MessageDeleted)
         async def on_message_deleted(event: events.MessageDeleted.Event) -> None:
@@ -2107,7 +2109,10 @@ class TelegramListener:
                 # No exc_info: the traceback ends with the raw exception repr, so an
                 # OSError would print the media path that describe_exception
                 # just removed. Type and (where safe) message are kept.
-                logger.error(f"Error in new message handler: {describe_exception(e)}")
+                if is_data_error(e):
+                    log_set_aside("message", chat_id, event.message.id, error_class(e), self.config)
+                else:
+                    logger.error(f"Error in new message handler: {describe_exception(e)}")
             finally:
                 self._new_messages_in_flight.discard(in_flight)
             return stored
@@ -2278,7 +2283,7 @@ class TelegramListener:
 
             except Exception as e:
                 self.stats["errors"] += 1
-                logger.error(f"Error in chat action handler: {e}", exc_info=True)
+                logger.error(f"Error in chat action handler: {safe_detail(e, e)}", exc_info=not is_data_error(e))
 
         # Note: Album handling removed - NewMessage handler captures grouped_id for album grouping
         # The viewer groups messages by grouped_id automatically

@@ -73,6 +73,15 @@ from ..message_utils import (
 )
 from ..transcription_contract import TRANSCRIBABLE_DOCUMENT_MIME_PREFIXES, TRANSCRIBABLE_TYPES
 from .base import DatabaseManager
+from .cleaning import (
+    SEARCHABLE_TEXT_LENGTH,
+    clean_json,
+    clean_json_text,
+    clean_values,
+    error_class,
+    is_data_error,
+    is_text_too_big,
+)
 from .fts import (
     PG_TRANSCRIPT_TSQUERY_FROM_SEARCH,
     PG_TSQUERY_FROM_SEARCH,
@@ -331,28 +340,6 @@ def _strip_tz(dt: datetime | None) -> datetime | None:
 
 def _is_nonblank_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
-
-
-def _strip_nul(value: str | None) -> str | None:
-    """Replace NUL bytes so PostgreSQL never rejects the row (None passes through).
-
-    PostgreSQL text columns reject \\x00 outright while SQLite stores it, and
-    every ``create_audit_log`` caller swallows the resulting exception — so a
-    NUL smuggled into a login field left NO audit row on PostgreSQL. Replacement
-    (not deletion) keeps a NUL-suffixed impersonation of an existing username
-    distinguishable from the genuine one in the audit trail. Other C0 control
-    characters are accepted by both backends and pass through untouched.
-    """
-    if value is None:
-        return None
-    return value.replace("\x00", "�")
-
-
-def _clamp(value: str | None, max_length: int) -> str | None:
-    """Truncate a value to its column width, NUL-scrubbed (None passes through)."""
-    if value is None:
-        return None
-    return _strip_nul(value)[:max_length]
 
 
 def _has_raw_payload(value: Any) -> bool:
@@ -1198,6 +1185,21 @@ def retry_on_locked(
     return decorator
 
 
+def shorten_refused_text(func):
+    """Run an edit again with less text when PostgreSQL's search column refuses it (``_write_message``)."""
+
+    @wraps(func)
+    async def wrapper(self, chat_id, message_id, new_text, edit_date, **kwargs):
+        try:
+            return await func(self, chat_id, message_id, new_text, edit_date, **kwargs)
+        except Exception as e:
+            if not is_text_too_big(e):
+                raise
+        return await func(self, chat_id, message_id, new_text[:SEARCHABLE_TEXT_LENGTH], edit_date, **kwargs)
+
+    return wrapper
+
+
 def _is_statement_timeout(exc: BaseException) -> bool:
     """PostgreSQL's statement_timeout firing (SQLSTATE 57014), as SQLAlchemy wraps it."""
     orig = getattr(exc, "orig", None)
@@ -1247,6 +1249,20 @@ class DatabaseAdapter:
         # The What changed cursor key, read (or made) once; see changes_cursor_key.
         self._changes_cursor_key: bytes | None = None
 
+    def _clean(self, model: type, values: dict[str, Any]) -> dict[str, Any]:
+        """``values`` as this database can store them (``clean_values``)."""
+        return clean_values(model, values, postgresql=not self._is_sqlite)
+
+    def _clean_json(self, value: Any) -> Any:
+        """A JSON column's value, serialized or not, as this database can store it.
+
+        Also for a stored value that a read is compared with: rows from before
+        the cleaning can hold an escaped U+0000, and that is no change.
+        """
+        if self._is_sqlite or not value:
+            return value
+        return clean_json_text(value) if isinstance(value, str) else clean_json(value)
+
     def _serialize_raw_data(self, raw_data: Any) -> str:
         """
         Safely serialize raw_data to JSON.
@@ -1285,7 +1301,7 @@ class DatabaseAdapter:
     def _message_values(self, message_data: dict[str, Any], account_id: int) -> dict[str, Any]:
         sender_name = message_data.get("sender_name")
         sender_name = sender_name.strip() if _is_nonblank_text(sender_name) else None
-        return {
+        values = {
             # Always explicit, never the column's server default: an INSERT
             # missing a server-defaulted PK column makes SQLAlchemy append
             # RETURNING for it, and on the ON CONFLICT DO NOTHING path that
@@ -1310,6 +1326,7 @@ class DatabaseAdapter:
             "is_deleted": message_data.get("is_deleted", 0),
             "deleted_at": _strip_tz(message_data.get("deleted_at")),
         }
+        return self._clean(Message, values)
 
     def _insert_message_stmt(self, values: dict[str, Any]):
         if self._is_sqlite:
@@ -1388,6 +1405,8 @@ class DatabaseAdapter:
             "source": source,
             "rich_message": json.dumps(rich_message) if rich_message else None,
         }
+        # After the hash: it identifies versions stored before the cleaning too.
+        values = self._clean(MessageVersion, values)
         try:
             async with session.begin_nested():
                 result = await session.execute(self._insert_message_version_stmt(values))
@@ -1401,8 +1420,7 @@ class DatabaseAdapter:
             return False
         return bool(result.rowcount)
 
-    @staticmethod
-    async def _formatting_collision_hash(session, values: dict[str, Any], entities: list | None) -> str | None:
+    async def _formatting_collision_hash(self, session, values: dict[str, Any], entities: list | None) -> str | None:
         """The hash to keep a version under when its frozen hash holds other formatting, else None.
 
         None when the stored row is this very version (same entities), and
@@ -1421,7 +1439,7 @@ class DatabaseAdapter:
         ).first()
         if stored is None or stored.source is None:
             return None
-        if (_json_or_none(stored.entities) or None) == (entities or None):
+        if self._clean_json(_json_or_none(stored.entities) or None) == self._clean_json(entities or None):
             return None
         return _formatted_message_version_hash(
             values["chat_id"], values["message_id"], values["text"], values["date"], entities
@@ -1555,7 +1573,7 @@ class DatabaseAdapter:
                 continue
             payload = _raw_data_dict(row.payload)
             if payload is not None:
-                newest[row.kind] = payload
+                newest[row.kind] = self._clean_json(payload)
         return newest
 
     async def _insert_snapshot_rows(
@@ -1609,19 +1627,20 @@ class DatabaseAdapter:
         """
         if not observed:
             return []
+        observed = self._clean_json(observed)
         async with self.db_manager.async_session_factory() as session:
             snapshot = await self._load_message_snapshot(session, account_id, chat_id, message_id)
             if snapshot is None:
                 return None
             newest = await self._newest_snapshot_states(session, account_id, chat_id, message_id)
-            rows, fills = _snapshot_plan(snapshot.raw_data, newest, observed)
+            rows, fills = _snapshot_plan(self._clean_json(snapshot.raw_data), newest, observed)
             if not rows and not fills:
                 return []
             existing = await self._load_message_for_update(session, account_id, chat_id, message_id)
             if existing is None:
                 return None
             newest = await self._newest_snapshot_states(session, account_id, chat_id, message_id)
-            rows, fills = _snapshot_plan(existing.raw_data, newest, observed)
+            rows, fills = _snapshot_plan(self._clean_json(existing.raw_data), newest, observed)
             await self._insert_snapshot_rows(session, account_id, chat_id, message_id, rows, source=source)
             if fills:
                 await session.execute(
@@ -1745,7 +1764,7 @@ class DatabaseAdapter:
         if _raw_data_dict(values.get("raw_data")) is None:
             return False
         entities, rich_message = _formatting_state(values.get("raw_data"))
-        return any(_known_formatting_changes(existing.raw_data, entities, rich_message))
+        return any(_known_formatting_changes(self._clean_json(existing.raw_data), entities, rich_message))
 
     @staticmethod
     def _is_upsert_media_edit(existing: Message, message_data: dict[str, Any], values: dict[str, Any]) -> bool:
@@ -1892,7 +1911,7 @@ class DatabaseAdapter:
         snapshot_fills: dict[str, dict] = {}
         if observed:
             newest = await self._newest_snapshot_states(session, values["account_id"], values["chat_id"], values["id"])
-            snapshot_rows, snapshot_fills = _snapshot_plan(snapshot.raw_data, newest, observed)
+            snapshot_rows, snapshot_fills = _snapshot_plan(self._clean_json(snapshot.raw_data), newest, observed)
             if source not in _TELEGRAM_READ_SOURCES:
                 snapshot_rows = []
         if (
@@ -1912,7 +1931,7 @@ class DatabaseAdapter:
         if observed:
             # Decided again under the row lock: another writer may have added a state.
             newest = await self._newest_snapshot_states(session, existing.account_id, existing.chat_id, existing.id)
-            snapshot_rows, snapshot_fills = _snapshot_plan(existing.raw_data, newest, observed)
+            snapshot_rows, snapshot_fills = _snapshot_plan(self._clean_json(existing.raw_data), newest, observed)
             if source not in _TELEGRAM_READ_SOURCES:
                 snapshot_rows = []
         if self._older_read_text_to_keep(existing, message_data, values):
@@ -2294,7 +2313,21 @@ class DatabaseAdapter:
         the model's Python-side default mints one on the INSERT branch, and the
         DO UPDATE branch never touches the column, so a ref is stable for the
         life of the row.
+
+        A chat row whose details the database refuses is written with its id
+        and type alone: its messages point at it and must not wait for it.
         """
+        try:
+            return await self._write_chat(chat_data, account_id=account_id)
+        except Exception as e:
+            if not is_data_error(e):
+                raise
+            logger.warning("The database refused a chat's details (%s); its messages continue", error_class(e))
+        bare = {key: chat_data[key] for key in ("id", "type") if key in chat_data}
+        return await self._write_chat(bare, account_id=account_id)
+
+    async def _write_chat(self, chat_data: dict[str, Any], *, account_id: int) -> int:
+        """The upsert of ``upsert_chat``, in its own transaction."""
         async with self.db_manager.async_session_factory() as session:
             values = {
                 "account_id": account_id,
@@ -2313,6 +2346,7 @@ class DatabaseAdapter:
                 "account_deleted_at": None,
                 "updated_at": utcnow_naive(),
             }
+            values = self._clean(Chat, values)
 
             # Build update set from only the fields explicitly provided in chat_data.
             # This prevents partial upserts (e.g. from the listener) from resetting
@@ -2816,6 +2850,7 @@ class DatabaseAdapter:
                     values[key] = user_data.get(key)
             if "is_bot" in user_data:
                 values["is_bot"] = 1 if user_data.get("is_bot") else 0
+            values = self._clean(User, values)
 
             insert_fn = sqlite_insert if self._is_sqlite else pg_insert
             update_set: dict[str, Any] = {}
@@ -2836,30 +2871,67 @@ class DatabaseAdapter:
 
         v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
         """
-        async with self.db_manager.async_session_factory() as session:
-            emoji_ids, created = await self._insert_or_update_message(session, message_data, account_id=account_id)
-            await self._note_custom_emoji(session, emoji_ids)
-            await session.commit()
-            return created
+        return await self._write_message(message_data, account_id=account_id)
 
-    @retry_on_locked()
-    async def insert_messages_batch(self, messages_data: list[dict[str, Any]], *, account_id: int) -> None:
-        """Insert multiple message records in a single transaction.
+    async def _write_message(self, message_data: dict[str, Any], *, account_id: int) -> bool:
+        """One message in its own transaction; a text too big for the search column is stored shortened."""
+        try:
+            return await self._write_messages([message_data], account_id=account_id)
+        except Exception as e:
+            if not is_text_too_big(e) or not message_data.get("text"):
+                raise
+        shortened = {**message_data, "text": message_data["text"][:SEARCHABLE_TEXT_LENGTH]}
+        created = await self._write_messages([shortened], account_id=account_id)
+        if created:
+            logger.warning(
+                "Message %s has too much text for the search index; its first %d characters are stored",
+                message_data["id"],
+                SEARCHABLE_TEXT_LENGTH,
+            )
+        return created
 
-        v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
-        """
-        if not messages_data:
-            return
-
+    async def _write_messages(self, messages_data: list[dict[str, Any]], *, account_id: int) -> bool:
+        """Write messages in one transaction; True when the archive did not hold the last one before."""
         async with self.db_manager.async_session_factory() as session:
             emoji_ids: set[int] = set()
+            created = False
             for m in messages_data:
-                ids, _ = await self._insert_or_update_message(session, m, account_id=account_id)
+                ids, created = await self._insert_or_update_message(session, m, account_id=account_id)
                 emoji_ids |= ids
             # Once for the whole batch, sorted: two writers that meet the same
             # new ids then take them in the same order and never deadlock.
             await self._note_custom_emoji(session, emoji_ids)
             await session.commit()
+            return created
+
+    @retry_on_locked()
+    async def insert_messages_batch(self, messages_data: list[dict[str, Any]], *, account_id: int) -> dict[int, str]:
+        """Insert multiple message records in a single transaction.
+
+        When the database refuses a value, the transaction is rolled back and
+        each message is written in its own. Returns the messages that could
+        not be stored even so, id to error class: normally empty. Every other
+        error is raised, as for a whole batch.
+
+        v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
+        """
+        refused: dict[int, str] = {}
+        if not messages_data:
+            return refused
+        try:
+            await self._write_messages(messages_data, account_id=account_id)
+            return refused
+        except Exception as e:
+            if not is_data_error(e):
+                raise
+        for m in messages_data:
+            try:
+                await self._write_message(m, account_id=account_id)
+            except Exception as e:
+                if not is_data_error(e):
+                    raise
+                refused[m["id"]] = error_class(e)
+        return refused
 
     async def get_messages_by_date_range(
         self,
@@ -3591,6 +3663,7 @@ class DatabaseAdapter:
             return row[0] if row else None
 
     @retry_on_locked()
+    @shorten_refused_text
     async def update_message_text(
         self,
         chat_id: int,
@@ -3647,6 +3720,8 @@ class DatabaseAdapter:
         edit as usual.
         """
         edit_date = _strip_tz(edit_date)
+        new_text = self._clean(Message, {"text": new_text})["text"]
+        entities, rich_message = self._clean_json(entities), self._clean_json(rich_message)
         async with self.db_manager.async_session_factory() as session:
             message = await self._load_message_for_update(session, account_id, chat_id, message_id)
             if message is None:
@@ -3657,7 +3732,7 @@ class DatabaseAdapter:
 
             archived_entities, archived_rich_message = _formatting_state(message.raw_data)
             entities_changed, rich_changed = (
-                _known_formatting_changes(message.raw_data, entities, rich_message)
+                _known_formatting_changes(self._clean_json(message.raw_data), entities, rich_message)
                 if update_entities and not edit_hide
                 else (False, False)
             )
@@ -4961,6 +5036,7 @@ class DatabaseAdapter:
         replaced the media never lands in the new media's row. None means
         nothing was written to the message's current media.
         """
+        media_data = self._clean(Media, media_data)
         async with self.db_manager.async_session_factory() as session:
             media_id = media_data["id"]
             if media_data.get("telegram_file_id") is not None:
@@ -6153,6 +6229,7 @@ class DatabaseAdapter:
         """
         if not payload:
             return False
+        payload = self._clean_json(payload)
         async with self.db_manager.async_session_factory() as session:
             message = await self._load_message_for_update(session, account_id, chat_id, message_id)
             if message is None:
@@ -7068,7 +7145,7 @@ class DatabaseAdapter:
             # emoji are summed defensively; the extractor yields one entry per emoji).
             desired: dict[str, int] = {}
             for entry in observed:
-                emoji = entry.get("emoji")
+                emoji = self._clean(Reaction, {"emoji": entry.get("emoji")})["emoji"]
                 if not emoji:
                     continue
                 count = int(entry.get("count", 0) or 0)
@@ -7076,7 +7153,8 @@ class DatabaseAdapter:
                     # A zero/negative count is "absent", not a live reaction — leave it
                     # out of `desired` so the emoji is tombstoned/removed below.
                     continue
-                desired[emoji] = desired.get(emoji, 0) + count
+                # Two long emojis can be one after the cut: their counts are added.
+                desired[emoji] = self._clean(Reaction, {"count": desired.get(emoji, 0) + count})["count"]
 
             now = utcnow_naive()
             # Listener confirmations and timed backup receipts share one
@@ -7399,6 +7477,7 @@ class DatabaseAdapter:
         values = {key: value for key, value in values.items() if key in allowed}
         if not values:
             return
+        values = self._clean(CustomEmoji, values)
         async with self.db_manager.async_session_factory() as session:
             await session.execute(update(CustomEmoji).where(CustomEmoji.document_id == document_id).values(**values))
             await session.commit()
@@ -10091,6 +10170,7 @@ class DatabaseAdapter:
                 "date": _strip_tz(topic_data.get("date")),
                 "updated_at": utcnow_naive(),
             }
+            values = self._clean(ForumTopic, values)
 
             update_set = {
                 "title": values["title"],
@@ -10196,6 +10276,7 @@ class DatabaseAdapter:
                 "sort_order": folder_data.get("sort_order", 0),
                 "updated_at": utcnow_naive(),
             }
+            values = self._clean(ChatFolder, values)
 
             update_set = {
                 "title": values["title"],
@@ -10516,19 +10597,20 @@ class DatabaseAdapter:
         # a bare `except Exception: logger.warning(...)`, so on PostgreSQL a
         # failed login with a 300-character username left NO audit record at all
         # while the same attack was fully logged on SQLite. NUL bytes kill the
-        # insert the same way (_strip_nul), including in the width-less
+        # insert the same way, including in the width-less
         # user_agent Text column. A scrubbed audit row beats a missing one.
         async with self.db_manager.async_session_factory() as session:
-            entry = ViewerAuditLog(
-                username=_clamp(username, 255),
-                role=_clamp(role, 20),
-                action=_clamp(action, 100),
-                endpoint=_clamp(endpoint, 255),
-                chat_id=chat_id,
-                ip_address=_clamp(ip_address, 45),
-                user_agent=_strip_nul(user_agent),
-            )
-            session.add(entry)
+            entry = {
+                "username": username,
+                "role": role,
+                "action": action,
+                "endpoint": endpoint,
+                "chat_id": chat_id,
+                "ip_address": ip_address,
+                "user_agent": user_agent,
+            }
+            # On SQLite too: both backends keep the same audit row.
+            session.add(ViewerAuditLog(**clean_values(ViewerAuditLog, entry, postgresql=True)))
             await session.commit()
 
     async def get_audit_logs(
