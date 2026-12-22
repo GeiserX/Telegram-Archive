@@ -179,7 +179,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `VIEWER_HOST` | unset | backup, viewer |  | <span id="viewer_host"></span>Backup: viewer host for live updates, unset means localhost. Viewer: listen address, unset means 127.0.0.1; the viewer image sets 0.0.0.0. |
 | `VIEWER_PASSWORD` | empty | viewer | secret, `_FILE` | <span id="viewer_password"></span>Master login password. |
 | `VIEWER_PORT` | unset | backup, viewer |  | <span id="viewer_port"></span>Backup: viewer port for live updates, unset means 8080. Viewer: listen port, unset means 8000. |
-| `VIEWER_TIMEZONE` | `Europe/Madrid` | viewer |  | <span id="viewer_timezone"></span>Time zone for displayed times and the daily statistics run. |
+| `VIEWER_TIMEZONE` | `Europe/Madrid` | backup, viewer |  | <span id="viewer_timezone"></span>Time zone for HTML exports, displayed times and the daily statistics run. |
 | `VIEWER_USERNAME` | empty | viewer |  | <span id="viewer_username"></span>Master login name. Password login needs it and VIEWER_PASSWORD. |
 | `WHITELIST_RESOLVE_DIALOG_LIMIT` | `1000` | backup |  | <span id="whitelist_resolve_dialog_limit"></span>Chats scanned once to find a CHAT_IDS entry the backup cannot find. 0 turns the scan off. |
 | `YOUTUBE_VIDEOS_DELETE_EXISTING` | `false` | backup |  | <span id="youtube_videos_delete_existing"></span>Delete YouTube preview videos already downloaded. Ignored while DOWNLOAD_YOUTUBE_VIDEOS is true. |

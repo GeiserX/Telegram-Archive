@@ -319,7 +319,11 @@ impl Hit {
                 "ref": self.chat_ref, "title": self.title, "first_name": self.first_name,
                 "last_name": self.last_name, "username": self.username, "type": self.kind,
                 "is_forum": self.is_forum != 0, "account_deleted_at": self.account_deleted_at.map(date),
-                "avatar_url": avatar_url
+                "avatar_url": avatar_url,
+                // #996: the archived account the chat belongs to, as /api/chats
+                // sends it, so the page can badge hits from several accounts.
+                // 9.15.1 sends none (telegram_archive/web/main.py:2542-2557).
+                "account_id": self.chat_account_id
             }
         })
     }

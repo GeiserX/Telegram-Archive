@@ -146,6 +146,24 @@ def expected_native(case: Case, reference: Result) -> Result:
         if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_ROOT_HELP_SHA256:
             raise AssertionError("9.x top-level help changed")
         return replace(reference, stdout=_V10_ROOT_HELP)
+    # Only the native entry point offers these global options and auth action.
+    auth_usage = b"usage: archive-tg auth [-h] [--qr]"
+    native_auth_usage = b"usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]"
+    if reference.stderr.startswith(b"usage: archive-tg "):
+        usage = reference.stderr.replace(
+            b"usage: archive-tg [-h] [--data-dir PATH] <command> ...", _V10_ROOT_HELP.splitlines()[0], 1
+        ).replace(auth_usage, native_auth_usage, 1)
+        reference = replace(reference, stderr=usage)
+    if case.name == "help-auth":
+        extra = (
+            b"  archive-tg auth import-telethon --from PATH [--account N]\n"
+            b"      Reuse a 9.x Telethon session after stopping 9.x.\n\n"
+        )
+        help_text = reference.stdout.replace(auth_usage, native_auth_usage, 1)
+        return replace(reference, stdout=help_text.replace(b"options:\n", extra + b"options:\n", 1))
+    if case.name == "unknown":
+        choices = reference.stderr.replace(b"'backfill-details')", b"'backfill-details', 'config', 'viewer')")
+        return replace(reference, stderr=choices)
     if case.name == "help-migrate":
         if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_MIGRATE_HELP_SHA256:
             raise AssertionError("9.x migrate help changed")
@@ -157,7 +175,30 @@ def expected_native(case: Case, reference: Result) -> Result:
         )
         if reference.stderr != original:
             raise AssertionError("9.x invalid API ID diagnostic changed")
-        return replace(reference, stderr=b"error: TELEGRAM_API_ID: expected an integer.\n")
+        return replace(reference, stderr=b"Stats failed: TELEGRAM_API_ID: expected an integer.\n")
+    if "stats" in case.args and reference.code == 0:
+        out = reference.stdout
+        for old, new in (
+            (b"Total chats:        ", b"Chats (per account): "),
+            (b"Total messages:     ", b"Total messages:      "),
+            (b"Media files:        ", b"Downloaded media:    "),
+            (b"Total storage:      ", b"Total storage:       "),
+        ):
+            out = out.replace(old, new, 1)
+        reference = replace(reference, stdout=out)
+    if case.name.startswith("list-"):
+        # The fixture orders the two accounts' shared chat by latest message,
+        # then the group, then the private chat without messages.
+        out = reference.stdout.replace(b"ID              Type", b"Account  ID              Type", 1)
+        for start, account in [
+            (b"7               private    Second", 2),
+            (b"-42             group", 1),
+            (b"7               private    First", 1),
+        ]:
+            out = out.replace(b"\n" + start, f"\n{account:<8} ".encode() + start, 1)
+        reference = replace(reference, stdout=out.replace(b" chats\n", b" account-chat pairs\n", 1))
+    if case.name.startswith("status-"):
+        reference = replace(reference, stdout=reference.stdout.replace(b"  Media files: ", b"  Media rows:  ", 1))
     prefix = b"".join(
         f"warning: Translated {name} to DB_PATH. Update the name before v11.\n".encode()
         for name in notices.get(case.name, ())

@@ -9,6 +9,7 @@ from pathlib import Path
 from .v10_shapes import (
     BOOLEAN,
     FRAMES,
+    ID_STRING,
     LOCAL_TIME,
     ROUTES,
     UTC_TIME,
@@ -115,6 +116,35 @@ class TimestampTests(unittest.TestCase):
     def test_output_is_a_fixed_point(self):
         once = expected_v10("GET", CHAT + "/messages", [message(edit_date="2026-01-02T03:04:06+00:00")])
         self.assertEqual(expected_v10("GET", CHAT + "/messages", once), once)
+
+
+class IdStringTests(unittest.TestCase):
+    """#1010: a 64-bit Telegram photo id goes out as a string of digits."""
+
+    def test_avatar_photo_id_becomes_a_string(self):
+        body = expected_v10(
+            "GET",
+            "/api/chats",
+            {
+                "chats": [
+                    {"id": 123456789, "avatar_photo_id": 5123456789012345678},
+                    {"id": 123456790, "avatar_photo_id": None},
+                    {"id": 123456791},
+                ],
+                "has_more": False,
+            },
+        )
+        self.assertEqual(body["chats"][0], {"id": 123456789, "avatar_photo_id": "5123456789012345678"})
+        self.assertEqual(body["chats"][1]["avatar_photo_id"], None)
+        self.assertNotIn("avatar_photo_id", body["chats"][2])
+        one = expected_v10("GET", CHAT, {"avatar_photo_id": -5123456789012345678})
+        self.assertEqual(one, {"avatar_photo_id": "-5123456789012345678"})
+        self.assertEqual(expected_v10("GET", CHAT, one), one)
+
+    def test_other_values_raise(self):
+        for bad in ("12a", 1.5, True, []):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ShapeError, r"\$\.avatar_photo_id"):
+                expected_v10("GET", CHAT, {"avatar_photo_id": bad})
 
 
 class BooleanTests(unittest.TestCase):
@@ -318,7 +348,7 @@ class ManifestTests(unittest.TestCase):
     def test_every_field_has_one_known_kind_and_no_duplicates(self):
         rows = manifest()
         self.assertEqual(len(rows), len(set(rows)))
-        self.assertTrue({kind for *_, kind in rows} <= {UTC_TIME, LOCAL_TIME, BOOLEAN})
+        self.assertTrue({kind for *_, kind in rows} <= {UTC_TIME, LOCAL_TIME, BOOLEAN, ID_STRING})
         names = [(method, route, field) for method, route, field, _ in rows]
         self.assertEqual(len(names), len(set(names)), "a field is listed with two kinds")
         self.assertTrue(set(FRAMES) <= {"new_message", "edit", "delete", "pin", "reaction", "transcript"})
@@ -327,7 +357,7 @@ class ManifestTests(unittest.TestCase):
         if not DOC.exists():
             self.skipTest("docs/rust-rewrite/API-10.md is not in this checkout")
         table = re.compile(
-            r"^\| `(GET|POST|PUT|DELETE|WS)` \| `([^`]+)` \| `([^`]+)` \| (utc-time|local-time|boolean) \|"
+            r"^\| `(GET|POST|PUT|DELETE|WS)` \| `([^`]+)` \| `([^`]+)` \| (utc-time|local-time|boolean|id-string) \|"
         )
         documented = {m.groups() for line in DOC.read_text().splitlines() if (m := table.match(line))}
         self.assertEqual(documented, set(manifest()))
