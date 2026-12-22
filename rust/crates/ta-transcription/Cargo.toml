@@ -12,6 +12,7 @@ bytes = "1"
 hmac = "0.13"
 hex = "0.4"
 mime_guess = "2"
+ta-config = { path = "../ta-config" }
 ta-http = { path = "../ta-http" }
 reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 serde = { version = "1", features = ["derive"] }

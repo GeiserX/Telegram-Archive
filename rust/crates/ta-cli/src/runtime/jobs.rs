@@ -7,7 +7,7 @@ use ta_config::{Config, Transcription};
 use ta_db::Database;
 use ta_jobs::{
     Runner,
-    transcription::{DrainSettings, ProviderOptions, TranscriptionClient},
+    transcription::{ConfigError, DrainSettings, ProviderOptions, TranscriptionClient},
 };
 use ta_notify::realtime::{RealtimeConfig, RealtimeNotifier};
 use ta_schedule::runtime::{DrainStats, JobError, JobResult};
@@ -22,7 +22,12 @@ fn provider(t: &Transcription) -> JobResult<TranscriptionClient> {
         hotwords: t.hotwords.clone(),
         callback_url: (!t.callback_url.is_empty()).then(|| t.callback_url.clone()),
     };
-    TranscriptionClient::new(&t.url, &t.api_key, options).map_err(|_| JobError)
+    TranscriptionClient::new(&t.url, &t.api_key, options).map_err(|error| {
+        if error == ConfigError::Certificates {
+            ta_say::say!(Warn, "transcription", "{error}");
+        }
+        JobError
+    })
 }
 
 fn settings(t: &Transcription) -> DrainSettings {

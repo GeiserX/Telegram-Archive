@@ -201,8 +201,11 @@ impl TranscriptionClient {
         base.set_query(None);
         base.set_fragment(None);
         let options = options.normalize()?;
+        // As in 9.x, a file that cannot be used is an error, for a plain http URL too.
+        let ca = ta_config::environment::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty());
+        let tls = ta_http::tls_config(ca.as_deref().map(std::path::Path::new));
         let http = Client::builder()
-            .tls_backend_preconfigured(ta_http::tls_config(None).ok_or(ConfigError::Client)?)
+            .tls_backend_preconfigured(tls.ok_or(ConfigError::Certificates)?)
             .user_agent(ta_http::USER_AGENT)
             .default_headers(options.provider.headers(key)?)
             .connect_timeout(timing.connect)
