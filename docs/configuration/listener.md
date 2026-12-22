@@ -75,9 +75,9 @@ The listener keeps a set of tracked chats. It loads the set when it connects and
 
 In type-based mode, only a global or matching per-type exclusion stops live updates to a stored chat after restart, including edits and deletions, and the listener keeps its existing messages. A reaction that arrived just before that restart and was not written yet is dropped too.
 
-For new messages and edits, the listener accepts a first event from an unseen chat when the backup's chat filter would accept it. That filter covers the exclude lists, the include lists and `CHAT_TYPES`. See [Choosing chats](choosing-chats.md). A first message from a bot is judged as a private chat until the next backup run classifies it.
+When a new message or an edit identifies the chat type, the listener accepts a first event from an unseen chat if the backup's chat filter would accept it. That filter covers the exclude lists, the include lists and `CHAT_TYPES`. See [Choosing chats](choosing-chats.md). A first message from a bot is judged as a private chat until the next backup run classifies it.
 
-Deletions, pins, reactions and chat actions carry no chat type. For a chat that is not tracked yet, the listener processes them only when the chat is in an explicit include list or include folder.
+Deletions, pins, reactions and chat actions carry no chat type, and Telegram sometimes sends a message or an edit without enough details to tell it. For an unseen chat, the listener then processes the event only when the chat is in an explicit include list or include folder. It cannot check the exclude lists at that point, so a chat that is in both an include list and an exclude list can be stored.
 
 When `CHAT_IDS` is set, the listener processes only those chats, plus supergroups adopted through `FOLLOW_CHAT_MIGRATIONS`.
 
