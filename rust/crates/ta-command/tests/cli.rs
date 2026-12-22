@@ -390,7 +390,7 @@ fn the_last_error_of_a_command_is_a_line_of_its_log() {
     let mut f = Fixture::new(LOGIN);
     f.handler.ends = Some("fixture ended");
     let (_, err) = f.expect(BIN, &["stats"], 1);
-    assert_eq!(err, "Stats failed: fixture ended\n");
+    assert!(err.ends_with("\nStats failed: fixture ended\n"), "{err}");
 }
 
 #[test]

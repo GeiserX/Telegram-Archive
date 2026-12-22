@@ -429,18 +429,23 @@ async fn a_failed_lookup_of_removed_avatars_is_logged_and_keeps_the_list() {
         unreachable!()
     };
     sqlx::raw_sql(FIXTURE).execute(pool).await.unwrap();
-    sqlx::raw_sql("DROP TABLE avatar_history")
-        .execute(pool)
-        .await
-        .unwrap();
     let media = tempfile::tempdir().unwrap();
     let app = as_user(
         &router_with_media_path(db.clone(), media.path().to_owned()),
         ChatScope::from_columns([], None, None, false),
     );
+    let ids = |list: Value| -> Vec<Value> {
+        let chats = list["chats"].as_array().unwrap();
+        chats.iter().map(|chat| chat["ref"].clone()).collect()
+    };
+    let complete = ids(get(&app, "/api/chats").await);
+    assert!(!complete.is_empty());
+    sqlx::raw_sql("DROP TABLE avatar_history")
+        .execute(pool)
+        .await
+        .unwrap();
     let lines = ta_db::viewer_log::capture(async || {
-        let chats = get(&app, "/api/chats").await;
-        assert_eq!(chats["chats"].as_array().unwrap().len(), 5);
+        assert_eq!(ids(get(&app, "/api/chats").await), complete);
     })
     .await;
     let lines: Vec<_> = lines.iter().filter(|l| l.contains("removals")).collect();

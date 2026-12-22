@@ -464,11 +464,12 @@ ERROR - forged second line'); END;",
         })
         .await;
 
+        let lines: Vec<_> = lines.iter().filter(|l| l.contains("HTTP 503")).collect();
         assert_eq!(lines.len(), 3, "expected 3 503 log lines, got: {lines:?}");
         for (route, line) in [
-            ("/api/login", &lines[0]),
-            ("/api/chats", &lines[1]),
-            ("/api/folders", &lines[2]),
+            ("/api/login", lines[0]),
+            ("/api/chats", lines[1]),
+            ("/api/folders", lines[2]),
         ] {
             assert!(
                 line.contains(route) && line.contains("PoolClosed"),

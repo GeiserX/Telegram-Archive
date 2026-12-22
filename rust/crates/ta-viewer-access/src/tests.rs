@@ -2390,8 +2390,13 @@ async fn an_old_grant_is_one_line_for_each_session() {
     })
     .await;
     assert_eq!(login, [LINE]);
-    // After a restart of the viewer the same session is read again.
+    // A session row that 7.x wrote is read after a restart of the viewer.
     let cookie = request(&a, "/api/login", VIEWER, &[], 200).await.cookie();
+    execute!(
+        &db,
+        "UPDATE viewer_sessions
+         SET allowed_accounts=NULL,allowed_chat_refs=NULL,allowed_chat_ids='[7]'"
+    );
     let restarted = app(&db, config());
     let c = [("cookie", cookie.as_str())];
     let again = logged(async {
