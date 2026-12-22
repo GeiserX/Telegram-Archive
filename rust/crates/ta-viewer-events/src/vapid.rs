@@ -132,7 +132,10 @@ impl App {
         match self.try_keys().await {
             Ok(keys) => keys,
             Err(err) => {
-                eprintln!("viewer push keys unavailable: {err}");
+                eprintln!(
+                    "viewer push keys unavailable: {}",
+                    ta_db::describe_sqlx_error(&err)
+                );
                 None
             }
         }

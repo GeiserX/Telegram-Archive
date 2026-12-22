@@ -260,27 +260,8 @@ impl App {
         if configured.is_empty() {
             return Ok(false);
         }
-        let ids = ta_scope::display_filter(configured, || async {
-            let mut ids = configured.clone();
-            for value in &mut ids {
-                let raw = *value;
-                if raw > 0
-                    && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
-                {
-                    let rows = query!(
-                        &self.db,
-                        fetch_all,
-                        (i64,),
-                        "SELECT id FROM chats WHERE id IN ($1,$2)",
-                        raw,
-                        marked
-                    )?;
-                    if !rows.contains(&(raw,)) && rows.contains(&(marked,)) {
-                        *value = marked;
-                    }
-                }
-            }
-            Ok::<_, sqlx::Error>(ids)
+        let ids = ta_scope::display_filter(configured, || {
+            ta_db::normalize_display_chat_ids(&self.db, configured)
         })
         .await;
         Ok(ids.contains(&id))

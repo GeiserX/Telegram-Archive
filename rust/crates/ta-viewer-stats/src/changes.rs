@@ -16,7 +16,7 @@ use std::{cmp::Reverse, collections::HashMap};
 use ta_db::Database;
 use ta_scope::Principal;
 
-const NOT_FOUND: Error = Error(StatusCode::NOT_FOUND, "Chat not found");
+const NOT_FOUND: Error = Error::new(StatusCode::NOT_FOUND, "Chat not found");
 
 struct Filter {
     grants: Grants,
@@ -46,72 +46,28 @@ async fn resolve(
     Ok((chat, (kind == "private").then_some(account)))
 }
 
-fn invalid(param: &str, kind: &str, msg: &str) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({"detail":[{
-            "loc":["query",param],"msg":msg,"type":kind
-        }]})),
-    )
-        .into_response()
-}
-
 pub(crate) async fn read(
     State(state): State<Shared>,
     principal: User,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response> {
     let principal = user(principal)?;
-    let limit = match params
-        .get("limit")
-        .map_or("50", String::as_str)
-        .trim()
-        .parse::<i64>()
-    {
-        Ok(n @ 1..=200) => n as usize,
-        Ok(n) if n < 1 => {
-            return Ok(invalid(
-                "limit",
-                "greater_than_equal",
-                "Input should be greater than or equal to 1",
-            ));
-        }
-        Ok(_) => {
-            return Ok(invalid(
-                "limit",
-                "less_than_equal",
-                "Input should be less than or equal to 200",
-            ));
-        }
-        Err(_) => {
-            return Ok(invalid(
-                "limit",
-                "int_parsing",
-                "Input should be a valid integer",
-            ));
-        }
-    };
-    let reactions = match params
-        .get("reactions")
-        .map_or("false", String::as_str)
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "true" | "yes" | "on" | "y" | "t" | "1" => true,
-        "false" | "no" | "off" | "n" | "f" | "0" => false,
-        _ => {
-            return Ok(invalid(
-                "reactions",
-                "bool_parsing",
-                "Input should be a valid boolean",
-            ));
-        }
-    };
+    let mut errors = Vec::new();
+    let limit = ta_scope::query::number(&params, "limit", Some(1), Some(200), &mut errors)
+        .unwrap_or(50) as usize;
+    let reactions = ta_scope::query::boolean(&params, "reactions", false, &mut errors);
+    if !errors.is_empty() {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": errors})),
+        )
+            .into_response());
+    }
     let date = |name, detail| {
         params
             .get(name)
             .filter(|v| !v.is_empty())
-            .map(|s| parse_date(s).ok_or(Error(StatusCode::BAD_REQUEST, detail)))
+            .map(|s| parse_date(s).ok_or(Error::new(StatusCode::BAD_REQUEST, detail)))
             .transpose()
     };
     let since = date("since", "Invalid since date. Use ISO 8601.")?;

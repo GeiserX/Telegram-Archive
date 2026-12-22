@@ -25,6 +25,7 @@ mod bridge;
 pub mod clean_stop;
 mod edits;
 mod feed;
+mod log;
 mod push;
 mod socket;
 #[cfg(test)]

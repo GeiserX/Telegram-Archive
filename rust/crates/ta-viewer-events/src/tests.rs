@@ -2626,3 +2626,302 @@ async fn waiting_pushes_keep_a_fixed_number_of_tasks() {
     assert_eq!(named.len(), push::QUEUE);
     assert!(named.iter().all(|(_, name)| name.is_some()));
 }
+
+#[tokio::test]
+async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
+    let (app, pool) = fixture().await;
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    let p256dh = sample["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = sample["keys"]["auth"].as_str().unwrap().to_owned();
+    for ep in [
+        "https://push.example/201",
+        "https://push.example/403",
+        "https://push.example/404",
+        "https://push.example/410",
+    ] {
+        sqlx::query(
+            "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+        )
+        .bind(ep)
+        .bind(&p256dh)
+        .bind(&auth)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let notice = push::Notice::from_event(
+        &first,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
+    )
+    .unwrap();
+
+    let lines = crate::log::capture(|| async {
+        push::deliver_with_transport(&app, notice, |ep, _auth, _body| async move {
+            if ep.ends_with("/201") {
+                Some(201)
+            } else if ep.ends_with("/403") {
+                Some(403)
+            } else if ep.ends_with("/404") {
+                Some(404)
+            } else if ep.ends_with("/410") {
+                Some(410)
+            } else {
+                None
+            }
+        })
+        .await;
+    })
+    .await;
+
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 3 warnings + 1 sent summary, got: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "INFO - Sent 1 push notifications"),
+        "{lines:?}"
+    );
+    for status in [403, 404, 410] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("WARNING - Push notification failed: HTTP {status}")),
+            "expected WARNING for HTTP {status}, got: {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains("push.example") && !l.contains(&p256dh) && !l.contains(&auth)),
+        "endpoint or keys leaked in push logs: {lines:?}"
+    );
+
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining,
+        vec!["https://push.example/201", "https://push.example/403"],
+        "only 404 and 410 should be pruned; 201 and 403 must stay"
+    );
+}
+
+#[tokio::test]
+async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let (app, _pool) = fixture().await;
+
+    let with_secret = bridge::routes_with_secret(app.clone(), Some("expected-secret-961".into()));
+    let lines_wrong = crate::log::capture(|| async {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/push")
+            .header("authorization", "Bearer wrong")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(
+            "172.17.0.1:4321".parse::<SocketAddr>().unwrap(),
+        ));
+        let resp = with_secret.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+    })
+    .await;
+    assert!(
+        lines_wrong
+            .iter()
+            .any(|l| l.contains("Rejected /internal/push")
+                && l.to_ascii_lowercase().contains("secret")
+                && l.contains("172.17.0.1")),
+        "expected Rejected /internal/push secret log, got: {lines_wrong:?}"
+    );
+    assert!(
+        lines_wrong
+            .iter()
+            .all(|l| !l.contains("wrong") && !l.contains("expected-secret-961")),
+        "secret or header leaked in logs: {lines_wrong:?}"
+    );
+
+    let lines_public = crate::log::capture(|| async {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/push")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(
+            "198.51.100.7:4321".parse::<SocketAddr>().unwrap(),
+        ));
+        let resp = with_secret.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+    })
+    .await;
+    assert!(
+        lines_public
+            .iter()
+            .any(|l| l.contains("Rejected /internal/push") && l.contains("198.51.100.7")),
+        "expected Rejected /internal/push public IP log, got: {lines_public:?}"
+    );
+
+    let without_secret = bridge::routes_with_secret(app.clone(), None);
+    let lines_missing = crate::log::capture(|| async {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/push")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(
+            "172.17.0.2:4321".parse::<SocketAddr>().unwrap(),
+        ));
+        let resp = without_secret.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+    })
+    .await;
+    assert!(
+        lines_missing
+            .iter()
+            .any(|l| l.contains("Rejected /internal/push")
+                && l.contains("INTERNAL_PUSH_SECRET")
+                && l.contains("172.17.0.2")),
+        "expected Rejected /internal/push missing secret log, got: {lines_missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn deliver_with_transport_rejects_private_endpoint_before_post() {
+    let (app, pool) = fixture().await;
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    let p256dh = sample["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = sample["keys"]["auth"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+    )
+    .bind("https://127.0.0.1/push")
+    .bind(&p256dh)
+    .bind(&auth)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notice = push::Notice::from_event(
+        &first,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
+    )
+    .unwrap();
+    let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let posts_ref = posts.clone();
+    push::deliver_with_transport(&app, notice, move |_ep, _auth, _body| {
+        let posts_ref = posts_ref.clone();
+        async move {
+            posts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(201)
+        }
+    })
+    .await;
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "private loopback endpoint must be rejected before POST"
+    );
+}
+
+#[tokio::test]
+async fn displayed_never_rewrites_bare_id_when_other_form_configured() {
+    let (app, pool) = fixture().await;
+    sqlx::query(
+        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES (-1000000000811, 'channel', 'Chan 811', 'c811', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app_fwd = App::new(
+        app.db.clone(),
+        Settings {
+            display: Some(vec![811, -811]),
+            ..settings()
+        },
+    );
+    assert!(
+        !app_fwd.displayed(-1_000_000_000_811).await.unwrap(),
+        "7,-7 must never expose unconfigured channel -1000000000811"
+    );
+    let app_rev = App::new(
+        app.db.clone(),
+        Settings {
+            display: Some(vec![-811, 811]),
+            ..settings()
+        },
+    );
+    assert!(
+        !app_rev.displayed(-1_000_000_000_811).await.unwrap(),
+        "-7,7 must never expose unconfigured channel -1000000000811"
+    );
+}
+
+#[tokio::test]
+async fn subscription_deleted_during_lookup_sends_no_post() {
+    let (app, pool) = fixture().await;
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    let p256dh = sample["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = sample["keys"]["auth"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+    )
+    .bind("https://push.example/logout-during-dns")
+    .bind(&p256dh)
+    .bind(&auth)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notice = push::Notice::from_event(
+        &first,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "secret"}}),
+    )
+    .unwrap();
+    let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let posts_ref = posts.clone();
+    let pool_for_lookup = pool.clone();
+    push::deliver_with(
+        &app,
+        notice,
+        move |raw: String| {
+            let pool = pool_for_lookup.clone();
+            async move {
+                // Simulate the device signing out while DNS resolution is in flight.
+                sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = $1")
+                    .bind(&raw)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let url = url::Url::parse(&raw).ok()?;
+                Some((
+                    url,
+                    vec![std::net::SocketAddr::from(([198, 51, 100, 1], 443))],
+                ))
+            }
+        },
+        move |_client, _url, _auth, _body| {
+            let posts_ref = posts_ref.clone();
+            async move {
+                posts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(201)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "subscription ended during DNS lookup must never receive a POST"
+    );
+}

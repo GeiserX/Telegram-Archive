@@ -100,7 +100,26 @@ async fn shutdown_signal() -> Result<(), &'static str> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn shutdown_signal() -> Result<(), &'static str> {
+    use tokio::signal::windows;
+
+    const ERROR: &str = "Cannot listen for viewer shutdown";
+    let mut ctrl_c = windows::ctrl_c().map_err(|_| ERROR)?;
+    let mut ctrl_break = windows::ctrl_break().map_err(|_| ERROR)?;
+    let mut ctrl_close = windows::ctrl_close().map_err(|_| ERROR)?;
+    let mut ctrl_logoff = windows::ctrl_logoff().map_err(|_| ERROR)?;
+    let mut ctrl_shutdown = windows::ctrl_shutdown().map_err(|_| ERROR)?;
+    tokio::select! {
+        _ = ctrl_c.recv() => Ok(()),
+        _ = ctrl_break.recv() => Ok(()),
+        _ = ctrl_close.recv() => Ok(()),
+        _ = ctrl_logoff.recv() => Ok(()),
+        _ = ctrl_shutdown.recv() => Ok(()),
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 async fn shutdown_signal() -> Result<(), &'static str> {
     tokio::signal::ctrl_c()
         .await

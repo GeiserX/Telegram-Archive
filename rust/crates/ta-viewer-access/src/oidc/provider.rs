@@ -130,53 +130,86 @@ impl Discovery {
 }
 
 impl Oidc {
-    async fn discover(&self) -> Option<Arc<Provider>> {
+    async fn discover(&self) -> Result<Arc<Provider>, String> {
         // Share one in-flight lookup, including during the outage backoff.
         let mut cached = self.discovery.cached.lock().await;
         if let Some(entry) = &*cached
             && Instant::now() < entry.until
         {
-            return entry.provider.clone();
+            return entry.provider.clone().ok_or_else(|| {
+                "Single sign-on provider is unavailable, try again shortly".to_owned()
+            });
         }
-        let provider = self.fetch().await.map(Arc::new);
-        let ttl = if provider.is_some() { 3600 } else { 30 };
+        let result = self.fetch().await.map(Arc::new);
+        let (ttl, provider) = match &result {
+            Ok(provider) => (3600, Some(provider.clone())),
+            Err(_) => (30, None),
+        };
         *cached = Some(Cached {
             until: Instant::now() + Duration::from_secs(ttl),
-            provider: provider.clone(),
+            provider,
         });
-        provider
+        result
     }
 
-    async fn fetch(&self) -> Option<Provider> {
-        let issuer = IssuerUrl::new(self.issuer.clone()).ok()?;
-        let redirect = RedirectUrl::new(self.redirect.clone()).ok()?;
-        let url = issuer.join(".well-known/openid-configuration").ok()?;
+    async fn fetch(&self) -> Result<Provider, String> {
+        let issuer = IssuerUrl::new(self.issuer.clone())
+            .map_err(|_| "Single sign-on OIDC_ISSUER is not a valid URL".to_owned())?;
+        if issuer.url().scheme() != "https" {
+            return Err("Single sign-on endpoints must use https".to_owned());
+        }
+        let redirect = RedirectUrl::new(self.redirect.clone())
+            .map_err(|_| "Single sign-on OIDC_REDIRECT_URI is not a valid URL".to_owned())?;
+        let url = issuer
+            .join(".well-known/openid-configuration")
+            .map_err(|_| "Single sign-on discovery URL is invalid".to_owned())?;
         let request = http::Request::get(url.as_str())
             .header("Accept", "application/json")
             .body(Vec::new())
-            .ok()?;
-        let response = self.discovery.send(request).await.ok()?;
+            .map_err(|_| "Single sign-on discovery request could not be built".to_owned())?;
+        let response = self.discovery.send(request).await.map_err(|e| {
+            if e.to_string().contains("HTTPS required") {
+                "Single sign-on endpoints must use https".to_owned()
+            } else {
+                "Single sign-on provider request failed".to_owned()
+            }
+        })?;
         if response.status() != http::StatusCode::OK {
-            return None;
+            return Err(format!(
+                "Single sign-on provider request failed (HTTP {})",
+                response.status().as_u16()
+            ));
         }
-        let metadata: Document = serde_json::from_slice(response.body()).ok()?;
+        let metadata: Document = serde_json::from_slice(response.body()).map_err(|_| {
+            "Single sign-on provider returned an incomplete configuration".to_owned()
+        })?;
         // Python strips the configured trailing slash. Preserve the provider's
         // exact spelling for the subsequent signed ID token issuer check.
-        if metadata.issuer.as_str().trim_end_matches('/') != self.issuer
-            || metadata.authorization_endpoint.scheme() != "https"
+        if metadata.issuer.as_str().trim_end_matches('/') != self.issuer {
+            return Err("Single sign-on provider issuer does not match OIDC_ISSUER".to_owned());
+        }
+        if metadata.authorization_endpoint.scheme() != "https"
             || metadata.token_endpoint.scheme() != "https"
         {
-            return None;
+            return Err("Single sign-on endpoints must use https".to_owned());
         }
         // A provider without a key set may only sign with the shared secret.
         // Never accept an unsigned ID token or use public keys for HMAC.
         let jwks = metadata.jwks_uri.clone();
         let (keys, algorithms) = match metadata.jwks_uri {
             Some(uri) => {
+                if uri.url().scheme() != "https" {
+                    return Err("Single sign-on endpoints must use https".to_owned());
+                }
                 let keys = CoreJsonWebKeySet::fetch_async(&uri, &self.discovery)
                     .await
-                    .ok()?;
-                (keys, metadata.id_token_signing_alg_values_supported?)
+                    .map_err(|_| "Single sign-on signing key fetch failed".to_owned())?;
+                let algs = metadata
+                    .id_token_signing_alg_values_supported
+                    .ok_or_else(|| {
+                        "Single sign-on provider returned an incomplete configuration".to_owned()
+                    })?;
+                (keys, algs)
             }
             None => {
                 let hs = CoreJwsSigningAlgorithm::HmacSha256;
@@ -186,7 +219,9 @@ impl Oidc {
                         .as_ref()
                         .is_some_and(|v| !v.contains(&hs))
                 {
-                    return None;
+                    return Err(
+                        "Single sign-on provider returned an incomplete configuration".to_owned(),
+                    );
                 }
                 (CoreJsonWebKeySet::default(), vec![hs])
             }
@@ -218,7 +253,7 @@ impl Oidc {
                 methods.contains(&CoreClientAuthMethod::ClientSecretPost)
                     && !methods.contains(&CoreClientAuthMethod::ClientSecretBasic)
             });
-        Some(Provider {
+        Ok(Provider {
             issuer: metadata.issuer,
             keys,
             jwks,
@@ -268,10 +303,16 @@ impl Oidc {
     }
 
     pub(crate) async fn logout_url(&self) -> Option<String> {
-        Some(self.discover().await?.logout.as_ref()?.to_string())
+        match self.discover().await {
+            Ok(provider) => Some(provider.logout.as_ref()?.to_string()),
+            Err(err) => {
+                crate::log::warn(format!("OIDC discovery failed at logout: {err}"));
+                None
+            }
+        }
     }
 
-    pub(super) async fn authorize(&self) -> Option<(Url, super::Pending)> {
+    pub(super) async fn authorize(&self) -> Result<(Url, super::Pending), String> {
         let provider = self.discover().await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256_len(48);
         let state = CsrfToken::new_random_len(24);
@@ -286,7 +327,7 @@ impl Oidc {
             .append_pair("nonce", nonce.secret())
             .append_pair("code_challenge", challenge.as_str())
             .append_pair("code_challenge_method", "S256");
-        Some((
+        Ok((
             url,
             super::Pending {
                 s: state.into_secret(),
@@ -297,7 +338,11 @@ impl Oidc {
         ))
     }
 
-    pub(super) async fn exchange(&self, pending: super::Pending, code: String) -> Option<String> {
+    pub(super) async fn exchange(
+        &self,
+        pending: super::Pending,
+        code: String,
+    ) -> Result<String, String> {
         let provider = self.discover().await?;
         let request = {
             let mut fields = form_urlencoded::Serializer::new(String::new());
@@ -320,13 +365,22 @@ impl Oidc {
                 let pair = format!("{}:{}", encode(&self.client_id), encode(&self.secret));
                 req = req.header("Authorization", format!("Basic {}", STANDARD.encode(pair)));
             }
-            req.body(fields.finish().into_bytes()).ok()?
+            req.body(fields.finish().into_bytes())
+                .map_err(|_| "Single sign-on token request could not be built".to_owned())?
         };
-        let response = self.discovery.send(request).await.ok()?;
+        let response = self
+            .discovery
+            .send(request)
+            .await
+            .map_err(|_| "Single sign-on provider request failed".to_owned())?;
         if response.status() != http::StatusCode::OK {
-            return None;
+            return Err(format!(
+                "Single sign-on provider request failed (HTTP {})",
+                response.status().as_u16()
+            ));
         }
-        let token: Fields = serde_json::from_slice(response.body()).ok()?;
+        let token: Fields = serde_json::from_slice(response.body())
+            .map_err(|_| "Single sign-on provider returned no ID token".to_owned())?;
         let verifier = |provider: &Provider| {
             IdTokenVerifier::new_confidential_client(
                 ClientId::new(self.client_id.clone()),
@@ -340,7 +394,9 @@ impl Oidc {
             // audiences only with the authorized party check immediately below.
             .set_other_audience_verifier_fn(|_| true)
         };
-        let id_token = token.id_token()?;
+        let id_token = token
+            .id_token()
+            .ok_or_else(|| "Single sign-on provider returned no ID token".to_owned())?;
         let nonce = Nonce::new(pending.n);
         let first = verifier(&provider);
         let claims = match id_token.claims(&first, &nonce) {
@@ -349,21 +405,43 @@ impl Oidc {
             // ID. Verify the same token once more against a fresh key set.
             // Every claim check still applies, and the code is not reused.
             Err(ClaimsVerificationError::SignatureVerification(_)) => {
-                let fresh = self.refresh_keys(&provider).await?;
-                id_token.claims(&verifier(&fresh), &nonce).ok()?
+                let fresh = self
+                    .refresh_keys(&provider)
+                    .await
+                    .ok_or_else(|| "ID token signature verification failed".to_owned())?;
+                id_token
+                    .claims(&verifier(&fresh), &nonce)
+                    .map_err(|_| "ID token verification failed".to_owned())?
             }
-            Err(_) => return None,
+            Err(ClaimsVerificationError::Expired(_)) => {
+                return Err("ID token expired".to_owned());
+            }
+            Err(ClaimsVerificationError::InvalidNonce(_)) => {
+                return Err("ID token nonce mismatch".to_owned());
+            }
+            Err(ClaimsVerificationError::InvalidIssuer(_)) => {
+                return Err("ID token issuer mismatch".to_owned());
+            }
+            Err(ClaimsVerificationError::InvalidAudience(_)) => {
+                return Err("ID token audience mismatch".to_owned());
+            }
+            Err(_) => return Err("ID token verification failed".to_owned()),
         };
         if (claims.audiences().len() > 1 || claims.authorized_party().is_some())
             && claims.authorized_party().map(|p| p.as_str()) != Some(&self.client_id)
         {
-            return None;
+            return Err("ID token audience mismatch".to_owned());
         }
         if self.claim == "email" && claims.email_verified() == Some(false) {
-            return None;
+            return Err("The provider has not verified this email address".to_owned());
         }
-        let values = serde_json::to_value(claims).ok()?;
-        let name = values.get(&self.claim)?.as_str()?.trim().to_lowercase();
+        let values = serde_json::to_value(claims).map_err(|_| "Malformed ID token".to_owned())?;
+        let name = values
+            .get(&self.claim)
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Single sign-on provider returned no usable username claim".to_owned())?
+            .trim()
+            .to_lowercase();
         if name.is_empty()
             || name.chars().count() > 254
             || name.chars().any(|c| {
@@ -380,8 +458,8 @@ impl Oidc {
                     )
             })
         {
-            return None;
+            return Err("Single sign-on provider returned no usable username claim".to_owned());
         }
-        Some(name)
+        Ok(name)
     }
 }

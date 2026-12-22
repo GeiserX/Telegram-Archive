@@ -284,6 +284,8 @@ enum Shown {
     Count(usize),
     /// A phone number: print the masked form only.
     Phone(String),
+    /// A URL whose userinfo (`user:password@`) was stripped.
+    RedactedUrl(String),
 }
 
 fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) -> Shown {
@@ -299,9 +301,45 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
         Shown::Hidden
     } else if is_phone(name) {
         Shown::Phone(mask_phone(value))
+    } else if setting.url {
+        if value.contains('@') {
+            let http_scheme = value.trim().split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            });
+            if !http_scheme {
+                Shown::Hidden
+            } else if let Some(stripped) = strip_url_userinfo(value) {
+                if stripped.contains('@') {
+                    Shown::Hidden
+                } else {
+                    Shown::RedactedUrl(stripped)
+                }
+            } else {
+                Shown::Hidden
+            }
+        } else {
+            Shown::Plain(value.to_owned())
+        }
     } else {
         Shown::Plain(value.to_owned())
     }
+}
+
+/// Strip any `userinfo@` part from a URL authority so credentials never appear
+/// in `config show`, `config show --json`, or `config migrate`.
+fn strip_url_userinfo(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let scheme_end = trimmed.find("://")?;
+    let after_scheme = scheme_end + 3;
+    let rest = &trimmed[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let at = authority.rfind('@')?;
+    let mut out = String::with_capacity(trimmed.len() - (at + 1));
+    out.push_str(&trimmed[..after_scheme]);
+    out.push_str(&authority[at + 1..]);
+    out.push_str(&rest[authority_end..]);
+    Some(out)
 }
 
 /// The source names an exact `<NAME>_FILE` variable, so the value is file content.
@@ -448,6 +486,7 @@ fn display(row: &Row) -> String {
         Some(Shown::Hidden) => "<set>".to_owned(),
         Some(Shown::Count(count)) => count_label(&row.name, *count),
         Some(Shown::Phone(masked)) => masked.clone(),
+        Some(Shown::RedactedUrl(stripped)) => single_line(stripped),
         Some(Shown::Plain(value)) => single_line(value),
     }
 }
@@ -458,6 +497,9 @@ fn single_line(value: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+        .replace('\u{0085}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 fn show(reg: &Registry, report: &Report, all: bool, json: bool) -> Output {
@@ -543,6 +585,7 @@ fn show_json(reg: &Registry, report: &Report, all: bool, valid: bool) -> Output 
                     Some(Shown::Hidden) => (Value::Null, true, None),
                     Some(Shown::Count(count)) => (Value::Null, false, Some(*count)),
                     Some(Shown::Phone(masked)) => (json!(masked), true, None),
+                    Some(Shown::RedactedUrl(stripped)) => (json!(stripped), true, None),
                     Some(Shown::Plain(value)) => (json!(value), false, None),
                 };
                 entry.insert("value".into(), value);
@@ -675,6 +718,14 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
             let _ = writeln!(
                 lines,
                 "# phone number not printed ({masked}); copy your current line:"
+            );
+            let _ = writeln!(lines, "# {name}=");
+        }
+        Shown::RedactedUrl(stripped) => {
+            let safe = single_line(&stripped);
+            let _ = writeln!(
+                lines,
+                "# credentials not printed ({safe}); copy your current line:"
             );
             let _ = writeln!(lines, "# {name}=");
         }
@@ -830,6 +881,7 @@ mod tests {
             backup_only: false,
             viewer_only: false,
             ignored: false,
+            url: false,
             description: "",
         }
     }
@@ -1611,5 +1663,298 @@ mod tests {
         // Control: another default value is still left out.
         let r = report(Role::Backup, &[("POSTGRES_PORT", "5432", ".env")]);
         assert!(!real(&r, &["migrate"]).contains("POSTGRES_PORT="));
+    }
+
+    #[test]
+    fn show_strips_userinfo_from_url_settings_in_text_and_json() {
+        let call_real = |r: &Report, words: &[&str]| {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let code = run(&args(words), r, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).expect("utf-8 stdout"),
+                String::from_utf8(err).expect("utf-8 stderr"),
+            )
+        };
+        let r = report(
+            Role::Backup,
+            &[
+                (
+                    "TRANSCRIPTION_URL",
+                    "https://alice:s3cr3t@akou.example.invalid/api",
+                    "env",
+                ),
+                (
+                    "TRANSCRIPTION_CALLBACK_URL",
+                    "https://cbuser:cbpass@viewer.example.invalid/internal/transcription",
+                    "env",
+                ),
+            ],
+        );
+        let (code, out, err) = call_real(&r, &["show"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            !out.contains("alice") && !out.contains("s3cr3t"),
+            "leaked credentials in text:\n{out}"
+        );
+        assert!(
+            !out.contains("cbuser") && !out.contains("cbpass"),
+            "leaked callback credentials in text:\n{out}"
+        );
+        assert!(
+            out.contains("https://akou.example.invalid/api"),
+            "missing stripped URL:\n{out}"
+        );
+        assert!(
+            out.contains("https://viewer.example.invalid/internal/transcription"),
+            "missing stripped callback URL:\n{out}"
+        );
+
+        let (code, json_out, err) = call_real(&r, &["show", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            !json_out.contains("alice") && !json_out.contains("s3cr3t"),
+            "leaked credentials in json:\n{json_out}"
+        );
+        assert!(
+            !json_out.contains("cbuser") && !json_out.contains("cbpass"),
+            "leaked callback credentials in json:\n{json_out}"
+        );
+        let doc: serde_json::Value = serde_json::from_str(&json_out).expect("json");
+        let find = |name: &str| {
+            doc["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            find("TRANSCRIPTION_URL")["value"],
+            "https://akou.example.invalid/api"
+        );
+        assert_eq!(find("TRANSCRIPTION_URL")["redacted"], true);
+        assert_eq!(
+            find("TRANSCRIPTION_CALLBACK_URL")["value"],
+            "https://viewer.example.invalid/internal/transcription"
+        );
+        assert_eq!(find("TRANSCRIPTION_CALLBACK_URL")["redacted"], true);
+
+        let rv = report(
+            Role::Viewer,
+            &[
+                (
+                    "HEALTHCHECK_URL",
+                    "http://hcuser:hcpass@127.0.0.1:8000/api/health",
+                    "env",
+                ),
+                (
+                    "OIDC_ISSUER",
+                    "https://ouser:opass@idp.example.invalid/realms/main",
+                    "env",
+                ),
+                (
+                    "OIDC_REDIRECT_URI",
+                    "https://ruser:rpass@viewer.example.invalid/auth/oidc/callback",
+                    "env",
+                ),
+            ],
+        );
+        let (code, vout, err) = call_real(&rv, &["show"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        for secret in ["hcuser", "hcpass", "ouser", "opass", "ruser", "rpass"] {
+            assert!(
+                !vout.contains(secret),
+                "leaked {secret} in viewer text:\n{vout}"
+            );
+        }
+        assert!(vout.contains("http://127.0.0.1:8000/api/health"));
+        assert!(vout.contains("https://idp.example.invalid/realms/main"));
+        assert!(vout.contains("https://viewer.example.invalid/auth/oidc/callback"));
+    }
+
+    #[test]
+    fn show_hides_url_with_at_without_scheme_or_remaining_after_strip() {
+        let call_real = |r: &Report, words: &[&str]| {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let code = run(&args(words), r, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).expect("utf-8 stdout"),
+                String::from_utf8(err).expect("utf-8 stderr"),
+            )
+        };
+        let tricky = [
+            "https://usr:qx7/z9v@akou.example.invalid/api",
+            "https://usr:qx7?z9v@akou.example.invalid/api",
+            "https://usr:qx7#z9v@akou.example.invalid/api",
+            "usr:qx7z9v@akou.example.invalid:80",
+            "//usr:qx7z9v@akou.example.invalid",
+            "https:/usr:qx7z9v@akou.example.invalid",
+            "https:usr:qx7z9v@akou.example.invalid",
+        ];
+        for raw in tricky {
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", raw, "env")]);
+            for cmd in [
+                &["show"][..],
+                &["show", "--json"][..],
+                &["show", "--all"][..],
+                &["migrate"][..],
+                &["check"][..],
+            ] {
+                let (_, out, err) = call_real(&r, cmd);
+                let combined = format!(
+                    "{out}
+{err}"
+                );
+                for piece in ["qx7", "z9v"] {
+                    assert!(
+                        !combined.contains(piece),
+                        "cmd={cmd:?} raw={raw:?} leaked {piece:?}:
+{combined}"
+                    );
+                }
+            }
+        }
+
+        // Generated test: insert 1 and 2 of `/`, `?`, `#`, `@`, `:` at every position of secret `qx7z9v`.
+        let base = "qx7z9v";
+        let specials = ['/', '?', '#', '@', ':'];
+        let mut secrets = Vec::new();
+        for pos in 0..=base.len() {
+            for &c1 in &specials {
+                let mut s1 = base.to_owned();
+                s1.insert(pos, c1);
+                secrets.push(s1.clone());
+                for pos2 in pos..=s1.len() {
+                    for &c2 in &specials {
+                        let mut s2 = s1.clone();
+                        s2.insert(pos2, c2);
+                        secrets.push(s2);
+                    }
+                }
+            }
+        }
+        // Every 3-letter window of `base` (characters that never appear in fixed CLI text).
+        let base_pieces: Vec<&str> = (0..=base.len() - 3).map(|i| &base[i..i + 3]).collect();
+        for secret in &secrets {
+            let raw = format!("https://u:{secret}@akou.example.invalid/api");
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", &raw, "env")]);
+            for cmd in [
+                &["show"][..],
+                &["show", "--json"][..],
+                &["show", "--all"][..],
+                &["migrate"][..],
+                &["check"][..],
+            ] {
+                let (_, out, err) = call_real(&r, cmd);
+                let combined = format!(
+                    "{out}
+{err}"
+                );
+                for piece in &base_pieces {
+                    if secret.contains(piece) {
+                        assert!(
+                            !combined.contains(piece),
+                            "cmd={cmd:?} secret={secret:?} leaked {piece:?}:
+{combined}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn call_real(r: &Report, words: &[&str]) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        let code = run(&args(words), r, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).expect("utf-8 stdout"),
+            String::from_utf8(err).expect("utf-8 stderr"),
+        )
+    }
+
+    #[test]
+    fn migrate_escapes_line_breaks_in_redacted_url_comment() {
+        for (label, sep) in [
+            ("lf", "\n"),
+            ("cr", "\r"),
+            ("u0085", "\u{0085}"),
+            ("u2028", "\u{2028}"),
+        ] {
+            let raw = format!("https://u:p@host.example/api{sep}VIEWER_PORT=9000{sep}#");
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", &raw, "env")]);
+            let (_, out, _) = call_real(&r, &["migrate"]);
+            for line in out.split('\n') {
+                assert!(
+                    !line.trim_start().starts_with("VIEWER_PORT=9000"),
+                    "{label}: line break escaped the comment into an active setting:\n{out}"
+                );
+            }
+            assert!(
+                !out.contains('\r'),
+                "{label}: raw CR remained in migrate output:\n{out:?}"
+            );
+            assert!(
+                !out.contains('\u{0085}'),
+                "{label}: raw U+0085 remained in migrate output:\n{out:?}"
+            );
+            assert!(
+                !out.contains('\u{2028}'),
+                "{label}: raw U+2028 remained in migrate output:\n{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_http_url_with_at_sign_is_hidden_while_http_case_insensitive_redacts() {
+        for raw in [
+            "ftp://u:qx7z9v@host.example/path",
+            "socks5://u:qx7z9v@host.example:1080",
+            "custom://u:qx7z9v@host.example/api",
+        ] {
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", raw, "env")]);
+            let (_, out, _) = call_real(&r, &["show", "--json"]);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let row = parsed["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "TRANSCRIPTION_URL")
+                .unwrap();
+            assert_eq!(
+                row["value"],
+                serde_json::Value::Null,
+                "non-http(s) URL {raw:?} with @ must be hidden, got {row}"
+            );
+            assert_eq!(row["redacted"], true);
+        }
+        for (raw, expected) in [
+            (
+                "HTTP://u:qx7z9v@host.example/api",
+                "HTTP://host.example/api",
+            ),
+            (
+                "  HTTPS://u:qx7z9v@host.example/api",
+                "HTTPS://host.example/api",
+            ),
+        ] {
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", raw, "env")]);
+            let (_, out, _) = call_real(&r, &["show", "--json"]);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let row = parsed["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "TRANSCRIPTION_URL")
+                .unwrap();
+            assert_eq!(
+                row["value"], expected,
+                "http(s) URL {raw:?} should redact userinfo"
+            );
+            assert_eq!(row["redacted"], true);
+        }
     }
 }

@@ -46,11 +46,23 @@ fn routes(db: Database, root: PathBuf) -> Router {
 type Params = HashMap<String, String>;
 type Reply = Result<Json<Value>, Error>;
 
-struct Error(StatusCode, Value);
+struct Error {
+    status: StatusCode,
+    detail: Value,
+    cause: Option<String>,
+}
 
 impl Error {
+    fn new(status: StatusCode, detail: Value) -> Self {
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
+    }
+
     fn detail(status: StatusCode, detail: &'static str) -> Self {
-        Self(status, json!(detail))
+        Self::new(status, json!(detail))
     }
 
     fn unauthorized() -> Self {
@@ -60,28 +72,29 @@ impl Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail": self.1}))).into_response()
+        let mut resp = (self.status, Json(json!({"detail": self.detail}))).into_response();
+        if let Some(cause) = self.cause {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        use sqlx::Error::*;
-        let unavailable = match error {
-            Io(_) | Tls(_) | PoolTimedOut | PoolClosed | WorkerCrashed => true,
-            Database(error) => error.code().is_some_and(|code| {
-                code.starts_with("08")
-                    || matches!(&*code, "57P01" | "57P02" | "57P03" | "5" | "6" | "14")
-            }),
-            _ => false,
-        };
-        if unavailable {
-            Self::detail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Database temporarily unavailable",
-            )
+        let cause = Some(ta_db::describe_sqlx_error(&error));
+        if ta_db::is_unavailable_sqlx_error(&error) {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: json!("Database temporarily unavailable"),
+                cause,
+            }
         } else {
-            Self::detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: json!("Internal server error"),
+                cause,
+            }
         }
     }
 }
@@ -104,7 +117,7 @@ impl Page {
             number(params, "limit", Some(1), Some(max_limit), &mut errors).unwrap_or(default_limit);
         let offset = number(params, "offset", Some(0), max_offset, &mut errors).unwrap_or(0);
         if !errors.is_empty() {
-            return Err(Error(
+            return Err(Error::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Value::Array(errors),
             ));

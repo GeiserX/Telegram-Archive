@@ -828,5 +828,8 @@
   "In the browser, tap Share or the menu, then Add to Home Screen.": "在浏览器中，轻点“分享”或菜单，然后选择“添加到主屏幕”。",
   "Copy chat link": "复制聊天链接",
   "Pick an expiry time in the future.": "请选择未来的过期时间。",
-  "Enter both the date and the time, or clear the field.": "请同时输入日期和时间，或清空该字段。"
+  "Enter both the date and the time, or clear the field.": "请同时输入日期和时间，或清空该字段。",
+  "Viewer authentication is not configured": "未配置查看器身份验证",
+  "Password sign-in is not configured": "未配置密码登录",
+  "Database temporarily unavailable, please try again later": "数据库暂时不可用，请稍后重试"
 }

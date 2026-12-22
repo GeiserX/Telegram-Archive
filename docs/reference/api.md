@@ -10,7 +10,7 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
 - Flags are JSON booleans. `edit_hide` can also be `null`. A 64-bit Telegram id, such as a chat's `avatar_photo_id`, is a string of digits, because a JSON number above 2^53 is rounded in a browser. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
-The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. The `/docs` and `/redoc` pages also exist, but they render blank, because the viewer's content security policy allows no scripts from other hosts. The document lists paths and query parameters, but it has no request bodies, no response shapes and no permission rules. Use this page for those.
+The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. `info.version` comes from `pyproject.toml` at build time; when built without the manifest, it uses `TA_APP_VERSION` if set and otherwise falls back to `CARGO_PKG_VERSION`. The `/docs` (Swagger UI) and `/redoc` pages work under the viewer's content security policy using bundled same-origin scripts. The document lists paths, query parameters and request bodies on 11 paths, but it has no response shapes and no permission rules. Use this page for those.
 
 ## Authentication
 
@@ -740,7 +740,7 @@ Errors come back as `{"detail": "..."}`.
 | 413 | A transcription callback body over 256 KiB |
 | 415 | `/media/open` on a type the viewer does not show inline |
 | 429 | Login rate limit, or a transcript ask limit. Comes with `Retry-After` on transcript asks |
-| 500 | Any other failure. The detail is always `Internal server error` |
-| 503 | Database unreachable, or no login mode configured. `POST /auth/token` answers 500 with `Database not available` instead |
+| 500 | Any other failure. On data routes, this includes a missing database table, a read-only database (SQLite code 8) or a full disk (SQLite code 13) on either SQLite or PostgreSQL (9.15.1 returned 503 for every SQLite `OperationalError`). The detail is `Internal server error`, with three exceptions. `POST /api/push/subscribe` answers `Failed to store subscription` when storing the subscription fails. `/media/open/*` and `/media/open-path/*` say why the command did not run: its template was refused, it failed to start or it exited with an error status. `POST /internal/push` answers `Internal push processing failed` |
+| 503 | Database unreachable, locked, busy or hitting a disk I/O error (SQLite code 10), database errors on authentication routes (including `POST /auth/token`), `POST /api/push/unsubscribe`, and pre-write checks on `POST /api/push/subscribe`, or no login mode configured |
 
 `CORS_ORIGINS` defaults to `*` with credentials off, so a browser page on another origin cannot send the cookie. List explicit origins to turn credentials on for them. Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin` and a same-origin `Content-Security-Policy`.
