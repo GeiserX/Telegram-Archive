@@ -256,7 +256,7 @@ async fn windows_ctrl_break_records_clean_stop() {
     timeout(Duration::from_secs(10), async {
         while let Some(line) = lines.next_line().await.unwrap() {
             output.push_str(&line);
-            output.push(n);
+            output.push('\n');
             if line.contains("Viewer listening on") {
                 return;
             }
