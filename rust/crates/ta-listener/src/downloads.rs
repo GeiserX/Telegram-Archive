@@ -31,10 +31,13 @@ use ta_backup::{Client, Document};
 use ta_config::AccountScopedConfig;
 use ta_db::Database;
 use ta_telegram::{
-    Backup, Download, FileOutcome,
+    Backup, Download, Error, FileOutcome, Retry,
     tl::types::{self, MessageService},
 };
-use tokio::sync::{Mutex as Gate, OwnedMutexGuard, Semaphore, mpsc};
+use tokio::{
+    sync::{Mutex as Gate, Semaphore, mpsc},
+    time::{Duration, Instant},
+};
 
 /// The files that download at once.
 const SLOTS: usize = 3;
@@ -88,13 +91,15 @@ impl Files for Backup<'_> {
         self.read_small(thumb).await
     }
     async fn whole(&self, message: (i64, i64)) -> ta_telegram::Result<Option<types::Message>> {
-        crate::driver::fetch(self, message).await
+        // Once, as in 9.x: the rest of a text is not worth a wait.
+        crate::driver::fetch(&self.with_retry(Retry::ONCE), message).await
     }
     fn maps(&self) -> Option<&impl map::Source> {
         Some(self)
     }
     async fn chat(&self, capture: &Capture<'_>, event: &MessageService) {
-        capture.chat_action(*self, event).await;
+        // The threshold for short waits is for media.
+        capture.chat_action(self.with_short_floods(0), event).await;
     }
 }
 
@@ -143,7 +148,7 @@ pub(crate) enum Work {
 /// What the loop writes when work ends.
 pub(crate) enum Done {
     File(String, Value),
-    /// None if the request failed.
+    /// None if it did not come, but a later try can bring it.
     Rich((i64, i64), Cut, Option<Option<Box<types::Message>>>),
 }
 
@@ -152,21 +157,27 @@ struct Job {
     /// The media id of a file. Any other work has its own name here.
     key: String,
     work: Work,
-    gate: Arc<Gate<()>>,
     stop: AbortRegistration,
 }
 
-/// Work that runs or waits. A file's gate is closed while the finished file
-/// takes its place and its row.
+/// Work that runs or waits.
 struct Active {
     message: (i64, i64),
-    gate: Arc<Gate<()>>,
     abort: AbortHandle,
 }
 type Running = Arc<Mutex<HashMap<String, Active>>>;
 
-fn lock(active: &Running) -> MutexGuard<'_, HashMap<String, Active>> {
-    active.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Telegram gives this text at no later try either.
+fn refused(error: &Error) -> bool {
+    match error {
+        Error::Invalid(_) => true,
+        Error::Rpc { code, name, .. } => (400..420).contains(code) && !name.starts_with("AUTH_KEY"),
+        _ => false,
+    }
 }
 
 /// The listener's end of the queue.
@@ -213,7 +224,6 @@ impl Queue<'_> {
             return false;
         }
         let (abort, stop) = AbortHandle::new_pair();
-        let gate = Arc::<Gate<()>>::default();
         let mut active = lock(&self.active);
         if active.contains_key(&key) {
             return true;
@@ -221,34 +231,14 @@ impl Queue<'_> {
         if active.len() >= LIMIT {
             return false;
         }
-        let entry = Active {
-            message,
-            gate: gate.clone(),
-            abort,
-        };
-        active.insert(key.clone(), entry);
+        active.insert(key.clone(), Active { message, abort });
         let _ = self.jobs.send(Job {
             message,
             key,
             work,
-            gate,
             stop,
         });
         true
-    }
-
-    /// Keep the files of this message from taking their place meanwhile.
-    pub async fn hold(&self, message: (i64, i64)) -> Vec<OwnedMutexGuard<()>> {
-        let gates: Vec<_> = lock(&self.active)
-            .values()
-            .filter(|a| a.message == message)
-            .map(|a| a.gate.clone())
-            .collect();
-        let mut held = Vec::new();
-        for gate in gates {
-            held.push(gate.lock_owned().await);
-        }
-        held
     }
 
     pub fn cancel(&self, message: (i64, i64)) {
@@ -280,6 +270,8 @@ impl<'a> FileDownloads<'a> {
             // In turn, so that the newest title is written last.
             &Gate::new(()),
         );
+        // Telegram's flood wait for texts ends here. None is asked for before.
+        let paused = &Mutex::new(None::<Instant>);
         // `LIMIT` bounds the queue, and each kind of work has its own places.
         poll_fn(move |cx| jobs.poll_recv(cx))
             .for_each_concurrent(None, |job| async move {
@@ -288,10 +280,10 @@ impl<'a> FileDownloads<'a> {
                     match &job.work {
                         Work::File(file) => {
                             let _slot = slots.acquire().await.ok()?;
-                            let own = Some((key.as_str(), job.gate));
-                            let (saved, held) = file.fetch(place, files, message, own).await?;
+                            let saved = file
+                                .fetch(place, files, message, Some(key.as_str()))
+                                .await?;
                             let row = place.record(message, file, key, &saved).await;
-                            drop(held);
                             if let Some(row) = row.ok()? {
                                 let _ = done.send(Done::File(key.clone(), row));
                             }
@@ -320,7 +312,21 @@ impl<'a> FileDownloads<'a> {
                             let whole = |m: Option<types::Message>| {
                                 m.filter(|m| cut.completes(m, message)).map(Box::new)
                             };
-                            let full = files.whole(message).await.ok().map(whole);
+                            let pause = lock(paused).is_some_and(|end| Instant::now() < end);
+                            let full = if pause {
+                                None
+                            } else {
+                                match files.whole(message).await {
+                                    Ok(m) => Some(whole(m)),
+                                    Err(Error::Flood { seconds, .. }) => {
+                                        let wait = Duration::from_secs(seconds.into());
+                                        let mut end = lock(paused);
+                                        *end = (*end).max(Instant::now().checked_add(wait));
+                                        None
+                                    }
+                                    Err(e) => refused(&e).then_some(None),
+                                }
+                            };
                             let _ = done.send(Done::Rich(message, cut.clone(), full));
                         }
                     }

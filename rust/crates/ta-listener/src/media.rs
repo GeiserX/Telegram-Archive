@@ -5,16 +5,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 use ta_backup::Document;
 use ta_telegram::{Download, tl::enums as e};
-use tokio::{
-    fs,
-    sync::{Mutex as Gate, OwnedMutexGuard},
-};
+use tokio::fs;
 
 pub(super) struct Attachment {
     pub id: String,
@@ -143,16 +137,15 @@ impl Attachment {
             && self.download.expected_bytes.is_some_and(|n| n <= max)
     }
 
-    /// Download the file. One from the queue names its pending row and its
-    /// gate: the file takes its place only while the row waits for it, and the
-    /// gate stays closed until the caller has written the row.
+    /// Download the file. One from the queue names its pending row: the
+    /// file takes its place only while that row waits for it.
     pub async fn fetch(
         &self,
         place: &Place<'_>,
         files: &impl Files,
         message: (i64, i64),
-        own: Option<(&str, Arc<Gate<()>>)>,
-    ) -> Option<(File, Option<OwnedMutexGuard<()>>)> {
+        own: Option<&str>,
+    ) -> Option<File> {
         let chat = message.0;
         let expected = self.download.expected_bytes?;
         let dir = place.config.base.media_path.join(chat.to_string());
@@ -175,7 +168,7 @@ impl Attachment {
                 // behind a shared link, or keeps the download beside it. It
                 // restores the target of a dangling link under its name.
                 if !repair {
-                    return Some((file?, None));
+                    return file;
                 }
             }
             // Download to a private sibling. The shared publisher checks
@@ -213,17 +206,12 @@ impl Attachment {
             {
                 return None;
             }
-            let held = match own {
-                Some((storage, gate)) => {
-                    let held = gate.lock_owned().await;
-                    if !place.waits(storage, &self.id).await.ok()? {
-                        return None;
-                    }
-                    Some(held)
-                }
-                None => None,
-            };
-            let file = tokio::task::spawn_blocking(move || {
+            if let Some(storage) = own
+                && !place.waits(storage, &self.id).await.ok()?
+            {
+                return None;
+            }
+            tokio::task::spawn_blocking(move || {
                 use ta_media::download::{DeclaredSize, Download, DownloadOutcome, store_download};
                 let _temp = temp;
                 if stage.symlink_metadata().ok()?.len() != expected {
@@ -259,8 +247,7 @@ impl Attachment {
                 inspect(saved.path, expected)
             })
             .await
-            .ok()??;
-            Some((file, held))
+            .ok()?
         };
         // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
         // to the backup only, as in 9.x, whose listener downloads without one.

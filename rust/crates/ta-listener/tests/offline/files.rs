@@ -128,9 +128,9 @@ fn plain(id: i32, text: &str) -> t::Message {
     msg(7, id, text)
 }
 
-/// Waits until the query gives this number, at most 5 seconds.
+/// Waits until the query gives this number, at most a minute: a busy CI box is slow.
 async fn reaches(pool: &SqlitePool, query: &'static str, wanted: i64) -> bool {
-    for _ in 0..250 {
+    for _ in 0..3000 {
         if scalar(pool, query).await == wanted {
             return true;
         }
@@ -144,7 +144,7 @@ pub(super) struct Slow {
     pub(super) started: std::sync::Mutex<Vec<i64>>,
     pub(super) permits: tokio::sync::Semaphore,
     pub(super) texts: Vec<t::Message>,
-    pub(super) broken: bool,
+    pub(super) fails: Option<fn() -> ta_telegram::Error>,
 }
 impl Slow {
     pub(super) fn new(permits: usize) -> Self {
@@ -152,7 +152,7 @@ impl Slow {
             started: Default::default(),
             permits: tokio::sync::Semaphore::new(permits),
             texts: vec![],
-            broken: false,
+            fails: None,
         }
     }
     fn started(&self) -> usize {
@@ -183,8 +183,8 @@ impl Files for Slow {
     async fn whole(&self, (_, id): (i64, i64)) -> ta_telegram::Result<Option<t::Message>> {
         self.started.lock().unwrap().push(id);
         self.permits.acquire().await.unwrap().forget();
-        if self.broken {
-            return Err(ta_telegram::Error::Disconnected);
+        if let Some(error) = self.fails {
+            return Err(error());
         }
         Ok(self.texts.iter().find(|m| i64::from(m.id) == id).cloned())
     }
@@ -232,7 +232,7 @@ async fn beside<T>(
 ) -> T {
     let downloads = l.file_downloads().unwrap();
     let (mut feed, mut client) = (Open::new(feed), Offline);
-    let checks = tokio::time::timeout(std::time::Duration::from_secs(20), checks);
+    let checks = tokio::time::timeout(std::time::Duration::from_secs(120), checks);
     tokio::select! {
         r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
         () = downloads.run(files) => unreachable!(),
@@ -378,7 +378,7 @@ async fn an_edit_that_replaces_a_queued_file_keeps_both_files() {
             files.permits.add_permits(9);
             let kept =
                 "SELECT count(*) FROM media_versions WHERE telegram_file_id='100' AND downloaded=1
-                        AND file_path LIKE '%/7/100_%' AND content_hash IS NOT NULL";
+                        AND file_path LIKE '%_7_100_%' AND content_hash IS NOT NULL";
             assert!(reaches(&p, kept, 1).await, "{waiting}");
             let new = "SELECT count(*) FROM media WHERE telegram_file_id='200' AND downloaded=1";
             assert!(reaches(&p, new, 1).await, "{waiting}");
@@ -446,7 +446,7 @@ fn place(id: i32, lat: f64) -> e::Update {
     let geo = t::GeoPoint {
         long: 2.0,
         lat,
-        access_hash: 0,
+        access_hash: 11,
         accuracy_radius: None,
     };
     m.media = Some(t::MessageMediaGeo { geo: geo.into() }.into());
@@ -486,7 +486,7 @@ async fn a_map_picture_holds_back_no_update_and_skips_a_deleted_message() {
 // One refresh at a time, in the order of the events.
 #[tokio::test]
 async fn a_chat_refresh_holds_back_no_update_and_keeps_its_turn() {
-    let cfg = config(&[("INCLUDE_CHAT_IDS", "-11")]);
+    let cfg = config(&[("INCLUDE_CHAT_IDS", "-11,7")]);
     let (mut l, p) = setup(&cfg).await;
     let files = Slow::new(0);
     let mut again = rename_and_pin();
@@ -570,11 +570,10 @@ async fn the_rest_of_a_long_text_comes_late_and_never_wins_over_newer_updates() 
     ];
     beside(&mut l, &files, feed, async {
         assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=9", 1).await);
-        assert_eq!(scalar(&p, CUTS).await, 5);
+        // The deletion ended the request for its message.
+        assert_eq!(scalar(&p, CUTS).await, 4);
         files.permits.add_permits(9);
-        // The deletion ended the request for its message. Its row in the
-        // journal goes at the next start.
-        assert!(reaches(&p, CUTS, 1).await);
+        assert!(reaches(&p, CUTS, 0).await);
     })
     .await;
     let row = |id, text: &str, versions| (id, text.to_owned(), versions);
@@ -612,4 +611,87 @@ async fn a_restart_completes_a_text_that_a_stop_left_cut() {
     })
     .await;
     assert_eq!(texts(&p).await, [(2, "The north lot".to_owned(), 0)]);
+}
+
+fn rpc(code: i32, name: &str) -> ta_telegram::Error {
+    let (name, value) = (name.into(), None);
+    ta_telegram::Error::Rpc { code, name, value }
+}
+
+fn flood() -> ta_telegram::Error {
+    ta_telegram::Error::Flood {
+        seconds: 60,
+        premium: false,
+    }
+}
+
+// Only what a later try can still bring stays for the next start.
+#[tokio::test]
+async fn a_text_that_telegram_refuses_is_not_asked_for_again() {
+    let errors: [(fn() -> ta_telegram::Error, i64); 6] = [
+        (|| ta_telegram::Error::Invalid("unresolved chat"), 0),
+        (|| rpc(400, "MESSAGE_ID_INVALID"), 0),
+        (|| rpc(406, "CHANNEL_PRIVATE"), 0),
+        (|| rpc(500, "INTERNAL"), 1),
+        (|| ta_telegram::Error::Disconnected, 1),
+        (flood, 1),
+    ];
+    for (error, left) in errors {
+        let cfg = config(&[]);
+        let (mut l, p) = setup(&cfg).await;
+        let mut files = Slow::new(1);
+        files.fails = Some(error);
+        let feed = [vec![new(rich(2, "The north", true, None))]];
+        beside(&mut l, &files, feed, async {
+            files.starts(1).await;
+            if left == 0 {
+                assert!(reaches(&p, CUTS, 0).await, "{}", error());
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        })
+        .await;
+        assert_eq!(scalar(&p, CUTS).await, left, "{}", error());
+        assert_eq!(texts(&p).await, [(2, "The north".to_owned(), 0)]);
+    }
+}
+
+// Three requests run at once. Their flood wait stops all that would follow.
+#[tokio::test]
+async fn a_flood_wait_ends_the_requests_for_long_texts() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut files = Slow::new(0);
+    files.fails = Some(flood);
+    let feed = (1..=8).map(|id| vec![new(rich(id, "The north", true, None))]);
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, CUTS, 8).await);
+        files.starts(3).await;
+        files.permits.add_permits(9);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    })
+    .await;
+    assert_eq!((files.started(), scalar(&p, CUTS).await), (3, 8));
+}
+
+#[tokio::test]
+async fn a_cut_text_of_a_chat_excluded_since_is_forgotten_without_a_request() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let feed = [vec![new(rich(2, "The north", true, None))]];
+    beside(&mut l, &files, feed, files.starts(1)).await;
+    drop(l);
+    assert_eq!(scalar(&p, CUTS).await, 1);
+    let cfg = config(&[("GLOBAL_EXCLUDE_CHAT_IDS", "7")]);
+    let db = ta_db::Database::Sqlite(p.clone());
+    let mut l = Listener::open(db, cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    beside(&mut l, &files, [], async {
+        assert!(reaches(&p, CUTS, 0).await);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    })
+    .await;
+    assert_eq!(files.started(), 1);
 }

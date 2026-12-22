@@ -93,7 +93,7 @@ One request serves all messages of a person that wait at that time. When Telegra
 
 The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md). A wait that Telegram asks for pauses files only, and the [retry limits](schedule.md) of the backup apply. A file that still fails stays pending, and the next backup fetches it.
 
-Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, it asks again at the next start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived.
+Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, or Telegram asks for a flood wait, it asks again at the next start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived.
 
 ## Edits
 

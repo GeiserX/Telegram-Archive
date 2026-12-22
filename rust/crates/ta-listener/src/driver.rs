@@ -136,6 +136,12 @@ impl<'a> Listener<'a> {
             // even if the operator has since disabled new observations.
             self.drain_reactions(client, &mut window).await?;
             for (message, cut) in self.restore_cuts().await? {
+                if !self.allows(message.0, None) {
+                    // Only the journal row goes.
+                    let none = serde_json::Value::Null;
+                    self.fill_text(message, &cut, None, &none).await?;
+                    continue;
+                }
                 self.files.push(message, cut.name(message), Work::Rich(cut));
             }
             let cfg = &self.config.base.listener;
@@ -569,9 +575,9 @@ mod tests {
     fn partial_edit_expands_only_from_the_same_edit() {
         let queued = message(50, true);
         let cut = Cut::new(&queued, true);
-        assert!(cut.completes(&message(50, false), (7, 10)));
-        assert!(!cut.completes(&message(51, false), (7, 10)));
-        assert!(!cut.completes(&message(50, true), (7, 10)));
+        assert!(cut.completes(&message(50, false), (7, 2)));
+        assert!(!cut.completes(&message(51, false), (7, 2)));
+        assert!(!cut.completes(&message(50, true), (7, 2)));
     }
 
     // 9.x takes the fetched copy only when its plain text starts with the text
@@ -582,15 +588,15 @@ mod tests {
     fn a_completed_rich_message_must_start_with_the_text_that_arrived() {
         let queued = text_message(50, true, "", "The north");
         let cut = Cut::new(&queued, true);
-        assert!(cut.completes(&text_message(50, false, "", "The north lot."), (7, 10)));
-        assert!(!cut.completes(&text_message(50, false, "", "The south lot."), (7, 10)));
+        assert!(cut.completes(&text_message(50, false, "", "The north lot."), (7, 2)));
+        assert!(!cut.completes(&text_message(50, false, "", "The south lot."), (7, 2)));
     }
 
     #[test]
     fn a_completed_message_with_wire_text_must_start_with_that_text() {
         let queued = text_message(50, true, "The north", "");
         let cut = Cut::new(&queued, true);
-        assert!(cut.completes(&text_message(50, false, "The north lot.", ""), (7, 10)));
-        assert!(!cut.completes(&text_message(50, false, "A north lot.", ""), (7, 10)));
+        assert!(cut.completes(&text_message(50, false, "The north lot.", ""), (7, 2)));
+        assert!(!cut.completes(&text_message(50, false, "A north lot.", ""), (7, 2)));
     }
 }

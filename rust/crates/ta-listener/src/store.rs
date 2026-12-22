@@ -509,6 +509,11 @@ impl Listener<'_> {
                     "DELETE FROM metadata WHERE key=$1",
                     format!("{}{c}:{id}", self.reaction_prefix())
                 );
+                write!(
+                    &mut tx,
+                    "DELETE FROM metadata WHERE key LIKE $1",
+                    format!("{}{c}:{id}:%", self.cut_prefix())
+                );
                 write!(&mut tx,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN
             (SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
              UNION SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)",a,c,id);
@@ -967,7 +972,9 @@ impl Listener<'_> {
         let partial = row["text_may_be_truncated"] == true && old_text.starts_with(text);
         let text = if partial { old_text } else { text };
         let completed = previous["rich_message"]["part"] == true
-            && incoming["rich_message"]["part"] == false
+            // A whole tree has no such key.
+            && incoming["rich_message"].is_object()
+            && incoming["rich_message"]["part"] != true
             && stamp == edited
             && text.starts_with(old_text);
         let apply = completed

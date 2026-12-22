@@ -338,12 +338,6 @@ impl<'a> Listener<'a> {
             // The limiter decides in the deletion's own transaction. A
             // retry meets its stored decision and is not charged again.
             let now = guard::clock();
-            // A hard delete stops the message's files. One that takes its
-            // place just now ends first, so none appears after its row is gone.
-            let held = match cfg.deletion_mode {
-                DeletionMode::Hard => self.files.hold((chat, id)).await,
-                DeletionMode::Soft => vec![],
-            };
             let Some(prior) = self.remove(chat, id, now).await? else {
                 continue;
             };
@@ -356,6 +350,8 @@ impl<'a> Listener<'a> {
                     date
                 }
                 DeletionMode::Hard => {
+                    // A file that takes its place just now stays on disk, as
+                    // one from before the deletion does. It gets no row.
                     self.files.cancel((chat, id));
                     self.outlet().completed((chat, id), None, None);
                     removed.push((chat, id));
@@ -363,7 +359,6 @@ impl<'a> Listener<'a> {
                     ta_clock::now().naive_utc().format("%FT%T%.6f").to_string()
                 }
             };
-            drop(held);
             self.stats.deletions_applied += 1;
             self.emit(NotificationType::Delete, chat, data);
             if let Some(mut prior) = prior {
@@ -570,10 +565,20 @@ impl<'a> Listener<'a> {
             && let Message::Regular(m) = msg
             && let Some(loc) = ta_assets::map::Location::from_message(chat, m)
         {
-            // The viewer reads its newest messages again every few seconds,
-            // so the picture needs no event of its own.
-            self.files
-                .push((chat, id), format!("map:{chat}:{id}"), Work::Map(loc));
+            // A picture on disk comes with the event, as in 9.x. For another
+            // one Telegram is asked later. It needs no event of its own: the
+            // viewer reads its newest messages again every few seconds.
+            let (db, config) = (&self.db, &self.config);
+            let disk = None::<&ta_telegram::Backup<'_>>;
+            let picture = ta_assets::map::Previews::listener()
+                .capture(db, self.account_id(), config, disk, loc.clone())
+                .await?;
+            if let Some(media) = picture {
+                row["media"] = media;
+            } else {
+                let key = format!("map:{chat}:{id}");
+                self.files.push((chat, id), key, Work::Map(loc));
+            }
         }
         if let Some(poll) = row["raw_data"]["poll"]["id"].as_i64() {
             self.remember_poll(poll, (chat, id, topic));
@@ -686,7 +691,7 @@ impl<'a> Listener<'a> {
         let text = full.iter().flatten().next().map(|m| driver::plain(m));
         self.outlet()
             .completed(message, Some(&cut.name(message)), text.as_deref());
-        // After a failure the journal row stays.
+        // The journal row stays while a later try can bring the text.
         let Some(full) = full else { return Ok(()) };
         let full = full.filter(|_| !self.excluded.contains(&message.0));
         let msg = full.as_deref().map(Message::Regular);
@@ -718,7 +723,7 @@ impl<'a> Listener<'a> {
         let place = self.files.worker.as_ref().map(FileDownloads::place);
         let files = downloads::Inline(tokio::sync::Mutex::new(client));
         let Some(place) = place else { return Ok(None) };
-        let Some((saved, _)) = file.fetch(place, &files, message, None).await else {
+        let Some(saved) = file.fetch(place, &files, message, None).await else {
             return Ok(None);
         };
         let row = place.record(message, file, storage, &saved).await?;

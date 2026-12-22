@@ -963,7 +963,8 @@ async fn a_stop_sends_every_waiting_event(db: Database) {
 async fn a_cut_text_goes_out_whole_and_once() {
     for (name_first, broken) in [(true, false), (false, false), (false, true)] {
         let server = hook(204).await;
-        let cfg = settings(&server, ALL, &[]);
+        let soft = [("LISTEN_DELETIONS", "true"), ("DELETION_MODE", "soft")];
+        let cfg = settings(&server, ALL, &soft);
         let db = sqlite().await;
         let mut l = live(&db, &cfg).await;
         let (lookup, downloads) = (l.sender_lookup().unwrap(), l.file_downloads().unwrap());
@@ -978,10 +979,13 @@ async fn a_cut_text_goes_out_whole_and_once() {
         };
         let mut files = Files::new(0);
         files.texts = vec![place(rich(2, "The north lot", false, None))];
-        files.broken = broken;
+        if broken {
+            files.fails = Some(|| ta_telegram::Error::Disconnected);
+        }
         let feed = [
             vec![new(place(rich(2, "The north", true, None)))],
             vec![edit(hello(2, USER), 60)],
+            vec![delete(&[2])],
             vec![new(hello(3, USER + 1))],
         ];
         let (mut feed, mut client) = (Open::new(feed), Offline);
@@ -998,7 +1002,7 @@ async fn a_cut_text_goes_out_whole_and_once() {
                 events(&server, 1).await;
                 people.end.notify_one();
             }
-            events(&server, 3).await
+            events(&server, 4).await
         };
         let sent = tokio::select! {
             r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
@@ -1018,5 +1022,6 @@ async fn a_cut_text_goes_out_whole_and_once() {
             (&sent[2]["new_text"], &sent[2]["sender_name"]),
             (&json!("hello"), &json!(name))
         );
+        assert_eq!(sent[3]["event"], "message_deleted");
     }
 }
