@@ -1,6 +1,6 @@
 use crate::{
     App,
-    access::{Chat, Identity},
+    access::{Access, Chat, Identity},
     feed::{Batch, frame},
 };
 use axum::{
@@ -17,10 +17,17 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use ta_scope::Principal;
+use ta_scope::{Limited, Principal};
 use tokio_stream::{StreamExt, StreamMap, wrappers::BroadcastStream};
 
-type Subscriptions = StreamMap<Chat, BroadcastStream<Batch>>;
+/// Each chat is kept with the grant its feed was chosen for.
+type Subscriptions = StreamMap<(Chat, Limited), BroadcastStream<Batch>>;
+
+/// False once the login lost the chat, or got a grant after it subscribed
+/// without one: its feed then shows more than the login may see.
+fn current(access: &Access, (chat, limited): &(Chat, Limited)) -> bool {
+    access.allows(chat) && (limited.get() || !access.limited().get())
+}
 
 pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(ORIGIN) else {
@@ -105,27 +112,24 @@ pub async fn action(
             if !app.displayed(chat.id).await.unwrap_or(false) {
                 return Ok(Some(denied));
             }
-            if !subscriptions.contains_key(&chat) {
+            if !subscriptions.keys().any(|(kept, _)| *kept == chat) {
                 if subscriptions.len() >= app.settings.subscriptions {
                     return Ok(Some(
                         json!({"type":"subscribe_denied","chat_ref":name,"reason":"subscription_limit"}),
                     ));
                 }
-                let Ok(stream) = app
-                    .feeds
-                    .subscribe(&app.db, chat.clone(), access.limited())
-                    .await
-                else {
+                let limited = access.limited();
+                let Ok(stream) = app.feeds.subscribe(&app.db, chat.clone(), limited).await else {
                     return Ok(Some(denied));
                 };
-                subscriptions.insert(chat, stream);
+                subscriptions.insert((chat, limited), stream);
             }
             Ok(Some(json!({"type":"subscribed","chat_ref":name})))
         }
         Some("unsubscribe") => {
-            let key = subscriptions.keys().find(|c| c.chat_ref == name).cloned();
-            if let Some(chat) = key {
-                subscriptions.remove(&chat);
+            let key = subscriptions.keys().find(|(c, _)| c.chat_ref == name);
+            if let Some(key) = key.cloned() {
+                subscriptions.remove(&key);
             }
             Ok(Some(json!({"type":"unsubscribed","chat_ref":name})))
         }
@@ -143,7 +147,7 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
         tokio::select! {
             _ = check.tick() => {
                 let Ok(Some(access)) = identity.refresh(&app).await else { break };
-                if subscriptions.keys().any(|chat| !access.allows(chat)) { break }
+                if subscriptions.keys().any(|key| !current(&access, key)) { break }
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
@@ -157,11 +161,11 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 _ => return,
             },
-            Some((chat, result)) = subscriptions.next(), if !subscriptions.is_empty() => {
+            Some((key, result)) = subscriptions.next(), if !subscriptions.is_empty() => {
                 let Ok(batch) = result else { return };
                 for event in batch.iter() {
                     let Ok(Some(access)) = identity.refresh(&app).await else { return close(&mut socket,4001,"Session revoked").await };
-                    if !access.allows(&chat) || app.resolve(&chat.chat_ref).await.ok().flatten().as_ref()!=Some(&chat) {
+                    if !current(&access, &key) || app.resolve(&key.0.chat_ref).await.ok().flatten().as_ref()!=Some(&key.0) {
                         return close(&mut socket,4001,"Session revoked").await;
                     }
                     if !send(&mut socket,frame(event.clone(),access.no_download)).await { return }

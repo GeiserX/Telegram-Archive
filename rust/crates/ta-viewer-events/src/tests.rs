@@ -1135,6 +1135,41 @@ async fn socket_protocol_origin_limits_and_live_revocation() {
     assert_eq!(revoked.reason, "Session revoked");
 }
 
+// A login without a session row, such as one the proxy signs in, keeps its
+// socket when an admin edits its grant. The page connects again by itself.
+#[tokio::test]
+async fn a_grant_given_to_an_open_socket_ends_its_unlimited_feed() {
+    let (app, pool) = fixture().await;
+    let grant = async |accounts: Option<&str>| {
+        sqlx::query("UPDATE viewer_accounts SET allowed_accounts=$1 WHERE username='reader'")
+            .bind(accounts)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let subscribe = json!({"action":"subscribe","chat_ref":"one"});
+    grant(None).await;
+    let mut ws = open_socket(&app, "https://viewer.invalid").await.unwrap();
+    let reply = exchange(&mut ws, subscribe.clone()).await;
+    assert_eq!(reply["type"], "subscribed");
+    // The grant still allows the chat.
+    grant(Some("[1]")).await;
+    let Message::Close(Some(ended)) = receive(&mut ws).await else {
+        panic!()
+    };
+    assert_eq!(u16::from(ended.code), 4001);
+    while ws.next().await.is_some() {}
+
+    // Without the grant again, a socket opened under it stays open.
+    let mut ws = open_socket(&app, "https://viewer.invalid").await.unwrap();
+    let reply = exchange(&mut ws, subscribe).await;
+    assert_eq!(reply["type"], "subscribed");
+    grant(None).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let pong = exchange(&mut ws, json!({"action":"ping"})).await;
+    assert_eq!(pong["type"], "pong");
+}
+
 #[tokio::test]
 async fn independent_receiver_opens_record_and_checks_vapid_signature() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
