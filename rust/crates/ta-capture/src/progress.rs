@@ -50,17 +50,10 @@ impl Progress {
         }
     }
 
-    /// `chat` is next, or its turn goes on: a forum's topics are read again
-    /// after its history. `both` is a chat in the regular and archived lists.
+    /// `chat` is next, or its turn goes on, which adds no line. `both` is a
+    /// chat in the regular and archived lists.
     pub(crate) fn start(&mut self, chat: i64, dialog: &Dialog, titles: bool, both: bool) {
-        if !self.started.insert(chat) {
-            if !self.silent && !self.topics {
-                self.topics = true;
-                info!("Checking for forum topics...");
-            }
-            return;
-        }
-        if self.silent {
+        if !self.started.insert(chat) || self.silent {
             return;
         }
         if both {
@@ -89,6 +82,18 @@ impl Progress {
                 self.main,
                 if dialog.archived { " (archived)" } else { "" }
             ),
+        }
+    }
+
+    pub(crate) fn started(&self, chat: i64) -> bool {
+        self.started.contains(&chat)
+    }
+
+    /// Once per run: before the first forum's topics are read again after its
+    /// history, or before the folders of a run without a forum.
+    pub(crate) fn topics(&mut self) {
+        if !self.silent && !std::mem::replace(&mut self.topics, true) {
+            info!("Checking for forum topics...");
         }
     }
 

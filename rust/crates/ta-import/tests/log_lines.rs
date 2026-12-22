@@ -44,7 +44,7 @@ fn an_import_logs_its_chats_progress_and_totals() {
     let messages = json!([message(1), message(2), message(3)]);
     let export = format!(
         r#"{{"personal_information":{{"user_id":3}},"chats":{{"list":[
-            {{"name":"No id","type":"personal_chat","messages":[]}},
+            {{"id":0,"name":"No id","type":"personal_chat","messages":[]}},
             {{"id":4,"name":"Private Person","type":"personal_chat","messages":{messages}}}]}}}}"#
     );
     assert_eq!(
@@ -63,8 +63,11 @@ fn an_import_logs_its_chats_progress_and_totals() {
     };
     let said = run(dir.path(), &export, &dry);
     assert_eq!(
-        said.last().unwrap(),
-        "INFO - telegram_archive.telegram_import - Would import 3 messages and 0 media files"
+        said[said.len() - 2..],
+        [
+            "INFO - telegram_archive.telegram_import -   Progress: 2 messages",
+            "INFO - telegram_archive.telegram_import - Would import 3 messages and 0 media files",
+        ]
     );
 }
 
@@ -88,7 +91,6 @@ fn an_import_logs_what_it_leaves_out() {
             "WARNING - telegram_archive.telegram_import - personal_information not seen before chats \u{2014} messages will carry no is_outgoing flag",
             "INFO - telegram_archive.telegram_import - Importing chat (type: unknown)",
             "WARNING - telegram_archive.telegram_import - Skipping message 9: no valid date",
-            "WARNING - telegram_archive.telegram_import - Skipping a message without a valid ID",
             "WARNING - telegram_archive.telegram_import - Skipping imported media outside the export root or missing from the export",
             "INFO - telegram_archive.telegram_import -   Progress: 2 messages",
             "WARNING - telegram_archive.telegram_import - Export starts at message id 8, not the chat head - sweep cursor left unchanged so the next backup run can still fetch the older history",

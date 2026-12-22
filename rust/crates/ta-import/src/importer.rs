@@ -274,22 +274,13 @@ impl<S: Storage> Run<'_, S> {
                 chat.first_rejected = Some(chat.first_rejected.map_or(id, |first| first.min(id)));
             }
             chat.stats.skipped_messages += 1;
-            match id {
-                Some(id) if id > 0 => ta_say::say!(
+            // Without an ID 9.x says nothing (telegram_import.py:1138).
+            if let Some(id) = id.filter(|&id| id > 0) {
+                ta_say::say!(
                     Warn,
                     "telegram_import",
                     "Skipping message {id}: no valid date"
-                ),
-                // A lone null ID stands for a missing HTML page, which has
-                // its own warning.
-                Some(_) if raw.as_object().is_none_or(|fields| fields.len() > 1) => {
-                    ta_say::say!(
-                        Warn,
-                        "telegram_import",
-                        "Skipping a message without a valid ID"
-                    )
-                }
-                _ => {}
+                );
             }
             return Ok(());
         };
@@ -331,20 +322,9 @@ impl<S: Storage> Run<'_, S> {
 
     fn flush(&mut self, chat: &mut Chat) -> Result<()> {
         let batch = std::mem::take(&mut chat.messages);
+        let full = batch.len() >= self.options.batch_size.max(1);
         if !self.options.dry_run && !batch.is_empty() {
             self.db.upsert_messages(chat.key, batch)?;
-            if chat
-                .stats
-                .messages
-                .is_multiple_of(self.options.batch_size.max(1))
-            {
-                ta_say::say!(
-                    Info,
-                    "telegram_import",
-                    "  Progress: {} messages",
-                    chat.stats.messages
-                );
-            }
         }
         for (position, pending) in chat.media.drain(..) {
             let outcome = pending.save(
@@ -372,6 +352,14 @@ impl<S: Storage> Run<'_, S> {
             } else if let Some(retries) = resume.progress.retry_media.get_mut(&chat.key.chat_id) {
                 retries.remove(&position);
             }
+        }
+        if full {
+            ta_say::say!(
+                Info,
+                "telegram_import",
+                "  Progress: {} messages",
+                chat.stats.messages
+            );
         }
         Ok(())
     }

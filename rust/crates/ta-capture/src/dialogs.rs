@@ -765,7 +765,9 @@ impl Catalog {
                     _ => None,
                 })
                 .unwrap_or_default();
-            if entity.archived && self.peers.get(&id).is_some_and(|d| !d.archived) {
+            // A direct lookup in whitelist mode reads no list of chats.
+            if tab.is_some() && entity.archived && self.peers.get(&id).is_some_and(|d| !d.archived)
+            {
                 self.in_both_lists.insert(id);
             }
             self.insert(id, entity);
@@ -2781,7 +2783,23 @@ mod tests {
             assert_eq!(catalog.in_both_lists.is_empty(), tab == Tab::Main);
         }
         assert_eq!(budget, 0);
-        assert_eq!(catalog.in_both_lists, Ids::from([-1, -2, -3, -4]));
+        // An excluded chat is in neither list.
+        assert_eq!(catalog.in_both_lists, Ids::from([-1, -2, -4]));
+        let mut whitelist = Catalog::default();
+        for folder in [None, Some(1)] {
+            let mut found = dialog(1);
+            if let e::Dialog::Dialog(d) = &mut found {
+                d.folder_id = folder;
+            }
+            let page = DialogPage {
+                dialogs: &[found],
+                messages: &[],
+                users: &[],
+                chats: &chats,
+            };
+            whitelist.collect(page, None, None, &mut 1).unwrap();
+        }
+        assert!(whitelist.in_both_lists.is_empty());
         assert_eq!(
             catalog
                 .list(false, &config)

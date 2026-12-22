@@ -18,7 +18,8 @@ async fn sweep(
         .unwrap();
     let config = Config::from_map(config.iter().copied()).unwrap();
     let mut client = client(source, &db, archive.account_id(), &config);
-    client.catalog.insert(CHAT, dialog);
+    // `insert` would keep the dialog that `client` put there.
+    client.catalog.peers.insert(CHAT, dialog);
     let log = ta_say::capture();
     let result = client.run(&archive).await;
     (result, log.take())
@@ -53,6 +54,23 @@ async fn a_backup_logs_its_progress_in_the_words_of_9x() {
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 3 new messages",
             "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
+            "INFO - telegram_archive.telegram_backup - Backing up chat folders...",
+        ]
+    );
+}
+
+/// 9.16.0 says it for every run, with a forum or without.
+#[tokio::test]
+async fn a_run_without_a_forum_still_says_that_it_checks_the_topics() {
+    let mut dialog = forum_dialog();
+    dialog.forum = false;
+    let (_, said) = sweep(Fake::default(), &NONE, dialog).await;
+    assert_eq!(
+        said[2..],
+        [
+            "INFO - telegram_archive.telegram_backup - [1/1] Backing up",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 3 new messages",
+            "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
             "INFO - telegram_archive.telegram_backup - Backing up chat folders...",
         ]
     );
@@ -119,7 +137,7 @@ fn a_chat_in_both_dialog_lists_is_named_as_not_archived() {
         progress.start(CHAT, &forum_dialog(), false, true);
     }
     assert_eq!(
-        log.take()[..2],
+        log.take(),
         [
             "WARNING - telegram_archive.telegram_backup -   Chat appears in both regular and archived dialog lists - treating as NOT archived",
             "INFO - telegram_archive.telegram_backup - [1/0] Backing up",
@@ -185,6 +203,8 @@ async fn a_failed_side_request_is_logged_and_the_backup_goes_on() {
 async fn a_partial_rich_message_logs_its_cause_once_per_wait() {
     let partial = |id| {
         let mut m = raw(id);
+        // A message with its own text never asks for the rest.
+        m.message.clear();
         m.rich_message = Some(rich("part", true));
         e::Message::from(m)
     };

@@ -915,20 +915,19 @@ mod tests {
     #[test]
     fn a_broken_link_that_cannot_be_filled_is_logged() {
         let dir = tempfile::tempdir().unwrap();
-        let shared = dir.path().join("_shared");
-        fs::create_dir_all(dir.path().join("44")).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("_shared");
+        fs::create_dir_all(root.join("44")).unwrap();
         fs::create_dir_all(shared.join("02")).unwrap();
+        // The bytes to put back are gone, so neither a link nor a copy works.
         let target = shared.join("02/a.bin");
-        fs::write(&target, b"abc").unwrap();
-        // A file stands where the folder of the missing file goes.
-        fs::write(shared.join("01"), b"").unwrap();
-        let path = dir.path().join("44/a.bin");
+        let path = root.join("44/a.bin");
         std::os::unix::fs::symlink("../_shared/01/a.bin", &path).unwrap();
         let log = ta_say::capture();
         assert!(place_link(&path, &shared, &target).is_err());
         let line = "WARNING - telegram_archive.telegram_backup - Could not restore the file behind a broken media link: media storage operation failed";
         assert_eq!(log.take(), [line]);
-        fs::remove_file(shared.join("01")).unwrap();
+        fs::write(&target, b"abc").unwrap();
         place_link(&path, &shared, &target).unwrap();
         assert!(log.take().is_empty());
         assert_eq!(fs::read(&path).unwrap(), b"abc");

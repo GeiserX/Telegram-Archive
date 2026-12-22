@@ -2102,6 +2102,8 @@ fn a_failed_restore_is_logged_and_a_good_one_is_not() {
     let copied = put(root, "-7/doc.bin", b"abcdef");
     let mut item = row("7/doc.bin");
     item.file_size = Some(6);
+    // Without a digest only a file-id name proves a copy.
+    item.content_hash = Some(compute_file_hash(&copied).unwrap());
     let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
         panic!("not restorable")
     };

@@ -409,7 +409,6 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     }
 
     /// Say that this chat's turn begins, once. LOG_CHAT_TITLES adds its name.
-    /// False when it began before.
     fn start(&mut self, chat: i64) -> Result<()> {
         let dialog = self.catalog.peers.get(&chat).ok_or(Error::Invalid)?;
         let titles = self.config.base.log_chat_titles;
@@ -620,6 +619,9 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn topics(&mut self, chat: i64) -> Result<Vec<ForumTopic>> {
+        if self.progress.started(chat) {
+            self.progress.topics();
+        }
         self.start(chat)?;
         let peer = self.dialog(chat)?.peer;
         let mut topics = Vec::new();
@@ -985,6 +987,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn folders(&mut self) -> Result<Vec<Folder>> {
+        self.progress.topics();
         ta_say::say!(Info, "telegram_backup", "Backing up chat folders...");
         self.catalog.folders(&self.store).await
     }

@@ -676,12 +676,17 @@ async fn a_drain_logs_what_the_server_did() {
         )
     };
     // Nothing answers: one line, and no summary of a run that never began.
-    let s = MockServer::start().await;
+    // The socket holds its port and never listens. An HTTP status, even a
+    // 503, is an answer.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let (_file, q) = fixture(3);
-    let mut c = client(&s, json!({}));
-    for _ in 0..3 {
-        reply(&s, "GET", "/v1/server", 503, json!({})).await;
-    }
+    let mut c = TranscriptionClient::new(
+        &format!("http://{}", closed.local_addr().unwrap()),
+        "synthetic",
+        serde_json::from_value(json!({})).unwrap(),
+    )
+    .unwrap();
     let log = ta_say::capture();
     drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
         .await
@@ -689,7 +694,7 @@ async fn a_drain_logs_what_the_server_did() {
     assert_eq!(
         said(&log),
         [
-            "WARNING - telegram_archive.transcription - Transcription server unreachable (http_503); skipping this run"
+            "WARNING - telegram_archive.transcription - Transcription server unreachable (connect_error); skipping this run"
         ]
     );
     // The configured provider is not the server that answers.
@@ -718,8 +723,8 @@ async fn a_drain_logs_what_the_server_did() {
     assert_eq!(
         said(&log),
         [
-            "WARNING - telegram_archive.transcription - Transcription failed (http_422)",
-            "WARNING - telegram_archive.transcription - Transcription failed (http_422)",
+            "WARNING - telegram_archive.transcription - Transcription failed (HTTP 422)",
+            "WARNING - telegram_archive.transcription - Transcription failed (HTTP 422)",
             "WARNING - telegram_archive.transcription - Transcription server refused 2 files and answered none this run; ending the run. Check TRANSCRIPTION_MODEL and TRANSCRIPTION_LANGUAGE",
             &summary(
                 "0 done, 0 copied, 2 failed, 0 skipped, 0 submitted, 0 refused, 0 unreachable, 0 sent back to download of 5 media"
@@ -737,7 +742,7 @@ async fn a_drain_logs_what_the_server_did() {
     assert_eq!(
         said(&log),
         [
-            "WARNING - telegram_archive.transcription - Transcription server refused the request (http_401); the media stays queued",
+            "WARNING - telegram_archive.transcription - Transcription server refused the request (HTTP 401); the media stays queued",
             &summary(
                 "0 done, 0 copied, 0 failed, 0 skipped, 0 submitted, 1 refused, 0 unreachable, 0 sent back to download of 5 media"
             ),

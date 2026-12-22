@@ -681,15 +681,15 @@ async fn a_run_tells_its_steps_in_order() {
             Step::Connecting(1),
             Step::Connected(1),
             Step::Started,
-            Step::InitialBackup,
-            Step::DrainEvery(minute),
             Step::ListenerStarting(1),
+            Step::ListenerStarted(1),
+            Step::DrainEvery(minute),
+            Step::InitialBackup,
             Step::InitialBackupDone(1),
             Step::GapFill {
                 index: 1,
                 initial: true
             },
-            Step::ListenerStarted(1),
             Step::GapFill {
                 index: 1,
                 initial: false
@@ -733,12 +733,19 @@ async fn a_scheduled_backup_counts_the_failed_accounts() {
 }
 
 /// "Listener task not running" is for a listener that ended or did not start,
-/// once per attempt, and never for the first start.
+/// once per attempt, and never for the first start. One that was asked to stop,
+/// to read its chats again, closes without an error and is none.
 #[tokio::test(start_paused = true)]
 async fn only_a_failed_listener_is_told_as_a_retry() {
-    for (dead, failed_start) in [(true, false), (false, true), (false, false)] {
+    for (dead, failed, failed_start) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
         let fake = Fake {
             dead,
+            fail_cleanup: failed,
             failed_start,
             ..Default::default()
         };
@@ -748,6 +755,6 @@ async fn only_a_failed_listener_is_told_as_a_retry() {
             .iter()
             .filter(|s| **s == Step::ListenerRetry(1))
             .count();
-        assert_eq!(retries, usize::from(dead || failed_start), "{steps:?}");
+        assert_eq!(retries, usize::from(failed || failed_start), "{steps:?}");
     }
 }

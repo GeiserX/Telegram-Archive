@@ -502,16 +502,21 @@ impl<J: BackupJobs> Runtime<'_, J> {
             }))
             .await;
         };
+        let timer = async {
+            if let Some(base) = self.settings.drain.filter(|d| !d.is_zero()) {
+                self.jobs.step(Step::DrainEvery(base));
+            }
+        };
         // Give each listener a chance to attach before the first sweep
-        // without waiting for every account to finish catching up.
-        tokio::join!(biased; guards, self.sweep(true));
+        // without waiting for every account to finish catching up. The line
+        // of the drain timer comes between them, as in 9.16.0.
+        tokio::join!(biased; guards, timer, self.sweep(true));
     }
 
     async fn drains(&self) {
         let Some(base) = self.settings.drain.filter(|d| !d.is_zero()) else {
             return pending().await;
         };
-        self.jobs.step(Step::DrainEvery(base));
         let mut wait = base;
         let mut opened = false;
         loop {
