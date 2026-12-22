@@ -140,12 +140,15 @@ fn redact_database_url(raw: &str) -> String {
         }
         return url.to_string();
     }
-    if let Some((scheme, rest)) = raw.split_once("://")
-        && let Some((_, host)) = rest.split_once("@")
-    {
-        return format!("{scheme}://***@{host}");
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let head = rest.split_once("?").map_or(rest, |(h, _)| h);
+        if let Some((_, host)) = head.rsplit_once("@")
+            && !host.is_empty()
+        {
+            return format!("{scheme}://***@{host}");
+        }
     }
-    raw.to_owned()
+    "<database URL hidden>".to_owned()
 }
 
 fn logs_info(env: &Environment) -> bool {
@@ -289,11 +292,13 @@ mod tests {
 
     #[test]
     fn redact_database_url_handles_at_in_password_and_unparseable_strings() {
-        let with_at =
-            Target::Url("postgresql://alice:p@ssword@db.internal:badport/archive".into())
-                .safe_location();
+        let with_at = Target::Url("postgresql://alice:p@ssword@db.internal:badport/archive".into())
+            .safe_location();
         assert_eq!(with_at, "postgresql://***@db.internal:badport/archive");
-        assert!(!with_at.contains("ssword"), "leaked password tail: {with_at}");
+        assert!(
+            !with_at.contains("ssword"),
+            "leaked password tail: {with_at}"
+        );
 
         let no_scheme = Target::Url("host=db.internal password=topsecret".into()).safe_location();
         assert_eq!(no_scheme, "<database URL hidden>");
