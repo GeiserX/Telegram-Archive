@@ -12,7 +12,7 @@ use ta_backup::Error as ArchiveError;
 use ta_capture::{Attachment, CaptureError, RefreshPolicy};
 use ta_config::{Config, MediaConfig};
 use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
-use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel};
+use ta_telegram::{Backup, Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
 use tokio::sync::oneshot;
 
 /// Whether a record of another attachment names this row's stored path, or
@@ -280,6 +280,56 @@ fn stop(error: &Error) -> bool {
             | Error::Unauthorized
             | Error::Store
     )
+}
+
+/// The media passes' reader. As in 9.x (telegram_backup.py:609-662), a wait up
+/// to MEDIA_FLOOD_SLEEP_THRESHOLD ends inside the request. [waited] has the rest.
+pub(super) fn reader<'a>(source: Backup<'a>, cfg: &Config) -> Backup<'a> {
+    let threshold = cfg.media.media_flood_sleep_threshold;
+    source
+        .with_retry(Retry {
+            max_wait: Duration::from_secs(threshold.max(0) as u64),
+            ..Retry::from_env()
+        })
+        .with_short_floods(threshold)
+}
+
+/// Repeats `call` after a FloodWait within MAX_FLOOD_RETRIES and
+/// MAX_FLOOD_WAIT_SECONDS. The wait is outside `call` and its own [timed]
+/// limit, as in 9.x (telegram_backup.py:4947-4963, :4973-4992).
+pub(super) async fn waited<T, F: Future<Output = ta_telegram::Result<T>>>(
+    call: impl Fn() -> F,
+) -> ta_telegram::Result<T> {
+    let mut failure = 0;
+    loop {
+        let result = call().await;
+        let Err(Error::Flood { seconds, .. }) = result else {
+            return result;
+        };
+        let retry = Retry::from_env();
+        if failure >= retry.retries || Duration::from_secs(seconds.into()) > retry.max_wait {
+            return result;
+        }
+        tokio::time::sleep(retry.after_flood(failure, seconds)).await;
+        failure += 1;
+    }
+}
+
+/// Ok(None) is a call that ran out of its limit.
+pub(super) async fn timed<T>(
+    limit: Option<Duration>,
+    call: impl Future<Output = ta_telegram::Result<T>>,
+) -> ta_telegram::Result<Option<T>> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, call).await.ok().transpose(),
+        None => call.await.map(Some),
+    }
+}
+
+/// DOWNLOAD_TIMEOUT_SECONDS. 0 or less turns it off.
+pub(super) fn download_limit(policy: &MediaConfig) -> Option<Duration> {
+    let seconds = policy.download_timeout_seconds;
+    (seconds > 0).then(|| Duration::from_secs(seconds as u64))
 }
 
 pub(super) trait Transfer: Source {
@@ -625,36 +675,25 @@ impl Pass<'_> {
         let mut fresh;
         let mut request = &live.file.download;
         let tries = self.refresh.max_attempts;
+        let limit = download_limit(policy);
+        let ids = [row.message];
         for attempt in 1..=tries {
-            let save = source.save(request, path, &options);
-            let result = if policy.download_timeout_seconds > 0 {
-                let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
-                let Ok(result) = tokio::time::timeout(limit, save).await else {
-                    continue;
-                };
-                result
-            } else {
-                save.await
-            };
-            match result {
-                Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
-                Err(Error::Size) => continue,
+            match waited(|| timed(limit, source.save(request, path, &options))).await {
+                Ok(Some(FileOutcome::Saved { bytes })) if bytes == live.size as u64 => {
+                    return Ok(());
+                }
+                Ok(None) | Err(Error::Size) => continue,
                 Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
                     // side or finds no message keeps the current reference,
                     // and the file is tried again within the same attempts,
                     // as 9.x does (telegram_backup.py:4913-4918, :5004-5019).
                     let refreshed = 'refresh: {
-                        let Ok(reply) = tokio::time::timeout(
-                            self.refresh.timeout,
-                            source.lookup(row.chat, &[row.message]),
-                        )
-                        .await
-                        else {
-                            break 'refresh None;
-                        };
+                        let lookup = || source.lookup(row.chat, &ids);
+                        let reply = waited(|| timed(Some(self.refresh.timeout), lookup())).await;
                         let mut reply = match reply {
-                            Ok(reply) => reply,
+                            Ok(Some(reply)) => reply,
+                            Ok(None) => break 'refresh None,
                             Err(e) if super::refresh_passes(&e) => {
                                 break 'refresh None;
                             }
@@ -689,7 +728,7 @@ impl Pass<'_> {
                 // above is not.
                 Err(error) if ta_capture::refreshable(&error) => return Err(Error::Size),
                 Err(err) => return Err(err),
-                Ok(_) => return Err(Error::Size),
+                Ok(Some(_)) => return Err(Error::Size),
             }
         }
         Err(Error::Size)
@@ -1012,7 +1051,7 @@ impl Pass<'_> {
             }
             let ids: Vec<_> = items.keys().copied().collect();
             for batch in ids.chunks(100) {
-                let replies = match source.lookup(chat, batch).await {
+                let replies = match waited(|| source.lookup(chat, batch)).await {
                     Ok(replies) => replies,
                     Err(err) if stop(&err) => return Err(err.into()),
                     Err(_) => {

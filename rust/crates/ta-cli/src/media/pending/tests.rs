@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{document, fixture, message, sql},
+    tests::{Scripted, document, fixture, message, sql, strict, wait},
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1367,4 +1367,74 @@ async fn the_backup_retries_pending_media_only_after_backing_up_a_dialog() {
     let (saved, path): (i32, Option<String>) = rows!(&db, fetch_one, state).unwrap();
     assert_eq!(saved, 1);
     assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
+}
+
+async fn transferred(source: &Scripted, attempts: &'static str) -> ta_telegram::Result<()> {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.download_timeout_seconds = 30;
+    let refresh = strict(attempts);
+    let p = refreshing(&db, &cfg, &refresh);
+    let row = p.queue(&mut Report::default()).await.unwrap().remove(0);
+    let scope = cfg.for_account(1).unwrap();
+    let live = observe(&scope, &cfg.media, &row, &document(41, 3)).unwrap();
+    p.transfer(source, &scope, &row, &live, &dir.path().join("file"))
+        .await
+}
+
+// 9.x waits as long as MAX_FLOOD_WAIT_SECONDS allows, outside the limits of
+// one download and one refresh (telegram_backup.py:4947-4963, :4973-4992).
+#[tokio::test]
+async fn a_long_wait_in_the_retry_pass_costs_no_attempt_and_sends_nothing() {
+    for seconds in [61, 3600] {
+        let source = Scripted::new([("save", wait(seconds)), ("save", None)]);
+        let done = transferred(&source, "1").await;
+        let waits = source.done();
+        assert!(done.is_ok(), "{seconds}: {done:?}");
+        assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
+
+        let source = Scripted::new([
+            ("save", Some(Error::RefreshFile)),
+            ("lookup", wait(seconds)),
+            ("lookup", None),
+            ("save", None),
+        ]);
+        let done = transferred(&source, "2").await;
+        let waits = source.done();
+        assert!(done.is_ok(), "{seconds}: {done:?}");
+        assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_above_the_ceiling_or_a_sixth_one_stops_the_retry_pass() {
+    let source = Scripted::new([("save", wait(3601))]);
+    let done = transferred(&source, "3").await;
+    assert!(source.done().is_empty());
+    assert!(matches!(done, Err(Error::Flood { seconds: 3601, .. })));
+
+    let source = Scripted::new((0..6).map(|_| ("save", wait(61))));
+    let done = transferred(&source, "3").await;
+    assert_eq!(source.done().len(), 5);
+    assert!(matches!(done, Err(Error::Flood { .. })));
+}
+
+#[tokio::test]
+async fn a_long_wait_for_the_messages_does_not_end_the_retry_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let source = Scripted::new([("lookup", wait(61)), ("lookup", None), ("save", None)]);
+    let r = pass(&db, &cfg).drain(&source, 1).await;
+    let waits = source.done();
+    assert_eq!(r.unwrap().downloaded, 1);
+    assert!(waits.len() == 1 && waits[0] >= 61, "{waits:?}");
+    let (attempts,): (i32,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT download_attempts FROM media WHERE account_id=1 AND id='v'"
+    )
+    .unwrap();
+    assert_eq!(attempts, 0);
 }

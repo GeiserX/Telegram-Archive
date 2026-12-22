@@ -25,7 +25,7 @@ impl Source for Read {
         }
         if self.flood {
             return Err(Error::Flood {
-                seconds: 17,
+                seconds: 4000,
                 premium: false,
             });
         }
@@ -116,7 +116,7 @@ async fn details_preserve_ambiguous_files_and_edits_and_resume_without_overwrite
         report.render(&mut output, apply).unwrap();
         assert!(!String::from_utf8(output).unwrap().contains("Test"));
         if flood {
-            assert_eq!(report.flood, Some(17));
+            assert_eq!(report.flood, Some(4000));
         } else if !already {
             assert_eq!(
                 (

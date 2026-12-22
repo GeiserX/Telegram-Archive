@@ -7,7 +7,7 @@ use ta_config::{AccountScopedConfig, Ids};
 use ta_db::Database;
 use ta_media_db::{CheckOptions, CleanupPolicy};
 use ta_telegram::{
-    Account, Backup, DialogCursor, Error, Observation, PeerId, Retry,
+    Account, Backup, DialogCursor, Error, Observation, PeerId,
     tl::{enums as e, types as t},
 };
 
@@ -241,11 +241,7 @@ pub async fn sweep(
         .await
         .map_err(ta_backup::Error::from)?;
     cleanup(&db, cfg, &report, input, &skip).await?;
-    let source = client.backup().with_retry(Retry {
-        retries: 3,
-        max_wait: std::time::Duration::from_secs(media.media_flood_sleep_threshold.max(0) as u64),
-        ..Retry::from_env()
-    });
+    let source = pending::reader(client.backup(), cfg);
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     if retry_pending(&db, &reader, cfg, index, &mut report, &skip).await? {
         let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)

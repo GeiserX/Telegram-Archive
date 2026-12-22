@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Reader, e, pending::Transfer, rows};
-use std::{fs::File, io, time::Duration};
+use super::{
+    Reader, e,
+    pending::{Transfer, download_limit, timed, waited},
+    rows,
+};
+use std::{fs::File, io};
 use ta_capture::RefreshPolicy;
 use ta_config::{Config, Ids};
 use ta_db::Database;
@@ -91,13 +95,15 @@ async fn transfer(
     let mut current: Option<Download> = None;
     // Telegram's own thumbnail of that same message's attachment.
     let mut thumb = None;
+    let ids = [id];
+    let time = download_limit(policy);
     for attempt in 0..refresh.max_attempts {
-        let read = tokio::time::timeout(refresh.timeout, reader.lookup(row.chat_id, &[id])).await;
+        let read = waited(|| timed(Some(refresh.timeout), reader.lookup(row.chat_id, &ids))).await;
         let found = match read {
-            Ok(Ok(mut replies)) => Some(replies.remove(&id).flatten()),
-            Ok(Err(e)) if current.is_some() && super::refresh_passes(&e) => None,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => None,
+            Ok(Some(mut replies)) => Some(replies.remove(&id).flatten()),
+            Err(e) if current.is_some() && super::refresh_passes(&e) => None,
+            Err(e) => return Err(e),
+            Ok(None) => None,
         };
         let download = match (found, current.take()) {
             (Some(Some(m)), _) => {
@@ -127,24 +133,10 @@ async fn transfer(
         let dir = tempfile::tempdir_in(&cfg.media_path)?;
         let path = dir.path().join("media");
         let options = DownloadOptions::default();
-        let download = reader.save(download, &path, &options);
-        let result = if policy.download_timeout_seconds > 0 {
-            let Ok(r) = tokio::time::timeout(
-                Duration::from_secs(policy.download_timeout_seconds as u64),
-                download,
-            )
-            .await
-            else {
-                continue;
-            };
-            r
-        } else {
-            download.await
-        };
-        match result {
-            Ok(FileOutcome::Saved { .. }) => return Ok(Ok((dir, thumb))),
-            Ok(FileOutcome::Exists) => return Ok(Err(Fetch::Failed)),
-            Err(Error::RefreshFile | Error::Size) => continue,
+        match waited(|| timed(time, reader.save(download, &path, &options))).await {
+            Ok(Some(FileOutcome::Saved { .. })) => return Ok(Ok((dir, thumb))),
+            Ok(Some(FileOutcome::Exists)) => return Ok(Err(Fetch::Failed)),
+            Ok(None) | Err(Error::RefreshFile | Error::Size) => continue,
             // The next attempt reads the message again for a new location.
             // 9.x waits before it, never after the last attempt
             // (telegram_backup.py:5043-5065).
@@ -325,6 +317,7 @@ mod tests {
     use std::{
         path::Path,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
     };
     use ta_media::MediaKey;
     struct Synthetic<'a> {
@@ -730,5 +723,32 @@ mod tests {
         let (result, saves, lookups) = verify_with(Refresh::Fails(flood)).await;
         assert!(matches!(result, Err(Error::Flood { .. })), "{result:?}");
         assert_eq!((saves, lookups), (1, 2));
+    }
+
+    // As in the retry pass: the wait is outside the limits and costs nothing.
+    #[tokio::test]
+    async fn a_long_wait_in_verification_costs_no_attempt_and_sends_nothing() {
+        use super::super::tests::{Scripted, strict, wait};
+        let (dir, db) = super::super::tests::fixture().await;
+        let mut cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        cfg.media.download_timeout_seconds = 30;
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        let refresh = strict("1");
+        for seconds in [61, 3600] {
+            for steps in [
+                vec![("lookup", wait(seconds)), ("lookup", None), ("save", None)],
+                vec![("lookup", None), ("save", wait(seconds)), ("save", None)],
+            ] {
+                let source = Scripted::new(steps);
+                let done = transfer(&db, &source, &cfg, &refresh, &video(), 1).await;
+                let waits = source.done();
+                assert!(matches!(done, Ok(Ok(_))), "{seconds}");
+                assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
+            }
+        }
+        let source = Scripted::new([("lookup", wait(3601))]);
+        let done = transfer(&db, &source, &cfg, &refresh, &video(), 1).await;
+        assert!(source.done().is_empty());
+        assert!(matches!(done, Err(Error::Flood { seconds: 3601, .. })));
     }
 }

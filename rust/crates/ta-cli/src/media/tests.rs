@@ -671,3 +671,85 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
         "overstated protected media: {err}"
     );
 }
+
+/// Telegram's answers in the order the pass must ask for them. After a
+/// FloodWait the clock stops until the next request, so a test never sleeps
+/// for real and `waits` holds how long the pass kept quiet.
+pub(super) struct Scripted {
+    steps: std::sync::Mutex<std::collections::VecDeque<(&'static str, Option<Error>)>>,
+    flooded: std::sync::Mutex<Option<tokio::time::Instant>>,
+    pub waits: std::sync::Mutex<Vec<u64>>,
+}
+
+pub(super) fn wait(seconds: u32) -> Option<Error> {
+    Some(Error::Flood {
+        seconds,
+        premium: false,
+    })
+}
+
+impl Scripted {
+    pub fn new(steps: impl IntoIterator<Item = (&'static str, Option<Error>)>) -> Self {
+        Self {
+            steps: std::sync::Mutex::new(steps.into_iter().collect()),
+            flooded: Default::default(),
+            waits: Default::default(),
+        }
+    }
+
+    fn step(&self, call: &str) -> ta_telegram::Result<()> {
+        if let Some(at) = self.flooded.lock().unwrap().take() {
+            self.waits.lock().unwrap().push(at.elapsed().as_secs());
+            tokio::time::resume();
+        }
+        let (expected, error) = self.steps.lock().unwrap().pop_front().expect(call);
+        assert_eq!(call, expected);
+        if matches!(error, Some(Error::Flood { .. })) {
+            tokio::time::pause();
+            *self.flooded.lock().unwrap() = Some(tokio::time::Instant::now());
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Every answer was asked for. Returns the waits and starts the clock.
+    pub fn done(&self) -> Vec<u64> {
+        assert!(self.steps.lock().unwrap().is_empty());
+        if self.flooded.lock().unwrap().take().is_some() {
+            tokio::time::resume();
+        }
+        self.waits.lock().unwrap().clone()
+    }
+}
+
+impl Source for Scripted {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        self.step("lookup")?;
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+
+impl pending::Transfer for Scripted {
+    async fn save(
+        &self,
+        _: &ta_telegram::Download,
+        path: &std::path::Path,
+        _: &ta_telegram::DownloadOptions<'_>,
+    ) -> ta_telegram::Result<ta_telegram::FileOutcome> {
+        self.step("save")?;
+        std::fs::write(path, b"abc")?;
+        Ok(ta_telegram::FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+/// One attempt per file, and limits far below the waits: a wait that spends
+/// an attempt or runs inside a limit fails the file.
+pub(super) fn strict(attempts: &'static str) -> ta_capture::RefreshPolicy {
+    ta_capture::RefreshPolicy::from_lookup(|name| {
+        let value = match name {
+            "MEDIA_REFRESH_MAX_ATTEMPTS" => attempts,
+            "MEDIA_REFRESH_TIMEOUT_SECONDS" => "30",
+            _ => return None,
+        };
+        Some(value.into())
+    })
+}
