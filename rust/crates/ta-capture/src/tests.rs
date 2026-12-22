@@ -2831,12 +2831,15 @@ fn check_third_form_warning(
     );
     let warning = format!(" - WARNING - {expected}");
     assert_eq!(err.matches(&warning).count(), 2, "{err}");
-    assert_eq!(err.matches("WARNING").count(), 2, "{err}");
     assert!(!err.contains("not in the archive yet"), "{err}");
     for line in err.lines() {
         // The text after time, name and level. The time may hold any digit.
+        // The level stands once in a line, never again in the text.
         let text = line.splitn(4, " - ").nth(3);
-        assert!(text.is_some_and(|text| !text.contains('7')), "{line}");
+        assert!(
+            text.is_some_and(|text| !text.contains('7') && !text.contains("WARNING")),
+            "{line}"
+        );
     }
 }
 
