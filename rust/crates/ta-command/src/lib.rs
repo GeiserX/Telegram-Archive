@@ -341,11 +341,8 @@ async fn dispatch(
             err,
         };
         if !handlers.backfill_topics(ctx, chat_id).await? {
-            writeln!(
-                out,
-                "That chat is not in the archive yet — import or back it up first."
-            )?;
-            return Err(Failure::failed("Chat not found."));
+            writeln!(out, "Chat not found.")?;
+            return Err(Failure::Reported);
         }
         return Ok(());
     }

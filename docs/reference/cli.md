@@ -456,7 +456,7 @@ Imported forum messages carry no topic, so they land in the General topic. This 
 !!! warning "Per-account whitelists win"
     An account with its own `TG_ACCOUNT_<N>_CHAT_IDS` keeps that whitelist. For that account the command sweeps the account's own chats, not the requested one.
 
-When the chat is missing, `backfill-topics`, `fill-gaps`, `backfill-details` and `reclassify-round-videos` print `Chat not found.` and exit 1 before contacting Telegram. `import` can create a chat. When the position reset fails, it prints `Topic backfill failed: <error>` on stderr and exits 1. Otherwise it prints log lines and exits as `backup` does.
+When the chat is missing, `backfill-topics`, `fill-gaps`, `backfill-details` and `reclassify-round-videos` print `Chat not found.` and exit 1 before contacting Telegram. `backfill-topics` prints this on stdout. The other three use stderr. Both backfills require a chat row. `import` can create a chat. When the position reset fails, it prints `Topic backfill failed: <error>` on stderr and exits 1. Otherwise it prints log lines and exits as `backup` does.
 
 ## reclassify-round-videos { #reclassify-round-videos }
 

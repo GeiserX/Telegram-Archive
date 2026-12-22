@@ -704,7 +704,7 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     assert!(anonymous.handler.calls.is_empty());
     let mut f = Fixture::new(&[&topics[..], LOGIN].concat());
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
+    assert_eq!(out, "Chat not found.\n");
     assert_eq!(f.handler.calls, ["reset -5"]);
     assert_eq!(f.env.get("CHAT_IDS"), None);
     assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
@@ -718,7 +718,7 @@ fn topic_overrides_stay_in_their_invocation() {
     extra.extend_from_slice(LOGIN);
     let mut f = Fixture::new(&extra);
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
+    assert_eq!(out, "Chat not found.\n");
     for (key, value) in [
         ("CHAT_IDS", None),
         ("DOWNLOAD_MEDIA", Some("true")),

@@ -1685,7 +1685,7 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
         "reclassify-round-videos",
         "backfill-details",
     ] {
-        let (_, err) = invoke(
+        let (out, err) = invoke(
             f.native()
                 .env("TELEGRAM_API_ID", "1")
                 .env("TELEGRAM_API_HASH", "x".repeat(32))
@@ -1693,10 +1693,8 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
                 .args(["--data-dir", ".", command, "-c", "123456789"]),
             1,
         );
-        assert!(
-            err.lines().any(|line| line == "Chat not found."),
-            "{command}"
-        );
+        let message = if command == "backfill-topics" { out } else { err };
+        assert!(message.lines().any(|line| line == "Chat not found."), "{command}");
     }
 }
 
