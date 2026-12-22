@@ -31,7 +31,7 @@ import time
 import psycopg2
 from urllib.parse import unquote, urlparse
 
-from telegram_archive.db.base import DATABASE_URL_ADVICE, database_error_reason
+from telegram_archive.db.base import DATABASE_URL_ADVICE, database_address_is_certain, database_error_reason
 
 # Build connection URL from the same DATABASE_URL-preferred contract the app uses.
 # urlparse does not decode percent-encoding, but RFC 3986 requires reserved
@@ -48,8 +48,8 @@ if raw_url:
         # Its message quotes the text it could not read, which can be a part of the password.
         print(f'ERROR: DATABASE_URL cannot be read ({type(e).__name__}). {DATABASE_URL_ADVICE}')
         sys.exit(1)
-    if any('@' in part for part in parsed[2:]):
-        # A raw /, ? or # in the password ends the server part early, so host and port can be pieces of it.
+    if not database_address_is_certain(raw_url):
+        # Host and port can then be pieces of the password.
         server = 'the server in DATABASE_URL'
     user = unquote(parsed.username or 'telegram')
     password = unquote(parsed.password or '')

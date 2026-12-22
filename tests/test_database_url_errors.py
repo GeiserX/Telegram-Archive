@@ -150,6 +150,17 @@ def test_the_entrypoint_never_prints_a_raw_password(tmp_path, scheme, shape):
     assert waits in ([], ["2"] * 29)
 
 
+def test_a_host_cut_out_of_the_password_is_never_named(tmp_path):
+    """A raw @ and / and an encoded @: the parser takes the piece between the first two for the host."""
+    url = f"postgresql://alice:p@{A}/{B}%40127.0.0.1:5432/postgres"
+    result, waits = run_entrypoint(tmp_path, DATABASE_URL=url)
+    assert leaked(result.stdout + result.stderr, url) == []
+    lines = result.stdout.splitlines()
+    assert lines[1] == "Connecting to PostgreSQL at the server in DATABASE_URL..."
+    assert "ERROR: Could not connect to PostgreSQL at the server in DATABASE_URL after 30 attempts" in lines
+    assert (result.returncode, waits) == (1, ["2"] * 29)
+
+
 def test_a_url_the_parser_refuses_stops_at_once(tmp_path):
     result, waits = run_entrypoint(tmp_path, DATABASE_URL=f"postgresql://user:{RAW['slash']}@{SERVER}")
     assert (result.returncode, waits, result.stderr) == (1, [], "")
