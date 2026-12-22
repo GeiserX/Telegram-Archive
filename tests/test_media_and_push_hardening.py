@@ -377,7 +377,7 @@ class TestPushFanout(unittest.IsolatedAsyncioTestCase):
         mgr.get_subscriptions = AsyncMock(return_value=self._subs(1))
 
         with patch("telegram_archive.web.push.webpush") as mock_webpush:
-            await mgr.send_notification("Title", "Body", chat_id=1)
+            await mgr.send_notification("Title", "Body", chat_id=1, account_body="account body")
 
         timeout = mock_webpush.call_args.kwargs.get("timeout")
         self.assertIsNotNone(timeout, "webpush was called without a timeout")
@@ -403,7 +403,7 @@ class TestPushFanout(unittest.IsolatedAsyncioTestCase):
         try:
             with patch("telegram_archive.web.push.webpush", slow_webpush):
                 started = time.monotonic()
-                sent = await mgr.send_notification("Title", "Body", chat_id=1)
+                sent = await mgr.send_notification("Title", "Body", chat_id=1, account_body="account body")
                 elapsed = time.monotonic() - started
         finally:
             beat.cancel()
@@ -427,7 +427,7 @@ class TestPushFanout(unittest.IsolatedAsyncioTestCase):
                 raise OSError("connection reset")
 
         with patch("telegram_archive.web.push.webpush", flaky_webpush):
-            sent = await mgr.send_notification("Title", "Body", chat_id=1)
+            sent = await mgr.send_notification("Title", "Body", chat_id=1, account_body="account body")
 
         self.assertEqual(sent, 2)
         self.assertEqual(len(calls), 3)

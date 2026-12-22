@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Chat, Media, Message, User
 
@@ -150,7 +150,7 @@ async def env():
 
 
 async def _by_id(adapter, **kwargs) -> dict[int, dict]:
-    messages = await adapter.get_messages_paginated(CHAT_ID, limit=100, **kwargs)
+    messages = await adapter.get_messages_paginated(CHAT_ID, limit=100, **kwargs, senders=SenderSource.ARCHIVE)
     return {m["id"]: m for m in messages}
 
 
@@ -270,18 +270,18 @@ class TestNoNPlusOne:
         statements — the proof that reply resolution is batched, not per row."""
         small_adapter, small_engine = await _seed_replies(1)
         with _QueryCounter(small_engine) as small:
-            await small_adapter.get_messages_paginated(CHAT_ID, limit=100)
+            await small_adapter.get_messages_paginated(CHAT_ID, limit=100, senders=SenderSource.ARCHIVE)
 
         big_adapter, big_engine = await _seed_replies(25)
         with _QueryCounter(big_engine) as big:
-            await big_adapter.get_messages_paginated(CHAT_ID, limit=100)
+            await big_adapter.get_messages_paginated(CHAT_ID, limit=100, senders=SenderSource.ARCHIVE)
 
         assert small.count == big.count, f"query count grew with reply count: {small.count} -> {big.count} (N+1)"
 
     async def test_exactly_one_statement_resolves_the_pages_replies(self, env):
         adapter, engine = await _seed_replies(25)
         with _QueryCounter(engine) as counter:
-            messages = await adapter.get_messages_paginated(CHAT_ID, limit=100)
+            messages = await adapter.get_messages_paginated(CHAT_ID, limit=100, senders=SenderSource.ARCHIVE)
 
         assert sum(1 for m in messages if m.get("reply_to_msg_id")) == 25
         reply_statements = counter.matching("messages.reply_to_msg_id IN")
@@ -303,7 +303,7 @@ class TestNoNPlusOne:
             await session.commit()
 
         with _QueryCounter(engine) as counter:
-            messages = await adapter.get_messages_paginated(CHAT_ID, limit=100)
+            messages = await adapter.get_messages_paginated(CHAT_ID, limit=100, senders=SenderSource.ARCHIVE)
 
         assert "reply_to_sender_name" not in messages[0]
         assert not [s for s in counter.statements if "media" in s and "messages.id IN" in s]
@@ -321,7 +321,7 @@ class TestPinnedListParity:
 
     async def _pinned_by_id(self, adapter, ids):
         await adapter.sync_pinned_messages(CHAT_ID, ids, account_id=1)
-        return {m["id"]: m for m in await adapter.get_pinned_messages(CHAT_ID)}
+        return {m["id"]: m for m in await adapter.get_pinned_messages(CHAT_ID, senders=SenderSource.ARCHIVE)}
 
     async def test_pinned_rows_carry_the_same_reply_fields_as_the_list(self, env):
         adapter, _ = env
@@ -359,7 +359,7 @@ class TestPinnedListParity:
     async def test_pinned_list_resolves_every_reply_in_one_query(self, env):
         adapter, engine = await _seed_replies(25, pinned=True)
         with _QueryCounter(engine) as counter:
-            pinned = await adapter.get_pinned_messages(CHAT_ID)
+            pinned = await adapter.get_pinned_messages(CHAT_ID, senders=SenderSource.ARCHIVE)
 
         assert sum(1 for m in pinned if m.get("reply_to_sender_name")) == 25
         reply_statements = [s for s in counter.matching("messages.id IN") if "media" in s]
@@ -373,11 +373,11 @@ class TestPinnedListParity:
     async def test_pinned_query_count_is_flat_as_pinned_replies_grow(self, env):
         small_adapter, small_engine = await _seed_replies(1, pinned=True)
         with _QueryCounter(small_engine) as small:
-            await small_adapter.get_pinned_messages(CHAT_ID)
+            await small_adapter.get_pinned_messages(CHAT_ID, senders=SenderSource.ARCHIVE)
 
         big_adapter, big_engine = await _seed_replies(25, pinned=True)
         with _QueryCounter(big_engine) as big:
-            await big_adapter.get_pinned_messages(CHAT_ID)
+            await big_adapter.get_pinned_messages(CHAT_ID, senders=SenderSource.ARCHIVE)
 
         assert small.count == big.count, f"query count grew with reply count: {small.count} -> {big.count} (N+1)"
 
@@ -391,7 +391,7 @@ class TestPinnedListParity:
             await session.commit()
 
         with _QueryCounter(engine) as counter:
-            pinned = await adapter.get_pinned_messages(CHAT_ID)
+            pinned = await adapter.get_pinned_messages(CHAT_ID, senders=SenderSource.ARCHIVE)
 
         assert "reply_to_sender_name" not in pinned[0]
         assert not [s for s in counter.matching("messages.id IN") if "media" in s], counter.statements
@@ -405,7 +405,9 @@ class TestByDateLookupParity:
     async def test_by_date_row_matches_the_list_row(self, env):
         adapter, _ = env
         listed = await _by_id(adapter)
-        found = await adapter.find_message_by_date_with_joins(CHAT_ID, datetime(2026, 3, 1, 12, 11))
+        found = await adapter.find_message_by_date_with_joins(
+            CHAT_ID, datetime(2026, 3, 1, 12, 11), senders=SenderSource.ARCHIVE
+        )
 
         assert found["id"] == 11
         for key in _REPLY_KEYS:
@@ -414,13 +416,17 @@ class TestByDateLookupParity:
 
     async def test_by_date_media_only_target_reports_its_kind(self, env):
         adapter, _ = env
-        found = await adapter.find_message_by_date_with_joins(CHAT_ID, datetime(2026, 3, 1, 12, 15))
+        found = await adapter.find_message_by_date_with_joins(
+            CHAT_ID, datetime(2026, 3, 1, 12, 15), senders=SenderSource.ARCHIVE
+        )
         assert found["id"] == 15
         assert found["reply_to_media_type"] == "voice"
 
     async def test_by_date_non_reply_carries_neither_key(self, env):
         adapter, _ = env
-        found = await adapter.find_message_by_date_with_joins(CHAT_ID, datetime(2026, 3, 1, 12, 19))
+        found = await adapter.find_message_by_date_with_joins(
+            CHAT_ID, datetime(2026, 3, 1, 12, 19), senders=SenderSource.ARCHIVE
+        )
         assert found["id"] == 19
         assert "reply_to_sender_name" not in found
         assert "reply_to_media_type" not in found
@@ -428,7 +434,9 @@ class TestByDateLookupParity:
     async def test_by_date_still_costs_one_reply_statement(self, env):
         adapter, engine = env
         with _QueryCounter(engine) as counter:
-            await adapter.find_message_by_date_with_joins(CHAT_ID, datetime(2026, 3, 1, 12, 11))
+            await adapter.find_message_by_date_with_joins(
+                CHAT_ID, datetime(2026, 3, 1, 12, 11), senders=SenderSource.ARCHIVE
+            )
 
         reply_statements = [s for s in counter.matching("messages.id IN") if "media" in s]
         assert len(reply_statements) == 1, counter.statements
@@ -444,7 +452,7 @@ class TestPathsAuditedAsUnaffected:
 
     async def test_export_rows_expose_the_target_id_only(self, env):
         adapter, _ = env
-        rows = {m["id"]: m async for m in adapter.get_messages_for_export(CHAT_ID)}
+        rows = {m["id"]: m async for m in adapter.get_messages_for_export(CHAT_ID, senders=SenderSource.ARCHIVE)}
 
         assert rows[11]["reply_to"] == 1
         assert "reply_to_sender_name" not in rows[11]

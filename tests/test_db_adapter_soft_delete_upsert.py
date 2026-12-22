@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy import select
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Message, MessageVersion
 
@@ -196,8 +196,8 @@ async def test_sender_name_exposed_in_message_media_and_export_projections(sqlit
     )
 
     messages = await sqlite_adapter.get_messages_by_date_range(chat_id=200)
-    media = await sqlite_adapter.get_media_paginated(200)
-    exported = [row async for row in sqlite_adapter.get_messages_for_export(200)]
+    media = await sqlite_adapter.get_media_paginated(200, senders=SenderSource.ARCHIVE)
+    exported = [row async for row in sqlite_adapter.get_messages_for_export(200, senders=SenderSource.ARCHIVE)]
 
     assert messages[0]["sender_name"] == "Captured Name"
     assert media["items"][0]["sender_name"] == "Captured Name"
@@ -710,7 +710,7 @@ async def test_get_messages_paginated_includes_version_counts(sqlite_adapter):
     await sqlite_adapter.update_message_text(300, 40, "v3", datetime(2026, 6, 26, 15, 10), account_id=1)
     await sqlite_adapter.update_message_text(300, 42, "text-only edited", None, account_id=1)
 
-    messages = await sqlite_adapter.get_messages_paginated(300, limit=10)
+    messages = await sqlite_adapter.get_messages_paginated(300, limit=10, senders=SenderSource.ARCHIVE)
     counts = {message["id"]: message["version_count"] for message in messages}
     assert counts[40] == 2
     assert counts[41] == 0

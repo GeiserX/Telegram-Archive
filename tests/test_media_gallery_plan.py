@@ -19,7 +19,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Chat, Media, Message
 
@@ -79,7 +79,7 @@ async def _explain_page_statements(adapter, engine, **page_kwargs) -> list[str]:
 
     event.listen(engine.sync_engine, "before_cursor_execute", _capture)
     try:
-        await adapter.get_media_paginated(CHAT_ID, **page_kwargs)
+        await adapter.get_media_paginated(CHAT_ID, **page_kwargs, senders=SenderSource.ARCHIVE)
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", _capture)
 
@@ -145,5 +145,7 @@ async def test_unscoped_cursor_survives_duplicate_ids_across_accounts(built):
         )
         await session.commit()
 
-    page = await adapter.get_media_paginated(CHAT_ID, limit=10, before_id=f"{CHAT_ID}_{n}_photo")
+    page = await adapter.get_media_paginated(
+        CHAT_ID, limit=10, before_id=f"{CHAT_ID}_{n}_photo", senders=SenderSource.ARCHIVE
+    )
     assert page["items"], "cursor resolution must survive the duplicate"

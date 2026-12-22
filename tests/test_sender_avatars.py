@@ -772,7 +772,7 @@ class TestSenderAvatarUrl(unittest.TestCase):
             avatar_file.write("x")
 
     def _attached(self, message: dict) -> dict:
-        web_main._attach_message_payload_urls([message], self.chat)
+        web_main._attach_message_payload_urls([message], self.chat, web_main._get_cached_avatar_path)
         return message
 
     def test_present_when_file_globs(self):
@@ -1025,6 +1025,7 @@ class TestMemberAvatarAclEndpoint(unittest.IsolatedAsyncioTestCase):
         self.mock_db = AsyncMock()
         self.mock_db.get_chat_by_ref = AsyncMock(side_effect=_by_ref)
         self.mock_db.get_message_sender_id = AsyncMock(side_effect=_sender)
+        self.mock_db.get_account_ids = AsyncMock(return_value=[1])
         web_main.db = self.mock_db
 
     def tearDown(self):

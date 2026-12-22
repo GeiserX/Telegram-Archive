@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 from .. import __version__
+from ..db.adapter import SenderSource
 from ..message_utils import parse_utc_timestamp
 from . import export_html
 from .media_utils import media_relative_path, resolve_media_file
@@ -158,7 +159,7 @@ def export_filename(safe_name: str, export_format: str) -> str:
 
 
 async def iter_export_json(
-    db, chat_row: dict, window: ExportWindow, *, chat_id: int, account_id: int
+    db, chat_row: dict, window: ExportWindow, *, chat_id: int, account_id: int, senders: SenderSource
 ) -> AsyncIterator[str]:
     """The JSON export of the chat ``chat_id`` of ``account_id``, whose ``get_chat_by_id`` row is ``chat_row``."""
     yield "{\n"
@@ -176,6 +177,7 @@ async def iter_export_json(
         from_date=window.parsed_from,
         to_date=window.parsed_to,
         changed_since=window.changed_since,
+        senders=senders,
     ):
         if not first:
             yield ",\n"
@@ -219,6 +221,7 @@ def iter_export_html(
     *,
     chat_id: int,
     account_id: int,
+    senders: SenderSource,
     resolve_media: Callable[[str], Path | None],
     poster: Callable[[dict, Path, bool], Awaitable[Path | None]] | None,
     tz: tzinfo,
@@ -236,6 +239,7 @@ def iter_export_html(
         to_date=window.parsed_to,
         changed_since=window.changed_since,
         render=True,
+        senders=senders,
     )
     return export_html.iter_html_zip(
         export_html.spool_messages(messages),

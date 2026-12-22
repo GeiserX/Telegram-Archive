@@ -29,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.realtime import NotificationType
 from telegram_archive.transcription import (
     STALE_QUEUED,
@@ -2243,7 +2244,9 @@ class TestCopyAcrossAccounts:
         assert (copy["preset"], copy["idempotency_key"], copy["job_id"]) == ("auto", HASH, None)
         assert await real_adapter.get_media_transcript(source["id"]) == source, "the source is untouched"
         # Search and the export find the copy under its own account.
-        page = await real_adapter.get_messages_paginated(chat_id=CHAT, search="otra cuenta", limit=5, account_id=2)
+        page = await real_adapter.get_messages_paginated(
+            chat_id=CHAT, search="otra cuenta", limit=5, account_id=2, senders=SenderSource.ARCHIVE
+        )
         assert [m["id"] for m in page] == [7]
         exported = await real_adapter.get_transcripts_for_export(account_id=2)
         assert [(r["id"], r["message_id"]) for r in exported] == [(copy["id"], 7)]

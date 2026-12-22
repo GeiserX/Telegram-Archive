@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import delete, select, update
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 from telegram_archive.db.models import MediaTranscript
 from telegram_archive.export_backup import BackupExporter
 
@@ -276,7 +276,10 @@ class TestExports:
             {"id": 2, "chat_id": CHAT, "text": "plain", "date": WHEN, "raw_data": {}}, account_id=1
         )
         await _voice(real_adapter, 1, "another account", account_id=2)
-        exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+        exported = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         assert [row["text"] for row in exported[1]["transcripts"]] == ["second take", "first take"]
         assert exported[1]["transcripts"][0]["media_id"] == media_id
         assert isinstance(exported[1]["transcripts"][0]["created_at"], str)
@@ -333,7 +336,12 @@ class TestExports:
 
         read = real_adapter._read_export_transcripts
         with patch.object(real_adapter, "_read_export_transcripts", wraps=read) as spy:
-            exported = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, **window)]
+            exported = [
+                m
+                async for m in real_adapter.get_messages_for_export(
+                    CHAT, account_id=1, **window, senders=SenderSource.ARCHIVE
+                )
+            ]
         assert [(m["id"], [r["text"] for r in m["transcripts"]]) for m in exported] == [(1, ["inside the window"])]
         assert spy.await_args.kwargs == {"account_id": 1, **window, "changed_since": None}
 
@@ -355,7 +363,12 @@ class TestExports:
 
         read = real_adapter._read_export_transcripts
         with patch.object(real_adapter, "_read_export_transcripts", wraps=read) as spy:
-            exported = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, changed_since=since)]
+            exported = [
+                m
+                async for m in real_adapter.get_messages_for_export(
+                    CHAT, account_id=1, changed_since=since, senders=SenderSource.ARCHIVE
+                )
+            ]
         assert [(m["id"], [r["text"] for r in m["transcripts"]]) for m in exported] == [(1, ["stored after the bound"])]
         assert spy.await_args.kwargs["changed_since"] == since
 

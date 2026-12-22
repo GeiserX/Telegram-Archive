@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.exc import DBAPIError
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 
 BASE = datetime(2026, 1, 1, 12, 0, 0)
 UNRESTRICTED = ChatScope.build()
@@ -116,7 +116,9 @@ class TestOrderingAndPaging:
         await _seed_message(real_adapter, 920004, 2, "the covid numbers again", minutes=1)
         await _seed_message(real_adapter, 920004, 3, "numbers without the word", minutes=2)
 
-        per_chat = await real_adapter.get_messages_paginated(chat_id=920004, search="covid num", limit=50, account_id=1)
+        per_chat = await real_adapter.get_messages_paginated(
+            chat_id=920004, search="covid num", limit=50, account_id=1, senders=SenderSource.ARCHIVE
+        )
         everywhere = await _search(real_adapter, "covid num")
         assert [row["id"] for row in everywhere["results"]] == [row["id"] for row in per_chat] == [2, 1]
 

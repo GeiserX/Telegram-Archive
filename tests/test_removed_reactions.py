@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import update
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import Account, Reaction, ReactionHistory
 
 CHAT_ID = -100900
@@ -66,7 +67,7 @@ async def _set_removed_at(adapter, message_id: int, emoji: str, when: datetime) 
 
 
 async def _page(adapter, account_id: int = 1) -> dict[int, dict]:
-    rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, account_id=account_id)
+    rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, account_id=account_id, senders=SenderSource.ARCHIVE)
     return {row["id"]: row for row in rows}
 
 
@@ -297,7 +298,10 @@ class TestThePageCapsTheHistory:
     async def test_the_reactions_taken_back_read_as_from_the_whole_history(self, real_adapter):
         await self._busy_post(real_adapter)
         page = await _page(real_adapter)
-        exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)}
+        exported = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         whole = [
             {**state, "observed_at": datetime.fromisoformat(state["observed_at"])}
             for state in exported[1]["reaction_history"]
@@ -313,7 +317,10 @@ class TestThePageCapsTheHistory:
 
     async def test_both_exports_keep_every_state(self, real_adapter):
         await self._busy_post(real_adapter)
-        viewer = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)}
+        viewer = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         command = {m["id"]: m for m in await real_adapter.get_messages_for_backup_export(CHAT_ID, account_id=1)}
 
         assert len(viewer[1]["reaction_history"]) == 37

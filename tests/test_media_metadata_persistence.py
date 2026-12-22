@@ -30,7 +30,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Chat, Media, Message
 from telegram_archive.message_utils import extract_media_attributes, media_display_filename, utcnow_naive
@@ -560,15 +560,15 @@ class TestMediaCursorIsChatScoped:
         """Unscoped, this leaked that 'theirs_1' exists and is NEWER than our rows."""
         await self._seed(adapter)
 
-        result = await adapter.get_media_paginated(CHAT_ID, before_id="theirs_1")
+        result = await adapter.get_media_paginated(CHAT_ID, before_id="theirs_1", senders=SenderSource.ARCHIVE)
 
         assert result == {"items": [], "has_more": False}
 
     async def test_foreign_cursor_is_indistinguishable_from_an_unknown_one(self, adapter):
         await self._seed(adapter)
 
-        foreign = await adapter.get_media_paginated(CHAT_ID, before_id="theirs_1")
-        unknown = await adapter.get_media_paginated(CHAT_ID, before_id="no_such_media_id")
+        foreign = await adapter.get_media_paginated(CHAT_ID, before_id="theirs_1", senders=SenderSource.ARCHIVE)
+        unknown = await adapter.get_media_paginated(CHAT_ID, before_id="no_such_media_id", senders=SenderSource.ARCHIVE)
 
         assert foreign == unknown
 
@@ -576,8 +576,8 @@ class TestMediaCursorIsChatScoped:
         """Positive control: scoping must not break the real cursor."""
         await self._seed(adapter)
 
-        first = await adapter.get_media_paginated(CHAT_ID)
+        first = await adapter.get_media_paginated(CHAT_ID, senders=SenderSource.ARCHIVE)
         assert [item["id"] for item in first["items"]] == ["mine_1"]
 
-        after = await adapter.get_media_paginated(CHAT_ID, before_id="mine_1")
+        after = await adapter.get_media_paginated(CHAT_ID, before_id="mine_1", senders=SenderSource.ARCHIVE)
         assert after["items"] == []
