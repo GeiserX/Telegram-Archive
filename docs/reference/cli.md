@@ -44,7 +44,11 @@ export VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000
 
 Use `archive-tg [--env-file PATH] [viewer] config check` to validate a service. Add `--strict` to fail on warnings or `--for 9` for rollback diagnostics. `config show --all --json` shows the resolved settings and their sources with secrets masked. `config migrate` prints proposed environment files without changing them. `config docs` prints the reference. `migrate --status` prints the existing database revision without applying migrations.
 
-Use `archive-tg [--data-dir PATH] COMMAND` or pass `COMMAND` directly to the Rust backup image. See `archive-tg COMMAND --help` for flags. Put `--data-dir` before the command. It sets both `PATH/backups` and `PATH/session`, replacing a custom `SESSION_DIR` but leaving database overrides in effect. The viewer uses environment variables.
+Only `status --json` and `config show --json` offer a `--json` option for reports. `config check`, `stats` and `list-chats` print text. `export` writes JSON to a file, and `export-chat -o -` can stream a chat as JSON.
+
+Search is available in the viewer and its API. The CLI has no `search` command.
+
+Use `archive-tg [--data-dir PATH] COMMAND` or pass `COMMAND` directly to the Rust backup image. See `archive-tg COMMAND --help` for flags. Put `--data-dir` before the command. For `config`, the selected paths appear in the report without creating directories. It sets both `PATH/backups` and `PATH/session`, replacing a custom `SESSION_DIR` but leaving database overrides in effect. The viewer uses environment variables.
 
 | Task | Commands |
 |---|---|
@@ -64,13 +68,15 @@ With the [Rust Compose example](../getting-started/docker.md#rust-services), use
 
 For a one-off command, run `docker compose run --rm telegram-backup COMMAND`. For a running container, use `docker compose exec telegram-backup archive-tg COMMAND`. Replace `COMMAND` with the command and arguments you need. Use `archive-tg COMMAND` outside Docker. The images translate [selected 9.x commands](#other-entry-points) until v11.
 
-### Global option
+### Global options
 
 | Option | Argument | Meaning |
 |--------|----------|---------|
-| `--data-dir` | `PATH` | Sets `BACKUP_PATH` to `PATH/backups` and `SESSION_DIR` to `PATH/session`, and creates both directories. |
+| `--version` | | Prints the installed version and exits. |
+| `--env-file` | `PATH` | Loads the named settings file. Use it once. |
+| `--data-dir` | `PATH` | Sets `BACKUP_PATH` to `PATH/backups` and `SESSION_DIR` to `PATH/session`, and creates both directories for archive operations. |
 
-`--data-dir` must come before the subcommand. It does not override `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH` when one of them is set. Without it, `BACKUP_PATH` defaults to `/data/backups` and the session directory to `/data/session`.
+Put global options before the subcommand in any order. `--version` exits without reading settings or creating directories. `viewer` does not accept `--data-dir`. It does not override `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH` when one of them is set. Without it, `BACKUP_PATH` defaults to `/data/backups` and the session directory to `/data/session`.
 
 Running `archive-tg` with no arguments prints help and exits 0. Running it with `--data-dir` and no subcommand creates the directories, prints help and exits 0. A missing required flag or an unknown option prints the usage and exits 2.
 
@@ -157,7 +163,7 @@ The command writes the file with an indent of 2 and keeps non-ASCII text as UTF-
 |-----|---------|
 | `export_date` | The time of the export, UTC, ISO 8601. |
 | `filters` | `chat_id`, `start_date` and `end_date` as given, or `null`, and `changed_since` as the UTC time it was read as (ISO 8601, no offset), or `null`. |
-| `statistics` | `total_messages`, `total_chats`, `total_message_versions` (the entries of every message's `versions`) `total_transcripts` and `total_message_snapshots` (the entries of every message's `snapshots`). |
+| `statistics` | `total_messages`, `total_chats` (the length of `chats`, counting each account separately since 10.0), `total_message_versions` (the entries of every message's `versions`) `total_transcripts` and `total_message_snapshots` (the entries of every message's `snapshots`). |
 | `chats` | Every chat in the archive, even with `-c`. |
 | `messages` | The selected messages, ordered by date, oldest first. |
 
@@ -165,7 +171,9 @@ Before 9.0 the file also held a flat `message_versions` list, and `total_message
 
 Each message has `id`, `chat_id`, `sender_id`, `sender_name`, `date`, `text`, `reply_to_msg_id`, `reply_to_top_id`, `reply_to_text`, `forward_from_id`, `edit_date`, `edit_hide`, `raw_data`, `created_at`, `is_outgoing`, `is_pinned`, `is_deleted`, `deleted_at`, `account_id`, `media`, `versions`, `reaction_history` and `snapshots`. Messages deleted in soft mode are included, with `is_deleted` set to 1 and `deleted_at` set to when the archive noticed the deletion. `media` lists the message's current media and `versions` every earlier version the archive kept of it, oldest first, whatever its date. Both have the fields of the viewer's [Export](api.md#export): each version has `text`, `date` (when that text was current in Telegram), `captured_at` (when the archive saw it replaced), `source`, `entities` and `rich_message` as in [Message versions](api.md#message-versions), and `media`, the earlier media it was shown with, and `media_only` on an entry that holds earlier media and no text. The dates are written in the same format as the message's own dates. `reaction_history` lists every state of the message's reactions the archive kept, oldest first: `emoji`, `count` (0 when taken back), `previous_count`, `observed_at` and `source`, as in [the messages list](api.md#messages). `snapshots` lists every later state of the message's poll or link preview the archive kept, oldest first: `kind` (`poll` or `preview`), `payload` (the whole state, in the shape of `raw_data.poll` or `raw_data.webpage`), `observed_at` and `source` (`listener`, `sync` or `backup`). `raw_data` keeps the first capture. See [Poll and link preview snapshots](api.md#poll-and-link-preview-snapshots). Every transcript in the file names a media listed on its message or under one of its versions. Everything is read from one snapshot of the archive, so a backup running meanwhile cannot make a message disagree with its versions, its media or its transcripts. `edit_hide` is 1 when Telegram says the edit at `edit_date` is not to be shown, as it does when only the reactions changed: such a message was not edited unless `versions` holds an earlier text of it. It is null when the source did not report the flag: a message archived before the archive kept it, or one from a Telegram export import. A null flag counts as shown. A message with voice or media transcripts also has a `transcripts` list.
 
-It exits 0 on success. On any failure, a date in the wrong format included, it prints `Export failed: <error>` on stderr and exits 1.
+Since 10.0, `export -c` and `check-media -c` reject an unknown chat ID with `Chat not found.` on stderr and exit 1. No export file is created or replaced. 10.0 also rejects `export -c 0`. In 9.x, zero silently exported every chat. A known chat with no messages can still be exported. `export`, `fill-gaps` and `reclassify-round-videos` accept a chat with retained messages or media even if its chat row is missing. Media checks can also repair retained media rows if the chat metadata is missing.
+
+It exits 0 on success. On other failures, a date in the wrong format included, it prints `Export failed: <error>` on stderr and exits 1.
 
 ### Exporting only what changed { #export-changed-since }
 
@@ -242,7 +250,7 @@ archive-tg [--data-dir PATH] stats
 
 Takes no flags.
 
-Prints the archive's totals. It reads the figures cached in the database. A completed backup, a gap-fill that recovered messages, the viewer's first start when nothing is cached yet, the viewer's daily job or a `POST /api/stats/refresh` call from a master login recalculates them. Until one of those has run, every figure is 0.
+Prints cached totals. A chat shared by two accounts counts twice. Downloaded media counts rows marked downloaded at the last refresh. The demo generator counts all media rows, including those without files. `status` shows the current download states and excludes metadata-only entries without downloads. A completed backup, a gap-fill that recovered messages, the viewer's first start when nothing is cached yet, the viewer's daily job or a `POST /api/stats/refresh` call from a master login recalculates them. Until one of those has run, every figure is 0.
 
 It prints:
 
@@ -250,10 +258,10 @@ It prints:
 ============================================================
 Backup Statistics
 ============================================================
-Total chats:        <n>
-Total messages:     <n>
-Media files:        <n>
-Total storage:      <n> MB
+Chats (per account): <n>
+Total messages:      <n>
+Downloaded media:    <n>
+Total storage:       <n> MB
 ============================================================
 ```
 
@@ -294,7 +302,7 @@ With `--json`, each entry of `listeners` also carries these fields. See [Checkin
 - `last_update_at`: when the listener last handled any Telegram update for the account, UTC.
 - `deletions_blocked`: deletions the rate limiter refused since the listener last started.
 - `last_rate_limit_at`: when the rate limiter last tripped for the account, UTC.
-- `active_since`: when the listener started, in the backup's local time with no UTC offset.
+- `active_since`: when the listener started, in UTC with a trailing `Z`. If the local clock repeated an hour, the first occurrence is used.
 
 By default it prints:
 
@@ -303,7 +311,7 @@ Archive status: healthy
   Last backup started:  <time>
   Statistics updated:   <time>
   Listener, account <n>: active since <time>
-  Media files:          <n> downloaded, <n> pending, <n> exhausted, <n> skipped
+  Media rows:           <n> downloaded, <n> pending, <n> exhausted, <n> skipped
   Database:             <sqlite|postgresql>, <size>
 ```
 
@@ -358,7 +366,7 @@ archive-tg [--data-dir PATH] list-chats
 
 Takes no flags.
 
-Prints every chat in the database as a table with the columns `ID`, `Type`, `Name` and `Last Updated`, followed by `Total: N chats`. The name is the chat title, or the first and last name for a private chat. `Last Updated` is `N/A` when the chat has no update time.
+Prints every chat in the database as a table with the columns `Account`, `ID`, `Type`, `Name` and `Last Updated`, followed by a count of account-chat pairs. `Account` is the numeric account ID. The name is the chat title, or the first and last name for a private chat. `Last Updated` is `N/A` when the chat has no update time.
 
 It exits 0 on success. On failure it prints `List chats failed: <error>` on stderr and exits 1.
 
@@ -402,7 +410,7 @@ The source is only read. Nothing already in the target is changed or deleted. Vi
 
 It prints `Merge complete:`, then one `Source account <n> -> target account <n>` line per account and the rows added per table. When `--add-missing-parents` added placeholder rows, it lists them per table. When `--account` left out the transcript that a copied transcript points at, a `Transcript copy links left empty` line gives the count. Then come the media files copied, `_shared` files copied, links created, files already in the target, files missing in the source folder, avatar files and the size in MB. Without a source media folder, those media lines are replaced by `Media files: not copied (no source media folder; pass --source-media)`. With `--dry-run` the heading is `[DRY RUN] Merge plan, nothing written:`.
 
-It exits 0 on success. When a check fails, it prints `Merge refused: <reason>` on stderr and exits 1. On any other error it prints `Merge failed: <error type>. Nothing was committed to the target database.` on stderr and exits 1.
+It exits 0 on success. When a check fails, it prints `Merge refused: <reason>` on stderr and exits 1. If the database did not confirm the commit, check the target archive before retrying. The command reports that uncertainty. If the merge finished but its report could not be written, it prints `Merge report failed: <reason>` on stderr and exits 1. On other errors it prints `Merge failed: <error type>. Nothing was committed to the target database.` on stderr and exits 1.
 
 ## fill-gaps { #fill-gaps }
 
@@ -448,7 +456,7 @@ Imported forum messages carry no topic, so they land in the General topic. This 
 !!! warning "Per-account whitelists win"
     An account with its own `TG_ACCOUNT_<N>_CHAT_IDS` keeps that whitelist. For that account the command sweeps the account's own chats, not the requested one.
 
-When the chat is not in the archive, it prints one line saying the chat is not in the archive yet and to import or back it up first, and exits 1. When the position reset fails, it prints `Topic backfill failed: <error>` on stderr and exits 1. Otherwise it prints log lines and exits as `backup` does.
+When the chat is missing, `backfill-topics`, `fill-gaps`, `backfill-details` and `reclassify-round-videos` print `Chat not found.` and exit 1 before contacting Telegram. `backfill-topics` prints this on stdout. The other three use stderr. Both backfills require a chat row. `import` can create a chat. When the position reset fails, it prints `Topic backfill failed: <error>` on stderr and exits 1. Otherwise it prints log lines and exits as `backup` does.
 
 ## reclassify-round-videos { #reclassify-round-videos }
 

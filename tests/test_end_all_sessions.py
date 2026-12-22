@@ -591,6 +591,7 @@ const reply = (status, body) => ({ ok: status < 400, status, json: async () => b
 let unsubscribes = 0;
 const unsubscribeFromPush = async () => { unsubscribes += 1; };
 const removedKeys = [];
+let signingOut = false;
 const localStorage = { removeItem: key => removedKeys.push(key) };
 """
 
@@ -600,7 +601,8 @@ def _end_all_script(body: str) -> str:
     function = _extract_const_arrow_function(html, "endAllSessions", asynchronous=True)
     refs = "const adminSessionsError = ref('');\nconst adminSessionsMessage = ref('');\n"
     runner = f"(async () => {{\n{body}\n}})().catch(error => {{ process.stderr.write(`${{error.stack}}\\n`); process.exitCode = 1; }});"
-    return "\n".join([_JS_PRELUDE, refs, function, runner])
+    ended = _extract_const_arrow_function(html, "adminSessionEnded", asynchronous=False)
+    return "\n".join([_JS_PRELUDE, refs, ended + ";", function, runner])
 
 
 def test_admin_panel_has_the_sessions_tab():
@@ -649,6 +651,10 @@ def test_a_session_that_ends_in_the_tab_reloads_the_page():
                 "const sessionStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };",
                 "const SESSION_END_RELOAD_KEY = 'session_end_reload_at';",
                 "const SESSION_END_RELOAD_GUARD_MS = 10000;",
+                "const SESSION_ENDED_NOTICE_KEY = 'session_ended_notice';",
+                "let signingOut = false;",
+                "const t = key => key;",
+                "const loginError = { value: '' };",
                 "let clock = 1000000;",
                 "Date.now = () => clock;",
                 function,

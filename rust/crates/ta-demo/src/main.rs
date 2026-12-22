@@ -222,7 +222,9 @@ async fn generate(stage: Stage) -> Result<(i64, i64, i64)> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let (chats, messages, media) = generate(prepare(Args::parse())?).await?;
-    println!("Demo archive ready: {chats} chats, {messages} messages, {media} media");
+    println!(
+        "Demo archive ready: {chats} account-chat pairs, {messages} messages, {media} media rows"
+    );
     Ok(())
 }
 

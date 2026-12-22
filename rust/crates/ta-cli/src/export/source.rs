@@ -637,10 +637,18 @@ impl ChatSource for Source {
 }
 
 impl BackupSource for Source {
+    fn has_chat(&mut self, id: i64) -> io::Result<bool> {
+        let query = crate::storage::ChatScope::Archive.query();
+        Handle::current()
+            .block_on(self.snapshot()?.rows(query, &[Param::Number(id)], false))
+            .map(|rows| !rows.is_empty())
+            .map_err(read_error)
+    }
+
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
         Ok(self.messages_pagewise(Selection {
             account: None,
-            chat: query.chat_id.filter(|id| *id != 0),
+            chat: query.chat_id,
             from: query.start,
             to: query.end,
             changed: query.changed_since,

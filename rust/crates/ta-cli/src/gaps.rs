@@ -101,6 +101,7 @@ impl Summary {
 pub(super) async fn run(ctx: Context<'_>, chat_id: Option<i64>) -> HandlerResult {
     with_db(ctx.env, async |db| {
         runtime::check_schema(db).await?;
+        crate::storage::require_chat(db, chat_id, crate::storage::ChatScope::Archive).await?;
         let accounts = &ctx.config.accounts;
         let mut total = Summary::default();
         let mut failed = 0;

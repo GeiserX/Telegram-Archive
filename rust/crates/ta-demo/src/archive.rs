@@ -531,14 +531,13 @@ async fn statistics(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, 
     let stats = json!({"chats":chats,"messages":total,"media_files":counts.values().sum::<i64>(),
         "total_size_mb":(size*100.0/1048576.0).round_ties_even()/100.0,
         "per_account_chat_message_counts":messages,"per_account_chat_media_counts":counts,"per_account_chat_media_bytes":bytes});
-    let since = format!("{:?}", now - Duration::minutes(25));
-    let heartbeat = format!("{:?}Z", now + Duration::days(365));
+    // A finished backup 25 minutes ago and no listener: nothing runs in a
+    // demo, so the viewer must not show Live. 9.15.1 wrote a listener
+    // heartbeat a year ahead for each account (scripts/generate_dummy_db.py
+    // :1983-1994) and the demo read Live for a year (#1009).
+    let backup = format!("{:?}Z", now - Duration::minutes(25));
     for (key, value) in [
-        ("last_backup_time", format!("{since}Z")),
-        ("listener_active_since", since.clone()),
-        ("listener_heartbeat", heartbeat.clone()),
-        ("listener_active_since_account_2", since),
-        ("listener_heartbeat_account_2", heartbeat),
+        ("last_backup_time", backup),
         ("cached_stats", stats.to_string()),
         (
             "stats_calculated_at",

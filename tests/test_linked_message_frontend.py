@@ -215,6 +215,8 @@ const initNotifications = async () => {}
 let answer
 const fetch = () => new Promise((resolve) => { answer = resolve })
 """
+            + _setup_function(self.html, "const startSession = (data, role) =>")
+            + "\n"
             + _setup_slice(self.html, "const performLogin = async () =>")
             + f"""
 const root = mount({json.dumps(self._gate())}, () => ({{ isAuthenticated, loadingAuth, checkingSession, openingLink }}))
@@ -258,7 +260,8 @@ const seen = {{}}
         out = _run_setup_program(
             self.html,
             ("const performLogin = async () =>",),
-            """
+            _setup_function(self.html, "const startSession = (data, role) =>")
+            + """
 const ref = (value) => ({ value })
 const isAuthenticated = ref(false)
 const loadingAuth = ref(false)
@@ -712,8 +715,11 @@ const loginError = ref('')
 const authCheckFailed = ref(false)
 const loadingAuth = ref(true)
 const checkingSession = ref(true)
-const window = { location: new URL('https://archive.example/?chat=target&msg=42') }
+const window = { location: new URL('https://archive.example/?chat=target&msg=42'), addEventListener() {} }
 const history = { replaceState() {} }
+const signInWithLinkToken = async () => {}
+const takeSessionEndedNotice = () => false
+const onLinkTokenHashChange = async () => {}
 const SEEN = []
 let VIEW = async () => {}
 const openInitialView = () => { SEEN.push(checkingSession.value); return VIEW() }
@@ -827,6 +833,9 @@ const history = { state: null, replaceState(state, _, url) { location = new URL(
             + """
 const ref = (value) => ({ value })
 const isAuthenticated = ref(true)
+const loginError = ref('')
+let signingOut = false
+const SESSION_ENDED_NOTICE_KEY = 'session_ended_notice'
 const userRole = ref('master')
 const currentUsername = ref('a')
 const showAdminPanel = ref(false)

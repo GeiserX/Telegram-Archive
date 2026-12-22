@@ -316,7 +316,7 @@ pub fn format_status(status: &Status, problems: &[String]) -> String {
     }
     let m = &status.media;
     lines.push(format!(
-        "  Media files:          {} downloaded, {} pending, {} exhausted, {} skipped",
+        "  Media rows:           {} downloaded, {} pending, {} exhausted, {} skipped",
         m.downloaded, m.pending, m.exhausted, m.skipped
     ));
     let backend = match status.database.backend {

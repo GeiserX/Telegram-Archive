@@ -1717,6 +1717,7 @@ const localStorage = {
 const unsubscribeFromPush = async () => { calls.push('unsubscribeFromPush'); };
 const fetch = async (url) => { calls.push(`fetch:${url}`); return { ok: true }; };
 const noteViewPick = () => {};
+let signingOut = false;
 """,
             _extract_const_arrow_function(html, "performLogout", asynchronous=True),
             """
