@@ -2338,6 +2338,324 @@ mod parity_1029 {
         );
     }
 
+    struct RichAuthSource {
+        messages: Vec<e::Message>,
+        names: ta_capture::Names,
+        profiles: HashMap<i64, SenderProfile>,
+        rich_error: fn() -> ta_telegram::Error,
+    }
+
+    impl ta_assets::map::Source for RichAuthSource {
+        async fn dc(&self) -> ta_telegram::Result<i32> {
+            Err(ta_telegram::Error::Stopped)
+        }
+        async fn chunk(
+            &self,
+            _: i32,
+            _: &t::InputWebFileGeoPointLocation,
+            _: i32,
+        ) -> ta_telegram::Result<(i32, Vec<u8>)> {
+            Err(ta_telegram::Error::Stopped)
+        }
+    }
+
+    impl Source for RichAuthSource {
+        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
+            Ok(Some(Entity {
+                peer: PeerId::from_bot_api_dialog_id(chat)
+                    .unwrap()
+                    .to_ambient_ref(),
+                name: "Test Group".into(),
+            }))
+        }
+        async fn page(&self, _: PeerRef, after: i32, before: i32) -> Result<Page> {
+            Ok(Page {
+                received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+                    .unwrap()
+                    .naive_utc(),
+                messages: self
+                    .messages
+                    .iter()
+                    .filter(|m| m.id() > after && m.id() < before)
+                    .cloned()
+                    .collect(),
+                names: self.names.clone(),
+                profiles: self.profiles.clone(),
+                next: None,
+            })
+        }
+        async fn rich(&self, _: PeerRef, _: i32) -> ta_telegram::Result<Vec<e::Message>> {
+            Err((self.rich_error)())
+        }
+        async fn download_to(
+            &self,
+            _: PeerRef,
+            _: i64,
+            _: &ta_capture::Attachment,
+            _: &MediaConfig,
+            _: &std::path::Path,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Round-3 point 1: Unauthorized / CodeExpired from rich_message fetch must fail Scan::run
+    /// with Error::Unauthorized; other errors on this optional request stay nonfatal.
+    #[tokio::test]
+    async fn rich_message_auth_error_stops_scan_with_unauthorized() {
+        for (label, mk_err) in [
+            (
+                "Unauthorized",
+                (|| ta_telegram::Error::Unauthorized) as fn() -> ta_telegram::Error,
+            ),
+            (
+                "CodeExpired",
+                (|| ta_telegram::Error::CodeExpired) as fn() -> ta_telegram::Error,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::connect("sqlite::memory:").await.unwrap();
+            db.migrate().await.unwrap();
+            let mut config =
+                Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+            config.backup_path = dir.path().to_owned();
+            config.media_path = dir.path().join("media");
+            let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "acc")
+                .await
+                .unwrap();
+            let scoped = config.for_account(1).unwrap();
+            let names = synthetic_names();
+            let profiles = synthetic_profiles();
+            let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+                .unwrap()
+                .naive_utc();
+            let mut seed_client = BackupClient::from_tl(
+                &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+                &names,
+                &profiles,
+                &scoped,
+                OWNER,
+            );
+            archive
+                .sweep(
+                    &mut seed_client,
+                    now,
+                    std::num::NonZeroUsize::new(50).unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let mut part = base_msg(2, "");
+            part.rich_message = Some(rich_tree("cut", true));
+            let scan = Scan {
+                db: &db,
+                archive: &archive,
+                config: scoped,
+                owner: OWNER,
+                source: RichAuthSource {
+                    messages: vec![part.into()],
+                    names,
+                    profiles,
+                    rich_error: mk_err,
+                },
+            };
+            let res = scan.run(Some(GROUP)).await;
+            assert!(
+                matches!(res, Err(Error::Unauthorized)),
+                "rich() {label} must return Err(Error::Unauthorized), got {res:?}"
+            );
+        }
+
+        // Non-auth error on optional rich() request stays nonfatal.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
+        let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "acc")
+            .await
+            .unwrap();
+        let scoped = config.for_account(1).unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut part = base_msg(2, "");
+        part.rich_message = Some(rich_tree("cut", true));
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: RichAuthSource {
+                messages: vec![part.into()],
+                names,
+                profiles,
+                rich_error: || ta_telegram::Error::Stopped,
+            },
+        };
+        let summary = scan.run(Some(GROUP)).await.unwrap();
+        assert_eq!(summary.errors, 0);
+        assert_eq!(summary.total_recovered, 1);
+    }
+
+    /// Round-3 point 2: a database error while storing a map preview propagates like backup;
+    /// a failed preview download stays nonfatal.
+    #[tokio::test]
+    async fn map_preview_db_error_propagates_while_download_error_stays_nonfatal() {
+        let place = |id: i32| {
+            let mut m = base_msg(id, "");
+            m.media = Some(
+                t::MessageMediaGeo {
+                    geo: t::GeoPoint {
+                        long: -3.7,
+                        lat: f64::from(id),
+                        access_hash: 1,
+                        accuracy_radius: Some(10),
+                    }
+                    .into(),
+                }
+                .into(),
+            );
+            e::Message::from(m)
+        };
+
+        // 1) Database error during preview storage must propagate out of commit / fill_range.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
+        let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "acc")
+            .await
+            .unwrap();
+        let scoped = config.for_account(1).unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query(
+            "CREATE TRIGGER fail_geo_preview_update BEFORE UPDATE ON media \
+             WHEN NEW.type = 'geo' \
+             BEGIN SELECT RAISE(ABORT, 'simulated map preview db failure'); END;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: RecordingSource {
+                messages: vec![place(2)],
+                names: names.clone(),
+                profiles: profiles.clone(),
+                log: Mutex::new(vec![]),
+                flood: false,
+                media_bytes: vec![],
+            },
+        };
+        let peer = PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref();
+        let mut skipped = 0;
+        let err = scan
+            .fill_range(
+                peer,
+                GROUP,
+                1,
+                10,
+                &mut skipped,
+                &mut None,
+                &mut Previews::history(),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(Error::Database)),
+            "map preview database error must propagate as Err(Error::Database), got {err:?}"
+        );
+
+        // 2) Failed download of the preview stays nonfatal (same as backup).
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = Database::connect("sqlite::memory:").await.unwrap();
+        db2.migrate().await.unwrap();
+        let mut config2 = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        config2.backup_path = dir2.path().to_owned();
+        config2.media_path = dir2.path().join("media");
+        let archive2 = Archive::open(db2.clone(), dir2.path().join("media"), OWNER, 1, "acc")
+            .await
+            .unwrap();
+        let scoped2 = config2.for_account(1).unwrap();
+        let mut seed_client2 = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &names,
+            &profiles,
+            &scoped2,
+            OWNER,
+        );
+        archive2
+            .sweep(
+                &mut seed_client2,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+        let scan2 = Scan {
+            db: &db2,
+            archive: &archive2,
+            config: scoped2,
+            owner: OWNER,
+            source: RichAuthSource {
+                messages: vec![place(2)],
+                names,
+                profiles,
+                rich_error: || ta_telegram::Error::Stopped,
+            },
+        };
+        let summary2 = scan2.run(Some(GROUP)).await.unwrap();
+        assert_eq!(summary2.errors, 0);
+        assert_eq!(summary2.total_recovered, 1);
+    }
+
     #[cfg(unix)]
     async fn with_postgres_pair(f: impl AsyncFnOnce(Database, Database, &std::path::Path)) {
         use std::process::Command;
