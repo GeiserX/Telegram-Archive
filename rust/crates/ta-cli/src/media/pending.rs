@@ -571,25 +571,41 @@ impl Pass<'_> {
                 let rich = data.get("rich_message").filter(|v| v.is_object());
                 let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),
                     "message_id":i,"text":text});
-                for salted in [false, true] {
-                    if salted { payload["entities"] = json!(spans); }
-                    payload.sort_all_objects();
-                    let hash = hex::encode(Sha256::digest(payload.to_string()));
-                    let inserted = sqlx::query(
-                        "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
-                         source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
-                         ON CONFLICT(account_id,change_hash) DO NOTHING")
-                        .bind(a).bind(c).bind(i).bind(&text).bind(since).bind(&hash)
-                        .bind(spans.map(Value::to_string)).bind(rich.map(Value::to_string))
-                        .execute(&mut *$tx).await?;
-                    if inserted.rows_affected() != 0 || salted { break; }
-                    let (prior, source): (Option<String>, Option<String>) = sqlx::query_as(
-                        "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2")
-                        .bind(a).bind(&hash).fetch_one(&mut *$tx).await?;
-                    if source.is_none() || prior.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref() == spans {
-                        break;
+                // As in 9.x (db/adapter.py:1321-1331), a version that cannot be
+                // stored costs only itself.
+                sqlx::query("SAVEPOINT message_version").execute(&mut *$tx).await?;
+                let stored: ta_backup::Result<()> = async {
+                    for salted in [false, true] {
+                        if salted { payload["entities"] = json!(spans); }
+                        payload.sort_all_objects();
+                        let hash = hex::encode(Sha256::digest(payload.to_string()));
+                        let inserted = sqlx::query(
+                            "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
+                             source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
+                             ON CONFLICT(account_id,change_hash) DO NOTHING")
+                            .bind(a).bind(c).bind(i).bind(&text).bind(since).bind(&hash)
+                            .bind(spans.map(Value::to_string)).bind(rich.map(Value::to_string))
+                            .execute(&mut *$tx).await?;
+                        if inserted.rows_affected() != 0 || salted { break; }
+                        let (prior, source): (Option<String>, Option<String>) = sqlx::query_as(
+                            "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2")
+                            .bind(a).bind(&hash).fetch_one(&mut *$tx).await?;
+                        if source.is_none() || prior.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref() == spans {
+                            break;
+                        }
                     }
+                    Ok(())
                 }
+                .await;
+                if let Err(e) = stored {
+                    sqlx::query("ROLLBACK TO SAVEPOINT message_version").execute(&mut *$tx).await?;
+                    ta_say::say!(
+                        Warn,
+                        "db.adapter",
+                        "Could not record a message version ({e}); message update continues"
+                    );
+                }
+                sqlx::query("RELEASE SAVEPOINT message_version").execute(&mut *$tx).await?;
                 // A partial rich tree must never erase the archived caption. A
                 // complete one is the caption, as 9.14.2's _apply_edit takes it.
                 let rendered;

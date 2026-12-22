@@ -1517,3 +1517,67 @@ async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
     sql(&db, "ALTER TABLE media RENAME TO held").await;
     assert!(p.drain(&Chats(None), 1).await.is_err());
 }
+
+#[cfg(unix)]
+#[path = "../../../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// The old caption can not be stored. The new one and the new file are.
+async fn a_version_that_fails_costs_only_itself(db: Database, refuse: &'static str) {
+    let run = async |statement: &'static str| {
+        match &db {
+            Database::Sqlite(p) => sqlx::raw_sql(statement).execute(p).await.map(drop),
+            Database::Postgres(p) => sqlx::raw_sql(statement).execute(p).await.map(drop),
+        }
+        .unwrap()
+    };
+    run("UPDATE accounts SET telegram_user_id=22 WHERE id=1;
+         INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'a','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,raw_data,is_outgoing,is_pinned)
+           VALUES (1,7,1,CURRENT_TIMESTAMP,'prior','{}',0,0);
+         INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,telegram_file_id)
+           VALUES (1,7,1,'v','document',0,'41');")
+    .await;
+    run(refuse).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let mut m = document(42, 3);
+    m.edit_date = Some(120);
+    m.message = "next".into();
+    let r = pass(&db, &cfg)
+        .drain(&Fake(m, Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0));
+    let state: (String, i64, i64, i64) = rows!(
+        &db,
+        fetch_one,
+        "SELECT (SELECT text FROM messages WHERE chat_id=7),
+            (SELECT COUNT(*) FROM message_versions),(SELECT COUNT(*) FROM media_versions),
+            (SELECT COUNT(*) FROM media WHERE downloaded=1 AND telegram_file_id='42')"
+    )
+    .unwrap();
+    assert_eq!(state, ("next".into(), 0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let refuse = "CREATE TRIGGER no_version BEFORE INSERT ON message_versions
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    a_version_that_fails_costs_only_itself(db, refuse).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_message_version_costs_only_itself_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    let refuse = "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+        EXECUTE FUNCTION no_version()";
+    a_version_that_fails_costs_only_itself(db.clone(), refuse).await;
+    db.close().await;
+}
