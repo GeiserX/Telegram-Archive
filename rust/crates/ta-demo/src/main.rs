@@ -15,6 +15,7 @@ use std::{
 
 const DB: &str = "telegram_backup.db";
 const MARKER: &str = ".telegram-archive-demo";
+const DB_IDENTITY: &str = ".telegram-archive-database.json";
 // Shared with scripts/generate_dummy_db.py and earlier Rust demos.
 const SIGNATURE: &[u8] = b"demo archive written by scripts/generate_dummy_db.py\n";
 
@@ -162,6 +163,7 @@ impl Stage {
 
         let mut moved = Vec::new();
         let mut marked = false;
+        let mut identified = false;
         let result = (|| -> Result<()> {
             for (from, to) in &dirs {
                 publish_dir(from, to, false)?;
@@ -171,11 +173,19 @@ impl Stage {
                 fs::hard_link(src.join(MARKER), dest.join(MARKER))?;
                 marked = true;
             }
+            if entry(&dest.join(DB_IDENTITY))?.is_none() && entry(&src.join(DB_IDENTITY))?.is_some()
+            {
+                fs::hard_link(src.join(DB_IDENTITY), dest.join(DB_IDENTITY))?;
+                identified = true;
+            }
             // Make the closed database visible last, without replacing a winner.
             fs::hard_link(src.join(DB), dest.join(DB))?;
             Ok(())
         })();
         if result.is_err() {
+            if identified {
+                let _ = fs::remove_file(dest.join(DB_IDENTITY));
+            }
             if marked {
                 fs::remove_file(dest.join(MARKER))?;
             }
@@ -215,13 +225,14 @@ async fn generate(stage: Stage) -> Result<(i64, i64, i64)> {
     let result = archive::seed(&mut db, backup, now).await;
     db.close().await?;
     let counts = result?;
-    let published = stage.backup.clone();
+    ta_db::record_staged_sqlite(
+        &backup.join(DB),
+        &stage.backup.join(DB),
+        ta_db::HEAD,
+        backup,
+    )
+    .context("recording demo database identity")?;
     stage.publish()?;
-    let url = ta_db::sqlite_url(&published.join(DB))?;
-    let recorded = ta_db::Database::connect(&url).await?;
-    let mark = recorded.record_backup_database(&published).await;
-    recorded.close().await;
-    mark.context("recording demo database identity")?;
     Ok(counts)
 }
 
@@ -392,6 +403,24 @@ mod tests {
         assert!(stage.publish().is_err());
         assert_eq!(fs::read(clip)?, b"unrelated");
         assert!(!backup.join(DB).exists());
+        assert!(!backup.join(MARKER).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publication_rolls_back_staged_identity_before_db() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let backup = temp.path().join("backups");
+        fs::create_dir_all(backup.join("media/_demo"))?;
+        let stage = prepare(Args {
+            data_dir: temp.path().to_owned(),
+            force: false,
+        })?;
+        fs::create_dir_all(stage.dir.path().join("media/7"))?;
+        fs::write(stage.dir.path().join(DB_IDENTITY), "{}")?;
+        // No staged database, so publish must fail and roll back the identity marker.
+        assert!(stage.publish().is_err());
+        assert!(!backup.join(DB_IDENTITY).exists());
         assert!(!backup.join(MARKER).exists());
         Ok(())
     }

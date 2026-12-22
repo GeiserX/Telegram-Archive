@@ -15,6 +15,7 @@ mod viewer;
 pub use connect::{
     MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
 };
+pub use identity::record_staged_sqlite;
 pub use migrate::{
     HEAD, Migrated, OPTIONAL_INDEXES, POSTGRES_CHANGE_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
