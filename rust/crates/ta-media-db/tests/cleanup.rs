@@ -56,7 +56,11 @@ impl Fixture {
 
 fn skip_policy() -> CleanupPolicy {
     CleanupPolicy {
-        skip_media_chat_ids: [7].into(),
+        skip_media_chat_ids: ta_config::Config::from_map([("SKIP_MEDIA_CHAT_IDS", "7")])
+            .unwrap()
+            .account(1)
+            .unwrap()
+            .exact_media_skips(&[7]),
         skip_media_delete_existing: true,
         ..Default::default()
     }
