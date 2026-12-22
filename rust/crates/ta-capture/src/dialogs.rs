@@ -1408,7 +1408,60 @@ mod tests {
             .await;
         assert_eq!(catalog.primary, Ids::from([-1, -2]));
         assert_eq!(*source.retries.borrow(), [Ids::from([2])]);
-        assert_eq!(Proof::load(&store).await.ids, Ids::from([2]));
+        assert!(Proof::load(&store).await.ids.is_empty());
+    }
+
+    fn channel_page(id: i64, more: bool) -> ScanPage {
+        let mut raw = vec![0; 8];
+        raw.extend(id.to_bytes());
+        raw.extend("Room".to_string().to_bytes());
+        raw.extend(e::ChatPhoto::Empty.to_bytes());
+        raw.extend(1_i32.to_bytes());
+        let mut result = page(&[id], more);
+        let e::messages::Dialogs::Dialogs(rows) = &mut result.raw else { unreachable!() };
+        let e::Dialog::Dialog(row) = &mut rows.dialogs[0] else { unreachable!() };
+        row.peer = PeerId::channel(id).unwrap().into();
+        rows.chats = vec![t::Channel::from_bytes(&raw).unwrap().into()];
+        result
+    }
+
+    async fn rediscover_before_archive(limited: bool) {
+        let store = store().await;
+        let cfg = Config::from_map([("CHAT_IDS", "7")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        let source = Script::default();
+        source.pages.borrow_mut().extend([Ok(channel_page(7, limited)), Ok(channel_page(7, false))]);
+        // The first sweep stopped before it could write a chats row.
+        for sweep in 1..=2 {
+            let mut catalog = Catalog::default();
+            catalog.fallback(&source, &store, &scope.chat_ids, &Ids::new(), 1).await;
+            let chats: Vec<_> = catalog.list(false, &scope).iter().map(|chat| chat.id).collect();
+            assert_eq!(chats, [-1_000_000_000_007], "sweep {sweep} lost the unarchived channel");
+        }
+        assert!(source.pages.borrow().is_empty());
+        assert!(Proof::load(&store).await.ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn complete_walk_rediscovers_an_unarchived_channel() {
+        rediscover_before_archive(false).await;
+    }
+
+    #[tokio::test]
+    async fn limited_walk_rediscovers_an_unarchived_channel() {
+        rediscover_before_archive(true).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_walk_forgets_an_old_miss_after_admitting_the_channel() {
+        let store = store().await;
+        Proof { limit: 10, ids: Ids::from([7]) }.save(&store).await;
+        let source = Script::default();
+        source.pages.borrow_mut().extend([Ok(channel_page(7, true)), Err(ta_telegram::Error::Disconnected)]);
+        let mut catalog = Catalog::default();
+        catalog.fallback(&source, &store, &Ids::from([7, 8]), &Ids::new(), 10).await;
+        assert!(catalog.primary.contains(&-1_000_000_000_007));
+        assert!(Proof::load(&store).await.ids.is_empty(), "the old proof kept a recovered channel");
     }
 
     #[tokio::test]
