@@ -4,7 +4,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// The parts of the program whose lines are printed. No library is one.
 /// `telegram_archive.*` is a target that already has its name of 9.x.
-const PRINTED: [&str; 3] = ["ta_notify", "ta_thumbnails", "telegram_archive"];
+const PRINTED: [&str; 4] = ["ta_db", "ta_notify", "ta_thumbnails", "telegram_archive"];
 
 struct Lines {
     /// The viewer's times carry milliseconds, as in 9.x.

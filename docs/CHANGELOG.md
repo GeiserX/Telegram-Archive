@@ -10,7 +10,7 @@ See [Upgrading](operations/upgrading.md) for the steps for each release.
 
 [Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)
 
-Archive-TG runs the backup and viewer as one native program. Use `drumsergio/archive-tg` and `drumsergio/archive-tg-viewer`. The old image names receive the same digests through 10.x and retire in v11. SQLite and PostgreSQL stay at archive revision 044.
+Archive-TG runs the backup and viewer as one native program. The images keep their names, `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer`. SQLite and PostgreSQL stay at archive revision 044.
 
 **Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`. An install on `:latest` moves to 10.0 on its next update.
 
