@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use ta_db::Database;
 use ta_scope::Principal;
 
-use crate::{Admin, Params, Result, bad, integer, now, object, timestamp};
+use crate::{Admin, Params, Result, bad, now, object, timestamp};
 
 #[derive(sqlx::FromRow)]
 struct Chat {
