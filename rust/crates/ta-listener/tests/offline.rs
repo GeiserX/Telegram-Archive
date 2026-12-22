@@ -3203,3 +3203,38 @@ async fn saved_lines_follow_commits_even_if_a_snapshot_fails() {
         ]
     );
 }
+
+
+#[tokio::test]
+async fn listener_stores_the_sender_name_the_receiving_account_saw() {
+    let cfg = config(&[
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "test-one"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+        ("TG_ACCOUNT_2_API_ID", "2"),
+        ("TG_ACCOUNT_2_API_HASH", "test-two"),
+        ("TG_ACCOUNT_2_PHONE_NUMBER", "+10000000002"),
+    ]);
+    let mut results = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let (first, pool) = setup(&cfg).await;
+        let second = Listener::open(Database::Sqlite(pool.clone()), cfg.for_account(2).unwrap(), 101)
+            .await.unwrap();
+        let mut listeners = [first, second];
+        sqlx::query("INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+            VALUES($1,123456789,'test','private','Testa',0)")
+            .bind(listeners[0].account_id()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(123456789,'Testa',0)")
+            .execute(&pool).await.unwrap();
+        for i in order {
+            let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
+            listeners[i].apply(&mut Offline, &update).await.unwrap();
+        }
+        for listener in &listeners {
+            let name: Option<String> = sqlx::query_scalar("SELECT sender_name FROM messages WHERE account_id=$1 AND id=1")
+                .bind(listener.account_id()).fetch_one(&pool).await.unwrap();
+            results.push(name);
+        }
+    }
+    assert_eq!(results, [Some("Testa".into()), None, Some("Testa".into()), None]);
+}
