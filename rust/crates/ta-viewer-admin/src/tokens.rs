@@ -80,6 +80,11 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
     let label = label(&data["label"]);
     let no_download = grants::flag(&data["no_download"]);
     let expires_at = expiry(&data["expires_at"])?;
+    // A link that has already expired could never sign in. 9.15.1 created it
+    // anyway and showed its secret once (#966).
+    if expires_at.is_some_and(|at| at <= now()) {
+        return Err(bad("expires_at must be in the future"));
+    }
     let refs = required_refs(
         &data["allowed_chat_refs"],
         "allowed_chat_refs is required (list of chat refs)",

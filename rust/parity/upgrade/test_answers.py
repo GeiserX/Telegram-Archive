@@ -716,6 +716,27 @@ def test_v10_folder_account_is_expected_only_for_a_listed_account(tmp_path, key,
     assert kinds(findings) <= {"viewer-differs"}
 
 
+@pytest.mark.parametrize(
+    ("account", "differs"),
+    [
+        (1, False),  # #996: v10 names the hit's account, one /api/accounts lists
+        (2, True),  # an account the answer set does not list
+        (True, True),  # a boolean is not an account id
+        ("1", True),  # an account id is a number
+    ],
+)
+def test_v10_search_hit_account_is_expected_only_for_a_listed_account(account, differs):
+    url = "/api/search/messages?" + urlencode({"q": "error", "limit": 100})
+    chat = {"ref": REF_C, "title": "Team chat", "type": "group", "avatar_url": None}
+    hit = {"id": 1001, "date": "2026-01-02T03:04:05Z", "text": "build error on step 3", "chat": chat}
+    python = ok({"query": "error", "results": [hit], "has_more": False})
+    native = ok({"query": "error", "results": [copy.deepcopy(hit)], "has_more": False})
+    native["body"]["results"][0]["chat"]["account_id"] = account
+    expected = answers.expect_v10_added(url, python, native, {1})
+    assert (answers.first_diff(expected["body"], native["body"]) is not None) == differs
+    assert "account_id" not in python["body"]["results"][0]["chat"]
+
+
 def test_v10_folder_account_differing_between_copies_is_reported(tmp_path):
     def plant(side, viewer, target, found):
         found["/api/accounts"] = ok({"accounts": [{"id": 1, "label": "account 1"}]})

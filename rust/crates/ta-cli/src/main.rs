@@ -8,39 +8,67 @@ use ta_config::v10::{Loaded, Role, commands};
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args == ["--version"] {
-        return ExitCode::from(ta_say::status(ta_say::out!(
-            "Archive-TG {}",
-            ta_export::APP_VERSION
-        )));
-    }
     let mut file = None;
     let mut role = Role::Backup;
-    while let Some(first) = args.first().and_then(|s| s.to_str()) {
-        if first == "viewer" && role == Role::Backup {
-            role = Role::Viewer;
-            args.remove(0);
-        } else if first == "--env-file" || first.starts_with("--env-file=") {
-            let option = args.remove(0);
-            let path = if option == "--env-file" {
-                (!args.is_empty()).then(|| args.remove(0))
-            } else {
-                option
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("--env-file="))
-                    .map(OsString::from)
-            };
-            let Some(path) = path.filter(|p| !p.is_empty() && file.is_none()) else {
-                ta_say::err!("Use --env-file PATH once before the command.");
-                return ExitCode::from(2);
-            };
-            file = Some(PathBuf::from(path));
-        } else {
+    let mut index = 0;
+    let mut config = None;
+    // Keep data directory options for the command parser. Use that parser
+    // to distinguish a root switch or subcommand from a path of the same name.
+    while let Some(arg) = args.get(index) {
+        let word = arg.to_str().unwrap_or_default();
+        if !matches!(word, "config" | "viewer" | "--version" | "--env-file")
+            && !word.starts_with("--env-file=")
+        {
+            index += 1;
+            continue;
+        }
+        let Ok(prefix) = ta_command::parse(&args[..index]) else {
+            index += 1;
+            continue;
+        };
+        if prefix.command.is_some() {
             break;
         }
+        if (role == Role::Viewer || word == "viewer") && prefix.data_dir.is_some() {
+            ta_say::err!("viewer does not accept --data-dir.");
+            return ExitCode::from(2);
+        }
+        match word {
+            "config" => {
+                config = Some((index, prefix.data_dir));
+                break;
+            }
+            "--version" if role == Role::Backup => {
+                return ExitCode::from(ta_say::status(ta_say::out!(
+                    "Archive-TG {}",
+                    ta_export::APP_VERSION
+                )));
+            }
+            "viewer" if role == Role::Backup => {
+                role = Role::Viewer;
+                args.remove(index);
+            }
+            "--version" | "viewer" => break,
+            _ => {
+                let option = args.remove(index);
+                let path = if option == "--env-file" {
+                    (index < args.len()).then(|| args.remove(index))
+                } else {
+                    option
+                        .to_str()
+                        .and_then(|s| s.strip_prefix("--env-file="))
+                        .map(OsString::from)
+                };
+                let Some(path) = path.filter(|p| !p.is_empty() && file.is_none()) else {
+                    ta_say::err!("Use --env-file PATH once before the command.");
+                    return ExitCode::from(2);
+                };
+                file = Some(PathBuf::from(path));
+            }
+        }
     }
-    if args.first().is_some_and(|v| v == "config") && args.len() > 1 {
-        let Ok(options) = args[1..]
+    if let Some((index, data_dir)) = config {
+        let Ok(options) = args[index + 1..]
             .iter()
             .cloned()
             .map(OsString::into_string)
@@ -52,7 +80,7 @@ fn main() -> ExitCode {
         let mut loaded = if options.first().is_some_and(|v| v == "docs") {
             Loaded::read(role, Default::default(), None, true)
         } else {
-            Loaded::from_process(role, file.as_deref())
+            Loaded::from_arguments(role, file.as_deref(), folders(data_dir), false)
         };
         if role == Role::Backup
             && options.first().is_some_and(|v| v == "check")
@@ -104,6 +132,10 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
     if role == Role::Viewer && !args.is_empty() {
+        if ta_command::parse(&args).is_ok_and(|p| p.data_dir.is_some()) {
+            ta_say::err!("viewer does not accept --data-dir.");
+            return ExitCode::from(2);
+        }
         if args == ["--help"] || args == ["-h"] {
             return ExitCode::from(ta_say::status(ta_say::out!(
                 "Usage: archive-tg viewer [config <check|show|migrate|docs>]"
@@ -150,17 +182,22 @@ fn main() -> ExitCode {
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
+        let command = parsed.as_ref().and_then(|cli| cli.command.as_ref());
         let loaded = Loaded::from_arguments(
             role,
             file.as_deref(),
-            folders(parsed.and_then(|parsed| parsed.data_dir)),
+            folders(parsed.as_ref().and_then(|parsed| parsed.data_dir.clone())),
             migrate,
         );
         for warning in &loaded.report.warnings {
             ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {
-            ta_say::err!("error: {error}");
+            let message = command.map_or_else(
+                || format!("error: {error}"),
+                |cmd| cmd.settings_failure(error),
+            );
+            ta_say::err!("{message}");
         }
         let Ok(loaded) = loaded.install() else {
             return ExitCode::FAILURE;

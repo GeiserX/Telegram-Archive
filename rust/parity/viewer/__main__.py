@@ -18,7 +18,7 @@ from pathlib import Path
 from . import postgres
 from .provider import provider
 from .scenarios import ASSETS, CALLBACK, DOCS, EPOCH, full_scenarios, scenarios
-from .v10_shapes import expected_response
+from .v10_shapes import expect_v10_added, expected_response, listed_accounts
 from .wire import Peer, compare
 
 PYTHON = [sys.executable, "-m", "rust.parity.viewer.reference"]
@@ -197,12 +197,17 @@ def exercise(root, scenario, suite, candidate, password, key, seen, passed, verb
 def check(peers, steps, passed, transform=None):
     """Run every case and report every difference, not just the first."""
     differences = []
+    accounts = set()
     for case in steps:
         try:
             left = peers[0].step(case)
             right = peers[1].step(case)
+            if case.operation == ("GET", "/api/accounts"):
+                accounts = listed_accounts(left)
             if transform is not None:
                 left = transform(case.method, case.url, left)
+                if case.method == "GET":
+                    left = expect_v10_added(case.url, left, right, accounts)
             compare(left, right)
         except Exception as error:
             differences.append(f"{case.method} {case.url} ({case.status}) {error}")

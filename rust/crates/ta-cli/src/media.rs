@@ -44,6 +44,7 @@ pub async fn check(
     chat_id: Option<i64>,
 ) -> HandlerResult<MediaReport> {
     let report = with_db(ctx.env, async |db| {
+        crate::storage::require_chat(db, chat_id, crate::storage::ChatScope::Media).await?;
         ta_media_db::check_media(db, &ctx.config.media_path, CheckOptions { repair, chat_id })
             .await
             .map_err(|_| Failure::failed("Media inspection failed."))
@@ -547,6 +548,11 @@ async fn each_account(
     let err = &mut *ctx.err;
     with_db(ctx.env, async |db| {
         crate::runtime::check_schema(db).await?;
+        let scope = match op {
+            Operation::Round { .. } => crate::storage::ChatScope::Archive,
+            Operation::Details { .. } => crate::storage::ChatScope::Metadata,
+        };
+        crate::storage::require_chat(db, chat, scope).await?;
         turns(&indexes, err, async |i, err| {
             let Ok(client) = crate::runtime::resume(config, i).await else {
                 return Ok(Turn::Unresumed);

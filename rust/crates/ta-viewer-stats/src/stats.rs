@@ -106,16 +106,14 @@ pub(crate) async fn visible_bytes(state: &Shared, pairs: Vec<Pair>) -> Result<i6
     Ok(value)
 }
 
-fn scoped_counts(raw: &Value, pairs: &[Pair]) -> (usize, i64) {
-    let mut count = 0;
-    let mut total: i64 = 0;
-    for (account, chat) in pairs {
-        if let Some(n) = raw.get(format!("{account}:{chat}")).and_then(Value::as_i64) {
-            count += 1;
-            total = total.saturating_add(n);
-        }
-    }
-    (count, total)
+/// The sum of the per-chat counts in `raw` over the visible pairs. A pair
+/// with no entry (a chat with no messages, or a blob keyed by bare chat id)
+/// adds nothing.
+fn scoped_total(raw: &Value, pairs: &[Pair]) -> i64 {
+    pairs
+        .iter()
+        .filter_map(|(account, chat)| raw.get(format!("{account}:{chat}"))?.as_i64())
+        .fold(0, i64::saturating_add)
 }
 
 pub(crate) async fn read(
@@ -155,11 +153,13 @@ pub(crate) async fn read(
     }
     if !principal.scope.unrestricted() {
         let pairs = visible_pairs(&state.db, &principal.scope).await?;
-        let (chats, messages) = scoped_counts(&cache[MESSAGES], &pairs);
-        out["chats"] = json!(chats);
-        out["messages"] = json!(messages);
+        // Every visible chat counts, empty ones included, as in the chat list
+        // and the unrestricted total (SELECT COUNT(*) FROM chats). 9.15.1
+        // counted only the chats with a message (#1003).
+        out["chats"] = json!(pairs.len());
+        out["messages"] = json!(scoped_total(&cache[MESSAGES], &pairs));
         if cache[FILES].is_object() && cache[BYTES].is_object() {
-            out["media_files"] = json!(scoped_counts(&cache[FILES], &pairs).1);
+            out["media_files"] = json!(scoped_total(&cache[FILES], &pairs));
             let size = mb(visible_bytes(&state, pairs).await?);
             // Only a numeric archive total caps the scoped size. A missing or
             // malformed total leaves the scoped size as measured.
