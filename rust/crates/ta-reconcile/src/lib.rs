@@ -37,9 +37,10 @@ pub async fn sweep(
     db: Database,
     client: &Account,
     scope: AccountScopedConfig<'_>,
+    held: &mut ta_capture::Held,
 ) -> std::result::Result<Report, CaptureError> {
     let cfg = scope.base;
-    let report = ta_capture::sweep(db.clone(), client, scope).await?;
+    let report = ta_capture::sweep(db.clone(), client, scope, held).await?;
     if report.dialogs == 0
         || (!cfg.sync_deletions_edits && cfg.listener.reaction_resweep_days <= 0.)
     {
@@ -198,7 +199,7 @@ async fn run(
         // next chat.
         if let Err(e) = checked {
             changes.failed_batches += 1;
-            ta_say::say!(Error, "telegram_backup", "Error checking chat {chat}: {e}.");
+            ta_say::say!(Error, "telegram_backup", "Error checking a chat: {e}.");
         }
         // One read tells a lost database, which ends the run, from an error in
         // one chat.
@@ -212,7 +213,7 @@ async fn run(
     let mut remaining = cfg.sync_deletions_edits_older_budget();
     rotation.sort_by_key(|entry| entry.0);
     if let Some(before) = cutoff(days) {
-        for ((.., chat), peer, cursor) in rotation {
+        for (_, peer, cursor) in rotation {
             if remaining <= 0 || changes.rotation_flood {
                 break;
             }
@@ -227,7 +228,7 @@ async fn run(
                 ta_say::say!(
                     Error,
                     "telegram_backup",
-                    "Error checking older messages of chat {chat}: {e}."
+                    "Error checking older messages of a chat: {e}."
                 );
                 store.meta("backup_in_progress").await?;
             }

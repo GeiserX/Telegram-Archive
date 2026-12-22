@@ -161,7 +161,7 @@ async fn a_damaged_row_does_not_undo_its_batch_on_postgres() {
     let (_cluster, db) = cluster().await;
     let refuse = "UPDATE accounts SET telegram_user_id=10 WHERE id=1;
         INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
-          VALUES (1,2,42,CURRENT_TIMESTAMP,'second',0,0);
+          VALUES (1,1,42,CURRENT_TIMESTAMP,'before',0,0),(1,2,42,CURRENT_TIMESTAMP,'second',0,0);
         CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
         AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
         CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW

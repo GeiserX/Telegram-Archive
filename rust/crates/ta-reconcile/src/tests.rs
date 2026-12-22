@@ -952,8 +952,15 @@ async fn damaged_rows_cost_only_themselves(db: &Database, refuse: &'static str) 
     }
     let store = Store::new(db, 1, 10).await.unwrap();
     let s = Synthetic::default();
-    let mut page: Vec<e::Message> = (3..=7).map(|id| message(id, "after").into()).collect();
-    page.push(empty(2));
+    // Telegram answers every requested id in order. Only then is an empty
+    // entry a deletion. Message 1 has no edit.
+    let mut page: Vec<e::Message> = (3..=7)
+        .rev()
+        .map(|id| message(id, "after").into())
+        .collect();
+    let mut unedited = message(1, "before");
+    unedited.edit_date = None;
+    page.extend([empty(2), unedited.into()]);
     s.reply(page);
     s.access.borrow_mut().push_back(Ok(true));
     let r = run(&store, &s, &config(), vec![42], false).await.unwrap();
@@ -1337,7 +1344,7 @@ async fn first_chat_unreadable(sql: &'static str) -> (Database, SqlitePool) {
     let (db, pool) = fixture().await;
     sqlx::raw_sql(
         "DELETE FROM reactions; DELETE FROM messages; DELETE FROM sync_status; DELETE FROM chats;
-         INSERT INTO chats(account_id,id,type,last_synced_message_id) VALUES(1,42,'private',0),(1,43,'private',0);
+         INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,42,'a','private',0),(1,43,'b','private',0);
          INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
             SELECT 1,c.id,m.id,m.date,0,0 FROM chats c,
             (SELECT 7 AS id,datetime('now') AS date UNION SELECT 3,'2020-01-01 00:00:00') m;
@@ -1406,7 +1413,7 @@ async fn an_unreadable_chat_does_not_stop_the_reaction_check_and_is_not_done() {
     let (db, pool) = first_chat_unreadable(RECENT).await;
     // A third chat waits after a flood, so the progress of the cycle is kept.
     sqlx::raw_sql(
-        "INSERT INTO chats(account_id,id,type,last_synced_message_id) VALUES(1,44,'private',0);
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,44,'c','private',0);
          INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
             VALUES(1,44,7,datetime('now'),0,0)",
     )

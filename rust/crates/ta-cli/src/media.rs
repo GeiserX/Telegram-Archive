@@ -273,6 +273,23 @@ async fn remove_voice_twins(db: &Database, user: i64) {
     }
 }
 
+/// The two clean-ups before the chats. As in 9.x, the login gets its account
+/// row first: an archive from before 8.0 does not name the owner of account 1.
+async fn clean_first(
+    db: &Database,
+    cfg: &ta_config::Config,
+    input: &ta_config::AccountConfig,
+    user: i64,
+) {
+    // The backup itself reports a database that cannot be used.
+    let _ = ta_import_store::ensure_account(db, user, input.index, &input.label).await;
+    let media = &cfg.media;
+    if media.youtube_videos_delete_existing && !media.download_youtube_videos {
+        cleanup_youtube(db, cfg, user).await;
+    }
+    remove_voice_twins(db, user).await;
+}
+
 // Both one-shot and scheduled backups enter here with the same borrowed
 // account as capture. Never use a configuration index as an archive ID.
 // After a success the caller still drains the transcriptions and then ends
@@ -281,15 +298,12 @@ pub async fn sweep(
     db: Database,
     client: &Account,
     scope: AccountScopedConfig<'_>,
+    held: &mut ta_capture::Held,
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
     let cfg = scope.base;
-    let media = &cfg.media;
-    if media.youtube_videos_delete_existing && !media.download_youtube_videos {
-        cleanup_youtube(&db, cfg, client.me().id()).await;
-    }
-    remove_voice_twins(&db, client.me().id()).await;
     let input = scope.account;
-    let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
+    clean_first(&db, cfg, input, client.me().id()).await;
+    let mut report = ta_reconcile::sweep(db.clone(), client, scope, held).await?;
     match follow_up(&db, client, cfg, input, &mut report).await {
         Ok(()) => Ok(report),
         Err(e) => {

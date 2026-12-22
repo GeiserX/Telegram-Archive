@@ -5,5 +5,13 @@
 - A failed side step no longer ends the backup. As in 9.x, the log names the error and the next step runs. This covers forum topics, pinned messages, chat folders, a supergroup newly followed through `FOLLOW_CHAT_MIGRATIONS`, the clean-ups of `YOUTUBE_VIDEOS_DELETE_EXISTING` and `SKIP_MEDIA_DELETE_EXISTING`, and the reload of the tracked chats.
 - The backup removes the second row of a voice note that an old release stored twice, once as audio, as in 9.x. The file and its voice row stay.
 - An import skips a chat entry that has no id, with one warning, and imports the other chats, as in 9.x. An export of one chat without an id still asks for `--chat-id`.
-- The check for deleted and edited messages leaves out a message whose stored data is damaged and names it in the log. Before, that one message undid the changes of the 100 messages around it on every run.
+- The check for deleted and edited messages leaves out a message whose stored data is damaged and counts it in the log. Before, that one message undid the changes of the 100 messages around it on every run.
 - A user row that cannot record a deleted account no longer stops the backup of that chat. As in 9.x, the log has one warning, and the messages are saved.
+- The count of the archive at the end of a backup no longer holds up the other writers. Before, the listener and the viewer waited until the whole archive was counted.
+- As in 9.x, these log lines never name the chat, because the ID of a private chat is a person.
+- The scheduler reconnects and repeats a backup once when the connection to Telegram stopped in the middle of it. Both tries count as one run, so an unreadable message keeps its second chance until the next backup.
+- A rejected session or a stopped connection in the topics, the pinned messages, a chat description or a long formatted message ends the backup with the sign-in message, also in the last chat.
+- An SQLite archive that another program keeps locked costs the backup only the chat that waited for it, as in 9.x. The log says that the archive is locked, not that the connection is lost.
+- A long FloodWait for the list of folders or for a supergroup followed earlier costs only that step, as in 9.x. Before, it ended the backup before the first chat.
+- The first backup of an archive from before 8.0 no longer skips the clean-up of YouTube videos and of voice notes stored twice.
+- After a lost database connection, the second try of a chat also makes the map previews and the pinned messages that were still missing.

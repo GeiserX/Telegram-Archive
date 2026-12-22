@@ -37,6 +37,10 @@ struct Transport {
     chats: Vec<i64>,
     /// This database closes before the second message of the first chat.
     lost: Option<Database>,
+    /// Another program holds the write lock of this file from the second
+    /// message of the first chat until the next chat starts.
+    locks: Option<sqlx::SqlitePool>,
+    held: std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Sqlite>>>,
     /// Telegram asks for a long wait each time it is asked for this chat.
     refused: Option<i64>,
     observations: Vec<NaiveDateTime>,
@@ -74,6 +78,8 @@ impl Transport {
             messages,
             chats: vec![44],
             lost: None,
+            locks: None,
+            held: Default::default(),
             refused: None,
             observations: vec![],
             received: time(),
@@ -149,6 +155,11 @@ impl Client for Transport {
         {
             db.close().await;
         }
+        if self.offset == 1
+            && let Some(pool) = self.locks.take()
+        {
+            *self.held.lock().unwrap() = Some(pool.begin_with("BEGIN IMMEDIATE").await.unwrap());
+        }
         let m = self.messages.get(self.offset).cloned();
         self.received = self
             .observations
@@ -180,7 +191,11 @@ impl Client for Transport {
             vec![1, 2, 3]
         })
     }
-    fn shared_dialog(&self, _: i64) -> Option<ta_backup::SharedDialog<'_>> {
+    fn shared_dialog(&self, chat: i64) -> Option<ta_backup::SharedDialog<'_>> {
+        // The first call for a chat, before the backup writes its row.
+        if self.chats.first() != Some(&chat) {
+            self.held.lock().unwrap().take();
+        }
         self.forum.then_some(ta_backup::SharedDialog {
             kind: ta_backup::SharedKind::Group,
             title: "Forum",
@@ -917,6 +932,7 @@ async fn postgres_capture() {
     one_chat_fails(&db, &a).await;
     a_long_wait_costs_one_chat(&db, &a).await;
     the_flag_outlives_the_messages(&db, &a).await;
+    the_count_leaves_the_account_free(pool, &db, &a).await;
     a_version_that_fails_costs_only_itself(&db, &a).await;
     a_cut_connection_costs_no_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
@@ -3950,6 +3966,118 @@ async fn statistics_are_dated_when_counted() {
     );
 }
 
+/// The count of a large archive takes long. Stop it in the middle: another
+/// program still writes at once, and the count keeps the state it began with.
+#[tokio::test]
+async fn the_count_does_not_hold_up_another_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.sqlite", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // The count gets a pool with one connection, which can be stopped. The
+    // other program gives up at once when it finds the archive locked.
+    let options = pool.connect_options().as_ref().clone();
+    let one = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+    let counting = one.clone().connect_with(options.clone()).await.unwrap();
+    let options = options.busy_timeout(std::time::Duration::ZERO);
+    let other = one.connect_with(options).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&other)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+
+    let held = Database::Sqlite(counting.clone());
+    let a = Archive::open(held, dir.path().join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let mut running = a.begin(time()).await.unwrap();
+    let two = 2.try_into().unwrap();
+    a.run(&mut running, &mut three_chats(), time(), two)
+        .await
+        .unwrap();
+    // Only a statement that walks rows reaches 40 steps. The first one is the
+    // count of the messages: BEGIN and the count of three chats are shorter.
+    let (reached, stopped) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let mut reached = Some(reached);
+    let mut conn = counting.acquire().await.unwrap();
+    conn.lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(40, move || {
+            if let Some(reached) = reached.take() {
+                let _ = reached.send(());
+                let _ = wait.recv();
+            }
+            true
+        });
+    drop(conn);
+    let mut count = Box::pin(running.statistics(time));
+    tokio::select! {
+        r = &mut count => panic!("the count was not stopped: {r:?}"),
+        r = stopped => r.unwrap(),
+    }
+    let write = sqlx::query("DELETE FROM messages WHERE chat_id=46 AND id=5")
+        .execute(&other)
+        .await;
+    drop(go);
+    count.await.unwrap();
+    write.expect("the count held up another writer");
+    assert_eq!(counted(&db).await, 15);
+    running.statistics(time).await.unwrap();
+    assert_eq!(counted(&db).await, 14);
+    running.end().await;
+}
+
+/// The same on PostgreSQL, where a writer first locks the row of its account.
+#[cfg(unix)]
+async fn the_count_leaves_the_account_free(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
+    empty(db).await;
+    let mut running = a.begin(time()).await.unwrap();
+    let two = 2.try_into().unwrap();
+    a.run(&mut running, &mut three_chats(), time(), two)
+        .await
+        .unwrap();
+    // Stops the count at its last statement.
+    let mut block = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE media IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *block)
+        .await
+        .unwrap();
+    let mut count = Box::pin(running.statistics(time));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tokio::select! {
+            r = &mut count => panic!("the count was not stopped: {r:?}"),
+            waiting = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE NOT granted AND relation='media'::regclass)",
+            ).fetch_one(&mut *block) => {
+                if waiting.unwrap() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the count never reached media");
+            }
+        }
+    }
+    let write = sqlx::raw_sql(
+        "SELECT id FROM accounts WHERE id=1 FOR UPDATE NOWAIT;
+         UPDATE chats SET title=title WHERE id=44",
+    )
+    .execute(pool)
+    .await;
+    block.rollback().await.unwrap();
+    count.await.unwrap();
+    write.expect("the count held up another writer");
+    assert_eq!(counted(db).await, 15);
+    running.end().await;
+    empty(db).await;
+}
+
 /// Run statements that have no result, on either backend.
 async fn sql(db: &Database, text: String) {
     let text = sqlx::AssertSqlSafe(text);
@@ -4374,6 +4502,46 @@ async fn a_cut_connection_costs_no_chat(pool: &sqlx::PgPool, db: &Database, a: &
         .await;
     }
     empty(db).await;
+}
+
+/// A locked SQLite file is not a lost connection. As in 9.x it costs the chat,
+/// with no second wait for the same lock in this backup.
+#[tokio::test]
+async fn a_locked_file_costs_the_chat_and_no_second_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.sqlite", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let options = pool.connect_options().as_ref().clone();
+    let short = options.busy_timeout(std::time::Duration::from_millis(500));
+    let short = sqlx::SqlitePool::connect_with(short).await.unwrap();
+    let a = Archive::open(
+        Database::Sqlite(short.clone()),
+        dir.path().join("media"),
+        33,
+        1,
+        "Synthetic",
+    )
+    .await
+    .unwrap();
+    let two = 2.try_into().unwrap();
+    let mut client = three_chats();
+    client.locks = Some(pool.clone());
+    a.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(client.starts, [0, 0, 0]);
+    let full = |chat| (chat, 5, 5, 5, 5);
+    let (chats, stats, flag) = saved(&db).await;
+    assert_eq!(chats[1..], [full(45), full(46)]);
+    assert_eq!((chats[0].1, stats, flag), (0, 10, "0".into()));
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let busy = short.begin_with("BEGIN IMMEDIATE").await.err().unwrap();
+    assert!(matches!(Error::from(busy), Error::Locked));
+    held.rollback().await.unwrap();
+    a.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(saved(&db).await.0, [44, 45, 46].map(full));
 }
 
 #[tokio::test]

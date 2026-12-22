@@ -331,6 +331,126 @@ async fn replay_reports_zero_new_messages() {
     assert_eq!(report.messages, 0, "replayed rows counted as new");
 }
 
+// The connection is lost while the map previews of a stored batch are made: in
+// the middle of the chat, then after its last batch. The second try makes them.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_second_try_makes_the_map_previews_that_still_wait_on_postgres() {
+    let root = tempfile::tempdir().unwrap();
+    let (_cluster, db) = people::postgres().await;
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "CREATE SEQUENCE cuts;
+        CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+            IF nextval(''cuts'')=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+            RETURN NEW; END';
+        CREATE TRIGGER cut BEFORE UPDATE ON media FOR EACH ROW
+            WHEN (NEW.message_id=1) EXECUTE FUNCTION cut()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let cfg = Config::from_map([("BACKUP_PATH", root.path().to_str().unwrap())]).unwrap();
+    for (index, last) in [(1, Some(3)), (2, None)] {
+        let owner = OWNER + i64::from(index);
+        let a = Archive::open(db.clone(), cfg.media_path.clone(), owner, index, "A")
+            .await
+            .unwrap();
+        let mut rows = vec![
+            location(1, f64::from(index), 11, false),
+            location(2, f64::from(index) + 0.5, 11, false),
+        ];
+        rows.extend(last.map(message));
+        let read = rows.len() as i64;
+        let mut c = client(scripted(rows), &db, a.account_id(), &cfg);
+        let report = c.run(&a).await.unwrap();
+        assert_eq!(c.source.starts.lock().unwrap().len(), 2, "{last:?}");
+        assert_eq!((report.dialogs, report.completed), (1, vec![CHAT]));
+        assert_eq!(
+            cursor(&db, a.account_id()).await,
+            i64::from(last.unwrap_or(2))
+        );
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM messages WHERE account_id=$1),
+                (SELECT COUNT(*) FROM media WHERE account_id=$1 AND downloaded=1)",
+        )
+        .bind(a.account_id())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (read, 2), "{last:?}");
+        sqlx::query("ALTER SEQUENCE cuts RESTART")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+// The session ends in an optional step of the only chat. No later request would
+// tell it, so the step itself ends the run, with the sign-in message.
+#[tokio::test]
+async fn a_rejected_session_in_an_optional_step_ends_the_run() {
+    let mut part = raw(6);
+    part.message.clear();
+    part.rich_message = Some(rich("synthetic", true));
+    let cfg = Config::from_map([("DOWNLOAD_CHAT_DESCRIPTION", "true")]).unwrap();
+    for step in ["topics", "lookup", "icons", "pins", "rich", "description"] {
+        for (error, ends) in [
+            ((|| RpcError::Unauthorized) as fn() -> RpcError, true),
+            (|| RpcError::Stopped, true),
+            (|| RpcError::Disconnected, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (db, a, _) = setup(root.path()).await;
+            let source = Fake {
+                rejected: Some((step, error)),
+                ..scripted(vec![message(4), part.clone().into()])
+            };
+            let result = client(source, &db, 1, &cfg).run(&a).await;
+            match result {
+                Ok(report) => assert!(!ends && report.completed == [CHAT], "{step} {report:?}"),
+                Err(CaptureError::Unauthorized) => {
+                    assert!(ends && matches!(error(), RpcError::Unauthorized), "{step}")
+                }
+                Err(CaptureError::Archive(Error::Interrupted)) => {
+                    assert!(ends && matches!(error(), RpcError::Stopped), "{step}")
+                }
+                Err(e) => panic!("{step}: {e}"),
+            }
+        }
+    }
+}
+
+// A scheduled backup repeats the sweep once after a lost sender pool. That is
+// one run too, so the message keeps its place until the next backup.
+#[tokio::test]
+async fn a_repeated_sweep_in_the_same_run_gives_up_no_message() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, a, cfg) = setup(root.path()).await;
+    let rows = || vec![message(1), broken(2), message(3)];
+    let mut held = Held::new();
+    let source = Fake {
+        rejected: Some(("pins", || RpcError::Stopped)),
+        ..scripted(rows())
+    };
+    let first = client(source, &db, 1, &cfg).finish(&a, &mut held).await;
+    assert!(
+        matches!(first, Err(CaptureError::Archive(Error::Interrupted))),
+        "{first:?}"
+    );
+    for (end, given_up) in [(1, json!([])), (3, json!([2]))] {
+        let mut c = client(scripted(rows()), &db, 1, &cfg);
+        c.finish(&a, &mut held).await.unwrap().end().await;
+        assert_eq!(cursor(&db, 1).await, end);
+        assert_eq!(record(&db, 1).await.unwrap()["given_up_ids"], given_up);
+        // The next backup.
+        held.clear();
+    }
+}
+
 // The second try of a chat reads the same messages again. That is one run, so
 // a message that fails twice there keeps its place, and the chat counts once.
 #[cfg(unix)]

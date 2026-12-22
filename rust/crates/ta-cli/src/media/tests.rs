@@ -863,6 +863,48 @@ async fn a_failed_cleanup_costs_only_itself() {
     assert_eq!(left, [(1, 7), (2, 7)]);
 }
 
+/// The first backup of an old archive, whose account 1 has no owner yet, also
+/// runs the two clean-ups. An unknown second login cleans nothing there.
+#[tokio::test]
+async fn the_first_backup_of_an_old_archive_runs_the_clean_ups() {
+    for (index, left) in [(1, 1), (2, 3)] {
+        let (dir, db) = fixture().await;
+        sql(
+            &db,
+            r#"UPDATE accounts SET telegram_user_id=NULL WHERE id=1;
+            UPDATE messages SET raw_data='{"webpage":{"url":"https://youtu.be/synthetic"}}'
+                WHERE account_id=1 AND chat_id=7;
+            UPDATE media SET type='webpage',mime_type='video/mp4' WHERE account_id=1 AND chat_id=7;
+            UPDATE media SET type='voice' WHERE account_id=1 AND chat_id=8;
+            INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded)
+                VALUES(1,8,1,'x','audio','8/other',1);"#,
+        )
+        .await;
+        let mut cfg = Config::from_map([
+            ("YOUTUBE_VIDEOS_DELETE_EXISTING", "true"),
+            ("DOWNLOAD_YOUTUBE_VIDEOS", "false"),
+        ])
+        .unwrap();
+        cfg.media_path = dir.path().to_owned();
+        // An empty media folder can be a disk that is not mounted: nothing goes.
+        fs::create_dir_all(dir.path().join("8")).unwrap();
+        fs::write(dir.path().join("8/other"), b"abc").unwrap();
+        let input = ta_config::AccountConfig {
+            index,
+            ..cfg.for_account(1).unwrap().account.clone()
+        };
+        clean_first(&db, &cfg, &input, 33).await;
+        let rows: Vec<(i64,)> = rows!(
+            &db,
+            fetch_all,
+            "SELECT chat_id FROM media WHERE account_id=1"
+        )
+        .unwrap();
+        assert_eq!(rows.len(), left, "login {index}");
+        assert!(owner(&db, 33).await.unwrap().is_some());
+    }
+}
+
 /// The rows that 9.16.0 leaves from the same start (twins.json), run twice.
 async fn voice_twins_as_9x(db: &Database) {
     let seed = include_str!("twins.sql");

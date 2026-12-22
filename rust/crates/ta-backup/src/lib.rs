@@ -46,6 +46,9 @@ pub enum Error {
     Database,
     #[error("connection to the archive database lost")]
     Disconnected,
+    /// SQLite: another program held the write lock for the whole wait.
+    #[error("the archive database is locked by another program")]
+    Locked,
     #[error("media storage operation failed")]
     Storage,
     #[error("incomplete document")]
@@ -77,7 +80,10 @@ impl Error {
 
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
-        if ta_db::is_unavailable_sqlx_error(&e) {
+        // SQLITE_BUSY and SQLITE_LOCKED. The connection still works.
+        if ta_db::sqlite_code(&e).is_some_and(|code| matches!(code & 0xff, 5 | 6)) {
+            Self::Locked
+        } else if ta_db::is_unavailable_sqlx_error(&e) {
             Self::Disconnected
         } else {
             Self::Database
@@ -575,9 +581,9 @@ impl Archive {
             .filter(|(peer, ..)| seen.insert(peer.id))
             .collect();
         while let Some((peer, archived, first)) = chats.pop_front() {
-            let chat = peer.id;
             // As 9.x (telegram_backup.py:1846), an error costs only its chat,
-            // whose cursor stays at its last stored page. A stop and a
+            // whose cursor stays at its last stored page. As there, no log
+            // line names the chat: its ID can be a person. A stop and a
             // rejected session still end the sweep.
             match self
                 .chat(client, &peer, archived, &mut senders, now, batch_size)
@@ -593,7 +599,7 @@ impl Archive {
                     ta_say::say!(
                         Error,
                         "telegram_backup",
-                        "Error backing up chat {chat}: {e}.{next}"
+                        "Error backing up chat: {e}.{next}"
                     );
                     // A lost database fails every other chat too, each after
                     // the full wait for a connection.
@@ -724,10 +730,11 @@ impl Archive {
             Ok(pins) => self.pins(chat, &pins).await,
             Err(err) => Err(err),
         };
-        // 9.x never fails a chat for its pins, its topics or the folders.
+        // 9.x never fails a chat for its pins, its topics or the folders. A lost
+        // connection gives the chat its second try, for the pins and the maps.
         match pins {
             Ok(()) => {}
-            Err(e) if !e.ends_the_run() => {
+            Err(e) if !e.ends_the_run() && !matches!(e, Error::Disconnected) => {
                 ta_say::say!(
                     Debug,
                     "telegram_backup",

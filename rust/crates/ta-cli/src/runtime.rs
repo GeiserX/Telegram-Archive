@@ -197,7 +197,8 @@ pub async fn backup_account(
     scope: ta_config::AccountScopedConfig<'_>,
 ) -> Result<(), ta_capture::CaptureError> {
     let config = scope.base;
-    let mut report = crate::media::sweep(db.clone(), client, scope).await?;
+    let mut report =
+        crate::media::sweep(db.clone(), client, scope, &mut Default::default()).await?;
     if jobs::after_backup(
         db,
         config,
@@ -321,7 +322,7 @@ impl Sweeps for Live<'_> {
         index: usize,
     ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
         let scope = self.cfg.for_account(index).expect("configured index");
-        crate::media::sweep(self.db.clone(), client, scope).await
+        crate::media::sweep(self.db.clone(), client, scope, &mut Default::default()).await
     }
 
     async fn after_backup(&self, account_id: i64) -> JobResult {
@@ -685,33 +686,22 @@ impl BackupJobs for Jobs<'_> {
         if slot.flooded() {
             return Err(JobError);
         }
-        let mut healed = false;
-        let mut report = loop {
-            let scope = self.cfg.for_account(i).ok_or(JobError)?;
-            let result =
-                crate::media::sweep(self.db.clone(), client.as_deref().ok_or(JobError)?, scope)
-                    .await;
-            match result {
-                Ok(report) => break report,
-                Err(ta_capture::CaptureError::Flood { seconds }) => {
-                    slot.defer(seconds);
-                    return Err(JobError);
-                }
-                Err(ta_capture::CaptureError::Unauthorized) => {
-                    ta_say::say!(Error, "connection", "{}", signed_out(i));
-                    return Err(JobError);
-                }
-                // Retry once, on a fresh client, only when the sender pool
-                // itself stopped mid-sweep. Other failures wait for a tick.
-                Err(ta_capture::CaptureError::Telegram) if !healed => {
-                    if !stopped(slot, client.as_deref().ok_or(JobError)?).await {
-                        return Err(JobError);
-                    }
-                    self.reopen(i, &mut client).await?;
-                    healed = true;
-                }
-                Err(_) => return Err(JobError),
+        let tries = Tries {
+            jobs: self,
+            index: i,
+            client: &mut client,
+        };
+        let mut report = match twice(tries).await {
+            Ok(report) => report,
+            Err(ta_capture::CaptureError::Flood { seconds }) => {
+                slot.defer(seconds);
+                return Err(JobError);
             }
+            Err(ta_capture::CaptureError::Unauthorized) => {
+                ta_say::say!(Error, "connection", "{}", signed_out(i));
+                return Err(JobError);
+            }
+            Err(_) => return Err(JobError),
         };
         drop(client);
         let same = i64::from(report.account_id) == account.id;
@@ -879,6 +869,63 @@ async fn stopped(slot: &Slot, client: &Client) -> bool {
         .dialog_filters()
         .await;
     probed(slot, probe)
+}
+
+/// One scheduled backup of an account: its sweep, and the fresh client for a
+/// second one.
+#[async_trait]
+trait Repeat: Send {
+    type Report: Send;
+    async fn sweep(
+        &mut self,
+        held: &mut ta_capture::Held,
+    ) -> Result<Self::Report, ta_capture::CaptureError>;
+    async fn heal(&mut self) -> JobResult;
+}
+
+struct Tries<'a> {
+    jobs: &'a Jobs<'a>,
+    index: usize,
+    client: &'a mut Option<Arc<Client>>,
+}
+
+#[async_trait]
+impl Repeat for Tries<'_> {
+    type Report = ta_capture::Report;
+
+    async fn sweep(
+        &mut self,
+        held: &mut ta_capture::Held,
+    ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+        let scope = self.jobs.cfg.for_account(self.index);
+        let (Some(client), Some(scope)) = (self.client.as_deref(), scope) else {
+            return Err(ta_capture::CaptureError::Telegram);
+        };
+        crate::media::sweep(self.jobs.db.clone(), client, scope, held).await
+    }
+
+    async fn heal(&mut self) -> JobResult {
+        let client = self.client.as_deref().ok_or(JobError)?;
+        if !stopped(self.jobs.slot(self.index), client).await {
+            return Err(JobError);
+        }
+        self.jobs.reopen(self.index, self.client).await
+    }
+}
+
+/// Repeat a sweep once, on a fresh client, only when the sender pool itself
+/// stopped mid-sweep: `heal` fails for any other reason, and that waits for a
+/// tick. Both tries are one run for the messages that failed in it.
+async fn twice<R: Repeat>(mut tries: R) -> Result<R::Report, ta_capture::CaptureError> {
+    use ta_capture::CaptureError::{Archive, Telegram};
+    let mut held = ta_capture::Held::new();
+    let first = tries.sweep(&mut held).await;
+    if let Err(Telegram | Archive(ta_backup::Error::Interrupted)) = first
+        && tries.heal().await.is_ok()
+    {
+        return tries.sweep(&mut held).await;
+    }
+    first
 }
 
 /// A flood from the probe holds the slot until the wait ends.
@@ -1189,6 +1236,63 @@ mod sweep_tests;
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    /// Fails on the first client, and notes the client and the messages held.
+    struct Fake<'a> {
+        client: usize,
+        error: fn() -> ta_capture::CaptureError,
+        healed: bool,
+        seen: &'a mut Vec<(usize, usize)>,
+    }
+
+    #[async_trait]
+    impl Repeat for Fake<'_> {
+        type Report = ();
+
+        async fn sweep(
+            &mut self,
+            held: &mut ta_capture::Held,
+        ) -> Result<(), ta_capture::CaptureError> {
+            self.seen.push((self.client, held.len()));
+            held.insert((7, 2));
+            if self.client == 0 {
+                return Err((self.error)());
+            }
+            Ok(())
+        }
+
+        async fn heal(&mut self) -> JobResult {
+            self.client += 1;
+            if self.healed { Ok(()) } else { Err(JobError) }
+        }
+    }
+
+    /// A stopped sender pool costs a scheduled backup one repeat, and both
+    /// tries know the same failed messages. Any other error waits for a tick.
+    #[tokio::test]
+    async fn a_repeat_after_a_stopped_pool_belongs_to_the_same_run() {
+        use ta_capture::CaptureError::{self, Archive, Telegram};
+        type Case = (fn() -> CaptureError, bool, usize);
+        let cases: [Case; 5] = [
+            (|| Telegram, true, 2),
+            (|| Archive(ta_backup::Error::Interrupted), true, 2),
+            (|| Telegram, false, 1),
+            (|| CaptureError::Unauthorized, true, 1),
+            (|| CaptureError::Flood { seconds: 9 }, true, 1),
+        ];
+        for (error, healed, expected) in cases {
+            let mut seen = Vec::new();
+            let result = twice(Fake {
+                client: 0,
+                error,
+                healed,
+                seen: &mut seen,
+            })
+            .await;
+            assert_eq!(result.is_ok(), expected == 2, "{result:?}");
+            assert_eq!(seen, [(0, 0), (1, 1)][..expected]);
+        }
+    }
 
     /// A flood from the connection probe holds the slot until the wait ends,
     /// so no sweep or listener restart contacts Telegram before then.

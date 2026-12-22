@@ -245,16 +245,29 @@ async fn one_failed_follow_lookup_does_not_block_the_others() {
     let admitted = catalog.admit_followed(&source, &wanted).await.unwrap();
     assert_eq!(admitted, Ids::from([CHAT]));
     assert!(!catalog.peers.contains_key(&OTHER));
-    // An account-wide failure still stops the pass.
-    let flood = Fake {
-        down,
+}
+
+// A long FloodWait for a supergroup followed earlier costs only that one. The
+// chats of the account are still backed up.
+#[tokio::test]
+async fn a_long_wait_for_a_followed_supergroup_costs_only_itself() {
+    let cfg = Config::from_map([("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let source = Fake {
+        down: Some(PeerId::channel(8).unwrap()),
         flood: true,
-        ..Default::default()
+        ..scripted(vec![message(9)])
     };
-    assert!(matches!(
-        Catalog::default().admit_followed(&flood, &wanted).await,
-        Err(CaptureError::Flood { .. })
-    ));
+    let mut sweep = client(source, &db, archive.account_id(), &cfg);
+    sweep.catalog.followed.insert(OTHER);
+    let report = sweep.run(&archive).await.unwrap();
+    assert_eq!((report.completed, report.unresolved), (vec![CHAT], 1));
+    assert_eq!(sweep.source.lookups.lock().unwrap().len(), 1);
 }
 
 /// A sweep of one group that turns out to have moved to CHAT.
