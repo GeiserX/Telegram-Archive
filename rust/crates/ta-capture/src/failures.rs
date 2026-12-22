@@ -5,7 +5,7 @@ use crate::Store;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use ta_backup::{Error, Result};
-use ta_db::Database;
+use ta_db::{Database, begin_write};
 
 const RECORD_LIMIT: usize = 500;
 
@@ -93,7 +93,7 @@ impl Store {
         let key = self.failure_key(chat);
         with_pool!(self.db, pool, {
             // Serialize the read/modify/write. No lock spans a Telegram call.
-            let mut tx = pool.begin().await?;
+            let mut tx = begin_write(pool).await?;
             let raw: Option<String> = sqlx::query_scalar(
                 "INSERT INTO metadata(key,value) VALUES($1,'{}')
                  ON CONFLICT(key) DO UPDATE SET value=metadata.value RETURNING value",

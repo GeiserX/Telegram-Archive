@@ -270,6 +270,7 @@ pub struct Archive {
     account: i32,
     owner: i64,
     deduplicate: bool,
+    live: bool,
     thumbnail_cache: Option<PathBuf>,
     /// Turns true when the flag reset of a sweep that panicked or was
     /// dropped has finished. A receiver can be cloned, so a dropped wait
@@ -378,6 +379,7 @@ impl Archive {
             owner,
             account,
             deduplicate: true,
+            live: false,
             thumbnail_cache: None,
             cut: Mutex::new(None),
         })
@@ -387,6 +389,13 @@ impl Archive {
     /// each file at its chat path. On by default.
     pub fn deduplicate_media(mut self, on: bool) -> Self {
         self.deduplicate = on;
+        self
+    }
+
+    /// The listener's archive: a write waits once for a locked database, so
+    /// the update loop never stops for longer.
+    pub fn live(mut self) -> Self {
+        self.live = true;
         self
     }
 

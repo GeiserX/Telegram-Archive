@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
-use ta_db::Stamp;
+use ta_db::{Stamp, begin_write};
 
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
@@ -106,9 +106,11 @@ struct Version<'a> {
 }
 
 impl Tx {
-    async fn begin(db: &Database) -> Result<Self> {
+    /// `live`: one wait for a locked database. See [`Archive::live`].
+    async fn begin(db: &Database, live: bool) -> Result<Self> {
         Ok(match db {
-            Database::Sqlite(p) => Self::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Sqlite(p) if live => Self::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Sqlite(p) => Self::Lite(begin_write(p).await?),
             Database::Postgres(p) => Self::Pg(p.begin().await?),
         })
     }
@@ -158,7 +160,7 @@ impl Tx {
         Ok(())
     }
     pub(super) async fn resolve(db: &Database, owner: i64, index: u32, label: &str) -> Result<i32> {
-        let mut t = Self::begin(db).await?;
+        let mut t = Self::begin(db, false).await?;
         // No unique constraint on accounts.telegram_user_id.
         if let Tx::Pg(c) = &mut t {
             sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
@@ -1077,11 +1079,11 @@ impl Tx {
 
 impl Archive {
     pub(super) async fn writer(&self) -> Result<Tx> {
-        Self::lock(&self.db, self.account).await
+        Self::lock(&self.db, self.account, self.live).await
     }
 
-    async fn lock(db: &Database, account: i32) -> Result<Tx> {
-        let mut t = Tx::begin(db).await?;
+    async fn lock(db: &Database, account: i32, live: bool) -> Result<Tx> {
+        let mut t = Tx::begin(db, live).await?;
         if let Tx::Pg(c) = &mut t {
             // Serialize live and sweep decisions for this account. Never hold
             // the lock during a transport request or file transfer.
@@ -1152,14 +1154,14 @@ impl Archive {
         Self::clear(&self.db, self.account).await
     }
     pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
-        let mut t = Self::lock(db, account).await?;
+        let mut t = Self::lock(db, account, false).await?;
         t.meta("backup_in_progress", "0").await?;
         t.commit().await
     }
     /// Clear the flag only while the sweep that wrote `stamp` owns it. A
     /// newer sweep writes its own stamp with its flag.
     pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
-        let mut t = Self::lock(db, account).await?;
+        let mut t = Self::lock(db, account, true).await?;
         run!(
             &mut t,
             "UPDATE metadata SET value='0' WHERE key='backup_in_progress'
@@ -1262,7 +1264,7 @@ impl Archive {
             Option<i64>,
             i32,
         );
-        let mut tx = Tx::begin(&self.db).await?;
+        let mut tx = Tx::begin(&self.db, self.live).await?;
         let row: Option<Row> = rows!(&mut tx, fetch_optional,
             "SELECT telegram_file_id,file_name,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
@@ -1291,7 +1293,7 @@ impl Archive {
     }
 
     pub(super) async fn duplicate(&self, digest: &str) -> Result<Option<String>> {
-        let mut t = Tx::begin(&self.db).await?;
+        let mut t = Tx::begin(&self.db, self.live).await?;
         let row:Option<(String,)>=rows!(&mut t,fetch_optional,
             "SELECT file_path FROM media WHERE account_id=$1 AND content_hash=$2 AND downloaded=1 AND file_path IS NOT NULL
             ORDER BY id LIMIT 1",self.account,digest);

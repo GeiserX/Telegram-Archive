@@ -154,6 +154,7 @@ impl<'a> Listener<'a> {
             &config.account.label,
         )
         .await?
+        .live()
         .deduplicate_media(config.base.deduplicate_media)
         .thumbnail_cache(config.base.thumbnail_cache.clone());
         let outlet = Arc::default();

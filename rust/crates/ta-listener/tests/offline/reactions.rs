@@ -512,3 +512,30 @@ async fn stored_exclusions_stop_reactions_even_when_journaled_before_restart() {
     );
     assert!(rx.try_recv().is_err());
 }
+
+/// A backup repeats the start of a write six times. The update loop must not
+/// stop for that long, so the listener waits once and then gets the error.
+#[tokio::test]
+async fn a_locked_archive_holds_the_listener_for_one_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.db", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(other) = db else {
+        panic!()
+    };
+    let wait = std::time::Duration::from_millis(100);
+    let options = other.connect_options().as_ref().clone().busy_timeout(wait);
+    let pool = SqlitePool::connect_with(options).await.unwrap();
+    let cfg = config(&[]);
+    let mut listener = Listener::open(Database::Sqlite(pool), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    let reaction = batch(vec![react(3, false)]);
+    let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let start = std::time::Instant::now();
+    listener.apply(&mut Offline, &reaction).await.unwrap_err();
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    held.rollback().await.unwrap();
+    listener.apply(&mut Offline, &reaction).await.unwrap();
+}

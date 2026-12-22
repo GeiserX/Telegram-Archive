@@ -6,7 +6,7 @@ use crate::Store;
 use std::{collections::HashSet, io, path::Path};
 use ta_backup::Result;
 use ta_config::{AccountScopedConfig, ExactExclusion};
-use ta_db::Database;
+use ta_db::{Database, begin_write};
 use tokio::fs;
 
 impl Catalog {
@@ -177,7 +177,7 @@ async fn delete_rows(store: &Store, chat: ExactExclusion) -> Result<Option<Vec<S
         }};
     }
     match &store.db {
-        Database::Sqlite(p) => purge!(p.begin_with("BEGIN IMMEDIATE").await?, ""),
+        Database::Sqlite(p) => purge!(begin_write(p).await?, ""),
         Database::Postgres(p) => purge!(p.begin().await?, " FOR UPDATE"),
     }
 }
