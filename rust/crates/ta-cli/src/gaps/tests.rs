@@ -2516,32 +2516,41 @@ mod parity_1029 {
         assert_eq!(summary.total_recovered, 1);
     }
 
-    /// Round-3 point 2: a database error while storing a map preview propagates like backup;
-    /// a failed preview download stays nonfatal.
+    /// Round-4: a database error while writing a map preview counts an error, prints one
+    /// warning per run, and lets the range finish all remaining batches; a failed download
+    /// stays nonfatal (while a DB error on messages still stops the range).
     #[tokio::test]
-    async fn map_preview_db_error_propagates_while_download_error_stays_nonfatal() {
-        let place = |id: i32| {
-            let mut m = base_msg(id, "");
-            m.media = Some(
-                t::MessageMediaGeo {
-                    geo: t::GeoPoint {
-                        long: -3.7,
-                        lat: f64::from(id),
-                        access_hash: 1,
-                        accuracy_radius: Some(10),
+    async fn map_preview_db_error_counts_warns_once_and_finishes_range() {
+        let make_messages = || -> Vec<e::Message> {
+            (2..131)
+                .map(|id| {
+                    let mut m = base_msg(id, "tail message");
+                    if id == 5 || id == 6 {
+                        m.media = Some(
+                            t::MessageMediaGeo {
+                                geo: t::GeoPoint {
+                                    long: -3.7,
+                                    lat: f64::from(id),
+                                    access_hash: 1,
+                                    accuracy_radius: Some(10),
+                                }
+                                .into(),
+                            }
+                            .into(),
+                        );
                     }
-                    .into(),
-                }
-                .into(),
-            );
-            e::Message::from(m)
+                    e::Message::from(m)
+                })
+                .collect()
         };
 
-        // 1) Database error during preview storage must propagate out of commit / fill_range.
+        // 1) Gap longer than one batch (129 missing, default BATCH_SIZE=100, GAP_THRESHOLD=50):
+        //    first picture write fails -> all 129 messages stored, 1 error, 1 warning, right
+        //    totals, and second run finds nothing to do.
         let dir = tempfile::tempdir().unwrap();
         let db = Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
-        let mut config = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        let mut config = Config::from_map(HashMap::<String, String>::new()).unwrap();
         config.backup_path = dir.path().to_owned();
         config.media_path = dir.path().join("media");
         let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "acc")
@@ -2554,7 +2563,7 @@ mod parity_1029 {
             .unwrap()
             .naive_utc();
         let mut seed_client = BackupClient::from_tl(
-            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &[base_msg(1, "a").into(), base_msg(131, "b").into()],
             &names,
             &profiles,
             &scoped,
@@ -2573,8 +2582,8 @@ mod parity_1029 {
             unreachable!()
         };
         sqlx::query(
-            "CREATE TRIGGER fail_geo_preview_update BEFORE UPDATE ON media \
-             WHEN NEW.type = 'geo' \
+            "CREATE TRIGGER fail_first_geo_preview BEFORE UPDATE ON media \
+             WHEN NEW.type = 'geo' AND NEW.message_id = 5 \
              BEGIN SELECT RAISE(ABORT, 'simulated map preview db failure'); END;",
         )
         .execute(pool)
@@ -2584,10 +2593,10 @@ mod parity_1029 {
         let scan = Scan {
             db: &db,
             archive: &archive,
-            config: scoped,
+            config: config.for_account(1).unwrap(),
             owner: OWNER,
             source: RecordingSource {
-                messages: vec![place(2)],
+                messages: make_messages(),
                 names: names.clone(),
                 profiles: profiles.clone(),
                 log: Mutex::new(vec![]),
@@ -2595,65 +2604,191 @@ mod parity_1029 {
                 media_bytes: vec![],
             },
         };
-        let peer = PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref();
-        let mut skipped = 0;
-        let err = scan
-            .fill_range(
-                peer,
-                GROUP,
-                1,
-                10,
-                &mut skipped,
-                &mut None,
-                &mut Previews::history(),
-            )
-            .await;
-        assert!(
-            matches!(err, Err(Error::Database)),
-            "map preview database error must propagate as Err(Error::Database), got {err:?}"
-        );
-
-        // 2) Failed download of the preview stays nonfatal (same as backup).
-        let dir2 = tempfile::tempdir().unwrap();
-        let db2 = Database::connect("sqlite::memory:").await.unwrap();
-        db2.migrate().await.unwrap();
-        let mut config2 = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
-        config2.backup_path = dir2.path().to_owned();
-        config2.media_path = dir2.path().join("media");
-        let archive2 = Archive::open(db2.clone(), dir2.path().join("media"), OWNER, 1, "acc")
+        let report = scan.run(Some(GROUP)).await.unwrap();
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(pool)
             .await
             .unwrap();
-        let scoped2 = config2.for_account(1).unwrap();
-        let mut seed_client2 = BackupClient::from_tl(
+        assert_eq!(
+            stored, 131,
+            "every message in the 129-message gap must be stored, got {stored}"
+        );
+        assert_eq!(report.total_recovered, 129);
+        assert_eq!(report.errors, 1);
+        let stats: String =
+            sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stats).unwrap()["messages"],
+            131
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        report.print(&mut out, &mut err).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert_eq!(
+            err_str.matches("map preview").count(),
+            1,
+            "expected exactly one map preview warning, got: {err_str}"
+        );
+        assert!(
+            err_str.contains("backfill-details"),
+            "warning must name backfill-details, got: {err_str}"
+        );
+        assert!(
+            !err_str.contains("Test Group")
+                && !err_str.contains(&GROUP.to_string())
+                && !err_str.contains("tail message"),
+            "warning must not leak chat name, chat id, or message text: {err_str}"
+        );
+
+        // Second run finds nothing left to do.
+        sqlx::query("DROP TRIGGER fail_first_geo_preview")
+            .execute(pool)
+            .await
+            .unwrap();
+        let scan2 = Scan {
+            db: &db,
+            archive: &archive,
+            config: config.for_account(1).unwrap(),
+            owner: OWNER,
+            source: RecordingSource {
+                messages: make_messages(),
+                names: names.clone(),
+                profiles: profiles.clone(),
+                log: Mutex::new(vec![]),
+                flood: false,
+                media_bytes: vec![],
+            },
+        };
+        let report2 = scan2.run(Some(GROUP)).await.unwrap();
+        assert_eq!(
+            (report2.total_gaps, report2.total_recovered, report2.errors),
+            (0, 0, 0)
+        );
+
+        // 2) Two failed picture writes in one run still produce ONE warning (not per picture).
+        let dir_two = tempfile::tempdir().unwrap();
+        let db_two = Database::connect("sqlite::memory:").await.unwrap();
+        db_two.migrate().await.unwrap();
+        let mut config_two = Config::from_map(HashMap::<String, String>::new()).unwrap();
+        config_two.backup_path = dir_two.path().to_owned();
+        config_two.media_path = dir_two.path().join("media");
+        let archive_two = Archive::open(
+            db_two.clone(),
+            dir_two.path().join("media"),
+            OWNER,
+            1,
+            "acc",
+        )
+        .await
+        .unwrap();
+        let mut seed_two = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(131, "b").into()],
+            &names,
+            &profiles,
+            &config_two.for_account(1).unwrap(),
+            OWNER,
+        );
+        archive_two
+            .sweep(&mut seed_two, now, std::num::NonZeroUsize::new(50).unwrap())
+            .await
+            .unwrap();
+        let Database::Sqlite(pool_two) = &db_two else {
+            unreachable!()
+        };
+        sqlx::query(
+            "CREATE TRIGGER fail_all_geo_previews BEFORE UPDATE ON media \
+             WHEN NEW.type = 'geo' \
+             BEGIN SELECT RAISE(ABORT, 'simulated map preview db failure'); END;",
+        )
+        .execute(pool_two)
+        .await
+        .unwrap();
+        let scan_two = Scan {
+            db: &db_two,
+            archive: &archive_two,
+            config: config_two.for_account(1).unwrap(),
+            owner: OWNER,
+            source: RecordingSource {
+                messages: make_messages(),
+                names: names.clone(),
+                profiles: profiles.clone(),
+                log: Mutex::new(vec![]),
+                flood: false,
+                media_bytes: vec![],
+            },
+        };
+        let report_two = scan_two.run(Some(GROUP)).await.unwrap();
+        assert_eq!(report_two.total_recovered, 129);
+        assert_eq!(report_two.errors, 2);
+        let (mut out_two, mut err_two) = (Vec::new(), Vec::new());
+        report_two.print(&mut out_two, &mut err_two).unwrap();
+        let err_two_str = String::from_utf8(err_two).unwrap();
+        assert_eq!(
+            err_two_str.matches("map preview").count(),
+            1,
+            "two failed picture writes must still produce one warning, got: {err_two_str}"
+        );
+
+        // 3) Failed download of the preview stays nonfatal (0 errors, no warning).
+        let dir3 = tempfile::tempdir().unwrap();
+        let db3 = Database::connect("sqlite::memory:").await.unwrap();
+        db3.migrate().await.unwrap();
+        let mut config3 = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        config3.backup_path = dir3.path().to_owned();
+        config3.media_path = dir3.path().join("media");
+        let archive3 = Archive::open(db3.clone(), dir3.path().join("media"), OWNER, 1, "acc")
+            .await
+            .unwrap();
+        let scoped3 = config3.for_account(1).unwrap();
+        let mut seed_client3 = BackupClient::from_tl(
             &[base_msg(1, "a").into(), base_msg(10, "b").into()],
             &names,
             &profiles,
-            &scoped2,
+            &scoped3,
             OWNER,
         );
-        archive2
+        archive3
             .sweep(
-                &mut seed_client2,
+                &mut seed_client3,
                 now,
                 std::num::NonZeroUsize::new(50).unwrap(),
             )
             .await
             .unwrap();
-        let scan2 = Scan {
-            db: &db2,
-            archive: &archive2,
-            config: scoped2,
+        let mut place2 = base_msg(2, "");
+        place2.media = Some(
+            t::MessageMediaGeo {
+                geo: t::GeoPoint {
+                    long: -3.7,
+                    lat: 2.0,
+                    access_hash: 1,
+                    accuracy_radius: Some(10),
+                }
+                .into(),
+            }
+            .into(),
+        );
+        let scan3 = Scan {
+            db: &db3,
+            archive: &archive3,
+            config: scoped3,
             owner: OWNER,
             source: RichAuthSource {
-                messages: vec![place(2)],
+                messages: vec![place2.into()],
                 names,
                 profiles,
                 rich_error: || ta_telegram::Error::Stopped,
             },
         };
-        let summary2 = scan2.run(Some(GROUP)).await.unwrap();
-        assert_eq!(summary2.errors, 0);
-        assert_eq!(summary2.total_recovered, 1);
+        let summary3 = scan3.run(Some(GROUP)).await.unwrap();
+        assert_eq!(summary3.errors, 0);
+        assert_eq!(summary3.total_recovered, 1);
+        let (mut out3, mut err3) = (Vec::new(), Vec::new());
+        summary3.print(&mut out3, &mut err3).unwrap();
+        assert!(String::from_utf8(err3).unwrap().is_empty());
     }
 
     #[cfg(unix)]
