@@ -575,9 +575,9 @@ impl Archive {
             .filter(|(peer, ..)| seen.insert(peer.id))
             .collect();
         while let Some((peer, archived, first)) = chats.pop_front() {
-            let chat = peer.id;
             // As 9.x (telegram_backup.py:1846), an error costs only its chat,
-            // whose cursor stays at its last stored page. A stop and a
+            // whose cursor stays at its last stored page. As there, no log
+            // line names the chat: its ID can be a person. A stop and a
             // rejected session still end the sweep.
             match self
                 .chat(client, &peer, archived, &mut senders, now, batch_size)
@@ -593,7 +593,7 @@ impl Archive {
                     ta_say::say!(
                         Error,
                         "telegram_backup",
-                        "Error backing up chat {chat}: {e}.{next}"
+                        "Error backing up chat: {e}.{next}"
                     );
                     // A lost database fails every other chat too, each after
                     // the full wait for a connection.

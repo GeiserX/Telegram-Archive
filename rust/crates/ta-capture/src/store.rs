@@ -206,7 +206,7 @@ impl Store {
                         ta_say::say!(
                             Warn,
                             "telegram_backup",
-                            "Could not record the deleted account of chat {chat} on its user row: {e}"
+                            "Could not record the deleted account on its user row: {e}"
                         );
                     }
                 }

@@ -232,7 +232,7 @@ impl<'a> Store<'a> {
                 )
                 .await?;
         }
-        let mut damaged = Vec::new();
+        let mut damaged = 0;
         for m in batch.present {
             let key = Key {
                 account: self.account,
@@ -243,7 +243,7 @@ impl<'a> Store<'a> {
                 let expanded = batch.expanded.remove(&m.id);
                 match tx.edit(key, m, expanded, &mut emoji).await {
                     Err(Error::Invalid) => {
-                        damaged.push(m.id);
+                        damaged += 1;
                         continue;
                     }
                     applied => edited += usize::from(applied?),
@@ -256,11 +256,11 @@ impl<'a> Store<'a> {
         }
         tx.emoji(emoji).await?;
         tx.commit().await?;
-        if !damaged.is_empty() {
+        if damaged > 0 {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Skipped the edits of messages in chat {chat} whose stored data is damaged: {damaged:?}"
+                "Skipped the edits of {damaged} message(s) whose stored data is damaged."
             );
         }
         report.deleted += deleted;

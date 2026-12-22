@@ -910,11 +910,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
         // The batch before these is stored, so the chat itself cannot fail.
         self.finish_maps().await.inspect_err(|e| {
-            ta_say::say!(
-                Error,
-                "telegram_backup",
-                "Error backing up chat {chat}: {e}."
-            )
+            ta_say::say!(Error, "telegram_backup", "Error backing up chat: {e}.")
         })?;
         let h = self.history.take().ok_or(Error::Invalid)?;
         if h.chat != chat {
