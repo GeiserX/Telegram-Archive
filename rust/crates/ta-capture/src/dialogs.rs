@@ -1301,6 +1301,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_active_includes_warn_after_direct_lookup_on_every_run() {
+        const CHILD: &str = "TA_TEST_MISSING_INCLUDES";
+        if std::env::var_os(CHILD).is_some() {
+            for key in ["GLOBAL_INCLUDE_CHAT_IDS", "GROUPS_INCLUDE_CHAT_IDS"] {
+                let cfg = Config::from_map([
+                    (key, "-7,-8,-9"),
+                    (
+                        "PRIVATE_INCLUDE_CHAT_IDS",
+                        if key.starts_with("GLOBAL") { "-10" } else { "" },
+                    ),
+                ])
+                .unwrap();
+                for _ in 0..2 {
+                    let scope = cfg.for_account(1).unwrap();
+                    let source = Direct {
+                        bad: HashMap::from([
+                            (-7, (400, "PEER_ID_INVALID")),
+                            (-8, (400, "PEER_ID_INVALID")),
+                        ]),
+                        ..Default::default()
+                    };
+                    let mut catalog = Catalog::default();
+                    admit_includes(&source, &mut catalog, &scope).await.unwrap();
+                    assert!(
+                        catalog.peers.contains_key(&-9),
+                        "direct lookup should resolve the third entry"
+                    );
+                }
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dialogs::tests::missing_active_includes_warn_after_direct_lookup_on_every_run",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let warnings: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains("WARNING"))
+            .collect();
+        assert_eq!(warnings.len(), 4, "missing per-run include warning: {err}");
+        for line in warnings {
+            assert!(
+                line.contains("2 ")
+                    && line.contains("not backed up")
+                    && line.contains("full ID")
+                    && line.contains("-100...")
+                    && line.contains("basic group")
+                    && !line.contains('7')
+                    && !line.contains('8')
+                    && !line.contains('9'),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn global_includes_override_per_type_in_all_dialog_locations() {
         for global in ["GLOBAL_INCLUDE_CHAT_IDS", "GLOBAL_INCLUDE_FOLDER_IDS"] {
             for location in ["regular", "archived", "absent"] {

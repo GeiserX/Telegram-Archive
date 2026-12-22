@@ -476,7 +476,57 @@ async fn a_failed_dialog_refresh_is_not_retried() {
 #[path = "../../../../ci/delete_fixture.rs"]
 mod delete_fixture;
 
+async fn include_skip_deletes(postgres: bool) {
+    use delete_fixture::{CHANNEL, check, config, fixture};
+    for id in [-7, CHANNEL] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let db = fixture(postgres, "skip_include", root, id).await;
+        let exact = id.to_string();
+        // Account 2 names the real group in the include list but a user in the skip list.
+        // Account 1 requests the same group using the bare number and skips it exactly.
+        for (account, include) in [(2, exact.as_str()), (1, "7")] {
+            let mut cfg = config(
+                root,
+                "SKIP_MEDIA_CHAT_IDS",
+                id,
+                "7",
+                ("GLOBAL_INCLUDE_CHAT_IDS", include),
+            );
+            cfg.media.download_media = true;
+            let report = ta_capture::Report {
+                account_id: account,
+                completed: vec![id],
+                ..Default::default()
+            };
+            for enabled in [false, true] {
+                cfg.media.skip_media_delete_existing = enabled;
+                let mut scope = cfg.for_account(account as usize).unwrap();
+                scope.normalize_filter_ids(&Ids::from([id]));
+                assert!(
+                    scope.should_backup_chat(id, ta_config::ChatKind::default()),
+                    "the skipped chat left the backup with GLOBAL_INCLUDE_CHAT_IDS={include}"
+                );
+                assert_eq!(scope.should_download_media_for_chat(id), account == 2);
+                let resolved = skipped(&db, account, scope.account).await.unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved)
+                    .await
+                    .unwrap();
+                check(
+                    &db,
+                    root,
+                    id,
+                    if enabled && account == 1 { 1 } else { 2 },
+                    2,
+                )
+                .await;
+            }
+        }
+    }
+}
+
 async fn exact_skip_deletes(postgres: bool) {
+    include_skip_deletes(postgres).await;
     use delete_fixture::{CHANNEL, check, config, fixture};
     for (id, other) in [(-7, "7"), (CHANNEL, "7"), (7, "-7")] {
         let root = tempfile::tempdir().unwrap();

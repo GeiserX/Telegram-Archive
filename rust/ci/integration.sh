@@ -32,6 +32,8 @@ for suite in skip_media exclude_chat; do
         createdb "${suite}_${kind}"
     done
 done
+createdb skip_include_group
+createdb skip_include_channel
 touch "$socket/delete-fixture"
 export TA_DELETE_TEST_SOCKET="$socket"
 createdb media_test

@@ -683,3 +683,52 @@ fn type_filters_do_not_report_a_separately_configured_spelling_as_unresolved() {
         "only 9 is missing"
     );
 }
+
+#[test]
+fn include_correction_respects_selection_lists_but_not_priority_or_media() {
+    for (id, kind) in [
+        (-7_i64, "GROUPS_INCLUDE_CHAT_IDS"),
+        (-1_000_000_000_007, "CHANNELS_INCLUDE_CHAT_IDS"),
+    ] {
+        let spelling = id.to_string();
+        for include in ["GLOBAL_INCLUDE_CHAT_IDS", kind, "CHAT_IDS"] {
+            for other in [
+                "SKIP_MEDIA_CHAT_IDS",
+                "PRIORITY_CHAT_IDS",
+                "CHAT_IDS",
+                "PRIVATE_INCLUDE_CHAT_IDS",
+                "GLOBAL_EXCLUDE_CHAT_IDS",
+                "GROUPS_EXCLUDE_CHAT_IDS",
+            ] {
+                if include == other {
+                    continue;
+                }
+                let cfg = Config::from_map([(include, "7"), (other, spelling.as_str())]).unwrap();
+                for _ in 0..2 {
+                    let mut scope = cfg.for_account(1).unwrap();
+                    scope.normalize_filter_ids(&Ids::from([id]));
+                    let selected = match include {
+                        "CHAT_IDS" => &scope.chat_ids,
+                        "GLOBAL_INCLUDE_CHAT_IDS" => &scope.global.include_ids,
+                        "GROUPS_INCLUDE_CHAT_IDS" => &scope.groups.include_ids,
+                        _ => &scope.channels.include_ids,
+                    };
+                    let accept = matches!(other, "SKIP_MEDIA_CHAT_IDS" | "PRIORITY_CHAT_IDS");
+                    assert_eq!(
+                        *selected,
+                        Ids::from([if accept { id } else { 7 }]),
+                        "{include} lost its selection with {other}={id}"
+                    );
+                    if accept {
+                        let peer = ChatKind {
+                            is_group: id == -7,
+                            is_channel: id != -7,
+                            ..Default::default()
+                        };
+                        assert!(scope.should_backup_chat(id, peer));
+                    }
+                }
+            }
+        }
+    }
+}
