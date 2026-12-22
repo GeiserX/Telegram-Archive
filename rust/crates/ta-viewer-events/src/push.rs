@@ -507,7 +507,9 @@ impl Default for Queue {
 impl Queue {
     /// Queue the push of a message. With `pending` it first waits for the end
     /// of the name lookup, up to NAME_WAIT. A repeated event joins a push that
-    /// waits. A clean stop drops a waiting push, like any notice still queued.
+    /// waits, and ends the wait when it has a name or no lookup. A push whose
+    /// wait is over then waits for room in the queue. A clean stop drops a
+    /// waiting push, like any notice still queued.
     fn push(&self, mut notice: Notice, pending: bool) {
         let key = (notice.chat.account_id, notice.chat.id, notice.message_id);
         let (found, name) = oneshot::channel();
@@ -516,7 +518,7 @@ impl Queue {
             let room = waiting.keys().filter(|k| k.0 == key.0).count() < QUEUE;
             match waiting.entry(key) {
                 Entry::Occupied(mut held) => {
-                    if notice.sender.is_some()
+                    if (notice.sender.is_some() || !pending)
                         && let Some(found) = held.get_mut().take()
                     {
                         let _ = found.send(notice.sender);
@@ -541,16 +543,19 @@ impl Queue {
             let stopped = async {
                 let _ = stop.wait_for(|stopped| *stopped).await;
             };
-            let ended = tokio::select! {
-                biased;
-                () = stopped => None,
-                name = timeout_at(deadline, name) => Some(name),
-            };
-            lock(&waiting).remove(&key);
-            if let (Some(name), Some(tx)) = (ended, tx.upgrade()) {
+            let send = async {
+                let name = timeout_at(deadline, name).await;
                 notice.sender = name.ok().and_then(Result::ok).flatten();
-                let _ = tx.try_send(notice);
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(notice).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = stopped => {}
+                () = send => {}
             }
+            lock(&waiting).remove(&key);
         });
     }
 
