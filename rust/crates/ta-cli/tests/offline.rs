@@ -1537,3 +1537,20 @@ fn config_show_json_lists_each_config_warning_once() {
     // The array is the only place: nothing repeats them on stderr.
     assert_warned_once(&format!("{stdout}{stderr}"));
 }
+
+/// As in 9.15.1, `--data-dir` without a command creates the folders and prints
+/// the help. The settings are not read, so a bad one does not matter.
+#[test]
+fn help_for_a_missing_command_ignores_the_settings() {
+    let f = Fixture::new();
+    let mut cmd = f.base_command();
+    bad_urls(&mut cmd)
+        .env("TELEGRAM_API_ID", "bad")
+        .args(["--data-dir", "selected"]);
+    let (stdout, stderr) = invoke(&mut cmd, 0);
+    assert!(stdout.starts_with("usage: archive-tg"), "{stdout}");
+    assert_eq!(stderr, "");
+    for folder in ["backups", "session"] {
+        assert!(f.0.path().join("selected").join(folder).is_dir());
+    }
+}

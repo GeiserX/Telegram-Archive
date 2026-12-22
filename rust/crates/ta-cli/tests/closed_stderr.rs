@@ -4,6 +4,7 @@
 //! closed stdout, where the result goes, is an error.
 #![cfg(unix)]
 
+use clap::CommandFactory;
 use std::{
     collections::BTreeSet,
     fs,
@@ -138,28 +139,45 @@ fn result(
         fs::copy(template.join(file), path.join(file)).unwrap();
     }
     let mut cmd = command(&path, words, settings, stderr);
-    let output = if words.trim() == "viewer" {
+    let (code, stdout) = if words.trim() == "viewer" {
         let port = TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr())
             .unwrap()
             .port();
         cmd.env("VIEWER_PORT", port.to_string())
             .env("ALLOW_ANONYMOUS_VIEWER", "true");
-        let mut viewer = cmd.spawn().unwrap();
-        if wait_until_healthy(&mut viewer, port) {
-            let stop = format!("kill -TERM {}", viewer.id());
-            let stopped = Command::new("sh").args(["-c", &stop]).status().unwrap();
-            assert!(stopped.success());
-        }
-        viewer.wait_with_output().unwrap()
+        serve(cmd, port)
     } else {
-        cmd.output().unwrap()
+        let output = cmd.output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
     };
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    (code, stdout.replace(path.to_str().unwrap(), "<dir>"))
+}
+
+/// The viewer's exit code and stdout after a stop signal.
+fn serve(mut cmd: Command, port: u16) -> (Option<i32>, String) {
+    let mut viewer = cmd.spawn().unwrap();
+    if wait_until_healthy(&mut viewer, port) {
+        let stop = format!("kill -TERM {}", viewer.id());
+        let stopped = Command::new("sh").args(["-c", &stop]).status().unwrap();
+        assert!(stopped.success());
+    }
+    let output = viewer.wait_with_output().unwrap();
     (
         output.status.code(),
-        stdout.replace(path.to_str().unwrap(), "<dir>"),
+        String::from_utf8(output.stdout).unwrap(),
     )
+}
+
+/// An exit code of 0 is no result when the viewer never answered.
+#[test]
+fn a_viewer_that_exits_before_it_answers_has_no_exit_code() {
+    let mut cmd = Command::new("true");
+    cmd.stdout(Stdio::piped());
+    assert_eq!(serve(cmd, 9).0, None);
 }
 
 /// Whether the viewer answers a request, or has already exited.
@@ -260,26 +278,27 @@ async fn a_closed_stderr_changes_no_result() {
     assert!(changed.is_empty(), "{changed:#?}");
 }
 
-/// The binary names its own commands, so a new one without a row fails here.
+/// The parser names the commands, nested ones too, so a new one without a row
+/// fails here.
 #[test]
 fn every_command_has_a_row() {
+    fn walk(prefix: &str, parent: &clap::Command, names: &mut BTreeSet<String>) {
+        for command in parent.get_subcommands() {
+            let name = format!("{prefix}{}", command.get_name());
+            walk(&format!("{name} "), command, names);
+            names.insert(name);
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &str| {
         let output = command(dir.path(), words, NONE, Stderr::Open)
             .output()
             .unwrap();
-        let text = [output.stdout, output.stderr].concat();
-        String::from_utf8(text).unwrap()
+        String::from_utf8(output.stdout).unwrap()
     };
-    let refused = run("no-such-command");
-    let (_, choices) = refused.split_once("(choose from ").expect(&refused);
-    let mut names: BTreeSet<String> = choices
-        .split('\'')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_owned)
-        .collect();
-    assert!(names.contains("backup"), "{refused}");
+    let mut names = BTreeSet::new();
+    walk("", &ta_command::Cli::command(), &mut names);
+    assert!(names.contains("backup"), "{names:?}");
     // The binary handles these before the parser that names the others.
     names.extend(["check-health", "viewer"].map(str::to_owned));
     let help = run("config --help");

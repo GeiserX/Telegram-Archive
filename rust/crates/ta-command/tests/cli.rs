@@ -1393,36 +1393,61 @@ fn direct_run_warns_once_before_a_folder_error() {
     assert!(f.handler.calls.is_empty());
 }
 
+// Settings the caller loaded and settings this crate reads give the same
+// warnings: help none, a migration only those about the database.
 #[test]
-fn loaded_warnings_are_printed_once_whatever_the_command_does() {
+fn both_ways_to_start_report_the_warnings_that_apply() {
     use ta_config::v10::{Loaded, Role};
     let mut f = Fixture::new(&BAD_URLS);
-    let mut values = f.values.clone();
-    // Only the loader reports this one, so it shows whose warnings are printed.
-    values.insert("ENABLE_LISTENER".into(), "false".into());
-    let loaded = Loaded::read(Role::Backup, values, None, false);
-    let loader_only = "EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER";
-    for (args, code) in [
-        (&["stats"][..], 0),
-        (&["backup"], 1),
-        (&["migrate"], 0),
-        (&["no-such-command"], 2),
+    f.set("ENABLE_LISTENER", "false");
+    f.set("DATABASE_URL", "sqlite:///archive.db");
+    f.set("DB_TYPE", "postgresql");
+    let loaded = Loaded::read(Role::Backup, f.values.clone(), None, true);
+    let folder = f.root.path().join("selected");
+    let folder = folder.to_str().unwrap();
+    for (args, code, capture, database) in [
+        (&["stats"][..], 0, 1, 1),
+        (&["backup"], 1, 1, 1),
+        (&["migrate"], 0, 0, 1),
+        (&["--data-dir", folder], 0, 0, 0),
+        (&["--help"], 0, 0, 0),
+        (&["no-such-command"], 2, 1, 1),
     ] {
-        let mut err = vec![];
-        let got = block_on(run(
-            BIN,
-            args.iter().copied(),
-            Environment::from_loaded(&loaded),
-            &mut f.handler,
-            &mut vec![],
-            &mut err,
-        ));
-        let stderr = String::from_utf8(err).unwrap();
-        assert_eq!(got, code, "{args:?}: {stderr}");
-        for warning in URL_WARNINGS.into_iter().chain([loader_only]) {
-            assert_eq!(stderr.matches(warning).count(), 1, "{args:?}: {stderr}");
+        for env in [Environment::from_loaded(&loaded), f.env()] {
+            let mut err = vec![];
+            let got = block_on(run(
+                BIN,
+                args.iter().copied(),
+                env,
+                &mut f.handler,
+                &mut vec![],
+                &mut err,
+            ));
+            let stderr = String::from_utf8(err).unwrap();
+            assert_eq!(got, code, "{args:?}: {stderr}");
+            let count = |warning: &str| stderr.matches(warning).count();
+            assert_eq!(
+                [
+                    count(URL_WARNINGS[0]),
+                    count(URL_WARNINGS[1]),
+                    count("EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER"),
+                    count("DATABASE_URL overrides the conflicting DB_TYPE"),
+                ],
+                [capture, capture, capture, database],
+                "{args:?}: {stderr}"
+            );
         }
     }
+}
+
+// As 9.15.1, --data-dir creates its folders before the search for .env.
+#[test]
+fn a_dotenv_search_can_start_in_a_new_data_dir() {
+    let mut f = Fixture::new(&[]);
+    let folder = f.root.path().join("new");
+    f.dotenv = Some(folder.clone());
+    f.expect(BIN, &["--data-dir", folder.to_str().unwrap(), "migrate"], 0);
+    assert_eq!(f.handler.calls, ["migrate default"]);
 }
 
 /// A stream whose reader went away.

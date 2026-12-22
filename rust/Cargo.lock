@@ -4270,6 +4270,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "clap",
  "futures-util",
  "hex",
  "jiff 1.1.1",

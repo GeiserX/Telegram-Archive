@@ -108,6 +108,13 @@ def test_upgrading_quotes_the_whole_index_message():
     pg = '"Building index {name} on media_transcripts. This can take several minutes on large archives."'
     with pytest.raises(AssertionError):
         _assert_index_message(up, migrate + pg)
+    # Control: PostgreSQL's builder starts its line with another word.
+    landed = '''
+        "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at"'''
+    _assert_index_message(up, migrate + landed)
+    with pytest.raises(AssertionError):
+        _assert_index_message(up, migrate + landed.replace("Building", "Creating"))
 
 
 # The branch of EventWebhook::validate that refuses each setting.
@@ -156,3 +163,7 @@ def test_check_media_line_matches_its_branch(label):
     changed = integrity[:start] + integrity[start:].replace(')",', ', changed)",', 1)
     with pytest.raises(AssertionError):
         _assert_media_line(MEDIA_BRANCHES[label], changed, cli_text)
+    # Control: the branch prints nothing.
+    emptied = integrity[: start + len(MEDIA_BRANCHES[label])] + integrity[integrity.index("\n    }\n", start) :]
+    with pytest.raises(AssertionError):
+        _assert_media_line(MEDIA_BRANCHES[label], emptied, cli_text)
