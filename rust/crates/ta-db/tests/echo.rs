@@ -71,7 +71,8 @@ async fn check(name: &str, url: &str) {
             assert!(!run(level, echo).contains("INSERT INTO"), "{level} {echo}");
         }
     }
-    run("CRITICAL", "true");
+    // Here 9.x still prints them.
+    assert!(!run("CRITICAL", "true").contains("INSERT INTO"));
 }
 
 #[tokio::test]

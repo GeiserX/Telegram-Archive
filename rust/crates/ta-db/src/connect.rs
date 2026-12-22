@@ -648,7 +648,8 @@ pub async fn connect(url: &str) -> Result<Database> {
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
 }
 
-/// DB_ECHO=true logs the text of each statement, as in 9.x at any LOG_LEVEL.
+/// DB_ECHO=true logs the text of each statement, as in 9.x. Only LOG_LEVEL
+/// CRITICAL (or FATAL) hides these lines, which 9.x still prints there.
 /// SQLx never gives it the bound values. The logger prints these lines as INFO.
 fn echo<O: ConnectOptions>(options: O) -> O {
     let echo = ta_config::environment::var("DB_ECHO").unwrap_or_default();
