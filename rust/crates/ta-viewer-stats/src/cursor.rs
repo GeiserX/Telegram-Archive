@@ -1,6 +1,6 @@
 //! Python-compatible, authenticated positions. A cursor only supplies a sort
 //! boundary. Every request independently applies the current visibility rules.
-use crate::{Error, INTERNAL, Result, Shared, parse_date};
+use crate::{Error, INTERNAL, Result, Shared};
 use axum::http::StatusCode;
 use base64::{
     Engine,

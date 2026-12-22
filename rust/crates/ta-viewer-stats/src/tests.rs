@@ -464,6 +464,25 @@ async fn feed_filters_apply_to_both_copies_and_every_page() {
     assert_eq!(empty["changes"], json!([]));
 }
 
+/// The forms and answers of 9.16.0, see ta-db/src/iso.rs.
+#[tokio::test]
+async fn changes_accept_every_date_form_of_9x() {
+    let db = setup().await;
+    let app = app(&db);
+    for line in include_str!("../../ta-db/tests/iso_forms.tsv").lines() {
+        let (form, expected) = line.rsplit_once('\t').unwrap();
+        if form.is_empty() {
+            continue; // An empty value means no bound.
+        }
+        let form: String = form.bytes().map(|b| format!("%{b:02X}")).collect();
+        let status = if expected == "refused" { 400 } else { 200 };
+        for name in ["since", "before"] {
+            let path = format!("/api/changes?limit=1&{name}={form}");
+            call(&app, &path, Some(viewer()), &[], status).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn window_bounds_and_invalid_inputs() {
     let db = setup().await;
