@@ -34,6 +34,9 @@ fn http_url(raw: &str) -> std::result::Result<bool, ()> {
     )
 }
 
+/// `message_new` is opt-in, so it is valid but never part of the default set.
+const WEBHOOK_EVENTS: [&str; 3] = ["message_deleted", "message_edited", "message_new"];
+
 #[derive(Clone)]
 pub struct EventWebhook {
     pub enabled: bool,
@@ -74,15 +77,15 @@ impl EventWebhook {
 
     fn validate(&mut self, env: &Env, valid_url: bool) -> std::result::Result<(), &'static str> {
         if !valid_url {
-            return Err("EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled");
+            return Err("EVENT_WEBHOOK_URL requires an HTTP(S) hostname - event webhook disabled");
         }
         if !matches!(self.method.as_str(), "POST" | "PUT") {
-            return Err("EVENT_WEBHOOK_METHOD must be POST or PUT, webhook disabled");
+            return Err("EVENT_WEBHOOK_METHOD must be POST or PUT - event webhook disabled");
         }
         let headers = env.trimmed("EVENT_WEBHOOK_HEADERS");
         if !headers.is_empty() {
             self.headers = serde_json::from_str(headers)
-                .map_err(|_| "EVENT_WEBHOOK_HEADERS must be a JSON object with string values, webhook disabled")?;
+                .map_err(|_| "EVENT_WEBHOOK_HEADERS must be a JSON object with string values - event webhook disabled")?;
         }
         if !self
             .headers
@@ -97,16 +100,20 @@ impl EventWebhook {
         let events = env.trimmed("EVENT_WEBHOOK_EVENTS");
         if !events.is_empty() {
             let requested: BTreeSet<_> = csv(events).map(str::to_lowercase).collect();
-            if requested.is_empty() || !requested.is_subset(&self.events) {
+            if requested.is_empty()
+                || !requested
+                    .iter()
+                    .all(|event| WEBHOOK_EVENTS.contains(&event.as_str()))
+            {
                 return Err(
-                    "EVENT_WEBHOOK_EVENTS requires message_edited or message_deleted, webhook disabled",
+                    "EVENT_WEBHOOK_EVENTS requires message_new, message_edited or message_deleted - event webhook disabled",
                 );
             }
             self.events = requested;
         }
         self.chat_ids = env
             .ids("EVENT_WEBHOOK_CHAT_IDS")
-            .map_err(|_| "EVENT_WEBHOOK_CHAT_IDS requires integer IDs, webhook disabled")?;
+            .map_err(|_| "EVENT_WEBHOOK_CHAT_IDS requires integer IDs - event webhook disabled")?;
         Ok(())
     }
 }

@@ -1,0 +1,1 @@
+- A backup updates the row of a private chat as 9.15.1 does in three cases: a person object with a phone and no names keeps the stored names, a removed first name is cleared, and the phone of a deleted account is stored when Telegram sends one (#1041).

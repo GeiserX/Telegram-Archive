@@ -55,7 +55,10 @@ fn webhook_defaults_and_malformed_options() {
     let hook = Config::from_map(&env).unwrap().event_webhook;
     assert!(hook.enabled);
     assert_eq!(hook.method, "POST");
-    assert_eq!(hook.events.len(), 2);
+    assert_eq!(
+        hook.events.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["message_deleted", "message_edited"]
+    );
     assert_eq!(
         hook.headers["Content-Type"],
         "application/json; charset=utf-8"
@@ -67,12 +70,79 @@ fn webhook_defaults_and_malformed_options() {
         ("EVENT_WEBHOOK_HEADERS", r#"{"x":2}"#),
         ("EVENT_WEBHOOK_HEADERS", "[]"),
         ("EVENT_WEBHOOK_EVENTS", ",,"),
+        ("EVENT_WEBHOOK_EVENTS", "message_new,message_pinned"),
     ] {
         let mut invalid = env.clone();
         invalid.insert(key, bad);
         let c = Config::from_map(invalid).unwrap();
         assert!(!c.event_webhook.enabled);
         assert!(c.warnings[0].contains(key));
+    }
+}
+
+#[test]
+fn webhook_new_messages_are_opt_in_and_need_their_listener_switch() {
+    let mut env = BTreeMap::from([
+        ("EVENT_WEBHOOK_ENABLED", "yes"),
+        ("EVENT_WEBHOOK_URL", "https://example.invalid/path"),
+        ("EVENT_WEBHOOK_EVENTS", " Message_New "),
+    ]);
+    let c = Config::from_map(&env).unwrap();
+    assert!(c.event_webhook.enabled && c.warnings.is_empty());
+    assert_eq!(
+        c.event_webhook.events.iter().collect::<Vec<_>>(),
+        ["message_new"]
+    );
+    assert!(!c.listener_summary().join(" ").contains("cannot fire"));
+    env.insert("LISTEN_NEW_MESSAGES", "false");
+    let summary = Config::from_map(&env).unwrap().listener_summary().join(" ");
+    assert!(summary.contains("message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false"));
+}
+
+/// The start line of 9.x, without the URL.
+#[test]
+fn the_webhook_start_line_names_the_method_events_and_chat_count() {
+    let mut env = BTreeMap::from([
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_URL", "https://private.invalid/secret"),
+    ]);
+    let line = |env: &BTreeMap<_, _>| {
+        let lines = Config::from_map(env).unwrap().listener_summary();
+        assert!(!lines.join(" ").contains("private.invalid"));
+        let mut lines = lines.into_iter();
+        lines.find(|l| l.starts_with("EVENT_WEBHOOK enabled"))
+    };
+    let all = "EVENT_WEBHOOK enabled - POST on message_deleted, message_edited";
+    assert_eq!(line(&env).unwrap(), all);
+    env.insert("EVENT_WEBHOOK_METHOD", "put");
+    env.insert("EVENT_WEBHOOK_EVENTS", "message_new,message_deleted");
+    env.insert("EVENT_WEBHOOK_CHAT_IDS", "-2,1,-2");
+    let some =
+        "EVENT_WEBHOOK enabled - PUT on message_deleted, message_new, restricted to 2 chat(s)";
+    assert_eq!(line(&env).unwrap(), some);
+}
+
+#[test]
+fn each_bad_webhook_setting_says_that_the_event_webhook_is_disabled() {
+    for (key, bad) in [
+        ("EVENT_WEBHOOK_URL", "ftp://private.invalid/secret"),
+        ("EVENT_WEBHOOK_METHOD", "secret"),
+        ("EVENT_WEBHOOK_HEADERS", "secret"),
+        ("EVENT_WEBHOOK_EVENTS", "secret"),
+        ("EVENT_WEBHOOK_CHAT_IDS", "secret"),
+    ] {
+        let mut env = BTreeMap::from([
+            ("EVENT_WEBHOOK_ENABLED", "true"),
+            ("EVENT_WEBHOOK_URL", "https://private.invalid/secret"),
+        ]);
+        env.insert(key, bad);
+        let warnings = Config::from_map(&env).unwrap().warnings;
+        let [warning] = &warnings[..] else {
+            panic!("{warnings:?}")
+        };
+        assert!(warning.starts_with(key), "{warning}");
+        assert!(warning.ends_with(" - event webhook disabled"), "{warning}");
+        assert!(!warning.contains("secret") && !warning.contains("private.invalid"));
     }
 }
 

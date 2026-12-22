@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Which image names a build publishes to, and when a floating image tag can move.
 
-From 10.0.0 the images are drumsergio/archive-tg and drumsergio/archive-tg-viewer.
-Every 10.x build also goes to the old drumsergio/telegram-archive[-viewer] names
-with the same digest; 9.x stays on the old names only and v11 drops them.
+Every release goes to drumsergio/telegram-archive and
+drumsergio/telegram-archive-viewer, and to no other repository.
 """
 
 import hashlib
@@ -23,8 +22,8 @@ CHECK = ROOT / ".github" / "scripts" / "check_manifest_arches.py"
 ALIASES = ROOT / ".github" / "scripts" / "release_aliases.py"
 
 PUBLISH = {
-    "docker-publish": ("drumsergio/archive-tg", "drumsergio/telegram-archive"),
-    "docker-publish-viewer": ("drumsergio/archive-tg-viewer", "drumsergio/telegram-archive-viewer"),
+    "docker-publish": "drumsergio/telegram-archive",
+    "docker-publish-viewer": "drumsergio/telegram-archive-viewer",
 }
 DIGEST = "sha256:" + "a" * 64
 PLATFORMS = [
@@ -69,49 +68,6 @@ def workflow_env(workflow: str) -> dict[str, str]:
     return env
 
 
-def outputs(path: Path) -> dict[str, str]:
-    """Parse a GITHUB_OUTPUT file with plain and heredoc entries."""
-    result, lines = {}, iter(path.read_text().splitlines())
-    for line in lines:
-        if "<<" in line and "=" not in line:
-            key, end = line.split("<<", 1)
-            body = []
-            for item in lines:
-                if item == end:
-                    break
-                body.append(item)
-            result[key] = "\n".join(body)
-        else:
-            key, _, value = line.partition("=")
-            result[key] = value
-    return result
-
-
-def choose_names(workflow, tmp_path, event, ref, dispatch="", version="10.0.0"):
-    work = tmp_path / "work"
-    work.mkdir(exist_ok=True)
-    (work / "pyproject.toml").write_text(
-        f'[project]\nname = "x"\nversion = "{version}"\n\n[tool.x]\nversion = "0.0.1"\n'
-    )
-    output = tmp_path / "names-output"
-    output.write_text("")
-    result = subprocess.run(
-        ["/bin/bash", "-c", run_block(workflow, "id: names\n")],
-        cwd=work,
-        env={
-            **workflow_env(workflow),
-            "PATH": os.environ["PATH"],
-            "GITHUB_EVENT_NAME": event,
-            "GITHUB_REF": ref,
-            "DISPATCH_TAG": dispatch,
-            "GITHUB_OUTPUT": str(output),
-        },
-        text=True,
-        capture_output=True,
-    )
-    return result, outputs(output)
-
-
 def fake_docker(tmp_path):
     docker = tmp_path / "docker"
     docker.write_text(
@@ -136,74 +92,37 @@ def fake_git(tmp_path, tags):
     git.chmod(0o755)
 
 
+def test_the_workflows_name_only_the_two_image_repositories():
+    names = {
+        name
+        for path in WORKFLOWS.glob("*.yml")
+        for name in re.findall(r"\bdrumsergio/[\w.-]+", path.read_text(encoding="utf-8"))
+    }
+    assert names == set(PUBLISH.values())
+
+
 @pytest.mark.parametrize(
-    ("event", "ref", "dispatch", "version", "expected"),
+    ("ref", "extra", "aliases"),
     [
-        ("push", "refs/tags/v9.14.3", "", "10.0.0", ["legacy"]),
-        ("push", "refs/tags/v9.15.0-rc.1", "", "10.0.0", ["legacy"]),
-        ("push", "refs/tags/v10.0.0", "", "9.14.2", ["new", "legacy"]),
-        ("push", "refs/tags/v10.0.0-rc.1", "", "9.14.2", ["new", "legacy"]),
-        ("push", "refs/tags/v10.7.3", "", "10.0.0", ["new", "legacy"]),
-        ("push", "refs/tags/v11.0.0", "", "10.0.0", ["new"]),
-        ("push", "refs/tags/v12.2.0", "", "10.0.0", ["new"]),
-        ("push", "refs/heads/main", "", "10.0.0", ["new", "legacy"]),
-        ("push", "refs/heads/main", "", "10.4.0", ["new", "legacy"]),
-        ("push", "refs/heads/main", "", "11.0.0", ["new"]),
-        ("push", "refs/heads/main", "", "9.14.2", ["legacy"]),
-        ("workflow_dispatch", "refs/heads/main", "v9.14.2", "11.0.0", ["legacy"]),
-        ("workflow_dispatch", "refs/heads/main", "v10.0.0", "11.0.0", ["new", "legacy"]),
-        ("workflow_dispatch", "refs/heads/main", "v11.1.0", "10.0.0", ["new"]),
-        ("workflow_dispatch", "refs/heads/main", "", "10.2.0", ["new", "legacy"]),
-        ("workflow_dispatch", "refs/heads/main", "", "11.0.0", ["new"]),
+        ("refs/tags/v9.9.1", [], ["9.9"]),
+        ("refs/tags/v9.10.0", None, ["9", "9.10"]),
+        ("refs/tags/v9.14.4", [], ["9.14"]),
+        ("refs/tags/v9.15.0", [], ["9", "9.15"]),
+        ("refs/tags/v9.14.2", [], []),
+        ("refs/tags/v10.0.0-rc.1", [], []),
+        ("refs/tags/v10.0.0", [], ["latest", "10", "10.0"]),
+        ("refs/tags/v10.0.1", ["10.0.1", "10.1.0"], ["10.0"]),
+        # A 9.x fix after 10.0 moves only the 9 lines, never latest.
+        ("refs/tags/v9.15.1", ["9.15.1", "10.1.0"], ["9", "9.15"]),
+        ("refs/tags/v11.0.0", ["11.0.0"], ["latest", "11", "11.0"]),
+        # A 10.x fix after v11 moves 10 and 10.1, never latest.
+        ("refs/tags/v10.1.1", ["10.1.0", "10.1.1", "11.0.0"], ["10", "10.1"]),
+        ("refs/tags/v10.0.2", ["10.0.2", "10.1.0", "11.0.0"], ["10.0"]),
     ],
 )
-def test_image_names_follow_the_release_line(publish, event, ref, dispatch, version, expected, tmp_path):
+def test_release_aliases(publish, ref, extra, aliases, tmp_path):
     name, workflow = publish
-    result, out = choose_names(workflow, tmp_path, event, ref, dispatch, version)
-    assert result.returncode == 0, result.stdout + result.stderr
-    new, legacy = PUBLISH[name]
-    names = [{"new": new, "legacy": legacy}[role] for role in expected]
-    assert out["list"].split() == names
-    assert out["images"].splitlines() == names
-
-
-@pytest.mark.parametrize(
-    ("ref", "version"),
-    [("refs/tags/v10", "10.0.0"), ("refs/tags/v010.0.0", "10.0.0"), ("refs/heads/main", "")],
-)
-def test_image_names_refuse_an_unknown_release_line(workflow, ref, version, tmp_path):
-    result, out = choose_names(workflow, tmp_path, "push", ref, version=version)
-    assert result.returncode == 1 and "Cannot tell the release line" in result.stdout
-    assert out == {}
-
-
-@pytest.mark.parametrize(
-    ("ref", "extra", "aliases", "roles"),
-    [
-        ("refs/tags/v9.9.1", [], ["9.9"], ["legacy"]),
-        ("refs/tags/v9.10.0", None, ["9", "9.10"], ["legacy"]),
-        ("refs/tags/v9.14.4", [], ["9.14"], ["legacy"]),
-        ("refs/tags/v9.15.0", [], ["9", "9.15"], ["legacy"]),
-        ("refs/tags/v9.14.2", [], [], ["legacy"]),
-        ("refs/tags/v10.0.0-rc.1", [], [], ["new", "legacy"]),
-        ("refs/tags/v10.0.0", [], ["latest", "10", "10.0"], ["new", "legacy"]),
-        ("refs/tags/v10.0.1", ["10.0.1", "10.1.0"], ["10.0"], ["new", "legacy"]),
-        # A 9.x fix after the rename moves only the 9 lines, only on the old names.
-        ("refs/tags/v9.15.1", ["9.15.1", "10.1.0"], ["9", "9.15"], ["legacy"]),
-        # v11 owns latest on the new names; the old names keep the last 10.x.
-        ("refs/tags/v11.0.0", ["11.0.0"], ["latest", "11", "11.0"], ["new"]),
-        # A 10.x fix after v11 moves 10 and 10.1 on both names, never latest.
-        ("refs/tags/v10.1.1", ["10.1.0", "10.1.1", "11.0.0"], ["10", "10.1"], ["new", "legacy"]),
-        ("refs/tags/v10.0.2", ["10.0.2", "10.1.0", "11.0.0"], ["10.0"], ["new", "legacy"]),
-    ],
-)
-def test_release_aliases_move_together_on_every_name(publish, ref, extra, aliases, roles, tmp_path):
-    name, workflow = publish
-    result, out = choose_names(workflow, tmp_path, "push", ref)
-    assert result.returncode == 0, result.stdout + result.stderr
-    new, legacy = PUBLISH[name]
-    images = [{"new": new, "legacy": legacy}[role] for role in roles]
-    assert out["list"].split() == images
+    image = PUBLISH[name]
     tags = ["9.9.1", "9.10.0", "10.0.0", "11.0.0-rc.1"]
     if extra is not None:
         tags += ["9.14.2", "9.14.4", "9.15.0", *extra]
@@ -217,7 +136,7 @@ def test_release_aliases_move_together_on_every_name(publish, ref, extra, aliase
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": ref,
             "DIGEST": DIGEST,
-            "IMAGES": out["list"],
+            **workflow_env(workflow),
             "CALLS": str(calls),
             "GOOD": DIGEST,
             "BAD": NEVER,
@@ -226,10 +145,9 @@ def test_release_aliases_move_together_on_every_name(publish, ref, extra, aliase
         check=True,
     )
     inspect = "buildx imagetools inspect --format {{json .Manifest}}"
-    assert calls.read_text().splitlines() == [f"{inspect} {image}@{DIGEST}" for image in images] + [
+    assert calls.read_text().splitlines() == [f"{inspect} {image}@{DIGEST}"] + [
         cmd
         for alias in aliases
-        for image in images
         for cmd in (
             f"buildx imagetools create --tag {image}:{alias} {image}@{DIGEST}",
             f"{inspect} {image}:{alias}",
@@ -240,18 +158,18 @@ def test_release_aliases_move_together_on_every_name(publish, ref, extra, aliase
 @pytest.mark.parametrize(
     ("bad", "platforms", "moved"),
     [
-        # The old name lacks the built digest: nothing moves on either name.
-        ("{legacy}@", PLATFORMS, 0),
+        # The repository lacks the built digest: nothing moves.
+        ("{image}@", PLATFORMS, 0),
         # An alias that reads back as another digest stops the run at once.
-        ("{legacy}:latest", PLATFORMS, 2),
-        ("{new}:10", PLATFORMS, 3),
+        ("{image}:latest", PLATFORMS, 1),
+        ("{image}:10", PLATFORMS, 2),
         # A single-architecture index never becomes an alias.
         (NEVER, PLATFORMS[:1], 0),
     ],
 )
 def test_promotion_stops_on_digest_or_architecture_drift(publish, bad, platforms, moved, tmp_path):
     name, workflow = publish
-    new, legacy = PUBLISH[name]
+    image = PUBLISH[name]
     fake_git(tmp_path, ["9.15.0", "10.0.0"])
     calls = fake_docker(tmp_path)
     result = subprocess.run(
@@ -262,10 +180,10 @@ def test_promotion_stops_on_digest_or_architecture_drift(publish, bad, platforms
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": "refs/tags/v10.0.0",
             "DIGEST": DIGEST,
-            "IMAGES": f"{new} {legacy}",
+            **workflow_env(workflow),
             "CALLS": str(calls),
             "GOOD": DIGEST,
-            "BAD": bad.format(new=new, legacy=legacy),
+            "BAD": bad.format(image=image),
             "PLATFORMS": json.dumps(platforms),
         },
         capture_output=True,
@@ -276,8 +194,7 @@ def test_promotion_stops_on_digest_or_architecture_drift(publish, bad, platforms
     assert len(created) == moved
 
 
-@pytest.mark.parametrize("digest", ["", DIGEST])
-def test_promotion_needs_a_digest_and_names(workflow, digest, tmp_path):
+def test_promotion_needs_a_digest(workflow, tmp_path):
     fake_git(tmp_path, ["10.0.0"])
     calls = fake_docker(tmp_path)
     result = subprocess.run(
@@ -287,8 +204,8 @@ def test_promotion_needs_a_digest_and_names(workflow, digest, tmp_path):
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": "refs/tags/v10.0.0",
-            "DIGEST": digest,
-            "IMAGES": "",
+            "DIGEST": "",
+            **workflow_env(workflow),
             "CALLS": str(calls),
             "GOOD": DIGEST,
             "BAD": NEVER,
@@ -338,12 +255,12 @@ def test_cannot_promote_without_a_confirmed_release(tmp_path, script):
 
 @pytest.mark.parametrize(
     ("bad", "ok"),
-    [(NEVER, True), ("{legacy}:v10.0.0", False), ("{new}:10.0.0", False)],
+    [(NEVER, True), ("{image}:v10.0.0", False), ("{image}:10.0.0", False)],
 )
 def test_every_pushed_tag_must_be_the_built_digest(publish, bad, ok, tmp_path):
     name, workflow = publish
-    new, legacy = PUBLISH[name]
-    tags = [f"{image}:{tag}" for image in (new, legacy) for tag in ("10.0.0", "v10.0.0")]
+    image = PUBLISH[name]
+    tags = [f"{image}:{tag}" for tag in ("10.0.0", "v10.0.0")]
     calls = fake_docker(tmp_path)
     result = subprocess.run(
         ["/bin/bash", "-c", run_block(workflow, "Verify every pushed tag")],
@@ -354,7 +271,7 @@ def test_every_pushed_tag_must_be_the_built_digest(publish, bad, ok, tmp_path):
             "DIGEST": DIGEST,
             "CALLS": str(calls),
             "GOOD": DIGEST,
-            "BAD": bad.format(new=new, legacy=legacy),
+            "BAD": bad.format(image=image),
             "PLATFORMS": json.dumps(PLATFORMS),
         },
         capture_output=True,
@@ -404,7 +321,7 @@ def test_the_verify_gate_refuses_an_empty_digest(workflow, tmp_path):
         cwd=ROOT,
         env={
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
-            "TAGS": "drumsergio/archive-tg:10.0.0",
+            "TAGS": "drumsergio/telegram-archive:10.0.0",
             "DIGEST": "",
             "CALLS": str(calls),
             "GOOD": DIGEST,
@@ -439,13 +356,12 @@ def test_manifest_check(index, args, ok):
 
 def test_publish_workflow_shape(publish):
     name, workflow = publish
-    new, legacy = PUBLISH[name]
-    assert workflow_env(workflow) == {"DOCKER_IMAGE": new, "LEGACY_DOCKER_IMAGE": legacy}
+    assert workflow_env(workflow) == {"DOCKER_IMAGE": PUBLISH[name]}
     build = workflow.split("  build-and-push:\n", 1)[1].split("    steps:", 1)[0]
     if "    if:" in build:
         assert "github.ref == 'refs/heads/main'" in build
     metadata = workflow.split("id: meta\n", 1)[1].split("\n      - name:", 1)[0]
-    assert "images: ${{ steps.names.outputs.images }}" in metadata
+    assert "images: ${{ env.DOCKER_IMAGE }}\n" in metadata
     assert "flavor: latest=false" in metadata
     rules = [line.strip() for line in metadata.splitlines() if line.strip().startswith("type=")]
     assert len(rules) == 5
@@ -458,13 +374,9 @@ def test_publish_workflow_shape(publish):
     build_job, promote = workflow.split("  promote:\n", 1)
     assert "concurrency:" not in build_job
     assert "digest: ${{ steps.build.outputs.digest }}" in build_job
-    assert "images: ${{ steps.names.outputs.list }}" in build_job
-    # Names come from the checked-out version and feed the metadata step.
-    assert build_job.index("ref: ${{ needs.test.outputs.resolved_sha }}") < build_job.index("id: names")
-    assert build_job.index("id: names") < build_job.index("id: meta")
+    assert build_job.index("ref: ${{ needs.test.outputs.resolved_sha }}") < build_job.index("id: meta")
     assert "needs: build-and-push" in promote
     assert "DIGEST: ${{ needs.build-and-push.outputs.digest }}" in promote
-    assert "IMAGES: ${{ needs.build-and-push.outputs.images }}" in promote
     role = "viewer" if name.endswith("viewer") else "backup"
     assert f"group: release-aliases-{role}\n      queue: max" in promote
     assert "release_aliases.py)" not in build_job
@@ -477,11 +389,10 @@ def test_publish_workflow_shape(publish):
     assert workflow.index("Verify every pushed tag") < workflow.index("Promote the verified digest")
 
 
-def test_both_publish_workflows_share_one_names_rule():
-    blocks = {
-        name: run_block((WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8"), "id: names\n") for name in PUBLISH
-    }
-    assert len(set(blocks.values())) == 1
+def test_both_publish_workflows_share_the_registry_steps():
+    texts = [(WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8") for name in PUBLISH]
+    for step in ("Verify every pushed tag", "Promote the verified digest"):
+        assert len({run_block(text, step) for text in texts}) == 1
 
 
 @pytest.mark.parametrize(
@@ -526,42 +437,24 @@ def test_manual_dispatch_versions(workflow, tag, tmp_path):
 DEV = (WORKFLOWS / "docker-publish-dev.yml").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    ("version", "backup", "viewer"),
-    [
-        ("9.14.2", ["drumsergio/telegram-archive:dev"], ["drumsergio/telegram-archive-viewer:dev"]),
-        (
-            "10.0.0",
-            ["drumsergio/archive-tg:dev", "drumsergio/telegram-archive:dev"],
-            ["drumsergio/archive-tg-viewer:dev", "drumsergio/telegram-archive-viewer:dev"],
-        ),
-        ("11.0.0", ["drumsergio/archive-tg:dev"], ["drumsergio/archive-tg-viewer:dev"]),
-    ],
-)
-def test_dev_images_follow_the_same_names_rule(version, backup, viewer, tmp_path):
-    result, out = choose_names(DEV, tmp_path, "workflow_dispatch", "refs/heads/main", version=version)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert out == {"backup": ",".join(backup), "viewer": ",".join(viewer)}
-
-
-def test_dev_images_push_each_target_once_to_every_name():
+def test_dev_images_push_each_target_once_to_its_repository():
+    assert list(workflow_env(DEV).values()) == list(PUBLISH.values())
     builds = DEV.split("uses: docker/build-push-action@")[1:]
     assert len(builds) == 2
-    assert "target: backup" in builds[0] and "tags: ${{ steps.names.outputs.backup }}" in builds[0]
-    assert "target: viewer" in builds[1] and "tags: ${{ steps.names.outputs.viewer }}" in builds[1]
-    assert DEV.index("id: names") < DEV.index("uses: docker/build-push-action@")
-    assert "platforms: linux/amd64\n" in builds[0] and "platforms: linux/amd64\n" in builds[1]
+    for build, target, variable in zip(
+        builds, ("backup", "viewer"), ("DOCKER_IMAGE", "DOCKER_IMAGE_VIEWER"), strict=True
+    ):
+        assert f"target: {target}\n" in build and f"tags: ${{{{ env.{variable} }}}}:dev\n" in build
+        assert "platforms: linux/amd64\n" in build
 
 
-def test_docker_hub_pages_cover_every_published_name():
+def test_docker_hub_pages_cover_the_two_repositories():
     text = (WORKFLOWS / "dockerhub-description.yml").read_text(encoding="utf-8")
-    pages = dict(re.findall(r'- repository: (\S+)\n\s+description: "([^"]*)"', text))
-    assert set(pages) == {name for pair in PUBLISH.values() for name in pair}
+    pages = re.findall(r'- repository: (\S+)\n\s+description: "([^"]*)"', text)
+    assert [name for name, _ in pages] == list(PUBLISH.values())
     # Docker Hub refuses a short description over 100 characters.
-    assert all(0 < len(description) <= 100 for description in pages.values())
-    for new, legacy in PUBLISH.values():
-        assert f"Old name of {new}:" in pages[legacy] and "v11" in pages[legacy]
-        assert "Old name" not in pages[new]
+    assert all(0 < len(description) <= 100 for _, description in pages)
+    assert "Old name" not in text
 
 
 RC = (WORKFLOWS / "rust-images.yml").read_text(encoding="utf-8")
@@ -615,27 +508,15 @@ def run_rc_publish(tmp_path, version, bad=NEVER):
 
 
 @pytest.mark.skipif(shutil.which("sha256sum") is None, reason="sha256sum is part of every Linux runner")
-@pytest.mark.parametrize(
-    ("version", "roles"),
-    [("v9.15.0-rc.1", ["legacy"]), ("v10.0.0-rc.1", ["new", "legacy"]), ("v11.0.0-rc.2", ["new"])],
-)
-def test_candidate_images_publish_one_digest_under_every_name(version, roles, tmp_path):
+@pytest.mark.parametrize("version", ["v9.15.0-rc.1", "v10.0.0-rc.1", "v11.0.0-rc.2"])
+def test_candidate_images_are_pushed_once_to_their_repository(version, tmp_path):
     result, moves = run_rc_publish(tmp_path, version)
     assert result.returncode == 0, result.stdout + result.stderr
-    pushed = "sha256:" + hashlib.sha256(MANIFEST.encode()).hexdigest()
-    expected = []
-    for image in ("telegram-archive", "telegram-archive-viewer"):
-        suffix = image.removeprefix("telegram-archive")
-        names = [{"new": "archive-tg", "legacy": "telegram-archive"}[role] + suffix for role in roles]
-        primary = f"docker://docker.io/drumsergio/{names[0]}"
-        expected.append(
-            f"podman manifest push --all --digestfile {image}.digest localhost/{image}:{version} {primary}:{version}"
-        )
-        expected += [
-            f"skopeo copy --all --preserve-digests {primary}@{pushed} docker://docker.io/drumsergio/{name}:{version}"
-            for name in names[1:]
-        ]
-    assert moves == expected
+    assert moves == [
+        f"podman manifest push --all --digestfile {image}.digest localhost/{image}:{version}"
+        f" docker://docker.io/drumsergio/{image}:{version}"
+        for image in ("telegram-archive", "telegram-archive-viewer")
+    ]
 
 
 @pytest.mark.skipif(shutil.which("sha256sum") is None, reason="sha256sum is part of every Linux runner")
@@ -643,7 +524,7 @@ def test_candidate_images_publish_one_digest_under_every_name(version, roles, tm
     ("version", "bad"),
     [
         ("v10.0.0-rc.1", "drumsergio/telegram-archive:"),
-        ("v10.0.0-rc.1", "drumsergio/archive-tg-viewer:"),
+        ("v10.0.0-rc.1", "drumsergio/telegram-archive-viewer:"),
         ("v10.0.0", NEVER),
         ("10.0.0-rc.1", NEVER),
     ],

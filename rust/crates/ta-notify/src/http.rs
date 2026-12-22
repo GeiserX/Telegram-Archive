@@ -82,24 +82,28 @@ impl Endpoint {
         })
     }
 
-    async fn post(&self, body: &str) -> Result<reqwest::Response, ()> {
+    async fn post(&self, body: &str) -> Result<reqwest::Response, &'static str> {
         self.client
             .request(self.method.clone(), self.url.clone())
             .headers(self.headers.clone())
             .body(body.to_owned())
             .send()
             .await
-            .map_err(|_| ())
+            .map_err(|e| match e {
+                e if e.is_timeout() => "Timeout",
+                e if e.is_connect() => "ConnectError",
+                _ => "TransportError",
+            })
     }
 
     // Final headers acknowledge an event. A stalled or truncated response
     // body after acceptance must never cause a duplicate delivery.
-    pub(crate) async fn send_headers(&self, body: &str) -> Result<StatusCode, ()> {
+    pub(crate) async fn send_headers(&self, body: &str) -> Result<StatusCode, &'static str> {
         Ok(self.post(body).await?.status())
     }
 
     pub(crate) async fn send(&self, body: &str) -> Result<StatusCode, ()> {
-        let mut response = self.post(body).await?;
+        let mut response = self.post(body).await.map_err(|_| ())?;
         // Drain without retaining the response. An interrupted read is a transport failure.
         while response.chunk().await.map_err(|_| ())?.is_some() {}
         Ok(response.status())

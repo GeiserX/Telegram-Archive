@@ -4,6 +4,7 @@ use ta_db::{optional_viewer_startup, viewer_startup};
 use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot};
 
 pub fn serve() -> ExitCode {
+    ta_db::viewer_log::install();
     // CatchPanicLayer protects the response, but the default hook prints the payload first.
     std::panic::set_hook(Box::new(|_| eprintln!("Viewer panicked")));
     let Ok(runtime) = Runtime::new() else {

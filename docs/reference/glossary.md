@@ -44,7 +44,7 @@ How a deletion is applied, set by `DELETION_MODE`. The default is `soft`, which 
 
 ## Event webhook
 
-An HTTP request the backup sends to another service when the real-time listener applies an edit or a deletion. It needs the listener. The sync pass sends no webhooks. See [Event webhook](../configuration/event-webhook.md).
+An HTTP request the backup sends to another service when the real-time listener applies an edit or a deletion or, when selected, saves a new message. It needs the listener. The backup and the sync pass send no webhooks. See [Event webhook](../configuration/event-webhook.md).
 
 ## FloodWait
 

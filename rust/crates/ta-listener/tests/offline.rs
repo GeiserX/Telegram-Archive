@@ -1125,6 +1125,8 @@ async fn topic_creation_and_channel_deletion_use_separate_gates() {
 mod delivery;
 #[path = "offline/names.rs"]
 mod names;
+#[path = "offline/new_message.rs"]
+mod new_message;
 #[path = "offline/postgres.rs"]
 mod postgres;
 #[path = "offline/reactions.rs"]

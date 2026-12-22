@@ -220,6 +220,7 @@ fn main() -> ExitCode {
         }
         ta_command::Environment::from_map(loaded.effective())
     };
+    ta_say::log_archive(env.get("LOG_LEVEL").unwrap_or_default());
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

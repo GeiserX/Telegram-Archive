@@ -12,6 +12,7 @@ ta-media-db = { path = "../ta-media-db" }
 ta-assets = { path = "../ta-assets" }
 base64 = "0.23"
 chrono = "0.4"
+futures-util = "0.3"
 hex = "0.4"
 indexmap = "2"
 rand = "0.10"

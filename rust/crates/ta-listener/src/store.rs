@@ -192,24 +192,21 @@ pub(super) async fn name_rows(
 /// The event that gives an open page the sender's name. It repeats the edit
 /// fields as they are stored now, so it announces no edit. None for a message
 /// deleted meanwhile.
-pub(super) async fn name_event(
-    db: &Database,
-    account: i32,
-    chat: i64,
-    message: i64,
-) -> Result<Option<Value>> {
+pub(super) async fn name_event(db: &Database, account: i32, r: &Unnamed) -> Result<Option<Value>> {
     type Shown = (Option<String>, Option<String>, Option<Time>, Option<i32>);
     let row: Option<Shown> = read!(
         *db,
         fetch_optional,
         "SELECT sender_name,text,edit_date,edit_hide FROM messages
-         WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND is_deleted=0",
+         WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND sender_id=$4 AND created_at=$5 AND is_deleted=0",
         account,
-        chat,
-        message
+        r.chat,
+        r.message,
+        r.sender,
+        Stamp(r.created)
     );
     Ok(row.map(|(name, text, edited, hidden)| {
-        json!({"chat_id":chat,"message_id":message,"new_text":text,
+        json!({"chat_id":r.chat,"message_id":r.message,"new_text":text,
             "edit_date":edited.map(|d| d.format("%FT%T").to_string()),
             "edit_hide":hidden,"sender_name":name})
     }))
@@ -445,18 +442,21 @@ impl Listener<'_> {
         }
         let now = now.naive_utc();
         let prior = if self.wants(crate::Hook::MessageDeleted, c) {
-            type Deleted = (Option<i64>, Option<String>, Option<String>, Option<String>);
+            type Text = Option<String>;
+            type Deleted = (Option<i64>, Text, Text, Text, Option<i32>);
             let row: Option<Deleted> = rows!(&mut tx,fetch_optional,
                 "SELECT m.sender_id,m.sender_name,m.text,
                    (SELECT f.type FROM media f WHERE f.account_id=m.account_id AND f.chat_id=m.chat_id
-                    AND f.message_id=m.id ORDER BY f.id LIMIT 1)
+                    AND f.message_id=m.id ORDER BY f.id LIMIT 1),m.is_outgoing
                  FROM messages m WHERE m.account_id=$1 AND m.chat_id=$2 AND m.id=$3 AND m.is_deleted=0",
                 a,c,id);
-            row.map(|(sender_id, sender_name, text, media_type)| Before {
+            row.map(|(sender_id, sender_name, text, media_type, out)| Before {
                 sender_id,
                 sender_name,
                 text,
                 media_type,
+                outgoing: out == Some(1),
+                ..Before::default()
             })
         } else {
             None
@@ -597,6 +597,7 @@ type Prior = (
     Option<i64>,
     Option<String>,
     Option<Time>,
+    Option<i32>,
 );
 
 impl Listener<'_> {
@@ -617,7 +618,7 @@ impl Listener<'_> {
         let prior: Option<Prior> = rows!(
             &mut tx,
             fetch_optional,
-            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at,is_outgoing FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
             a,
             c,
             id
@@ -703,11 +704,18 @@ impl Listener<'_> {
                     document: None,
                     reactions: None,
                 };
-                self.archive
+                let inserted = self
+                    .archive
                     .listener()
                     .dispatch(client, &peer, Update::New(m), now)
                     .await?;
-                return Ok((Outcome::Inserted, None, None));
+                // A backup can store the message after the check above.
+                let outcome = if inserted {
+                    Outcome::Inserted
+                } else {
+                    Outcome::Unchanged
+                };
+                return Ok((outcome, None, None));
             }
         }
         // As in 9.x, a service message changes its chat only with a new title. A
@@ -839,7 +847,7 @@ impl Listener<'_> {
         edit: bool,
         replaced: bool,
     ) -> Result<Option<Outcome>> {
-        let (old, date, edited, hidden, raw, sender_id, sender_name, _) = prior;
+        let (old, date, edited, hidden, raw, sender_id, sender_name, _, out) = prior;
         let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
         let text = row["text"].as_str().unwrap_or_default();
         let old_text = old.as_deref().unwrap_or_default();
@@ -965,7 +973,8 @@ impl Listener<'_> {
                     .or_else(|| row["sender_id"].as_i64()),
                 sender_name,
                 text: old,
-                media_type: None,
+                outgoing: out == Some(1),
+                ..Before::default()
             },
         }))
     }

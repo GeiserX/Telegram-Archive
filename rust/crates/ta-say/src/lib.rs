@@ -8,6 +8,9 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
+mod lines;
+pub use lines::{log_archive, log_viewer};
+
 use std::{
     fmt,
     io::{self, Write},

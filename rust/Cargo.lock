@@ -4398,6 +4398,7 @@ dependencies = [
  "base64 0.23.1",
  "reqwest",
  "rustls",
+ "ta-export",
  "webpki-root-certs",
  "webpki-roots",
 ]
@@ -4465,6 +4466,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "futures-util",
  "grammers-session",
  "hex",
  "indexmap 2.15.0",
@@ -4575,7 +4577,9 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-export",
  "ta-http",
+ "ta-say",
  "tempfile",
  "tokio",
 ]
@@ -4602,6 +4606,10 @@ dependencies = [
 [[package]]
 name = "ta-say"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+]
 
 [[package]]
 name = "ta-schedule"

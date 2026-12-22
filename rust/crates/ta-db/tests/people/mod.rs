@@ -29,6 +29,10 @@ const OTHER: Person = [
 ];
 const FULL: Person = [Some("First"), Some("Last"), Some("handle"), PHONE];
 const NOBODY: Person = [None; 4];
+const NO_FIRST: Person = [None, Some("Last"), Some("handle"), PHONE];
+/// Another phone and no name, and what 9.15.1 keeps of FULL after it.
+const ONLY_PHONE: Person = [None, None, None, OTHER[3]];
+const NEW_PHONE: Person = [FULL[0], FULL[1], FULL[2], OTHER[3]];
 /// Not empty, but blank for the importer and for 9.15.1.
 const SPACE: Option<&str> = Some("\u{a0}");
 /// A full object without any name, for a row that has everything.
@@ -50,13 +54,42 @@ const DELETED: Case = Case {
     ..UNNAMED
 };
 
-pub const CASES: [Case; 14] = [
+pub const CASES: [Case; 19] = [
     UNNAMED,
     Case {
         name: "a full user clears a removed username",
         sent: [Some("New"), Some("Last"), None, PHONE],
         kept: [Some("New"), Some("Last"), None, PHONE],
         ..UNNAMED
+    },
+    // 9.15.1 itself gave the next three results, on both databases (#1041).
+    Case {
+        name: "a full user without any name brings a phone",
+        sent: ONLY_PHONE,
+        kept: NEW_PHONE,
+        ..UNNAMED
+    },
+    Case {
+        name: "a full user clears a removed first name",
+        sent: NO_FIRST,
+        kept: NO_FIRST,
+        ..UNNAMED
+    },
+    Case {
+        name: "a deleted account brings a phone",
+        sent: OTHER,
+        kept: NEW_PHONE,
+        ..DELETED
+    },
+    Case {
+        name: "a partial user without any name replaces no phone",
+        sent: ONLY_PHONE,
+        ..PARTIAL
+    },
+    Case {
+        name: "a partial user without a first name clears none",
+        sent: NO_FIRST,
+        ..PARTIAL
     },
     Case {
         name: "a partial user empties nothing",

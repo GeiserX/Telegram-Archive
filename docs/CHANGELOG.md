@@ -10,7 +10,7 @@ See [Upgrading](operations/upgrading.md) for the steps for each release.
 
 [Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)
 
-Archive-TG runs the backup and viewer as one native program. Use `drumsergio/archive-tg` and `drumsergio/archive-tg-viewer`. The old image names receive the same digests through 10.x and retire in v11. SQLite and PostgreSQL stay at archive revision 044.
+Archive-TG runs the backup and viewer as one native program. The images keep their names, `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer`. SQLite and PostgreSQL stay at archive revision 044.
 
 **Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`. An install on `:latest` moves to 10.0 on its next update.
 
@@ -22,6 +22,7 @@ The Community Applications templates now pin `:9`, but Unraid keeps each install
 - Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
 - Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
 - The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
+- Requests to an event webhook, a transcription server, a single sign-on provider or a push service carry `User-Agent: Archive-TG/<version>`. 9.x sent the name of its Python library, so change any firewall rule that allows only that name.
 - PyPI publishes the same native CLI and viewer as `archive-tg` and `telegram-archive` throughout 10.x. Upgrade an existing installation under its current name. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
 
 ## [9.15.1] - 2026-12-19

@@ -134,6 +134,16 @@ impl Report {
                 value.clear();
                 continue;
             }
+            if name == "EVENT_WEBHOOK_EVENTS"
+                && clean
+                    .split(',')
+                    .any(|e| e.trim().eq_ignore_ascii_case("message_new"))
+            {
+                self.rollback.push(
+                    "Before 9.16.0, message_new in EVENT_WEBHOOK_EVENTS turns the webhook off."
+                        .into(),
+                );
+            }
             if name == "PARALLEL_DOWNLOAD_PART_SIZE_KB"
                 && let Some(used) = part_size_fallback(clean)
             {

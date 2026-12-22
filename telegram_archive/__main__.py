@@ -63,13 +63,13 @@ DOCKER USAGE:
   Authentication (first time only):
     docker run -it --rm --env-file .env \\
       -v ./data:/data \\
-      drumsergio/archive-tg:<version> \\
+      drumsergio/telegram-archive:<version> \\
       python -m telegram_archive auth
 
   Start scheduled backups:
     docker run -d --env-file .env \\
       -v ./data:/data \\
-      drumsergio/archive-tg:<version> \\
+      drumsergio/telegram-archive:<version> \\
       python -m telegram_archive schedule
 
 For more information, visit: https://github.com/GeiserX/Archive-TG

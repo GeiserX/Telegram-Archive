@@ -130,6 +130,8 @@ pub struct Listener<'a> {
 struct Envelope<'a> {
     pending: &'a mut Pending,
     own: Option<&'a mut HashSet<String>>,
+    /// The updates that came together, if any.
+    batch: Option<&'a UpdateAndPeers>,
 }
 
 impl<'a> Listener<'a> {
@@ -338,8 +340,9 @@ impl<'a> Listener<'a> {
             };
             self.stats.deletions_applied += 1;
             self.emit(NotificationType::Delete, chat, data).await;
-            if let Some(prior) = prior {
-                self.webhook(Hook::MessageDeleted, chat, id, prior, Some(&date), None)
+            if let Some(mut prior) = prior {
+                prior.date = Some(date);
+                self.webhook(Hook::MessageDeleted, (chat, id), prior, None)
                     .await;
             }
         }
@@ -377,7 +380,7 @@ impl<'a> Listener<'a> {
         envelope: Envelope<'_>,
         at: NaiveDateTime,
     ) -> Result<()> {
-        let Envelope { pending, own } = envelope;
+        let (pending, own, batch) = (envelope.pending, envelope.own, envelope.batch);
         let cfg = &self.config.base.listener;
         let chat = msg.chat();
         let service = matches!(msg, Message::Service(_));
@@ -454,6 +457,7 @@ impl<'a> Listener<'a> {
         if let Some(name) = stored.as_ref().and_then(|s| s.sender_name.as_ref()) {
             row["sender_name"] = json!(name);
         }
+        let stored = stored.as_ref();
         let mut unnamed = stored.map_or_else(Vec::new, |s| self.unnamed(msg, peers, &row, s));
         // The insert has committed. Media and snapshots can fail and
         // replay this same envelope without inserting a second row.
@@ -465,6 +469,35 @@ impl<'a> Listener<'a> {
                 self.stats.new_messages_saved += 1;
             }
             self.log_save(msg, file.as_ref(), edit);
+            // Before the media, which can take minutes or fail. After a gap, an
+            // edit comes before its own new message in one envelope.
+            let new = |(update, _): &(tl::Update, _)| {
+                matches!(classify(update), Event::New(tl::Message::Message(m))
+                    if (marked(&m.peer_id), i64::from(m.id)) == (chat, id))
+            };
+            if self.wants(Hook::MessageNew, chat)
+                && (!edit || batch.is_some_and(|batch| batch.0.iter().any(new)))
+            {
+                // The name is asked for now, not with the viewer's after the media.
+                let waits = stored.map_or_else(Vec::new, |s| self.unnamed(msg, peers, &row, s));
+                let field = |name| row[name].as_str().map(str::to_owned);
+                let message = delivery::Before {
+                    sender_id: row["sender_id"].as_i64(),
+                    sender_name: field("sender_name"),
+                    text: field("text"),
+                    media_type: kind.or_else(|| msg.metadata_kind()).map(str::to_owned),
+                    outgoing: row["is_outgoing"] == 1,
+                    date: Some(msg.date().format("%FT%T+00:00").to_string()),
+                    unnamed: !waits.is_empty(),
+                };
+                let held = self
+                    .webhook(Hook::MessageNew, (chat, id), message, None)
+                    .await;
+                for mut row in waits.into_iter().filter(|_| held) {
+                    row.held = true;
+                    self.names.push(row);
+                }
+            }
         }
         let replacement = storage
             .clone()
@@ -580,16 +613,9 @@ impl<'a> Listener<'a> {
                 if self.wants(Hook::MessageEdited, chat) {
                     prior.media_type = kind.or_else(|| msg.metadata_kind()).map(str::to_owned);
                     // 9.x sends Telegram's edit time with its UTC offset.
-                    let date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
-                    self.webhook(
-                        Hook::MessageEdited,
-                        chat,
-                        id,
-                        prior,
-                        date.as_deref(),
-                        new_text,
-                    )
-                    .await;
+                    prior.date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
+                    self.webhook(Hook::MessageEdited, (chat, id), prior, new_text)
+                        .await;
                 }
             }
             _ => self.stats.edits_skipped += 1,
@@ -608,7 +634,7 @@ impl<'a> Listener<'a> {
         msg: Message<'_>,
         peers: &Peers<'_>,
         row: &Value,
-        stored: store::Stored,
+        stored: &store::Stored,
     ) -> Vec<names::Unnamed> {
         let sender = row["sender_id"].as_i64().unwrap_or_default();
         let unknown = |id: &i64| *id > 0 && peers.identity(*id).is_null();
@@ -625,6 +651,7 @@ impl<'a> Listener<'a> {
                 created: stored.created,
                 service: msg.service().cloned(),
                 shown: false,
+                held: false,
                 _place: self.names.place()?,
             })
         };
@@ -705,6 +732,7 @@ impl<'a> Listener<'a> {
                         Envelope {
                             pending: &mut pending,
                             own: own.as_deref_mut(),
+                            batch: Some(batch),
                         },
                         at,
                     )
@@ -719,6 +747,7 @@ impl<'a> Listener<'a> {
                         Envelope {
                             pending: &mut pending,
                             own: own.as_deref_mut(),
+                            batch: Some(batch),
                         },
                         at,
                     )
@@ -733,6 +762,7 @@ impl<'a> Listener<'a> {
                         Envelope {
                             pending: &mut pending,
                             own: own.as_deref_mut(),
+                            batch: Some(batch),
                         },
                         at,
                     )

@@ -389,6 +389,7 @@ impl Listener<'_> {
                         crate::Envelope {
                             pending: &mut pending,
                             own: Some(&mut own),
+                            batch: None,
                         },
                         at,
                     )

@@ -1,4 +1,4 @@
-mod provider;
+pub(crate) mod provider;
 
 use super::{
     Access, Config, Failure, RequestInfo,

@@ -88,7 +88,10 @@ Opening a listener keeps replay offline. Call `with_delivery` after checking
 the resolved archive account. This uses the existing PostgreSQL pool
 or the configured SQLite viewer push endpoint. The listener awaits each viewer
 push after the corresponding write commits. Applied edits and first deletions
-also queue filtered webhooks with the archived sender and prior text. Delivery
+also queue filtered webhooks with the archived sender and prior text. A message
+that the listener itself stores queues `message_new` once, before its media.
+If its sender's name must be looked up first, the event waits for that lookup
+or for the close, and later events of the same message wait behind it. Delivery
 is best effort. A later failure in the same envelope can replay earlier commits.
 A webhook, viewer push or transcription setting that passed config
 validation but cannot build a client turns that part off instead of failing

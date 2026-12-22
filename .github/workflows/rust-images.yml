@@ -167,10 +167,7 @@ jobs:
               podman manifest add "localhost/$image:$VERSION" "containers-storage:localhost/$image:$arch"
             done
           done
-      # Same names rule as the release workflows: 9.x only under the old
-      # names, 10.x under both, 11+ only under the new names. The first name is
-      # pushed once; every other name is a digest-preserving copy of it, and
-      # each name is read back and must hash to that one digest.
+      # Each image is pushed once, read back and must hash to the pushed digest.
       - name: Publish only the candidate tags and verify every registry manifest
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -182,33 +179,22 @@ jobs:
             echo '::error::Expected vX.Y.Z-rc.N'
             exit 1
           fi
-          major=${BASH_REMATCH[1]}
           # podman and skopeo both read this one login.
           export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
           printf '%s' "$DOCKERHUB_TOKEN" | podman login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
           trap 'podman logout docker.io' EXIT
           for image in telegram-archive telegram-archive-viewer; do
-            suffix=${image#telegram-archive}
-            names=()
-            if (( major >= 10 )); then names+=("drumsergio/archive-tg$suffix"); fi
-            if (( major <= 10 )); then names+=("drumsergio/telegram-archive$suffix"); fi
-            primary="docker://docker.io/${names[0]}"
-            podman manifest push --all --digestfile "$image.digest" "localhost/$image:$VERSION" "$primary:$VERSION"
+            target="docker://docker.io/drumsergio/$image:$VERSION"
+            podman manifest push --all --digestfile "$image.digest" "localhost/$image:$VERSION" "$target"
             digest=$(<"$image.digest")
             [[ $digest == sha256:* ]]
-            for name in "${names[@]:1}"; do
-              skopeo copy --all --preserve-digests "$primary@$digest" "docker://docker.io/$name:$VERSION"
-            done
-            for name in "${names[@]}"; do
-              target="docker://docker.io/$name:$VERSION"
-              skopeo inspect --raw "$target" > manifest.json
-              actual="sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)"
-              if [[ $actual != "$digest" ]]; then
-                echo "::error::$target is $actual, expected $digest"
-                exit 1
-              fi
-              jq -e '
-                [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]
-              ' manifest.json
-            done
+            skopeo inspect --raw "$target" > manifest.json
+            actual="sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)"
+            if [[ $actual != "$digest" ]]; then
+              echo "::error::$target is $actual, expected $digest"
+              exit 1
+            fi
+            jq -e '
+              [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]
+            ' manifest.json
           done

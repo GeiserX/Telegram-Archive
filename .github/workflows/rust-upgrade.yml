@@ -18,7 +18,7 @@ concurrency:
 
 env:
   # The matrix must hold exactly this many tags; change it together with images.json.
-  UPGRADE_TAGS: '36'
+  UPGRADE_TAGS: '39'
   # Tags per shard. Four keeps each runner well under Docker Hub's anonymous pull limit.
   UPGRADE_SHARD_SIZE: '4'
 

@@ -34,12 +34,14 @@ fn event() -> WebhookEvent<'static> {
         old_text: Some("\\old"),
         new_text: Some("a&b = 🎉\n{event}"),
         media_type: None,
+        is_outgoing: true,
     }
 }
 
 struct Request {
     line: String,
     headers: HashMap<String, String>,
+    agents: Vec<String>,
     body: String,
     at: Instant,
 }
@@ -59,6 +61,7 @@ async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) 
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
     let mut headers = HashMap::new();
+    let mut agents = Vec::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).await.unwrap();
@@ -66,6 +69,9 @@ async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) 
             break;
         }
         let (name, value) = header.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("user-agent") {
+            agents.push(value.trim().to_owned());
+        }
         headers.insert(name.to_lowercase(), value.trim().to_owned());
     }
     let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
@@ -83,9 +89,68 @@ async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) 
     Request {
         line,
         headers,
+        agents,
         body: String::from_utf8(bytes).unwrap(),
         at,
     }
+}
+
+/// A web firewall often refuses a request that names no client. 9.x named its
+/// HTTP library.
+#[tokio::test]
+async fn a_request_names_the_program_or_the_configured_agent_once() {
+    let default = format!("Archive-TG/{}", ta_export::APP_VERSION);
+    let own = |name: &str| HashMap::from([(name.to_owned(), "own/1".to_owned())]);
+    for (headers, agent) in [
+        (HashMap::new(), default.as_str()),
+        (own("User-Agent"), "own/1"),
+        (own("USER-AGENT"), "own/1"),
+    ] {
+        let server = bind().await;
+        let mut sender = EventWebhookSender::new(WebhookConfig {
+            headers,
+            ..config(&server)
+        })
+        .unwrap();
+        sender.fire(&event());
+        let request = exchange(&server, 204).await;
+        sender.drain().await;
+        assert_eq!(request.agents, [agent]);
+    }
+}
+
+/// The second event of a message waits while the first one is retried.
+#[tokio::test]
+async fn events_in_order_wait_for_the_retry_of_the_one_before() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        body_template: "{event}".into(),
+        events: [Event::MessageNew, Event::MessageDeleted].into(),
+        ..config(&server)
+    })
+    .unwrap();
+    let kind = |event| WebhookEvent {
+        event,
+        ..self::event()
+    };
+    // Nobody asked for the edit.
+    sender.fire_in_order(
+        &[
+            Event::MessageNew,
+            Event::MessageEdited,
+            Event::MessageDeleted,
+        ]
+        .map(kind),
+        true,
+    );
+    let mut bodies = vec![];
+    for status in [500, 204, 400] {
+        bodies.push(exchange(&server, status).await.body);
+    }
+    sender.drain().await;
+    assert_eq!(bodies, ["message_new", "message_new", "message_deleted"]);
+    let stats = sender.stats();
+    assert_eq!((stats.webhook_sent, stats.webhook_failed), (1, 1));
 }
 
 #[tokio::test]
@@ -108,9 +173,37 @@ async fn default_payload_preserves_types_and_utf8() {
             "event": "message_edited", "account_id": 1, "chat_id": -2,
             "chat_title": "title\n\"A\"", "message_id": 3, "sender_id": "4", "sender_name": "",
             "date": "2024-01-01T00:00:00", "text":"a&b = 🎉\n{event}", "old_text": "\\old",
-            "new_text":"a&b = 🎉\n{event}", "media_type": ""
+            "new_text":"a&b = 🎉\n{event}", "media_type": "", "is_outgoing": 1
         })
     );
+}
+
+#[tokio::test]
+async fn new_messages_fire_only_when_selected() {
+    let server = bind().await;
+    let new_message = WebhookEvent {
+        event: Event::MessageNew,
+        old_text: None,
+        new_text: None,
+        is_outgoing: false,
+        ..event()
+    };
+    let default = EventWebhookSender::new(config(&server)).unwrap();
+    assert!(!default.wants(Event::MessageNew, -2));
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        events: [Event::MessageNew].into(),
+        ..config(&server)
+    })
+    .unwrap();
+    assert!(!sender.wants(Event::MessageEdited, -2));
+    sender.fire(&new_message);
+    let request = exchange(&server, 200).await;
+    sender.drain().await;
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["event"], "message_new");
+    assert_eq!(body["is_outgoing"], 0);
+    assert_eq!(body["new_text"], "");
+    assert_eq!(sender.stats().webhook_sent, 1);
 }
 
 #[tokio::test]
@@ -231,6 +324,26 @@ async fn drops_newest_and_aborts_pending_deliveries() {
             ..Default::default()
         }
     );
+}
+
+/// Events that waited for a name have a bound of their own.
+#[tokio::test]
+async fn a_receiver_that_never_answers_fills_the_queue_only_to_its_bound() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    let pair = [event(), event()];
+    for _ in 0..MAX_WAITED / 2 {
+        sender.fire_in_order(&pair, true);
+    }
+    assert_eq!(sender.stats().webhook_dropped, 0);
+    sender.fire_in_order(&pair, true);
+    assert_eq!(sender.stats().webhook_dropped, 2);
+    // Each place is free again when its delivery ends.
+    timeout(Duration::from_secs(5), sender.close())
+        .await
+        .unwrap();
+    sender.fire_in_order(&pair, true);
+    assert_eq!(sender.stats().webhook_dropped, 2);
 }
 
 #[tokio::test]
@@ -732,4 +845,121 @@ async fn sqlite_push_times_out_when_viewer_stalls_response_body() {
     .expect("HTTP push hung on a stalled response body");
     assert!(!sent);
     peer.abort();
+}
+
+/// What the archive prints about webhooks. The test runs itself again as a
+/// child process, because the program's logger belongs to one process.
+mod lines {
+    use std::process::{Command, Stdio};
+    use ta_notify::event_webhook::*;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    const NAME: &str = "lines::the_program_prints_each_webhook_outcome";
+    const LEVEL: &str = "TA_TEST_LINES_LEVEL";
+
+    async fn child(level: &str) {
+        ta_say::log_archive(level);
+        log::warn!(target: "hyper::client", "a library line with http://fixture.invalid/");
+        log::error!(target: "ta_export", "a fixture line of a part that is not printed");
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut webhook = EventWebhookSender::new(WebhookConfig {
+            url: format!("http://{addr}/fixture-path"),
+            enabled: true,
+            headers: [("Authorization".into(), "fixture-header".into())].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        tokio::spawn(async move {
+            let mut refusals = 3;
+            loop {
+                let (mut peer, _) = server.accept().await.unwrap();
+                let status = if refusals > 0 { 500 } else { 204 };
+                refusals -= i32::from(refusals > 0);
+                tokio::spawn(async move {
+                    let head = format!("HTTP/1.1 {status} x\r\nConnection: close\r\n\r\n");
+                    // Read first: a close with unread bytes sends a reset.
+                    peer.readable().await.unwrap();
+                    let _ = peer.try_read(&mut [0; 4096]);
+                    let _ = peer.write_all(head.as_bytes()).await;
+                    // Then stay until the client has the answer and leaves.
+                    let _ = tokio::io::copy(&mut peer, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        let event = WebhookEvent {
+            event: Event::MessageDeleted,
+            account_id: 1,
+            chat_id: -987654,
+            message_id: 2,
+            chat_title: Some("fixture-title"),
+            sender_id: None,
+            sender_name: Some("fixture-name"),
+            date: None,
+            text: Some("fixture-text"),
+            old_text: None,
+            new_text: None,
+            media_type: None,
+            is_outgoing: false,
+        };
+        // The first is refused three times, the second arrives.
+        for _ in 0..2 {
+            webhook.fire(&event);
+            webhook.drain().await;
+        }
+        for _ in 0..=MAX_IN_FLIGHT {
+            webhook.fire(&event);
+        }
+        webhook.close().await;
+        let unreachable = WebhookConfig {
+            url: "http://127.0.0.1:1/fixture-path".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut webhook = EventWebhookSender::new(unreachable).unwrap();
+        webhook.fire(&event);
+        webhook.drain().await;
+    }
+
+    #[tokio::test]
+    async fn the_program_prints_each_webhook_outcome() {
+        if let Ok(level) = std::env::var(LEVEL) {
+            return child(&level).await;
+        }
+        let start = |level| {
+            let mut again = Command::new(std::env::current_exe().unwrap());
+            again.args(["--exact", NAME, "--nocapture"]);
+            let again = again.env(LEVEL, level).stderr(Stdio::piped());
+            again.stdout(Stdio::null()).spawn().unwrap()
+        };
+        let children = ["", "DEBUG", "ERROR"].map(start);
+        let failed = [
+            "WARNING - Event webhook delivery failed (message_deleted: HTTP 500)",
+            "WARNING - Event webhook delivery failed (message_deleted: ConnectError)",
+        ];
+        let dropped = "DEBUG - Event webhook dropped: 100 deliveries already in flight";
+        let expected = [failed.to_vec(), vec![failed[0], dropped, failed[1]], vec![]];
+        for (child, expected) in children.into_iter().zip(expected) {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stderr).unwrap();
+            for private in ["fixture", "127.0.0.1", "-987654", "hyper"] {
+                assert!(!text.contains(private), "{text}");
+            }
+            let name = " - telegram_archive.event_webhook - ";
+            let lines: Vec<_> = text.lines().filter_map(|l| l.split_once(name)).collect();
+            assert_eq!(lines.len(), text.lines().count(), "{text}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| l.0.len() == "2026-01-01 00:00:00".len())
+            );
+            let lines: Vec<_> = lines.iter().map(|l| l.1).collect();
+            let delivered = "DEBUG - Event webhook delivered (message_deleted)";
+            let arrived = lines.contains(&delivered);
+            assert_eq!(arrived, expected.contains(&dropped), "{text}");
+            let rest: Vec<_> = lines.into_iter().filter(|l| *l != delivered).collect();
+            assert_eq!(rest, expected, "{text}");
+        }
+    }
 }

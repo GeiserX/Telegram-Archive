@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from telegram_archive.event_webhook import (
     DEFAULT_BODY_TEMPLATE,
+    DEFAULT_EVENTS,
     EventWebhookSender,
     auto_filter_for,
     render_template,
@@ -65,6 +66,7 @@ class TestRenderTemplate:
             "old_text": "old\ttext",
             "new_text": 'new "quoted"\ntext',
             "media_type": None,
+            "is_outgoing": 0,
         }
         body = json.loads(render_template(DEFAULT_BODY_TEMPLATE, context))
         assert body["event"] == "message_edited"
@@ -74,6 +76,7 @@ class TestRenderTemplate:
         assert body["text"] == 'new "quoted"\ntext'
         assert body["date"] == "2026-08-22T11:00:05"
         assert body["media_type"] == ""  # None renders blank, body stays valid
+        assert body["is_outgoing"] == 0
 
     def test_values_are_never_re_expanded(self):
         context = {"event": "message_deleted", "text": 'has {event} and {"a":1} inside'}
@@ -199,6 +202,13 @@ class TestEventWebhookSender:
         disabled = EventWebhookSender(_config(event_webhook_enabled=False), stats)
         assert disabled.wants("message_edited", 1) is False
 
+    def test_new_messages_are_not_in_the_fallback_event_set(self):
+        """A config that names no events must never send every new message."""
+        assert {"message_edited", "message_deleted"} == DEFAULT_EVENTS
+        sender = EventWebhookSender(_config(event_webhook_events=None), {})
+        assert sender.wants("message_edited", -1)
+        assert not sender.wants("message_new", -1)
+
     def test_content_type_drives_auto_filter(self):
         form = EventWebhookSender(
             _config(event_webhook_headers={"content-type": "application/x-www-form-urlencoded"}), {}
@@ -212,7 +222,9 @@ class TestEventWebhookSender:
         sender = EventWebhookSender(_config(), stats)
         _StubAsyncClient.script = [_response(200)]
         await _fire_and_wait(
-            sender, "message_edited", {"event": "message_edited", "account_id": 1, "chat_id": 1, "message_id": 2}
+            sender,
+            "message_edited",
+            {"event": "message_edited", "account_id": 1, "chat_id": 1, "message_id": 2, "is_outgoing": 0},
         )
         assert stats.get("webhook_sent") == 1
         client = _StubAsyncClient.instances[0]

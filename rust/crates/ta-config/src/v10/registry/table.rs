@@ -233,13 +233,13 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "EVENT_WEBHOOK_ENABLED",
         Some("false"),
-        "Send edit and deletion events to EVENT_WEBHOOK_URL. Needs the listener.",
+        "Send edit, deletion and, if selected, new-message events to EVENT_WEBHOOK_URL. Needs the listener.",
     )
     .backup(),
     row(
         "EVENT_WEBHOOK_EVENTS",
         Some("message_edited,message_deleted"),
-        "Events to send.",
+        "Events to send: message_new, message_edited, message_deleted. message_new is off by default.",
     )
     .backup(),
     row(
@@ -265,7 +265,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "EXCLUDE_DELETE_EXISTING",
         Some("false"),
-        "Delete what the archive holds for chats in any exclude list.",
+        "Delete what the archive holds for a chat whose exact id is in an exclude list that applies to it.",
     )
     .backup(),
     row(
@@ -728,7 +728,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "SKIP_MEDIA_DELETE_EXISTING",
         Some("false"),
-        "Delete media already downloaded from chats in SKIP_MEDIA_CHAT_IDS.",
+        "Delete media already downloaded from a chat whose exact id is in SKIP_MEDIA_CHAT_IDS.",
     )
     .backup(),
     row(

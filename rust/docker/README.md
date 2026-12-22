@@ -1,7 +1,7 @@
 # Docker images
 
-One Dockerfile builds `drumsergio/archive-tg` and
-`drumsergio/archive-tg-viewer`. Releases publish both as `10.0.0`.
+One Dockerfile builds `drumsergio/telegram-archive` and
+`drumsergio/telegram-archive-viewer`. Releases publish both as `10.0.0`.
 To move a 9.x archive, follow [Upgrading to 10.0](../../docs/operations/upgrading.md#upgrading-to-100).
 [REHEARSAL.md](REHEARSAL.md) is the synthetic test recipe for that move.
 
@@ -126,12 +126,8 @@ a live scheduler or establish full archive parity.
 
 Select `main` and enable **publish** to transfer the tested images to the publish
 job. The run title records the candidate version and source branch. That job uses the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`
-secrets to push and read back both multi-platform manifests. For a 10.x
-candidate, it pushes each image with the `vX.Y.Z-rc.N` tag and copies the
-same digest to its old name.
+secrets to push and read back both multi-platform manifests. It pushes
+`drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer` with
+the `vX.Y.Z-rc.N` tag.
 
-- Backup: `drumsergio/archive-tg` and `drumsergio/telegram-archive`
-- Viewer: `drumsergio/archive-tg-viewer` and `drumsergio/telegram-archive-viewer`
-
-If any push or copy fails, verify all four repositories before using either
-image. The workflow leaves stable, `latest` and `dev` tags alone.
+If a push fails, verify both repositories before using either image. The workflow leaves stable, `latest` and `dev` tags alone.
