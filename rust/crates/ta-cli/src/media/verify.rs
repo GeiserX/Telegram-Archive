@@ -136,7 +136,7 @@ async fn transfer(
         match waited(|| timed(time, reader.save(download, &path, &options))).await {
             Ok(Some(FileOutcome::Saved { .. })) => return Ok(Ok((dir, thumb))),
             Ok(Some(FileOutcome::Exists)) => return Ok(Err(Fetch::Failed)),
-            Ok(None) | Err(Error::RefreshFile | Error::Size) => continue,
+            Ok(None) | Err(Error::RefreshFile | Error::Size | Error::Short) => continue,
             // The next attempt reads the message again for a new location.
             // 9.x waits before it, never after the last attempt
             // (telegram_backup.py:5043-5065).
@@ -750,5 +750,27 @@ mod tests {
         let done = transfer(&db, &source, &cfg, &refresh, &video(), 1).await;
         assert!(source.done().is_empty());
         assert!(matches!(done, Err(Error::Flood { seconds: 3601, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_short_file_in_verification_is_tried_again() {
+        use super::super::tests::{Scripted, strict};
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        for (last, whole) in [(None, true), (Some(Error::Short), false)] {
+            let source = Scripted::new([
+                ("lookup", None),
+                ("save", Some(Error::Short)),
+                ("lookup", None),
+                ("save", last),
+            ]);
+            let done = transfer(&db, &source, &cfg, &strict("2"), &video(), 1)
+                .await
+                .unwrap();
+            source.done();
+            assert_eq!(done.is_ok(), whole);
+            assert!(whole || matches!(done, Err(Fetch::Failed)));
+        }
     }
 }

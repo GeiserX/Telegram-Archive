@@ -1438,3 +1438,18 @@ async fn a_long_wait_for_the_messages_does_not_end_the_retry_pass() {
     .unwrap();
     assert_eq!(attempts, 0);
 }
+
+// 9.x tries a cut download again within the same attempts
+// (telegram_backup.py:4994-5009).
+#[tokio::test]
+async fn a_short_file_in_the_retry_pass_is_tried_again() {
+    let short = || ("save", Some(Error::Short));
+    let source = Scripted::new([short(), short(), ("save", None)]);
+    let done = transferred(&source, "3").await;
+    assert!(done.is_ok(), "{done:?}");
+    source.done();
+
+    let source = Scripted::new([short(), short()]);
+    assert!(transferred(&source, "2").await.is_err());
+    source.done();
+}

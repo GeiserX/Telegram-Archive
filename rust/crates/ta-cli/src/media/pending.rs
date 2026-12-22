@@ -682,7 +682,7 @@ impl Pass<'_> {
                 Ok(Some(FileOutcome::Saved { bytes })) if bytes == live.size as u64 => {
                     return Ok(());
                 }
-                Ok(None) | Err(Error::Size) => continue,
+                Ok(None) | Err(Error::Size | Error::Short) => continue,
                 Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
                     // side or finds no message keeps the current reference,
