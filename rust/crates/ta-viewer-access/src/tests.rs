@@ -175,7 +175,9 @@ async fn lifecycle(db: &Database) {
         VALUES (-1000000000007,'example','channel',0)"
     );
     assert_eq!(
-        store::normalize(db, &[7, -8]).await.unwrap(),
+        ta_db::normalize_display_chat_ids(db, &[7, -8])
+            .await
+            .unwrap(),
         [-1000000000007, -8]
     );
     // Python hashlib.pbkdf2_hmac with the same synthetic salt as text for
