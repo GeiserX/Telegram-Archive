@@ -1377,7 +1377,7 @@ and later 9.x"
     }
 
     #[test]
-    fn write_failures_return_an_error() {
+    fn only_a_failed_stdout_write_is_an_error() {
         let r = backup();
         let mut err = Vec::<u8>::new();
         let code = run_with(&TEST_REGISTRY, &args(&["show"]), &r, &mut Broken, &mut err);
@@ -1395,7 +1395,8 @@ and later 9.x"
             &mut Vec::<u8>::new(),
             &mut Broken,
         );
-        assert_eq!(code, EXIT_IO);
+        // Diagnostics are best effort: the command's own result stands.
+        assert_eq!(code, EXIT_USAGE);
     }
 
     #[test]

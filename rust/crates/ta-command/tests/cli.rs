@@ -1426,36 +1426,125 @@ fn loaded_warnings_are_printed_once_whatever_the_command_does() {
     assert_warned_once_before(&stderr, "missing required Telegram credentials");
 }
 
-#[test]
-fn a_warning_that_cannot_be_written_does_not_stop_the_command() {
-    struct Broken;
-    impl std::io::Write for Broken {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::BrokenPipe.into())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+/// A stream whose reader went away.
+struct Broken;
+
+impl std::io::Write for Broken {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
     }
-    // At WARNING the settings summary, which is not best effort, is not written.
-    let mut f = Fixture::new(&BAD_URLS);
-    f.env = Environment::from_map(
-        f.env
-            .values()
-            .clone()
-            .into_iter()
-            .chain([("LOG_LEVEL".to_owned(), "WARNING".to_owned())]),
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+// Default logging, so the settings summary goes to stderr as well.
+#[test]
+fn a_closed_stderr_stops_no_command() {
+    const CONTAINER: (&str, &str) = ("TA_CONTAINER_MIGRATE", "1");
+    let run_with_closed_stderr = |extra: &[(&str, &str)], entry: &str, command: &str| {
+        let mut f = Fixture::new(&[&BAD_URLS[..], extra].concat());
+        f.handler.migrate_warnings = vec!["synthetic migration notice".into()];
+        let code = block_on(run(
+            entry,
+            [command],
+            &mut f.env,
+            &mut f.handler,
+            &mut vec![],
+            &mut Broken,
+        ));
+        (code, f.handler.calls.join(", "))
+    };
+    assert_eq!(
+        [
+            run_with_closed_stderr(&[], BIN, "stats"),
+            run_with_closed_stderr(&[], "src", "stats"),
+            run_with_closed_stderr(&[CONTAINER], BIN, "stats"),
+            run_with_closed_stderr(&[], BIN, "migrate"),
+        ],
+        [
+            "stats",
+            "stats",
+            "migrate default, stats",
+            "migrate default"
+        ]
+        .map(|calls| (0, calls.to_owned()))
     );
+}
+
+#[test]
+fn a_closed_stdout_still_ends_the_command() {
+    let mut f = Fixture::new(&[]);
+    let mut err = vec![];
     let code = block_on(run(
         BIN,
-        ["stats"],
+        ["migrate"],
         &mut f.env,
         &mut f.handler,
-        &mut vec![],
         &mut Broken,
+        &mut err,
     ));
     assert_eq!(
-        (code, f.handler.calls.as_slice()),
-        (0, &["stats".to_owned()][..])
+        (code, String::from_utf8(err).unwrap()),
+        (141, String::new())
     );
+}
+
+// The binary validates before it runs anything, so it warns whatever fails
+// later. A direct run must do the same.
+#[test]
+fn direct_run_warns_once_before_a_failure_that_precedes_the_settings() {
+    let mut f = Fixture::new(&BAD_URLS);
+    let file = f.root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let (_, stderr) = f.expect(BIN, &["--data-dir", file.to_str().unwrap(), "stats"], 1);
+    assert_warned_once_before(&stderr, "I/O error");
+}
+
+#[test]
+fn direct_run_warns_once_before_an_invalid_setting() {
+    let mut f = Fixture::new(&[&BAD_URLS[..], &[("TELEGRAM_API_ID", "bad")]].concat());
+    let (_, stderr) = f.expect(BIN, &["stats"], 1);
+    assert_warned_once_before(&stderr, "TELEGRAM_API_ID must be the numeric API ID");
+}
+
+#[test]
+fn direct_run_warns_once_before_a_usage_error() {
+    let mut f = Fixture::new(&BAD_URLS);
+    let (_, stderr) = f.expect(BIN, &["no-such-command"], 2);
+    assert_warned_once_before(&stderr, "invalid choice");
+}
+
+#[test]
+fn a_loaded_environment_keeps_its_warnings_in_a_second_run() {
+    use ta_config::v10::{Loaded, Role};
+    let f = Fixture::new(&BAD_URLS);
+    let mut values = f.env.values().clone();
+    values.insert("ENABLE_LISTENER".into(), "false".into());
+    let mut f = Fixture::new(&[]);
+    f.env = Environment::from_loaded(&Loaded::read(Role::Backup, values, None, false));
+    let printed = [(); 2].map(|()| {
+        let (_, stderr) = f.expect(BIN, &["stats"], 0);
+        stderr
+            .matches("EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER")
+            .count()
+    });
+    assert_eq!(printed, [1, 1]);
+}
+
+#[test]
+fn a_loaded_environment_with_a_dotenv_reports_what_the_dotenv_adds() {
+    use ta_config::v10::{Loaded, Role};
+    let mut f = Fixture::new(&[]);
+    fs::write(
+        f.root.path().join(".env"),
+        BAD_URLS
+            .map(|(key, value)| format!("{key}={value}\n"))
+            .concat(),
+    )
+    .unwrap();
+    let loaded = Loaded::read(Role::Backup, f.env.values().clone(), None, false);
+    f.env = Environment::from_loaded(&loaded).with_dotenv_from(f.root.path());
+    let (_, stderr) = f.expect(BIN, &["stats"], 0);
+    assert_warned_once_before(&stderr, "Configuration loaded successfully");
 }
