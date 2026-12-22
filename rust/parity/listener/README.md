@@ -62,8 +62,8 @@ counters and ordered requests on stdout and closes its database before exit.
   message and for an edit of a message the archive lacks, and the name and the
   user row are stored. A refused request leaves the name empty. An update that
   carries the user makes no request. Python runs Telethon's own `get_sender`.
-  9.15.1 asks again for every such message. Rust remembers the answer, so each
-  envelope here holds one message.
+  9.15.1 asks again for every such message. In Rust, the rows that wait share one
+  request, and the next message asks again. Each envelope here holds one message.
 - `people` delivers service messages about a person: added, joined by link, left
   and removed. As in 9.15.1, the line names the first person of the message, and
   reads "Someone" when Telegram refuses the request. 9.15.1 asks twice for a

@@ -77,6 +77,9 @@ for up to five seconds. A lookup that brings no name ends that wait with an
 `edit` event that carries only `name_pending: false`. A later backup fills a
 missing sender name, not a line.
 
+A partial user in an update (`min`) only fills empty name fields. A full one
+replaces the stored fields. 9.x lets a partial user clear them too.
+
 `subscribe` provides best-effort account-tagged viewer events. A subscriber
 must enforce its own visibility rules, tolerate replays and reload on lag.
 Opening a listener keeps replay offline. Call `with_delivery` after checking

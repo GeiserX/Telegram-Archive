@@ -35,9 +35,12 @@ fn constructor(obj: &impl tl::Serializable) -> String {
     name
 }
 
+/// A deleted account has no name, also when its object still carries one.
+/// `min` marks a partial user, which leaves fields out.
 pub fn user(u: &t::User) -> Value {
-    json!({"id":u.id,"first_name":u.first_name,"last_name":u.last_name,"username":u.username,
-        "phone":u.phone,"bot":u.bot,"deleted":u.deleted})
+    let name = |field: &Option<String>| field.clone().filter(|_| !u.deleted);
+    json!({"id":u.id,"first_name":name(&u.first_name),"last_name":name(&u.last_name),
+        "username":name(&u.username),"phone":u.phone,"bot":u.bot,"deleted":u.deleted,"min":u.min})
 }
 
 pub struct Peers<'a> {

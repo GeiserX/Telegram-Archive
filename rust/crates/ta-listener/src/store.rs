@@ -115,9 +115,14 @@ async fn writer(db: &Database, account: i32) -> Result<Tx> {
 /// it moves `updated_at`. All accounts share this table and the account lock
 /// does not cover it, so one statement decides on the row as it is.
 pub(super) async fn fill_user(db: &Database, account: i32, user: &Value) -> Result<()> {
-    let now = Stamp(ta_clock::now().naive_utc());
     let mut tx = writer(db, account).await?;
-    write!(&mut tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
+    fill(&mut tx, user, ta_clock::now().naive_utc()).await?;
+    tx.commit().await
+}
+
+async fn fill(tx: &mut Tx, user: &Value, now: Time) -> Result<()> {
+    let now = Stamp(now);
+    write!(tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET
         username=COALESCE(NULLIF(users.username,''),$2),
         first_name=COALESCE(NULLIF(users.first_name,''),$3),
@@ -126,7 +131,7 @@ pub(super) async fn fill_user(db: &Database, account: i32, user: &Value) -> Resu
         updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
         user["id"].as_i64(),name(user,"username"),name(user,"first_name"),name(user,"last_name"),name(user,"phone"),
         i32::from(user["bot"]==true),now,(user["deleted"]==true).then_some(now));
-    tx.commit().await
+    Ok(())
 }
 
 /// Put the name of `user` into these rows, and return which ones took it. One
@@ -612,6 +617,8 @@ impl Listener<'_> {
             && incoming == &json!({"entities":[]})
             && identity["deleted"] != true
             && user["deleted"] != true
+            && identity["min"] != true
+            && user["min"] != true
             && outgoing == i32::from(sender == Some(self.owner))
             && let (Some(first), Some(sender_id), Some(name)) = (
                 identity["first_name"].as_str(),
@@ -708,8 +715,10 @@ impl Listener<'_> {
             let deleted = (identity["deleted"] == true).then_some(now);
             // As 9.x does, the chat's identity replaces the stored one, and a
             // removed name is cleared. With no identity in the envelope, or for
-            // a deleted or fully unnamed user, the archived names stay.
+            // a deleted or fully unnamed user, the archived names stay. A
+            // partial user only fills empty ones.
             let keep = identity.is_null()
+                || identity["min"] == true
                 || (kind == Some("private")
                     && ["username", "first_name", "last_name"]
                         .iter()
@@ -718,13 +727,16 @@ impl Listener<'_> {
                     last_synced_message_id,created_at,updated_at,account_deleted_at)
                 VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,$7,$8,COALESCE($9,0),0,$10,$10,$11)
                 ON CONFLICT(account_id,id) DO UPDATE SET type=COALESCE($4,chats.type),title=COALESCE($5,chats.title),
-                    username=CASE WHEN $12=1 THEN chats.username ELSE $6 END,
-                    first_name=CASE WHEN $12=1 THEN chats.first_name ELSE $7 END,
-                    last_name=CASE WHEN $12=1 THEN chats.last_name ELSE $8 END,is_forum=COALESCE($9,chats.is_forum),
+                    username=CASE WHEN $12=1 THEN COALESCE(NULLIF(chats.username,''),$6) ELSE $6 END,
+                    first_name=CASE WHEN $12=1 THEN COALESCE(NULLIF(chats.first_name,''),$7) ELSE $7 END,
+                    last_name=CASE WHEN $12=1 THEN COALESCE(NULLIF(chats.last_name,''),$8) ELSE $8 END,is_forum=COALESCE($9,chats.is_forum),
                     updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)",
                 a,c,token,kind,title,name(&identity,"username"),name(&identity,"first_name"),name(&identity,"last_name"),
                 identity["forum"].as_bool().map(i32::from),Stamp(now),deleted.map(Stamp),i32::from(keep));
-            if !service
+            if !service && sender.is_some_and(|s| s > 0) && user["min"] == true {
+                // 9.x clears what a partial user leaves out. That loses data.
+                fill(&mut tx, &user, now).await?;
+            } else if !service
                 && let Some(uid) = sender.filter(|s| *s > 0)
                 && !user.is_null()
             {
@@ -762,7 +774,9 @@ impl Listener<'_> {
             Some(p) => p.7.filter(|_| !edit).map(|created| Stored {
                 created,
                 sender_name: p.6.clone().filter(|n| !n.is_empty()),
-                own_text: !text.is_empty() && p.0.as_deref() == Some(text),
+                own_text: !text.is_empty()
+                    && p.0.as_deref() == Some(text)
+                    && same_action(p.4.as_deref(), incoming),
             }),
         };
         let outcome = if let Some(prior) = prior {
@@ -932,6 +946,16 @@ impl Listener<'_> {
             },
         })
     }
+}
+
+/// The stored row is about the same kind of action as this service message.
+fn same_action(stored: Option<&str>, incoming: &Value) -> bool {
+    let stored: Value = stored
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    ["service_type", "action_type"]
+        .iter()
+        .all(|key| stored[key] == incoming[key])
 }
 
 fn name<'a>(user: &'a Value, field: &str) -> Option<&'a str> {
