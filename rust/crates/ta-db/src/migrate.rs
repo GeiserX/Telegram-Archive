@@ -55,7 +55,7 @@ const PROGRESS_STEPS: i32 = 10_000;
 
 /// [migrate_report] with a progress callback. SQLite file migrations call it
 /// only while executing, so a lock wait produces no heartbeat. PostgreSQL
-/// calls it while CREATE INDEX CONCURRENTLY is in flight, including the
+/// calls it during concurrent index removal and creation, including the
 /// wait for pre-existing writers. In-memory archives never call it.
 pub async fn migrate_report_with_progress(
     db: &Database,
@@ -363,6 +363,12 @@ pub const OPTIONAL_INDEXES: [&str; CHANGE_INDEXES.len()] = {
 /// Optional PostgreSQL change indexes. Check readiness with [Capabilities::has_index].
 pub const POSTGRES_CHANGE_INDEXES: [&str; 1] = ["ix_media_transcripts_event_at"];
 
+fn index_name_conflict(name: &str, table: &str, owner: &str) {
+    ta_say::err!(
+        "Could not build index {name} on {table}. The name is already used on {owner}. Review that table, then rename or drop its index and run migrate again."
+    );
+}
+
 async fn build_transcript_index(
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -377,19 +383,27 @@ async fn build_transcript_index(
     };
     // Resolving the index by name could find a namesake earlier on search_path.
     // Let PostgreSQL quote both identifiers for the standalone DROP statement.
-    let state: Option<(bool, String)> = sqlx::query_as(
-        "SELECT x.indisvalid, pg_catalog.format('%I.%I', n.nspname, i.relname)
-         FROM pg_catalog.pg_index x
-         JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
-         JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace
-         WHERE x.indrelid = to_regclass('media_transcripts') AND i.relname::text = $1",
+    // Index names are unique within a schema. A namesake on another table
+    // in the target schema blocks CREATE even when that index is invalid.
+    let state: Option<(String, bool, String)> = sqlx::query_as(
+        "SELECT t.relname::text, x.indisvalid, pg_catalog.format('%I.%I', n.nspname, i.relname)
+         FROM pg_catalog.pg_class target
+         JOIN pg_catalog.pg_namespace n ON n.oid = target.relnamespace
+         JOIN pg_catalog.pg_class i ON i.relnamespace = n.oid AND i.relname::text = $1
+         JOIN pg_catalog.pg_index x ON x.indexrelid = i.oid
+         JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+         WHERE target.oid = to_regclass('media_transcripts')",
     )
     .bind(name)
     .fetch_optional(guard.as_mut())
     .await?;
     match state {
-        Some((true, _)) => return Ok(()),
-        Some((false, qualified)) => {
+        Some((owner, _, _)) if owner != "media_transcripts" => {
+            index_name_conflict(name, "media_transcripts", &owner);
+            return Ok(());
+        }
+        Some((_, true, _)) => return Ok(()),
+        Some((_, false, qualified)) => {
             // IF NOT EXISTS alone would silently keep the failed build.
             let drop_index = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP INDEX CONCURRENTLY IF EXISTS {qualified}"
@@ -858,9 +872,7 @@ impl Session<'_> {
                 if let Some(owner) = owner
                     && !owner.eq_ignore_ascii_case(table)
                 {
-                    ta_say::err!(
-                        "Could not build index {name} on {table}. The name is already used on {owner}. Review that table, then rename or drop its index and run migrate again."
-                    );
+                    index_name_conflict(name, table, &owner);
                     continue;
                 }
                 // On a large archive one index takes minutes, and the step
