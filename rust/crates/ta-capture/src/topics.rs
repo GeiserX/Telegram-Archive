@@ -63,9 +63,9 @@ impl<S: Source> TelegramClient<'_, S> {
         }
     }
 
-    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) {
+    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) -> Result<()> {
         if peer.id.bot_api_dialog_id() != Some(chat) {
-            return;
+            return Ok(());
         }
         // Release the database connection before asking for any root messages.
         let Ok(ids) = self.store.topic_ids(chat).await else {
@@ -74,7 +74,7 @@ impl<S: Source> TelegramClient<'_, S> {
                 "telegram_backup",
                 "Could not read forum topic IDs for inference."
             );
-            return;
+            return Ok(());
         };
         for id in ids {
             if id <= 0 || self.config.base.should_skip_topic(chat, Some(id)) {
@@ -83,8 +83,13 @@ impl<S: Source> TelegramClient<'_, S> {
             let Ok(root) = i32::try_from(id) else {
                 continue;
             };
-            let Ok(Some(message)) = self.source.lookup_message(peer, root).await else {
-                continue;
+            let message = match self.source.lookup_message(peer, root).await {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(err) => {
+                    crate::ends(&err)?;
+                    continue;
+                }
             };
             if message.id() != root {
                 continue;
@@ -114,6 +119,7 @@ impl<S: Source> TelegramClient<'_, S> {
                 self.count_topic(chat, id);
             }
         }
+        Ok(())
     }
 }
 

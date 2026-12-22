@@ -26,7 +26,7 @@ use store::Store;
 use ta_assets::map::{Location, Previews};
 use ta_backup::{
     Archive, Client, Document, Error, Folder, ForumTopic, HistoryMetadata, Message, Result,
-    SharedDialog, SharedKind, User,
+    Running, SharedDialog, SharedKind, User,
 };
 use ta_config::AccountScopedConfig;
 use ta_db::Database;
@@ -78,6 +78,8 @@ pub struct Report {
     pub topics: usize,
     pub unresolved: usize,
     pub inaccessible: usize,
+    /// Set while the backup runs. The caller ends it after its last step.
+    pub running: Option<Running>,
 }
 
 /// BATCH_SIZE. As in 9.x, zero or less writes every message at once.
@@ -85,12 +87,17 @@ fn batch_size(setting: i64) -> Option<NonZeroUsize> {
     NonZeroUsize::new(setting.max(1).try_into().ok()?)
 }
 
+/// Messages that failed in this run, by chat and ID. A message is given up only
+/// after it fails in two runs, so every repeat inside one run shares this.
+pub type Held = HashSet<(i64, i64)>;
+
 /// Run once per account, serially. The caller owns the authorized account and
 /// migrated database. The account's retry policy applies to every page/chunk.
 pub async fn sweep(
     db: Database,
     account: &Account,
     mut config: AccountScopedConfig<'_>,
+    held: &mut Held,
 ) -> std::result::Result<Report, CaptureError> {
     let e::User::User(me) = account.me() else {
         return Err(Error::Invalid.into());
@@ -127,9 +134,35 @@ pub async fn sweep(
             );
             Default::default()
         });
-    let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
+    let running = archive.begin(Utc::now().naive_utc()).await?;
+    let listing = dialogs::discover(source, &config, me.id, followed, &store);
+    let (running, catalog) = listed(running, listing).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
-    client.run(&archive).await
+    client.report.running = Some(running);
+    client.finish(&archive, held).await
+}
+
+/// A backup that cannot list its chats is over.
+async fn listed(
+    running: Running,
+    listing: impl Future<Output = std::result::Result<Catalog, CaptureError>>,
+) -> std::result::Result<(Running, Catalog), CaptureError> {
+    match listing.await {
+        Ok(catalog) => Ok((running, catalog)),
+        Err(e) => {
+            running.end().await;
+            Err(e)
+        }
+    }
+}
+
+impl Report {
+    /// Clear the in-progress flag of this backup.
+    pub async fn end(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.end().await;
+        }
+    }
 }
 
 fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String)]) {
@@ -281,6 +314,9 @@ struct TelegramClient<'a, S> {
     failure: Option<CaptureError>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
+    held: Held,
+    /// Map previews that a failed chat still needs, for its second try.
+    waiting: BTreeMap<i64, Vec<Location>>,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -315,8 +351,24 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             failure: None,
             rich_paused: None,
             descriptions_paused: false,
+            held: Held::new(),
+            waiting: BTreeMap::new(),
             previews: Previews::history(),
         }
+    }
+
+    /// Run to the end. The caller keeps `held` for a repeat in the same run.
+    async fn finish(
+        &mut self,
+        archive: &Archive,
+        held: &mut Held,
+    ) -> std::result::Result<Report, CaptureError> {
+        self.held = std::mem::take(held);
+        let result = self.run(archive).await;
+        *held = std::mem::take(&mut self.held);
+        // Empty after a success, because the report went to the caller.
+        self.report.end().await;
+        result
     }
 
     async fn run(&mut self, archive: &Archive) -> std::result::Result<Report, CaptureError> {
@@ -335,8 +387,16 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         }
         let before = self.report.completed.len();
         let (adopted, ready) = self.reconcile_migrations().await?;
-        if ready > 0 {
-            self.capture(archive).await?;
+        if ready > 0
+            && let Err(e) = self.capture(archive).await
+        {
+            // The primary chats are saved. The next run captures these.
+            if let CaptureError::Unauthorized
+            | CaptureError::Archive(Error::Interrupted | Error::Unauthorized) = e
+            {
+                return Err(e);
+            }
+            migrations::not_captured(&e);
         }
         if adopted > 0 {
             ta_say::say!(
@@ -354,7 +414,13 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         // Never let one pass report the previous pass's failure.
         self.failure = None;
         let batch = self.batch;
-        let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
+        let now = Utc::now().naive_utc();
+        let mut running = match self.report.running.take() {
+            Some(running) => running,
+            None => archive.begin(now).await?,
+        };
+        let result = archive.run(&mut running, self, now, batch).await;
+        self.report.running = Some(running);
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
@@ -363,8 +429,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         if let Err(Error::Unauthorized) = result {
             return Err(CaptureError::Unauthorized);
         }
-        result?;
-        Ok(())
+        Ok(result?)
     }
 
     fn dialog(&self, id: i64) -> Result<&Dialog> {
@@ -376,7 +441,8 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     async fn finish_maps(&mut self) -> Result<()> {
         let h = self.history.as_mut().ok_or(Error::Invalid)?;
         h.batch_len = 0;
-        for location in h.maps.drain(..) {
+        // A preview leaves the list only when it is done.
+        while let Some(location) = h.maps.first().cloned() {
             if self
                 .previews
                 .capture(
@@ -391,6 +457,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             {
                 self.report.downloads += 1;
             }
+            h.maps.remove(0);
         }
         Ok(())
     }
@@ -409,13 +476,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 self.report.inaccessible += 1;
                 return Ok(());
             }
-            // These two end the sweep. Any other failure costs only this chat.
-            Err(ta_telegram::Error::Stopped) => return Err(Error::Interrupted),
-            Err(ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
-                return Err(Error::Unauthorized);
-            }
             Err(ta_telegram::Error::Flood { seconds, .. }) => return Err(Error::Flood(seconds)),
-            Err(err) => return Err(failed(&mut self.failure, err)),
+            Err(err) => {
+                ends(&err)?;
+                return Err(failed(&mut self.failure, err));
+            }
         };
         if page.next.is_some_and(|id| id <= after) {
             return Err(Error::Invalid);
@@ -461,7 +526,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                         self.rich_paused =
                             Some(Instant::now() + Duration::from_secs(seconds.into()))
                     }
-                    Err(_) => {}
+                    Err(err) => ends(&err)?,
                 }
             }
             let location = match &raw {
@@ -479,7 +544,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                     h.ready.push_back((mapped, fields, location));
                 }
                 Ok(None) => return Err(Error::Invalid),
-                Err(Error::Invalid) => h.progress.failed(&self.store, h.chat, id).await,
+                Err(Error::Invalid) => {
+                    h.progress
+                        .failed(&self.store, h.chat, id, &mut self.held)
+                        .await
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -513,6 +582,18 @@ fn complete_rich(original: &mut ta_telegram::tl::types::Message, rows: Vec<e::Me
 fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
     *slot = Some(err.into());
     Error::Client
+}
+
+/// A stopped client and a rejected session end the run, in an optional step
+/// too. Any other error costs only that step.
+fn ends(err: &ta_telegram::Error) -> Result<()> {
+    match err {
+        ta_telegram::Error::Stopped => Err(Error::Interrupted),
+        ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+            Err(Error::Unauthorized)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl<S: Source> Client for TelegramClient<'_, S> {
@@ -560,11 +641,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         while let Some(c) = cursor {
             let page = match self.source.topics(c).await {
                 Ok(page) => page,
-                Err(_) => {
+                Err(err) => {
+                    ends(&err)?;
                     // Keep any accepted pages. Only a failed listing with no
                     // usable topics warrants the per-root fallback.
                     if topics.is_empty() {
-                        self.infer_topics(chat, peer).await;
+                        self.infer_topics(chat, peer).await?;
                     }
                     break;
                 }
@@ -583,10 +665,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 })
                 .collect();
             let mut icons = std::collections::HashMap::new();
-            if !ids.is_empty()
-                && let Ok(docs) = self.source.icons(&ids).await
-            {
-                for doc in docs {
+            if !ids.is_empty() {
+                let docs = self.source.icons(&ids).await;
+                docs.as_ref().map_or_else(ends, |_| Ok(()))?;
+                for doc in docs.unwrap_or_default() {
                     if let e::Document::Document(d) = doc
                         && let Some(alt) = d.attributes.iter().find_map(|a| match a {
                             e::DocumentAttribute::CustomEmoji(v) if !v.alt.is_empty() => {
@@ -636,7 +718,11 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
-        self.report.unfinished.push(chat);
+        // A second try is not another chat.
+        if !self.report.unfinished.contains(&chat) && !self.report.completed.contains(&chat) {
+            self.report.unfinished.push(chat);
+            self.report.dialogs += 1;
+        }
         let after = i32::try_from(after).map_err(|_| Error::Invalid)?;
         if after < 0 {
             return Err(Error::Invalid);
@@ -650,7 +736,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                         self.descriptions_paused = true;
                         None
                     }
-                    Err(_) => None,
+                    Err(err) => {
+                        ends(&err)?;
+                        None
+                    }
                 }
             } else {
                 None
@@ -684,6 +773,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 .await;
         }
 
+        if let Some(failed) = self.history.take() {
+            self.waiting.insert(failed.chat, failed.maps);
+        }
+        // The messages after the cursor are read again, with their locations.
+        let mut maps = self.waiting.remove(&chat).unwrap_or_default();
+        maps.retain(|location| location.id <= i64::from(after));
         self.history = Some(History {
             peer,
             chat,
@@ -693,7 +788,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             received: None,
             ready: VecDeque::new(),
             batch_len: 0,
-            maps: Vec::new(),
+            maps,
             current: None,
             metadata: None,
             progress: failures::Progress::new(i64::from(after)),
@@ -707,7 +802,6 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         {
             self.live_migrations.insert(chat, target);
         }
-        self.report.dialogs += 1;
         Ok(())
     }
 
@@ -856,7 +950,13 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
-        self.finish_maps().await?;
+        // The batch before these is stored, so the chat itself cannot fail.
+        self.finish_maps().await.inspect_err(|e| {
+            // The writer names a lost connection and tries the chat again.
+            if !matches!(e, Error::Disconnected) {
+                ta_say::say!(Error, "telegram_backup", "Error backing up chat: {e}.")
+            }
+        })?;
         let h = self.history.take().ok_or(Error::Invalid)?;
         if h.chat != chat {
             return Err(Error::Invalid);
@@ -864,7 +964,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         h.progress.finish(&self.store, chat).await;
         // Every page is stored now, or the chat was inaccessible.
         self.report.unfinished.retain(|&id| id != chat);
-        if h.complete {
+        if h.complete && !self.report.completed.contains(&chat) {
             self.report.completed.push(chat);
         }
         match self.source.pins(h.peer).await {
@@ -876,7 +976,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             // (telegram_backup.py:4254-4271). ta-backup keeps the previous
             // list on Client; no failure is recorded for a closed chat.
             Err(e) if transport::inaccessible(&e) => Err(Error::Client),
-            Err(e) => Err(failed(&mut self.failure, e)),
+            Err(e) => {
+                ends(&e)?;
+                Err(failed(&mut self.failure, e))
+            }
         }
     }
 

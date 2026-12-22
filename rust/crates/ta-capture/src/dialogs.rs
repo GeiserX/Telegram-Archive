@@ -258,8 +258,10 @@ impl Catalog {
             }
             // A failed optional lookup is different from a successful empty
             // folder list. Preserve both the live filter and the stored rows.
+            // As in 9.x, a long FloodWait costs only the folders too.
             Err(
                 ta_telegram::Error::Rpc { .. }
+                | ta_telegram::Error::Flood { .. }
                 | ta_telegram::Error::Disconnected
                 | ta_telegram::Error::Protocol
                 | ta_telegram::Error::Reply(_),
@@ -386,14 +388,13 @@ impl Catalog {
             match source.followed_dialog(peer, hints.get(&id).copied()).await {
                 Ok(Some(d)) if d.peer.id == peer && d.kind.is_group => self.insert(id, d),
                 Ok(_) => (),
-                // Only an account-wide failure stops the pass. Any other
-                // leaves this target pending for the next sweep, as 9.x
+                // Only a rejected or stopped session ends the pass. Any other
+                // error leaves this target pending for the next sweep, as 9.x
                 // handles each target on its own.
-                Err(
-                    e @ (ta_telegram::Error::Flood { .. }
-                    | ta_telegram::Error::Unauthorized
-                    | ta_telegram::Error::Stopped),
-                ) => return Err(e.into()),
+                Err(e @ (ta_telegram::Error::Unauthorized | ta_telegram::Error::Stopped)) => {
+                    return Err(e.into());
+                }
+                Err(e @ ta_telegram::Error::Flood { .. }) => migrations::not_captured(&e.into()),
                 Err(_) => (),
             }
         }
@@ -1085,17 +1086,12 @@ mod tests {
         let mut empty = Catalog::default();
         empty.resolve(&scope);
         assert!(scope.folder_snapshot().global_ids.is_empty());
-        assert!(matches!(
-            Catalog::with_folders(
-                Err(ta_telegram::Error::Flood {
-                    seconds: 15,
-                    premium: false
-                }),
-                1,
-                Ids::default()
-            ),
-            Err(CaptureError::Flood { seconds: 15 })
-        ));
+        let flood = ta_telegram::Error::Flood {
+            seconds: 4000,
+            premium: false,
+        };
+        let catalog = Catalog::with_folders(Err(flood), 1, Ids::default()).unwrap();
+        assert!(catalog.folder_lookup_failed);
         assert!(
             Catalog::with_folders(Err(ta_telegram::Error::Unauthorized), 1, Ids::default())
                 .is_err()
