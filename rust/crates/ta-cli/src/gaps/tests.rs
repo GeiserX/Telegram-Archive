@@ -302,6 +302,38 @@ async fn stored_bot_facts_and_exclusions_apply_only_to_automatic_selection() {
     assert_eq!(*scan.source.resolved.lock().unwrap(), [18, 19, 20, 21]);
 }
 
+#[tokio::test]
+async fn gap_exclusions_warn_only_when_the_exclusion_applies() {
+    const CHILD: &str = "TA_TEST_GAP_EXCLUSION_WARNING";
+    if std::env::var_os(CHILD).is_some() {
+        let mut f = Fixture::new(&[1, 5]).await;
+        for whitelist in ["", "17"] {
+            f.config =
+                Config::from_map([("CHAT_IDS", whitelist), ("GLOBAL_EXCLUDE_CHAT_IDS", "17")])
+                    .unwrap();
+            assert_eq!(f.scan([]).chats(Some(CHAT)).await.unwrap(), [CHAT]);
+        }
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gaps::tests::gap_exclusions_warn_only_when_the_exclusion_applies",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.matches("The requested chat is in an exclude list")
+            .count(),
+        1,
+        "{err}"
+    );
+}
+
 #[path = "../../../../ci/capture_exclusions.rs"]
 mod capture_exclusions;
 

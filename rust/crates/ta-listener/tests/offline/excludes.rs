@@ -139,3 +139,47 @@ async fn stored_exclusions_reload_from_original_lists_and_keep_other_stored_chat
         0
     );
 }
+
+#[tokio::test]
+async fn first_contact_keeps_the_written_include_after_reload() {
+    for list in ["GLOBAL_INCLUDE_CHAT_IDS", "PRIVATE_INCLUDE_CHAT_IDS"] {
+        let cfg = config(&[(list, "7")]);
+        let (mut listener, pool) = setup(&cfg).await;
+        sqlx::query("INSERT INTO chats(account_id,id,type,ref,last_synced_message_id) VALUES(1,-7,'group','existing',0)").execute(&pool).await.unwrap();
+        listener.reload_scope().await.unwrap();
+        listener
+            .apply(&mut Offline, &batch(vec![new(msg(7, 1, "first contact"))]))
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(&pool, "SELECT count(*) FROM messages WHERE chat_id=7").await,
+            1,
+            "{list} must still admit user 7"
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_contact_service_cannot_create_an_excluded_chat_from_a_folder() {
+    let cfg = config(&[
+        ("GLOBAL_INCLUDE_FOLDER_IDS", "1"),
+        ("GLOBAL_EXCLUDE_CHAT_IDS", "-11"),
+    ]);
+    cfg.for_account(1)
+        .unwrap()
+        .update_folder_resolved_chat_ids(ta_config::FolderIncludeSnapshot {
+            global_ids: [-11].into(),
+            ..Default::default()
+        });
+    let (mut listener, pool) = setup(&cfg).await;
+    let mut service = rename_and_pin();
+    service.0.truncate(1);
+    listener.apply(&mut Offline, &service).await.unwrap();
+    assert_eq!(
+        (
+            scalar(&pool, "SELECT count(*) FROM chats").await,
+            scalar(&pool, "SELECT count(*) FROM messages").await
+        ),
+        (0, 0)
+    );
+}
