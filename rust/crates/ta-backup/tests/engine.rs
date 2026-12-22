@@ -4273,7 +4273,9 @@ async fn a_long_wait_costs_one_chat(db: &Database, a: &Archive) {
 async fn a_rejected_session_leaves_the_run_unfinished() {
     let (db, pool, _dir, a) = setup().await;
     let two = 2.try_into().unwrap();
-    a.sweep(&mut three_chats(), time(), two).await.unwrap();
+    a.sweep_with_clock(&mut three_chats(), time(), two, time)
+        .await
+        .unwrap();
     let mut client = Transport::new(vec![message(1), attachment(2, 71)]);
     client.chats = vec![47, 48];
     client.downloads.push_back(Err(Error::Unauthorized));
