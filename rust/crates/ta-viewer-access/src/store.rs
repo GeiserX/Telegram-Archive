@@ -538,24 +538,6 @@ pub(super) async fn sweep(db: &Database, cutoff: f64) {
     })
 }
 
-pub(super) async fn normalize(db: &Database, ids: &[i64]) -> Result<Vec<i64>, Error> {
-    let mut normalized = ids.to_vec();
-    for id in &mut normalized {
-        if *id > 0
-            && let Some(marked) = (-1_000_000_000_000i64).checked_sub(*id)
-            && !ids.contains(&marked)
-        {
-            let replace:bool=on_pool!(db,pool,sqlx::query_scalar(
-                "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)"
-            ).bind(*id).bind(marked).fetch_one(pool).await)?;
-            if replace {
-                *id = marked
-            }
-        }
-    }
-    Ok(normalized)
-}
-
 pub(super) async fn audit(
     db: &Database,
     meta: &RequestInfo,

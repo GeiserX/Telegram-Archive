@@ -5,6 +5,9 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+test-router = []
+
 [dependencies]
 ta-config = { path = "../ta-config" }
 ta-clock = { path = "../ta-clock" }
@@ -28,6 +31,7 @@ ta-viewer-admin = { path = "../ta-viewer-admin" }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+ta-db = { path = "../ta-db", features = ["test-log"] }
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }

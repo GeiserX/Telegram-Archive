@@ -276,6 +276,8 @@ enum Shown {
     Count(usize),
     /// A phone number: print the masked form only.
     Phone(String),
+    /// A URL whose userinfo (`user:password@`) was stripped.
+    RedactedUrl(String),
 }
 
 fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) -> Shown {
@@ -291,9 +293,30 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
         Shown::Hidden
     } else if is_phone(name) {
         Shown::Phone(mask_phone(value))
+    } else if setting.url
+        && let Some(stripped) = strip_url_userinfo(value)
+    {
+        Shown::RedactedUrl(stripped)
     } else {
         Shown::Plain(value.to_owned())
     }
+}
+
+/// Strip any `userinfo@` part from a URL authority so credentials never appear
+/// in `config show`, `config show --json`, or `config migrate`.
+fn strip_url_userinfo(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let scheme_end = trimmed.find("://")?;
+    let after_scheme = scheme_end + 3;
+    let rest = &trimmed[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let at = authority.rfind('@')?;
+    let mut out = String::with_capacity(trimmed.len() - (at + 1));
+    out.push_str(&trimmed[..after_scheme]);
+    out.push_str(&authority[at + 1..]);
+    out.push_str(&rest[authority_end..]);
+    Some(out)
 }
 
 /// The source names a `NAME_FILE` variable, so the value is file content.
@@ -423,6 +446,7 @@ fn display(row: &Row) -> String {
         Some(Shown::Hidden) => "<set>".to_owned(),
         Some(Shown::Count(count)) => count_label(&row.name, *count),
         Some(Shown::Phone(masked)) => masked.clone(),
+        Some(Shown::RedactedUrl(stripped)) => single_line(stripped),
         Some(Shown::Plain(value)) => single_line(value),
     }
 }
@@ -515,6 +539,7 @@ fn show_json(reg: &Registry, report: &Report, all: bool, valid: bool) -> Output 
                     Some(Shown::Hidden) => (Value::Null, true, None),
                     Some(Shown::Count(count)) => (Value::Null, false, Some(*count)),
                     Some(Shown::Phone(masked)) => (json!(masked), true, None),
+                    Some(Shown::RedactedUrl(stripped)) => (json!(stripped), true, None),
                     Some(Shown::Plain(value)) => (json!(value), false, None),
                 };
                 entry.insert("value".into(), value);
@@ -643,6 +668,13 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
             let _ = writeln!(
                 lines,
                 "# phone number not printed ({masked}); copy your current line:"
+            );
+            let _ = writeln!(lines, "# {name}=");
+        }
+        Shown::RedactedUrl(stripped) => {
+            let _ = writeln!(
+                lines,
+                "# credentials not printed ({stripped}); copy your current line:"
             );
             let _ = writeln!(lines, "# {name}=");
         }
@@ -792,6 +824,7 @@ mod tests {
             backup_only: false,
             viewer_only: false,
             ignored: false,
+            url: false,
             description: "",
         }
     }
@@ -1485,7 +1518,6 @@ mod tests {
         assert!(!real(&r, &["migrate"]).contains("POSTGRES_PORT="));
     }
 
-
     #[test]
     fn show_strips_userinfo_from_url_settings_in_text_and_json() {
         let call_real = |r: &Report, words: &[&str]| {
@@ -1500,7 +1532,11 @@ mod tests {
         let r = report(
             Role::Backup,
             &[
-                ("TRANSCRIPTION_URL", "https://alice:s3cr3t@akou.example.invalid/api", "env"),
+                (
+                    "TRANSCRIPTION_URL",
+                    "https://alice:s3cr3t@akou.example.invalid/api",
+                    "env",
+                ),
                 (
                     "TRANSCRIPTION_CALLBACK_URL",
                     "https://cbuser:cbpass@viewer.example.invalid/internal/transcription",
@@ -1510,15 +1546,33 @@ mod tests {
         );
         let (code, out, err) = call_real(&r, &["show"]);
         assert_eq!(code, EXIT_OK, "{err}");
-        assert!(!out.contains("alice") && !out.contains("s3cr3t"), "leaked credentials in text:\n{out}");
-        assert!(!out.contains("cbuser") && !out.contains("cbpass"), "leaked callback credentials in text:\n{out}");
-        assert!(out.contains("https://akou.example.invalid/api"), "missing stripped URL:\n{out}");
-        assert!(out.contains("https://viewer.example.invalid/internal/transcription"), "missing stripped callback URL:\n{out}");
+        assert!(
+            !out.contains("alice") && !out.contains("s3cr3t"),
+            "leaked credentials in text:\n{out}"
+        );
+        assert!(
+            !out.contains("cbuser") && !out.contains("cbpass"),
+            "leaked callback credentials in text:\n{out}"
+        );
+        assert!(
+            out.contains("https://akou.example.invalid/api"),
+            "missing stripped URL:\n{out}"
+        );
+        assert!(
+            out.contains("https://viewer.example.invalid/internal/transcription"),
+            "missing stripped callback URL:\n{out}"
+        );
 
         let (code, json_out, err) = call_real(&r, &["show", "--json"]);
         assert_eq!(code, EXIT_OK, "{err}");
-        assert!(!json_out.contains("alice") && !json_out.contains("s3cr3t"), "leaked credentials in json:\n{json_out}");
-        assert!(!json_out.contains("cbuser") && !json_out.contains("cbpass"), "leaked callback credentials in json:\n{json_out}");
+        assert!(
+            !json_out.contains("alice") && !json_out.contains("s3cr3t"),
+            "leaked credentials in json:\n{json_out}"
+        );
+        assert!(
+            !json_out.contains("cbuser") && !json_out.contains("cbpass"),
+            "leaked callback credentials in json:\n{json_out}"
+        );
         let doc: serde_json::Value = serde_json::from_str(&json_out).expect("json");
         let find = |name: &str| {
             doc["settings"]
@@ -1529,7 +1583,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(find("TRANSCRIPTION_URL")["value"], "https://akou.example.invalid/api");
+        assert_eq!(
+            find("TRANSCRIPTION_URL")["value"],
+            "https://akou.example.invalid/api"
+        );
         assert_eq!(find("TRANSCRIPTION_URL")["redacted"], true);
         assert_eq!(
             find("TRANSCRIPTION_CALLBACK_URL")["value"],
@@ -1540,15 +1597,30 @@ mod tests {
         let rv = report(
             Role::Viewer,
             &[
-                ("HEALTHCHECK_URL", "http://hcuser:hcpass@127.0.0.1:8000/api/health", "env"),
-                ("OIDC_ISSUER", "https://ouser:opass@idp.example.invalid/realms/main", "env"),
-                ("OIDC_REDIRECT_URI", "https://ruser:rpass@viewer.example.invalid/auth/oidc/callback", "env"),
+                (
+                    "HEALTHCHECK_URL",
+                    "http://hcuser:hcpass@127.0.0.1:8000/api/health",
+                    "env",
+                ),
+                (
+                    "OIDC_ISSUER",
+                    "https://ouser:opass@idp.example.invalid/realms/main",
+                    "env",
+                ),
+                (
+                    "OIDC_REDIRECT_URI",
+                    "https://ruser:rpass@viewer.example.invalid/auth/oidc/callback",
+                    "env",
+                ),
             ],
         );
         let (code, vout, err) = call_real(&rv, &["show"]);
         assert_eq!(code, EXIT_OK, "{err}");
         for secret in ["hcuser", "hcpass", "ouser", "opass", "ruser", "rpass"] {
-            assert!(!vout.contains(secret), "leaked {secret} in viewer text:\n{vout}");
+            assert!(
+                !vout.contains(secret),
+                "leaked {secret} in viewer text:\n{vout}"
+            );
         }
         assert!(vout.contains("http://127.0.0.1:8000/api/health"));
         assert!(vout.contains("https://idp.example.invalid/realms/main"));

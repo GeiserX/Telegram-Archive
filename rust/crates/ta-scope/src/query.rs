@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! FastAPI-compatible query parameter parsing and validation errors.
 
 use serde_json::{Value, json};
@@ -153,7 +154,7 @@ pub fn boolean(
     let Some(input) = query.get(key) else {
         return default;
     };
-    match input.trim().to_ascii_lowercase().as_str() {
+    match input.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "y" | "on" | "t" => true,
         "false" | "0" | "no" | "n" | "off" | "f" => false,
         _ => {
@@ -167,7 +168,6 @@ pub fn boolean(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -2461,7 +2461,6 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
     );
 }
 
-
 #[tokio::test]
 async fn deliver_with_transport_rejects_private_endpoint_before_post() {
     let (app, pool) = fixture().await;
@@ -2530,5 +2529,65 @@ async fn displayed_never_rewrites_bare_id_when_other_form_configured() {
     assert!(
         !app_rev.displayed(-1_000_000_000_811).await.unwrap(),
         "-7,7 must never expose unconfigured channel -1000000000811"
+    );
+}
+
+#[tokio::test]
+async fn subscription_deleted_during_lookup_sends_no_post() {
+    let (app, pool) = fixture().await;
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    let p256dh = sample["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = sample["keys"]["auth"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+    )
+    .bind("https://push.example/logout-during-dns")
+    .bind(&p256dh)
+    .bind(&auth)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notice = push::Notice::from_event(
+        &first,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "secret"}}),
+    )
+    .unwrap();
+    let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let posts_ref = posts.clone();
+    let pool_for_lookup = pool.clone();
+    push::deliver_with(
+        &app,
+        notice,
+        move |raw: &str| {
+            let pool = pool_for_lookup.clone();
+            let raw = raw.to_owned();
+            async move {
+                // Simulate the device signing out while DNS resolution is in flight.
+                sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = $1")
+                    .bind(&raw)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let url = url::Url::parse(&raw).ok()?;
+                Some((
+                    url,
+                    vec![std::net::SocketAddr::from(([198, 51, 100, 1], 443))],
+                ))
+            }
+        },
+        move |_client, _url, _auth, _body| {
+            let posts_ref = posts_ref.clone();
+            async move {
+                posts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(201)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "subscription ended during DNS lookup must never receive a POST"
     );
 }

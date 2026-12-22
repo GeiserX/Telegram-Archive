@@ -434,31 +434,40 @@ impl Subscription {
         }
     }
 
-    async fn send_with<F, Fut>(
+    async fn send_with<R, RFut, F, Fut>(
         &self,
         app: &App,
         chat: &Chat,
         keys: &vapid::Keys,
         payload: &[u8],
+        resolve: &R,
         transport: &F,
     ) -> bool
     where
-        F: Fn(String, String, Vec<u8>) -> Fut + Sync,
+        R: Fn(&str) -> RFut + Sync,
+        RFut: std::future::Future<Output = Option<(Url, Vec<SocketAddr>)>> + Send,
+        F: Fn(reqwest::Client, Url, String, Vec<u8>) -> Fut + Sync,
         Fut: std::future::Future<Output = Option<u16>> + Send,
     {
         let Some(body) = vapid::encrypt(&self.p256dh, &self.auth, payload) else {
             crate::log::warn("Push notification error: encryption failed");
             return false;
         };
-        let Ok(url) = reqwest::Url::parse(&self.endpoint) else {
+        // Resolve DNS and build the pinned HTTP client BEFORE checking `current()`
+        // so a logout or grant revocation during the lookup (up to 5 s) cancels
+        // delivery before any POST is sent.
+        let Some((url, addresses)) = resolve(&self.endpoint).await else {
             crate::log::warn("Push notification error: invalid endpoint");
+            return false;
+        };
+        let Some(client) = build_client(&url, &addresses) else {
             return false;
         };
         let auth = keys.authorization(&url.origin().ascii_serialization(), &app.settings.contact);
         if !matches!(self.current(app, chat).await, Ok(true)) {
             return false;
         }
-        let Some(status) = transport(self.endpoint.clone(), auth, body).await else {
+        let Some(status) = transport(client, url, auth, body).await else {
             return false;
         };
         self.prune(app, status).await;
@@ -638,11 +647,7 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
     }
 }
 
-async fn real_http_transport(raw_endpoint: String, auth: String, body: Vec<u8>) -> Option<u16> {
-    let Some((url, addresses)) = endpoint(&raw_endpoint).await else {
-        crate::log::warn("Push notification error: invalid endpoint");
-        return None;
-    };
+fn build_client(url: &Url, addresses: &[SocketAddr]) -> Option<reqwest::Client> {
     let Some(tls) = ta_http::tls_config(None) else {
         crate::log::warn("Push notification error: TLS configuration unavailable");
         return None;
@@ -657,12 +662,21 @@ async fn real_http_transport(raw_endpoint: String, auth: String, body: Vec<u8>) 
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
-        .resolve_to_addrs(host, &addresses)
+        .resolve_to_addrs(host, addresses)
         .build()
     else {
         crate::log::warn("Push notification error: HTTP client unavailable");
         return None;
     };
+    Some(client)
+}
+
+async fn real_http_transport(
+    client: reqwest::Client,
+    url: Url,
+    auth: String,
+    body: Vec<u8>,
+) -> Option<u16> {
     let Ok(result) = client
         .post(url)
         .header("Authorization", auth)
@@ -680,12 +694,18 @@ async fn real_http_transport(raw_endpoint: String, auth: String, body: Vec<u8>) 
 }
 
 async fn deliver(app: &App, notice: Notice) {
-    deliver_with_transport(app, notice, real_http_transport).await;
+    deliver_with(app, notice, endpoint, real_http_transport).await;
 }
 
-pub(crate) async fn deliver_with_transport<F, Fut>(app: &App, notice: Notice, transport: F)
-where
-    F: Fn(String, String, Vec<u8>) -> Fut + Sync,
+pub(crate) async fn deliver_with<R, RFut, F, Fut>(
+    app: &App,
+    notice: Notice,
+    resolve: R,
+    transport: F,
+) where
+    R: Fn(&str) -> RFut + Sync,
+    RFut: std::future::Future<Output = Option<(Url, Vec<SocketAddr>)>> + Send,
+    F: Fn(reqwest::Client, Url, String, Vec<u8>) -> Fut + Sync,
     Fut: std::future::Future<Output = Option<u16>> + Send,
 {
     let Some(keys) = app.keys().await else {
@@ -706,12 +726,16 @@ where
     let sent = std::sync::atomic::AtomicUsize::new(0);
     let chat = &notice.chat;
     let body_bytes = body.as_bytes();
+    let resolve = &resolve;
     let transport = &transport;
     stream::iter(&subs)
         .for_each_concurrent(SENDS, |sub| {
             let sent = &sent;
             async move {
-                if sub.send_with(app, chat, keys, body_bytes, transport).await {
+                if sub
+                    .send_with(app, chat, keys, body_bytes, resolve, transport)
+                    .await
+                {
                     sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
@@ -721,6 +745,30 @@ where
     if sent > 0 {
         crate::log::info(format!("Sent {sent} push notifications"));
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn deliver_with_transport<F, Fut>(app: &App, notice: Notice, transport: F)
+where
+    F: Fn(String, String, Vec<u8>) -> Fut + Sync,
+    Fut: std::future::Future<Output = Option<u16>> + Send,
+{
+    let resolve = |raw: &str| {
+        let raw = raw.to_owned();
+        async move {
+            if let Ok(url) = Url::parse(&raw)
+                && url.scheme() == "https"
+                && url.host_str() == Some("push.example")
+            {
+                return Some((url, vec![SocketAddr::from(([198, 51, 100, 1], 443))]));
+            }
+            endpoint(&raw).await
+        }
+    };
+    deliver_with(app, notice, resolve, |_client, url, auth, body| {
+        transport(url.to_string(), auth, body)
+    })
+    .await;
 }
 
 /// Start the delivery task once. It holds only a weak reference: it ends

@@ -341,6 +341,7 @@ pub(super) static SETTINGS: &[Setting] = &[
         Some("http://127.0.0.1:8000/api/health"),
         "URL the viewer health check requests.",
     )
+    .url()
     .viewer(),
     row(
         "HEARTBEAT_FILE",
@@ -544,12 +545,14 @@ pub(super) static SETTINGS: &[Setting] = &[
         Some(""),
         "OpenID Connect issuer URL. Single sign-on needs it with the client id, secret and redirect URI.",
     )
+    .url()
     .viewer(),
     row(
         "OIDC_REDIRECT_URI",
         Some(""),
         "Public callback URL registered exactly at the provider.",
     )
+    .url()
     .viewer(),
     row(
         "OIDC_SCOPES",
@@ -875,6 +878,7 @@ pub(super) static SETTINGS: &[Setting] = &[
         Some(""),
         "Callback URL sent to akou with each job. Empty polls instead.",
     )
+    .url()
     .backup(),
     row(
         "TRANSCRIPTION_DIARIZE",
@@ -952,7 +956,8 @@ pub(super) static SETTINGS: &[Setting] = &[
         "TRANSCRIPTION_URL",
         Some(""),
         "Base URL of the transcription server. Empty means no server.",
-    ),
+    )
+    .url(),
     row(
         "TRANSCRIPTION_WEBHOOK_SECRET",
         Some(""),

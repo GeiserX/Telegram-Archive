@@ -264,3 +264,42 @@ mod avatar_tests {
         assert!(!AvatarPhotos::Only(HashSet::new()).allows("8_45.jpg", 8));
     }
 }
+
+/// Normalize `DISPLAY_CHAT_IDS` against the archive's `chats` table.
+///
+/// A bare positive id `raw` is rewritten to its `-100`-prefixed channel form
+/// only when no other form of the same number (neither `-raw` nor
+/// `-1_000_000_000_000 - raw`) is already in `ids`, `raw` is absent from
+/// `chats`, and the `-100`-prefixed form is present in `chats`.
+pub async fn normalize_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<Vec<i64>> {
+    let mut normalized = ids.to_vec();
+    for id in &mut normalized {
+        let raw = *id;
+        if raw > 0
+            && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
+            && !ids.contains(&marked)
+            && raw.checked_neg().is_none_or(|neg| !ids.contains(&neg))
+        {
+            let replace: bool = match db {
+                Database::Sqlite(pool) => sqlx::query_scalar(
+                    "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)",
+                )
+                .bind(raw)
+                .bind(marked)
+                .fetch_one(pool)
+                .await?,
+                Database::Postgres(pool) => sqlx::query_scalar(
+                    "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)",
+                )
+                .bind(raw)
+                .bind(marked)
+                .fetch_one(pool)
+                .await?,
+            };
+            if replace {
+                *id = marked;
+            }
+        }
+    }
+    Ok(normalized)
+}

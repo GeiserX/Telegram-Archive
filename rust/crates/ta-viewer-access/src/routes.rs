@@ -220,7 +220,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     auth.attempt(&meta.ip, true, false)?;
     let db = &auth.db;
     let row = store::viewer(db, username).await;
-    let unavailable = row.is_err();
+    let db_cause = row.as_ref().err().map(ta_db::describe_sqlx_error);
     let mut verified = None;
     if let Ok(Some((hash, salt, 1, ..))) = row {
         let input = password.to_owned();
@@ -251,10 +251,11 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
             }
             Err(e) => return Err(e),
         }
-    } else if unavailable {
-        return Err(Failure::fixed(
+    } else if let Some(cause) = db_cause {
+        return Err(Failure(
             503,
             "Database temporarily unavailable, please try again later",
+            Some(cause),
         ));
     } else {
         store::audit(db, &meta, username, "unknown", "login_failed", LOGIN).await;
@@ -418,7 +419,7 @@ pub(super) async fn end_all(
     let in_memory = retained.is_some_and(|key| auth.temporary.lock().unwrap().contains_key(key));
     let (mut ended, kept) = store::end_all(&auth.db, retained, extra, in_memory)
         .await
-        .map_err(|_| Failure::DB.into_response())?;
+        .map_err(|err| Failure::from(err).into_response())?;
     {
         auth.revoke_cached(|key, _| !(kept && Some(key) == retained));
         let mut temporary = auth.temporary.lock().unwrap();

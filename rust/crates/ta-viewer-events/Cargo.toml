@@ -30,6 +30,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 url = "2"
 
 [dev-dependencies]
+ta-db = { path = "../ta-db", features = ["test-log"] }
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }

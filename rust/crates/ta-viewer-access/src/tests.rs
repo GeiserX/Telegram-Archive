@@ -2087,10 +2087,9 @@ async fn display_chat_ids_never_rewrites_bare_id_when_marked_channel_also_config
         execute!(&db, "DELETE FROM chats WHERE id = 7");
     }
     // A lone bare id 7 when only channel -1000000000007 exists is still corrected.
-    let lone = crate::store::normalize(&db, &[7]).await.unwrap();
+    let lone = ta_db::normalize_display_chat_ids(&db, &[7]).await.unwrap();
     assert_eq!(lone, vec![-1_000_000_000_007]);
 }
-
 
 #[tokio::test]
 async fn display_chat_ids_never_rewrites_when_opposite_sign_or_all_three_configured() {
@@ -2131,10 +2130,7 @@ async fn display_chat_ids_never_rewrites_when_opposite_sign_or_all_three_configu
         );
     }
     // All three forms in both orders: bare 702 is not rewritten.
-    for display in [
-        "702,-702,-1000000000702",
-        "-1000000000702,-702,702",
-    ] {
+    for display in ["702,-702,-1000000000702", "-1000000000702,-702,702"] {
         let cfg = Config::from_vars(|k| match k {
             "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
             "DISPLAY_CHAT_IDS" => display.to_owned(),
@@ -2192,5 +2188,8 @@ fn allow_anonymous_viewer_is_not_trimmed() {
     })
     .unwrap();
     assert!(!cfg.anonymous, "ALLOW_ANONYMOUS_VIEWER must not be trimmed");
-    assert!(!cfg.auth_configured(), "whitespace-padded ALLOW_ANONYMOUS_VIEWER must not count as configured");
+    assert!(
+        !cfg.auth_configured(),
+        "whitespace-padded ALLOW_ANONYMOUS_VIEWER must not count as configured"
+    );
 }

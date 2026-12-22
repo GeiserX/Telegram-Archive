@@ -396,7 +396,6 @@ ERROR - forged second line'); END;",
         }
     }
 
-
     #[tokio::test]
     async fn closed_database_503_logs_cause_on_login_chats_and_folders() {
         let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();

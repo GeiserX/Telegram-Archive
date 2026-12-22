@@ -74,6 +74,6 @@ pub fn viewer_auth_configured(
 ) -> bool {
     let passwords = !username.trim().is_empty() && !password.trim().is_empty();
     let proxy = !proxy_header.trim().is_empty();
-    let anon = anonymous.trim().eq_ignore_ascii_case("true");
+    let anon = anonymous.eq_ignore_ascii_case("true");
     passwords || proxy || anon
 }

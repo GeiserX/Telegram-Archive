@@ -1419,7 +1419,6 @@ async fn transcript_page_lookup_matches_legacy_or_query_on_every_branch() {
     assert!(by_msg[&1]["media"].get("content_hash").is_none());
 }
 
-
 #[tokio::test]
 #[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
 async fn postgres_nul_byte_and_permission_denied_return_500_not_503() {

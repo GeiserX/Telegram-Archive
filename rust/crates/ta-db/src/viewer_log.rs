@@ -1,34 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Scoped stderr logging shared by viewer crates.
 //!
-//! Uses a `tokio::task_local!` sink so tests can capture log lines for their
-//! own async task without process-global state, parallel interference, or
-//! leaked sinks after a panic. Every emitted line strips control characters so
+//! Uses a `tokio::task_local!` sink (compiled only for tests) so tests can
+//! capture log lines for their own async task without process-global state,
+//! parallel interference, or leaked sinks after a panic. Every emitted line
+//! strips control characters and Unicode line/paragraph separators so
 //! untrusted input can never inject a second log line.
 
+use std::fmt;
+#[cfg(any(test, feature = "test-log"))]
 use std::{
-    fmt,
     future::Future,
     sync::{Arc, Mutex},
 };
 
+#[cfg(any(test, feature = "test-log"))]
 tokio::task_local! {
     static SINK: Arc<Mutex<Vec<String>>>;
 }
 
+fn is_forbidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn sanitize(message: &str) -> String {
-    if !message.chars().any(char::is_control) {
+    if !message.chars().any(is_forbidden) {
         return message.to_owned();
     }
     message
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_forbidden(c) { ' ' } else { c })
         .collect()
 }
 
 fn emit(level: &str, message: &str) {
     let clean = sanitize(message);
     let line = format!("{level} - {clean}");
+    #[cfg(any(test, feature = "test-log"))]
     let _ = SINK.try_with(|sink| {
         if let Ok(mut guard) = sink.lock() {
             guard.push(line.clone());
@@ -51,7 +59,8 @@ pub fn error(message: impl fmt::Display) {
 
 /// Capture every viewer log line emitted within `f` on the current async task.
 /// Teardown is guaranteed on normal return and on panic because the task-local
-/// frame drops when the future unwinds.
+/// frame drops when the future unwinds. Only compiled for tests.
+#[cfg(any(test, feature = "test-log"))]
 pub async fn capture<F, Fut>(f: F) -> Vec<String>
 where
     F: FnOnce() -> Fut,
@@ -119,7 +128,6 @@ mod tests {
         assert!(!lines[0].contains('\n') && !lines[0].contains('\r') && !lines[0].contains('\0'));
         assert!(lines[0].starts_with("WARNING - first line INFO - forged second line"));
     }
-
 
     #[tokio::test]
     async fn emit_replaces_unicode_line_and_paragraph_separators() {

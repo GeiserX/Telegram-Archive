@@ -38,6 +38,8 @@ pub struct Setting {
     pub viewer_only: bool,
     /// Accepted and reported, never read. A bad value never stops startup.
     pub ignored: bool,
+    /// Holds a URL whose userinfo (`user:password@`) must be stripped when shown.
+    pub url: bool,
     pub description: &'static str,
 }
 
@@ -56,6 +58,7 @@ impl Setting {
             backup_only: false,
             viewer_only: false,
             ignored: false,
+            url: false,
             description,
         }
     }
@@ -81,6 +84,11 @@ impl Setting {
     }
 
     /// A list of identifiers that stays in the environment only.
+    const fn url(mut self) -> Self {
+        self.url = true;
+        self
+    }
+
     const fn listed(mut self) -> Self {
         self.list = true;
         self

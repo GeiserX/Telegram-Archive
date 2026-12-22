@@ -106,6 +106,9 @@ impl Failure {
     const fn fixed(status: u16, detail: &'static str) -> Self {
         Self(status, detail, None)
     }
+    fn db_cause(cause: impl Into<String>) -> Self {
+        Self(503, "Database temporarily unavailable", Some(cause.into()))
+    }
     fn is_db(&self) -> bool {
         self.0 == Self::DB.0 && self.1 == Self::DB.1
     }
@@ -267,7 +270,7 @@ impl Auth {
         while matches!(result, Err(ref e) if e.is_db())
             && retries < COLD_RETRIES
             && matches!(self.reader, Database::Sqlite(_))
-            && matches!(self.cached_session(key, now()), Err(ref e) if e.is_db())
+            && matches!(self.cached_session(key, now(), Failure::DB), Err(ref e) if e.is_db())
         {
             retries += 1;
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -293,7 +296,7 @@ impl Auth {
                 }
                 Ok(user)
             }
-            Err(ref e) if e.is_db() => self.cached_session(key, now()),
+            Err(e) if e.is_db() => self.cached_session(key, now(), e),
             Err(err) => {
                 self.deny_session(key);
                 Err(err)
@@ -310,7 +313,7 @@ impl Auth {
         };
         tokio::time::timeout(LOOKUP_DEADLINE, read)
             .await
-            .unwrap_or(Err(Failure::DB))
+            .unwrap_or_else(|_| Err(Failure::db_cause("LookupTimeout")))
     }
 
     fn evict_sessions(&self, sessions: &mut HashMap<String, CachedSession>, at: f64) {
@@ -428,7 +431,7 @@ impl Auth {
     /// means the cache cannot answer: the session is unknown, or its last
     /// confirmation is more than STALE_SECS old (or in the future, after a
     /// clock step).
-    fn cached_session(&self, key: &str, at: f64) -> Result<Identity, Failure> {
+    fn cached_session(&self, key: &str, at: f64, fallback: Failure) -> Result<Identity, Failure> {
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get(key) {
             Some(entry) if entry.revoked => Err(Failure::DENIED),
@@ -439,7 +442,7 @@ impl Auth {
             Some(entry) if (0.0..=STALE_SECS).contains(&(at - entry.verified_at)) => {
                 Ok(entry.user.clone())
             }
-            _ => Err(Failure::DB),
+            _ => Err(fallback),
         }
     }
 
@@ -560,7 +563,7 @@ async fn enforce(
     // A cold cache must not turn a database outage into a 503 for sessions
     // that still resolve, such as a temporary master.
     let display = ta_scope::display_filter(&auth.cfg.display, || {
-        store::normalize(&auth.db, &auth.cfg.display)
+        ta_db::normalize_display_chat_ids(&auth.db, &auth.cfg.display)
     })
     .await;
     if meta.proxy.is_none()
@@ -584,7 +587,8 @@ pub fn router(db: Database, protected: Router) -> Router {
 }
 
 /// Build the access router from an explicit environment lookup instead of the
-/// process environment.
+/// process environment. Only compiled for tests.
+#[cfg(any(test, feature = "test-router"))]
 pub fn router_from_vars(db: Database, protected: Router, get: impl Fn(&str) -> String) -> Router {
     build(db, protected, Config::from_vars(get).unwrap_or_default())
 }

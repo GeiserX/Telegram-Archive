@@ -51,42 +51,32 @@ impl From<sqlx::Error> for Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let (status, detail) = match self {
-            Self::Missing => (StatusCode::NOT_FOUND, json!("Chat not found")),
-            Self::Invalid(errors) => (StatusCode::UNPROCESSABLE_ENTITY, Value::Array(errors)),
-            Self::Database(
-                sqlx::Error::PoolClosed
-                | sqlx::Error::PoolTimedOut
-                | sqlx::Error::Io(_)
-                | sqlx::Error::WorkerCrashed
-                | sqlx::Error::Tls(_),
-            ) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!("Database temporarily unavailable"),
-            ),
-            Self::Database(sqlx::Error::Database(error))
-                if error.code().is_some_and(|code| {
-                    code.starts_with("08")
-                        || matches!(&*code, "57P01" | "57P02" | "57P03" | "5" | "6" | "14")
-                }) =>
-            {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!("Database temporarily unavailable"),
-                )
-            }
+        match self {
+            Self::Missing => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail": "Chat not found"})),
+            )
+                .into_response(),
+            Self::Invalid(errors) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": Value::Array(errors)})),
+            )
+                .into_response(),
             Self::Database(ref err) => {
-                let mut resp = (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"detail": "Internal server error"})),
-                )
-                    .into_response();
+                let (status, detail) = if ta_db::is_unavailable_sqlx_error(err) {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Database temporarily unavailable",
+                    )
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+                };
+                let mut resp = (status, Json(json!({"detail": detail}))).into_response();
                 resp.extensions_mut()
                     .insert(ta_db::ErrorCause(ta_db::describe_sqlx_error(err)));
-                return resp;
+                resp
             }
-        };
-        (status, Json(json!({"detail":detail}))).into_response()
+        }
     }
 }
 

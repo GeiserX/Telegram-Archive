@@ -54,7 +54,7 @@ impl Config {
             },
             master,
             password,
-            anonymous: trimmed("ALLOW_ANONYMOUS_VIEWER").eq_ignore_ascii_case("true"),
+            anonymous: get("ALLOW_ANONYMOUS_VIEWER").eq_ignore_ascii_case("true"),
             proxy: if header.is_empty() {
                 None
             } else {
