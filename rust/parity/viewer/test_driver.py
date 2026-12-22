@@ -76,6 +76,34 @@ class DriverTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"\$\.session: different str values: expected <hidden>"):
             compare({"session": "one"}, {"session": "two"})
 
+    def test_a_search_hit_may_name_a_listed_account(self):
+        # #996: v10 adds chat.account_id to each search hit. 9.x cannot say it,
+        # so the candidate's value is expected when /api/accounts listed it.
+        class Fixed:
+            def __init__(self, answers):
+                self.answers = iter(answers)
+
+            def step(self, case):
+                return next(self.answers)
+
+        steps = [get("/api/accounts"), get("/api/search/messages?q=sample")]
+
+        def answers(account=None):
+            chat = {"ref": "sample-room", "title": "Team chat"}
+            if account is not None:
+                chat["account_id"] = account
+            return [
+                {"status": 200, "body": {"accounts": [{"id": 1, "label": "Account A"}]}},
+                {"status": 200, "body": {"query": "sample", "results": [{"id": 1, "chat": chat}]}},
+            ]
+
+        passed = []
+        driver.check([Fixed(answers()), Fixed(answers(1))], steps, passed, driver.expected_response)
+        self.assertEqual(passed, steps)
+        for bad in (2, True, "1"):
+            with self.subTest(bad=bad), self.assertRaises(driver.CaseFailures):
+                driver.check([Fixed(answers()), Fixed(answers(bad))], steps, [], driver.expected_response)
+
     def test_differing_cases_fail_the_run_and_are_all_listed(self):
         def finish(directory, item, *args):
             passed = args[-3]

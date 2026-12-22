@@ -113,6 +113,55 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
     Ok(())
 }
 
+// #1009: the demo runs no backup and no listener, so it must not say Live.
+// A listener heartbeat stamped a year ahead made the viewer show
+// "Live" for a year. The demo keeps a past backup time instead.
+#[tokio::test]
+async fn demo_claims_no_running_listener() -> Result<()> {
+    let temp = tempdir()?;
+    let started = chrono::Utc::now();
+    let output = generator(temp.path())
+        .env("PATH", "")
+        .env("DATABASE_URL", "invalid")
+        .output()?;
+    assert!(output.status.success(), "{:?}", output);
+    let finished = chrono::Utc::now();
+    let mut db = open(&temp.path().join("demo-data/backups")).await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM metadata ORDER BY key")
+            .fetch_all(&mut db)
+            .await?;
+    let at = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|d| d.to_utc())
+            .or_else(|_| value.parse::<chrono::NaiveDateTime>().map(|d| d.and_utc()))
+            .unwrap_or_else(|_| panic!("not a time: {value}"))
+    };
+    for (key, value) in &rows {
+        if key.starts_with("listener_heartbeat") {
+            assert!(
+                at(value) <= finished,
+                "{key} is ahead of the generation: {value}"
+            );
+        }
+    }
+    let listener: Vec<_> = rows
+        .iter()
+        .filter(|(k, _)| k.starts_with("listener_"))
+        .collect();
+    assert!(
+        listener.is_empty(),
+        "the demo has no listener: {listener:?}"
+    );
+    let backup = rows
+        .iter()
+        .find(|(k, _)| k == "last_backup_time")
+        .map(|(_, v)| at(v))
+        .expect("the demo keeps a past backup time");
+    assert!(backup < started, "{backup}");
+    Ok(())
+}
+
 async fn check_files(db: &mut SqliteConnection, backup: &Path, expected: usize) -> Result<()> {
     let root = backup.join("media");
     let mut files = 0;

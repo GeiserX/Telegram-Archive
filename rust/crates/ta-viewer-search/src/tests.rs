@@ -82,7 +82,8 @@ async fn global_wire_format_prefixes_folding_and_stable_paging() {
                 "sender_name":"Example","sender_account_id":2,"is_deleted":true,
                 "topic_title":"General","matched_in":"message",
                 "chat":{"ref":"first","title":"Room","first_name":null,"last_name":null,
-                "username":null,"type":"group","is_forum":true,"account_deleted_at":null,"avatar_url":null}
+                "username":null,"type":"group","is_forum":true,"account_deleted_at":null,"avatar_url":null,
+                "account_id":1}
             }]
         })
     );
@@ -97,6 +98,41 @@ async fn global_wire_format_prefixes_folding_and_stable_paging() {
         "/api/tags/%23hidden",
     ] {
         assert_eq!(request(&app, path, 200).await["total"], 0);
+    }
+}
+
+// #996: each hit names the account its chat belongs to, so a viewer of
+// several accounts can tell two chats with the same title apart.
+#[tokio::test]
+async fn every_hit_names_the_account_of_its_chat() {
+    let db = archive().await;
+    for (scope, expected) in [
+        (all(), &[1, 2][..]),
+        (
+            ChatScope::from_columns([], Some("[2]"), None, false),
+            &[2][..],
+        ),
+    ] {
+        let page = request(
+            &viewer(&db, scope, false),
+            "/api/search/messages?q=red",
+            200,
+        )
+        .await;
+        let mut seen = Vec::new();
+        for hit in page["results"].as_array().unwrap() {
+            let chat = &hit["chat"];
+            let want = match chat["ref"].as_str().unwrap() {
+                "first" | "one" => 1,
+                "second" | "two" => 2,
+                other => panic!("unexpected chat {other}"),
+            };
+            assert_eq!(chat["account_id"], json!(want), "{chat}");
+            seen.push(want);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, expected);
     }
 }
 

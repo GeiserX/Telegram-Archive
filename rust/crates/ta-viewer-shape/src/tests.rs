@@ -500,6 +500,63 @@ fn realtime_and_control_frames_are_unchanged() {
     }
 }
 
+// #1010: a Telegram photo id is a 64-bit integer, which a browser's
+// JSON.parse rounds above 2^53. v10 sends it as a string of digits, as it
+// already sends a custom emoji's document_id.
+#[test]
+fn avatar_photo_id_is_sent_as_a_string_of_digits() {
+    let list = mapped(
+        "GET",
+        "/api/chats",
+        json!({"chats": [
+            {"id": 123456789, "avatar_photo_id": 5_123_456_789_012_345_678_i64},
+            {"id": 123456790, "avatar_photo_id": null},
+            {"id": 123456791},
+        ], "has_more": false}),
+    );
+    assert_eq!(
+        list["chats"][0]["avatar_photo_id"],
+        json!("5123456789012345678")
+    );
+    assert_eq!(list["chats"][0]["id"], json!(123456789));
+    assert_eq!(list["chats"][1]["avatar_photo_id"], Value::Null);
+    assert!(list["chats"][2].get("avatar_photo_id").is_none());
+    let one = mapped(
+        "GET",
+        "/api/chats/room",
+        json!({"avatar_photo_id": -5_123_456_789_012_345_678_i64}),
+    );
+    assert_eq!(one["avatar_photo_id"], json!("-5123456789012345678"));
+    // Already a string of digits: a fixed point.
+    assert_eq!(mapped("GET", "/api/chats/room", one.clone()), one);
+    // Anything else is kept and reported by its path.
+    for bad in [json!("12a"), json!(1.5), json!(true), json!([])] {
+        let mut body = json!({"avatar_photo_id": bad.clone()});
+        let outcome = route_in("GET", "/api/chats/room", &mut body, &Utc);
+        assert_eq!(body["avatar_photo_id"], bad);
+        assert_eq!(outcome.problems.len(), 1, "{bad}");
+        assert!(
+            outcome.problems[0].starts_with("$.avatar_photo_id: "),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn avatar_photo_id_leaves_the_http_layer_as_exact_digits() {
+    let router = app(Router::new().route(
+        "/api/chats",
+        get(|| async {
+            axum::Json(json!({"chats": [{"avatar_photo_id": 5_123_456_789_012_345_678_i64}], "has_more": false}))
+        }),
+    ));
+    let body = bytes(call(router, "GET", "/api/chats").await).await;
+    assert_eq!(
+        body,
+        r#"{"chats":[{"avatar_photo_id":"5123456789012345678"}],"has_more":false}"#
+    );
+}
+
 #[test]
 fn every_field_has_one_kind_and_no_duplicates() {
     let rows = manifest::rows();
@@ -523,7 +580,7 @@ fn document_lists_exactly_the_manifest() {
             let method = unquote(cells.first()?.strip_prefix("| ")?)?;
             let kind = *cells.get(3)?;
             let wanted = matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "WS")
-                && matches!(kind, "utc-time" | "local-time" | "boolean");
+                && matches!(kind, "utc-time" | "local-time" | "boolean" | "id-string");
             if !wanted {
                 return None;
             }
@@ -542,7 +599,7 @@ fn document_lists_exactly_the_manifest() {
     documented.sort();
     listed.sort();
     assert_eq!(documented, listed);
-    assert_eq!(listed.len(), 225);
+    assert_eq!(listed.len(), 227);
 }
 
 // The HTTP boundary, driven through a real axum router.

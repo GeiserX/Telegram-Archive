@@ -42,7 +42,12 @@ from urllib.parse import quote, urlencode
 
 from rust.parity.viewer import __main__ as driver
 from rust.parity.viewer.scenarios import EPOCH, get, post
-from rust.parity.viewer.v10_shapes import expected_response
+from rust.parity.viewer.v10_shapes import (
+    OPAQUE_REF,
+    expect_v10_added,
+    expected_response,
+    listed_accounts,
+)
 from rust.parity.viewer.wire import Peer
 
 ADMIN = "sample-admin"
@@ -54,7 +59,7 @@ MISS = "zqxjvw"  # a word no fixture holds
 MEDIA_CAP = 200
 CLIP = 300
 PG_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
-REF = re.compile(r"[A-Za-z0-9_-]{22}")
+REF = OPAQUE_REF
 REF_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{22}(?![A-Za-z0-9_-])")
 STAMP = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?")
 
@@ -210,22 +215,6 @@ def first_diff(left, right, path: str = "$") -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def listed_account(value, accounts: set[int]) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value in accounts
-
-
-def opaque_ref(value, accounts: set[int]) -> bool:
-    return isinstance(value, str) and REF.fullmatch(value) is not None
-
-
-# Route -> (list field, {key each row gains in v10: the check its native value must
-# pass}). 9.14.2 cannot say the value, so a native value that passes is expected; the
-# Python-copy against Rust-copy comparison still compares it. Ledger row 103: each
-# folder names its account so two accounts' folder 2 stay apart, first as account_id
-# (F047), then as an opaque ref (#882). Add a key here when the folder shape changes.
-V10_ADDED = {"/api/folders": ("folders", {"account_id": listed_account, "ref": opaque_ref})}
-
-
 def _empty_folders(answer: dict | None) -> dict | None:
     """Return a folder response with the v10 viewer's pre-migrate empty list."""
     if not isinstance(answer, dict):
@@ -253,47 +242,11 @@ def expect_unmigrated_folders(expected: dict, native: dict) -> dict:
 
 def account_ids(answers: dict) -> set[int]:
     """The account ids the ``/api/accounts`` answer lists (``{"accounts": [...]}``)."""
-    rows = answers.get("/api/accounts", {}).get("body")
-    if isinstance(rows, dict):
-        rows = rows.get("accounts")
-    if not isinstance(rows, list):
-        return set()
-    return {
-        row["id"]
-        for row in rows
-        if isinstance(row, dict) and isinstance(row.get("id"), int) and not isinstance(row["id"], bool)
-    }
+    return listed_accounts(answers.get("/api/accounts", {}))
 
 
 def json_size(data) -> int:
     return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-
-
-def expect_v10_added(url: str, expected: dict, native: dict, accounts: set[int]) -> dict:
-    """``expected`` with each v10-added key whose native value passes its check."""
-    route = V10_ADDED.get(url.partition("?")[0])
-    if route is None or expected.get("status") != 200 or native.get("status") != 200:
-        return expected
-    field_name, keys = route
-    body, theirs = expected.get("body"), native.get("body")
-    if not isinstance(body, dict) or not isinstance(theirs, dict):
-        return expected
-    rows, native_rows = body.get(field_name), theirs.get(field_name)
-    if not isinstance(rows, list) or not isinstance(native_rows, list) or len(rows) != len(native_rows):
-        return expected
-    updated = copy.deepcopy(body)
-    for row, native_row in zip(updated[field_name], native_rows, strict=True):
-        if not isinstance(row, dict) or not isinstance(native_row, dict):
-            continue
-        for key, valid in keys.items():
-            if key not in row and key in native_row and valid(native_row[key], accounts):
-                row[key] = native_row[key]
-    result = {**expected, "body": updated}
-    headers = expected.get("headers", {})
-    if "content-length" in headers:
-        (length,) = headers["content-length"]
-        result["headers"] = {**headers, "content-length": [str(int(length) + json_size(updated) - json_size(body))]}
-    return result
 
 
 # ---------------------------------------------------------------------------
