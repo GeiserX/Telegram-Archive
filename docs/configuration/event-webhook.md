@@ -1,28 +1,36 @@
 # Event webhook
 
-The event webhook sends an HTTP request to another service each time the real-time listener applies an edit or a deletion to the archive.
+The event webhook sends an HTTP request to another service each time the real-time listener applies an edit or a deletion to the archive. It can also fire for each new message, so you can trigger an automation when a message arrives.
 
 ## What fires
 
-There are two events:
+There are three events:
 
 | Event | Fires when |
 |-------|------------|
+| `message_new` | The listener added a new message to the archive, your own outgoing messages included. Off by default: name it in `EVENT_WEBHOOK_EVENTS`. Each message fires at most once. |
 | `message_edited` | The listener applied an edit and the message text changed. |
 | `message_deleted` | The listener processed a deletion for a message that is in the archive and not already marked deleted. Each archived message fires at most once. |
 
 The webhook never fires for:
 
-- new messages, reactions, pins or chat actions such as joins and title changes
+- reactions, pins or chat actions such as joins and title changes
+- messages that only the scheduled backup, gap filling or an import stored. If the backup stores a message before the listener does, `message_new` does not fire for it.
+- an old message that the listener stores because an edit of it arrived
 - edits and deletions that the listener skipped, and deletions that its [mass-operation protection](listener.md#mass-operation-protection) blocked because too many arrived at once
 - an edit that only changes formatting
 - changes found by the scheduled `SYNC_DELETIONS_EDITS` sweep
+
+An album is several messages in Telegram, one per photo or video, so it fires `message_new` once for each item.
+
+`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet.
 
 ## Prerequisites
 
 The webhook runs inside the [real-time listener](listener.md), so it needs:
 
 - `ENABLE_LISTENER=true`, the default.
+- `LISTEN_NEW_MESSAGES=true` for `message_new`. This is the default.
 - `LISTEN_EDITS=true` for `message_edited`. This is the default.
 - `LISTEN_DELETIONS=true` for `message_deleted`. This is off by default.
 
@@ -32,6 +40,7 @@ When a prerequisite is missing, startup logs the matching warning or warnings an
 EVENT_WEBHOOK_ENABLED has no effect: ENABLE_LISTENER=false
 message_deleted webhooks will never fire: LISTEN_DELETIONS=false
 message_edited webhooks will never fire: LISTEN_EDITS=false
+message_new webhooks will never fire: LISTEN_NEW_MESSAGES=false
 ```
 
 !!! warning "Message content leaves the archive"
@@ -47,7 +56,7 @@ Set these in the backup service's environment, for example in `.env`.
 | `EVENT_WEBHOOK_URL` | empty | Target URL. Required. Must be `http://` or `https://` with a hostname. With `http://` the message text and your headers, tokens included, travel in cleartext. Use it only on a trusted, isolated network, and `https://` everywhere else. |
 | `EVENT_WEBHOOK_METHOD` | `POST` | `POST` or `PUT`, in any case. |
 | `EVENT_WEBHOOK_HEADERS` | empty | A JSON object whose values are all strings, sent unchanged on every request. When the object has no `Content-Type`, the backup adds `Content-Type: application/json; charset=utf-8`. |
-| `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | Which events fire, comma-separated, in any case. |
+| `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | Which events fire, comma-separated, in any case: `message_new`, `message_edited`, `message_deleted`. The list replaces the default, so name every event you want. |
 | `EVENT_WEBHOOK_CHAT_IDS` | empty | Comma-separated chat ids to fire for. Empty means every chat the listener processes. |
 | `EVENT_WEBHOOK_BODY_TEMPLATE` | empty | Request body with placeholders. Empty means the [default body](#default-body). |
 
@@ -68,20 +77,21 @@ When `EVENT_WEBHOOK_CHAT_IDS` is set, the line ends with `, restricted to N chat
 
 ## Placeholders
 
-| Placeholder | `message_edited` | `message_deleted` |
-|-------------|------------------|-------------------|
-| `event` | `message_edited` | `message_deleted` |
-| `account_id` | Archive account id | Archive account id |
-| `chat_id` | Chat id as the archive stores it | Chat id as the archive stores it |
-| `chat_title` | Chat title from the archive | Chat title from the archive |
-| `message_id` | Telegram message id | Telegram message id |
-| `sender_id` | Sender's Telegram id | Sender's Telegram id |
-| `sender_name` | Sender name from the archive | Sender name from the archive |
-| `date` | Telegram's edit time, with an offset, such as `2026-09-28T10:00:00+00:00`. Blank when the edit event carries no edit time, which the archive accepts only for a message that was never edited before. | Time the deletion was observed, in UTC with no offset and with microseconds, such as `2026-09-28T10:00:00.400369`. A deletion replayed after a restart carries the replay time. |
-| `text` | The new text | The archived text of the deleted message |
-| `old_text` | The previous archived text | Blank |
-| `new_text` | The new text | Blank |
-| `media_type` | Media type of the edited message | Archived media type |
+| Placeholder | `message_new` | `message_edited` | `message_deleted` |
+|-------------|---------------|------------------|-------------------|
+| `event` | `message_new` | `message_edited` | `message_deleted` |
+| `account_id` | Archive account id | Archive account id | Archive account id |
+| `chat_id` | Chat id as the archive stores it | Chat id as the archive stores it | Chat id as the archive stores it |
+| `chat_title` | Chat title from the archive | Chat title from the archive | Chat title from the archive |
+| `message_id` | Telegram message id | Telegram message id | Telegram message id |
+| `sender_id` | Sender's Telegram id | Sender's Telegram id | Sender's Telegram id |
+| `sender_name` | Sender name | Sender name from the archive | Sender name from the archive |
+| `date` | Time the message was sent, with an offset, such as `2026-09-28T10:00:00+00:00` | Telegram's edit time, with an offset, such as `2026-09-28T10:00:00+00:00`. Blank when the edit event carries no edit time, which the archive accepts only for a message that was never edited before. | Time the deletion was observed, in UTC with no offset and with microseconds, such as `2026-09-28T10:00:00.400369`. A deletion replayed after a restart carries the replay time. |
+| `text` | The message text or caption | The new text | The archived text of the deleted message |
+| `old_text` | Blank | The previous archived text | Blank |
+| `new_text` | Blank | The new text | Blank |
+| `media_type` | Media type of the message | Media type of the edited message | Archived media type |
+| `is_outgoing` | `1` when the account that runs the archive sent the message, else `0` | Same | Same |
 
 `chat_title` always comes from the archived chat. For a private chat it is `First Last (@username)` when a name is stored, the bare username when only the username is stored, and blank when the archive holds neither. A chat the archive does not hold also renders blank.
 
@@ -91,7 +101,7 @@ When `EVENT_WEBHOOK_CHAT_IDS` is set, the line ends with `, restricted to N chat
 - Every other brace passes through unchanged, so a JSON template keeps its own braces.
 - Substitution runs in one pass. A value that contains `{event}` stays as the literal text `{event}`.
 - A missing value renders as an empty string. So does an unknown placeholder name.
-- Dates render as ISO-8601. A deletion date carries microseconds and an edit date does not, so a receiver that parses `date` should accept both forms.
+- Dates render as ISO-8601. A deletion date carries microseconds and the other dates do not, so a receiver that parses `date` should accept both forms.
 
 The filters are:
 
@@ -116,15 +126,15 @@ A placeholder without a filter, or with an unknown filter, gets the automatic fi
 With `EVENT_WEBHOOK_BODY_TEMPLATE` empty, the body is this JSON:
 
 ```json
-{"event":"{event}","account_id":{account_id},"chat_id":{chat_id},"chat_title":"{chat_title}","message_id":{message_id},"sender_id":"{sender_id}","sender_name":"{sender_name}","date":"{date}","text":"{text}","old_text":"{old_text}","new_text":"{new_text}","media_type":"{media_type}"}
+{"event":"{event}","account_id":{account_id},"chat_id":{chat_id},"chat_title":"{chat_title}","message_id":{message_id},"sender_id":"{sender_id}","sender_name":"{sender_name}","date":"{date}","text":"{text}","old_text":"{old_text}","new_text":"{new_text}","media_type":"{media_type}","is_outgoing":{is_outgoing}}
 ```
 
-`account_id`, `chat_id` and `message_id` are JSON numbers. `sender_id` is a string. A field with no value renders as `""`.
+`account_id`, `chat_id`, `message_id` and `is_outgoing` are JSON numbers. `sender_id` is a string. A field with no value renders as `""`.
 
 A deletion rendered with the default body looks like this. The values are invented:
 
 ```json
-{"event":"message_deleted","account_id":1,"chat_id":-1001234567890,"chat_title":"Team \"chat\"","message_id":42,"sender_id":"777","sender_name":"Sender A","date":"2026-09-28T10:00:00.400369","text":"hello\nworld {event}","old_text":"","new_text":"","media_type":""}
+{"event":"message_deleted","account_id":1,"chat_id":-1001234567890,"chat_title":"Team \"chat\"","message_id":42,"sender_id":"777","sender_name":"Sender A","date":"2026-09-28T10:00:00.400369","text":"hello\nworld {event}","old_text":"","new_text":"","media_type":"","is_outgoing":0}
 ```
 
 The `jsonescape` filter escaped the quotes in the title and the line break in the text. The `{event}` inside the message text stayed as literal text.
@@ -184,9 +194,22 @@ EVENT_WEBHOOK_HEADERS='{"Content-Type":"application/x-www-form-urlencoded"}'
 EVENT_WEBHOOK_BODY_TEMPLATE=event={event}&chat={chat_title}&text={text}
 ```
 
+### Act on new messages in one chat
+
+This sends only ids, so no message text or name leaves the archive:
+
+```bash
+EVENT_WEBHOOK_URL=https://hooks.example.com/telegram
+EVENT_WEBHOOK_EVENTS=message_new
+EVENT_WEBHOOK_CHAT_IDS=-1001234567890
+EVENT_WEBHOOK_BODY_TEMPLATE='{"event":"{event}","account_id":{account_id},"chat_id":{chat_id},"message_id":{message_id},"is_outgoing":{is_outgoing}}'
+```
+
+If the automation replies in the same chat, ignore requests where `is_outgoing` is `1`. Otherwise its own replies trigger it again.
+
 ## Delivery
 
-The listener hands each request to a background task and never waits for it.
+Delivery is best effort: up to 3 attempts, then the event is lost. The listener hands each request to a background task and never waits for it. If your automation must not miss a message, treat the webhook as a prompt to look and also check the archive on a schedule.
 
 - Each attempt has a 5-second timeout.
 - There are up to 3 attempts. The second waits 1 second and the third waits 4 seconds.
@@ -194,7 +217,7 @@ The listener hands each request to a background task and never waits for it.
 - Any status below 300 counts as success.
 - A 3xx or any other 4xx response is a permanent failure. Redirects are never followed, so set `EVENT_WEBHOOK_URL` to the final URL.
 - When 100 deliveries are already in flight, new events are dropped.
-- After a restart the listener [replays the edits and deletions it missed](listener.md#catching-up-after-a-disconnect), so they arrive in one burst. Past 100 in flight the rest are dropped, logged only at DEBUG.
+- After a restart the listener [replays what it missed](listener.md#catching-up-after-a-disconnect), so the events arrive in one burst. With `message_new`, that includes new messages from the outage that the backup has not stored yet. Their `date` is the time they were sent. Past 100 in flight the rest are dropped, logged only at DEBUG.
 - Nothing is stored for redelivery. A failed or dropped event is gone, and the archive itself is unaffected.
 - Shutdown cancels any delivery still in flight.
 

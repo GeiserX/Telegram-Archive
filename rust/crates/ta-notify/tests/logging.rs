@@ -87,6 +87,7 @@ async fn sanitized_failures_and_warning_recovery() {
             old_text: None,
             new_text: None,
             media_type: None,
+            is_outgoing: false,
         });
         webhook.drain().await;
     };

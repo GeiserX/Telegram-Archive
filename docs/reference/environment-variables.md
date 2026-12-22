@@ -217,11 +217,11 @@ The sub-settings other than the body template are checked only when `EVENT_WEBHO
 
 | Variable | Default | Read by | Notes |
 |---|---|---|---|
-| <span id="event_webhook_enabled"></span>`EVENT_WEBHOOK_ENABLED` | `false` | backup | Send an HTTP request when the listener applies an edit or a deletion. Needs `ENABLE_LISTENER=true`. A bad boolean stops startup. |
+| <span id="event_webhook_enabled"></span>`EVENT_WEBHOOK_ENABLED` | `false` | backup | Send an HTTP request when the listener applies an edit or a deletion or, when selected, archives a new message. Best effort: 3 attempts and no redelivery. Needs `ENABLE_LISTENER=true`. A bad boolean stops startup. |
 | <span id="event_webhook_url"></span>`EVENT_WEBHOOK_URL` | empty | backup | An `http` or `https` URL with a host name. Required when enabled. Never logged. |
 | <span id="event_webhook_method"></span>`EVENT_WEBHOOK_METHOD` | `POST` | backup | `POST` or `PUT`, in any case. |
 | <span id="event_webhook_headers"></span>`EVENT_WEBHOOK_HEADERS` | empty, and `Content-Type: application/json; charset=utf-8` is added | backup | A JSON object with string values. The `Content-Type` picks how placeholders are escaped. |
-| <span id="event_webhook_events"></span>`EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | backup | Which events fire, from those two names. |
+| <span id="event_webhook_events"></span>`EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | backup | Which events fire, from those two names and `message_new`. `message_new` is off unless named, needs `LISTEN_NEW_MESSAGES=true`, and does not fire for messages that only the scheduled backup stored. |
 | <span id="event_webhook_chat_ids"></span>`EVENT_WEBHOOK_CHAT_IDS` | empty, all chats | backup | Marked chat ids to fire for. No `-100` correction is applied. |
 | <span id="event_webhook_body_template"></span>`EVENT_WEBHOOK_BODY_TEMPLATE` | empty, the built-in JSON body | backup | Custom body with `{placeholder}` substitution. The feature page lists the placeholders and filters. Not checked at startup. An unknown placeholder renders as an empty string and an unknown filter uses the automatic escaping, silently. |
 

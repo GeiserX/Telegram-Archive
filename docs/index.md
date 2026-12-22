@@ -128,7 +128,7 @@ flowchart TB
 - The archive stays on your own disk. Nothing leaves it unless you turn on one of the three optional features below.
 - The logs never contain message text, chat ids, account labels or phone numbers.
 - [Transcription](configuration/transcription.md) sends the audio, its file name and its content hash to the server you configure. No message text or chat details go with it.
-- The [event webhook](configuration/event-webhook.md) sends each edit or deletion, message text included, to the URL you configure.
+- The [event webhook](configuration/event-webhook.md) sends each edit or deletion, and each new message if you ask for it, message text included, to the URL you configure.
 - [Web Push](viewer/live-updates.md#what-a-push-contains) with `PUSH_NOTIFICATIONS=full` sends the chat title, the sender and the first 100 characters of each new message through your browser's push service, encrypted for the browser.
 
 ## Getting help

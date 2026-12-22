@@ -207,4 +207,4 @@ The viewer then updates open browsers over a WebSocket, so an open chat shows ne
 ## Related pages
 
 - A voice message the listener downloads can be transcribed right away. See [Voice transcription](transcription.md).
-- To send an HTTP request to another system each time the listener applies an edit or a deletion, see [Event webhook](event-webhook.md).
+- To send an HTTP request to another system each time the listener applies an edit or a deletion or saves a new message, see [Event webhook](event-webhook.md).
