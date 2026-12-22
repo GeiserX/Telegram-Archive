@@ -747,7 +747,7 @@ pub struct MigrationStatus {
     pub pending_indexes: Vec<&'static str>,
 }
 
-/// Inspect the stamp and optional SQLite indexes on one read-only connection.
+/// Inspect the stamp and optional change-feed indexes on one read-only connection.
 pub async fn read_migration_status(url: &str) -> Result<MigrationStatus> {
     let seconds = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
     let limit = busy_timeout(seconds.trim().parse().unwrap_or(60.0));
@@ -825,10 +825,23 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
                 .execute(&mut conn)
                 .await
                 .map_err(failed)?;
-            Ok(MigrationStatus {
-                revision: Session::Postgres(&mut conn).stamp().await?,
-                pending_indexes: Vec::new(),
-            })
+            let mut tx = conn.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *tx)
+                .await?;
+            let mut session = Session::Postgres(&mut tx);
+            let revision = session.stamp().await?;
+            // Avoid probing legacy tables for an unstamped or older archive.
+            let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
+                let schema = session.inspect().await?;
+                pending_indexes(revision.as_deref(), crate::POSTGRES_CHANGE_INDEXES, async |name| {
+                    Ok(schema.has_index(name))
+                }).await?
+            } else {
+                Vec::new()
+            };
+            tx.commit().await?;
+            Ok(MigrationStatus { revision, pending_indexes })
         }
         _ => Err(Error::InvalidUrl),
     }
