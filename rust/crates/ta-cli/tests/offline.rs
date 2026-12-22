@@ -1825,3 +1825,63 @@ async fn round2_backfills_still_require_metadata() {
 fn round2_document_zero_filter() {
     assert!(include_str!("../../../../docs/reference/cli.md").contains("rejects `export -c 0`"));
 }
+
+#[test]
+fn round2_viewer_rejects_a_data_directory_explicitly() {
+    let f = Fixture::new();
+    for args in [
+        ["--data-dir", "sample", "viewer"],
+        ["viewer", "--data-dir", "sample"],
+    ] {
+        let (_, err) = invoke(f.native().args(args), 2);
+        assert!(err.contains("viewer does not accept --data-dir"), "{err}");
+    }
+}
+
+#[test]
+fn round2_version_accepts_global_options_in_any_order() {
+    let f = Fixture::new();
+    let (version, _) = invoke(f.native().arg("--version"), 0);
+    for args in [
+        &["--data-dir", "sample", "--version"][..],
+        &["--env-file", "absent", "--version"],
+        &["--data-dir=sample", "--env-file=absent", "--version"],
+        &["--version", "--env-file", "absent", "--data-dir", "sample"],
+    ] {
+        assert_eq!(invoke(f.native().args(args), 0).0, version);
+    }
+    assert!(!f.0.path().join("sample").exists());
+}
+
+#[test]
+fn round2_config_accepts_global_options_in_any_order() {
+    let f = Fixture::new();
+    fs::write(f.0.path().join("settings"), "VIEWER_TIMEZONE=Asia/Tokyo\n").unwrap();
+    for args in [
+        &["--data-dir", "sample", "--env-file", "settings"][..],
+        &["--env-file=settings", "--data-dir=sample"],
+        &["--data-d", "sample", "--env-file=settings"],
+    ] {
+        let (out, _) = invoke(f.native().args(args).args(["config", "show", "--all"]), 0);
+        assert!(out.contains("Asia/Tokyo") && out.contains("sample"));
+    }
+    for name in ["config", "viewer"] {
+        invoke(f.native().args(["--data-dir", name, "--help"]), 0);
+    }
+}
+
+#[test]
+fn round2_usage_lists_global_and_auth_options() {
+    let f = Fixture::new();
+    for (args, options) in [
+        (&[][..], &["--version", "--env-file PATH", "--data-dir PATH"][..]),
+        (&["auth"], &["import-telethon"]),
+    ] {
+        let (help, _) = invoke(f.native().args(args).arg("--help"), 0);
+        let (_, error) = invoke(f.native().args(args).arg("--unknown"), 2);
+        for option in options {
+            assert!(help.lines().next().unwrap().contains(option), "help usage lacks {option}");
+            assert!(error.lines().next().unwrap().contains(option), "error usage lacks {option}");
+        }
+    }
+}
