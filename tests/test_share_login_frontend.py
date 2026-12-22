@@ -70,9 +70,12 @@ const fetch = async () => ({ ok: false, status: STATUS })
 
 def test_password_form_shows_503_detail_when_auth_unconfigured() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
-    prelude = _LOGIN_PRELUDE.replace(
-        "const fetch = async () => ({ ok: false, status: 403 })",
-        "const fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'Viewer authentication is not configured' }) })",
+    prelude = (
+        _LOGIN_PRELUDE.replace(
+            "const fetch = async () => ({ ok: false, status: 403 })",
+            "const fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'Viewer authentication is not configured' }) })",
+        )
+        + "\nconst t = (key) => 'TR:' + key\n"
     )
     out = _run_setup_program(
         html,
@@ -80,4 +83,4 @@ def test_password_form_shows_503_detail_when_auth_unconfigured() -> None:
         'const MODE = "password"\n' + prelude,
         "performLogin().then(() => console.log(JSON.stringify(loginError.value)))",
     )
-    assert out == "Viewer authentication is not configured"
+    assert out == "TR:Viewer authentication is not configured"
