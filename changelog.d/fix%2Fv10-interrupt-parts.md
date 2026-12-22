@@ -1,1 +1,1 @@
-- Ctrl+C during `backup`, `fill-gaps` or `export-chat` deletes the unfinished file, as in 9.x. A second Ctrl+C, or five seconds, ends the command at once.
+- Ctrl+C during `backup`, `backfill-topics`, `fill-gaps` or `export-chat` deletes the unfinished file, as in 9.x. A stopped backup no longer leaves the archive marked as busy, also when the scheduler is stopped. On Linux and macOS, a second Ctrl+C or five seconds end the command at once. An unfinished file and the busy mark can then stay. Windows has no such limit.

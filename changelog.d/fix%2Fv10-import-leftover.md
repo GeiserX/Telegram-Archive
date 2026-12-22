@@ -1,1 +1,1 @@
-- An import that was killed no longer leaves a copy of the 9.x login key in the session folder. The next start deletes it.
+- An import that was killed can leave a private folder `.ta-telethon-import-*` with a copy of the 9.x login key. The next start or import that uses the same session folder now tries to delete it. It deletes only files that an import made, and keeps the folder if it holds anything else or cannot be locked.
