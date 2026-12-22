@@ -1885,3 +1885,28 @@ fn round2_usage_lists_global_and_auth_options() {
         }
     }
 }
+
+#[tokio::test]
+async fn round2_status_uses_the_first_occurrence_in_autumn() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT OR IGNORE INTO accounts(id) VALUES (1);
+         INSERT INTO metadata(key,value) VALUES ('listener_active_since','2026-10-25T02:30:00');",
+    ).execute(&db).await.unwrap();
+    db.close().await;
+    let (out, _) = invoke(f.native().env("TZ", "Europe/Madrid").args(["--data-dir", ".", "status", "--json"]), 1);
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["listeners"][0]["active_since"], "2026-10-25T00:30:00Z");
+}
+
+#[test]
+fn round2_listener_docs_describe_utc() {
+    for page in [
+        include_str!("../../../../docs/reference/cli.md"),
+        include_str!("../../../../docs/configuration/listener.md"),
+    ] {
+        assert!(page.lines().any(|line| line.contains("`active_since`") && line.contains("UTC") && line.contains("`Z`")));
+    }
+}
