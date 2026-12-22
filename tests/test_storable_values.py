@@ -206,17 +206,9 @@ def settings(monkeypatch, tmp_path):
 
 @pytest.fixture
 async def archive(real_adapter):
-    """The adapter with its account row, and on PostgreSQL the search column the migrations add."""
-    if real_adapter._is_sqlite:
-        assert await real_adapter.ensure_account(telegram_user_id=1, env_index=1, label="Account") == 1
-        yield real_adapter
-        return
-    async with real_adapter.db_manager.engine.begin() as conn:
-        await conn.exec_driver_sql(fts.PG_ADD_COLUMN)
+    """The adapter with its account row."""
     assert await real_adapter.ensure_account(telegram_user_id=1, env_index=1, label="Account") == 1
-    yield real_adapter
-    async with real_adapter.db_manager.engine.begin() as conn:
-        await conn.exec_driver_sql("ALTER TABLE messages DROP COLUMN text_search")
+    return real_adapter
 
 
 VOLATILE = {"ref", "last_sync_date", "download_date"}
