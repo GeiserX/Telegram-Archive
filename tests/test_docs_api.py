@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 API = ROOT / "docs" / "reference" / "api.md"
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"
@@ -59,16 +61,30 @@ def test_push_subscribe_invalid_keys_in_api_and_changelog():
     assert "Invalid subscription keys" in CHANGELOG.read_text(encoding="utf-8")
 
 
+def _assert_first_page_total_rule(row: str) -> None:
+    assert re.search(r"\btotal\b", row), f"Missing distinct total field: {row}"
+    assert re.search(r"\btotal_capped\b", row), f"Missing distinct total_capped field: {row}"
+    pattern = r"`total` and `total_capped` appear on the first page, `offset=0`, and are `null` after it"
+    assert re.search(pattern, row), f"Missing/reversed first-page total/null rule: {row}"
+
+
 def test_api_documents_total_capped_and_oidc_enabled():
     text = API.read_text(encoding="utf-8")
     search_row = [line for line in text.splitlines() if line.startswith("| `GET /api/search/messages` |")]
     tags_row = [line for line in text.splitlines() if line.startswith("| `GET /api/tags/{tag}` |")]
     for row in (search_row[0], tags_row[0]):
-        assert re.search(r"\btotal\b", row)
-        assert re.search(r"\btotal_capped\b", row)
-        assert "offset=0" in row and "`null`" in row
+        _assert_first_page_total_rule(row)
     m = re.search(r"### Check the session(.*?)### ", text, re.S)
     assert m and "oidc_enabled" in m.group(1)
+
+
+def test_negative_control_reversed_total_rule_fails():
+    reversed_row = (
+        "| `GET /api/search/messages` | `q` | "
+        "`{query, total, total_capped}` (`total` and `total_capped` are `null` on `offset=0` and appear after it) |"
+    )
+    with pytest.raises(AssertionError, match="Missing/reversed first-page total/null rule"):
+        _assert_first_page_total_rule(reversed_row)
 
 
 def _walk_json(obj, bad):
