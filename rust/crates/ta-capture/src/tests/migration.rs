@@ -315,7 +315,7 @@ async fn a_new_supergroup_that_fails_costs_only_itself() {
 }
 
 #[tokio::test]
-async fn a_second_pass_that_cannot_start_keeps_the_first() {
+async fn the_second_pass_belongs_to_the_same_backup() {
     let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -336,6 +336,32 @@ async fn a_second_pass_that_cannot_start_keeps_the_first() {
     .unwrap();
     let mut sweep = moved(Fake::default(), &db, &archive, &cfg);
     let report = sweep.run(&archive).await.unwrap();
-    assert_eq!((report.completed, report.messages), (vec![-3], 1));
+    assert_eq!((report.completed, report.messages), (vec![-3, CHAT], 2));
     assert!(report.running.is_some());
+}
+
+// As in 9.x, whose `finally` covers the listing too.
+#[tokio::test]
+async fn a_failed_chat_list_clears_the_mark_of_a_killed_backup() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), "unused".into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('backup_in_progress','1')")
+        .execute(pool)
+        .await
+        .unwrap();
+    let running = archive.begin(Utc::now().naive_utc()).await.unwrap();
+    let mark = || {
+        sqlx::query_scalar::<_, String>("SELECT value FROM metadata WHERE key='backup_in_progress'")
+            .fetch_one(pool)
+    };
+    assert_eq!(mark().await.unwrap(), "1");
+    let result = listed(running, std::future::ready(Err(CaptureError::Telegram))).await;
+    assert!(matches!(result, Err(CaptureError::Telegram)));
+    assert_eq!(mark().await.unwrap(), "0");
 }

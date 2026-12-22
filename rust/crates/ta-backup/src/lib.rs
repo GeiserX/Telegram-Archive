@@ -492,20 +492,18 @@ impl Archive {
         batch_size: NonZeroUsize,
         clock: impl FnOnce() -> NaiveDateTime,
     ) -> Result<()> {
-        let running = self.run(client, now, batch_size).await?;
-        let counted = running.statistics(clock).await;
+        let mut running = self.begin(now).await?;
+        let mut outcome = self.run(&mut running, client, now, batch_size).await;
+        if outcome.is_ok() {
+            outcome = running.statistics(clock).await;
+        }
         running.end().await;
-        counted
+        outcome
     }
 
-    /// Back up the chats and folders of the account. The caller then runs the
-    /// later steps, [Running::statistics] among them, and calls [Running::end].
-    pub async fn run(
-        &self,
-        client: &mut impl Client,
-        now: NaiveDateTime,
-        batch_size: NonZeroUsize,
-    ) -> Result<Running> {
+    /// Mark the backup as running before it lists the chats, as in 9.x. The
+    /// mark of a killed backup ends with this one.
+    pub async fn begin(&self, now: NaiveDateTime) -> Result<Running> {
         self.settle().await;
         let mut running = Running {
             db: self.db.clone(),
@@ -516,20 +514,24 @@ impl Archive {
             cut: self.cut.clone(),
             walked: false,
         };
-        let outcome = match self.start(now, &mut running.stamp).await {
-            Ok(()) => self.capture(client, now, batch_size.get()).await,
-            Err(e) => Err(e),
-        };
-        match outcome {
-            Ok(walked) => {
-                running.walked = walked;
-                Ok(running)
-            }
-            Err(e) => {
-                running.end().await;
-                Err(e)
-            }
+        if let Err(e) = self.start(now, &mut running.stamp).await {
+            running.end().await;
+            return Err(e);
         }
+        Ok(running)
+    }
+
+    /// Back up the chats and folders of the account. The caller then runs the
+    /// later steps, [Running::statistics] among them, and calls [Running::end].
+    pub async fn run(
+        &self,
+        running: &mut Running,
+        client: &mut impl Client,
+        now: NaiveDateTime,
+        batch_size: NonZeroUsize,
+    ) -> Result<()> {
+        running.walked |= self.capture(client, now, batch_size.get()).await?;
+        Ok(())
     }
 
     /// Wait for the flag reset of a sweep that panicked or was dropped. A new

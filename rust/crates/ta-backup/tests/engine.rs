@@ -4159,7 +4159,10 @@ async fn the_flag_outlives_the_messages(db: &Database, a: &Archive) {
     a.sweep(&mut three_chats(), time(), two).await.unwrap();
     assert_eq!((counted(db).await, flag(db).await), (15, "0".into()));
     let later = || time() + TimeDelta::days(1);
-    let running = a.run(&mut three_chats(), later(), two).await.unwrap();
+    let mut running = a.begin(later()).await.unwrap();
+    a.run(&mut running, &mut three_chats(), later(), two)
+        .await
+        .unwrap();
     assert_eq!(flag(db).await, "1");
     sql(db, "DELETE FROM messages WHERE chat_id=44 AND id>1".into()).await;
     assert_eq!(counted(db).await, 15);
@@ -4169,14 +4172,14 @@ async fn the_flag_outlives_the_messages(db: &Database, a: &Archive) {
     assert_eq!(flag(db).await, "0");
 
     // A later step that fails or panics drops it. The exit waits for the reset.
-    let dropped = a.run(&mut three_chats(), later(), two).await.unwrap();
+    let dropped = a.begin(later()).await.unwrap();
     drop(dropped);
     ta_backup::resets().await;
     assert_eq!(flag(db).await, "0");
 
     // An older backup that ends late leaves the flag of a newer one.
-    let older = a.run(&mut three_chats(), later(), two).await.unwrap();
-    let newer = a.run(&mut three_chats(), later(), two).await.unwrap();
+    let older = a.begin(later()).await.unwrap();
+    let newer = a.begin(later()).await.unwrap();
     older.end().await;
     assert_eq!(flag(db).await, "1");
     newer.end().await;
@@ -4215,10 +4218,7 @@ async fn the_next_backup_clears_the_flag_of_a_killed_one() {
 #[tokio::test]
 async fn a_blocked_reset_does_not_hold_up_the_exit() {
     let (db, pool, _dir, a) = setup().await;
-    let running = a
-        .run(&mut three_chats(), time(), 2.try_into().unwrap())
-        .await
-        .unwrap();
+    let running = a.begin(time()).await.unwrap();
     let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     drop(running);
     let start = std::time::Instant::now();

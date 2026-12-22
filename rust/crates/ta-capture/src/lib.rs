@@ -127,12 +127,29 @@ pub async fn sweep(
             );
             Default::default()
         });
-    let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
+    let running = archive.begin(Utc::now().naive_utc()).await?;
+    let listing = dialogs::discover(source, &config, me.id, followed, &store);
+    let (running, catalog) = listed(running, listing).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
+    client.report.running = Some(running);
     let result = client.run(&archive).await;
     // Empty after a success, because the report went to the caller.
     client.report.end().await;
     result
+}
+
+/// A backup that cannot list its chats is over.
+async fn listed(
+    running: Running,
+    listing: impl Future<Output = std::result::Result<Catalog, CaptureError>>,
+) -> std::result::Result<(Running, Catalog), CaptureError> {
+    match listing.await {
+        Ok(catalog) => Ok((running, catalog)),
+        Err(e) => {
+            running.end().await;
+            Err(e)
+        }
+    }
 }
 
 impl Report {
@@ -374,7 +391,13 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         // Never let one pass report the previous pass's failure.
         self.failure = None;
         let batch = self.batch;
-        let result = archive.run(self, Utc::now().naive_utc(), batch).await;
+        let now = Utc::now().naive_utc();
+        let mut running = match self.report.running.take() {
+            Some(running) => running,
+            None => archive.begin(now).await?,
+        };
+        let result = archive.run(&mut running, self, now, batch).await;
+        self.report.running = Some(running);
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
@@ -383,12 +406,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         if let Err(Error::Unauthorized) = result {
             return Err(CaptureError::Unauthorized);
         }
-        // The first pass of a run hands its flag over to the second one, which
-        // set its own.
-        if let Some(earlier) = self.report.running.replace(result?) {
-            earlier.end().await;
-        }
-        Ok(())
+        Ok(result?)
     }
 
     fn dialog(&self, id: i64) -> Result<&Dialog> {
