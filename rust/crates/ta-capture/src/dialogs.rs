@@ -450,18 +450,25 @@ impl Catalog {
     }
 
     fn report_missing(&self, pending: &Ids, wanted: &Ids, advice: &str) {
-        let duplicates = pending.iter().filter(|&&id| self.duplicate_form(id, wanted)).count();
+        let duplicates = pending
+            .iter()
+            .filter(|&&id| self.duplicate_form(id, wanted))
+            .count();
         if duplicates > 0 {
             let detail = if duplicates == 1 {
                 "configured chat was not found, but another configured chat has the same number"
             } else {
                 "configured chats were not found, but each shares a number with another configured chat"
             };
-            eprintln!("Whitelist: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS.");
+            eprintln!(
+                "Whitelist: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS."
+            );
         }
         let unresolved = pending.intersection(&self.primary).count();
         if unresolved > 0 {
-            eprintln!("Whitelist: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}.");
+            eprintln!(
+                "Whitelist: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}."
+            );
         }
     }
 
@@ -1233,8 +1240,12 @@ mod tests {
 
     fn user_page(id: i64, more: bool) -> ScanPage {
         let mut result = page(&[id], more);
-        let e::messages::Dialogs::Dialogs(rows) = &mut result.raw else { unreachable!() };
-        let e::Dialog::Dialog(row) = &mut rows.dialogs[0] else { unreachable!() };
+        let e::messages::Dialogs::Dialogs(rows) = &mut result.raw else {
+            unreachable!()
+        };
+        let e::Dialog::Dialog(row) = &mut rows.dialogs[0] else {
+            unreachable!()
+        };
         row.peer = PeerId::user(id).unwrap().into();
         rows.chats.clear();
         rows.users.push(user(id));
@@ -1381,7 +1392,10 @@ mod tests {
         .save(&store)
         .await;
         let source = Script::default();
-        source.pages.borrow_mut().extend([Ok(page(&[1, 2], true)), Ok(page(&[], false))]);
+        source
+            .pages
+            .borrow_mut()
+            .extend([Ok(page(&[1, 2], true)), Ok(page(&[], false))]);
         let mut catalog = Catalog::default();
         catalog
             .fallback(&source, &store, &Ids::from([-1, 2]), &Ids::new(), 10)
@@ -1520,9 +1534,18 @@ mod tests {
                         page(&[-later], true)
                     }));
                 }
-                catalog.fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10).await;
-                let archived: Ids = catalog.list(false, &scope).iter().map(|chat| chat.id).collect();
-                assert_eq!(archived, scope.chat_ids, "a configured peer disappeared before discovery");
+                catalog
+                    .fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10)
+                    .await;
+                let archived: Ids = catalog
+                    .list(false, &scope)
+                    .iter()
+                    .map(|chat| chat.id)
+                    .collect();
+                assert_eq!(
+                    archived, scope.chat_ids,
+                    "a configured peer disappeared before discovery"
+                );
                 assert!(source.pages.borrow().is_empty());
                 assert_eq!(source.retries.borrow().len(), usize::from(retry));
             }
@@ -1535,7 +1558,10 @@ mod tests {
         for (present, missing) in [(-7, 7), (7, -7), (channel, 7), (7, channel)] {
             let store = store().await;
             let source = Script::default();
-            source.pages.borrow_mut().extend([Ok(page(&[19], true)), Ok(page(&[], false))]);
+            source
+                .pages
+                .borrow_mut()
+                .extend([Ok(page(&[19], true)), Ok(page(&[], false))]);
             let pair = format!("{present},{missing}");
             let cfg = Config::from_map([("CHAT_IDS", pair.as_str())]).unwrap();
             for second in [false, true] {
@@ -1545,12 +1571,20 @@ mod tests {
                 }
                 let mut catalog = Catalog::default();
                 catalog.insert(present, test_peer(present));
-                catalog.fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10).await;
-                assert!(source.pages.borrow().is_empty(), "alias skipped the first full walk");
+                catalog
+                    .fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10)
+                    .await;
+                assert!(
+                    source.pages.borrow().is_empty(),
+                    "alias skipped the first full walk"
+                );
                 assert_eq!(Proof::load(&store).await.ids, Ids::from([missing]));
                 assert_eq!(catalog.primary, Ids::from([present]));
             }
-            assert_eq!(*source.retries.borrow(), [Ids::from([missing]), Ids::from([missing])]);
+            assert_eq!(
+                *source.retries.borrow(),
+                [Ids::from([missing]), Ids::from([missing])]
+            );
         }
     }
 
@@ -1562,12 +1596,20 @@ mod tests {
         catalog.insert(-7, group(7));
         let source = Script::default();
         source.pages.borrow_mut().push_back(Ok(page(&[19], true)));
-        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 1)
+            .await;
         assert!(Proof::load(&store).await.ids.is_empty());
-        assert_eq!(*source.retries.borrow(), [Ids::from([7])], "limited walk skipped the user retry");
+        assert_eq!(
+            *source.retries.borrow(),
+            [Ids::from([7])],
+            "limited walk skipped the user retry"
+        );
         let next = Script::default();
         next.pages.borrow_mut().push_back(Ok(user_page(7, false)));
-        catalog.fallback(&next, &store, &wanted, &Ids::new(), 1).await;
+        catalog
+            .fallback(&next, &store, &wanted, &Ids::new(), 1)
+            .await;
         assert!(catalog.peers.contains_key(&7));
         assert_eq!(catalog.primary, wanted);
     }
@@ -1575,10 +1617,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_group_on_the_first_page_does_not_hide_a_user_timeout() {
         let mut catalog = Catalog::default();
-        let source = Script { delay: Duration::from_secs(200), ..Default::default() };
-        source.pages.borrow_mut().extend([Ok(page(&[7], true)), Ok(user_page(7, false))]);
-        assert!(catalog.bounded_scan(&source, &Ids::from([-7, 7]), &Ids::new(), 10).await.is_none(),
-            "group prematurely ended the walk before the user page timed out");
+        let source = Script {
+            delay: Duration::from_secs(200),
+            ..Default::default()
+        };
+        source
+            .pages
+            .borrow_mut()
+            .extend([Ok(page(&[7], true)), Ok(user_page(7, false))]);
+        assert!(
+            catalog
+                .bounded_scan(&source, &Ids::from([-7, 7]), &Ids::new(), 10)
+                .await
+                .is_none(),
+            "group prematurely ended the walk before the user page timed out"
+        );
         assert_eq!(catalog.order, [-7]);
     }
 
@@ -1592,8 +1645,14 @@ mod tests {
         catalog.insert(-7, group(7));
         let source = Script::default();
         source.pages.borrow_mut().push_back(Ok(page(&[], false)));
-        catalog.fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10).await;
-        let admitted: Ids = catalog.list(false, &scope).iter().map(|chat| chat.id).collect();
+        catalog
+            .fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10)
+            .await;
+        let admitted: Ids = catalog
+            .list(false, &scope)
+            .iter()
+            .map(|chat| chat.id)
+            .collect();
         assert_eq!(admitted, Ids::from([-7]));
         assert!(catalog.list(true, &scope).is_empty());
     }
@@ -1605,28 +1664,61 @@ mod tests {
             let store = store().await;
             let source = Script::default();
             source.pages.borrow_mut().push_back(Ok(page(&[], false)));
-            let wanted = if mode == "alone" { Ids::from([-7, 7]) } else { Ids::from([-7, 7, 123456789]) };
+            let wanted = if mode == "alone" {
+                Ids::from([-7, 7])
+            } else {
+                Ids::from([-7, 7, 123456789])
+            };
             let limit = if mode == "disabled" { 0 } else { 10 };
             for _ in 0..2 {
                 let mut catalog = Catalog::default();
                 catalog.insert(-7, group(7));
-                catalog.fallback(&source, &store, &wanted, &Ids::new(), limit).await;
+                catalog
+                    .fallback(&source, &store, &wanted, &Ids::new(), limit)
+                    .await;
             }
             return;
         }
         for mode in ["enabled", "disabled", "alone"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "dialogs::tests::whitelist_counts_each_missing_peer_once_on_every_sweep", "--nocapture"])
-                .env(CHILD, mode).output().unwrap();
+                .args([
+                    "--exact",
+                    "dialogs::tests::whitelist_counts_each_missing_peer_once_on_every_sweep",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{err}");
             let reports: Vec<_> = err.lines().filter(|s| s.starts_with("Whitelist")).collect();
             let each = if mode == "alone" { 1 } else { 2 };
-            assert_eq!(reports.len(), 2 * each, "one count per reason per sweep: {err}");
+            assert_eq!(
+                reports.len(),
+                2 * each,
+                "one count per reason per sweep: {err}"
+            );
             for sweep in reports.chunks(each) {
-                assert!(sweep.iter().all(|line| !line.contains('7') && !line.contains("123456789") && line.contains("CHAT_IDS")), "{err}");
-                assert!(sweep.iter().any(|line| line.contains("1 configured chat was not found") && line.contains("same number")), "{err}");
-                assert_eq!(sweep.iter().any(|line| line.contains("1 configured chat(s) remain unresolvable and were skipped this run")), mode != "alone", "{err}");
+                assert!(
+                    sweep.iter().all(|line| !line.contains('7')
+                        && !line.contains("123456789")
+                        && line.contains("CHAT_IDS")),
+                    "{err}"
+                );
+                assert!(
+                    sweep
+                        .iter()
+                        .any(|line| line.contains("1 configured chat was not found")
+                            && line.contains("same number")),
+                    "{err}"
+                );
+                assert_eq!(
+                    sweep.iter().any(|line| line.contains(
+                        "1 configured chat(s) remain unresolvable and were skipped this run"
+                    )),
+                    mode != "alone",
+                    "{err}"
+                );
             }
         }
     }
@@ -1671,13 +1763,7 @@ mod tests {
             if missing {
                 ids.insert(987654321);
             }
-            assert_eq!(
-                Proof::load(&store).await,
-                Proof {
-                    limit: 1000,
-                    ids
-                }
-            );
+            assert_eq!(Proof::load(&store).await, Proof { limit: 1000, ids });
         }
 
         // A third, unconfigured peer sharing the bare ID is never selected.

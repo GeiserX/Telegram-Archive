@@ -608,11 +608,16 @@ fn filter_normalization_preserves_separately_configured_peers() {
             let cfg = Config::from_map([
                 ("CHAT_IDS", pair.as_str()),
                 ("GLOBAL_EXCLUDE_CHAT_IDS", pair.as_str()),
-            ]).unwrap();
+            ])
+            .unwrap();
             for present in [marked, 7] {
                 let mut view = cfg.for_account(1).unwrap();
                 let counts = view.normalize_filter_ids(&Ids::from([present]));
-                assert_eq!(view.chat_ids, Ids::from([7, marked]), "an archived peer replaced a configured peer");
+                assert_eq!(
+                    view.chat_ids,
+                    Ids::from([7, marked]),
+                    "an archived peer replaced a configured peer"
+                );
                 assert_eq!(view.global.exclude_ids, Ids::from([7, marked]));
                 assert_eq!(counts, (0, 2));
             }

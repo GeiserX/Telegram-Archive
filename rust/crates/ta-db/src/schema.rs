@@ -104,15 +104,19 @@ pub(crate) enum Session<'a> {
 // SQLite index names are unique within a schema. An unrelated table can
 // own a change index's name without supplying the change feed's ordering.
 pub(super) async fn sqlite_indexes(conn: &mut SqliteConnection) -> Result<Vec<String>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, tbl_name FROM main.sqlite_schema WHERE type='index'",
-    )
-    .fetch_all(conn)
-    .await?;
-    Ok(rows.into_iter().filter_map(|(name, table)| {
-        let owner = crate::migrate::CHANGE_INDEXES.iter().find(|entry| entry.2 == name);
-        owner.is_none_or(|entry| entry.0 == table).then_some(name)
-    }).collect())
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, tbl_name FROM main.sqlite_schema WHERE type='index'")
+            .fetch_all(conn)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, table)| {
+            let owner = crate::migrate::CHANGE_INDEXES
+                .iter()
+                .find(|entry| entry.2 == name);
+            owner.is_none_or(|entry| entry.0 == table).then_some(name)
+        })
+        .collect())
 }
 
 impl Session<'_> {

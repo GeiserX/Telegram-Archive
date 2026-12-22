@@ -795,7 +795,9 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
             let revision = Session::Sqlite(&mut tx).stamp().await?;
             let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
                 let indexes = crate::schema::sqlite_indexes(&mut tx).await?;
-                pending_indexes(crate::OPTIONAL_INDEXES, |name| indexes.iter().any(|i| i == name))
+                pending_indexes(crate::OPTIONAL_INDEXES, |name| {
+                    indexes.iter().any(|i| i == name)
+                })
             } else {
                 Vec::new()
             };
@@ -823,7 +825,9 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
             // Avoid probing legacy tables for an unstamped or older archive.
             let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
                 let schema = session.inspect().await?;
-                pending_indexes(crate::POSTGRES_CHANGE_INDEXES, |name| schema.has_index(name))
+                pending_indexes(crate::POSTGRES_CHANGE_INDEXES, |name| {
+                    schema.has_index(name)
+                })
             } else {
                 Vec::new()
             };

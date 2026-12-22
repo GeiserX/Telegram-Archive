@@ -254,7 +254,9 @@ const MARK: i64 = 1_000_000_000_000;
 /// A user, group and channel can share the same bare number.
 pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
     let mut counts = (0, 0);
-    *set = set.iter().copied()
+    *set = set
+        .iter()
+        .copied()
         .map(|id| {
             if existing.contains(&id) {
                 return id;

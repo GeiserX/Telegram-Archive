@@ -1053,18 +1053,32 @@ mod tests {
         let url = crate::sqlite_url(&dir.path().join("archive.db")).unwrap();
         let db = crate::connect(&url).await.unwrap();
         db.migrate().await.unwrap();
-        let Database::Sqlite(pool) = &db else { unreachable!() };
-        sqlx::query("CREATE TABLE unrelated (id INTEGER)").execute(pool).await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("CREATE TABLE unrelated (id INTEGER)")
+            .execute(pool)
+            .await
+            .unwrap();
         for name in OPTIONAL_INDEXES {
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "DROP INDEX IF EXISTS {name}; CREATE INDEX {name} ON unrelated(id)"
-            ))).execute(pool).await.unwrap();
+            )))
+            .execute(pool)
+            .await
+            .unwrap();
         }
         let status = crate::read_migration_status(&url).await.unwrap();
         let schema = db.capabilities().await.unwrap();
-        let ready: Vec<_> = OPTIONAL_INDEXES.into_iter().filter(|name| schema.has_index(name)).collect();
-        assert_eq!((status.pending_indexes, ready), (OPTIONAL_INDEXES.to_vec(), vec![]),
-            "unrelated SQLite indexes must stay pending in status and capabilities");
+        let ready: Vec<_> = OPTIONAL_INDEXES
+            .into_iter()
+            .filter(|name| schema.has_index(name))
+            .collect();
+        assert_eq!(
+            (status.pending_indexes, ready),
+            (OPTIONAL_INDEXES.to_vec(), vec![]),
+            "unrelated SQLite indexes must stay pending in status and capabilities"
+        );
     }
 
     #[tokio::test]
