@@ -1421,18 +1421,20 @@ mod parity_1029 {
     ];
 
     async fn dump_all_tables(db: &Database, media_root: &std::path::Path) -> TableDump {
-        let root_str = media_root.to_str().unwrap();
-        let canonical = media_root
-            .canonicalize()
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_owned));
+        // The rows are JSON text, which doubles the backslashes of a Windows path.
+        let escaped = |p: &std::path::Path| {
+            let json = serde_json::to_string(p.to_str().unwrap()).unwrap();
+            json.trim_matches('"').to_owned()
+        };
+        let root = escaped(media_root);
+        let canonical = media_root.canonicalize().ok().map(|p| escaped(&p));
         let normalize_root = |s: String| {
             let s = if let Some(ref c) = canonical {
                 s.replace(c, "<media_root>")
             } else {
                 s
             };
-            s.replace(root_str, "<media_root>")
+            s.replace(&root, "<media_root>")
         };
         let mut out = TableDump::new();
         match db {
