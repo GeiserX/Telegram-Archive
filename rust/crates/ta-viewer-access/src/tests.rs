@@ -2035,9 +2035,53 @@ async fn whitespace_auth_and_share_token_only_behave_as_unconfigured() {
         .unwrap();
         assert!(!cfg.auth_configured(), "{label}");
         let app = app(&db, cfg);
-        let priv_resp = request(&app, "GET", "/private", &[], "").await;
-        assert_eq!(priv_resp.status, 503, "{label}");
-        let share_resp = request(&app, "POST", "/auth/token", &[], r#"{"token":"tok"}"#).await;
-        assert_eq!(share_resp.status, 403, "{label}");
+        let _ = request(&app, "/private", "", &[], 503).await;
+        let _ = request(&app, "/auth/token", r#"{"token":"tok"}"#, &[], 403).await;
     }
+}
+
+#[tokio::test]
+async fn display_chat_ids_never_rewrites_bare_id_when_marked_channel_also_configured() {
+    let db = memory().await;
+    // Start with only the channel -1000000000007 archived; user chat 7 is not archived yet.
+    execute!(
+        &db,
+        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES (-1000000000007, 'channel', 'Chan 7', 'c7', 0)"
+    );
+    for display in ["7,-1000000000007", "-1000000000007,7"] {
+        let cfg = Config::from_vars(|k| match k {
+            "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+            "DISPLAY_CHAT_IDS" => display.to_owned(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let probe = Router::new().route(
+            "/allows-7",
+            axum::routing::get(|axum::Extension(p): axum::Extension<Principal>| async move {
+                axum::Json(json!({
+                    "user7": p.scope.allows(1, 7, "u7"),
+                    "chan7": p.scope.allows(1, -1_000_000_000_007, "c7"),
+                }))
+            }),
+        );
+        let app = build(db.clone(), probe, cfg);
+        // Prime the running viewer while only the channel is archived.
+        let _ = request(&app, "/allows-7", "", &[], 200).await;
+        // Archive user chat 7 while the viewer is running (no restart).
+        execute!(
+            &db,
+            "INSERT OR IGNORE INTO chats(id, type, title, ref, last_synced_message_id) VALUES (7, 'private', 'User 7', 'u7', 0)"
+        );
+        // An allowed login must now see chat 7 without restarting the viewer.
+        let r2 = request(&app, "/allows-7", "", &[], 200).await;
+        assert_eq!(
+            r2.body,
+            json!({"user7": true, "chan7": true}),
+            "display={display}: chat 7 stayed hidden until restart"
+        );
+        execute!(&db, "DELETE FROM chats WHERE id = 7");
+    }
+    // A lone bare id 7 when only channel -1000000000007 exists is still corrected.
+    let lone = crate::store::normalize(&db, &[7]).await.unwrap();
+    assert_eq!(lone, vec![-1_000_000_000_007]);
 }
