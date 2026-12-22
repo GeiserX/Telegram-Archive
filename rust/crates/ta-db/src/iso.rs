@@ -145,5 +145,10 @@ fn every_form_of_the_table_reads_as_in_9x() {
             wrong.push(format!("{form:?}: {read:?}, 9.x: {expected:?}"));
         }
     }
-    assert!(wrong.is_empty(), "{} wrong: {:#?}", wrong.len(), &wrong[..wrong.len().min(30)]);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(30)]
+    );
 }

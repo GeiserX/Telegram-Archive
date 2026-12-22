@@ -16,8 +16,7 @@ const BAD_DATE: &str = "Invalid date format. Use YYYY-MM-DD";
 const BAD_MONTH: &str = "Invalid month format. Use YYYY-MM";
 
 pub fn cursor(raw: &str) -> Result<NaiveDateTime> {
-    ta_db::parse_iso(raw)
-        .ok_or_else(|| Error::bad("Invalid before_date format. Use ISO 8601."))
+    ta_db::parse_iso(raw).ok_or_else(|| Error::bad("Invalid before_date format. Use ISO 8601."))
 }
 
 /// The forms and answers of 9.16.0, see ta-db/src/iso.rs.

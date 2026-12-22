@@ -145,9 +145,9 @@ impl RequestInfo {
                 .is_some_and(|v| v.0.ip().to_canonical().is_loopback())
             && !cfg.proxy_hint.swap(true, Ordering::Relaxed)
         {
-                super::log::warn(
-                    "A proxy on this machine sends X-Forwarded-For, but TRUST_PROXY_HEADERS is off, so all its visitors count as one address. Set TRUST_PROXY_HEADERS=true if visitors reach the viewer only through your proxy.",
-                );
+            super::log::warn(
+                "A proxy on this machine sends X-Forwarded-For, but TRUST_PROXY_HEADERS is off, so all its visitors count as one address. Set TRUST_PROXY_HEADERS=true if visitors reach the viewer only through your proxy.",
+            );
         }
         let proxy = cfg
             .proxy

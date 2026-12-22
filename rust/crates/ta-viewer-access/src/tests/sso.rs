@@ -527,7 +527,13 @@ async fn times_of_a_token_count_as_a_number_and_as_a_text() {
         let expired = json!({"exp": form(now() - 3600.)});
         failed(&finish(&a, &p, expired, false).await, "invalid_token");
     }
-    for exp in [json!(null), json!(""), json!("soon"), json!("1"), json!(true)] {
+    for exp in [
+        json!(null),
+        json!(""),
+        json!("soon"),
+        json!("1"),
+        json!(true),
+    ] {
         let reply = finish(&a, &p, json!({"exp": exp}), false).await;
         failed(&reply, "invalid_token");
     }
