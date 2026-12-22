@@ -90,7 +90,9 @@ fn session_failure(
     store: &std::path::Path,
 ) -> String {
     match error {
-        ta_telegram::Error::SessionCandidate { path, source } => session_failure(source, path, store),
+        ta_telegram::Error::SessionCandidate { path, source } => {
+            session_failure(source, path, store)
+        }
         ta_telegram::Error::File(cause) => {
             #[cfg(unix)]
             let user = format!(

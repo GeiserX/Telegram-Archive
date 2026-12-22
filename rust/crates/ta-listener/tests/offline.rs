@@ -3041,12 +3041,14 @@ async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
 async fn private_message_without_an_entity_uses_the_known_sender() {
     let cfg = config(&[]);
     let (mut listener, pool) = setup(&cfg).await;
-    sqlx::query("INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
-                VALUES($1,123456789,'test','private','Testa',0)")
-        .bind(listener.account_id())
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+                VALUES($1,123456789,'test','private','Testa',0)",
+    )
+    .bind(listener.account_id())
+    .execute(&pool)
+    .await
+    .unwrap();
     let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
     listener.apply(&mut Offline, &update).await.unwrap();
     let row: (i64, Option<String>) =
@@ -3206,7 +3208,6 @@ async fn saved_lines_follow_commits_even_if_a_snapshot_fails() {
     );
 }
 
-
 #[tokio::test]
 async fn listener_stores_the_sender_name_the_receiving_account_saw() {
     let cfg = config(&[
@@ -3220,23 +3221,42 @@ async fn listener_stores_the_sender_name_the_receiving_account_saw() {
     let mut results = Vec::new();
     for order in [[0, 1], [1, 0]] {
         let (first, pool) = setup(&cfg).await;
-        let second = Listener::open(Database::Sqlite(pool.clone()), cfg.for_account(2).unwrap(), 101)
-            .await.unwrap();
+        let second = Listener::open(
+            Database::Sqlite(pool.clone()),
+            cfg.for_account(2).unwrap(),
+            101,
+        )
+        .await
+        .unwrap();
         let mut listeners = [first, second];
-        sqlx::query("INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
-            VALUES($1,123456789,'test','private','Testa',0)")
-            .bind(listeners[0].account_id()).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+            VALUES($1,123456789,'test','private','Testa',0)",
+        )
+        .bind(listeners[0].account_id())
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(123456789,'Testa',0)")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         for i in order {
             let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
             listeners[i].apply(&mut Offline, &update).await.unwrap();
         }
         for listener in &listeners {
-            let name: Option<String> = sqlx::query_scalar("SELECT sender_name FROM messages WHERE account_id=$1 AND id=1")
-                .bind(listener.account_id()).fetch_one(&pool).await.unwrap();
+            let name: Option<String> =
+                sqlx::query_scalar("SELECT sender_name FROM messages WHERE account_id=$1 AND id=1")
+                    .bind(listener.account_id())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             results.push(name);
         }
     }
-    assert_eq!(results, [Some("Testa".into()), None, Some("Testa".into()), None]);
+    assert_eq!(
+        results,
+        [Some("Testa".into()), None, Some("Testa".into()), None]
+    );
 }

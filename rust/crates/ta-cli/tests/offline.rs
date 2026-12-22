@@ -1598,7 +1598,12 @@ async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
     drop_event_index(&f).await;
     let (status, notice) = invoke(f.command().args(["migrate", "--status"]), 0);
     assert_eq!(status, "044 (head)\n");
-    assert!(notice.lines().any(|line| line == "1 index pending: ix_message_versions_event_at"), "{notice}");
+    assert!(
+        notice
+            .lines()
+            .any(|line| line == "1 index pending: ix_message_versions_event_at"),
+        "{notice}"
+    );
     let (_, err) = invoke(f.command().arg("migrate"), 0);
     assert!(!err.contains("several minutes"), "{err}");
     assert!(
@@ -1614,17 +1619,21 @@ fn empty_archive_skips_large_index_warnings() {
     assert!(!err.contains("several minutes"), "{err}");
 }
 
-
 #[cfg(unix)]
 #[tokio::test]
 async fn pending_index_keeps_alembic_current_stdout_stable() {
     let f = Fixture::new();
     f.migrate();
     drop_event_index(&f).await;
-    let bin = Path::new(env!("CARGO_BIN_EXE_telegram-archive")).parent().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_telegram-archive"))
+        .parent()
+        .unwrap();
     let (status, notice) = invoke(
         Command::new("/bin/sh")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docker/start-archive.sh"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docker/start-archive.sh"
+            ))
             .args(["alembic", "current"])
             .current_dir(f.0.path())
             .env("PATH", bin)
@@ -1633,9 +1642,11 @@ async fn pending_index_keeps_alembic_current_stdout_stable() {
         0,
     );
     assert_eq!(status, "044 (head)\n");
-    assert!(notice.contains("1 index pending: ix_message_versions_event_at\n"), "{notice}");
+    assert!(
+        notice.contains("1 index pending: ix_message_versions_event_at\n"),
+        "{notice}"
+    );
 }
-
 
 #[test]
 fn damaged_authenticated_backup_names_the_candidate() {

@@ -1041,8 +1041,13 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     };
     let without = page().await;
     let missing = ta_db::read_migration_status(&url).await.unwrap();
-    assert!(!db.capabilities().await.unwrap().has_index("ix_media_transcripts_event_at"),
-        "a same-named index on aux.notes cannot serve the change feed");
+    assert!(
+        !db.capabilities()
+            .await
+            .unwrap()
+            .has_index("ix_media_transcripts_event_at"),
+        "a same-named index on aux.notes cannot serve the change feed"
+    );
     let options = ta_db::postgres_options(&url)
         .unwrap()
         .options([("default_transaction_read_only", "on")]);

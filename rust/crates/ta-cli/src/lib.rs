@@ -32,7 +32,11 @@ impl Handlers for Commands {
         let status = ta_db::read_migration_status(&url).await.map_err(db_error)?;
         let pending = status.pending_indexes;
         if !pending.is_empty() {
-            let noun = if pending.len() == 1 { "index" } else { "indexes" };
+            let noun = if pending.len() == 1 {
+                "index"
+            } else {
+                "indexes"
+            };
             ta_say::err!("{} {noun} pending: {}", pending.len(), pending.join(", "));
         }
         Ok(match status.revision {

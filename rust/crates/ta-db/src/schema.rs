@@ -202,7 +202,7 @@ impl Session<'_> {
                      WHERE x.indisvalid AND pg_table_is_visible(x.indrelid)
                        AND i.relnamespace <> 'pg_catalog'::regnamespace
                        AND (i.relname::text <> ALL($1::text[])
-                            OR x.indrelid = to_regclass('media_transcripts'))"
+                            OR x.indrelid = to_regclass('media_transcripts'))",
                 )
                 .bind(crate::POSTGRES_CHANGE_INDEXES.as_slice())
                 .fetch_all(&mut **c)
