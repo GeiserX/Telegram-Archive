@@ -1558,25 +1558,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_limited_walk_cannot_suppress_an_exact_user() {
+        let store = store().await;
+        let wanted = Ids::from([-7, 7]);
+        let mut catalog = Catalog::default();
+        catalog.insert(-7, group(7));
+        let source = Script::default();
+        source.pages.borrow_mut().push_back(Ok(page(&[19], true)));
+        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+        assert!(Proof::load(&store).await.ids.is_empty());
+        assert_eq!(*source.retries.borrow(), [Ids::from([7])], "limited walk skipped the user retry");
+        let next = Script::default();
+        next.pages.borrow_mut().push_back(Ok(user_page(7, false)));
+        catalog.fallback(&next, &store, &wanted, &Ids::new(), 1).await;
+        assert!(catalog.peers.contains_key(&7));
+        assert_eq!(catalog.primary, wanted);
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_limited_or_timed_out_walk_cannot_suppress_an_exact_user() {
-        for timed_out in [false, true] {
-            let store = store().await;
-            let wanted = Ids::from([-7, 7]);
-            let mut catalog = Catalog::default();
-            catalog.insert(-7, group(7));
-            let mut source = Script::default();
-            if timed_out { source.delay = Duration::from_secs(301); }
-            source.pages.borrow_mut().push_back(Ok(page(&[19], true)));
-            catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
-            assert!(Proof::load(&store).await.ids.is_empty());
-            assert_eq!(*source.retries.borrow(), [Ids::from([7])]);
-            let next = Script::default();
-            next.pages.borrow_mut().push_back(Ok(user_page(7, false)));
-            catalog.fallback(&next, &store, &wanted, &Ids::new(), 1).await;
-            assert!(catalog.peers.contains_key(&7));
-            assert_eq!(catalog.primary, wanted);
-        }
+    async fn a_group_on_the_first_page_does_not_hide_a_user_timeout() {
+        let mut catalog = Catalog::default();
+        let source = Script { delay: Duration::from_secs(200), ..Default::default() };
+        source.pages.borrow_mut().extend([Ok(page(&[7], true)), Ok(user_page(7, false))]);
+        assert!(catalog.bounded_scan(&source, &Ids::from([-7, 7]), &Ids::new(), 10).await.is_none(),
+            "group prematurely ended the walk before the user page timed out");
+        assert_eq!(catalog.order, [-7]);
     }
 
     #[tokio::test]
