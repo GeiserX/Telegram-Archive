@@ -56,6 +56,7 @@ scenarios! {
     a_replay_after_a_failed_media_write_sends_no_second_event
     a_late_name_is_in_the_one_event
     a_lookup_without_a_name_still_sends_the_event
+    a_name_stored_during_the_lookup_is_in_the_event
     an_edit_and_a_deletion_wait_behind_their_new_message
     a_failed_lookup_releases_every_waiting_event_in_order
     a_lookup_that_ends_at_its_limit_releases_them_too
@@ -589,6 +590,27 @@ async fn a_lookup_without_a_name_still_sends_the_event(db: Database) {
     l.sender_lookup().unwrap().settle(&people).await;
     let expected = body(3, "", json!({}));
     assert_eq!(events(&server, 1).await, [expected]);
+}
+
+async fn a_name_stored_during_the_lookup_is_in_the_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    let lookup = l.sender_lookup().unwrap();
+    let people = People {
+        hang: [USER].into(),
+        ..People::default()
+    };
+    beside(lookup, &people, async {
+        l.apply(&mut Offline, &bare(3, USER)).await.unwrap();
+        people.asked_for(1).await;
+        const NAME: &str = "UPDATE messages SET sender_name='Stored Name'";
+        execute(&db, NAME, NAME).await;
+        people.end.notify_one();
+        let expected = body(3, "Stored Name", json!({}));
+        assert_eq!(events(&server, 1).await, [expected]);
+    })
+    .await;
 }
 
 fn changed(id: i32, sender: i64) -> UpdateAndPeers {

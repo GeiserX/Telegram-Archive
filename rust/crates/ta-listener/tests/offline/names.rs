@@ -1121,6 +1121,43 @@ async fn a_late_name_joins_an_edited_row_and_no_deleted_one() {
     assert_eq!(rx.try_recv().unwrap()["data"]["sender_name"], "Test User");
 }
 
+/// A backup stores the name while the request is out. The page gets that name,
+/// whatever the answer is. A deleted row and another sender's give none.
+#[tokio::test]
+async fn a_name_stored_during_the_lookup_reaches_the_page() {
+    for reply in [Ok(Some(user(USER, "Test User"))), Ok(None)] {
+        let cfg = config(&[]);
+        let (mut l, p) = setup(&cfg).await;
+        let mut rx = l.subscribe();
+        // Telegram delivers the first one twice.
+        l.apply(&mut Offline, &bare(1)).await.unwrap();
+        let updates = (1..=3).map(|id| new(from(id, USER))).collect();
+        l.apply(&mut Offline, &batch(updates)).await.unwrap();
+        while rx.try_recv().is_ok() {}
+        let client = Client::new([(USER, reply)]);
+        client.held.store(true, Ordering::SeqCst);
+        let mut lookup = l.sender_lookup().unwrap();
+        tokio::join!(lookup.settle(&client), async {
+            while client.users().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            run(&p, "UPDATE messages SET sender_name='Stored Name'").await;
+            run(&p, "UPDATE messages SET is_deleted=1 WHERE id=2").await;
+            run(&p, "UPDATE messages SET sender_id=5 WHERE id=3").await;
+            client.release.notify_one();
+        });
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            json!({"type":"edit","account_id":1,"data":{"chat_id":GROUP,"message_id":1,
+                "new_text":"synthetic probe word","edit_date":null,"edit_hide":0,"sender_name":"Stored Name"}})
+        );
+        for id in 1..=3 {
+            assert_eq!(rx.try_recv().unwrap(), ended(id));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 /// Only the very row that waited takes the name.
 #[tokio::test]
 async fn a_late_name_joins_only_the_row_that_waited() {
@@ -1157,7 +1194,9 @@ async fn a_late_name_joins_only_the_row_that_waited() {
             named(5, "Test User")
         ]
     );
-    for id in 1..=4 {
+    assert_eq!(rx.try_recv().unwrap(), ended(1));
+    assert_eq!(rx.try_recv().unwrap()["data"]["sender_name"], "Sweep Name");
+    for id in [3, 4] {
         assert_eq!(rx.try_recv().unwrap(), ended(id));
     }
     assert_eq!(rx.try_recv().unwrap()["data"]["sender_name"], "Test User");
