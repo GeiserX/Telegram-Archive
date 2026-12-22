@@ -119,6 +119,39 @@ async fn a_request_names_the_program_or_the_configured_agent_once() {
     }
 }
 
+/// The second event of a message waits while the first one is retried.
+#[tokio::test]
+async fn events_in_order_wait_for_the_retry_of_the_one_before() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        body_template: "{event}".into(),
+        events: [Event::MessageNew, Event::MessageDeleted].into(),
+        ..config(&server)
+    })
+    .unwrap();
+    let kind = |event| WebhookEvent {
+        event,
+        ..self::event()
+    };
+    // Nobody asked for the edit.
+    sender.fire_in_order(
+        &[
+            Event::MessageNew,
+            Event::MessageEdited,
+            Event::MessageDeleted,
+        ]
+        .map(kind),
+    );
+    let mut bodies = vec![];
+    for status in [500, 204, 400] {
+        bodies.push(exchange(&server, status).await.body);
+    }
+    sender.drain().await;
+    assert_eq!(bodies, ["message_new", "message_new", "message_deleted"]);
+    let stats = sender.stats();
+    assert_eq!((stats.webhook_sent, stats.webhook_failed), (1, 1));
+}
+
 #[tokio::test]
 async fn default_payload_preserves_types_and_utf8() {
     let server = bind().await;

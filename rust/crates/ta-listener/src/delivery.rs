@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional post-commit delivery. Offline callers never resolve HTTP endpoints.
 use crate::{Error, Hook, Listener, NotificationType, RealtimeConfig, Result};
-use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use ta_db::Database;
@@ -25,9 +24,10 @@ pub(super) struct Outlet {
     pub realtime: Option<Arc<RealtimeNotifier>>,
     /// None without delivery, and while the listener closes it.
     pub hooks: Option<EventWebhookSender>,
-    /// New messages, by chat and id, whose event waits for the sender's name.
-    /// At most as many as the sender takes at once, so a release drops none.
-    pub held: IndexMap<(i64, i64), Notice>,
+    /// Events, by chat and message id, that wait for the sender's name: that of
+    /// a new message, then those of its edits and deletion. At most as many as
+    /// the sender takes at once.
+    pub held: Vec<((i64, i64), Notice)>,
 }
 
 impl Outlet {
@@ -42,33 +42,32 @@ impl Outlet {
         }
     }
 
-    /// Send the event that waits for this message's name, if one still does.
-    pub fn release(&mut self, key: (i64, i64), name: Option<String>) {
-        if let Some(mut notice) = self.held.shift_remove(&key) {
-            notice.message.sender_name = name;
-            self.fire(key, &notice);
-        }
-    }
-
-    fn fire(&mut self, (chat_id, message_id): (i64, i64), notice: &Notice) {
+    /// Send the events of this message that wait, in order. The name goes into
+    /// those that have none.
+    pub fn release(&mut self, key: (i64, i64), name: Option<&str>) {
+        let waiting: Vec<_> = self.held.extract_if(.., |(k, _)| *k == key).collect();
         let Some(hooks) = &mut self.hooks else { return };
-        let edited = notice.event == Hook::MessageEdited;
-        let (text, new_text) = (notice.message.text.as_deref(), notice.new_text.as_deref());
-        hooks.fire(&WebhookEvent {
-            event: notice.event,
-            account_id: notice.account,
-            chat_id,
-            message_id,
-            chat_title: Some(&notice.title),
-            sender_id: notice.message.sender_id,
-            sender_name: notice.message.sender_name.as_deref(),
-            date: notice.message.date.as_deref(),
-            text: if edited { new_text } else { text },
-            old_text: text.filter(|_| edited),
-            new_text,
-            media_type: notice.message.media_type.as_deref(),
-            is_outgoing: notice.message.outgoing,
-        });
+        let mut events = Vec::new();
+        for (_, notice) in &waiting {
+            let edited = notice.event == Hook::MessageEdited;
+            let (text, new_text) = (notice.message.text.as_deref(), notice.new_text.as_deref());
+            events.push(WebhookEvent {
+                event: notice.event,
+                account_id: notice.account,
+                chat_id: key.0,
+                message_id: key.1,
+                chat_title: Some(&notice.title),
+                sender_id: notice.message.sender_id,
+                sender_name: notice.message.sender_name.as_deref().or(name),
+                date: notice.message.date.as_deref(),
+                text: if edited { new_text } else { text },
+                old_text: text.filter(|_| edited),
+                new_text,
+                media_type: notice.message.media_type.as_deref(),
+                is_outgoing: notice.message.outgoing,
+            });
+        }
+        hooks.fire_in_order(&events);
     }
 }
 
@@ -277,17 +276,17 @@ impl Listener<'_> {
         outlet.hooks.as_ref().is_some_and(|h| h.wants(event, chat))
     }
 
-    /// Queue an event. An unnamed sender's new message waits for the lookup.
-    /// Any other event of the same message sends the waiting one first.
+    /// Queue an event, or let it wait and return true. An unnamed sender's new
+    /// message waits for the lookup, and later events of that message behind it.
     pub(super) async fn webhook(
         &mut self,
         event: Hook,
         key: (i64, i64),
         message: Before,
         new_text: Option<&str>,
-    ) {
+    ) -> bool {
         let Ok(title) = self.chat_title(key.0).await else {
-            return;
+            return false;
         };
         let notice = Notice {
             event,
@@ -297,12 +296,13 @@ impl Listener<'_> {
             new_text: new_text.map(str::to_owned),
         };
         let mut outlet = self.outlet();
-        outlet.release(key, notice.message.sender_name.clone());
-        if notice.message.unnamed && outlet.held.len() < MAX_IN_FLIGHT {
-            outlet.held.insert(key, notice);
-        } else {
-            outlet.fire(key, &notice);
+        let waits = (notice.message.unnamed || outlet.held.iter().any(|(k, _)| *k == key))
+            && outlet.held.len() < MAX_IN_FLIGHT;
+        outlet.held.push((key, notice));
+        if !waits {
+            outlet.release(key, None);
         }
+        waits
     }
 
     pub fn webhook_stats(&mut self) -> WebhookStats {
@@ -315,7 +315,7 @@ impl Listener<'_> {
     pub async fn close_delivery(&mut self) {
         let hooks = {
             let mut outlet = self.outlet();
-            while let Some((&key, _)) = outlet.held.first() {
+            while let Some(&(key, _)) = outlet.held.first() {
                 outlet.release(key, None);
             }
             outlet.hooks.take()
