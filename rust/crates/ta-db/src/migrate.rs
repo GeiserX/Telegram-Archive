@@ -299,7 +299,7 @@ macro_rules! sqlite_event_at {
 // One index per change stream: its fixed-width time, then its tie-break keys,
 // limited to the rows the stream reads. Transcripts lead with their status,
 // or the planner prefers the plain status index and sorts.
-const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
+pub(super) const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
     (
         "message_versions",
         "captured_at",
