@@ -2628,6 +2628,75 @@ async fn waiting_pushes_keep_a_fixed_number_of_tasks() {
 }
 
 #[tokio::test]
+async fn push_logs_a_failed_subscription_lookup() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let notice = push::Notice::from_event(
+        &chat,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
+    )
+    .unwrap();
+    // The keys load before the table goes, so only the lookup fails.
+    assert!(app.keys().await.is_some());
+    sqlx::raw_sql("ALTER TABLE push_subscriptions RENAME TO push_subscriptions_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let lines = crate::log::capture(|| async {
+        push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
+            .await;
+    })
+    .await;
+
+    assert_eq!(lines.len(), 1, "expected one error line, got: {lines:?}");
+    assert!(
+        lines[0].starts_with("ERROR - Failed to get push subscriptions: "),
+        "{lines:?}"
+    );
+    assert!(!lines[0].contains("hello"), "{lines:?}");
+}
+
+#[tokio::test]
+async fn push_logs_a_failed_name_lookup() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    sqlx::query(
+        "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+    )
+    .bind("https://push.example/201")
+    .bind(sample["keys"]["p256dh"].as_str().unwrap())
+    .bind(sample["keys"]["auth"].as_str().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notice = push::Notice::from_event(
+        &chat,
+        &json!({"type": "new_message", "message": {"id": 1, "sender_id": 5, "text": "hello"}}),
+    )
+    .unwrap();
+    // The device is found; only the name of the sender cannot be read.
+    sqlx::raw_sql("ALTER TABLE users RENAME TO users_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let lines = crate::log::capture(|| async {
+        push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
+            .await;
+    })
+    .await;
+
+    assert_eq!(lines.len(), 1, "expected one warning, got: {lines:?}");
+    assert!(
+        lines[0].starts_with("WARNING - Realtime callback failed: "),
+        "{lines:?}"
+    );
+    assert!(!lines[0].contains("hello"), "{lines:?}");
+}
+
+#[tokio::test]
 async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
     let (app, pool) = fixture().await;
     let first = app.resolve("one").await.unwrap().unwrap();

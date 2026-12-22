@@ -806,14 +806,28 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
     };
     // Scope, display filter and owner liveness are checked here, and again
     // per device right before its POST (`Subscription::current`).
-    let Ok(subs) = recipients(app, &notice.chat).await else {
-        return;
+    let subs = match recipients(app, &notice.chat).await {
+        Ok(subs) => subs,
+        Err(err) => {
+            crate::log::error(format!(
+                "Failed to get push subscriptions: {}",
+                ta_db::describe_sqlx_error(&err)
+            ));
+            return;
+        }
     };
     if subs.is_empty() {
         return;
     }
-    let Ok(payload) = notice.render(app).await else {
-        return;
+    let payload = match notice.render(app).await {
+        Ok(payload) => payload,
+        Err(err) => {
+            crate::log::warn(format!(
+                "Realtime callback failed: {}",
+                ta_db::describe_sqlx_error(&err)
+            ));
+            return;
+        }
     };
     let body = payload.to_string();
     let sent = std::sync::atomic::AtomicUsize::new(0);
