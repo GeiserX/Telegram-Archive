@@ -250,11 +250,11 @@ impl AccountFilters {
 
 const MARK: i64 = 1_000_000_000_000;
 
-/// Keep exact, ambiguous and unknown IDs. Only a unique other spelling wins.
+/// Only correct a unique alternative that is not separately configured.
+/// A user, group and channel can share the same bare number.
 pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
     let mut counts = (0, 0);
-    *set = std::mem::take(set)
-        .into_iter()
+    *set = set.iter().copied()
         .map(|id| {
             if existing.contains(&id) {
                 return id;
@@ -265,7 +265,9 @@ pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
                     .into_iter()
                     .flatten()
                     .filter(|x| existing.contains(x));
-                if let (Some(found), None) = (matches.next(), matches.next()) {
+                if let (Some(found), None) = (matches.next(), matches.next())
+                    && !set.contains(&found)
+                {
                     counts.0 += 1;
                     return found;
                 }
