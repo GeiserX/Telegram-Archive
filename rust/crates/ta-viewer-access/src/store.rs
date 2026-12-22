@@ -543,6 +543,7 @@ pub(super) async fn normalize(db: &Database, ids: &[i64]) -> Result<Vec<i64>, Er
     for id in &mut normalized {
         if *id > 0
             && let Some(marked) = (-1_000_000_000_000i64).checked_sub(*id)
+            && !ids.contains(&marked)
         {
             let replace:bool=on_pool!(db,pool,sqlx::query_scalar(
                 "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)"
