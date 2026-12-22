@@ -220,9 +220,11 @@ Delivery is best effort: up to 3 attempts, then the event is lost. The listener 
 - Each attempt has a 5-second timeout.
 - There are up to 3 attempts. The second waits 1 second and the third waits 4 seconds.
 - The backup retries three kinds of failure: transport errors, such as a timeout or a refused connection, HTTP 429, and any 5xx response.
+- A retry can deliver the same event twice, for example when your receiver handled the request but answered too late.
+- Each delivery runs on its own. While one is retried, a later edit or deletion of the same message can arrive first.
 - Any status below 300 counts as success.
 - A 3xx or any other 4xx response is a permanent failure. Redirects are never followed, so set `EVENT_WEBHOOK_URL` to the final URL.
-- When 100 deliveries are already in flight, new events are dropped. An event that waited for a name is not dropped. It waits for a free place.
+- When 100 deliveries are already in flight, new events are dropped. An event that waited for a name waits for a free place instead. At most 8,192 such events can be undelivered at once. Past that they are dropped too.
 - After a restart the listener [replays what it missed](listener.md#catching-up-after-a-disconnect), so the events arrive in one burst. With `message_new`, that includes new messages from the outage that the backup has not stored yet. Their `date` is the time they were sent. Past 100 in flight the rest are dropped, logged only at DEBUG.
 - Nothing is stored for redelivery. A failed or dropped event is gone, and the archive itself is unaffected.
 - Shutdown cancels any delivery still in flight.
