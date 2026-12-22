@@ -26,7 +26,7 @@ The backup container is healthy while its heartbeat file is younger than `HEARTB
 
 The `schedule` command writes the heartbeat every 30 seconds and starts before it connects to Telegram. A long first backup therefore stays healthy. Docker runs the check every 60 seconds, with a 300-second start period and 3 retries.
 
-The container migrates the database before the scheduler starts. On a large SQLite archive the first start after an upgrade can migrate for many minutes. While the migration works, it rewrites the heartbeat every 10 seconds, so the container stays healthy for as long as the migration needs. It writes the heartbeat only while SQLite does work. A migration that waits on another writer's lock or hangs lets the file age, and the container turns unhealthy. PostgreSQL archives have no long first-start step and write no heartbeat during the migration.
+The container migrates the database before the scheduler starts. The first migration after an upgrade can take many minutes. On SQLite the container refreshes its heartbeat about every 10 seconds while SQLite works. If SQLite stops or waits on a lock, the heartbeat ages and the container turns unhealthy. On PostgreSQL the container refreshes the heartbeat every 10 seconds during a concurrent index build, including time spent waiting for existing writers.
 
 !!! warning "A healthy container can still fail every backup"
     The heartbeat proves that the scheduler's event loop runs. It does not prove that Telegram is reachable, that the database works or that a backup succeeded. A container can be healthy while every run fails. To see whether backups succeed, read the logs and [Archive status](#archive-status).

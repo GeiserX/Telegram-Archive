@@ -101,6 +101,24 @@ pub(crate) enum Session<'a> {
     Postgres(&'a mut PgConnection),
 }
 
+// SQLite index names are unique within a schema. An unrelated table can
+// own a change index's name without supplying the change feed's ordering.
+pub(super) async fn sqlite_indexes(conn: &mut SqliteConnection) -> Result<Vec<String>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, tbl_name FROM main.sqlite_schema WHERE type='index'")
+            .fetch_all(conn)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, table)| {
+            let owner = crate::migrate::CHANGE_INDEXES
+                .iter()
+                .find(|entry| entry.2 == name);
+            owner.is_none_or(|entry| entry.0 == table).then_some(name)
+        })
+        .collect())
+}
+
 impl Session<'_> {
     // Do not scan the archive or infer a legacy revision on connect.
     pub(crate) async fn check_revision(&mut self) -> Result<()> {
@@ -128,7 +146,7 @@ impl Session<'_> {
     }
 
     pub(super) async fn read_revision(&mut self) -> Result<Option<String>> {
-        const READ: &str = "SELECT version_num FROM alembic_version LIMIT 2";
+        const READ: &str = "SELECT version_num FROM alembic_version ORDER BY version_num";
         let stamps: Vec<String> = match self {
             Self::Sqlite(c) => sqlx::query_scalar(READ).fetch_all(&mut **c).await?,
             Self::Postgres(c) => sqlx::query_scalar(READ).fetch_all(&mut **c).await?,
@@ -141,7 +159,7 @@ impl Session<'_> {
             {
                 Some(v.clone())
             }
-            _ => return Err(Error::UnknownRevision),
+            _ => return Err(Error::UnknownRevision(stamps)),
         })
     }
 
@@ -188,17 +206,23 @@ impl Session<'_> {
             Self::Sqlite(c) => {
                 schema.messages_fts = schema.has_table("messages_fts");
                 schema.transcripts_fts = schema.has_table("media_transcripts_fts");
-                sqlx::query_scalar("SELECT name FROM main.sqlite_schema WHERE type='index'")
-                    .fetch_all(&mut **c)
-                    .await?
+                sqlite_indexes(c).await?
             }
             Self::Postgres(c) => {
                 schema.messages_fts = schema.has_column("messages", "text_search");
                 schema.transcripts_fts = schema.has_column("media_transcripts", "text_search");
+                // A name can recur across visible schemas. For the transcript
+                // indexes use the exact table OID resolved by the change feed.
                 sqlx::query_scalar(
                     "SELECT i.relname::text FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
-                     WHERE x.indisvalid AND pg_table_is_visible(x.indrelid) AND i.relnamespace <> 'pg_catalog'::regnamespace"
-                ).fetch_all(&mut **c).await?
+                     WHERE x.indisvalid AND pg_table_is_visible(x.indrelid)
+                       AND i.relnamespace <> 'pg_catalog'::regnamespace
+                       AND (i.relname::text <> ALL($1::text[])
+                            OR x.indrelid = to_regclass('media_transcripts'))",
+                )
+                .bind(crate::POSTGRES_CHANGE_INDEXES.as_slice())
+                .fetch_all(&mut **c)
+                .await?
             }
         };
         schema.indexes.extend(indexes);

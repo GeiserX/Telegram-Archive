@@ -51,10 +51,14 @@ fn options(cfg: &Config, index: usize) -> JobResult<Options> {
 /// no longer share a session.
 pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using this account's session. Two processes on one Telegram session can lose the login, so this one stops. Stop the other process first. A standalone listener cannot run beside a backup or the schedule command: for backups and live updates together, run the schedule command alone.";
 
-/// What a rejected session tells the user, the same for every command and
-/// for the scheduler: 9.14.2's sign-in sentence and login page, by account.
+const AUTH_COMMAND: &str = "Run archive-tg auth or docker compose run --rm telegram-backup auth.";
+
+/// Auth refuses to replace an existing store, even after the login expires.
 pub(crate) fn signed_out(index: usize) -> String {
-    format!("Account {index}: {}", ta_backup::SIGN_IN)
+    format!(
+        "Account {index}: {} Configure only this account with an unused session name. {AUTH_COMMAND}",
+        ta_backup::SIGN_IN
+    )
 }
 
 pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
@@ -79,6 +83,38 @@ enum Unresumed {
     Failed,
 }
 
+/// Both automatic and explicit imports read a source and need write
+/// access to the configured store's parent for locking and staging.
+fn session_failure(
+    error: &ta_telegram::Error,
+    source: &std::path::Path,
+    store: &std::path::Path,
+) -> String {
+    match error {
+        ta_telegram::Error::SessionCandidate { path, source } => {
+            session_failure(source, path, store)
+        }
+        ta_telegram::Error::File(cause) => {
+            #[cfg(unix)]
+            let user = format!(
+                " This process runs as UID {}. The backup container expects UID 1000.",
+                rustix::process::geteuid().as_raw()
+            );
+            #[cfg(not(unix))]
+            let user = "";
+            format!(
+                "Cannot access the session at {} or its store at {}: {cause}.{user} Check that the session file is readable and the session folder is writable.",
+                source.display(),
+                store.display()
+            )
+        }
+        ta_telegram::Error::SessionInUse(reason) | ta_telegram::Error::InvalidSession(reason) => {
+            format!("Cannot import {}: {reason}.", source.display())
+        }
+        _ => error.to_string(),
+    }
+}
+
 async fn try_resume(
     cfg: &Config,
     index: usize,
@@ -101,12 +137,19 @@ async fn try_resume(
                 Unresumed::Held
             }
             // As 9.14.2's connect() says before it gives up on the account.
+            ta_telegram::Error::MissingStore => {
+                ta_say::err!("Account {index}: {} {AUTH_COMMAND}", ta_backup::SIGN_IN);
+                Unresumed::Failed
+            }
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 ta_say::err!("{}", signed_out(index));
                 Unresumed::Failed
             }
             e => {
-                ta_say::err!("Account {index}: {e}");
+                let store = ta_telegram::telethon::store_dir(&account.session_path);
+                let sources = ta_telegram::telethon::telethon_files(&account.session_path);
+                let reason = session_failure(&e, &sources[0], &store);
+                ta_say::err!("Account {index}: {reason}");
                 Unresumed::Failed
             }
         }
@@ -739,7 +782,10 @@ impl BackupJobs for Jobs<'_> {
 /// Say what the scheduler saw. Best effort: the scheduler reports from its
 /// teardown too, and a closed stderr must not skip the shutdowns after it.
 fn report(event: &Event) {
-    ta_say::err!("Scheduler: {event:?}");
+    match event {
+        Event::ConnectFailed(index) => ta_say::err!("Scheduler could not connect account {index}."),
+        _ => ta_say::err!("Scheduler: {event:?}"),
+    }
 }
 
 /// A stopped pool fails every request at once with `Stopped`, so one cheap
@@ -831,15 +877,14 @@ pub async fn import_telethon(
                 "Account {index}: a native session already exists. It was not replaced."
             )))
         }
-        Err(ta_telegram::Error::Invalid(reason)) => {
-            Err(Failure::Failed(format!("Account {index}: {reason}.")))
-        }
         Err(ta_telegram::Error::Unauthorized) => Err(Failure::Failed(format!(
             "Account {index}: the Telethon session holds no authorization key. Log in with auth instead."
         ))),
-        Err(_) => Err(Failure::Failed(format!(
-            "Account {index}: the Telethon session could not be imported."
-        ))),
+        Err(error) => {
+            let store = ta_telegram::telethon::store_dir(&target.session_path);
+            let reason = session_failure(&error, std::path::Path::new(&from), &store);
+            Err(Failure::Failed(format!("Account {index}: {reason}")))
+        }
     }
 }
 

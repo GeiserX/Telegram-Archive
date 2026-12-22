@@ -28,8 +28,8 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
     let inserted = execute!(
         tx,
         "INSERT INTO messages(account_id,chat_id,id,date,sender_id,sender_name,text,
-            reply_to_msg_id,edit_date,raw_data,is_outgoing,is_pinned)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0)
+            reply_to_msg_id,edit_date,raw_data,is_outgoing,is_pinned,created_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,$12)
         ON CONFLICT(account_id,chat_id,id) DO NOTHING",
         account,
         chat,
@@ -41,7 +41,8 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
         m.reply_to_msg_id,
         edited,
         archive_json(&m.raw_data).expect("JSON object"),
-        i32::from(m.is_outgoing.unwrap_or(false))
+        i32::from(m.is_outgoing.unwrap_or(false)),
+        now()
     );
     if inserted != 0 {
         return Ok(());

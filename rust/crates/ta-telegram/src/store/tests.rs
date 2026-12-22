@@ -24,7 +24,7 @@ async fn only_fresh_directories_and_exclusive_reopens() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn private_store_rejects_links_and_widened_permissions() {
+async fn private_store_rejects_links_and_repairs_widened_permissions() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("account");
@@ -46,8 +46,8 @@ async fn private_store_rejects_links_and_widened_permissions() {
         let mode = path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, if path == dir { 0o700 } else { 0o600 });
         fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o040)).unwrap();
-        assert!(matches!(open(&dir, false).await, Err(Error::Store)));
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        open(&dir, false).await.unwrap().close().await.unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
     }
     open(&dir, false).await.unwrap();
 }
@@ -224,12 +224,12 @@ async fn a_lock_held_by_another_handle_reports_store_held() {
     let message = held.to_string();
     assert!(message.contains("session.sqlite"), "{message}");
     assert!(message.contains("another process"), "{message}");
-    // A broken store stays a plain store error, not a held one.
+    // A missing login stays distinct from a held store.
     drop(lease);
     let missing = root.path().join("missing");
     assert!(matches!(
         open(&missing, false).await,
-        Err(Error::Store) | Err(Error::File(_))
+        Err(Error::MissingStore)
     ));
     let _reopened = open(&dir, false).await.unwrap();
 }
@@ -247,4 +247,107 @@ async fn a_closed_store_folder_can_be_moved_and_deleted() {
     assert_eq!(store.home_dc_id().unwrap(), 4);
     store.close().await.unwrap();
     fs::remove_dir_all(&moved).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_store_repairs_group_and_world_access() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    open(&dir, true).await.unwrap().close().await.unwrap();
+    for (path, mode, private) in [
+        (dir.clone(), 0o755, 0o700),
+        (dir.join(DATABASE), 0o644, 0o600),
+    ] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        open(&dir, false).await.unwrap().close().await.unwrap();
+        assert_eq!(
+            path.metadata().unwrap().permissions().mode() & 0o777,
+            private
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn protect_covers_existing_sidecars_and_names_each_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let names = [
+        MARKER,
+        DATABASE,
+        "session.sqlite-wal",
+        "session.sqlite-shm",
+        "session.sqlite-journal",
+    ];
+    if let Some(path) = std::env::var_os("TA_TEST_SIDECAR_DIR") {
+        let dir = Path::new(&path);
+        protect(dir, dir);
+        protect(dir, dir);
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in names {
+        let path = dir.join(name);
+        fs::write(&path, []).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::protect_covers_existing_sidecars_and_names_each_change",
+            "--nocapture",
+        ])
+        .env("TA_TEST_SIDECAR_DIR", dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let line = err
+        .lines()
+        .find(|s| s.contains("INFO: Tightened session store"))
+        .unwrap();
+    assert_eq!(err.matches("INFO: Tightened").count(), 1, "{err}");
+    assert!(
+        line.contains(&format!("{} from 0755 to 0700", dir.display())),
+        "{err}"
+    );
+    for name in names {
+        let path = dir.join(name);
+        assert_eq!(
+            path.metadata().unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{name} still accessible"
+        );
+    }
+    for name in names {
+        let path = dir.join(name);
+        assert!(
+            line.contains(&format!("{} from 0644 to 0600", path.display())),
+            "missing {name}: {err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn protect_skips_sidecar_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    fs::create_dir(&dir).unwrap();
+    let target = root.path().join("symlink-target");
+    let linked = root.path().join("hard-link-target");
+    for path in [&target, &linked] {
+        fs::write(path, []).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    symlink(&target, dir.join("session.sqlite-wal")).unwrap();
+    fs::hard_link(&linked, dir.join("session.sqlite-shm")).unwrap();
+    protect(&dir, &dir);
+    for path in [&target, &linked] {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+    }
 }

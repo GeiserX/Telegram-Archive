@@ -27,12 +27,16 @@ fn viewer_command() -> Command {
 
 impl Viewer {
     fn start(root: &Path, url: &str) -> Self {
+        Self::with_timeout(root, url, "0.05")
+    }
+
+    fn with_timeout(root: &Path, url: &str, seconds: &str) -> Self {
         let mut child = viewer_command()
             .env("PYTHON_DOTENV_DISABLED", "1")
             .env("VIEWER_PORT", "0")
             .env("BACKUP_PATH", root)
             .env("DATABASE_URL", url)
-            .env("DATABASE_TIMEOUT", "0.05")
+            .env("DATABASE_TIMEOUT", seconds)
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -205,4 +209,41 @@ async fn postgres_startup_waits_for_table_locks() {
     );
     viewer.child.kill().await.unwrap();
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_heartbeat_is_progress_before_the_busy_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&root.path().join("archive.db")).unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    let tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut viewer = Viewer::with_timeout(root.path(), &url, "60");
+    let line = timeout(Duration::from_secs(20), async {
+        loop {
+            let line = viewer
+                .log
+                .next_line()
+                .await
+                .unwrap()
+                .expect("viewer exited");
+            if line.contains("elapsed") {
+                break line;
+            }
+        }
+    })
+    .await
+    .expect("missing viewer heartbeat");
+    tx.rollback().await.unwrap();
+    viewer.ready().await;
+    assert!(
+        line.starts_with("Viewer startup pending")
+            && line.ends_with("s elapsed, database operation in progress)"),
+        "{line}"
+    );
+    let guide = include_str!("../../../../docs/operations/upgrading.md");
+    assert!(guide.contains("Viewer startup pending") && guide.contains("15 seconds"));
 }

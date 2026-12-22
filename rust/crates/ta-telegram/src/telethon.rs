@@ -107,6 +107,13 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
     }
 }
 
+fn at_candidate(path: &Path, error: Error) -> Error {
+    Error::SessionCandidate {
+        path: path.to_owned(),
+        source: Box::new(error),
+    }
+}
+
 /// [`import_if_missing`] up to, but not including, the publish: the store is
 /// built in its private staging directory and nothing exists at its path
 /// yet. The import and session locks stay held until the returned
@@ -122,12 +129,19 @@ pub(crate) async fn stage_if_missing(
         return Ok(None);
     }
     let files = telethon_files(session_path);
+    let candidate_error = |path: &Path, error: Error| {
+        if path == files[0] {
+            error
+        } else {
+            at_candidate(path, error)
+        }
+    };
     // Probe in 9.x's order and stop at the first file present: a backup name
     // is looked at only when the files before it cannot be used, so a name
     // too long for the backup suffix never blocks the live file.
     let mut present = false;
     for file in &files {
-        if exists(file)? {
+        if exists(file).map_err(|e| candidate_error(file, e))? {
             present = true;
             break;
         }
@@ -153,7 +167,7 @@ pub(crate) async fn stage_if_missing(
     }
     let (mut damaged, mut keyless) = (None, false);
     for source in &files {
-        if !exists(source)? {
+        if !exists(source).map_err(|e| candidate_error(source, e))? {
             continue;
         }
         #[cfg(test)]
@@ -171,17 +185,18 @@ pub(crate) async fn stage_if_missing(
             }
             // Signs of a running 9.x are not damage: stop, never fall back
             // to an older backup while 9.x may still be running.
-            Err(e) if busy(&e) => return Err(e),
+            Err(e @ (Error::SessionInUse(_) | Error::SessionCandidate { .. })) => return Err(e),
             // Mirror 9.x: an empty, damaged or logged-out file falls through
             // to its backups. Report the first damage if none can be used.
-            Err(e @ Error::Invalid(_)) => {
-                damaged.get_or_insert(e);
+            Err(e @ Error::InvalidSession(_)) => {
+                damaged.get_or_insert_with(|| candidate_error(source, e));
             }
             Err(Error::Unauthorized) => keyless = true,
             // Another process finished the same import first.
             Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Ok(None);
             }
+            Err(e @ Error::File(_)) => return Err(candidate_error(source, e)),
             Err(e) => return Err(e),
         }
     }
@@ -197,28 +212,22 @@ pub(crate) async fn stage_if_missing(
 /// exact guard against a 9.x that takes it. The other checks are best effort for
 /// an older 9.x: stopping 9.x before the first start is what makes an import
 /// safe.
-const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the session folder, \
-    so it is running. Stop 9.x, then try again";
+const LOCK_HELD: &str = "Another Telegram Archive process is using the session folder. \
+    9.x holds .tg-archive.lock in the session folder. Stop 9.x, then try again. \
+    With Docker Compose, run docker compose stop telegram-backup";
 /// 9.x would follow the link to the folder it names; that folder is unknown
 /// here, so its lock cannot be checked.
 const DANGLING: &str = "Telethon session: it is a symbolic link to a file that does not exist, \
     so the folder 9.x locks is unknown. Fix or remove the link, then try again";
-const WAL_PRESENT: &str = "Telethon session: a -wal file is present next to it, so 9.x may \
+const WAL_PRESENT: &str = "Telethon session may be in use: a -wal file is present next to it, so 9.x may \
     still have it open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite \
     can check the log in, then try again";
-const JOURNAL_PRESENT: &str = "Telethon session: a non-empty -journal file is present next to it. \
+const JOURNAL_PRESENT: &str = "Telethon session may be in use: a non-empty -journal file is present next to it. \
     If 9.x is running, stop it. Then start and stop 9.x once so SQLite can roll back the journal. \
     Retry the import";
-const CHANGED: &str = "Telethon session: it changed during the import, so 9.x may still be \
+const CHANGED: &str = "Telethon session may be in use: it changed during the import, so 9.x may still be \
     running. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
     the log in, then try again";
-
-fn busy(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Invalid(LOCK_HELD | WAL_PRESENT | JOURNAL_PRESENT | CHANGED)
-    )
-}
 
 /// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
 /// folder of its session for as long as it runs.
@@ -283,6 +292,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Closing one descriptor does not release a flock while a child still
+/// has a duplicate between fork and exec. Unlock even on early returns.
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The account's live Telethon file while the import holds its lock.
 struct Live {
     /// The configured path, kept to check before publishing that it still
@@ -295,9 +314,9 @@ struct Live {
     /// Kept open for the whole import; `None` where locking is unsupported.
     /// Declared before `_import`, so it is released first: the next v10
     /// start in the queue must find it free.
-    _lock: Option<fs::File>,
+    _lock: Option<Lock>,
     /// This start's place at the head of the [`IMPORT_LOCK_FILE`] queue.
-    _import: Option<fs::File>,
+    _import: Option<Lock>,
 }
 
 /// The real path of the live file `session`: the real file, or, while it is
@@ -311,7 +330,7 @@ fn resolve_live(session: &Path) -> Result<PathBuf> {
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
             {
-                return Err(Error::Invalid(DANGLING));
+                return Err(Error::InvalidSession(DANGLING));
             }
             let folder = match session.parent() {
                 Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
@@ -337,8 +356,8 @@ async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<
     let import = wait_lock(lock_file(folder, IMPORT_LOCK_FILE)?, stop).await?;
     let file = lock_file(folder, LOCK_FILE)?;
     let lock = match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
+        Ok(()) => Some(Lock(file)),
+        Err(fs::TryLockError::WouldBlock) => return Err(Error::SessionInUse(LOCK_HELD)),
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
             ta_say::err!(
                 "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
@@ -376,12 +395,19 @@ fn lock_file(folder: &Path, name: &str) -> Result<fs::File> {
 /// Lock `file`, waiting while another process holds it, until `stop`. `None`
 /// where the file system cannot lock files: [`session_lock`] says so once
 /// for `LOCK_FILE`.
-async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Option<fs::File>> {
+async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Option<Lock>> {
     let mut stop = std::pin::pin!(stop);
+    let mut announced = false;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(Some(Lock(file))),
             Err(fs::TryLockError::WouldBlock) => {
+                if !announced {
+                    ta_say::err!(
+                        "Waiting for another Telegram Archive start to finish importing the session ({IMPORT_LOCK_FILE})…"
+                    );
+                    announced = true;
+                }
                 tokio::select! {
                     biased;
                     () = stop.as_mut() => return Err(Error::Cancelled),
@@ -409,8 +435,17 @@ pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
         return Err(already_exists());
     }
     let session = &telethon_files(session_path)[0];
-    let _one = import_lock(lock_folder(session)?).await;
-    let live = session_lock(session, std::future::pending()).await?;
+    let live_error = |error| {
+        if session == source || matches!(error, Error::SessionInUse(LOCK_HELD)) {
+            error
+        } else {
+            at_candidate(session, error)
+        }
+    };
+    let _one = import_lock(lock_folder(session).map_err(live_error)?).await;
+    let live = session_lock(session, std::future::pending())
+        .await
+        .map_err(live_error)?;
     import_watching(source, store_dir, &live).await
 }
 
@@ -474,9 +509,9 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
     // 9.x older than the lock wrote or restored it; a 9.x that takes the
     // lock cannot. The live file is the last watched path.
     if copied.last() != Some(&live.seen) {
-        return Err(Error::Invalid(CHANGED));
+        return Err(watched.error(&live.real, Error::SessionInUse(CHANGED)));
     }
-    let imported = write(&session, &holder.path().join("store")).await?;
+    let imported = write(&session, &holder.path().join("store"), store_dir).await?;
     Ok(Stage {
         holder,
         parent,
@@ -494,15 +529,18 @@ impl Stage {
         tests::BEFORE_PUBLISH.with(|hook| hook.borrow().as_ref().map(|f| f(&self.source)));
         // 9.x resolves the folder it locks once, when it starts. If the live
         // path now resolves elsewhere, a 9.x starting now locks another folder.
-        if resolve_live(&live.given)? != live.real {
-            return Err(Error::Invalid(CHANGED));
+        let current = resolve_live(&live.given).map_err(|e| self.watched.error(&live.given, e))?;
+        if current != live.real {
+            return Err(self
+                .watched
+                .error(&live.given, Error::SessionInUse(CHANGED)));
         }
         // A last look before the rename, for a 9.x that started meanwhile.
         // Metadata cannot prove that no process holds the file: this narrows
         // the window, it does not close it.
         self.watched.no_wal()?;
-        if self.watched.stamps()? != self.copied {
-            return Err(Error::Invalid(CHANGED));
+        if let Some(path) = self.watched.changed(&self.copied)? {
+            return Err(self.watched.error(path, Error::SessionInUse(CHANGED)));
         }
         publish(&self.holder.path().join("store"), store_dir, &self.parent)?;
         Ok(self.imported)
@@ -533,7 +571,7 @@ fn already_exists() -> Error {
 }
 
 fn invalid() -> Error {
-    Error::Invalid("Telethon session")
+    Error::InvalidSession("The file is damaged or is not a Telethon session")
 }
 
 async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telethon, Stamps)> {
@@ -545,22 +583,22 @@ async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telet
     // The upgrade stops 9.x first. If something still writes the file, the
     // copy could mix moments, so retry until every watched file and its log
     // are unchanged across the copy, then give up.
-    let mut stable = None;
-    for _ in 0..3 {
+    let mut attempts = 0;
+    let copied = loop {
         // Never copy while a log exists: then the main file alone is whole.
         watched.no_wal()?;
         let before = watched.stamps()?;
         private_copy(source, &copy)?;
         #[cfg(test)]
         tests::DURING_COPY.with(|hook| hook.borrow().as_ref().map(|f| f(source)));
-        if before == watched.stamps()? {
-            stable = Some(before);
-            break;
+        let Some(path) = watched.changed(&before)? else {
+            break before;
+        };
+        attempts += 1;
+        if attempts == 3 {
+            return Err(watched.error(path, Error::SessionInUse(CHANGED)));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    let Some(copied) = stable else {
-        return Err(Error::Invalid(CHANGED));
     };
     let mut db = SqliteConnectOptions::new()
         .filename(&copy)
@@ -614,7 +652,7 @@ fn session_stamps(path: &Path) -> Result<SessionStamps> {
     // SQLite may need the journal to roll back an interrupted transaction.
     // A zero-length journal after a clean commit needs no recovery.
     if journal.is_some_and(|(size, ..)| size > 0) {
-        return Err(Error::Invalid(JOURNAL_PRESENT));
+        return Err(Error::SessionInUse(JOURNAL_PRESENT));
     }
     Ok((stamp(path)?, stamp(&sidecar(path, "-wal"))?, journal))
 }
@@ -629,11 +667,21 @@ impl Watched {
         Self { paths }
     }
 
+    // With a separate source and live file, either may be the one that
+    // changed. The caller alone cannot tell which path to print.
+    fn error(&self, path: &Path, error: Error) -> Error {
+        if self.paths.len() == 1 {
+            error
+        } else {
+            at_candidate(path, error)
+        }
+    }
+
     /// Refuse when any watched file has a write-ahead log, of any size.
     fn no_wal(&self) -> Result<()> {
         for path in &self.paths {
-            if exists(&sidecar(path, "-wal"))? {
-                return Err(Error::Invalid(WAL_PRESENT));
+            if exists(&sidecar(path, "-wal")).map_err(|e| self.error(path, e))? {
+                return Err(self.error(path, Error::SessionInUse(WAL_PRESENT)));
             }
         }
         Ok(())
@@ -641,7 +689,19 @@ impl Watched {
 
     /// Size, mtime and inode of every watched file and its SQLite sidecars.
     fn stamps(&self) -> Result<Stamps> {
-        self.paths.iter().map(|path| session_stamps(path)).collect()
+        self.paths
+            .iter()
+            .map(|path| session_stamps(path).map_err(|e| self.error(path, e)))
+            .collect()
+    }
+
+    fn changed(&self, before: &Stamps) -> Result<Option<&Path>> {
+        let after = self.stamps()?;
+        Ok(before
+            .iter()
+            .zip(&after)
+            .position(|(a, b)| a != b)
+            .map(|i| self.paths[i].as_path()))
     }
 }
 
@@ -744,7 +804,7 @@ async fn parse(db: &mut SqliteConnection) -> Result<Telethon> {
         port,
         auth_key,
         state,
-        peers: entities(db).await?,
+        peers: entities(db).await,
     })
 }
 
@@ -830,7 +890,16 @@ fn entity(marked: i64, hash: i64) -> Option<PeerInfo> {
     }
 }
 
-async fn entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
+// A broken optional cache must never send a valid live login down
+// the damaged-file path, which can select an older backup instead.
+async fn entities(db: &mut SqliteConnection) -> Vec<PeerInfo> {
+    read_entities(db).await.unwrap_or_else(|_| {
+        ta_say::err!("WARNING: Could not read Telethon entities. Continuing without cached peers.");
+        Vec::new()
+    })
+}
+
+async fn read_entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
     if !table(db, "entities").await? {
         return Ok(Vec::new());
     }
@@ -924,8 +993,8 @@ fn dc_options(session: &Telethon) -> HashMap<i32, DcOption> {
     options
 }
 
-async fn write(session: &Telethon, staged: &Path) -> Result<Imported> {
-    let store = store::open(staged, true).await?;
+async fn write(session: &Telethon, staged: &Path, destination: &Path) -> Result<Imported> {
+    let store = store::open_at(staged, true, destination).await?;
     let fail = |_| Error::Store;
     for option in dc_options(session).values() {
         store.set_dc_option(option).await.map_err(fail)?;

@@ -41,10 +41,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Keep network error payloads (which can include proxy URLs) out of diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0}")]
+    InvalidSession(&'static str),
+    #[error("{}: {source}", path.display())]
+    SessionCandidate {
+        path: std::path::PathBuf,
+        source: Box<Error>,
+    },
+    #[error("{0}")]
+    SessionInUse(&'static str),
     #[error("invalid {0}")]
     Invalid(&'static str),
     #[error("unexpected Telegram reply: {0}")]
     Reply(&'static str),
+    #[error("no account store found")]
+    MissingStore,
     #[error("cannot access the account store")]
     Store,
     /// Another process holds the account store's lock. Only one process can
