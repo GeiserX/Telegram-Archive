@@ -49,9 +49,9 @@ def test_troubleshooting_and_choosing_chats_mark_9x_and_quote_v10():
             for line in text.splitlines():
                 if legacy in line:
                     assert "9.x" in line, f"{doc_name} quotes {legacy!r} without 9.x mark: {line}"
-    assert "expected an integer" in ts
-    assert "expected an integer" in cc
-    assert "HeartbeatFailed" in ts
+    assert "error: <VAR>: expected an integer." in ts
+    assert "error: <VAR>: expected an integer." in cc
+    assert "Scheduler: HeartbeatFailed" in ts
 
 
 def test_v10_quoted_texts_match_code():
