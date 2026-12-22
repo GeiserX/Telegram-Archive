@@ -1,1 +1,2 @@
 - Media is saved again on a disk that has no hard links, such as exFAT, some FUSE mounts and network shares. Backups and live downloads failed where the disk also lacks a rename that never replaces a file. Imports and `VERIFY_MEDIA` failed on exFAT as well. An existing file is still never replaced by a new one with the same name.
+- A Telegram Desktop import now warns how many media files it could not store, and why. It ended without a word about them before.

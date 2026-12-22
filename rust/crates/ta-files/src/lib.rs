@@ -159,6 +159,33 @@ mod tests {
         assert_eq!(names(root.path()), [""; 0]);
     }
 
+    /// EPERM and EACCES can also be a missing permission. The claim then fails
+    /// with that error.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_write_permission_is_an_error_and_stays_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = locked.join("probe");
+        if fs::write(&probe, b"").is_ok() {
+            fs::remove_file(probe).unwrap();
+            return; // root, or a disk without permissions
+        }
+        let to = locked.join("to");
+        let from = root.path().join("from");
+        fs::write(&from, b"first").unwrap();
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(claim(&from, &to).unwrap_err().kind(), denied);
+        assert_eq!(fs::read(&from).unwrap(), b"first");
+        let staged = staged(root.path(), b"first");
+        assert_eq!(publish(staged, &to).unwrap_err().kind(), denied);
+        assert_eq!(names(&locked), [""; 0]);
+        assert_eq!(names(root.path()), ["from", "locked"]);
+    }
+
     #[test]
     fn one_of_many_claims_of_a_name_wins_with_its_whole_file() {
         let root = tempfile::tempdir().unwrap();

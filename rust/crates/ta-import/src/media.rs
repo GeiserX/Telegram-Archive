@@ -219,11 +219,12 @@ pub(crate) fn open_export(root: &Path, path: &str) -> io::Result<File> {
     Ok(file)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum Outcome {
     Saved,
     Skipped,
-    Retry,
+    /// Not stored, and why. A later run can still store it.
+    Retry(String),
 }
 
 fn directory(key: ChatKey) -> String {
@@ -327,14 +328,15 @@ impl Pending {
                         | io::ErrorKind::Interrupted
                 );
                 return Ok(if retry && !notice {
-                    Outcome::Retry
+                    Outcome::Retry("missing from the export or unreadable".into())
                 } else {
                     Outcome::Skipped
                 });
             }
         };
-        let Ok(metadata) = input.metadata() else {
-            return Ok(Outcome::Retry);
+        let metadata = match input.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) => return Ok(Outcome::Retry(e.kind().to_string())),
         };
         self.row.file_size = metadata.len();
         let dir = root.join(directory(key));
@@ -358,8 +360,9 @@ impl Pending {
         if unclaimed && interrupted_copy(&mut input, root, &self.row) {
             (self.row.file_name, self.row.file_path) = self.recovered(key);
         }
-        let Ok(created) = copy_media(&mut input, root, &dir, &self.row) else {
-            return Ok(Outcome::Retry);
+        let created = match copy_media(&mut input, root, &dir, &self.row) {
+            Ok(created) => created,
+            Err(e) => return Ok(Outcome::Retry(e.kind().to_string())),
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
         self.publish(db, key, root, &dir, seen, created)

@@ -123,6 +123,8 @@ struct Chat {
     first_rejected: Option<i64>,
     messages: Vec<Message>,
     media: Vec<(usize, Pending)>,
+    /// Media files that could not be stored, by reason.
+    failed: BTreeMap<String, usize>,
     position: usize,
     media_only: bool,
 }
@@ -240,6 +242,7 @@ impl<S: Storage> Run<'_, S> {
             first_rejected: None,
             messages: Vec::new(),
             media: Vec::new(),
+            failed: BTreeMap::new(),
             position: 0,
             media_only,
         }))
@@ -321,10 +324,16 @@ impl<S: Storage> Run<'_, S> {
             } else {
                 chat.stats.skipped_media += 1;
             }
+            let retry = if let Outcome::Retry(reason) = outcome {
+                *chat.failed.entry(reason).or_default() += 1;
+                true
+            } else {
+                false
+            };
             let Some(resume) = &mut self.resume else {
                 continue;
             };
-            if outcome == Outcome::Retry {
+            if retry {
                 resume
                     .progress
                     .retry_media
@@ -340,6 +349,12 @@ impl<S: Storage> Run<'_, S> {
 
     fn end(&mut self, mut chat: Chat, meta: ChatMeta) -> Result<()> {
         self.flush(&mut chat)?;
+        // 9.x warns about each such file. The import itself goes on.
+        for (reason, count) in &chat.failed {
+            self.summary
+                .warnings
+                .push(format!("media files not imported: {count} ({reason})"));
+        }
         let mut stats = chat.stats;
         let late_name = meta.name != stats.chat_name;
         stats.chat_name = meta.name;
@@ -554,7 +569,7 @@ fn import_html(
     }
     meta.name = Some(parser.title.unwrap_or_else(|| UNKNOWN.into()));
     run.end(chat, meta)?;
-    run.summary.warnings = warnings;
+    run.summary.warnings.splice(..0, warnings);
     Ok(run.summary)
 }
 
