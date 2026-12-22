@@ -87,7 +87,8 @@ impl Edit {
 
 impl PendingEdits {
     pub(super) fn should_send(&mut self, source: Source, frame: &Value) -> bool {
-        if frame["type"] != "edit" {
+        // A late sender name repeats the edit fields but is no edit.
+        if frame["type"] != "edit" || !frame["sender_name"].is_null() {
             return true;
         }
         let Some(edit) = Edit::from_frame(source, frame) else {

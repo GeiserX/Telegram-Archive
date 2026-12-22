@@ -550,6 +550,10 @@ pub fn incoming(chat: &Chat, payload: &Value) -> Option<Value> {
         event[*key] = data[*key].clone();
     }
     let field = |key: &str, default: Value| data.get(key).cloned().unwrap_or(default);
+    // For the push only. The bridge removes it before the page sees it.
+    if let Some(pending) = data["name_pending"].as_bool() {
+        event["name_pending"] = pending.into();
+    }
     match kind {
         "reaction" => event["reactions"] = field("reactions", json!([])),
         "delete" => event["deletion_mode"] = field("deletion_mode", json!("hard")),
@@ -562,6 +566,10 @@ pub fn incoming(chat: &Chat, payload: &Value) -> Option<Value> {
                 if let Some(value) = data.get(key) {
                     event[key] = value.clone();
                 }
+            }
+            // The name of a sender that the first event could not name.
+            if data["sender_name"].is_string() {
+                event["sender_name"] = data["sender_name"].clone();
             }
         }
         _ => {}
