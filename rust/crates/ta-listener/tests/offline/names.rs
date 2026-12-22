@@ -804,6 +804,46 @@ async fn a_line_never_completes_the_text_of_an_ordinary_message() {
     assert_eq!(names(&p).await, [named(1, "Original")]);
 }
 
+/// The same for an ordinary message that has no sender name either.
+#[tokio::test]
+async fn a_service_update_names_no_ordinary_message() {
+    let cfg = config(ACTIONS);
+    let (mut l, p) = setup(&cfg).await;
+    let mut lookup = l.sender_lookup().unwrap();
+    let words = "Someone joined the group via invite link";
+    let first = batch(vec![new(msg_text(1, words))]);
+    l.apply(&mut Offline, &first).await.unwrap();
+    lookup.settle(&Client::new([(USER, Ok(None))])).await;
+    let before = stored(&p).await;
+    l.apply(&mut Offline, &batch(vec![joined(1, USER)]))
+        .await
+        .unwrap();
+    lookup.settle(&Client::knows("Test User")).await;
+    assert_eq!(stored(&p).await, before);
+}
+
+/// The first service update leaves nothing in the row that lets a second pass.
+#[tokio::test]
+async fn a_repeated_service_update_leaves_an_ordinary_message_alone() {
+    let cfg = config(ACTIONS);
+    let (mut l, p) = setup(&cfg).await;
+    let words = "Someone joined the group via invite link";
+    let mut first = batch(vec![new(msg_text(1, words))]);
+    first.1.push(user(USER, "Original").into());
+    l.apply(&mut Offline, &first).await.unwrap();
+    let before = stored(&p).await;
+    for _ in 0..2 {
+        l.apply(&mut Offline, &batch(vec![joined(1, USER)]))
+            .await
+            .unwrap();
+    }
+    let client = Client::knows("Test User");
+    l.sender_lookup().unwrap().settle(&client).await;
+    assert_eq!(stored(&p).await, before);
+    let q = "SELECT count(*) FROM messages WHERE raw_data LIKE '%service%'";
+    assert_eq!(scalar(&p, q).await, 0);
+}
+
 #[tokio::test]
 async fn each_account_names_the_person_through_its_own_client() {
     let cfg = config(&[
