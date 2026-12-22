@@ -373,7 +373,7 @@ async fn cancelled_replacement_is_durable_and_restart_does_not_version_twice() {
     let p = pass(&db, &cfg);
     assert!(matches!(
         p.drain(&Fake(m.clone(), Action::Stop), 1).await,
-        Err(CaptureError::Telegram)
+        Err(CaptureError::Telegram(_))
     ));
     let state: (String,String,i32,i32,String,String) = rows!(&db,fetch_one,
         "SELECT a.id,a.telegram_file_id,a.downloaded,a.download_attempts,m.text,v.text

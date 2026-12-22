@@ -1,10 +1,37 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    fmt, io,
+    path::Path,
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tempfile::TempPath;
 use tokio::{fs::File, io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
 
 static TOOL_SLOTS: Semaphore = Semaphore::const_new(2);
+static NO_PROBE: AtomicBool = AtomicBool::new(false);
+static NO_EXTRACT: AtomicBool = AtomicBool::new(false);
+
+/// One warning per process and tool, then debug lines. Never the path.
+fn warn_once(warned: &AtomicBool, text: fmt::Arguments<'_>) {
+    if warned.swap(true, Ordering::Relaxed) {
+        ta_say::say!(Debug, "transcription", "Transcription: {text}");
+    } else {
+        ta_say::say!(Warn, "transcription", "Transcription: {text}");
+    }
+}
+
+/// Why a tool gave no answer, in the words of 9.x.
+fn failure(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::NotFound => "not installed",
+        io::ErrorKind::PermissionDenied => "PermissionError",
+        io::ErrorKind::TimedOut => "TimeoutExpired",
+        _ => "failed",
+    }
+}
 
 pub async fn file_sha256(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path).await?;
@@ -27,7 +54,23 @@ pub struct AudioProbe {
 }
 
 pub async fn probe_audio(path: &Path) -> Option<AudioProbe> {
-    let _permit = TOOL_SLOTS.acquire().await.ok()?;
+    let probe = run_probe(path).await;
+    let reason = match &probe {
+        Ok(Some(_)) => "",
+        Ok(None) => "failed",
+        Err(e) => failure(e),
+    };
+    if !reason.is_empty() {
+        warn_once(
+            &NO_PROBE,
+            format_args!("ffprobe {reason}; sending the file without the audio check"),
+        );
+    }
+    probe.ok().flatten()
+}
+
+async fn run_probe(path: &Path) -> io::Result<Option<AudioProbe>> {
+    let _permit = TOOL_SLOTS.acquire().await.expect("never closed");
     let output = timeout(
         Duration::from_secs(30),
         Command::new("ffprobe")
@@ -45,13 +88,15 @@ pub async fn probe_audio(path: &Path) -> Option<AudioProbe> {
             .kill_on_drop(true)
             .output(),
     )
-    .await
-    .ok()?
-    .ok()?;
+    .await??;
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    Ok(read_probe(&output.stdout))
+}
+
+fn read_probe(json: &[u8]) -> Option<AudioProbe> {
+    let data: Value = serde_json::from_slice(json).ok()?;
     let duration = &data["format"]["duration"];
     let duration = duration
         .as_f64()
@@ -68,12 +113,27 @@ pub async fn probe_audio(path: &Path) -> Option<AudioProbe> {
 
 /// TempPath removes the output on failure, cancellation or completion.
 pub async fn extract_audio(path: &Path) -> Option<TempPath> {
-    let _permit = TOOL_SLOTS.acquire().await.ok()?;
+    let track = run_extract(path).await;
+    let reason = match &track {
+        Ok(Some(_)) => "",
+        Ok(None) => "failed",
+        Err(e) => failure(e),
+    };
+    if !reason.is_empty() {
+        warn_once(
+            &NO_EXTRACT,
+            format_args!("ffmpeg {reason}; sending the stored file instead of its audio track"),
+        );
+    }
+    track.ok().flatten()
+}
+
+async fn run_extract(path: &Path) -> io::Result<Option<TempPath>> {
+    let _permit = TOOL_SLOTS.acquire().await.expect("never closed");
     let dest = tempfile::Builder::new()
         .prefix("transcription-")
         .suffix(".ogg")
-        .tempfile()
-        .ok()?
+        .tempfile()?
         .into_temp_path();
     let status = timeout(
         Duration::from_secs(900),
@@ -104,8 +164,7 @@ pub async fn extract_audio(path: &Path) -> Option<TempPath> {
             .kill_on_drop(true)
             .status(),
     )
-    .await
-    .ok()?
-    .ok()?;
-    (status.success() && tokio::fs::metadata(&dest).await.ok()?.len() > 0).then_some(dest)
+    .await??;
+    let written = status.success() && tokio::fs::metadata(&dest).await?.len() > 0;
+    Ok(written.then_some(dest))
 }

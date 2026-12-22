@@ -182,6 +182,36 @@ pub enum Event {
     DisconnectFailed(usize),
 }
 
+/// The steps of a normal run, for the log. Failures are an [Event].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Step {
+    Connecting(usize),
+    Connected(usize),
+    /// Every account had its connection attempt and the timer starts.
+    Started,
+    DrainEvery(Duration),
+    /// The last drain ended on the server's side; the next one waits this long.
+    DrainDelayed(Duration),
+    InitialBackup,
+    InitialBackupDone(usize),
+    GapFill {
+        index: usize,
+        initial: bool,
+    },
+    /// A scheduled backup went over every account.
+    BackupDone {
+        failed: usize,
+        gap_errors: bool,
+    },
+    /// The listener of this account ended or did not start, and is tried again.
+    ListenerRetry(usize),
+    ListenerStarting(usize),
+    ListenerStarted(usize),
+    ListenerStopping(usize),
+    ListenerStopped(usize),
+    Shutdown,
+}
+
 /// The adapter owns one shared client and at most one listener per index.
 /// Connection healing must serialize on that client. Resolution uses the
 /// authenticated identity, never an index as a fallback archive id.
@@ -192,6 +222,7 @@ pub enum Event {
 #[async_trait]
 pub trait BackupJobs: Sync {
     fn event(&self, event: Event);
+    fn step(&self, _step: Step) {}
     /// Rewrite the configured heartbeat file with epoch seconds.
     async fn heartbeat(&self, epoch_seconds: i64) -> JobResult;
     fn connection(&self, index: usize) -> Connection;
@@ -338,7 +369,8 @@ impl<J: BackupJobs> Runtime<'_, J> {
         entry.account().ok_or(JobError)
     }
 
-    async fn sweep_account(&self, entry: &Entry, initial: bool) -> JobResult {
+    /// Whether the gap-fill, if any, ended without errors.
+    async fn sweep_account(&self, entry: &Entry, initial: bool) -> JobResult<bool> {
         let i = entry.index;
         let connection = self.jobs.connection(i);
         if !initial || connection.generation.is_none() || !connection.connected {
@@ -346,21 +378,41 @@ impl<J: BackupJobs> Runtime<'_, J> {
         }
         let account = self.resolved(entry).await?;
         self.jobs.backup(account).await?;
-        if self.settings.fill_gaps && !matches!(self.jobs.fill_gaps(account).await, Ok(0)) {
-            self.jobs.event(Event::GapErrors(i));
+        if initial {
+            self.jobs.step(Step::InitialBackupDone(i));
+        }
+        let mut filled = true;
+        if self.settings.fill_gaps {
+            self.jobs.step(Step::GapFill { index: i, initial });
+            filled = matches!(self.jobs.fill_gaps(account).await, Ok(0));
+            if !filled {
+                self.jobs.event(Event::GapErrors(i));
+            }
         }
         if self.settings.listener && self.jobs.listener(i) != Listener::Absent {
             self.jobs.reload_tracked_chats(account).await?;
         }
-        Ok(())
+        Ok(filled)
     }
 
     async fn sweep(&self, initial: bool) {
         let _guard = self.sweeping.lock().await;
+        if initial {
+            self.jobs.step(Step::InitialBackup);
+        }
+        let mut failed = 0;
+        let mut gap_errors = false;
         for entry in &self.entries {
-            if self.sweep_account(entry, initial).await.is_err() {
-                self.jobs.event(Event::SweepFailed(entry.index));
+            match self.sweep_account(entry, initial).await {
+                Ok(filled) => gap_errors |= !filled,
+                Err(_) => {
+                    failed += 1;
+                    self.jobs.event(Event::SweepFailed(entry.index));
+                }
             }
+        }
+        if !initial {
+            self.jobs.step(Step::BackupDone { failed, gap_errors });
         }
     }
 
@@ -415,8 +467,15 @@ impl<J: BackupJobs> Runtime<'_, J> {
         {
             return;
         }
+        // Set only after a failure. A listener that was asked to stop, to
+        // read its chats again, is not one.
+        if e.restart.lock().unwrap().not_before.take().is_some() {
+            self.jobs.step(Step::ListenerRetry(i));
+        }
+        self.jobs.step(Step::ListenerStarting(i));
         if self.start_listener(e, restart).await.is_ok() {
             e.restart.lock().unwrap().started = Some(Instant::now());
+            self.jobs.step(Step::ListenerStarted(i));
         } else {
             self.jobs.event(Event::ListenerFailed(i));
             self.close_listener(i).await;
@@ -452,6 +511,7 @@ impl<J: BackupJobs> Runtime<'_, J> {
         let Some(base) = self.settings.drain.filter(|d| !d.is_zero()) else {
             return pending().await;
         };
+        self.jobs.step(Step::DrainEvery(base));
         let mut wait = base;
         let mut opened = false;
         loop {
@@ -471,6 +531,9 @@ impl<J: BackupJobs> Runtime<'_, J> {
                 }
             }
             wait = drain_wait(base, wait, outcome);
+            if outcome == DrainOutcome::Trouble {
+                self.jobs.step(Step::DrainDelayed(wait));
+            }
         }
     }
 
@@ -504,7 +567,10 @@ impl<J: BackupJobs> Runtime<'_, J> {
 
     async fn serve(&self, now: &impl Fn() -> DateTime<Utc>) -> JobResult {
         for entry in &self.entries {
-            if self.jobs.connect(entry.index).await.is_err() {
+            self.jobs.step(Step::Connecting(entry.index));
+            if self.jobs.connect(entry.index).await.is_ok() {
+                self.jobs.step(Step::Connected(entry.index));
+            } else {
                 self.jobs.event(Event::ConnectFailed(entry.index));
                 if self.entries.len() == 1 {
                     return Err(JobError);
@@ -513,6 +579,7 @@ impl<J: BackupJobs> Runtime<'_, J> {
         }
         // Startup database failure is retried at each unresolved use.
         self.resolve().await;
+        self.jobs.step(Step::Started);
         tokio::join!(biased; self.scheduled(now), self.drains(), self.watchdog());
         Ok(())
     }
@@ -532,7 +599,14 @@ impl<J: BackupJobs> Runtime<'_, J> {
         }
         if self.settings.listener {
             for entry in &self.entries {
+                let running = self.jobs.listener(entry.index) != Listener::Absent;
+                if running {
+                    self.jobs.step(Step::ListenerStopping(entry.index));
+                }
                 self.close_listener(entry.index).await;
+                if running {
+                    self.jobs.step(Step::ListenerStopped(entry.index));
+                }
             }
         }
         for entry in &self.entries {
@@ -567,7 +641,10 @@ pub async fn run_forever<J: BackupJobs>(
     };
     let result = tokio::select! {
         biased;
-        () = shutdown => Ok(()),
+        () = shutdown => {
+            jobs.step(Step::Shutdown);
+            Ok(())
+        }
         () = runtime.heartbeat(&now) => Ok(()),
         result = runtime.serve(&now) => result,
     };

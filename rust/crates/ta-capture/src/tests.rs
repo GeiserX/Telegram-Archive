@@ -2200,7 +2200,7 @@ async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
         &config,
     );
     // An earlier pass recorded a failure that the archive then swallowed.
-    capture.failure = Some(CaptureError::Telegram);
+    capture.failure = Some(CaptureError::Telegram("synthetic".into()));
     capture.capture(&archive).await.unwrap();
     assert!(capture.failure.is_none());
 }

@@ -239,6 +239,7 @@ mod tests {
         fn scheduler(&self) -> Jobs<'_> {
             Jobs {
                 db: &self.db,
+                report: super::super::report::Report::new(&self.cfg),
                 cfg: Arc::new(self.cfg.clone()),
                 path: "",
                 env: &self.env,

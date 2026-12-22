@@ -5,6 +5,7 @@
 mod dialogs;
 mod mapping;
 mod migrations;
+mod progress;
 #[macro_use]
 mod store;
 mod failures;
@@ -39,8 +40,9 @@ pub use transport::{RefreshPolicy, passing as refresh_failure_passes, refreshabl
 pub enum CaptureError {
     #[error(transparent)]
     Archive(#[from] Error),
-    #[error("Telegram read failed")]
-    Telegram,
+    /// The cause, from [`reason`].
+    #[error("Telegram read failed: {0}")]
+    Telegram(String),
     #[error("Telegram rate limit exceeded, retry after {seconds} seconds")]
     Flood { seconds: u32 },
     /// 9.14.2's words (telegram_backup.py:1272) and its login page.
@@ -55,8 +57,19 @@ impl From<ta_telegram::Error> for CaptureError {
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 Self::Unauthorized
             }
-            _ => Self::Telegram,
+            error => Self::Telegram(reason(&error)),
         }
+    }
+}
+
+/// The cause of a Telegram failure in words fit for the log. The variants
+/// that can hold a path, and so a name, give only their kind.
+pub fn reason(error: &ta_telegram::Error) -> String {
+    match error {
+        ta_telegram::Error::SessionCandidate { .. } => "the session file is not usable".into(),
+        ta_telegram::Error::StoreHeld(_) => "the session file is in use".into(),
+        ta_telegram::Error::File(_) => "file I/O failed".into(),
+        error => error.to_string(),
     }
 }
 
@@ -256,6 +269,9 @@ struct History {
     current: Option<(i64, Attachment)>,
     metadata: Option<HistoryMetadata>,
     progress: failures::Progress,
+    /// The rows of this sweep before this chat.
+    stored: usize,
+    inaccessible: bool,
 }
 
 /// One page of converted rows. File references live only until the next message.
@@ -277,6 +293,7 @@ struct TelegramClient<'a, S> {
     flood: Option<u32>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
+    progress: progress::Progress,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -312,6 +329,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             flood: None,
             rich_paused: None,
             descriptions_paused: false,
+            progress: Default::default(),
             previews: Previews::history(),
         }
     }
@@ -333,6 +351,8 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         let before = self.report.completed.len();
         let (adopted, ready) = self.reconcile_migrations().await?;
         if ready > 0 {
+            // 9.16.0 counts only the chats of the first pass.
+            self.progress = progress::Progress::silent();
             self.capture(archive).await?;
         }
         if adopted > 0 {
@@ -374,6 +394,14 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         self.catalog.peers.get(&id).ok_or(Error::Invalid)
     }
 
+    /// Say that this chat's turn begins, once. LOG_CHAT_TITLES adds its name.
+    fn start(&mut self, chat: i64) -> Result<()> {
+        let dialog = self.catalog.peers.get(&chat).ok_or(Error::Invalid)?;
+        let titles = self.config.base.log_chat_titles;
+        self.progress.start(chat, dialog, titles);
+        Ok(())
+    }
+
     // ta-backup commits each full batch before asking for another row, and
     // commits the final partial batch before requesting pins.
     async fn finish_maps(&mut self) -> Result<()> {
@@ -409,6 +437,8 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             Ok(p) => p,
             Err(err) if transport::inaccessible(&err) => {
                 h.after = None;
+                h.inaccessible = true;
+                self.progress.skipped(h.chat, &err);
                 self.report.inaccessible += 1;
                 return Ok(());
             }
@@ -457,10 +487,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 match self.source.rich(h.peer, m.id).await {
                     Ok(rows) => complete_rich(m, rows),
                     Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                        rich_paused(seconds);
                         self.rich_paused =
                             Some(Instant::now() + Duration::from_secs(seconds.into()))
                     }
-                    Err(_) => {}
+                    Err(e) => rich_failed(&e),
                 }
             }
             let location = match &raw {
@@ -484,6 +515,24 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         }
         Ok(())
     }
+}
+
+/// The rest of every partial rich message waits. One line for each wait.
+pub fn rich_paused(seconds: u32) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Partial rich messages stay partial for {seconds}s after a FloodWait"
+    );
+}
+
+pub fn rich_failed(error: &ta_telegram::Error) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Could not fetch the rest of a partial rich message: {}",
+        reason(error)
+    );
 }
 
 fn complete_rich(original: &mut ta_telegram::tl::types::Message, rows: Vec<e::Message>) {
@@ -531,6 +580,8 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         } else {
             self.has_primary = !list.is_empty();
         }
+        let priority = &self.config.priority_chat_ids;
+        self.progress.list(archived, &list, priority);
         Ok(list)
     }
 
@@ -553,19 +604,33 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn topics(&mut self, chat: i64) -> Result<Vec<ForumTopic>> {
+        self.start(chat)?;
         let peer = self.dialog(chat)?.peer;
         let mut topics = Vec::new();
         let mut cursor = Some(ta_telegram::TopicCursor::first(peer));
         while let Some(c) = cursor {
             let page = match self.source.topics(c).await {
                 Ok(page) => page,
-                Err(_) => {
+                Err(e) => {
                     // Keep any accepted pages. Only a failed listing with no
                     // usable topics warrants the per-root fallback.
+                    let reason = reason(&e);
                     if topics.is_empty() {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "GetForumTopicsRequest failed ({reason}), falling back to message inference"
+                        );
                         self.infer_topics(chat, peer).await;
+                    } else {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "GetForumTopicsRequest failed mid-pagination ({reason}); keeping {} topics fetched so far",
+                            topics.len()
+                        );
                     }
-                    break;
+                    return Ok(topics);
                 }
             };
             cursor = page.next;
@@ -582,9 +647,16 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 })
                 .collect();
             let mut icons = std::collections::HashMap::new();
-            if !ids.is_empty()
-                && let Ok(docs) = self.source.icons(&ids).await
-            {
+            if !ids.is_empty() {
+                let docs = self.source.icons(&ids).await.unwrap_or_else(|e| {
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "  \u{2192} Could not resolve topic emojis: {}",
+                        reason(&e)
+                    );
+                    Vec::new()
+                });
                 for doc in docs {
                     if let e::Document::Document(d) = doc
                         && let Some(alt) = d.attributes.iter().find_map(|a| match a {
@@ -631,6 +703,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 }
             }
         }
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "  \u{2192} Backed up {} forum topics via API",
+            topics.len()
+        );
         Ok(topics)
     }
 
@@ -639,16 +717,30 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         if after < 0 {
             return Err(Error::Invalid);
         }
+        self.start(chat)?;
         let peer = self.dialog(chat)?.peer;
         let details =
             if self.config.base.media.download_chat_description && !self.descriptions_paused {
                 match self.source.description(peer).await {
                     Ok(observed) => Some(observed),
-                    Err(ta_telegram::Error::Flood { .. }) => {
+                    Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Chat descriptions are skipped for the rest of this run after a FloodWait of {seconds}s"
+                        );
                         self.descriptions_paused = true;
                         None
                     }
-                    Err(_) => None,
+                    Err(e) => {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Could not fetch a chat description: {}",
+                            reason(&e)
+                        );
+                        None
+                    }
                 }
             } else {
                 None
@@ -694,6 +786,8 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             current: None,
             metadata: None,
             progress: failures::Progress::new(i64::from(after)),
+            stored: self.report.messages,
+            inaccessible: false,
         });
         // Only selected dialogs contribute live evidence. An unrelated group
         // seen during discovery must never expand this account's scope.
@@ -867,6 +961,9 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             return Err(Error::Invalid);
         }
         h.progress.finish(&self.store, chat).await;
+        if !h.inaccessible {
+            self.progress.done(chat, self.report.messages - h.stored);
+        }
         match self.source.pins(h.peer).await {
             Ok(mut ids) => {
                 ids.truncate(limit);
@@ -881,6 +978,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn folders(&mut self) -> Result<Vec<Folder>> {
+        ta_say::say!(Info, "telegram_backup", "Backing up chat folders...");
         self.catalog.folders(&self.store).await
     }
 }

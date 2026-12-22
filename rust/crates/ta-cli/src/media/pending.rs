@@ -789,6 +789,19 @@ impl Pass<'_> {
                 Ok(DownloadOutcome::Stored(file))
                     if file.size == size && (hash.is_none() || file.content_hash == hash) =>
                 {
+                    match file.publication {
+                        download::Publication::KeptBeside => ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Kept a new download beside a cut-short media file whose bytes differ from it"
+                        ),
+                        download::Publication::Extended => ta_say::say!(
+                            Info,
+                            "telegram_backup",
+                            "Replaced a media file whose earlier download had stopped early"
+                        ),
+                        _ => {}
+                    }
                     Ok(file)
                 }
                 _ => Err(Error::Size),

@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 /// The scheduler's teardown as the jobs see it. Disconnecting account 1
 /// fails, so the scheduler reports that before account 2's disconnect.
-#[derive(Default)]
 struct Recorder {
+    report: report::Report,
     calls: Mutex<Vec<String>>,
 }
 
@@ -18,7 +18,7 @@ impl Recorder {
 #[async_trait]
 impl BackupJobs for Recorder {
     fn event(&self, event: Event) {
-        report(&event);
+        self.report.event(&event, None);
         self.log(format!("{event:?}"));
     }
     async fn heartbeat(&self, _: i64) -> JobResult {
@@ -82,7 +82,10 @@ const NAME: &str = "runtime::report_tests::a_closed_stderr_still_disconnects_eve
 fn a_closed_stderr_still_disconnects_every_account() {
     use std::process::{Command, Stdio};
     if std::env::var_os(CHILD).is_some() {
-        let jobs = Recorder::default();
+        let jobs = Recorder {
+            report: report::Report::new(&two_accounts()),
+            calls: Mutex::default(),
+        };
         let settings = Settings {
             cron: Cron::parse("0 0 1 1 *", "UTC".parse().unwrap()).unwrap(),
             accounts: NonZeroUsize::new(2).unwrap(),
@@ -114,7 +117,7 @@ fn a_closed_stderr_still_disconnects_every_account() {
     // Control: with stderr open, the report is there.
     let open = child(Stdio::piped());
     assert!(
-        String::from_utf8_lossy(&open.stderr).contains("Scheduler: DisconnectFailed(1)"),
+        String::from_utf8_lossy(&open.stderr).contains("[account 1] Disconnect failed"),
         "{open:?}"
     );
     assert!(

@@ -26,10 +26,9 @@ pub(super) struct Summary {
     chats_with_gaps: usize,
     chats_with_leading_holes: usize,
     total_gaps: usize,
-    total_recovered: usize,
+    pub(super) total_recovered: usize,
     pub(super) errors: usize,
     skipped_messages: usize,
-    stats_failed: bool,
     map_preview_failed: bool,
     details: Vec<Detail>,
 }
@@ -52,21 +51,36 @@ impl Summary {
         self.total_recovered += other.total_recovered;
         self.errors += other.errors;
         self.skipped_messages += other.skipped_messages;
-        self.stats_failed |= other.stats_failed;
         self.map_preview_failed |= other.map_preview_failed;
         self.details.extend(other.details);
     }
 
-    fn print(&self, out: &mut dyn Write, err: &mut dyn Write) -> HandlerResult {
+    /// The result of one account, with 9.16.0's words. Counts only.
+    fn log(&self) {
+        let mut line = format!(
+            "Gap-fill {}: {} chats scanned, {} gaps found, {} messages recovered",
+            if self.errors == 0 {
+                "complete"
+            } else {
+                "complete with errors"
+            },
+            self.chats_scanned,
+            self.total_gaps,
+            self.total_recovered
+        );
         if self.errors > 0 {
-            ta_say::say_to!(
-                err,
-                Info,
-                "telegram_backup",
-                "Gap-fill complete with {} error(s).",
-                self.errors
-            )?;
+            line.push_str(&format!(", {} error(s)", self.errors));
         }
+        if self.chats_with_leading_holes > 0 {
+            line.push_str(&format!(
+                "; {} chat(s) have history missing before their earliest archived message (reported only, never auto-fetched)",
+                self.chats_with_leading_holes
+            ));
+        }
+        ta_say::say!(Info, "telegram_backup", "{line}");
+    }
+
+    fn print(&self, out: &mut dyn Write, err: &mut dyn Write) -> HandlerResult {
         if self.skipped_messages > 0 {
             ta_say::say_to!(
                 err,
@@ -82,14 +96,6 @@ impl Summary {
                 Warn,
                 "telegram_backup",
                 "Could not store one or more map previews during gap-fill; run backfill-details --apply to retry."
-            )?;
-        }
-        if self.stats_failed {
-            ta_say::say_to!(
-                err,
-                Warn,
-                "telegram_backup",
-                "Could not refresh cached statistics after gap-fill."
             )?;
         }
         writeln!(out, "\nGap-fill complete:")?;
@@ -280,7 +286,15 @@ impl<S: Source> Scan<'_, S> {
         let mut signed_out = false;
         let mut rich_paused: Option<Instant> = None;
         let mut previews = Previews::history();
-        for chat in self.chats(requested).await? {
+        let chats = self.chats(requested).await?;
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Gap-fill: scanning {} chat(s) with threshold={}",
+            chats.len(),
+            self.config.base.gap_threshold
+        );
+        for chat in chats {
             summary.chats_scanned += 1;
             match self
                 .scan_chat(chat, &mut summary, &mut rich_paused, &mut previews)
@@ -295,15 +309,25 @@ impl<S: Source> Scan<'_, S> {
                 Err(_) => summary.errors += 1,
             }
         }
+        if !signed_out {
+            summary.log();
+        }
         // Messages recovered before a sign-out are committed: refresh the
         // viewer's totals for them too, as 9.x does after every recovery.
         if summary.total_recovered > 0 {
-            summary.stats_failed = ta_viewer_stats::calculate_and_store_statistics(
-                self.db,
-                Some(self.config.base.backup_path.clone()),
-            )
-            .await
-            .is_err();
+            let path = Some(self.config.base.backup_path.clone());
+            match ta_viewer_stats::calculate_and_store_statistics(self.db, path).await {
+                Ok(_) => ta_say::say!(
+                    Info,
+                    "telegram_backup",
+                    "Stats recalculated after gap-fill recovery"
+                ),
+                Err(_) => ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Failed to recalculate stats after gap-fill"
+                ),
+            }
         }
         if signed_out {
             return Err(Error::Unauthorized);
@@ -318,14 +342,26 @@ impl<S: Source> Scan<'_, S> {
         rich_paused: &mut Option<Instant>,
         previews: &mut Previews,
     ) -> Result<()> {
-        let Some(Entity { peer, name }) = self.source.resolve(chat).await? else {
+        let entity = self.source.resolve(chat).await.inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "telegram_backup",
+                "Gap-fill: failed to get entity for chat: {e}"
+            );
+        })?;
+        let Some(Entity { peer, name }) = entity else {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Gap-fill: skipping chat (no access)"
+            );
             return Ok(());
         };
         let account = self.archive.account_id();
         let threshold = self.config.base.gap_threshold;
         // Filter inside the window. Another account's copy must never supply
         // a predecessor or hide a hole in this account's history.
-        let gaps: Vec<(i64, i64)> = rows!(
+        let gaps: sqlx::Result<Vec<(i64, i64)>> = rows!(
             self.db,
             fetch_all,
             "SELECT lo,hi FROM (
@@ -335,7 +371,14 @@ impl<S: Source> Scan<'_, S> {
             account,
             chat,
             threshold
-        )?;
+        );
+        let gaps = gaps.map_err(Error::from).inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "telegram_backup",
+                "Gap-fill: failed to detect gaps for chat: {e}"
+            );
+        })?;
         let earliest: sqlx::Result<(Option<i64>,)> = rows!(
             self.db,
             fetch_one,
@@ -349,8 +392,14 @@ impl<S: Source> Scan<'_, S> {
                 Some(first)
             }
             Ok(_) => None,
-            Err(_) => {
+            Err(e) => {
                 summary.errors += 1;
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Gap-fill: could not probe the leading range: {}",
+                    Error::from(e)
+                );
                 None
             }
         };
@@ -359,6 +408,14 @@ impl<S: Source> Scan<'_, S> {
         }
         summary.chats_with_gaps += usize::from(!gaps.is_empty());
         summary.total_gaps += gaps.len();
+        if !gaps.is_empty() {
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "Gap-fill: chat has {} gap(s)",
+                gaps.len()
+            );
+        }
         let mut detail = Detail {
             chat_id: chat,
             chat_name: name,
@@ -370,7 +427,14 @@ impl<S: Source> Scan<'_, S> {
         for (lo, hi) in gaps {
             // As in Python, the summary counts completed ranges. Batches
             // committed before an interruption still narrow the next scan.
-            match self
+            let size = hi - lo;
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "  \u{2192} Filling gap (size {size})"
+            );
+            let skipped = summary.skipped_messages;
+            let filled = self
                 .fill_range(
                     peer,
                     chat,
@@ -382,14 +446,36 @@ impl<S: Source> Scan<'_, S> {
                     rich_paused,
                     previews,
                 )
-                .await
-            {
-                Ok(count) => detail.recovered += count,
+                .await;
+            let skipped = summary.skipped_messages - skipped;
+            if skipped > 0 {
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "    \u{2192} {skipped} message(s) in this gap could not be processed"
+                );
+            }
+            match filled {
+                Ok(count) => {
+                    detail.recovered += count;
+                    ta_say::say!(
+                        Info,
+                        "telegram_backup",
+                        "    Recovered {count} messages"
+                    );
+                }
                 Err(Error::Unauthorized) => {
                     signed_out = true;
                     break;
                 }
-                Err(_) => summary.errors += 1,
+                Err(e) => {
+                    summary.errors += 1;
+                    ta_say::say!(
+                        Error,
+                        "telegram_backup",
+                        "    Error filling gap (size {size}): {e}"
+                    );
+                }
             }
         }
         // Ranges completed before a sign-out stay counted, so the caller
@@ -449,10 +535,11 @@ impl<S: Source> Scan<'_, S> {
                             return Err(Error::Unauthorized);
                         }
                         Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                            ta_capture::rich_paused(seconds);
                             *rich_paused =
                                 Some(Instant::now() + Duration::from_secs(seconds.into()));
                         }
-                        Err(_) => {}
+                        Err(e) => ta_capture::rich_failed(&e),
                     }
                 }
                 let location = match &raw {

@@ -76,6 +76,7 @@ impl<S: Source> TelegramClient<'_, S> {
             );
             return;
         };
+        let mut found = 0;
         for id in ids {
             if id <= 0 || self.config.base.should_skip_topic(chat, Some(id)) {
                 continue;
@@ -112,7 +113,15 @@ impl<S: Source> TelegramClient<'_, S> {
                 .is_ok()
             {
                 self.count_topic(chat, id);
+                found += 1;
             }
+        }
+        if found > 0 {
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "  \u{2192} Inferred {found} forum topics from messages"
+            );
         }
     }
 }
