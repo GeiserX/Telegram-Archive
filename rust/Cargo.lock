@@ -4437,6 +4437,7 @@ dependencies = [
  "sqlx",
  "ta-db",
  "ta-import",
+ "ta-say",
  "tempfile",
  "tokio",
 ]

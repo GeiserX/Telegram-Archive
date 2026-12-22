@@ -464,10 +464,11 @@ async fn exercise(url: &str) {
     .unwrap();
     assert_eq!(titles, [Some("Room".into()), Some("Renamed".into())]);
 
-    // A rejected version rolls back even earlier writes in the same batch.
+    // A rejected message rolls back even earlier writes in the same batch.
     run!(
         db,
-        "CREATE UNIQUE INDEX fail_history ON message_versions(account_id)"
+        "CREATE UNIQUE INDEX fail_batch ON messages(account_id)
+            WHERE text IN ('also rolled back','latest')"
     );
     fs::write(
         dir.join("result.json"),
@@ -497,7 +498,7 @@ async fn exercise(url: &str) {
         serde_json::from_str::<Value>(&marker).unwrap()["started"],
         -5
     );
-    run!(db, "DROP INDEX fail_history");
+    run!(db, "DROP INDEX fail_batch");
     opts.merge = false;
     import(&db, dir, &root, &opts).await.unwrap();
     let (latest, raw): (String, String) = one!(
@@ -662,6 +663,56 @@ async fn concurrent_recount(pool: &sqlx::PgPool) {
     .await
     .unwrap();
     assert_eq!(status, (6, 6));
+}
+
+/// The archive can store one version per account here, so the second never is.
+async fn a_version_that_fails_costs_only_itself(db: Database) {
+    db.migrate().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = Options {
+        merge: true,
+        ..Default::default()
+    };
+    run!(
+        db,
+        "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES(4,'stable','private',0);
+        INSERT INTO messages(chat_id,id,text,date,is_pinned,is_outgoing) VALUES
+            (4,1,'old','2000-01-01',0,0),(4,2,'old','2000-01-01',0,0),(4,3,'old','2000-01-01',0,0);
+        CREATE UNIQUE INDEX one_version ON message_versions(account_id)"
+    );
+    fs::write(
+        dir.path().join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[
+        {"id":1,"date":"2000-01-01T00:00:00","edited":"2000-01-01T00:00:09","text":"new"},
+        {"id":2,"date":"2000-01-01T00:00:00","edited":"2000-01-01T00:00:09","text":"new"},
+        {"id":3,"date":"2000-01-01T00:00:00","edited":"2000-01-01T00:00:09","text":"new"},
+        {"id":4,"date":"2000-01-01T00:00:00","text":"new"}
+    ]}"#,
+    )
+    .unwrap();
+    import(&db, dir.path(), &dir.path().join("media"), &opts)
+        .await
+        .unwrap();
+    let state: (i64, i64) = one!(
+        db,
+        "SELECT (SELECT COUNT(*) FROM messages WHERE text='new'),
+            (SELECT COUNT(*) FROM message_versions)"
+    );
+    assert_eq!(state, (4, 1));
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    a_version_that_fails_costs_only_itself(db).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_message_version_costs_only_itself_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    a_version_that_fails_costs_only_itself(db).await;
 }
 
 #[tokio::test]
