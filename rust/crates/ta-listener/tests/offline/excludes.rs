@@ -96,7 +96,7 @@ async fn stored_exclusions_sqlite() {
 #[tokio::test]
 async fn stored_exclusions_reload_from_original_lists_and_keep_other_stored_chats() {
     let cfg = config(&[
-        ("CHAT_TYPES", "none"),
+        ("CHAT_TYPES", "channels"),
         ("GROUPS_INCLUDE_CHAT_IDS", "-12"),
         ("GLOBAL_EXCLUDE_CHAT_IDS", "7"),
     ]);
