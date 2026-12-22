@@ -315,11 +315,16 @@ fn protect_skips_sidecar_links() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("store");
     fs::create_dir(&dir).unwrap();
-    let outside = root.path().join("outside");
-    fs::write(&outside, []).unwrap();
-    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
-    symlink(&outside, dir.join("session.sqlite-wal")).unwrap();
-    fs::hard_link(&outside, dir.join("session.sqlite-shm")).unwrap();
+    let target = root.path().join("symlink-target");
+    let linked = root.path().join("hard-link-target");
+    for path in [&target, &linked] {
+        fs::write(path, []).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    symlink(&target, dir.join("session.sqlite-wal")).unwrap();
+    fs::hard_link(&linked, dir.join("session.sqlite-shm")).unwrap();
     protect(&dir, &dir);
-    assert_eq!(outside.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+    for path in [&target, &linked] {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+    }
 }

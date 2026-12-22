@@ -85,16 +85,31 @@ fn protect(dir: &Path, destination: &Path) {
         Ok(Some(old))
     }
 
-    let mut changed = None;
+    let mut changed = Vec::new();
     let mut warn = false;
-    for name in [None, Some(MARKER), Some(DATABASE)] {
-        let path = name.map_or_else(|| dir.to_owned(), |file| dir.join(file));
-        let target = if name.is_none() { 0o700 } else { 0o600 };
-        match tighten(&path, target) {
-            Ok(Some(old)) if changed.is_none() => changed = Some((name, old, target)),
-            Ok(_) => {}
+    // SQLite creates these alongside the database and can remove them
+    // between opens. Missing sidecars are normal. Check every existing
+    // entry on its own handle, including when another entry failed.
+    for (name, target, optional) in [
+        ("", 0o700, false),
+        (MARKER, 0o600, false),
+        (DATABASE, 0o600, false),
+        ("session.sqlite-wal", 0o600, true),
+        ("session.sqlite-shm", 0o600, true),
+        ("session.sqlite-journal", 0o600, true),
+    ] {
+        let entry = |root: &Path| if name.is_empty() { root.to_owned() } else { root.join(name) };
+        match tighten(&entry(dir), target) {
+            Ok(Some(old)) => changed.push(format!(
+                "{} from {old:04o} to {target:04o}", entry(destination).display()
+            )),
+            Ok(None) => {}
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => warn = true,
         }
+    }
+    if !changed.is_empty() {
+        ta_say::err!("INFO: Tightened session store {}.", changed.join(", "));
     }
     if warn {
         static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -108,12 +123,6 @@ fn protect(dir: &Path, destination: &Path) {
                 "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
             );
         }
-    } else if let Some((name, old, target)) = changed {
-        let path = name.map_or_else(|| destination.to_owned(), |file| destination.join(file));
-        ta_say::err!(
-            "INFO: Tightened session store {} from {old:04o} to {target:04o}.",
-            path.display()
-        );
     }
 }
 
