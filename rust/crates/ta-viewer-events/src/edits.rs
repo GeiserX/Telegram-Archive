@@ -150,6 +150,19 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_no_edit_to_pair() {
+        let mut pending = PendingEdits::default();
+        let edit =
+            json!({"type":"edit","message_id":5,"new_text":"a","edit_date":"2024-01-03T12:00:00"});
+        let mut name = edit.clone();
+        name["sender_name"] = json!("Test User");
+        assert!(pending.should_send(Poll, &edit));
+        assert!(pending.should_send(Notification, &name));
+        // The edit's own notification still finds its pair.
+        assert!(!pending.should_send(Notification, &edit));
+    }
+
+    #[test]
     fn match_truncated_notifications_without_conflating_different_revisions() {
         let mut pending = PendingEdits::default();
         let prefix = "λ".repeat(500);

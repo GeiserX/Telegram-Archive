@@ -587,6 +587,28 @@ handle({json.dumps(frame)})
         # Another pinned message is left alone.
         self.assertEqual((pinned_out[1]["text"], pinned_out[1]["media"]), ("Other", self._OLD_MEDIA))
 
+    def test_a_late_sender_name_is_not_an_edit(self) -> None:
+        """The listener sends the name of a sender it had to look up in a second
+        "edit" frame (#1026). The row takes the name and nothing else: no pencil,
+        no version, and not the text, which a newer frame may have changed."""
+        msg = {"id": 5, "text": "Newer text", "edit_date": None, "sender_id": 9, "sender_name": None}
+        frame = {
+            "type": "edit",
+            "chat_ref": "r7",
+            "message_id": 5,
+            "new_text": "Older text",
+            "edit_date": None,
+            "edit_hide": 0,
+            "sender_name": "Test User",
+        }
+        rows = "[messages.value, pinnedMessages.value]"
+        loaded, pinned = self._handle(msg, frame, pinned=[dict(msg)], expression=rows)
+        self.assertEqual(loaded, [{**msg, "sender_name": "Test User"}])
+        self.assertEqual(pinned, [{**msg, "sender_name": "Test User"}])
+        # Another chat, and a message that is not loaded, change nothing.
+        for other in ({"chat_ref": "r8"}, {"message_id": 6}):
+            self.assertEqual(self._handle(msg, {**frame, **other}, expression="messages.value"), [msg])
+
     def test_a_formatting_only_edit_takes_the_new_entities_and_counts_a_version(self) -> None:
         bold = [{"type": "bold", "offset": 0, "length": 4}]
         italic = [{"type": "italic", "offset": 8, "length": 4}]

@@ -57,6 +57,18 @@ counters and ordered requests on stdout and closes its database before exit.
   which have no `from_id`. The envelope names the group in `dialog`. As in
   9.15.1, both are stored with the group as sender, under its title, including
   the account's own anonymous message. The `post_author` signature is kept.
+- `names` delivers group messages whose update names the sender only by id. As
+  in 9.15.1, the account's own client is asked once for that sender, for a new
+  message and for an edit of a message the archive lacks, and the name and the
+  user row are stored. A refused request leaves the name empty. An update that
+  carries the user makes no request. Python runs Telethon's own `get_sender`.
+  9.15.1 asks again for every such message. Rust remembers the answer, so each
+  envelope here holds one message.
+- `people` delivers service messages about a person: added, joined by link, left
+  and removed. As in 9.15.1, the line names the first person of the message, and
+  reads "Someone" when Telegram refuses the request. 9.15.1 asks twice for a
+  person who is also the sender, and the reference counts that as one request.
+  The stored rows and the chat row must equal 9.15.1's, with no exception.
 - `download` delivers an uncached document. It must request the four synthetic
   bytes exactly once and publish the expected content hash, shard and link.
 
@@ -77,7 +89,7 @@ difference. Event dates, edit dates, version dates and seed timestamps stay
 literal. There is no JSON reserialization of stored text, timestamp padding,
 file repair or follow-up sweep.
 
-This covers private dialogs on SQLite and PostgreSQL. It does not exercise login,
+This covers private dialogs and supergroup senders on SQLite and PostgreSQL. It does not exercise login,
 network delivery, receiver acknowledgement or the Python debounce timer.
 
 ### Unchanged reaction counts

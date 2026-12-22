@@ -24,7 +24,7 @@ PYTHON = [sys.executable, "-B", "-m", "rust.parity.listener.reference"]
 CLOCKS = {
     # A live write creates the chat row of a chat the seed never swept.
     "chats": ("created_at", "updated_at"),
-    "users": ("updated_at",),
+    "users": ("created_at", "updated_at"),
     "messages": ("created_at", "deleted_at"),
     "message_versions": ("captured_at",),
     "media": ("created_at", "download_date"),
