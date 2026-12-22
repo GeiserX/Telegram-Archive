@@ -1907,6 +1907,14 @@ mod tests {
             .collect();
         assert_eq!(admitted, Ids::from([-7]));
         assert!(catalog.list(true, &scope).is_empty());
+
+        let mut scope = cfg.for_account(1).unwrap();
+        scope.normalize_filter_ids(&Ids::from([channel]));
+        let mut only_channel = Catalog::default();
+        only_channel.insert(channel, test_peer(channel));
+        source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+        only_channel.fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10).await;
+        assert!(only_channel.list(false, &scope).is_empty(), "a third peer replaced both configured ids");
     }
 
     #[tokio::test]

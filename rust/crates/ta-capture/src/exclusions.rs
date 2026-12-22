@@ -468,8 +468,11 @@ mod tests {
             for (key, value, extra, excluded) in [
                 ("EXCLUDE_CHAT_IDS", "", ("EXCLUDE_FOLDER_IDS","7"), false),
                 ("EXCLUDE_CHAT_IDS", "", ("TG_ACCOUNT_2_INCLUDE_FOLDER_IDS","7"), false),
-                ("EXCLUDE_CHAT_IDS",other,("PRIORITY_CHAT_IDS",id.to_string().as_str()),false),
                 ("EXCLUDE_CHAT_IDS",other,("CHAT_TYPES","private,groups,channels"),true),
+                ("EXCLUDE_CHAT_IDS",other,("PRIORITY_CHAT_IDS",id.to_string().as_str()),false),
+                ("EXCLUDE_CHAT_IDS",other,("SKIP_MEDIA_CHAT_IDS",id.to_string().as_str()),false),
+                (typed,other,("INCLUDE_CHAT_IDS",id.to_string().as_str()),false),
+                (if id==7 {"GROUPS_EXCLUDE_CHAT_IDS"} else {"PRIVATE_EXCLUDE_CHAT_IDS"}, id.to_string().as_str(),("CHAT_TYPES","private,groups,channels"),false),
                 (typed,other,("CHAT_TYPES","private,groups,channels"),true),
             ] {
                 let cfg = config(root,key,id,value,extra);
