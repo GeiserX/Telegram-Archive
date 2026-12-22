@@ -347,10 +347,7 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let db_path = root.join("telegram_backup.db");
-    let db_url = format!(
-        "sqlite:///{}?mode=rwc",
-        db_path.display().to_string().trim_start_matches('/')
-    );
+    let db_url = ta_db::sqlite_url(&db_path).unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -361,17 +358,26 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
             db.close().await;
         });
 
+    let keep_win = |cmd: &mut Command| {
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    };
+
     // 1. `viewer config check` reports the warning once.
-    let check = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+    let mut check_cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    check_cmd
         .current_dir(root)
         .env_clear()
         .env("TZ", "UTC")
         .env("BACKUP_PATH", root)
         .env("DATABASE_URL", &db_url)
         .env("DB_PATH", &db_path)
-        .args(["viewer", "config", "check"])
-        .output()
-        .unwrap();
+        .args(["viewer", "config", "check"]);
+    keep_win(&mut check_cmd);
+    let check = check_cmd.output().unwrap();
     let check_out = format!(
         "{}{}",
         String::from_utf8_lossy(&check.stdout),
@@ -390,9 +396,9 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
-        .current_dir(&repo_root)
+    let mut viewer_cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    viewer_cmd
+        .current_dir(root)
         .env_clear()
         .env("TZ", "UTC")
         .env("BACKUP_PATH", root)
@@ -401,9 +407,9 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
         .env("VIEWER_PORT", port.to_string())
         .arg("viewer")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    keep_win(&mut viewer_cmd);
+    let mut child = viewer_cmd.spawn().unwrap();
 
     let mut stderr_buf = String::new();
     let stderr = child.stderr.take().unwrap();

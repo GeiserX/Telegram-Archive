@@ -210,7 +210,7 @@ Three rules apply to every request, in this order:
 2. The user's account grant limits it further.
 3. The chat grant of the user or token limits it last.
 
-If you write a bare positive chat id in `DISPLAY_CHAT_IDS` without any other form of the same number (neither its negative id nor its `-100` prefixed id) in the list, and only the `-100` prefixed form exists in the archive, the viewer corrects it at start. The viewer drops live updates for chats outside the list.
+If you write a bare positive chat id in `DISPLAY_CHAT_IDS` without any other form of the same number (neither its negative id nor its `-100` prefixed id) in the list, and the bare id is absent from the archive while exactly one other form (either its negative group id or its `-100` channel id) is archived, the viewer corrects it at start; if both other forms are archived, it keeps the id as written. The viewer drops live updates for chats outside the list.
 
 A grant that is not set means no restriction. A grant set to an empty list denies everything. See [No chats ticked means all chats](#viewer-accounts) for how the **Admin settings** form saves an empty **Allowed chats** list. A chat you may not see answers the same 404 `Chat not found` as a chat that does not exist, so a restricted user cannot probe for chats.
 

@@ -64,7 +64,8 @@ pub(super) async fn proxy(db: &Database, username: &str, all: bool) -> Result<Id
         // Concurrent provisioning must use the winning row's grants.
         row = viewer(db, username).await?;
     }
-    let (_, _, active, accounts, refs, legacy, no_download) = row.ok_or(Failure::DB)?;
+    let (_, _, active, accounts, refs, legacy, no_download) =
+        row.ok_or_else(|| Failure::db_cause("RowNotFound"))?;
     if active != 1 {
         return Err(Failure::fixed(403, "Account disabled"));
     }

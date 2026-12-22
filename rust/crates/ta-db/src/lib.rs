@@ -322,10 +322,10 @@ pub fn describe_sqlx_error(err: &sqlx::Error) -> String {
 /// connection failure that should answer HTTP 503 ("Database temporarily
 /// unavailable"). Covers transport/pool failures, PostgreSQL connection and
 /// shutdown SQLSTATEs (`08*`, `53300`, `57P01`, `57P02`, `57P03`), and SQLite
-/// busy/locked/cantopen codes (`5`, `6`, `14`, including extended codes).
+/// busy/locked/ioerr/cantopen codes (`5`, `6`, `10`, `14`, including extended codes).
 pub fn is_unavailable_sqlx_error(err: &sqlx::Error) -> bool {
     if let Some(code) = sqlite_code(err) {
-        return matches!(code & 0xff, 5 | 6 | 14);
+        return matches!(code & 0xff, 5 | 6 | 10 | 14);
     }
     match err {
         sqlx::Error::Io(_)

@@ -267,37 +267,45 @@ mod avatar_tests {
 
 /// Normalize `DISPLAY_CHAT_IDS` against the archive's `chats` table.
 ///
-/// A bare positive id `raw` is rewritten to its `-100`-prefixed channel form
-/// only when no other form of the same number (neither `-raw` nor
-/// `-1_000_000_000_000 - raw`) is already in `ids`, `raw` is absent from
-/// `chats`, and the `-100`-prefixed form is present in `chats`.
+/// A bare positive id `raw` is rewritten only when no other form of the same
+/// number (neither `-raw` nor `-1_000_000_000_000 - raw`) is already in `ids`,
+/// `raw` itself is absent from `chats`, and exactly one other form (`-raw` or
+/// `-1_000_000_000_000 - raw`) is archived in `chats`. When both other forms
+/// are archived (or neither is), `raw` is kept as written.
 pub async fn normalize_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<Vec<i64>> {
     let mut normalized = ids.to_vec();
     for id in &mut normalized {
         let raw = *id;
         if raw > 0
+            && let Some(neg) = raw.checked_neg()
             && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
+            && !ids.contains(&neg)
             && !ids.contains(&marked)
-            && raw.checked_neg().is_none_or(|neg| !ids.contains(&neg))
         {
-            let replace: bool = match db {
-                Database::Sqlite(pool) => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)",
-                )
-                .bind(raw)
-                .bind(marked)
-                .fetch_one(pool)
-                .await?,
-                Database::Postgres(pool) => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT 1 FROM chats WHERE id=$1) AND EXISTS(SELECT 1 FROM chats WHERE id=$2)",
-                )
-                .bind(raw)
-                .bind(marked)
-                .fetch_one(pool)
-                .await?,
+            let rows: Vec<(i64,)> = match db {
+                Database::Sqlite(pool) => {
+                    sqlx::query_as("SELECT id FROM chats WHERE id IN ($1, $2, $3)")
+                        .bind(raw)
+                        .bind(neg)
+                        .bind(marked)
+                        .fetch_all(pool)
+                        .await?
+                }
+                Database::Postgres(pool) => {
+                    sqlx::query_as("SELECT id FROM chats WHERE id IN ($1, $2, $3)")
+                        .bind(raw)
+                        .bind(neg)
+                        .bind(marked)
+                        .fetch_all(pool)
+                        .await?
+                }
             };
-            if replace {
-                *id = marked;
+            if !rows.contains(&(raw,)) {
+                match (rows.contains(&(neg,)), rows.contains(&(marked,))) {
+                    (true, false) => *id = neg,
+                    (false, true) => *id = marked,
+                    _ => {}
+                }
             }
         }
     }

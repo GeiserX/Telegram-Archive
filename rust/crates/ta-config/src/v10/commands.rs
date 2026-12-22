@@ -301,10 +301,20 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
         Shown::Hidden
     } else if is_phone(name) {
         Shown::Phone(mask_phone(value))
-    } else if setting.url
-        && let Some(stripped) = strip_url_userinfo(value)
-    {
-        Shown::RedactedUrl(stripped)
+    } else if setting.url {
+        if value.contains('@') && !value.contains("://") {
+            Shown::Hidden
+        } else if let Some(stripped) = strip_url_userinfo(value) {
+            if stripped.contains('@') {
+                Shown::Hidden
+            } else {
+                Shown::RedactedUrl(stripped)
+            }
+        } else if value.contains('@') {
+            Shown::Hidden
+        } else {
+            Shown::Plain(value.to_owned())
+        }
     } else {
         Shown::Plain(value.to_owned())
     }

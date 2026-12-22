@@ -210,7 +210,7 @@ This prints cached figures. They are all zero until the first backup has complet
 
 ## Secrets in diagnostics
 
-`config show` can print `EVENT_WEBHOOK_BODY_TEMPLATE`, `MEDIA_OPEN_CMD`, `MEDIA_OPEN_PATH_CMD` and `TRANSCRIPTION_URL` in full. Remove embedded credentials from templates, commands and URLs before sharing configuration output or diagnostics.
+`config show` can print `EVENT_WEBHOOK_BODY_TEMPLATE`, `MEDIA_OPEN_CMD` and `MEDIA_OPEN_PATH_CMD` in full. Remove embedded credentials from templates and commands before sharing configuration output or diagnostics.
 
 ## Reporting a bug
 

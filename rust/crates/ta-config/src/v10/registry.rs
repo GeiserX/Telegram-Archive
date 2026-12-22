@@ -83,12 +83,13 @@ impl Setting {
         self
     }
 
-    /// A list of identifiers that stays in the environment only.
+    /// A URL whose userinfo (`user:password@`) is stripped when shown.
     const fn url(mut self) -> Self {
         self.url = true;
         self
     }
 
+    /// A list of identifiers that stays in the environment only.
     const fn listed(mut self) -> Self {
         self.list = true;
         self
