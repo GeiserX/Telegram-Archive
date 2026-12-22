@@ -6,6 +6,18 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.16.0] - 2026-12-22
+
+An automation can start when a message arrives: the event webhook can now fire for new messages. No database migration is needed.
+
+### Added
+- **The event webhook can fire for new messages.** Add `message_new` to `EVENT_WEBHOOK_EVENTS`, and it fires when the listener archives a new message. It is off by default: a webhook that names no events still fires only for edits and deletions. Delivery is best effort (3 attempts, no redelivery), and messages that only the scheduled backup stored do not fire it. See [Act on new messages in one chat](configuration/event-webhook.md#act-on-new-messages-in-one-chat). (#1040)
+- **Webhook bodies can tell your own messages apart.** The new `{is_outgoing}` placeholder is `1` for a message the archive's own account sent and `0` otherwise, for all three events. (#1040)
+
+### Changed
+- **The default webhook body has one new field.** It carries `is_outgoing` as a number. (#1040)
+- Update FastAPI, qrcode, ruff and Uvicorn. (#1019)
+
 ## [9.15.1] - 2026-12-19
 
 A message from an anonymous group admin shows the group as its sender, not "Deleted Account". Shared links and jumps in the viewer no longer act on a view the reader has left. No database migration is needed.
