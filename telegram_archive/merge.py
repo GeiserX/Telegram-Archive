@@ -979,9 +979,8 @@ def resync_surrogate_sequences(target: Connection) -> None:
 def insert_accounts(target: Connection, source_accounts: list[sa.Row], account_map: dict[int, int]) -> None:
     """Add the merged accounts under their new ids."""
     for row in source_accounts:
-        target.execute(
-            sa.insert(Account).values(id=account_map[row.id], label=row.label, telegram_user_id=row.telegram_user_id)
-        )
+        account = {"id": account_map[row.id], "label": row.label, "telegram_user_id": row.telegram_user_id}
+        target.execute(sa.insert(Account), storable_rows(target, Account.__table__, [account]))
     if target.dialect.name == "postgresql":
         # An explicit id does not advance the sequence; the next account the
         # target logs in would otherwise be handed one of these ids, or one
@@ -1091,7 +1090,7 @@ def copy_rows(
         copied[step], dropped = copy_transcripts(source, target, account_map)
         step = Metadata.__tablename__
         if metadata_rows:
-            target.execute(sa.insert(Metadata), metadata_rows)
+            target.execute(sa.insert(Metadata), storable_rows(target, Metadata.__table__, metadata_rows))
         copied[step] = len(metadata_rows)
     except sa.exc.IntegrityError as error:
         # The type name only: the driver's message quotes the clashing key.

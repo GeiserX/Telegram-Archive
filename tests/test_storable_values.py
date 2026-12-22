@@ -6,6 +6,7 @@ Everything runs the real backup, listener and importer against real engines; onl
 the Telegram client is a stand-in. Every name, number and byte below is fake.
 """
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -317,6 +318,14 @@ async def import_export(adapter: DatabaseAdapter, tmp_path: Path, folder: str) -
     return await TelegramImporter(adapter, str(tmp_path / "media"), account_id=1).run(folder, merge=True)
 
 
+async def assert_readable_as_json(adapter: DatabaseAdapter) -> None:
+    """PostgreSQL reads every stored JSON text as jsonb, which refuses an escaped U+0000."""
+    if not adapter._is_sqlite:
+        for name in sorted(JSON_COLUMNS):
+            table, json_column = name.split(".")
+            await column(adapter, f"SELECT {json_column}::jsonb FROM {table}")
+
+
 def assert_no_value_in(caplog, *values: str) -> None:
     for value in ("\x00", "\\x00", "\\u0000", "x" * 41, "b" * 41, "e" * 41, "1" * 41, *values):
         assert value not in caplog.text
@@ -345,6 +354,7 @@ async def test_backup_stores_the_whole_chat(archive, settings, caplog, case):
     if case == "duration":
         kept = 10**12 if archive._is_sqlite else None
         assert await column(archive, "SELECT duration FROM media WHERE message_id = 3") == [kept]
+    await assert_readable_as_json(archive)
     assert_no_value_in(caplog)
 
     # The same messages read again (a lost position): nothing is new, nothing was edited.
@@ -366,6 +376,7 @@ async def test_listener_stores_every_message(archive, settings, caplog, case):
     files = await column(archive, "SELECT message_id FROM media ORDER BY message_id")
     assert files == ([3, 4] if case in DOCUMENTS or case == "caption_zero" else [4])
     assert worker._notifier.notify.await_count == 4
+    await assert_readable_as_json(archive)
     assert_no_value_in(caplog)
 
     # The backup reads what the listener stored: no false edit.
@@ -389,6 +400,7 @@ async def test_gap_fill_brings_every_message_back(archive, settings, caplog, cas
     assert await stored_ids(archive) == [1, 2, 3, 4, 5, 6]
     assert await stored_ids(archive, OTHER) == [1, 2, 3, 4, 5, 6]
     assert 4 in await column(archive, "SELECT message_id FROM media")
+    await assert_readable_as_json(archive)
     assert_no_value_in(caplog)
 
 
@@ -401,6 +413,7 @@ async def test_import_stores_every_message(archive, tmp_path, caplog, case):
     assert await stored_ids(archive) == await stored_ids(archive, OTHER) == [1, 2, 3, 4, 5]
     files = await column(archive, "SELECT message_id FROM media ORDER BY message_id")
     assert files == ([3, 4] if case in (*DOCUMENTS, "caption_zero", "width") else [4])
+    await assert_readable_as_json(archive)
     assert_no_value_in(caplog)
 
     before = await dump(archive)
@@ -589,6 +602,55 @@ async def test_edits_compare_the_cleaned_text(archive, settings):
     assert len(await column(archive, "SELECT id FROM message_versions")) == 1
 
 
+def _link(url: str) -> list[dict]:
+    return [{"type": "text_link", "offset": 0, "length": 1, "url": url}]
+
+
+async def test_an_edit_of_an_old_row_keeps_a_readable_version(archive):
+    """A row from before the cleaning can hold the escape; its version must not copy it."""
+    await archive.upsert_chat({"id": ROOM, "type": "supergroup", "title": "Room"}, account_id=1)
+    row = {"id": 3, "chat_id": ROOM, "date": datetime(2026, 1, 1), "text": "old", "raw_data": {}}
+    await archive.insert_message(row, account_id=1)
+    old = {"entities": _link(ZERO), "rich_message": {"blocks": [{"text": ZERO}]}, "poll": {"question": ZERO}}
+    async with archive.db_manager.engine.begin() as conn:
+        await conn.execute(sa.text("UPDATE messages SET raw_data = :raw"), {"raw": json.dumps(old)})
+    same = {"entities": old["entities"], "rich_message": old["rich_message"], "update_entities": True}
+
+    await archive.update_message_text(ROOM, 3, "old", datetime(2026, 1, 2), account_id=1, **same)
+    assert await column(archive, "SELECT id FROM message_versions") == []
+    for _ in range(2):
+        await archive.update_message_text(ROOM, 3, "new", datetime(2026, 1, 3), account_id=1, **same)
+    kept = ZERO if archive._is_sqlite else "a\ufffdb"
+    entities = await column(archive, "SELECT entities FROM message_versions")
+    rich = await column(archive, "SELECT rich_message FROM message_versions")
+    assert [json.loads(value) for value in entities] == [_link(kept)]
+    assert [json.loads(value) for value in rich] == [{"blocks": [{"text": kept}]}]
+
+
+async def test_versions_stored_before_the_cleaning_are_found_again(archive):
+    """Two formattings of one text in one second, both stored with the escape: no third and fourth row."""
+    await archive.upsert_chat({"id": ROOM, "type": "supergroup", "title": "Room"}, account_id=1)
+    row = {"id": 3, "chat_id": ROOM, "date": datetime(2026, 1, 1), "text": "old", "raw_data": {}}
+    await archive.insert_message(row, account_id=1)
+
+    async def record() -> list[bool]:
+        async with archive.db_manager.async_session_factory() as session:
+            added = [
+                await archive._record_message_version(session, 1, ROOM, 3, "old", row["date"], _link(url), "sync")
+                for url in (ZERO, "c\x00d")
+            ]
+            await session.commit()
+            return added
+
+    assert await record() == [True, True]
+    first, second = await column(archive, "SELECT id FROM message_versions ORDER BY id")
+    async with archive.db_manager.engine.begin() as conn:
+        for number, url in ((first, ZERO), (second, "c\x00d")):
+            values = {"entities": json.dumps(_link(url)), "id": number}
+            await conn.execute(sa.text("UPDATE message_versions SET entities = :entities WHERE id = :id"), values)
+    assert await record() == [False, False]
+
+
 async def test_reactions_that_become_one_are_added(archive, settings):
     await back_up(archive, settings, Client())
     observed = [{"emoji": "e" * 50 + "a", "count": 1}, {"emoji": "e" * 50 + "b", "count": 2}]
@@ -605,6 +667,8 @@ async def test_reactions_that_become_one_are_added(archive, settings):
 # ---------------------------------------------------------------------------
 
 HUGE = " ".join(f"{number:07x}" for number in range(200_000))
+# Longer than the shortened length, but few different words: the search column takes it.
+REPEATED = "the same words again " * 10_000
 
 
 async def test_a_text_too_big_for_the_search_column_is_shortened_once(archive, tmp_path, caplog):
@@ -622,6 +686,25 @@ async def test_a_text_too_big_for_the_search_column_is_shortened_once(archive, t
     assert after["message_versions"] == before["message_versions"] == []
     assert await column(archive, f"SELECT text FROM messages WHERE id = 3 AND chat_id = {ROOM}") == [kept]
     assert caplog.text.count("too much text") == (0 if archive._is_sqlite else 1)
+
+
+async def test_an_edit_to_a_text_too_big_for_the_search_column(archive, settings, caplog):
+    await back_up(archive, settings, Client())
+    for _ in range(2):
+        await archive.update_message_text(ROOM, 3, HUGE, datetime(2026, 1, 2), account_id=1)
+    kept = HUGE if archive._is_sqlite else HUGE[:SEARCHABLE_TEXT_LENGTH]
+    assert await column(archive, f"SELECT text FROM messages WHERE id = 3 AND chat_id = {ROOM}") == [kept]
+    assert await column(archive, "SELECT text FROM message_versions") == ["m3"]
+    assert HUGE[:40] not in caplog.text
+
+
+async def test_a_long_text_the_search_column_takes_stays_complete(archive, tmp_path, caplog):
+    folder = write_export(tmp_path / "export", "", extra={"text": REPEATED})
+    await import_export(archive, tmp_path, folder)
+    await archive.update_message_text(ROOM, 5, REPEATED, datetime(2026, 1, 2), account_id=1)
+    texts = await column(archive, f"SELECT text FROM messages WHERE id IN (3, 5) AND chat_id = {ROOM}")
+    assert texts == [REPEATED, REPEATED]
+    assert "too much text" not in caplog.text
 
 
 def _letters(start: int, count: int):
@@ -674,7 +757,7 @@ async def _bad_source(url: str) -> None:
         await db.ensure_account(telegram_user_id=5, env_index=1, label="Source")
         await db.upsert_chat({"id": ROOM, "type": "supergroup", "title": LONG, "username": ZERO}, account_id=1)
         await db.upsert_user({"id": 21, "first_name": ZERO, "last_name": LONG, "phone": "1" * 60})
-        for number, text in enumerate((ZERO, HUGE, "good"), start=1):
+        for number, text in enumerate((ZERO, HUGE, REPEATED), start=1):
             raw = {"poll": {"question": ZERO}, "kept": "\\u0000"}
             row = {"id": number, "chat_id": ROOM, "date": datetime(2026, 1, 1), "text": text, "raw_data": raw}
             await db.insert_message({**row, "sender_id": 21}, account_id=1)
@@ -697,7 +780,7 @@ async def _assert_copied(url: str, account_id: int) -> None:
             title = (await conn.execute(sa.text(f"SELECT title FROM chats WHERE account_id = {account_id}"))).scalar()
     finally:
         await manager.close()
-    assert texts == ["next\ufffd", HUGE[:SEARCHABLE_TEXT_LENGTH], "good"]
+    assert texts == ["next\ufffd", HUGE[:SEARCHABLE_TEXT_LENGTH], REPEATED]
     assert (json.loads(raw) if isinstance(raw, str) else raw) == {"poll": {"question": "a\ufffdb"}, "kept": "\\u0000"}
     assert title == "x" * 255
 
@@ -720,25 +803,49 @@ async def test_moving_to_postgresql_copies_every_row(tmp_path, require_postgres,
     await manager.close()
 
 
-def test_merging_into_postgresql_copies_every_row(tmp_path, require_postgres, make_postgres_database):
-    import asyncio
-
-    source = tmp_path / "source.db"
-    upgrade_to_head(sqlite_url(source))
-    asyncio.run(_bad_source(sqlite_url(source)))
+def _merge_target(make_postgres_database) -> tuple[str, str]:
+    """A PostgreSQL archive whose account has logged in once."""
     url, sync_url = make_postgres_database("telegram_archive_pytest_storable")
     upgrade_to_head(url)
 
-    async def target() -> None:
+    async def log_in() -> None:
         manager, db = await open_adapter(url)
         await db.ensure_account(telegram_user_id=6, env_index=1, label="Target")
         await manager.close()
 
-    asyncio.run(target())
+    asyncio.run(log_in())
+    return url, sync_url
+
+
+def test_merging_into_postgresql_copies_every_row(tmp_path, require_postgres, make_postgres_database):
+    source = tmp_path / "source.db"
+    upgrade_to_head(sqlite_url(source))
+    asyncio.run(_bad_source(sqlite_url(source)))
+    url, sync_url = _merge_target(make_postgres_database)
     report = merge.merge_archives(source=str(source), target_url=sync_url, target_media=str(tmp_path / "media"))
     names = ("chats", "messages", "message_versions", "media", "reactions")
     assert [report.rows[name] for name in names] == [1, 3, 1, 1, 1]
     asyncio.run(_assert_copied(url, 2))
+
+
+@pytest.mark.parametrize("place", ["account", "metadata"])
+def test_merging_fits_the_account_name_and_its_metadata(tmp_path, require_postgres, make_postgres_database, place):
+    source = tmp_path / "source.db"
+    upgrade_to_head(sqlite_url(source))
+    with sqlite3.connect(source) as conn:
+        label = ZERO + LONG if place == "account" else "Source"
+        conn.execute("INSERT OR REPLACE INTO accounts (id, label, telegram_user_id) VALUES (1, ?, 5)", (label,))
+        value = ZERO if place == "metadata" else "1"
+        conn.execute("INSERT INTO metadata (key, value) VALUES ('import_progress', ?)", (value,))
+    _, sync_url = _merge_target(make_postgres_database)
+    merge.merge_archives(source=str(source), target_url=sync_url, target_media=str(tmp_path / "media"))
+    engine = sa.create_engine(sync_url)
+    with engine.connect() as conn:
+        labels = conn.execute(sa.text("SELECT label FROM accounts WHERE telegram_user_id = 5")).scalars().all()
+        values = conn.execute(sa.text("SELECT value FROM metadata WHERE key LIKE 'import_progress%'"))
+        assert values.scalars().all() == [value.replace("\x00", "\ufffd")]
+    engine.dispose()
+    assert labels == [label.replace("\x00", "\ufffd")[:255]]
 
 
 # ---------------------------------------------------------------------------

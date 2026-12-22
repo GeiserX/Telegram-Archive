@@ -1405,6 +1405,8 @@ class DatabaseAdapter:
             "source": source,
             "rich_message": json.dumps(rich_message) if rich_message else None,
         }
+        # After the hash: it identifies versions stored before the cleaning too.
+        values = self._clean(MessageVersion, values)
         try:
             async with session.begin_nested():
                 result = await session.execute(self._insert_message_version_stmt(values))
@@ -1418,8 +1420,7 @@ class DatabaseAdapter:
             return False
         return bool(result.rowcount)
 
-    @staticmethod
-    async def _formatting_collision_hash(session, values: dict[str, Any], entities: list | None) -> str | None:
+    async def _formatting_collision_hash(self, session, values: dict[str, Any], entities: list | None) -> str | None:
         """The hash to keep a version under when its frozen hash holds other formatting, else None.
 
         None when the stored row is this very version (same entities), and
@@ -1438,7 +1439,7 @@ class DatabaseAdapter:
         ).first()
         if stored is None or stored.source is None:
             return None
-        if (_json_or_none(stored.entities) or None) == (entities or None):
+        if self._clean_json(_json_or_none(stored.entities) or None) == self._clean_json(entities or None):
             return None
         return _formatted_message_version_hash(
             values["chat_id"], values["message_id"], values["text"], values["date"], entities

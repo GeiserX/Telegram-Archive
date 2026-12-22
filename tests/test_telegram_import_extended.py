@@ -12,6 +12,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -26,6 +27,9 @@ from telegram_archive.telegram_import import (
     parse_date,
     parse_edited_date,
 )
+
+# The real method returns the messages it could not store: normally none.
+DatabaseMock = partial(AsyncMock, **{"insert_messages_batch.return_value": {}})
 
 
 class TestFlattenTextNonStandardType(unittest.TestCase):
@@ -540,7 +544,7 @@ class TestTelegramImporterClose(unittest.TestCase):
     def test_close_calls_close_database(self, mock_close_db):
         """TelegramImporter.close delegates to close_database."""
         mock_close_db.return_value = None
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -577,7 +581,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
     def test_empty_chats_raises_value_error(self):
         """run raises ValueError when export has no chats (line 558)."""
         self._write_export({"chats": {"list": []}})
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -606,7 +610,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
                 }
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -644,7 +648,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
                 }
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -670,7 +674,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -695,7 +699,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -726,7 +730,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -764,7 +768,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -791,7 +795,7 @@ class TestImporterRunEdgeCases(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)

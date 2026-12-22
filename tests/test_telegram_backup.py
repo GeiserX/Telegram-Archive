@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import unittest.mock
 from datetime import datetime
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 from telethon.errors import FloodWaitError
@@ -28,6 +29,9 @@ from telethon.tl.types import (
 
 from telegram_archive.message_utils import _text_with_entities_to_string, extract_topic_id, service_action_type
 from telegram_archive.telegram_backup import TelegramBackup
+
+# The real method returns the messages it could not store: normally none.
+DatabaseMock = partial(AsyncMock, **{"insert_messages_batch.return_value": {}})
 
 
 async def test_buffered_history_preserves_newer_listener_reactions(real_adapter, monkeypatch):
@@ -149,7 +153,7 @@ class TestCleanupExistingMedia(unittest.TestCase):
         self.config.skip_media_chat_ids = {-1001234567890}
         self.config.skip_media_delete_existing = True
 
-        self.db = AsyncMock()
+        self.db = DatabaseMock()
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
         self.backup.config = self.config
@@ -400,7 +404,7 @@ class TestBackupCheckpointing(unittest.TestCase):
         self.config.should_skip_topic = MagicMock(return_value=False)
         self.config.media_path = os.path.join(self.temp_dir, "media")
 
-        self.db = AsyncMock()
+        self.db = DatabaseMock()
         self.db.get_last_message_id.return_value = 0
 
         self.backup = TelegramBackup.__new__(TelegramBackup)
@@ -588,7 +592,8 @@ class TestBackupCheckpointing(unittest.TestCase):
         """
         backup = TelegramBackup.__new__(TelegramBackup)
         backup.account_id = 1
-        backup.db = AsyncMock()
+        backup.config = MagicMock()
+        backup.db = DatabaseMock()
         backup.db.get_message_ids_with_reaction_rows.return_value = {1}
 
         batch = [
@@ -627,7 +632,7 @@ class TestTopicFilteringInBackupDialog(unittest.TestCase):
         self.config.reaction_resweep_days = 0
         self.config.media_path = os.path.join(self.temp_dir, "media")
 
-        self.db = AsyncMock()
+        self.db = DatabaseMock()
         self.db.get_last_message_id.return_value = 0
 
         self.backup = TelegramBackup.__new__(TelegramBackup)
@@ -771,7 +776,7 @@ class TestWhitelistModeBackup(unittest.TestCase):
         self.backup.account_id = 1
         self.backup.config = self.config
         self.backup.client = AsyncMock()
-        self.backup.db = AsyncMock()
+        self.backup.db = DatabaseMock()
         self.backup._owns_client = False
         self.backup._cleaned_media_chats = set()
 
@@ -1678,7 +1683,7 @@ class TestProcessMessage(unittest.TestCase):
     def setUp(self):
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
-        self.backup.db = AsyncMock()
+        self.backup.db = DatabaseMock()
         self.backup.db.get_account_ids = AsyncMock(return_value=[1])
         self.backup.config = MagicMock()
         self.backup.config.should_download_media_for_chat = MagicMock(return_value=False)
@@ -2129,7 +2134,8 @@ class TestCommitBatchReactions(unittest.TestCase):
     def setUp(self):
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
-        self.backup.db = AsyncMock()
+        self.backup.config = MagicMock()
+        self.backup.db = DatabaseMock()
 
     def _run(self, coro):
         loop = asyncio.new_event_loop()
@@ -2191,7 +2197,7 @@ class TestBackupForumTopics(unittest.TestCase):
     def setUp(self):
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
-        self.backup.db = AsyncMock()
+        self.backup.db = DatabaseMock()
         self.backup.client = AsyncMock()
         self.backup.config = MagicMock()
         self.backup.config.should_skip_topic = MagicMock(return_value=False)
@@ -2539,7 +2545,7 @@ class TestBackupDialogCursorAdvancesOnSkippedMessages(unittest.TestCase):
         self.config.reaction_resweep_days = 0
         self.config.media_path = os.path.join(self.temp_dir, "media")
 
-        self.db = AsyncMock()
+        self.db = DatabaseMock()
         self.db.get_last_message_id.return_value = 0
 
         self.backup = TelegramBackup.__new__(TelegramBackup)
@@ -2624,7 +2630,7 @@ class TestForwardSourceNameResolution(unittest.TestCase):
     def setUp(self):
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
-        self.backup.db = AsyncMock()
+        self.backup.db = DatabaseMock()
         self.backup.db.get_account_ids = AsyncMock(return_value=[1])
         self.backup.db.get_user_by_id = AsyncMock(return_value=None)
         self.backup.db.get_chat_by_id = AsyncMock(return_value=None)
