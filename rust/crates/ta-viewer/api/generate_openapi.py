@@ -178,6 +178,14 @@ REQUEST_BODIES: dict[tuple[str, str], dict] = {
 
 
 def apply_request_bodies(spec: dict) -> None:
+    info = spec.get("info")
+    if isinstance(info, dict):
+        import tomllib
+        from pathlib import Path
+
+        manifest = Path(__file__).resolve().parents[4] / "pyproject.toml"
+        version = tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]["version"]
+        info["version"] = version
     paths = spec.get("paths", {})
     for (route, method), body in REQUEST_BODIES.items():
         op = paths.get(route, {}).get(method)
