@@ -1464,6 +1464,8 @@ fn missing_session_points_to_login() {
             err.contains("Session not authorized")
                 && err.contains("archive-tg auth")
                 && err.contains("/getting-started/telegram-login/")
+                && err.contains("docker compose run --rm telegram-backup auth")
+                && !err.contains("unused session name")
                 && !err.contains("ConnectFailed"),
             "{err}"
         );

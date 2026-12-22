@@ -299,7 +299,7 @@ macro_rules! sqlite_event_at {
 // One index per change stream: its fixed-width time, then its tie-break keys,
 // limited to the rows the stream reads. Transcripts lead with their status,
 // or the planner prefers the plain status index and sorts.
-const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
+pub(super) const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
     (
         "message_versions",
         "captured_at",
@@ -1045,6 +1045,40 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 1);
         });
+    }
+
+    #[tokio::test]
+    async fn sqlite_change_indexes_must_belong_to_the_registered_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = crate::sqlite_url(&dir.path().join("archive.db")).unwrap();
+        let db = crate::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("CREATE TABLE unrelated (id INTEGER)")
+            .execute(pool)
+            .await
+            .unwrap();
+        for name in OPTIONAL_INDEXES {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX IF EXISTS {name}; CREATE INDEX {name} ON unrelated(id)"
+            )))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let status = crate::read_migration_status(&url).await.unwrap();
+        let schema = db.capabilities().await.unwrap();
+        let ready: Vec<_> = OPTIONAL_INDEXES
+            .into_iter()
+            .filter(|name| schema.has_index(name))
+            .collect();
+        assert_eq!(
+            (status.pending_indexes, ready),
+            (OPTIONAL_INDEXES.to_vec(), vec![]),
+            "unrelated SQLite indexes must stay pending in status and capabilities"
+        );
     }
 
     #[tokio::test]

@@ -51,11 +51,12 @@ fn options(cfg: &Config, index: usize) -> JobResult<Options> {
 /// no longer share a session.
 pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using this account's session. Two processes on one Telegram session can lose the login, so this one stops. Stop the other process first. A standalone listener cannot run beside a backup or the schedule command: for backups and live updates together, run the schedule command alone.";
 
-/// What a rejected session tells the user, the same for every command and
-/// for the scheduler: 9.14.2's sign-in sentence and login page, by account.
+const AUTH_COMMAND: &str = "Run archive-tg auth or docker compose run --rm telegram-backup auth.";
+
+/// Auth refuses to replace an existing store, even after the login expires.
 pub(crate) fn signed_out(index: usize) -> String {
     format!(
-        "Account {index}: {} Run archive-tg auth or docker compose run --rm telegram-backup auth.",
+        "Account {index}: {} Configure only this account with an unused session name. {AUTH_COMMAND}",
         ta_backup::SIGN_IN
     )
 }
@@ -136,9 +137,11 @@ async fn try_resume(
                 Unresumed::Held
             }
             // As 9.14.2's connect() says before it gives up on the account.
-            ta_telegram::Error::MissingStore
-            | ta_telegram::Error::Unauthorized
-            | ta_telegram::Error::CodeExpired => {
+            ta_telegram::Error::MissingStore => {
+                ta_say::err!("Account {index}: {} {AUTH_COMMAND}", ta_backup::SIGN_IN);
+                Unresumed::Failed
+            }
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 ta_say::err!("{}", signed_out(index));
                 Unresumed::Failed
             }

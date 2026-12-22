@@ -756,20 +756,11 @@ pub async fn read_migration_status(url: &str) -> Result<MigrationStatus> {
         .map_err(|_| Error::Open)?
 }
 
-async fn pending_indexes(
-    revision: Option<&str>,
+fn pending_indexes(
     names: impl IntoIterator<Item = &'static str>,
-    mut ready: impl AsyncFnMut(&'static str) -> Result<bool>,
-) -> Result<Vec<&'static str>> {
-    let mut pending = Vec::new();
-    if revision == Some(crate::HEAD) {
-        for name in names {
-            if !ready(name).await? {
-                pending.push(name);
-            }
-        }
-    }
-    Ok(pending)
+    ready: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    names.into_iter().filter(|name| !ready(name)).collect()
 }
 
 async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus> {
@@ -802,14 +793,14 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
                 .map_err(|e| failed(e.to_string()))?;
             let mut tx = conn.begin().await?;
             let revision = Session::Sqlite(&mut tx).stamp().await?;
-            let pending_indexes = pending_indexes(revision.as_deref(), crate::OPTIONAL_INDEXES, async |name| {
-                Ok(sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=$1)",
-                )
-                .bind(name)
-                .fetch_one(&mut *tx)
-                .await?)
-            }).await?;
+            let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
+                let indexes = crate::schema::sqlite_indexes(&mut tx).await?;
+                pending_indexes(crate::OPTIONAL_INDEXES, |name| {
+                    indexes.iter().any(|i| i == name)
+                })
+            } else {
+                Vec::new()
+            };
             tx.commit().await?;
             Ok(MigrationStatus {
                 revision,
@@ -834,12 +825,9 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
             // Avoid probing legacy tables for an unstamped or older archive.
             let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
                 let schema = session.inspect().await?;
-                pending_indexes(
-                    revision.as_deref(),
-                    crate::POSTGRES_CHANGE_INDEXES,
-                    async |name| Ok(schema.has_index(name)),
-                )
-                .await?
+                pending_indexes(crate::POSTGRES_CHANGE_INDEXES, |name| {
+                    schema.has_index(name)
+                })
             } else {
                 Vec::new()
             };
