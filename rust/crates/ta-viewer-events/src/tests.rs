@@ -2405,6 +2405,20 @@ async fn too_many_waiting_pushes_do_not_wait() {
     assert_eq!(pushes.after(0).await, [(extra, None)]);
 }
 
+// One account that fills the bound takes no other account's wait.
+#[tokio::test]
+async fn waiting_pushes_are_counted_per_account() {
+    let mut pushes = Pushes::new().await;
+    for id in 1..=i64::try_from(push::QUEUE).unwrap() {
+        pushes.event(&unnamed(id));
+    }
+    pushes.chat.account_id = 2;
+    pushes.event(&unnamed(5));
+    assert_eq!(pushes.after(0).await, []);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+}
+
 // As any notice that is still queued at a clean stop.
 #[tokio::test]
 async fn a_push_that_waits_at_a_clean_stop_is_dropped() {
