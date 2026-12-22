@@ -121,7 +121,9 @@ async fn sanitized_failures_and_warning_recovery() {
     let mut listener = RealtimeNotifier::postgres(pool).listen(|_| async {});
     drop(free.accept().await.unwrap());
     let ended = |logs: &[(Level, String)]| logs.iter().any(|(level, _)| *level == Level::Error);
-    while !ended(&LOG.0.lock().unwrap()) {
+    // Without the line the test fails, and does not wait forever.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ended(&LOG.0.lock().unwrap()) && std::time::Instant::now() < limit {
         tokio::task::yield_now().await;
     }
     listener.stop().await;

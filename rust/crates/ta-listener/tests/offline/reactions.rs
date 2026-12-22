@@ -532,7 +532,9 @@ async fn a_snapshot_that_keeps_failing_is_one_line() {
         time::pause();
         time::advance(Duration::from_secs(11)).await;
         time::resume();
-        while lines.is_empty() {
+        // Without the line the test fails, and does not wait forever.
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        while lines.is_empty() && std::time::Instant::now() < limit {
             tokio::task::yield_now().await;
             lines.extend(super::log::problems(&log));
         }
