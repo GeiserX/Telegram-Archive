@@ -22,9 +22,9 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - The v10 viewer returns an opaque `ref` for every folder. Use `GET /api/chats?folder=<ref>` for folder tabs. Keep `folder_id` for older clients, and send `folder_account_id` only when a legacy numeric id needs disambiguation.
 - On first start, the backup adds a `ref` column to `chat_folders`, as a 9.x migration would. On PostgreSQL, only the role that owns the table can do that. This is the role that ran the 9.x migrations. If the backup connects with another role, it stops and names the table. Start it once with the owner role, or run `ALTER TABLE chat_folders OWNER TO <backup role>`. 9.x ignores the new column, so rollback still works.
 - For message windows, pair `before_date` with `before_id`, and `after_date` with `after_id`. v10 uses the same date-and-id ordering around a jump target, so imported messages whose ids and dates are out of order are not skipped.
-- The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
+- The [PyPI wheel](../getting-started/pip.md) installs the native commands. An in-place `pip install -U` keeps reading a `.env` in the current directory or next to the virtual environment; pass `--env-file PATH` to select another file. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
-- MTProxy works with standard secrets and the `dd` prefix. FakeTLS secrets and SOCKS5 credentials that need URL escaping do not work. SOCKS5 has no separate remote DNS setting.
+- MTProxy works with standard secrets and the `dd` prefix; FakeTLS secrets do not work. SOCKS5 works with optional username and password credentials (including special characters), with no separate remote DNS setting.
 
 A few results differ on unusual archives.
 
@@ -40,7 +40,7 @@ A few results differ on unusual archives.
 - [Deletion settings](../configuration/schedule.md#settings-that-can-delete-data). Check the settings directly. At `INFO`, `DEBUG` or `NOTSET`, startup lists enabled `*_DELETE_EXISTING` switches separately. Only `schedule` and `listener` show `DELETION_MODE`, and only with `ENABLE_LISTENER=true` and `LISTEN_DELETIONS=true`. To keep the 9.x defaults, use `DELETION_MODE=soft` and leave all three `*_DELETE_EXISTING` switches off.
 - Listener statistics. In 10.0 the new-messages counter counts stored rows. A redelivered message adds 0 to the counter. In 9.15.1 it added 1.
 - [Media retries](../configuration/media.md#within-a-run). 10.0 uses `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` as 9.x does, while it archives messages, in the retry pass at the end of the run and when `VERIFY_MEDIA` downloads a file again. A timeout or a short file is retried at once within those attempts.
-- [Database selection](../configuration/database.md#how-the-database-location-is-resolved). If `DATABASE_URL` is empty and `DB_TYPE` is unknown, the program warns and uses SQLite. Set `DB_TYPE=sqlite` or `DB_TYPE=postgresql` explicitly. Run `config show` in both services to see which setting selected the database.
+- [Database selection](../configuration/database.md#how-the-database-location-is-resolved). If `DATABASE_URL` is empty and `DB_TYPE` is unknown, the program refuses to start and names `DB_TYPE`. Set `DB_TYPE=sqlite` or `DB_TYPE=postgresql` explicitly. Run `config show` in both services to see which setting selected the database.
 - [Viewer login](../viewer/access.md#the-viewer-starts-closed). Review non-default login settings and their sources with `viewer config show`. Password or proxy login disables anonymous access even when `ALLOW_ANONYMOUS_VIEWER=true`.
 - [Backup health check](troubleshooting.md#backup-container). The first start migrates before the scheduler runs. The container stays healthy while SQLite makes progress or PostgreSQL builds a change-feed index concurrently. The stock compose file needs no change, and a 9.x health check that runs `python3 /app/scripts/healthcheck_backup.py` still runs `archive-tg check-health`. If your compose file replaces the backup health check with another test, switch it to `archive-tg check-health`. Otherwise it cannot see the migration, and `docker compose up --wait` or a tool that restarts unhealthy containers stops a long migration, which then starts again from the beginning.
 - [Viewer health check](troubleshooting.md#viewer-container). The default URL now follows the viewer's `VIEWER_PORT`. Keep an explicit `HEALTHCHECK_URL` to check a fixed address, such as `http://127.0.0.1:8000/api/health`.
@@ -59,7 +59,7 @@ Unraid keeps the saved template of each installed container, so the new Communit
 Stay on 9.14.2 when one of the following applies.
 
 - An account needs a new login and its owner is unavailable.
-- The archive connects through a FakeTLS proxy, or through SOCKS5 with credentials that need URL escaping.
+- The archive connects through a FakeTLS proxy.
 - A script depends on a Python interpreter, a Python import or a custom Uvicorn invocation inside an image.
 - A workflow you depend on fails or stays unchecked in the rehearsal.
 
@@ -193,7 +193,7 @@ Do not leave `VERIFY_MEDIA` on in `.env`. It checks every file on every run.
 
 Check that each Telegram identity maps to its existing archive account, even if labels or account positions changed. Stop on an unexpected account, lost grants, missing history or an unexplained change of sync position. Review unresolved items and download failures. Check the integrations you depend on, including login providers, live updates, transcription, notifications, webhooks and exports.
 
-Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. SQLite prints `Building index` for tables with at least 10,000 rows. PostgreSQL prints it before a concurrent build. Both print `Built index` after each build. Do not stop it. If interrupted, SQLite rolls back and PostgreSQL can leave an invalid index. The next start retries the build. The container is healthy while the migration works, so `--wait` can return before the migration ends. If the log check below finds neither line yet, follow the log with `docker compose logs -f telegram-backup` until both appear.
+Then start the backup and wait for its startup migration to finish before you start the viewer. The first start after the upgrade can take several minutes on a large archive while it builds indexes. SQLite prints `Building index` for tables with at least 10,000 rows on an existing archive. PostgreSQL prints it before a concurrent build. Both print `Built index` after each build on an existing archive; a brand-new empty SQLite archive prints neither line. Do not stop it. If interrupted, SQLite rolls back and PostgreSQL can leave an invalid index. The next start retries the build. The container is healthy while the migration works, so `--wait` can return before the migration ends. If the log check below finds neither line yet, follow the log with `docker compose logs -f telegram-backup` until both appear.
 
 ```bash
 docker compose up -d --wait telegram-backup

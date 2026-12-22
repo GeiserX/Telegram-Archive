@@ -196,6 +196,8 @@ for name in python python3; do
     notice=$(exec_alias "$BACKUP" "$name" -m src --data-dir /data/alias list-chats --help 2>&1 >/dev/null)
     [[ $notice == 'Running the legacy Python command as archive-tg.'* ]]
     exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'archive-tg'
+    exec_alias "$BACKUP" "$name" -m telegram_archive config --help | grep -F 'usage: archive-tg config'
+    exec_alias "$BACKUP" "$name" -m telegram_archive --version | grep -F 'Archive-TG'
     exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'archive-tg stats'
     for command in "-m telegram_archive auth" "-m src --data-dir /data/alias auth --qr" \
             "-m telegram_archive --data=/data/alias auth" "-m telegram_archive.setup_auth" \
@@ -213,7 +215,7 @@ for name in python python3; do
             "/app/scripts/healthcheck_backup.py secret-value"; do
         # shellcheck disable=SC2086 # Split each command into its arguments.
         notice=$(expect_exit 2 exec_alias "$BACKUP" "$name" $command 2>&1)
-        [[ $notice == 'Unsupported Python command.'* && $notice != *secret* ]]
+        [[ $notice == 'Unsupported Python command.'* && $notice != *secret* && $notice != *'python -m telegram_archive'* ]]
     done
     notice=$(expect_exit 2 exec_alias "$BACKUP" "$name" /app/scripts/healthcheck_viewer.py 2>&1)
     [[ $notice == 'This image runs the backup.'* ]]

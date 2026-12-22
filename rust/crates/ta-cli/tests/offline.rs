@@ -161,15 +161,20 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     let root = tempfile::tempdir().unwrap();
     let backups = root.path().to_str().unwrap();
     let f = Fixture::new();
-    let out = invoke(
+    let (out, err) = invoke(
         f.base_command()
             .env("DATABASE_URL", &url)
             .env("BACKUP_PATH", backups)
             .arg("migrate"),
         0,
-    )
-    .0;
+    );
     assert!(out.contains("up to date"), "{out}");
+    assert!(
+        err.contains(&format!(
+            "Database: postgresql://fixture:***@{socket}:5432/identity_test"
+        )),
+        "migrate stderr did not log PostgreSQL database location: {err}"
+    );
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
     // The offline check cannot read the schema without connecting, so it
     // never confirms a PostgreSQL marker.
@@ -260,6 +265,38 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     .unwrap();
     assert_eq!(split_marker["schema"], "public");
     split.close().await;
+
+    // A reachable PostgreSQL server would quote the parsed database name in
+    // its error text when a raw `@` remains after userinfo. Assert nothing of
+    // the secret appears in stdout or stderr.
+    let leak_secret = "qkzvxj";
+    let ambig_url =
+        format!("postgresql:///fixture:{leak_secret}@localhost/identity_test?host={socket}");
+    let out = f
+        .base_command()
+        .env("DATABASE_URL", &ambig_url)
+        .env("BACKUP_PATH", backups)
+        .arg("stats")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "ambiguous PG URL must fail");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("<database URL hidden>")
+            && combined.contains("percent-encode @ / ? # in the password"),
+        "expected hidden target + advice: {combined}"
+    );
+    for start in 0..leak_secret.len() - 2 {
+        let piece = &leak_secret[start..start + 3];
+        assert!(
+            !combined.contains(piece),
+            "reachable PG leaked {piece:?}: {combined}"
+        );
+    }
     // A marker written before markers had a schema names only the
     // database, which may hold several schemas. `migrate` updates its
     // revision and adds no schema, so it stays unverified until a backup
@@ -1439,6 +1476,322 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
 
+/// #983: a --data-dir typo in a container prints "Created a new, empty archive
+/// at <path>." exactly once on first creation, prints neither "Building index "
+/// nor "Built index " on a brand-new empty archive, and does not repeat the
+/// creation line on a second run.
+#[tokio::test]
+async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
+    let f = Fixture::new();
+    let typo = f.0.path().join("typo");
+    std::fs::create_dir_all(&typo).unwrap();
+    let mut cmd = f.command();
+    cmd.env("TA_CONTAINER_MIGRATE", "1")
+        .args(["--data-dir", typo.to_str().unwrap(), "stats"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    let expected = Path::new("typo").join("backups").join("telegram_backup.db");
+    let suffix = format!("{}.", expected.display());
+    let created_lines = err
+        .lines()
+        .filter(|line| {
+            line.starts_with("Created a new, empty archive at ") && line.ends_with(&suffix)
+        })
+        .count();
+    assert_eq!(
+        created_lines, 1,
+        "expected exactly one creation line ending with {suffix}: {err}"
+    );
+    assert!(
+        !err.contains("Building index ") && !err.contains("Built index "),
+        "new empty archive printed index-building noise: {err}"
+    );
+
+    let mut second = f.command();
+    second
+        .env("TA_CONTAINER_MIGRATE", "1")
+        .args(["--data-dir", typo.to_str().unwrap(), "stats"]);
+    let second_out = second.output().unwrap();
+    assert!(second_out.status.success(), "{second_out:?}");
+    let second_err = String::from_utf8_lossy(&second_out.stderr);
+    assert!(
+        !second_err.contains("Created a new, empty archive"),
+        "second run on existing archive repeated creation line: {second_err}"
+    );
+}
+
+/// #984: config show --json must report the same validity verdict as config check
+/// when required Telegram credentials are missing.
+#[test]
+fn config_show_json_is_invalid_without_telegram_credentials() {
+    let f = Fixture::new();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    cmd.current_dir(f.0.path()).env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("TZ", "UTC")
+        .env("TA_CONTAINER", "1")
+        .env("BACKUP_PATH", f.0.path().join("backups"))
+        .args(["config", "show", "--all", "--json"]);
+    let output = cmd.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit 1, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["valid"], Value::Bool(false), "{json}");
+    let errors = json["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|e| e
+            .as_str()
+            .is_some_and(|s| s.contains("missing required Telegram credentials"))),
+        "missing credential error in {json}"
+    );
+    assert!(
+        json.get("settings").is_none(),
+        "settings must be withheld: {json}"
+    );
+}
+
+/// F1: a venv .env under a directory whose name contains `_FILE` must use a
+/// fixed source label (`.env (beside the venv)`), name the path once in a
+/// notice, and never hide values or emit `# <NAME>_FILE=` lines.
+#[test]
+fn venv_dotenv_in_dir_containing_file_does_not_hide_values_or_leak_path() {
+    let f = Fixture::new();
+    let project = f.0.path().join("MY_FILES");
+    let bin_dir = if cfg!(windows) {
+        project.join(".venv").join("Scripts")
+    } else {
+        project.join(".venv").join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_src = Path::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    let exe_dst = bin_dir.join(exe_src.file_name().unwrap());
+    std::fs::copy(exe_src, &exe_dst).unwrap();
+    std::fs::write(
+        project.join(".env"),
+        "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+15550100\nBATCH_SIZE=8\n",
+    )
+    .unwrap();
+    let workdir = f.0.path().join("elsewhere");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(&exe_dst);
+        cmd.current_dir(&workdir).env_clear();
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("TZ", "UTC").args(args);
+        cmd.output().unwrap()
+    };
+
+    let show = run(&["config", "show", "--json"]);
+    assert!(
+        show.status.success(),
+        "config show failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&show.stdout),
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let json: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE")
+        .unwrap_or_else(|| panic!("BATCH_SIZE missing in {json}"));
+    assert_eq!(batch["value"], "8", "BATCH_SIZE hidden or wrong: {batch}");
+    assert_eq!(
+        batch["source"], ".env (beside the venv)",
+        "source leaked host path or wrong label: {batch}"
+    );
+    let stderr = String::from_utf8_lossy(&show.stderr);
+    let expected_suffix = Path::new("MY_FILES").join(".env");
+    assert!(
+        stderr.contains(&expected_suffix.display().to_string()),
+        "stderr notice did not name {}: {stderr}",
+        expected_suffix.display()
+    );
+
+    let migrate = run(&["config", "migrate"]);
+    assert!(migrate.status.success(), "{migrate:?}");
+    let mig_out = String::from_utf8_lossy(&migrate.stdout);
+    assert!(
+        mig_out.contains("\nBATCH_SIZE=8\n") && !mig_out.contains("# BATCH_SIZE_FILE="),
+        "config migrate treated venv .env under MY_FILES as _FILE: {mig_out}"
+    );
+}
+
+/// F3 (#960): end-to-end check that a binary installed in a venv loads
+/// `<project>/.env` when run from another directory without `./.env`, and
+/// that a local `./.env` in the working directory takes precedence.
+#[test]
+fn venv_dotenv_loads_end_to_end_and_cwd_dotenv_wins() {
+    let f = Fixture::new();
+    let project = f.0.path().join("project");
+    let bin_dir = if cfg!(windows) {
+        project.join(".venv").join("Scripts")
+    } else {
+        project.join(".venv").join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_src = Path::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    let exe_dst = bin_dir.join(exe_src.file_name().unwrap());
+    std::fs::copy(exe_src, &exe_dst).unwrap();
+    std::fs::write(
+        project.join(".env"),
+        "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+15550100\nBATCH_SIZE=42\n",
+    )
+    .unwrap();
+    let workdir = f.0.path().join("elsewhere");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let run = || {
+        let mut cmd = std::process::Command::new(&exe_dst);
+        cmd.current_dir(&workdir).env_clear();
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("TZ", "UTC").args(["config", "show", "--json"]);
+        cmd.output().unwrap()
+    };
+
+    // Without ./.env in cwd, project/.env beside the venv is loaded.
+    let from_venv = run();
+    assert!(from_venv.status.success(), "{from_venv:?}");
+    let json: Value = serde_json::from_slice(&from_venv.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE")
+        .unwrap_or_else(|| panic!("BATCH_SIZE missing in {json}"));
+    assert_eq!(batch["value"], "42", "{batch}");
+    assert_eq!(batch["source"], ".env (beside the venv)", "{batch}");
+
+    // With ./.env in cwd, the !./.env guard lets ./.env win.
+    std::fs::write(
+        workdir.join(".env"),
+        "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+15550100\nBATCH_SIZE=77\n",
+    )
+    .unwrap();
+    let from_cwd = run();
+    assert!(from_cwd.status.success(), "{from_cwd:?}");
+    let json: Value = serde_json::from_slice(&from_cwd.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE")
+        .unwrap_or_else(|| panic!("BATCH_SIZE missing in {json}"));
+    assert_eq!(batch["value"], "77", "{batch}");
+    assert_eq!(batch["source"], ".env", "{batch}");
+    let stderr = String::from_utf8_lossy(&from_cwd.stderr);
+    assert!(
+        !stderr.contains("beside the venv"),
+        "cwd .env should suppress venv notice: {stderr}"
+    );
+}
+
+/// F4 (#983): native commands log the database location when opening the
+/// archive (matching 9.15.1 db/base.py:128 logger.info), and stay quiet at
+/// LOG_LEVEL=ERROR so parity/commands stderr stays clean.
+#[tokio::test]
+async fn native_stats_logs_database_location_unless_log_level_error() {
+    let f = Fixture::new();
+    let db_path = f.0.path().join("backups").join("telegram_backup.db");
+    let db = ta_db::Database::connect(&ta_db::sqlite_url(&db_path).unwrap())
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    db.close().await;
+
+    let mut cmd = f.command();
+    cmd.args(["stats"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    let expected = Path::new("backups").join("telegram_backup.db");
+    assert!(
+        err.contains("Database:") && err.contains(&expected.display().to_string()),
+        "native stats did not log database location {}: {err}",
+        expected.display()
+    );
+
+    let mut quiet = f.command();
+    quiet.env("LOG_LEVEL", "ERROR").args(["stats"]);
+    let quiet_out = quiet.output().unwrap();
+    assert!(quiet_out.status.success(), "{quiet_out:?}");
+    let quiet_err = String::from_utf8_lossy(&quiet_out.stderr);
+    assert!(
+        !quiet_err.contains("Database:"),
+        "LOG_LEVEL=ERROR should suppress Database location line: {quiet_err}"
+    );
+}
+
+/// F6 (#960): when PYTHON_DOTENV_DISABLED is truthy (9.x parity), the venv
+/// .env fallback is skipped.
+#[test]
+fn python_dotenv_disabled_skips_venv_dotenv() {
+    let f = Fixture::new();
+    let project = f.0.path().join("project");
+    let bin_dir = if cfg!(windows) {
+        project.join(".venv").join("Scripts")
+    } else {
+        project.join(".venv").join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_src = Path::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    let exe_dst = bin_dir.join(exe_src.file_name().unwrap());
+    std::fs::copy(exe_src, &exe_dst).unwrap();
+    std::fs::write(project.join(".env"), "BATCH_SIZE=42\n").unwrap();
+    let workdir = f.0.path().join("elsewhere");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut cmd = std::process::Command::new(&exe_dst);
+    cmd.current_dir(&workdir).env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("TZ", "UTC")
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("TELEGRAM_API_ID", "12345")
+        .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+        .env("TELEGRAM_PHONE", "+15550100")
+        .args(["config", "show", "--json"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let batch = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "BATCH_SIZE");
+    assert!(
+        batch.is_none(),
+        "PYTHON_DOTENV_DISABLED=1 should skip venv .env, got {batch:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("beside the venv"),
+        "PYTHON_DOTENV_DISABLED=1 should not emit venv notice: {stderr}"
+    );
+}
+
 fn session_command(f: &Fixture, command: &str) -> Command {
     let mut cmd = f.command();
     #[cfg(windows)]
@@ -1771,6 +2124,196 @@ async fn explicit_import_names_the_dangling_live_link() {
     );
 }
 
+#[test]
+fn shipped_binary_never_leaks_database_secrets_in_any_command() {
+    let f = Fixture::new();
+    // Numeric triples can also occur in a port or the fixture API id.
+    let tag = "zvxqj";
+    let mut url_cases: Vec<(String, Vec<String>)> = Vec::new();
+    for (label, raw_sep, enc_sep) in [
+        ("sl", "/", "%2F"),
+        ("at", "@", "%40"),
+        ("co", ":", "%3A"),
+        ("qm", "?", "%3F"),
+        ("hs", "#", "%23"),
+        ("pc", "%", "%25"),
+        ("sp", " ", "%20"),
+    ] {
+        let head = format!("kx{tag}{label}");
+        let tail = format!("zq{tag}{label}");
+        url_cases.push((
+            format!("postgresql://alice:{head}{raw_sep}{tail}@db.invalid:1/archive"),
+            vec![head.clone(), tail.clone()],
+        ));
+        url_cases.push((
+            format!("postgresql://alice:{head}{enc_sep}{tail}@db.invalid:1/archive"),
+            vec![head, tail],
+        ));
+    }
+    // Digits-only password prefix with raw `/`
+    let dig_tail = format!("dg{tag}pw");
+    url_cases.push((
+        format!("postgresql://alice:1234/{dig_tail}@db.invalid:1/archive"),
+        vec![dig_tail],
+    ));
+    // Query secrets: sslpassword, options, passfile, password
+    for (suffix, key) in [
+        ("a", "password"),
+        ("b", "sslpassword"),
+        ("c", "options"),
+        ("d", "passfile"),
+    ] {
+        let tok = format!("qk{tag}v{suffix}z");
+        url_cases.push((
+            format!("postgresql://alice@db.invalid:1/archive?{key}={tok}"),
+            vec![tok],
+        ));
+    }
+    // Unix socket + unparseable address
+    let sock_pw = format!("sk{tag}pw");
+    url_cases.push((
+        format!("postgresql+asyncpg://alice:{sock_pw}@/archive?host=%2Fnonexistent%2Fpg"),
+        vec![sock_pw],
+    ));
+    let bad_pw = format!("bd{tag}pw");
+    url_cases.push((format!("host=127.0.0.1 password={bad_pw}"), vec![bad_pw]));
+    for (suffix, template) in [
+        ("a", "postgresql:///alice:{}@db.invalid:1/archive"),
+        ("b", "postgresql://al/ice:{}@db.invalid:1/archive"),
+        ("c", "postgresql://alice:p@{}/rt@db.invalid:1/archive"),
+        ("d", "postgresql://alice:p@{}?rt@db.invalid:1/archive"),
+        ("e", "postgresql://alice:p@{}?host=rt@db.invalid:1/archive"),
+        ("f", "postgresql://alice:p@{}?user=rt@db.invalid:1/archive"),
+        ("g", "postgresql://alice:p@{}/rt?r@db.invalid:1/a"),
+        ("h", "postgresql:///alice:{}?rt@db.invalid:1/a"),
+        ("i", "postgresql://al/ice:{}?rt@db.invalid:1/a"),
+    ] {
+        let tok = format!("ra{tag}{suffix}z");
+        url_cases.push((template.replace("{}", &tok), vec![tok]));
+    }
+
+    let check_no_leak = |out: &std::process::Output, secrets: &[String], ctx: &str| {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for s in secrets {
+            let bytes = s.as_bytes();
+            for start in 0..bytes.len().saturating_sub(2) {
+                let piece = &s[start..start + 3];
+                if piece.chars().all(|c| c.is_ascii_alphanumeric())
+                    && ![
+                        "pas", "ass", "swo", "wor", "ord", "ssl", "opt", "ion", "fil", "ile",
+                    ]
+                    .contains(&piece)
+                {
+                    assert!(
+                        !combined.contains(piece),
+                        "secret piece {piece:?} from {s:?} leaked in {ctx}: {combined}"
+                    );
+                }
+            }
+        }
+    };
+
+    for (url, secrets) in &url_cases {
+        for args in [
+            &["config", "check"][..],
+            &["config", "show"][..],
+            &["config", "show", "--json"][..],
+            &["viewer", "config", "check"][..],
+        ] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+            cmd.current_dir(f.0.path()).env_clear();
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
+            }
+            cmd.env("TZ", "UTC")
+                .env("TA_CONTAINER", "1")
+                .env("DATABASE_URL", url)
+                .env("TELEGRAM_API_ID", "12345")
+                .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+                .env("TELEGRAM_PHONE", "+15550100")
+                .env("ALLOW_ANONYMOUS_VIEWER", "true")
+                .args(args);
+            let out = cmd.output().unwrap();
+            check_no_leak(&out, secrets, &format!("{args:?} url={url}"));
+        }
+    }
+
+    // Failing connection path via `stats` and `backup` (with BACKUP_PATH and
+    // Telegram credentials so both actually reach the database) plus one
+    // refused-connection `viewer` case so total runtime stays well under 30 s.
+    let len = url_cases.len();
+    let fail_indices = [
+        0usize,
+        14,
+        15,
+        19,
+        20,
+        len - 9,
+        len - 8,
+        len - 7,
+        len - 6,
+        len - 5,
+        len - 4,
+        len - 3,
+        len - 2,
+        len - 1,
+    ];
+    for (pos, &idx) in fail_indices.iter().enumerate() {
+        let (url, secrets) = &url_cases[idx];
+        let mut cmds: Vec<&[&str]> = if url.starts_with("postgresql:///") {
+            vec![&["migrate", "--status"]]
+        } else {
+            vec![&["stats"], &["backup"]]
+        };
+        if pos == 0 {
+            cmds.push(&["viewer"]);
+        }
+        for args in cmds {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+            cmd.current_dir(f.0.path()).env_clear();
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
+            }
+            cmd.env("TZ", "UTC")
+                .env("TA_CONTAINER", "1")
+                .env("DATABASE_TIMEOUT", "1")
+                .env("BACKUP_PATH", f.0.path())
+                .env("DATABASE_URL", url)
+                .env("TELEGRAM_API_ID", "12345")
+                .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+                .env("TELEGRAM_PHONE", "+15550100")
+                .env("ALLOW_ANONYMOUS_VIEWER", "true")
+                .args(args);
+            let out = cmd.output().unwrap();
+            assert!(
+                !out.status.success(),
+                "unreachable/invalid DB should fail: {args:?} {url}"
+            );
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                combined.contains("Database error")
+                    || combined.contains("could not open archive database")
+                    || combined.contains("Invalid DATABASE_URL")
+                    || combined.contains("database URL"),
+                "expected a database error from {args:?} for {url}, got: {combined}"
+            );
+            check_no_leak(&out, secrets, &format!("{args:?} url={url}"));
+        }
+    }
+}
+
 impl Fixture {
     fn native(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
@@ -1785,6 +2328,14 @@ impl Fixture {
         cmd.current_dir(self.0.path())
             .env("TA_CONTAINER", "1")
             .env("TZ", "UTC");
+        cmd
+    }
+
+    fn configured_native(&self) -> Command {
+        let mut cmd = self.native();
+        cmd.env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "x".repeat(32))
+            .env("TELEGRAM_PHONE", "+10000000000");
         cmd
     }
 }
@@ -1841,7 +2392,7 @@ async fn html_export_uses_the_viewer_timezone() {
             zone == "unknown/zone"
         );
     }
-    let (out, _) = invoke(f.native().args(["config", "show", "--all"]), 0);
+    let (out, _) = invoke(f.configured_native().args(["config", "show", "--all"]), 0);
     assert!(out.contains("VIEWER_TIMEZONE"));
 }
 
@@ -1958,7 +2509,7 @@ fn native_help_and_config_accept_the_documented_globals() {
         &["--data-dir", "sample", "config", "show"][..],
         &["--data-dir=sample", "config", "show"],
     ] {
-        let (out, _) = invoke(f.native().args(args), 0);
+        let (out, _) = invoke(f.configured_native().args(args), 0);
         assert!(out.contains("BACKUP_PATH") && out.contains("sample"));
         assert!(out.contains("SESSION_DIR"));
         assert!(!f.0.path().join("sample").exists());
@@ -2059,9 +2610,19 @@ async fn status_reports_a_missing_table_once() {
     let db = f.db().await;
     sqlx::query("DROP TABLE media").execute(&db).await.unwrap();
     db.close().await;
-    let (_, err) = invoke(f.native().args(["--data-dir", ".", "status", "--json"]), 1);
-    assert_eq!(err.matches("Status failed").count(), 1);
-    assert!(err.contains("Check the archive schema with migrate."));
+    fs::write(f.0.path().join("settings"), "LOG_LEVEL=INFO\n").unwrap();
+    for options in [
+        ["--data-dir", ".", "--env-file", "settings"],
+        ["--env-file", "settings", "--data-dir", "."],
+    ] {
+        let (out, err) = invoke(f.native().args(options).args(["status", "--json"]), 1);
+        assert!(out.is_empty());
+        let mut locations = err.lines().filter(|line| line.starts_with("Database: "));
+        assert!(locations.next().unwrap().ends_with("telegram_backup.db"));
+        assert!(locations.next().is_none());
+        assert_eq!(err.matches("Status failed").count(), 1);
+        assert!(err.contains("Status failed: Check the archive schema with migrate."));
+    }
 }
 
 #[test]
@@ -2256,7 +2817,12 @@ fn config_accepts_global_options_in_any_order() {
         &["--env-file=settings", "--data-dir=sample"],
         &["--data-d", "sample", "--env-file=settings"],
     ] {
-        let (out, _) = invoke(f.native().args(args).args(["config", "show", "--all"]), 0);
+        let (out, _) = invoke(
+            f.configured_native()
+                .args(args)
+                .args(["config", "show", "--all"]),
+            0,
+        );
         assert!(out.contains("Asia/Tokyo") && out.contains("sample"));
     }
     for name in ["config", "viewer"] {

@@ -34,6 +34,18 @@ use std::{fs, io};
 pub use accounts::{
     AccountConfig, AccountScopedConfig, ExactExclusion, ExactMediaSkips, TelegramProxy,
 };
+
+/// Parse a `BACKOFF_*_SECONDS` setting into a finite, non-overflowing duration.
+/// Shared by v10 config validation and the Telegram retry loop so `config check`
+/// and runtime agree on values like `1e300`.
+pub fn parse_backoff_seconds(raw: &str) -> Option<std::time::Duration> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .and_then(|v| std::time::Duration::try_from_secs_f64(v.max(0.0)).ok())
+}
+pub use env::dotenv_disabled;
 use env::{Env, integer};
 pub use filters::{
     AccountFilters, CaptureDecision, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,

@@ -173,6 +173,22 @@ impl Report {
                 {
                     Some("60")
                 }
+                "MAX_FLOOD_RETRIES" if !clean.is_empty() && clean.parse::<i64>().is_err() => {
+                    Some("5")
+                }
+                "MAX_FLOOD_WAIT_SECONDS" if !clean.is_empty() && clean.parse::<i64>().is_err() => {
+                    Some("3600")
+                }
+                "BACKOFF_MIN_SECONDS"
+                    if !clean.is_empty() && crate::parse_backoff_seconds(clean).is_none() =>
+                {
+                    Some("2.0")
+                }
+                "BACKOFF_MAX_SECONDS"
+                    if !clean.is_empty() && crate::parse_backoff_seconds(clean).is_none() =>
+                {
+                    Some("300.0")
+                }
                 _ => None,
             };
             if let Some(default) = fallback {
@@ -385,13 +401,24 @@ impl Report {
             }
         }
         let url = self.values.get("DATABASE_URL").filter(|v| !v.is_empty());
-        let pg = matches!(
-            self.values
-                .get("DB_TYPE")
-                .map(|v| v.to_ascii_lowercase())
-                .as_deref(),
-            Some("postgres" | "postgresql")
-        );
+        let raw_db_type = self
+            .values
+            .get("DB_TYPE")
+            .map(String::as_str)
+            .filter(|v| !v.is_empty());
+        let db_type_low = raw_db_type.map(str::to_ascii_lowercase);
+        let pg = matches!(db_type_low.as_deref(), Some("postgres" | "postgresql"));
+        if url.is_none()
+            && let Some(raw) = raw_db_type
+            && !matches!(
+                db_type_low.as_deref(),
+                Some("sqlite" | "postgres" | "postgresql")
+            )
+        {
+            self.errors.push(format!(
+                "DB_TYPE: unsupported value '{raw}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL."
+            ));
+        }
         let actual_pg = url.map_or(pg, |v| v.starts_with("postgres"));
         // The connection reads the port only from these options.
         if pg
@@ -479,7 +506,10 @@ impl Report {
                 Ok(config) => {
                     self.warnings
                         .extend(config.warnings.iter().map(|s| (*s).to_owned()));
-                    if self.role == Role::Viewer && config.session_dir.is_dir() {
+                    if self.role == Role::Viewer
+                        && std::fs::read_dir(&config.session_dir)
+                            .is_ok_and(|mut entries| entries.next().is_some())
+                    {
                         self.warnings.push(
                             "The viewer can see a session directory. Mount only the archive."
                                 .into(),

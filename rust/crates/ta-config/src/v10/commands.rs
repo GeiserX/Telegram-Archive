@@ -209,6 +209,9 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 fn check(report: &Report, strict: bool, for9: bool) -> Output {
     let mut out = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(out, "notice: {notice}");
+    }
     for error in &report.errors {
         let _ = writeln!(out, "error: {error}");
     }
@@ -251,9 +254,14 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
         };
         let strict = if strict { " --strict" } else { "" };
         let for9 = if for9 { " --for 9" } else { "" };
+        let tail = if report.container {
+            ", then `docker compose up -d`."
+        } else {
+            "."
+        };
         let _ = writeln!(
             out,
-            "Fix each setting above where it is set, run `archive-tg {viewer}config check{strict}{for9}` again with the same `--env-file PATH` if you gave one, then `docker compose up -d`."
+            "Fix each setting above where it is set, run `archive-tg {viewer}config check{strict}{for9}` again with the same `--env-file PATH` if you gave one{tail}"
         );
     }
     Output {
@@ -287,7 +295,7 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
         Shown::Hidden
     } else if setting.list {
         Shown::Count(list_entries(value).count())
-    } else if from_file(source) {
+    } else if from_file(name, source) {
         Shown::Hidden
     } else if is_phone(name) {
         Shown::Phone(mask_phone(value))
@@ -296,9 +304,15 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
     }
 }
 
-/// The source names a `NAME_FILE` variable, so the value is file content.
-fn from_file(source: &str) -> bool {
-    source.contains("_FILE")
+/// The source names an exact `<NAME>_FILE` variable, so the value is file content.
+fn from_file(name: &str, source: &str) -> bool {
+    if source.strip_suffix("_FILE") == Some(name) {
+        return true;
+    }
+    source
+        .strip_suffix(')')
+        .and_then(|s| s.split_once(" (renamed, "))
+        .is_some_and(|(old, inner)| inner.strip_suffix("_FILE") == Some(old))
 }
 
 fn is_phone(name: &str) -> bool {
@@ -350,6 +364,13 @@ fn is_template(name: &str) -> bool {
     name.contains('<')
 }
 
+fn is_empty_secret(name: &str, value: &str, source: &str, setting: Option<&Setting>) -> bool {
+    setting.is_none_or(|s| s.secret)
+        && value.is_empty()
+        && !from_file(name, source)
+        && !is_transport(name, setting)
+}
+
 fn equals_default(setting: Option<&Setting>, value: &str) -> bool {
     setting
         .and_then(|s| s.default)
@@ -376,12 +397,16 @@ fn rows(reg: &Registry, report: &Report, all: bool) -> Vec<Row> {
             .get(name)
             .cloned()
             .unwrap_or_else(|| "unknown".to_owned());
+        let empty_secret = is_empty_secret(name, value, &source, setting.as_ref());
+        if !all && empty_secret {
+            continue;
+        }
         if setting.as_ref().is_some_and(|s| s.ignored) {
             source.push_str(" (ignored)");
         }
         rows.push(Row {
             name: name.clone(),
-            shown: Some(classify(setting.as_ref(), name, value, &source)),
+            shown: (!empty_secret).then(|| classify(setting.as_ref(), name, value, &source)),
             source,
             default: false,
         });
@@ -441,6 +466,9 @@ fn show(reg: &Registry, report: &Report, all: bool, json: bool) -> Output {
         return show_json(reg, report, all, valid);
     }
     let mut err = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     for error in &report.errors {
         let _ = writeln!(err, "error: {error}");
     }
@@ -534,9 +562,13 @@ fn show_json(reg: &Registry, report: &Report, all: bool, valid: bool) -> Output 
     let mut text = serde_json::to_string_pretty(&Value::Object(root))
         .unwrap_or_else(|_| "{\"valid\":false}".to_owned());
     text.push('\n');
+    let mut err = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     Output {
         stdout: text,
-        stderr: String::new(),
+        stderr: err,
         code: if valid { EXIT_OK } else { EXIT_INVALID },
     }
 }
@@ -635,7 +667,7 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
     }
     match classify(setting, name, value, source) {
         Shown::Plain(value) => assignment(&mut lines, name, &value),
-        Shown::Count(_) if !from_file(source) => {
+        Shown::Count(_) if !from_file(name, source) => {
             let joined: Vec<&str> = list_entries(value).collect();
             assignment(&mut lines, name, &joined.join(","));
         }
@@ -647,7 +679,7 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
             let _ = writeln!(lines, "# {name}=");
         }
         Shown::Hidden | Shown::Count(_) => {
-            if from_file(source) {
+            if from_file(name, source) {
                 let _ = writeln!(
                     lines,
                     "# read from a file; copy your current {source} line, the path is not shown here:"
@@ -679,6 +711,9 @@ const TELEGRAM_ENV_USE: &str = "\
 
 fn migrate(reg: &Registry, report: &Report) -> Output {
     let mut err = String::new();
+    for notice in &report.notices {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     for error in &report.errors {
         let _ = writeln!(err, "error: {error}");
     }
@@ -711,7 +746,7 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
         if !report
             .sources
             .get(name)
-            .is_some_and(|source| from_file(source))
+            .is_some_and(|source| from_file(name, source))
             && equals_default(setting.as_ref(), value)
             // Compose's fallback for this one differs from the default.
             && name != "POSTGRES_HOST"
@@ -720,6 +755,9 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
             continue;
         }
         let source = report.sources.get(name).map_or("", String::as_str);
+        if is_empty_secret(name, value, source, setting.as_ref()) {
+            continue;
+        }
         let lines = migrate_lines(name, value, source, setting.as_ref());
         let target = if belongs_in_telegram_env(name, setting.as_ref()) {
             &mut telegram_file
@@ -904,10 +942,12 @@ mod tests {
             role,
             values,
             sources,
+            notices: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
             rollback: Vec::new(),
             from_file: Default::default(),
+            container: false,
         }
     }
 
@@ -1066,6 +1106,18 @@ mod tests {
     }
 
     #[test]
+    fn native_check_failure_omits_docker_compose() {
+        let mut r = report(Role::Backup, &[]);
+        r.errors.push("BATCH_SIZE: expected an integer.".into());
+        let (code, out, _) = call(&r, &["check"]);
+        assert_eq!(code, EXIT_INVALID);
+        assert!(
+            !out.contains("docker compose"),
+            "native config check should not suggest docker compose:\n{out}"
+        );
+    }
+
+    #[test]
     fn rollback_items_appear_only_with_for_9_and_count_as_warnings() {
         let mut r = report(Role::Backup, &[]);
         r.rollback
@@ -1086,6 +1138,46 @@ mod tests {
         r.rollback.clear();
         let (_, out, _) = call(&r, &["check", "--for", "9"]);
         assert!(out.contains("rollback: 9.14.2 reads every setting here"));
+    }
+
+    #[test]
+    fn empty_secrets_are_not_shown_as_set_or_migrated() {
+        let r = report(
+            Role::Backup,
+            &[
+                ("DATABASE_URL", "", "environment"),
+                (
+                    "TELEGRAM_API_HASH",
+                    "0123456789abcdef0123456789abcdef",
+                    "environment",
+                ),
+                ("DB_TYPE", "sqlite", "environment"),
+            ],
+        );
+        let (code, out, err) = call(&r, &["show", "--all"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let db_line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some("DATABASE_URL"))
+            .unwrap_or_else(|| panic!("no DATABASE_URL row in\n{out}"));
+        assert!(
+            !db_line.contains("<set>"),
+            "empty secret DATABASE_URL shown as <set>: {db_line}"
+        );
+        let hash_line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some("TELEGRAM_API_HASH"))
+            .unwrap_or_else(|| panic!("no TELEGRAM_API_HASH row in\n{out}"));
+        assert!(
+            hash_line.contains("<set>"),
+            "non-empty secret TELEGRAM_API_HASH missing <set>: {hash_line}"
+        );
+        let (code, mig, err) = call(&r, &["migrate"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            !mig.contains("DATABASE_URL"),
+            "empty secret DATABASE_URL appeared in config migrate:\n{mig}"
+        );
     }
 
     #[test]
@@ -1473,6 +1565,42 @@ mod tests {
         for words in ["env_file", "environment:", "TELEGRAM_", ".env", "viewer"] {
             assert!(header.contains(words), "{words}: {header}");
         }
+    }
+
+    #[test]
+    fn from_file_matches_exact_name_file_only() {
+        let r = report(
+            Role::Backup,
+            &[
+                ("BATCH_SIZE", "8", "/tmp/MY_FILES/.env"),
+                ("VIEWER_PASSWORD", FILE_CANARY, "VIEWER_PASSWORD_FILE"),
+                (
+                    "GLOBAL_INCLUDE_CHAT_IDS",
+                    "-100123",
+                    "INCLUDE_CHAT_IDS (renamed, INCLUDE_CHAT_IDS_FILE)",
+                ),
+            ],
+        );
+        let shown = real(&r, &["show"]);
+        assert!(
+            shown.contains("BATCH_SIZE")
+                && shown.contains("8")
+                && !shown.contains("BATCH_SIZE                 <set>"),
+            "BATCH_SIZE was hidden as <set>: {shown}"
+        );
+        let migrated = real(&r, &["migrate"]);
+        assert!(
+            migrated.contains("\nBATCH_SIZE=8\n") && !migrated.contains("# BATCH_SIZE_FILE="),
+            "BATCH_SIZE was treated as _FILE in migrate: {migrated}"
+        );
+        assert!(
+            migrated.contains("# VIEWER_PASSWORD_FILE="),
+            "real VIEWER_PASSWORD_FILE should remain hidden: {migrated}"
+        );
+        assert!(
+            migrated.contains("# GLOBAL_INCLUDE_CHAT_IDS_FILE="),
+            "renamed _FILE source should remain hidden: {migrated}"
+        );
     }
 
     #[test]

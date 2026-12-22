@@ -330,3 +330,54 @@ async fn playable_media() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn demo_archive_records_backup_database_identity() -> Result<()> {
+    let temp = tempdir()?;
+    let data = temp.path().join("demo");
+    let output = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let backup = data.join("backups");
+    let url = ta_db::sqlite_url(&backup.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    let matches = db.backup_database_matches(&backup).await?;
+    db.close().await;
+    assert_eq!(
+        matches,
+        Some(true),
+        "demo archive must record backup database identity so viewer verifies it without warning"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn regenerating_after_deleting_db_and_media_refreshes_identity_marker() -> Result<()> {
+    let temp = tempdir()?;
+    let data = temp.path().join("demo");
+    let first = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(first.status.success(), "{first:?}");
+
+    let backups = data.join("backups");
+    fs::remove_file(backups.join("telegram_backup.db"))?;
+    fs::remove_dir_all(backups.join("media"))?;
+
+    let second = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(second.status.success(), "{second:?}");
+
+    let url = ta_db::sqlite_url(&backups.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    let matched = db.backup_database_matches(&backups).await?;
+    db.close().await;
+    assert_eq!(
+        matched,
+        Some(true),
+        "regenerated demo must refresh .telegram-archive-database.json for the new file id"
+    );
+    Ok(())
+}
