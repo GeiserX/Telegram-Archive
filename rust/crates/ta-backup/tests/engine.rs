@@ -900,6 +900,7 @@ async fn postgres_capture() {
     one_chat_fails(&db, &a).await;
     a_long_wait_costs_one_chat(&db, &a).await;
     the_flag_outlives_the_messages(&db, &a).await;
+    a_version_that_fails_costs_only_itself(&db, &a).await;
     a_cut_connection_costs_one_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
@@ -4031,6 +4032,66 @@ async fn an_error_in_one_chat_leaves_the_others() {
     let (db, _, _dir, a) = setup().await;
     one_chat_fails(&db, &a).await;
     a_long_wait_costs_one_chat(&db, &a).await;
+}
+
+/// The old version of message 2 can never be stored. That costs no message
+/// and does not hold the chat at its cursor.
+async fn a_version_that_fails_costs_only_itself(db: &Database, a: &Archive) {
+    empty(db).await;
+    sql(db, "DELETE FROM message_versions".into()).await;
+    let two = 2.try_into().unwrap();
+    let mut client = three_chats();
+    client.chats = vec![44];
+    a.sweep(&mut client, time(), two).await.unwrap();
+    let refuse = match db {
+        Database::Sqlite(_) => {
+            "CREATE TRIGGER no_version BEFORE INSERT ON message_versions WHEN NEW.message_id=2
+             BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+        }
+        Database::Postgres(_) => {
+            "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+             CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+             WHEN (NEW.message_id=2) EXECUTE FUNCTION no_version()"
+        }
+    };
+    sql(db, refuse.into()).await;
+    sql(db, "UPDATE sync_status SET last_message_id=0".into()).await;
+    let mut edited: Vec<Message> = (1..=5).map(message).collect();
+    for m in &mut edited[..3] {
+        m.text = format!("edited {}", m.id);
+        m.edit_date = Some(time() + TimeDelta::hours(1));
+    }
+    let mut client = Transport::new(edited);
+    a.sweep(&mut client, time() + TimeDelta::hours(2), two)
+        .await
+        .unwrap();
+    // Changed or new texts, the saved position, versions of 1 and 3, all versions.
+    const READ: &str = "SELECT
+        (SELECT COUNT(*) FROM messages WHERE chat_id=44 AND text=CASE WHEN id<=3
+            THEN 'edited ' ELSE 'item ' END || CAST(id AS TEXT)),
+        (SELECT MAX(last_message_id) FROM sync_status WHERE chat_id=44),
+        (SELECT COUNT(*) FROM message_versions WHERE message_id IN (1,3)),
+        (SELECT COUNT(*) FROM message_versions)";
+    let row: (i64, i64, i64, i64) = match db {
+        Database::Sqlite(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+    };
+    assert_eq!(row, (5, 5, 2, 2));
+    let on = if matches!(db, Database::Postgres(_)) {
+        "ON message_versions"
+    } else {
+        ""
+    };
+    sql(db, format!("DROP TRIGGER no_version {on}")).await;
+    sql(db, "DELETE FROM message_versions".into()).await;
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let (db, _, _dir, a) = setup().await;
+    a_version_that_fails_costs_only_itself(&db, &a).await;
 }
 
 async fn counted(db: &Database) -> i64 {

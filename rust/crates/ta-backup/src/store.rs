@@ -586,7 +586,24 @@ impl Tx {
         Ok(())
     }
 
+    /// As in 9.x, a version that cannot be stored costs only itself. The
+    /// message, its batch and the cursor are still written. On a lost
+    /// connection the rollback fails too and ends the transaction.
     async fn keep_version(&mut self, v: &Version<'_>) -> Result<()> {
+        run!(self, "SAVEPOINT message_version");
+        if let Err(e) = self.write_version(v).await {
+            run!(self, "ROLLBACK TO SAVEPOINT message_version");
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version ({e}); message update continues"
+            );
+        }
+        run!(self, "RELEASE SAVEPOINT message_version");
+        Ok(())
+    }
+
+    async fn write_version(&mut self, v: &Version<'_>) -> Result<()> {
         let entities = v
             .raw
             .get("entities")
