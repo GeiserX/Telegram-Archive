@@ -21,7 +21,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Media, Message, MessageSnapshot, Reaction
 
@@ -90,7 +90,7 @@ class TestMessagesPageBatchingShape:
     async def test_batched_page_matches_expected_reactions_and_replies(self, adapter):
         await _seed_page(adapter)
 
-        rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, limit=50)
+        rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, limit=50, senders=SenderSource.ARCHIVE)
         by_id = {r["id"]: r for r in rows}
 
         assert len(rows) == 50
@@ -148,7 +148,7 @@ class TestMessagesPageBatchingShape:
         sync_engine = adapter.db_manager.engine.sync_engine
         event.listen(sync_engine, "before_cursor_execute", _capture)
         try:
-            rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, limit=50)
+            rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, limit=50, senders=SenderSource.ARCHIVE)
         finally:
             event.remove(sync_engine, "before_cursor_execute", _capture)
 

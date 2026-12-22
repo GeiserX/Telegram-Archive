@@ -7,6 +7,7 @@ This is a drop-in replacement for the old Database class.
 
 import asyncio
 import base64
+import enum
 import glob
 import hashlib
 import json
@@ -395,6 +396,67 @@ def parse_entitlement_column(raw: str | None, element_type: type) -> set | None:
     return values
 
 
+class SenderSource(enum.Enum):
+    """Where a read takes the details of a message's sender from.
+
+    ``ARCHIVE`` is the archive-wide ``users`` row, which holds the latest
+    details any account stored. ``ACCOUNT`` is what the message's own account
+    stored: the name kept on the message, then that account's private chat with
+    the sender, and only the photos that account recorded.
+
+    Every read that shows a sender takes one as a required argument, and only
+    the exact ``ARCHIVE`` member reads ``users``.
+    """
+
+    ARCHIVE = "archive"
+    ACCOUNT = "account"
+
+
+async def archive_has_one_account(db: Any) -> bool:
+    """Whether the archive holds exactly one account; False when that cannot be read."""
+    try:
+        return len(await db.get_account_ids()) == 1
+    except Exception as e:
+        logger.warning(f"Account count not readable ({type(e).__name__}); using per-account names")
+        return False
+
+
+async def sender_source_for(db: Any, accounts: Collection[int] | None, refs: Collection[str] | None) -> SenderSource:
+    """The sender source of one grant: the ONE place this is decided.
+
+    ``accounts`` and ``refs`` are the parsed ``allowed_accounts`` and
+    ``allowed_chat_refs`` (``parse_entitlement_column``), None for no
+    restriction. A reader without a restriction, and an archive with a single
+    account, read ``ARCHIVE``. Everything else reads ``ACCOUNT``, also when the
+    number of accounts cannot be read. ``DISPLAY_CHAT_IDS`` is not part of a
+    grant, so it has no say here.
+    """
+    if accounts is None and refs is None:
+        return SenderSource.ARCHIVE
+    return SenderSource.ARCHIVE if await archive_has_one_account(db) else SenderSource.ACCOUNT
+
+
+# The private chat the message's own account holds with the sender. Its id is
+# the sender's user id; groups and channels have negative ids.
+_SenderChat = aliased(Chat, name="sender_chat")
+
+
+def _sender_details(senders: SenderSource) -> tuple[Any, Any]:
+    """``(entity, join condition)`` that give ``Message``'s sender columns for ``senders``.
+
+    Both entities carry ``first_name``, ``last_name``, ``username`` and
+    ``account_deleted_at``, and both conditions name a whole primary key, so
+    the join never multiplies rows.
+    """
+    if senders is SenderSource.ARCHIVE:
+        return User, Message.sender_id == User.id
+    return _SenderChat, and_(
+        _SenderChat.account_id == Message.account_id,
+        _SenderChat.id == Message.sender_id,
+        _SenderChat.id > 0,
+    )
+
+
 # The cached statistics blob's per-chat map, keyed by account AND chat since
 # 8.12.2. A NEW name rather than a new shape under the old one: a blob written
 # before this is keyed by bare chat id and cannot say which account a count
@@ -739,7 +801,7 @@ def _preview_text(text: str | None) -> str | None:
     return folded
 
 
-def _chat_preview(row: Any, chat_type: str | None) -> dict[str, Any]:
+def _chat_preview(row: Any, chat_type: str | None, senders: SenderSource) -> dict[str, Any]:
     """One chat-list preview from a row of ``_attach_chat_previews``' query."""
     raw = _raw_data_dict(row.raw_data) or {}
     text = _preview_text(row.text)
@@ -772,7 +834,15 @@ def _chat_preview(row: Any, chat_type: str | None) -> dict[str, Any]:
             sender = "You"
         elif chat_type != PRIVATE_CHAT_TYPE:
             first_name = row.first_name.strip() if isinstance(row.first_name, str) else ""
-            sender = first_name or resolve_sender_display_name(row.sender_name, None, row.last_name, row.username)
+            stored_name = None
+            if senders is not SenderSource.ARCHIVE:
+                # The name the account stored on the message comes first.
+                stored_name = resolve_sender_display_name(row.sender_name, None, None, None)
+            sender = (
+                stored_name
+                or first_name
+                or resolve_sender_display_name(row.sender_name, None, row.last_name, row.username)
+            )
     return {
         "message_id": row.id,
         "date": row.date,
@@ -2329,6 +2399,7 @@ class DatabaseAdapter:
         scope: ChatScope | None = None,
         fold_shared: bool = False,
         with_preview: bool = False,
+        senders: SenderSource | None = None,
     ) -> list[dict[str, Any]]:
         """Get chats with their last message date, with optional pagination and search.
 
@@ -2360,6 +2431,8 @@ class DatabaseAdapter:
                 list shows it (see ``_attach_chat_previews``). Only the viewer's
                 chat list asks for it.
         """
+        if with_preview and senders is None:
+            raise TypeError("get_all_chats(with_preview=True) needs senders")
         async with self.db_manager.async_session_factory() as session:
             # Last message date, as a CORRELATED scalar subquery — one
             # idx_messages_chat_date_desc seek per chat row returned.
@@ -2460,12 +2533,12 @@ class DatabaseAdapter:
                 }
                 chats.append(chat_dict)
             if with_preview:
-                await self._attach_chat_previews(session, chats)
+                await self._attach_chat_previews(session, chats, senders)
         if fold_shared:
             await self._attach_chat_accounts(chats, scope=scope)
         return chats
 
-    async def _attach_chat_previews(self, session, chats: list[dict[str, Any]]) -> None:
+    async def _attach_chat_previews(self, session, chats: list[dict[str, Any]], senders: SenderSource) -> None:
         """Give every row in ``chats`` its ``preview``, in place, in ONE query.
 
         The preview is the chat's newest message NOT deleted in Telegram, which
@@ -2480,7 +2553,7 @@ class DatabaseAdapter:
         rides the index, so the scan stops at the first row that is neither
         another account's copy nor deleted), one primary-key lookup, one
         ``idx_media_message`` probe for the media kind and primary-key probes of
-        ``users`` for the sender's names. A chat whose whole tail
+        the sender's names (``_sender_details``). A chat whose whole tail
         was deleted walks back through that tail; the archive keeps no index on
         ``is_deleted`` because every other read wants deleted rows too.
 
@@ -2496,7 +2569,8 @@ class DatabaseAdapter:
           stored (``photo``, ``voice``, ``geo``, ``contact`` ...) or ``message``
           when a message has neither text nor a media row (media capture off).
         * ``sender``: ``"You"`` for the account's own message in a private chat
-          or a group, the sender's first name for anyone else in a group, and
+          or a group, the sender's first name for anyone else in a group (the
+          name stored on the message first with ``SenderSource.ACCOUNT``), and
           None in a channel, in a private chat for the other person, and for a
           service row, whose sentence already names its actor.
         * ``action`` / ``action_title``: a service row's ``action_type`` and
@@ -2538,11 +2612,13 @@ class DatabaseAdapter:
             .scalar_subquery()
         )
 
+        sender, is_sender = _sender_details(senders)
+
         def sender_column(column):
             # A primary-key probe per row, never a join: PostgreSQL estimates the
             # page as one row and joined users by a sequential scan per preview,
             # which grows with every person the archive has ever seen.
-            return select(column).where(User.id == Message.sender_id).correlate(Message).scalar_subquery()
+            return select(column).where(is_sender).correlate(Message).scalar_subquery()
 
         stmt = (
             select(
@@ -2556,9 +2632,9 @@ class DatabaseAdapter:
                 Message.sender_name,
                 Message.is_outgoing,
                 Message.raw_data,
-                sender_column(User.first_name).label("first_name"),
-                sender_column(User.last_name).label("last_name"),
-                sender_column(User.username).label("username"),
+                sender_column(sender.first_name).label("first_name"),
+                sender_column(sender.last_name).label("last_name"),
+                sender_column(sender.username).label("username"),
                 media_type.label("media_type"),
             )
             .select_from(Chat)
@@ -2577,7 +2653,7 @@ class DatabaseAdapter:
         for chat in chats:
             row = previews.get((chat["account_id"], chat["id"]))
             if row is not None:
-                chat["preview"] = _chat_preview(row, chat.get("type"))
+                chat["preview"] = _chat_preview(row, chat.get("type"), senders)
 
     async def _attach_chat_accounts(self, chats: list[dict[str, Any]], *, scope: ChatScope | None) -> None:
         """Give every row in ``chats`` its ``accounts`` list, in place.
@@ -3171,6 +3247,38 @@ class DatabaseAdapter:
             result = await session.execute(stmt)
             return [{"photo_id": row.photo_id, "seen_at": row.seen_at} for row in result]
 
+    async def get_recorded_avatar_photos(self, pairs: Iterable[tuple[int, int]]) -> dict[tuple[int, int], list[int]]:
+        """The photo ids each account recorded for a chat or user id, best first, keyed by ``(account_id, id)``.
+
+        The photo on the account's own chat row comes first, then the earlier
+        ones from its history, newest first. A pair whose photo the account saw
+        removed, or that it never recorded, is not in the result.
+        """
+        wanted = sorted({(int(account_id), int(chat_id)) for account_id, chat_id in pairs})
+        if not wanted:
+            return {}
+        async with self.db_manager.async_session_factory() as session:
+            photos: dict[tuple[int, int], list[int]] = {}
+            current = select(Chat.account_id, Chat.id, Chat.avatar_photo_id).where(
+                tuple_(Chat.account_id, Chat.id).in_(wanted), Chat.avatar_photo_id.is_not(None)
+            )
+            for row in await session.execute(current):
+                photos[(row.account_id, row.id)] = [row.avatar_photo_id]
+            history = (
+                select(AvatarHistory.account_id, AvatarHistory.chat_id, AvatarHistory.photo_id)
+                .where(tuple_(AvatarHistory.account_id, AvatarHistory.chat_id).in_(wanted))
+                .order_by(AvatarHistory.seen_at.desc(), AvatarHistory.id.desc())
+            )
+            removed: set[tuple[int, int]] = set()
+            for row in await session.execute(history):
+                key = (row.account_id, row.chat_id)
+                if row.photo_id is None:
+                    if key not in photos:
+                        removed.add(key)
+                elif key not in removed and row.photo_id not in photos.setdefault(key, []):
+                    photos[key].append(row.photo_id)
+            return photos
+
     async def get_avatar_removals(self, pairs: Iterable[tuple[int, int]]) -> set[tuple[int, int]]:
         """The ``(account_id, chat_id)`` pairs whose newest avatar sighting is a removal.
 
@@ -3454,6 +3562,15 @@ class DatabaseAdapter:
             if len(chat_ids) > 1:
                 logger.warning(f"Message {message_id} found in {len(chat_ids)} chats, skipping ambiguous deletion")
             return None
+
+    async def get_forward_from_name(self, chat_id: int, message_id: int, *, account_id: int) -> str | None:
+        """The forward name ``account_id``'s copy of a message already stores, or None."""
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(Message.raw_data).where(
+                Message.account_id == account_id, Message.chat_id == chat_id, Message.id == message_id
+            )
+            name = (_raw_data_dict(await session.scalar(stmt)) or {}).get("forward_from_name")
+            return name if _is_nonblank_text(name) else None
 
     async def get_message_sender_id(
         self, chat_id: int, message_id: int, *, account_id: int | None = None
@@ -5195,6 +5312,7 @@ class DatabaseAdapter:
         before_key: tuple[int, str] | None = None,
         after_key: tuple[int, str] | None = None,
         account_id: int | None = None,
+        senders: SenderSource,
     ) -> dict[str, Any]:
         """
         Get paginated media records for a chat with cursor-based pagination.
@@ -5252,6 +5370,7 @@ class DatabaseAdapter:
         if before_id and after_id:
             raise ValueError("before_id and after_id are mutually exclusive")
 
+        sender, is_sender = _sender_details(senders)
         forward = bool(after_id or after_key)
         cursor_token = after_id if forward else before_id
         cursor_key = after_key if forward else before_key
@@ -5344,9 +5463,9 @@ class DatabaseAdapter:
                     Message.text,
                     Message.is_deleted,
                     Message.deleted_at,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
                 )
                 .join(
                     page_keys,
@@ -5360,7 +5479,7 @@ class DatabaseAdapter:
                         Media.chat_id == Message.chat_id,
                     ),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .order_by(*order_by)
             )
             result = await session.execute(stmt)
@@ -7843,7 +7962,14 @@ class DatabaseAdapter:
     # ========== Web Viewer Operations ==========
 
     async def _attach_reply_metadata(
-        self, session, chat_id: int, messages: list[dict[str, Any]], account_id: int | None = None
+        self,
+        session,
+        chat_id: int,
+        messages: list[dict[str, Any]],
+        account_id: int | None = None,
+        *,
+        row_accounts: Sequence[int],
+        senders: SenderSource,
     ) -> None:
         """Resolve the reply targets of a whole page in ONE query (#268).
 
@@ -7865,11 +7991,15 @@ class DatabaseAdapter:
         The media kind rides along as a correlated scalar subquery (first media
         row per message) rather than a join, which would multiply rows for
         albums, and never as a per-row lookup.
+
+        ``row_accounts`` names the account of each message, in order: without an
+        ``account_id`` two accounts' copies share a chat id and message ids.
         """
         reply_ids_needed = {msg["reply_to_msg_id"] for msg in messages if msg.get("reply_to_msg_id")}
         if not reply_ids_needed:
             return
 
+        sender, is_sender = _sender_details(senders)
         reply_media_type = (
             select(Media.type)
             .where(
@@ -7882,25 +8012,26 @@ class DatabaseAdapter:
         )
         reply_stmt = (
             select(
+                Message.account_id,
                 Message.id,
                 Message.text,
                 Message.sender_name,
-                User.first_name,
-                User.last_name,
-                User.username,
+                sender.first_name,
+                sender.last_name,
+                sender.username,
                 reply_media_type,
                 Message.raw_data,
             )
-            .outerjoin(User, Message.sender_id == User.id)
+            .outerjoin(sender, is_sender)
             .where(and_(Message.chat_id == chat_id, Message.id.in_(reply_ids_needed)))
         )
         if account_id is not None:
             reply_stmt = reply_stmt.where(Message.account_id == account_id)
         reply_result = await session.execute(reply_stmt)
-        reply_rows: dict[int, dict[str, Any]] = {}
+        reply_rows: dict[tuple[int, int], dict[str, Any]] = {}
         for row in reply_result:
             payload_kind, venue_title = _reply_card_kind(row.raw_data)
-            reply_rows[row.id] = {
+            reply_rows[(row.account_id, row.id)] = {
                 "text": row.text,
                 "sender_name": resolve_sender_display_name(
                     row.sender_name, row.first_name, row.last_name, row.username
@@ -7911,10 +8042,10 @@ class DatabaseAdapter:
                 "venue_title": venue_title,
             }
 
-        for msg in messages:
+        for account, msg in zip(row_accounts, messages, strict=True):
             if not msg.get("reply_to_msg_id"):
                 continue
-            reply_row = reply_rows.get(msg["reply_to_msg_id"])
+            reply_row = reply_rows.get((account, msg["reply_to_msg_id"]))
             msg["reply_to_sender_name"] = reply_row["sender_name"] if reply_row else None
             msg["reply_to_media_type"] = reply_row["media_type"] if reply_row else None
             if reply_row and reply_row["venue_title"]:
@@ -8889,6 +9020,7 @@ class DatabaseAdapter:
         hide_pending_media: bool = False,
         hide_service: bool = False,
         pending_media_max_attempts: int | None = None,
+        senders: SenderSource,
     ) -> list[dict[str, Any]]:
         """
         Get messages with user info and media info for web viewer.
@@ -8940,6 +9072,7 @@ class DatabaseAdapter:
         # Padding is not part of the query: the ILIKE fallback would otherwise
         # match " : " literally while the count route matched ":".
         search = (search or "").strip() or None
+        sender, is_sender = _sender_details(senders)
         async with self.db_manager.async_session_factory() as session:
             # Build query with joins - v6.0.0: join on composite key
             # No Media join here: a message can carry SEVERAL media rows (a
@@ -8948,17 +9081,17 @@ class DatabaseAdapter:
             # join meant a page of 50 could deliver far fewer distinct
             # messages — measured 50 rows / 30 messages with 10 three-media
             # heads. Media is batch-attached below from the page's id set,
-            # the same shape versions and reactions already use. The User
-            # join stays: users.id is unique, so it cannot multiply.
+            # the same shape versions and reactions already use. The sender
+            # join stays: it names a whole primary key, so it cannot multiply.
             stmt = (
                 select(
                     Message,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
-                    User.account_deleted_at.label("sender_account_deleted_at"),
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
+                    sender.account_deleted_at.label("sender_account_deleted_at"),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .where(Message.chat_id == chat_id)
             )
 
@@ -9121,7 +9254,9 @@ class DatabaseAdapter:
             for account, msg in zip(row_accounts, messages, strict=True):
                 msg["snapshots"] = self._snapshots_for_row(msg, newest_snapshots.get((account, msg["id"]), {}))
 
-            await self._attach_reply_metadata(session, chat_id, messages, account_id)
+            await self._attach_reply_metadata(
+                session, chat_id, messages, account_id, row_accounts=row_accounts, senders=senders
+            )
 
             for msg in messages:
                 msg["version_count"] = version_counts.get(msg["id"], 0)
@@ -9382,6 +9517,7 @@ class DatabaseAdapter:
         topic_id: int | None = None,
         *,
         account_id: int | None = None,
+        senders: SenderSource,
     ) -> dict[str, Any] | None:
         """
         Find message by date with full user/media joins for web viewer.
@@ -9393,18 +9529,20 @@ class DatabaseAdapter:
             target_date: Target date to find message for
             topic_id: Optional forum topic ID to filter messages by thread
             account_id: If set, only this account's messages (None = unscoped until phase 4)
+            senders: Where the sender's details come from
 
         Returns:
             Message dictionary with user and media info, or None
         """
+        sender, is_sender = _sender_details(senders)
         async with self.db_manager.async_session_factory() as session:
             base_stmt = (
                 select(
                     Message,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
-                    User.account_deleted_at.label("sender_account_deleted_at"),
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
+                    sender.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -9417,7 +9555,7 @@ class DatabaseAdapter:
                     Media.skip_reason.label("media_skip_reason"),
                     Media.downloaded.label("media_downloaded"),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .outerjoin(
                     Media,
                     and_(
@@ -9488,7 +9626,9 @@ class DatabaseAdapter:
             # Reply quote metadata — same helper, same rule as every other read
             # path. It replaces a text-only lookup that resolved less than the
             # message list did for the very same message.
-            await self._attach_reply_metadata(session, chat_id, [msg], account_id)
+            await self._attach_reply_metadata(
+                session, chat_id, [msg], account_id, row_accounts=[row.Message.account_id], senders=senders
+            )
 
             # Get reactions
             reactions = await self.get_reactions(msg["id"], chat_id, account_id=account_id)
@@ -9577,7 +9717,9 @@ class DatabaseAdapter:
             result = await session.execute(stmt.order_by(Chat.account_id))
             return [self._chat_row_to_dict(chat) for chat in result.scalars()]
 
-    async def get_pinned_messages(self, chat_id: int, *, account_id: int | None = None) -> list[dict[str, Any]]:
+    async def get_pinned_messages(
+        self, chat_id: int, *, account_id: int | None = None, senders: SenderSource
+    ) -> list[dict[str, Any]]:
         """Get all pinned messages for a chat, ordered by date descending (newest first).
 
         v6.0.0: Media is now returned as a nested object from the media table.
@@ -9588,14 +9730,15 @@ class DatabaseAdapter:
         metadata (#268) — otherwise one message renders "Reply to <name>" in the
         list and a bare "Reply to / Message" in the pinned view.
         """
+        sender, is_sender = _sender_details(senders)
         async with self.db_manager.async_session_factory() as session:
             stmt = (
                 select(
                     Message,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
-                    User.account_deleted_at.label("sender_account_deleted_at"),
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
+                    sender.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -9608,7 +9751,7 @@ class DatabaseAdapter:
                     Media.skip_reason.label("media_skip_reason"),
                     Media.downloaded.label("media_downloaded"),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .outerjoin(
                     Media,
                     and_(
@@ -9666,7 +9809,9 @@ class DatabaseAdapter:
                 messages.append(msg)
 
             # One query for the whole pinned list, not one per pinned reply.
-            await self._attach_reply_metadata(session, chat_id, messages, account_id)
+            await self._attach_reply_metadata(
+                session, chat_id, messages, account_id, row_accounts=row_accounts, senders=senders
+            )
 
             # The pinned-only view draws these rows with the chat's renderer, so
             # they carry what the messages page gives a row: the newest kept poll
@@ -9764,6 +9909,7 @@ class DatabaseAdapter:
         to_date: datetime | None = None,
         changed_since: datetime | None = None,
         render: bool = False,
+        senders: SenderSource,
     ):
         """Stream a chat's messages for the viewer's export (async generator).
 
@@ -9801,6 +9947,7 @@ class DatabaseAdapter:
         and ``downloaded`` for the copy; the renderer never writes the path.
         Without it the output is what it always was.
         """
+        sender, is_sender = _sender_details(senders)
         conditions = [Message.chat_id == chat_id]
         if account_id is not None:
             conditions.append(Message.account_id == account_id)
@@ -9825,12 +9972,12 @@ class DatabaseAdapter:
                 Message.is_deleted,
                 Message.deleted_at,
                 Message.raw_data,
-                User.first_name,
-                User.last_name,
-                User.username,
+                sender.first_name,
+                sender.last_name,
+                sender.username,
                 *((Message.reply_to_text, Message.is_pinned) if render else ()),
             )
-            .outerjoin(User, Message.sender_id == User.id)
+            .outerjoin(sender, is_sender)
             .where(*conditions)
             .order_by(*EXPORT_MESSAGE_ORDER)
         )

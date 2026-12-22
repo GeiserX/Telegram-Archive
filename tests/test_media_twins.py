@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import Media
 from telegram_archive.telegram_backup import TelegramBackup
 
@@ -174,7 +175,9 @@ async def test_the_voice_tab_shows_and_counts_the_note_once(real_adapter):
 
     async def voice_tab():
         counts = await real_adapter.get_media_counts(CHAT, account_id=1)
-        page = await real_adapter.get_media_paginated(CHAT, media_types=["voice", "audio"], account_id=1)
+        page = await real_adapter.get_media_paginated(
+            CHAT, media_types=["voice", "audio"], account_id=1, senders=SenderSource.ARCHIVE
+        )
         return counts.get("voice", 0) + counts.get("audio", 0), len(page["items"])
 
     assert await voice_tab() == (3, 3)  # two voice notes, shown and counted as three

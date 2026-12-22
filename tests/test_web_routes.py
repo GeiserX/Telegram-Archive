@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from conftest import scoped_chat_source
 
+from telegram_archive.db.adapter import SenderSource
+
 try:
     os.environ.setdefault("BACKUP_PATH", tempfile.mkdtemp(prefix="ta_test_wr_"))
     from telegram_archive.web import main as web_main
@@ -399,6 +401,7 @@ class TestChatsEndpoint(_WebTestBase):
             scope=None,
             fold_shared=False,
             with_preview=False,
+            senders=None,
         ):
             calls.append(
                 {
@@ -1187,6 +1190,7 @@ class TestMessageByDateEndpoint(_WebTestBase):
             datetime(2025, 6, 14, 22),
             77,
             account_id=1,
+            senders=SenderSource.ARCHIVE,
         )
 
     async def test_rejects_explicit_invalid_timezone(self):

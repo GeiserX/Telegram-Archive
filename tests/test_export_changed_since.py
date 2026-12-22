@@ -21,6 +21,7 @@ pytest.importorskip("httpx")
 
 from httpx import ASGITransport, AsyncClient
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import (
     MediaVersion,
     Message,
@@ -207,13 +208,21 @@ class TestChangedSinceSelection:
 
     async def test_the_viewer_export_keeps_exactly_the_changed_messages(self, real_adapter):
         await _seed(real_adapter)
-        messages = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, changed_since=SINCE)]
+        messages = [
+            m
+            async for m in real_adapter.get_messages_for_export(
+                CHAT, account_id=1, changed_since=SINCE, senders=SenderSource.ARCHIVE
+            )
+        ]
         assert sorted(m["id"] for m in messages) == CHANGED
 
     async def test_each_selected_message_carries_its_whole_history(self, real_adapter):
         await _seed(real_adapter)
         by_id = {
-            m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, changed_since=SINCE)
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(
+                CHAT, account_id=1, changed_since=SINCE, senders=SenderSource.ARCHIVE
+            )
         }
         # The version kept before SINCE is still there beside the later one.
         assert [v["text"] for v in by_id[EDITED]["versions"]] == ["first draft", "second draft"]
@@ -240,7 +249,12 @@ class TestChangedSinceSelection:
     async def test_another_accounts_change_never_selects_this_accounts_copy(self, real_adapter):
         await _seed(real_adapter)
         await _seed_second_account(real_adapter)
-        account_1 = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, changed_since=SINCE)]
+        account_1 = [
+            m
+            async for m in real_adapter.get_messages_for_export(
+                CHAT, account_id=1, changed_since=SINCE, senders=SenderSource.ARCHIVE
+            )
+        ]
         assert sorted(m["id"] for m in account_1) == CHANGED
         unscoped = await real_adapter.get_messages_for_backup_export(CHAT, changed_since=SINCE)
         assert sorted((m["account_id"], m["id"]) for m in unscoped) == sorted(

@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from telegram_archive.db.adapter import SenderSource
+
 # Self-contained bootstrap (same pattern as test_media_download_disposition.py):
 # _get_client reloads telegram_archive.web.main, whose Config creates BACKUP_PATH — defaulting
 # to the read-only "/data" and erroring this module when it runs on its own.
@@ -190,6 +192,7 @@ class TestMediaPaginated:
             before_key=None,
             after_key=None,
             account_id=1,
+            senders=SenderSource.ARCHIVE,
         )
 
     def test_passes_limit(self, anon_env):
@@ -203,6 +206,7 @@ class TestMediaPaginated:
             before_key=None,
             after_key=None,
             account_id=1,
+            senders=SenderSource.ARCHIVE,
         )
 
     def test_passes_before_id(self, anon_env):
@@ -221,6 +225,7 @@ class TestMediaPaginated:
             before_key=(90, "photo"),
             after_key=None,
             account_id=1,
+            senders=SenderSource.ARCHIVE,
         )
 
     def test_passes_after_id(self, anon_env):
@@ -238,6 +243,7 @@ class TestMediaPaginated:
             before_key=None,
             after_key=(2428, "voice"),
             account_id=1,
+            senders=SenderSource.ARCHIVE,
         )
 
     def test_old_full_composite_cursor_resolves_to_no_row(self, anon_env):
@@ -282,6 +288,7 @@ class TestMediaPaginated:
             before_key=None,
             after_key=None,
             account_id=1,
+            senders=SenderSource.ARCHIVE,
         )
 
     def test_items_include_thumb_url(self, anon_env):

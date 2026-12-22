@@ -1679,6 +1679,7 @@ class TestProcessMessage(unittest.TestCase):
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
         self.backup.db = AsyncMock()
+        self.backup.db.get_account_ids = AsyncMock(return_value=[1])
         self.backup.config = MagicMock()
         self.backup.config.should_download_media_for_chat = MagicMock(return_value=False)
         self.backup.client = AsyncMock()
@@ -2624,6 +2625,7 @@ class TestForwardSourceNameResolution(unittest.TestCase):
         self.backup = TelegramBackup.__new__(TelegramBackup)
         self.backup.account_id = 1
         self.backup.db = AsyncMock()
+        self.backup.db.get_account_ids = AsyncMock(return_value=[1])
         self.backup.db.get_user_by_id = AsyncMock(return_value=None)
         self.backup.db.get_chat_by_id = AsyncMock(return_value=None)
         self.backup.config = MagicMock()

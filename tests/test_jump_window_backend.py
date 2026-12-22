@@ -16,7 +16,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Message
 
@@ -54,7 +54,9 @@ async def adapter():
 class TestJumpWindowQueries:
     async def test_lone_before_id_returns_history_window_not_latest_page(self, adapter):
         target = 60
-        rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, before_id=target + 1, limit=50)
+        rows = await adapter.get_messages_paginated(
+            chat_id=CHAT_ID, before_id=target + 1, limit=50, senders=SenderSource.ARCHIVE
+        )
         ids = [r["id"] for r in rows]
 
         # Exclusive bound: the target itself is the newest row of the window.
@@ -63,7 +65,9 @@ class TestJumpWindowQueries:
         assert NEWEST_ID not in ids
 
     async def test_after_id_returns_forward_context_newest_first(self, adapter):
-        rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, after_id=60, limit=50)
+        rows = await adapter.get_messages_paginated(
+            chat_id=CHAT_ID, after_id=60, limit=50, senders=SenderSource.ARCHIVE
+        )
         ids = [r["id"] for r in rows]
 
         # The LIMIT takes the rows closest to the target (61..110), and the
@@ -71,7 +75,9 @@ class TestJumpWindowQueries:
         assert ids == list(range(110, 60, -1))
 
     async def test_after_id_short_page_marks_the_live_tail(self, adapter):
-        rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, after_id=190, limit=50)
+        rows = await adapter.get_messages_paginated(
+            chat_id=CHAT_ID, after_id=190, limit=50, senders=SenderSource.ARCHIVE
+        )
         ids = [r["id"] for r in rows]
 
         assert ids == list(range(NEWEST_ID, 190, -1))
@@ -84,6 +90,8 @@ class TestJumpWindowQueries:
             session.add(Message(id=500, chat_id=-999, date=datetime(2026, 2, 1), text="other chat"))
             await session.commit()
 
-        rows = await adapter.get_messages_paginated(chat_id=CHAT_ID, after_id=190, limit=50)
+        rows = await adapter.get_messages_paginated(
+            chat_id=CHAT_ID, after_id=190, limit=50, senders=SenderSource.ARCHIVE
+        )
         assert all(r["chat_id"] == CHAT_ID for r in rows)
         assert 500 not in [r["id"] for r in rows]

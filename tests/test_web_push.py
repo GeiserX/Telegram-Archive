@@ -9,6 +9,8 @@ import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from telegram_archive.db.adapter import SenderSource
+
 try:
     import telegram_archive.web.push as push_mod
     from telegram_archive.web.push import PushNotificationManager, validate_push_endpoint
@@ -324,14 +326,14 @@ class TestSendNotification(unittest.IsolatedAsyncioTestCase):
     async def test_returns_zero_when_not_enabled(self):
         """send_notification returns 0 when push is not enabled."""
         mgr = _make_manager(push_setting="off")
-        result = await mgr.send_notification("title", "body")
+        result = await mgr.send_notification("title", "body", account_body="account body")
         self.assertEqual(result, 0)
 
     async def test_returns_zero_when_no_subscriptions(self):
         """send_notification returns 0 when there are no subscribers."""
         mgr = _make_enabled_manager()
         mgr.get_subscriptions = AsyncMock(return_value=[])
-        result = await mgr.send_notification("title", "body")
+        result = await mgr.send_notification("title", "body", account_body="account body")
         self.assertEqual(result, 0)
 
     async def test_sends_to_all_subscriptions(self):
@@ -344,7 +346,7 @@ class TestSendNotification(unittest.IsolatedAsyncioTestCase):
         mgr.get_subscriptions = AsyncMock(return_value=subs)
 
         with patch("telegram_archive.web.push.webpush") as mock_webpush:
-            result = await mgr.send_notification("Test", "Hello", chat_id=123)
+            result = await mgr.send_notification("Test", "Hello", chat_id=123, account_body="account body")
 
         self.assertEqual(result, 2)
         self.assertEqual(mock_webpush.call_count, 2)
@@ -364,7 +366,7 @@ class TestSendNotification(unittest.IsolatedAsyncioTestCase):
         mock_response.status_code = 410
 
         with patch("telegram_archive.web.push.webpush", side_effect=WebPushException("Gone", response=mock_response)):
-            result = await mgr.send_notification("Test", "Expired")
+            result = await mgr.send_notification("Test", "Expired", account_body="account body")
 
         self.assertEqual(result, 0)
         mgr.unsubscribe.assert_awaited_once_with("https://push.example.com/expired")
@@ -386,7 +388,7 @@ class TestSendNotification(unittest.IsolatedAsyncioTestCase):
         with patch(
             "telegram_archive.web.push.webpush", side_effect=WebPushException("Forbidden", response=mock_response)
         ):
-            result = await mgr.send_notification("Test", "Blocked")
+            result = await mgr.send_notification("Test", "Blocked", account_body="account body")
 
         self.assertEqual(result, 0)
         mgr.unsubscribe.assert_awaited_once()
@@ -394,11 +396,19 @@ class TestSendNotification(unittest.IsolatedAsyncioTestCase):
     async def test_payload_includes_required_fields(self):
         """send_notification payload includes title, body, icon, tag, data, timestamp."""
         mgr = _make_enabled_manager()
-        subs = [{"endpoint": "https://push.example.com/s", "keys": {"p256dh": "k", "auth": "a"}}]
+        subs = [
+            {
+                "endpoint": "https://push.example.com/s",
+                "keys": {"p256dh": "k", "auth": "a"},
+                "senders": SenderSource.ARCHIVE,
+            }
+        ]
         mgr.get_subscriptions = AsyncMock(return_value=subs)
 
         with patch("telegram_archive.web.push.webpush") as mock_webpush:
-            await mgr.send_notification("Title", "Body", chat_id=42, icon="/icon.png", tag="my-tag")
+            await mgr.send_notification(
+                "Title", "Body", chat_id=42, icon="/icon.png", tag="my-tag", account_body="account body"
+            )
 
         call_kwargs = mock_webpush.call_args
         payload = json.loads(call_kwargs.kwargs["data"] if "data" in call_kwargs.kwargs else call_kwargs[1]["data"])
@@ -431,6 +441,7 @@ class TestNotifyNewMessage(unittest.IsolatedAsyncioTestCase):
             sender_name="Alice",
             message_text=long_text,
             message_id=99,
+            account_sender_name="Account Name",
         )
 
         call_kwargs = mgr.send_notification.call_args.kwargs
@@ -449,6 +460,7 @@ class TestNotifyNewMessage(unittest.IsolatedAsyncioTestCase):
             sender_name="Bob",
             message_text="Hello",
             message_id=10,
+            account_sender_name="Account Name",
         )
 
         call_kwargs = mgr.send_notification.call_args.kwargs
@@ -466,6 +478,7 @@ class TestNotifyNewMessage(unittest.IsolatedAsyncioTestCase):
             sender_name="",
             message_text="Hi",
             message_id=5,
+            account_sender_name="Account Name",
         )
 
         call_kwargs = mgr.send_notification.call_args.kwargs
@@ -484,6 +497,7 @@ class TestNotifyNewMessage(unittest.IsolatedAsyncioTestCase):
             sender_name="X",
             message_text="msg",
             message_id=7,
+            account_sender_name="Account Name",
         )
 
         call_kwargs = mgr.send_notification.call_args.kwargs

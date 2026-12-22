@@ -30,7 +30,7 @@ pytest.importorskip("bs4")
 
 from httpx import ASGITransport, AsyncClient
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import (
     Media,
@@ -527,7 +527,7 @@ class TestJsonUnchanged:
     async def test_without_render_the_adapter_yields_the_same_keys(self, viewer):
         keys = set()
         media_keys = set()
-        async for msg in web_main.db.get_messages_for_export(CHAT, account_id=1):
+        async for msg in web_main.db.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE):
             keys |= set(msg)
             for media in msg["media"]:
                 media_keys |= set(media)
@@ -562,10 +562,16 @@ class TestRoundTrip:
         try:
             importer = TelegramImporter(fresh, str(tmp_path / "fresh_media"), account_id=1)
             await importer.run(str(target / TOP), chat_id_override=CHAT)
-            back = {m["id"]: m async for m in fresh.get_messages_for_export(CHAT, account_id=1)}
+            back = {
+                m["id"]: m
+                async for m in fresh.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+            }
         finally:
             await manager.close()
-        original = {m["id"]: m async for m in web_main.db.get_messages_for_export(CHAT, account_id=1)}
+        original = {
+            m["id"]: m
+            async for m in web_main.db.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         assert set(back) == set(original)
         for message_id, msg in original.items():
             assert (back[message_id]["text"] or "") == (msg["text"] or ""), message_id

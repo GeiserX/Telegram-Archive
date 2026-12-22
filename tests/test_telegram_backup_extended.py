@@ -4199,6 +4199,7 @@ class TestProcessMessageServiceText(unittest.TestCase):
         self.backup = _make_backup()
         # Subject resolution defaults: unknown everywhere -> "Someone ..." texts.
         self.backup.db.get_user_by_id = AsyncMock(return_value=None)
+        self.backup.db.get_account_ids = AsyncMock(return_value=[1])
         self.backup.client.get_entity = AsyncMock(side_effect=RuntimeError("unavailable"))
 
     def _service_message(self, msg_id, action, *, sender_first, sender_id, text=""):
