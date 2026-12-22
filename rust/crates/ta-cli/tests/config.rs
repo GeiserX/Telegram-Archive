@@ -341,7 +341,6 @@ fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
 
 #[test]
 fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
-    use std::io::Read;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 

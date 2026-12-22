@@ -164,8 +164,8 @@ mod tests {
             let error = presses
                 .check(&client, 1, start + Duration::from_millis(elapsed))
                 .unwrap_err();
-            assert_eq!(error.2, Some(wait));
-            assert!(error.1.ends_with(phrase));
+            assert_eq!(error.retry_after, Some(wait));
+            assert!(error.detail.ends_with(phrase));
         }
         presses.check(&client, 1, start + WINDOW).unwrap();
     }

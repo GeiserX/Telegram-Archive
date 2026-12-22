@@ -714,46 +714,50 @@ async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_head
     }
 
     // 2. Provider error body echoing client secret + auth code + newline, plus forged X-Forwarded-For.
-    let cfg = settings(&[
+    let mut cfg = settings(&[
         ("OIDC_CLIENT_SECRET", "SYNTHETIC_CLIENT_SECRET_999"),
         ("TRUST_PROXY_HEADERS", "true"),
     ]);
     let body = "invalid_client: SYNTHETIC_CLIENT_SECRET_999 code=SYNTHETIC_AUTH_CODE_888\nERROR - forged second line";
-    let app = with_http(&db, cfg, move |req| {
-        let path = req.uri().path().to_owned();
-        async move {
-            match path.as_str() {
-                "/tenant/.well-known/openid-configuration" => Ok(response(metadata())),
-                "/keys" => Ok(response(json!({"keys": []}))),
-                "/token" => Ok(http::Response::builder()
-                    .status(400)
-                    .body(body.as_bytes().to_vec())
-                    .unwrap()),
-                _ => Ok(http::Response::builder()
-                    .status(404)
-                    .body(Vec::new())
-                    .unwrap()),
+    cfg.oidc
+        .as_mut()
+        .unwrap()
+        .mock(move |req| match req.uri().path() {
+            "/tenant/.well-known/openid-configuration" => response(document()),
+            "/keys" => {
+                let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+                response(json!({"keys":[{
+                    "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
+                    "alg":"EdDSA","kid":"test","use":"sig"
+                }]}))
             }
-        }
-    });
-    let started = request(&app, START, "", &[], 302).await;
-    let state_cookie = cookie(&started.headers, "oidc_state");
-    let query = started.headers["location"]
-        .to_str()
-        .unwrap()
-        .split_once('?')
-        .unwrap()
-        .1;
-    let state: String = form_urlencoded::parse(query.as_bytes())
+            "/token" => http::Response::builder()
+                .status(400)
+                .body(body.as_bytes().to_vec())
+                .unwrap(),
+            other => panic!("unexpected path {other}"),
+        });
+    let a = app(&db, cfg);
+    let started = request(&a, START, "", &[], 302).await;
+    let loc = Url::parse(started.headers[header::LOCATION].to_str().unwrap()).unwrap();
+    let state = loc
+        .query_pairs()
         .find(|(k, _)| k == "state")
         .unwrap()
         .1
         .into_owned();
-    let cb = format!("{CALLBACK}?code=SYNTHETIC_AUTH_CODE_888&state={state}");
+    let state_cookie = started.headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cb = format!("/api/oidc/callback?code=SYNTHETIC_AUTH_CODE_888&state={state}");
     let lines = crate::log::capture(|| async {
         failed(
             &request(
-                &app,
+                &a,
                 &cb,
                 "",
                 &[
