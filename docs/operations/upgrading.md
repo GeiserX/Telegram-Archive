@@ -202,7 +202,7 @@ docker compose logs telegram-backup | grep -E 'Database schema is up to date|Cap
 
 Starting both services together is not safe during the upgrade, whichever service reaches the database first. If the viewer reaches a SQLite database first, `docker compose up -d --wait` returns at once and the viewer looks healthy, but writes such as logins can hang up to `DATABASE_TIMEOUT` or fail until the migration ends. If the backup takes the database first, when a viewer startup operation is still running after 15 seconds, the viewer logs `Viewer startup pending (15s elapsed, database operation in progress)` and updates the elapsed time every 15 seconds. Shorter operations can finish silently. Once the database reports contention (for SQLite, when `DATABASE_TIMEOUT` expires), the viewer logs `Waiting for the backup to finish the database migration…` with the elapsed time and the database error code. It retries automatically. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
 
-Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log.
+Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. With `LOG_LEVEL=WARNING` or higher, `Capture mode` does not appear, so wait only for `Database schema is up to date.`
 
 ```bash
 docker compose up -d telegram-viewer
@@ -263,7 +263,7 @@ To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). Returning 
     docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
     ```
 
-    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. The container is healthy while a long migration works, so `--wait` can return before it ends. Until both lines appear, follow the log with `docker compose logs -f telegram-backup`.
+    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. With `LOG_LEVEL=WARNING` or higher, `Capture mode` does not appear, so wait only for `Database schema is up to date.` The container is healthy while a long migration works, so `--wait` can return before it ends. Until both lines appear, follow the log with `docker compose logs -f telegram-backup`.
 
     ```bash
     docker compose up -d telegram-viewer

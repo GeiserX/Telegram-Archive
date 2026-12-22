@@ -638,7 +638,7 @@ impl Config {
         if self.log_chat_titles {
             lines.push((
                 LogLevel::Warning,
-                "LOG_CHAT_TITLES exposes chat titles and replay identifiers in logs".into(),
+                "LOG_CHAT_TITLES exposes chat titles in logs".into(),
             ));
         }
         if self.verify_media {

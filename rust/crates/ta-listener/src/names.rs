@@ -11,8 +11,11 @@ use crate::{NotificationType, delivery::Outlet, store, wire};
 use chrono::NaiveDateTime;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
-use serde_json::json;
-use std::sync::{Arc, Mutex, PoisonError};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 use ta_db::Database;
 use ta_telegram::{Backup, Error, PeerId, Result, Retry, tl::types};
 use tokio::{
@@ -209,6 +212,8 @@ impl SenderLookup {
             if let Err(Error::Flood { seconds, .. }) = reply {
                 // As 9.x: so many waits, each at most so long, then no name.
                 let pause = self.retry.after_flood(person.floods, seconds);
+                self.retry
+                    .log_flood("get_sender", person.floods, seconds, pause);
                 self.paused = self.paused.max(Instant::now().checked_add(pause));
                 person.floods += 1;
                 person.asked = false;
@@ -241,7 +246,8 @@ impl SenderLookup {
     }
 
     /// Write the name into the rows and tell the viewer about those it shows:
-    /// the name for a row that took it, and the end of the wait for any other.
+    /// the name for a row that has one by now, and the end of the wait for any
+    /// other. A backup may have stored the name during the lookup.
     /// A failed write leaves the rows without a name.
     async fn finish(&self, mut rows: Vec<Unnamed>, profile: Option<types::User>) {
         if let Some(user) = &profile
@@ -253,9 +259,16 @@ impl SenderLookup {
         let name = named.as_ref().map(wire::user);
         let name = name.and_then(|user| ta_messages::sender_display_name(&user));
         for row in rows.extract_if(.., |r| r.held) {
+            let mut stored = None;
+            if name.is_none() {
+                stored = self.shown(&row, false).await;
+            }
+            let name = name.as_deref().or(stored.as_ref().and_then(sender_name));
             let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
-            outlet.release((row.chat, row.message), name.as_deref(), true);
+            outlet.release((row.chat, row.message), name, true);
         }
+        // A message that came twice waits twice. One event gives its name.
+        let mut told = HashSet::new();
         for batch in rows.chunks(BATCH) {
             let filled = match &named {
                 Some(user) => store::name_rows(&self.db, self.account, self.owner, user, batch)
@@ -265,9 +278,11 @@ impl SenderLookup {
             };
             for (i, row) in batch.iter().enumerate().filter(|(_, r)| r.shown) {
                 let mut event = None;
-                if filled.get(i) == Some(&true) {
-                    let read = store::name_event(&self.db, self.account, row.chat, row.message);
-                    event = read.await.ok().flatten();
+                if !told.contains(&(row.chat, row.message)) {
+                    event = self.shown(row, filled.get(i) == Some(&true)).await;
+                }
+                if event.is_some() {
+                    told.insert((row.chat, row.message));
                 }
                 let event = event.unwrap_or_else(
                     || json!({"chat_id":row.chat,"message_id":row.message,"name_pending":false}),
@@ -279,6 +294,23 @@ impl SenderLookup {
             }
         }
     }
+
+    /// The event for a row that this lookup filled, or that has its sender's
+    /// name from another writer.
+    async fn shown(&self, row: &Unnamed, filled: bool) -> Option<Value> {
+        if !filled && row.user != row.sender {
+            return None;
+        }
+        let event = store::name_event(&self.db, self.account, row).await;
+        let event = event.ok().flatten();
+        event.filter(|event| filled || sender_name(event).is_some())
+    }
+}
+
+fn sender_name(event: &Value) -> Option<&str> {
+    event["sender_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
 }
 
 impl Outlet {

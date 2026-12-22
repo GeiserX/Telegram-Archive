@@ -10,6 +10,7 @@ mod messages;
 mod mtproxy;
 mod pages;
 mod retry;
+use retry::Call;
 pub use retry::{Backoff, Retry};
 mod store;
 pub mod telethon;
@@ -110,6 +111,23 @@ pub enum Error {
 }
 
 impl Error {
+    /// The error for a log line: no path, and no text that names a peer.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::File(e) => format!("I/O error ({:?})", e.kind()),
+            Self::StoreHeld(_) => "the session file is in use".into(),
+            Self::Flood { seconds, .. } => format!("FloodWait of {seconds}s"),
+            Self::Rpc { code, name, .. }
+                if !name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                format!("Telegram RPC {code}")
+            }
+            other => other.to_string(),
+        }
+    }
+
     /// Telegram reports the stored location of a media file as unavailable or
     /// invalid. A fresh message gives a new location, so the download loops
     /// refresh and try again, as 9.x does (media_errors.py:27-41). Map
@@ -205,11 +223,19 @@ impl Backup<'_> {
     }
 
     async fn read_in<R: RemoteCall>(&self, dc: i32, request: &R) -> Result<R::Return> {
-        let mut failures = 0;
+        self.read_as(Call::of::<R>(), dc, request).await
+    }
+
+    async fn read_as<R: RemoteCall>(&self, call: Call, dc: i32, request: &R) -> Result<R::Return> {
+        let mut attempts = self.retry.attempts(call);
         loop {
+            let mut lost = false;
             let sent = self.wire.send(dc, request.to_bytes());
             let failure = match tokio::time::timeout(Duration::from_secs(60), sent).await {
-                Ok(Ok(bytes)) => return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol),
+                Ok(Ok(bytes)) => {
+                    attempts.answered();
+                    return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol);
+                }
                 // Only an unregistered foreign key permits a media authorization exchange.
                 Ok(Err(InvocationError::Rpc(e)))
                     if e.code == 401
@@ -222,11 +248,14 @@ impl Backup<'_> {
                         value: e.value,
                     });
                 }
-                Ok(Err(e)) => self.read_error(e),
+                Ok(Err(e)) => {
+                    let failure = self.read_error(e);
+                    lost = matches!(failure, Error::Disconnected);
+                    failure
+                }
                 Err(_) => Error::Disconnected,
             };
-            self.retry.wait(failures, failure).await?;
-            failures += 1;
+            attempts.wait(failure, lost).await?;
         }
     }
 }

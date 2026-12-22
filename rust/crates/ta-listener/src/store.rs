@@ -192,24 +192,21 @@ pub(super) async fn name_rows(
 /// The event that gives an open page the sender's name. It repeats the edit
 /// fields as they are stored now, so it announces no edit. None for a message
 /// deleted meanwhile.
-pub(super) async fn name_event(
-    db: &Database,
-    account: i32,
-    chat: i64,
-    message: i64,
-) -> Result<Option<Value>> {
+pub(super) async fn name_event(db: &Database, account: i32, r: &Unnamed) -> Result<Option<Value>> {
     type Shown = (Option<String>, Option<String>, Option<Time>, Option<i32>);
     let row: Option<Shown> = read!(
         *db,
         fetch_optional,
         "SELECT sender_name,text,edit_date,edit_hide FROM messages
-         WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND is_deleted=0",
+         WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND sender_id=$4 AND created_at=$5 AND is_deleted=0",
         account,
-        chat,
-        message
+        r.chat,
+        r.message,
+        r.sender,
+        Stamp(r.created)
     );
     Ok(row.map(|(name, text, edited, hidden)| {
-        json!({"chat_id":chat,"message_id":message,"new_text":text,
+        json!({"chat_id":r.chat,"message_id":r.message,"new_text":text,
             "edit_date":edited.map(|d| d.format("%FT%T").to_string()),
             "edit_hide":hidden,"sender_name":name})
     }))

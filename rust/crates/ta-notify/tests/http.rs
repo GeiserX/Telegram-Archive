@@ -830,10 +830,7 @@ async fn sqlite_push_times_out_when_viewer_stalls_response_body() {
 /// What the archive prints about webhooks. The test runs itself again as a
 /// child process, because the program's logger belongs to one process.
 mod lines {
-    use std::{
-        process::{Command, Stdio},
-        time::Duration,
-    };
+    use std::process::{Command, Stdio};
     use ta_notify::event_webhook::*;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
 
@@ -865,7 +862,8 @@ mod lines {
                     peer.readable().await.unwrap();
                     let _ = peer.try_read(&mut [0; 4096]);
                     let _ = peer.write_all(head.as_bytes()).await;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    // Then stay until the client has the answer and leaves.
+                    let _ = tokio::io::copy(&mut peer, &mut tokio::io::sink()).await;
                 });
             }
         });

@@ -8,7 +8,12 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
+#[cfg(any(test, feature = "test-log"))]
+mod captured;
 mod lines;
+mod replay;
+#[cfg(any(test, feature = "test-log"))]
+pub use captured::{Captured, capture};
 pub use lines::{log_archive, log_line, log_line_to, log_viewer};
 pub use log::Level;
 

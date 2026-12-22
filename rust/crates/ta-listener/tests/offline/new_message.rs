@@ -56,6 +56,7 @@ scenarios! {
     a_replay_after_a_failed_media_write_sends_no_second_event
     a_late_name_is_in_the_one_event
     a_lookup_without_a_name_still_sends_the_event
+    a_name_stored_during_the_lookup_is_in_the_event
     an_edit_and_a_deletion_wait_behind_their_new_message
     a_failed_lookup_releases_every_waiting_event_in_order
     a_lookup_that_ends_at_its_limit_releases_them_too
@@ -104,6 +105,19 @@ async fn live<'a>(db: &Database, cfg: &'a Config) -> Listener<'a> {
         .unwrap()
         .with_delivery(viewer)
         .unwrap()
+}
+
+/// Closes the delivery on a clock that stands still, so that a slow machine
+/// does not reach the 2 seconds the listener gives it.
+async fn stop(l: &mut Listener<'_>) {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    // Tokio moves a paused clock forward only while no blocking task runs.
+    let hold = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(60)));
+    tokio::time::pause();
+    l.close_delivery().await;
+    tokio::time::resume();
+    drop(done);
+    let _ = hold.await;
 }
 
 /// The events so far. It waits until there are `count`, then a little longer
@@ -181,12 +195,12 @@ fn bare(id: i32, sender: i64) -> UpdateAndPeers {
     envelope(vec![new(hello(id, sender))], vec![])
 }
 
-/// Names each person after the id, except those whose request hangs: for ever,
-/// or until it fails at the limit.
+/// Names each person after the id, except those whose request hangs until the
+/// test ends it as a request ends at its limit.
 #[derive(Default)]
 struct People {
     hang: HashSet<i64>,
-    limit: Option<Duration>,
+    end: tokio::sync::Notify,
     unknown: HashSet<i64>,
     asked: Mutex<Vec<i64>>,
 }
@@ -206,10 +220,7 @@ impl Senders for People {
     async fn sender(&self, _: i64, _: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
         self.asked.lock().unwrap().push(id);
         if self.hang.contains(&id) {
-            match self.limit {
-                Some(limit) => tokio::time::sleep(limit).await,
-                None => pending().await,
-            }
+            self.end.notified().await;
             return Err(ta_telegram::Error::Invalid("no answer"));
         }
         let known = !self.unknown.contains(&id);
@@ -252,7 +263,7 @@ async fn a_new_message_sends_its_event_once_as_9x_does(db: Database) {
     l.apply(&mut Offline, &update).await.unwrap();
     let text = json!({"text":"say \"hi\"\n🎉"});
     assert_eq!(events(&server, 1).await, [body(1, "Test Carried", text)]);
-    l.close_delivery().await;
+    stop(&mut l).await;
     assert_eq!(l.webhook_stats().webhook_sent, 1);
 }
 
@@ -363,7 +374,7 @@ async fn a_failed_insert_sends_nothing(db: Database) {
     let mut l = live(&db, &cfg).await;
     refuse(&db, "messages").await;
     assert!(l.apply(&mut Offline, &bare(1, USER)).await.is_err());
-    l.close_delivery().await;
+    stop(&mut l).await;
     events(&server, 0).await;
 }
 
@@ -401,7 +412,7 @@ async fn a_message_the_archive_holds_sends_nothing(db: Database) {
     l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
     let mut lookup = l.sender_lookup().unwrap();
     lookup.settle(&People::default()).await;
-    l.close_delivery().await;
+    stop(&mut l).await;
     assert_eq!(stored(&db).await, 1);
     events(&server, 0).await;
 }
@@ -462,7 +473,7 @@ async fn a_service_message_sends_nothing(db: Database) {
     l.apply(&mut Offline, &update).await.unwrap();
     let mut lookup = l.sender_lookup().unwrap();
     lookup.settle(&People::default()).await;
-    l.close_delivery().await;
+    stop(&mut l).await;
     assert_eq!(stored(&db).await, 1);
     events(&server, 0).await;
 }
@@ -472,7 +483,7 @@ async fn a_refused_event_changes_nothing_for_the_message(db: Database) {
     let cfg = settings(&server, "message_new", &[]);
     let mut l = live(&db, &cfg).await;
     l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
-    l.close_delivery().await;
+    stop(&mut l).await;
     assert_eq!((stored(&db).await, l.stats().new_messages_saved), (1, 1));
     assert_eq!(l.stats().errors, 0);
     assert_eq!(l.webhook_stats().webhook_failed, 1);
@@ -563,7 +574,7 @@ async fn a_late_name_is_in_the_one_event(db: Database) {
     lookup.settle(&People::default()).await;
     let expected = body(2, "Test User0", json!({}));
     assert_eq!(events(&server, 1).await, [expected]);
-    l.close_delivery().await;
+    stop(&mut l).await;
     events(&server, 1).await;
 }
 
@@ -579,6 +590,27 @@ async fn a_lookup_without_a_name_still_sends_the_event(db: Database) {
     l.sender_lookup().unwrap().settle(&people).await;
     let expected = body(3, "", json!({}));
     assert_eq!(events(&server, 1).await, [expected]);
+}
+
+async fn a_name_stored_during_the_lookup_is_in_the_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    let lookup = l.sender_lookup().unwrap();
+    let people = People {
+        hang: [USER].into(),
+        ..People::default()
+    };
+    beside(lookup, &people, async {
+        l.apply(&mut Offline, &bare(3, USER)).await.unwrap();
+        people.asked_for(1).await;
+        const NAME: &str = "UPDATE messages SET sender_name='Stored Name'";
+        execute(&db, NAME, NAME).await;
+        people.end.notify_one();
+        let expected = body(3, "Stored Name", json!({}));
+        assert_eq!(events(&server, 1).await, [expected]);
+    })
+    .await;
 }
 
 fn changed(id: i32, sender: i64) -> UpdateAndPeers {
@@ -646,7 +678,7 @@ async fn an_edit_and_a_deletion_wait_behind_their_new_message(db: Database) {
     let first = sent.iter().find(|e| e["message_id"] == 4).unwrap();
     assert_eq!(first, &body(4, "Test User0", json!({})));
     // Nothing is left to send.
-    l.close_delivery().await;
+    stop(&mut l).await;
     events(&server, 8).await;
     // An edit after the wait goes out at once.
     let mut again = hello(4, USER);
@@ -668,7 +700,7 @@ async fn a_failed_lookup_releases_every_waiting_event_in_order(db: Database) {
     };
     l.sender_lookup().unwrap().settle(&people).await;
     assert_waited(&events(&server, 8).await, "");
-    l.close_delivery().await;
+    stop(&mut l).await;
     events(&server, 8).await;
 }
 
@@ -679,17 +711,17 @@ async fn a_lookup_that_ends_at_its_limit_releases_them_too(db: Database) {
     let lookup = l.sender_lookup().unwrap();
     let people = People {
         hang: [USER].into(),
-        limit: Some(Duration::from_millis(1500)),
         ..People::default()
     };
     beside(lookup, &people, async {
         edits_and_deletions_during_the_lookup(&mut l).await;
         people.asked_for(1).await;
         assert_eq!(ids(&events(&server, 1).await), [("message_new", 7)]);
+        people.end.notify_one();
         assert_waited(&events(&server, 8).await, "");
     })
     .await;
-    l.close_delivery().await;
+    stop(&mut l).await;
     events(&server, 8).await;
 }
 
@@ -778,7 +810,7 @@ async fn a_lookup_that_hangs_delays_only_its_own_event(db: Database) {
     })
     .await;
     // The listener stops. The waiting events go out without the name.
-    l.close_delivery().await;
+    stop(&mut l).await;
     let sent = events(&server, 3).await;
     let all = [9, 10, 11].map(|id| ("message_new", id));
     assert_eq!(ids(&sent), all);
@@ -869,7 +901,7 @@ async fn a_stop_sends_every_waiting_event(db: Database) {
     l.apply(&mut Offline, &envelope(updates, vec![]))
         .await
         .unwrap();
-    l.close_delivery().await;
+    stop(&mut l).await;
     let sent = events(&server, 101).await;
     let unique: HashSet<_> = ids(&sent).into_iter().collect();
     assert_eq!(unique.len(), 101);
