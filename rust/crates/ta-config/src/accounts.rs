@@ -40,6 +40,47 @@ impl std::ops::Deref for AccountScopedConfig<'_> {
     }
 }
 
+/// A purge must be backed by an exact entry in this account's input.
+/// Resolved filters, folder memberships and previous sweeps cannot supply it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExactExclusion(i64);
+
+impl ExactExclusion {
+    pub fn id(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Default)]
+pub struct ExactMediaSkips(Ids);
+
+impl ExactMediaSkips {
+    pub fn contains(&self, chat: i64) -> bool {
+        self.0.contains(&chat)
+    }
+    pub fn chats(&self) -> impl Iterator<Item = i64> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+impl AccountConfig {
+    pub fn exact_media_skips(&self, completed: &[i64]) -> ExactMediaSkips {
+        ExactMediaSkips(
+            completed
+                .iter()
+                .copied()
+                .filter(|id| self.filters.skip_media_chat_ids.contains(id))
+                .collect(),
+        )
+    }
+
+    pub fn exact_exclusion(&self, id: i64, kind: crate::ChatKind) -> Option<ExactExclusion> {
+        self.filters
+            .explicitly_excluded(id, kind)
+            .then_some(ExactExclusion(id))
+    }
+}
+
 impl AccountScopedConfig<'_> {
     pub fn should_download_media_for_chat(&self, chat_id: i64) -> bool {
         self.base.media.download_media && !self.skip_media_chat_ids.contains(&chat_id)

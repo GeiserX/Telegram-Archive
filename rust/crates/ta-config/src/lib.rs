@@ -31,7 +31,9 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-pub use accounts::{AccountConfig, AccountScopedConfig, TelegramProxy};
+pub use accounts::{
+    AccountConfig, AccountScopedConfig, ExactExclusion, ExactMediaSkips, TelegramProxy,
+};
 use env::{Env, integer};
 pub use filters::{
     AccountFilters, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,

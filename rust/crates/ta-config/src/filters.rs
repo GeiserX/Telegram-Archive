@@ -225,25 +225,89 @@ impl AccountFilters {
         self.should_backup_chat_type(kind)
     }
 
+    pub fn include_ids(&self) -> Ids {
+        [&self.global, &self.private, &self.groups, &self.channels]
+            .into_iter()
+            .flat_map(|scope| scope.include_ids.iter().copied())
+            .collect()
+    }
+
+    fn requested_ids(&self) -> Ids {
+        let mut requested = self.include_ids();
+        requested.extend(&self.chat_ids);
+        requested
+    }
+
+    pub fn exclude_ids(&self) -> Ids {
+        [&self.global, &self.private, &self.groups, &self.channels]
+            .into_iter()
+            .flat_map(|scope| scope.exclude_ids.iter().copied())
+            .collect()
+    }
+
+    /// Count conflicts in the original lists. A chat already excluded by a
+    /// matching rule is not a missed skip or priority request.
+    pub fn conflicting_entries(&self, existing: &Ids, excluded: &Ids) -> (usize, usize, usize) {
+        let requested = self.requested_ids();
+        let exclusions = self.exclude_ids();
+        let mut all = requested.clone();
+        all.extend(&exclusions);
+        all.extend(&self.priority_chat_ids);
+        all.extend(&self.skip_media_chat_ids);
+        let count = |set: &Ids, reserved: &Ids| {
+            set.iter()
+                .filter(|&&id| {
+                    // The spelling that blocks correction need not be the
+                    // one actually archived. All three forms can differ.
+                    !existing.contains(&id)
+                        && reserved_form(id, set, reserved)
+                        && unique_match(id, existing).is_some_and(|found| {
+                            !set.contains(&found) && !excluded.contains(&found)
+                        })
+                })
+                .count()
+        };
+        let excludes = [&self.global, &self.private, &self.groups, &self.channels]
+            .into_iter()
+            .map(|scope| count(&scope.exclude_ids, &requested))
+            .sum();
+        (
+            count(&self.skip_media_chat_ids, &all),
+            excludes,
+            count(&self.priority_chat_ids, &all),
+        )
+    }
+
     pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
-        let mut counts = (0, 0);
-        for set in [
-            &mut self.chat_ids,
-            &mut self.priority_chat_ids,
-            &mut self.skip_media_chat_ids,
-            &mut self.global.include_ids,
-            &mut self.global.exclude_ids,
-            &mut self.private.include_ids,
-            &mut self.private.exclude_ids,
-            &mut self.groups.include_ids,
-            &mut self.groups.exclude_ids,
-            &mut self.channels.include_ids,
-            &mut self.channels.exclude_ids,
-        ] {
-            let (corrected, unresolved) = normalize_chat_ids(set, existing);
+        // Freeze reservations before editing any list. The same spelling
+        // repeated across lists never competes with itself.
+        let requested = self.requested_ids();
+        let mut selection = requested.clone();
+        selection.extend(self.exclude_ids());
+        let mut all = selection.clone();
+        all.extend(&self.priority_chat_ids);
+        all.extend(&self.skip_media_chat_ids);
+        let mut counts = normalize_list(&mut self.chat_ids, existing, &selection, true);
+        let mut normalize = |set: &mut Ids, reserved: &Ids| {
+            let (corrected, unresolved) = normalize_list(set, existing, reserved, false);
             counts.0 += corrected;
             counts.1 += unresolved;
+        };
+        for scope in [
+            &mut self.global,
+            &mut self.private,
+            &mut self.groups,
+            &mut self.channels,
+        ] {
+            normalize(&mut scope.include_ids, &selection);
+            // An exclusion still protects the peer as written if it appears
+            // in today's dialogs before it has a row in the archive.
+            let mut aliases = scope.exclude_ids.clone();
+            normalize(&mut aliases, &requested);
+            scope.exclude_ids.extend(aliases);
         }
+        normalize(&mut self.priority_chat_ids, &all);
+        normalize(&mut self.skip_media_chat_ids, &all);
         counts
     }
 }
@@ -253,6 +317,33 @@ const MARK: i64 = 1_000_000_000_000;
 /// Only correct a unique alternative that is not separately configured.
 /// A user, group and channel can share the same bare number.
 pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
+    normalize_list(set, existing, &Ids::new(), false)
+}
+
+fn forms(id: i64) -> impl Iterator<Item = i64> {
+    let bare = if id < -MARK { -(id + MARK) } else { id.abs() };
+    [Some(bare), Some(-bare), (-MARK).checked_sub(bare)]
+        .into_iter()
+        .flatten()
+        .filter(move |_| bare > 0)
+}
+
+fn reserved_form(id: i64, set: &Ids, configured: &Ids) -> bool {
+    forms(id).any(|other| other != id && (set.contains(&other) || configured.contains(&other)))
+}
+
+fn unique_match(id: i64, existing: &Ids) -> Option<i64> {
+    let mut matches = forms(id).filter(|other| existing.contains(other));
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
+fn normalize_list(
+    set: &mut Ids,
+    existing: &Ids,
+    configured: &Ids,
+    whitelist: bool,
+) -> (usize, usize) {
     let mut counts = (0, 0);
     *set = set
         .iter()
@@ -261,18 +352,17 @@ pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
             if existing.contains(&id) {
                 return id;
             }
-            let bare = if id < -MARK { -(id + MARK) } else { id.abs() };
-            if bare > 0 {
-                let mut matches = [Some(bare), Some(-bare), (-MARK).checked_sub(bare)]
-                    .into_iter()
-                    .flatten()
-                    .filter(|x| existing.contains(x));
-                if let (Some(found), None) = (matches.next(), matches.next())
-                    && !set.contains(&found)
-                {
-                    counts.0 += 1;
-                    return found;
+            if reserved_form(id, set, configured) {
+                // A blocked entry with an archived match has its own warning.
+                // Whitelist discovery still looks for each exact peer.
+                if whitelist || unique_match(id, existing).is_none() {
+                    counts.1 += 1;
                 }
+                return id;
+            }
+            if let Some(found) = unique_match(id, existing) {
+                counts.0 += 1;
+                return found;
             }
             counts.1 += 1;
             id

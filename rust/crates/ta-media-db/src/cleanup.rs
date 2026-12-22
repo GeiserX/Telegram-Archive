@@ -18,7 +18,7 @@ use url::Url;
 
 #[derive(Default)]
 pub struct CleanupPolicy {
-    pub skip_media_chat_ids: BTreeSet<i64>,
+    pub skip_media_chat_ids: ta_config::ExactMediaSkips,
     pub skip_media_delete_existing: bool,
     pub download_youtube_videos: bool,
     pub youtube_videos_delete_existing: bool,
@@ -69,7 +69,7 @@ pub async fn cleanup_skipped_chat(
     chat: i64,
     policy: &CleanupPolicy,
 ) -> Result<CleanupReport> {
-    if !policy.skip_media_delete_existing || !policy.skip_media_chat_ids.contains(&chat) {
+    if !policy.skip_media_delete_existing || !policy.skip_media_chat_ids.contains(chat) {
         return Ok(CleanupReport::default());
     }
     let visible = root_visible(root).await?;

@@ -125,9 +125,15 @@ async fn cleanup_is_opt_in_and_account_scoped() {
             ..Default::default()
         };
         let scope = cfg.for_account(1).unwrap();
-        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
-            .await
-            .unwrap();
+        cleanup(
+            &db,
+            &cfg,
+            &report,
+            scope.account,
+            &scope.skip_media_chat_ids,
+        )
+        .await
+        .unwrap();
         let (count,): (i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media").unwrap();
         assert_eq!(count, expected);
     }
@@ -278,9 +284,15 @@ async fn skip_cleanup_preserves_media_outside_capture() {
             completed,
             ..Default::default()
         };
-        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
-            .await
-            .unwrap();
+        cleanup(
+            &db,
+            &cfg,
+            &report,
+            scope.account,
+            &scope.skip_media_chat_ids,
+        )
+        .await
+        .unwrap();
     }
     let kept: (i64, i64, i64) = rows!(
         &db,
@@ -459,4 +471,196 @@ async fn a_failed_dialog_refresh_is_not_retried() {
         assert!(reader.resolve(chat).await.is_err());
     }
     assert_eq!(*reader.source.requests.borrow(), [100]);
+}
+
+#[path = "../../../../ci/delete_fixture.rs"]
+mod delete_fixture;
+
+async fn include_skip_deletes(postgres: bool) {
+    use delete_fixture::{CHANNEL, check, config, fixture};
+    for id in [-7, CHANNEL] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let db = fixture(postgres, "skip_include", root, id).await;
+        // An unrelated chat of the same owner must keep both its row and file.
+        const CONTROL: &str = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+            VALUES(1,-8,'control','group',1);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            VALUES(1,-8,1,CURRENT_TIMESTAMP,0,0);
+            INSERT INTO media(account_id,chat_id,message_id,id,downloaded,file_name,file_path)
+            VALUES(1,-8,1,'keep',1,'keep','-8/keep');";
+        match &db {
+            Database::Sqlite(pool) => {
+                sqlx::raw_sql(CONTROL).execute(pool).await.unwrap();
+            }
+            Database::Postgres(pool) => {
+                sqlx::raw_sql(CONTROL).execute(pool).await.unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("-8")).unwrap();
+        fs::write(root.join("-8/keep"), b"control").unwrap();
+        let exact = id.to_string();
+        // Account 2 names the real group in the include list but a user in the skip list.
+        // Account 1 requests the same group using the bare number and skips it exactly.
+        for (account, include) in [(2, exact.as_str()), (1, "7")] {
+            let mut cfg = config(
+                root,
+                "SKIP_MEDIA_CHAT_IDS",
+                id,
+                "7",
+                ("GLOBAL_INCLUDE_CHAT_IDS", include),
+            );
+            cfg.media.download_media = true;
+            let report = ta_capture::Report {
+                account_id: account,
+                completed: vec![id],
+                ..Default::default()
+            };
+            for enabled in [false, true] {
+                cfg.media.skip_media_delete_existing = enabled;
+                let mut scope = cfg.for_account(account as usize).unwrap();
+                scope.normalize_filter_ids(&Ids::from([id]));
+                assert!(
+                    scope.should_backup_chat(id, ta_config::ChatKind::default()),
+                    "the skipped chat left the backup with GLOBAL_INCLUDE_CHAT_IDS={include}"
+                );
+                assert_eq!(scope.should_download_media_for_chat(id), account == 2);
+                let resolved = skipped(&db, account, scope.account).await.unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved)
+                    .await
+                    .unwrap();
+                check(
+                    &db,
+                    root,
+                    id,
+                    if enabled && account == 1 { 1 } else { 2 },
+                    2,
+                )
+                .await;
+                let (kept,): (i64,) = rows!(
+                    &db,
+                    fetch_one,
+                    "SELECT count(*) FROM media WHERE account_id=1 AND chat_id=-8 AND id='keep'"
+                )
+                .unwrap();
+                assert_eq!(kept, 1);
+                assert!(root.join("-8/keep").is_file());
+            }
+        }
+    }
+}
+
+async fn exact_skip_deletes(postgres: bool) {
+    use delete_fixture::{CHANNEL, check, config, fixture};
+    include_skip_deletes(postgres).await;
+    for (id, other) in [(-7, "7"), (CHANNEL, "7"), (7, "-7")] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let db = fixture(postgres, "skip_media", root, id).await;
+        let exact = id.to_string();
+        let both = format!("{other},{id}");
+        for (extra, skip) in [
+            (("CHAT_IDS", other), true),
+            (("CHAT_IDS", both.as_str()), false),
+            (("CHAT_IDS", exact.as_str()), false),
+            (("PRIORITY_CHAT_IDS", exact.as_str()), false),
+            (("GROUPS_INCLUDE_CHAT_IDS", exact.as_str()), false),
+        ] {
+            let mut cfg = config(root, "SKIP_MEDIA_CHAT_IDS", id, other, extra);
+            for enabled in [false, true, true] {
+                cfg.media.skip_media_delete_existing = enabled;
+                let scope = cfg.for_account(2).unwrap();
+                let report = ta_capture::Report {
+                    account_id: 2,
+                    completed: vec![id],
+                    ..Default::default()
+                };
+                let resolved = skipped(&db, report.account_id, scope.account)
+                    .await
+                    .unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved)
+                    .await
+                    .unwrap();
+                check(&db, root, id, 2, 2).await;
+                assert_eq!(resolved.contains(&id), skip, "{extra:?}");
+            }
+        }
+        // Discovery may admit this exact skip via a differently written
+        // CHAT_IDS. Only the skip list authorizes media deletion.
+        let mut cfg = config(root, "SKIP_MEDIA_CHAT_IDS", id, other, ("CHAT_IDS", other));
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed: vec![id],
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            cfg.media.skip_media_delete_existing = enabled;
+            let mut scope = cfg.for_account(1).unwrap();
+            scope.normalize_filter_ids(&Ids::from([id]));
+            assert!(!scope.should_download_media_for_chat(id));
+            let resolved = skipped(&db, report.account_id, scope.account)
+                .await
+                .unwrap();
+            cleanup(&db, &cfg, &report, scope.account, &resolved)
+                .await
+                .unwrap();
+            check(&db, root, id, if enabled { 1 } else { 2 }, 2).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_exact_skip_deletes() {
+    if !delete_fixture::inspect_warnings(
+        "media::tests::sqlite_exact_skip_deletes",
+        "SKIP_MEDIA_DELETE_EXISTING",
+        6,
+    ) {
+        exact_skip_deletes(false).await;
+    }
+}
+#[tokio::test]
+#[ignore = "requires the private databases from ci/integration.sh"]
+async fn postgres_exact_skip_deletes() {
+    exact_skip_deletes(true).await;
+}
+
+#[tokio::test]
+async fn protection_warning_counts_only_completed_chats_with_media() {
+    const CHILD: &str = "TA_TEST_SKIPPED_MEDIA_COUNT";
+    if std::env::var_os(CHILD).is_some() {
+        let (root, db) = fixture().await;
+        let mut cfg = Config::from_map([
+            ("SKIP_MEDIA_CHAT_IDS", "-7,-8,-9"),
+            ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+        ])
+        .unwrap();
+        cfg.media_path = root.path().to_owned();
+        let scope = cfg.for_account(1).unwrap();
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed: vec![7, 9],
+            ..Default::default()
+        };
+        cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8, 9]))
+            .await
+            .unwrap();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "media::tests::protection_warning_counts_only_completed_chats_with_media",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.matches("kept media for 1 ").count(),
+        1,
+        "overstated protected media: {err}"
+    );
 }

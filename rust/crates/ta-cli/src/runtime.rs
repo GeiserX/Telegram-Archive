@@ -138,7 +138,15 @@ async fn try_resume(
             }
             // As 9.14.2's connect() says before it gives up on the account.
             ta_telegram::Error::MissingStore => {
-                ta_say::err!("Account {index}: {} {AUTH_COMMAND}", ta_backup::SIGN_IN);
+                let account_only = if cfg.accounts.len() > 1 {
+                    " Configure only this account."
+                } else {
+                    ""
+                };
+                ta_say::err!(
+                    "Account {index}: {}{account_only} {AUTH_COMMAND}",
+                    ta_backup::SIGN_IN
+                );
                 Unresumed::Failed
             }
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
@@ -413,6 +421,10 @@ async fn sweep_held<S: Sweeps>(
                     r.unresolved,
                     r.inaccessible
                 )?;
+            }
+            Err(ta_capture::CaptureError::Unauthorized) => {
+                let _ = writeln!(err, "{}", signed_out(i));
+                account_failed = true;
             }
             Err(e) => {
                 let _ = writeln!(err, "Account {i}: backup failed: {e}.");
