@@ -59,3 +59,21 @@ impl ViewerConfig {
         })
     }
 }
+
+/// Warning emitted by `viewer config check` when no viewer authentication mode
+/// is configured.
+pub const VIEWER_AUTH_UNCONFIGURED_WARNING: &str = "Viewer authentication is not configured. Set VIEWER_USERNAME and VIEWER_PASSWORD, AUTH_PROXY_HEADER, or ALLOW_ANONYMOUS_VIEWER=true.";
+
+/// Single normalized predicate shared by `viewer config check` and the running
+/// viewer (`ta-viewer-access`) matching 9.15.1 `main.py:859-870` trimming.
+pub fn viewer_auth_configured(
+    username: &str,
+    password: &str,
+    proxy_header: &str,
+    anonymous: &str,
+) -> bool {
+    let passwords = !username.trim().is_empty() && !password.trim().is_empty();
+    let proxy = !proxy_header.trim().is_empty();
+    let anon = anonymous.trim().eq_ignore_ascii_case("true");
+    passwords || proxy || anon
+}

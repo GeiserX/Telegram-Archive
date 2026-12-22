@@ -40,7 +40,7 @@ pub use filters::{
 pub use listener::{DeletionMode, ListenerConfig};
 pub use media::MediaConfig;
 pub use services::{EventWebhook, Transcription};
-pub use viewer::{PushMode, ViewerConfig};
+pub use viewer::{PushMode, VIEWER_AUTH_UNCONFIGURED_WARNING, ViewerConfig, viewer_auth_configured};
 
 pub type Ids = BTreeSet<i64>;
 pub type Result<T> = std::result::Result<T, ConfigError>;

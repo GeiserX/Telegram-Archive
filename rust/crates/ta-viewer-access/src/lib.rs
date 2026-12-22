@@ -576,7 +576,7 @@ pub fn router_from_vars(db: Database, protected: Router, get: impl Fn(&str) -> S
 }
 
 fn build(db: Database, protected: Router, cfg: Config) -> Router {
-    if cfg.unconfigured() && !cfg.anonymous {
+    if !cfg.auth_configured() {
         log::error(
             "Viewer authentication is not configured. Set VIEWER_USERNAME/VIEWER_PASSWORD, AUTH_PROXY_HEADER, or ALLOW_ANONYMOUS_VIEWER=true",
         );

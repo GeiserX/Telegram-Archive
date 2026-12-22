@@ -2018,3 +2018,26 @@ async fn a_stalled_lookup_falls_back_to_the_cache_before_it_goes_stale() {
         request(&a, "/private", "", &c, 503).await;
     }
 }
+
+#[tokio::test]
+async fn whitespace_auth_and_share_token_only_behave_as_unconfigured() {
+    let db = memory().await;
+    for (label, vars) in [
+        ("whitespace password", &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")][..]),
+        ("whitespace proxy", &[("AUTH_PROXY_HEADER", "   ")][..]),
+        ("share-token-only", &[][..]),
+    ] {
+        let cfg = Config::from_vars(|k| {
+            vars.iter()
+                .find(|(key, _)| *key == k)
+                .map_or_else(String::new, |(_, v)| (*v).to_owned())
+        })
+        .unwrap();
+        assert!(!cfg.auth_configured(), "{label}");
+        let app = app(&db, cfg);
+        let priv_resp = request(&app, "GET", "/private", &[], "").await;
+        assert_eq!(priv_resp.status, 503, "{label}");
+        let share_resp = request(&app, "POST", "/auth/token", &[], r#"{"token":"tok"}"#).await;
+        assert_eq!(share_resp.status, 403, "{label}");
+    }
+}
