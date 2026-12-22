@@ -1430,60 +1430,101 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
 
-#[test]
-fn event_webhook_warning_is_printed_once() {
-    let f = Fixture::new();
-    let webhook = "EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled";
-    let transcription = "TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled";
-    let out = f
-        .command()
-        .env("EVENT_WEBHOOK_ENABLED", "true")
+const URL_WARNINGS: [&str; 2] = [
+    "EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled",
+    "TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled",
+];
+
+fn bad_urls(cmd: &mut Command) -> &mut Command {
+    cmd.env("EVENT_WEBHOOK_ENABLED", "true")
         .env("EVENT_WEBHOOK_URL", "notaurl")
         .env("TRANSCRIPTION_ENABLED", "true")
         .env("TRANSCRIPTION_URL", "notaurl")
-        .arg("stats")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr.matches(webhook).count(),
-        1,
-        "expected webhook warning once on binary stderr:\n{stderr}"
-    );
-    assert_eq!(
-        stderr.matches(transcription).count(),
-        1,
-        "expected transcription warning once on binary stderr:\n{stderr}"
-    );
+}
 
-    for sub in [
-        ["config", "check"],
-        ["config", "show"],
-        ["config", "migrate"],
-    ] {
-        let out = f
-            .command()
-            .env("EVENT_WEBHOOK_ENABLED", "true")
-            .env("EVENT_WEBHOOK_URL", "notaurl")
-            .env("TRANSCRIPTION_ENABLED", "true")
-            .env("TRANSCRIPTION_URL", "notaurl")
-            .args(sub)
-            .output()
-            .unwrap();
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            combined.matches(webhook).count(),
-            1,
-            "expected webhook warning once for {sub:?}:\n{combined}"
-        );
-        assert_eq!(
-            combined.matches(transcription).count(),
-            1,
-            "expected transcription warning once for {sub:?}:\n{combined}"
-        );
+#[track_caller]
+fn assert_warned_once(output: &str) {
+    let counts = URL_WARNINGS.map(|warning| output.matches(warning).count());
+    assert_eq!(counts, [1, 1], "{output}");
+}
+
+#[test]
+fn a_command_prints_each_config_warning_once() {
+    let f = Fixture::new();
+    f.migrate();
+    let (stdout, stderr) = invoke(bad_urls(&mut f.command()).arg("stats"), 0);
+    assert!(stdout.contains("Total chats"), "{stdout}");
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn a_backup_without_credentials_prints_each_config_warning_once() {
+    let f = Fixture::new();
+    let (stdout, stderr) = invoke(bad_urls(&mut f.command()).arg("backup"), 1);
+    let output = format!("{stdout}{stderr}");
+    assert_warned_once(&output);
+    let error = output
+        .find("missing required Telegram credentials")
+        .unwrap_or_else(|| panic!("{output}"));
+    for warning in URL_WARNINGS {
+        assert!(output.find(warning).unwrap() < error, "{output}");
     }
+}
+
+// The config commands take no --data-dir, so the folders come from the
+// environment. The exit code and the command's own output prove that it ran.
+fn config_command(args: &[&str]) -> (String, String) {
+    let f = Fixture::new();
+    let backups = f.0.path().join("backups");
+    fs::create_dir(&backups).unwrap();
+    invoke(
+        bad_urls(&mut f.base_command())
+            .env("BACKUP_PATH", &backups)
+            .env("SESSION_DIR", f.0.path().join("session"))
+            .env("TELEGRAM_API_ID", "123456789")
+            .env("TELEGRAM_API_HASH", "fixture")
+            .env("TELEGRAM_PHONE", "+10000000000")
+            .arg("config")
+            .args(args),
+        0,
+    )
+}
+
+#[test]
+fn config_check_prints_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["check"]);
+    assert!(
+        stdout.contains("config check (backup): valid (0 errors, "),
+        "{stdout}{stderr}"
+    );
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn config_show_prints_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["show"]);
+    assert!(stdout.contains("TELEGRAM_API_ID"), "{stdout}{stderr}");
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn config_migrate_prints_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["migrate"]);
+    assert!(
+        stdout.contains("# Printed by `archive-tg config migrate` from the backup settings."),
+        "{stdout}{stderr}"
+    );
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn config_show_json_lists_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["show", "--json"]);
+    let shown: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(shown["errors"], serde_json::json!([]), "{stdout}");
+    let listed = shown["warnings"].as_array().unwrap();
+    let counts = URL_WARNINGS.map(|warning| listed.iter().filter(|w| *w == warning).count());
+    assert_eq!(counts, [1, 1], "{stdout}");
+    // The array is the only place: nothing repeats them on stderr.
+    assert_warned_once(&format!("{stdout}{stderr}"));
 }
