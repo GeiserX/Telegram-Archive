@@ -6,6 +6,19 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.16.2] - RELEASE-DATE
+
+A backup to PostgreSQL no longer stops at a single message it cannot store. No database migration is needed.
+
+### Fixed
+
+- **One message no longer holds up a chat.** Text and numbers from Telegram are now fitted to the database before they are saved, in backups, live capture, gap filling and imports. If the database still refuses a message, only that message is left out. The log then shows its number and the kind of error, and never its text.
+- **A chat that had stopped catches up by itself.** The next backup goes on where the chat stopped. A message that an older version had already passed over stays missing. To look for it, run `fill-gaps -t 1` for that chat, which can take long in a chat with many deleted messages.
+- **Moving an archive from SQLite to PostgreSQL, and `merge`, copy every row.** Before, one value that only SQLite accepts could stop the copy.
+- **A very long imported text is stored on PostgreSQL.** When it is too long for the search index, its first 100,000 characters are kept and the log says so.
+- **Error lines about a refused value show the kind of error only.** They could quote a part of the message before.
+- No migration, no new setting and no new dependency. SQLite archives store what they stored before.
+
 ## [9.16.1] - 2026-12-22
 
 ### Security

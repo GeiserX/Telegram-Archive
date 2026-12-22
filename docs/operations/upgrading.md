@@ -11,9 +11,9 @@ Most upgrades are a pin change and a restart. A few releases need an extra step,
     ```yaml
     services:
       telegram-backup:
-        image: drumsergio/telegram-archive:9.16.1
+        image: drumsergio/telegram-archive:9.16.2
       telegram-viewer:
-        image: drumsergio/telegram-archive-viewer:9.16.1
+        image: drumsergio/telegram-archive-viewer:9.16.2
     ```
 
 4. Pull and recreate the containers:
@@ -38,7 +38,7 @@ Migrations only go forward. You cannot downgrade to an older release. To go back
 
 | Tag | What it is |
 |-----|------------|
-| `9.16.1`, `v9.16.1` | A release. The two names point at the same image. The backup and viewer images publish release tags for `linux/amd64` and `linux/arm64`. |
+| `9.16.2`, `v9.16.2` | A release. The two names point at the same image. The backup and viewer images publish release tags for `linux/amd64` and `linux/arm64`. |
 | `9`, `9.16` | Follow the highest stable version in a major or minor line. A new tag creates or advances the alias only if it is the highest stable version in that line. Verify both images exist before switching. |
 | `latest` | Until both images publish their first qualifying release under this policy, this tag may still point at an unreleased main build. It then follows the highest stable release, including new majors. Pin an exact version to choose when to upgrade. |
 | `edge` | Updates on pushes to `main` that match the image workflow’s path filters. Use it only for testing. |
@@ -77,6 +77,7 @@ Every release needs the routine upgrade. This table lists the extra steps, newes
 
 | Release | What to do |
 |---------|------------|
+| 9.16.2 | Follow the routine upgrade. No database migration is needed. A chat that had stopped catches up on the next backup. |
 | 9.16.1 | Follow the routine upgrade. No database migration is needed. |
 | 9.16.0 | Follow the routine upgrade. No database migration is needed. The default event webhook body has one new number, `is_outgoing`. A receiver that rejects unknown fields needs to accept it, or set `EVENT_WEBHOOK_BODY_TEMPLATE`. |
 | 9.15.1 | Follow the routine upgrade. No database migration is needed. |
