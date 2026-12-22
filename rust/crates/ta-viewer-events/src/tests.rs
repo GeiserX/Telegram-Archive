@@ -2419,6 +2419,58 @@ async fn waiting_pushes_are_counted_per_account() {
     assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
 }
 
+// Waits of two accounts can end together, with more pushes than the queue
+// holds. The rest waits for room.
+#[tokio::test]
+async fn pushes_released_together_wait_for_room_in_the_queue() {
+    let mut pushes = Pushes::new().await;
+    for id in 1..=i64::try_from(push::QUEUE).unwrap() {
+        pushes.event(&unnamed(id));
+    }
+    pushes.chat.account_id = 2;
+    pushes.event(&unnamed(501));
+    assert_eq!(pushes.after(5_100).await.len(), push::QUEUE);
+    assert_eq!(pushes.after(0).await.len(), 1);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// A clean stop also drops a push that waits for room.
+#[tokio::test]
+async fn a_push_that_waits_for_room_ends_at_a_clean_stop() {
+    let mut pushes = Pushes::new().await;
+    for id in 1..=i64::try_from(push::QUEUE).unwrap() {
+        pushes.event(&unnamed(id));
+    }
+    pushes.chat.account_id = 2;
+    pushes.event(&unnamed(501));
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(5_100)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let tasks = || pushes.app.push.stop.receiver_count();
+    assert_eq!(tasks(), 1);
+    pushes.app.push.stop.send_replace(true);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(tasks(), 0);
+    assert_eq!(queued(&pushes.app).len(), push::QUEUE);
+    assert_eq!(pushes.after(0).await, []);
+}
+
+// The replay of a message whose lookup is over has no name to wait for.
+#[tokio::test]
+async fn a_replay_without_a_lookup_releases_the_waiting_push() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&live(json!({"id":5,"text":"hello"})));
+    assert_eq!(pushes.after(0).await, [(5, None)]);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
 // As any notice that is still queued at a clean stop.
 #[tokio::test]
 async fn a_push_that_waits_at_a_clean_stop_is_dropped() {

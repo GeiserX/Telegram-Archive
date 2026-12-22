@@ -560,6 +560,30 @@ async fn a_deleted_sender_in_the_update_gives_no_name() {
     assert_eq!(names(&p).await, [(1, None), named(9, "Before")]);
 }
 
+/// A deleted account has no name, also when its object still carries one: not
+/// for the sender, a service line or the viewer's event.
+#[tokio::test]
+async fn a_leftover_name_of_a_deleted_account_is_no_name() {
+    let cfg = config(ACTIONS);
+    let (mut l, p) = setup(&cfg).await;
+    let mut gone = user(USER, "Leftover");
+    gone.username = Some("leftover".into());
+    gone.deleted = true;
+    let mut updates = batch(vec![new(from(1, USER)), joined(2, USER)]);
+    updates.1.push(gone.into());
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &updates).await.unwrap();
+    assert_eq!(names(&p).await, [(1, None), (2, None)]);
+    assert_eq!(
+        texts(&p).await[1].1,
+        "Someone joined the group via invite link"
+    );
+    let shown = &rx.try_recv().unwrap()["data"]["message"];
+    for field in ["sender_name", "first_name", "last_name", "username"] {
+        assert_eq!(shown[field], Value::Null, "{field}");
+    }
+}
+
 /// The account's own group, so that service messages are followed from the start.
 const ACTIONS: &[(&str, &str)] = &[("LISTEN_CHAT_ACTIONS", "true"), ("INCLUDE_CHAT_IDS", "-9")];
 
@@ -758,6 +782,26 @@ async fn a_late_line_never_joins_a_recreated_row() {
         ])
     );
     assert_eq!(names(&p).await[0], named(1, "Carried"));
+}
+
+/// A service update meets an ordinary message with the words of its line under
+/// the same id. That text is not the line, so it stays.
+#[tokio::test]
+async fn a_line_never_completes_the_text_of_an_ordinary_message() {
+    let cfg = config(ACTIONS);
+    let (mut l, p) = setup(&cfg).await;
+    let words = "Someone joined the group via invite link";
+    let mut first = batch(vec![new(msg_text(1, words))]);
+    first.1.push(user(USER, "Original").into());
+    l.apply(&mut Offline, &first).await.unwrap();
+    l.apply(&mut Offline, &batch(vec![joined(1, USER)]))
+        .await
+        .unwrap();
+    let client = Client::knows("Test User");
+    l.sender_lookup().unwrap().settle(&client).await;
+    assert!(client.users().is_empty());
+    assert_eq!(texts(&p).await, lines(&[(1, words)]));
+    assert_eq!(names(&p).await, [named(1, "Original")]);
 }
 
 #[tokio::test]
@@ -1146,6 +1190,60 @@ async fn a_late_reply_only_fills_what_the_user_row_lacks() {
         assert_eq!(person(&p).await, expected);
         assert_eq!(scalar(&p, "SELECT is_bot FROM users").await, 1);
         assert_eq!(names(&p).await, [named(1, "Reply")]);
+    }
+}
+
+/// An update can carry a partial user (`min`). It fills empty fields and clears
+/// or replaces none, in the user row and in the row of the private chat.
+#[tokio::test]
+async fn a_partial_user_only_fills_what_the_archive_lacks() {
+    let cfg = config(&[]);
+    let mut partial = user(USER, "Partial");
+    partial.min = true;
+    let full = fields("First", "Last", "handle", "+10000000000");
+    for (stored, expected) in [
+        ("'First','Last','handle','+10000000000'", full),
+        ("'First',NULL,NULL,NULL", fields("First", "", "", "")),
+        ("'','Last',NULL,NULL", fields("Partial", "Last", "", "")),
+    ] {
+        for private in [false, true] {
+            let (mut l, p) = setup(&cfg).await;
+            for sql in [
+                format!(
+                    "INSERT INTO users(id,first_name,last_name,username,phone,is_bot)
+                     VALUES({USER},{stored},0)"
+                ),
+                format!(
+                    "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id,
+                     first_name,last_name,username,phone)
+                     VALUES(1,{USER},'test','private',0,{stored})"
+                ),
+            ] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                    .execute(&p)
+                    .await
+                    .unwrap();
+            }
+            let message = if private {
+                msg(USER, 1, "private")
+            } else {
+                from(1, USER)
+            };
+            let mut update = batch(vec![new(message)]);
+            update.1.push(partial.clone().into());
+            l.apply(&mut Offline, &update).await.unwrap();
+            assert_eq!(person(&p).await, expected, "{stored} {private}");
+            if private {
+                let chat: Person = sqlx::query_as(
+                    "SELECT first_name,last_name,username,phone FROM chats WHERE id=123456789",
+                )
+                .fetch_one(&p)
+                .await
+                .unwrap();
+                assert_eq!(chat, expected, "{stored}");
+            }
+            assert_eq!(names(&p).await, [named(1, "Partial")]);
+        }
     }
 }
 
