@@ -29,6 +29,8 @@ pub const DEFAULT_BODY_TEMPLATE: &str = concat!(
     r#""media_type":"{media_type}","is_outgoing":{is_outgoing}}"#,
 );
 pub const MAX_IN_FLIGHT: usize = 100;
+/// The events that waited for a name and are not delivered yet.
+pub const MAX_WAITED: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -165,6 +167,8 @@ pub struct EventWebhookSender {
     tasks: JoinSet<(u64, u64)>,
     /// One place for each delivery that runs.
     places: Arc<Semaphore>,
+    /// One place for each event that waited, until its delivery ends.
+    waited: Arc<Semaphore>,
     stats: WebhookStats,
 }
 
@@ -208,6 +212,7 @@ impl EventWebhookSender {
             auto,
             tasks: JoinSet::new(),
             places: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            waited: Arc::new(Semaphore::new(MAX_WAITED)),
             stats: WebhookStats::default(),
         })
     }
@@ -226,8 +231,8 @@ impl EventWebhookSender {
 
     /// Enqueue the events of one message as one delivery. Each event waits
     /// until the one before it has arrived or failed for good. Events that
-    /// `waited` for a name can come all at once. Then they take turns, and none
-    /// is dropped.
+    /// `waited` for a name can come all at once. Then they take turns, up to
+    /// [`MAX_WAITED`] of them.
     pub fn fire_in_order(&mut self, events: &[WebhookEvent<'_>], waited: bool) {
         let wanted = |e: &&WebhookEvent<'_>| self.wants(e.event, e.chat_id);
         let events: Vec<_> = events.iter().filter(wanted).collect();
@@ -236,7 +241,12 @@ impl EventWebhookSender {
         }
         let count = events.len() as u64;
         self.reap();
-        if !waited && self.tasks.len() >= MAX_IN_FLIGHT {
+        let room = waited.then(|| self.waited.clone().try_acquire_many_owned(count as u32));
+        let full = match &room {
+            Some(room) => room.is_err(),
+            None => self.tasks.len() >= MAX_IN_FLIGHT,
+        };
+        if full {
             self.stats.webhook_dropped += count;
             let flying = self.tasks.len();
             log::debug!("Event webhook dropped: {flying} deliveries already in flight");
@@ -258,6 +268,7 @@ impl EventWebhookSender {
         let bodies: Vec<_> = events.into_iter().map(render).collect();
         let places = self.places.clone();
         let delivery = async move {
+            let _room = room;
             let _place = places.acquire().await;
             let mut sent = 0;
             for (event, body) in &bodies {
