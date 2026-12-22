@@ -1285,6 +1285,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn global_includes_override_per_type_in_all_dialog_locations() {
+        for global in ["GLOBAL_INCLUDE_CHAT_IDS","GLOBAL_INCLUDE_FOLDER_IDS"] {
+            for location in ["regular","archived","absent"] {
+                for excluded in [false,true] {
+                    let cfg=Config::from_map([(global,"7"),("GROUPS_INCLUDE_CHAT_IDS","-7"),("GROUPS_INCLUDE_FOLDER_IDS","3"),
+                        ("EXCLUDE_CHAT_IDS", if excluded {"7"} else {""})]).unwrap();
+                    let scope=cfg.for_account(1).unwrap();
+                    scope.update_folder_resolved_chat_ids(FolderIncludeSnapshot {global_ids:Ids::from([7]),group_ids:Ids::from([-7]), ..Default::default()});
+                    let mut catalog=Catalog::default();
+                    catalog.insert(7,test_peer(7));
+                    if location!="absent" {
+                        let mut peer=group(7);
+                        peer.archived=location=="archived";
+                        catalog.insert(-7,peer);
+                    }
+                    let source=Direct::default();
+                    admit_includes(&source,&mut catalog,&scope).await.unwrap();
+                    let selected:Ids=[false,true].into_iter().flat_map(|tab|catalog.list(tab,&scope)).map(|d|d.id).collect();
+                    assert_eq!(selected, if excluded {Ids::new()} else {Ids::from([7])}, "per-type include escaped {global} in {location}");
+                    assert!(source.batches.borrow().is_empty(),"ignored include fetched directly");
+                }
+            }
+        }
+    }
+
     async fn store() -> Store {
         let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();

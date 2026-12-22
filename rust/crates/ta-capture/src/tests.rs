@@ -2746,3 +2746,22 @@ fn a_shared_chat_message_without_from_id_is_sent_by_the_chat() {
         assert_eq!(meta.raw["post_author"], "Admin Title");
     }
 }
+
+#[test]
+fn capture_reports_only_filter_counts_on_each_run() {
+    const CHILD:&str="TA_TEST_CAPTURE_NORMALIZATION";
+    if std::env::var_os(CHILD).is_some() {
+        let cfg=Config::from_map([("INCLUDE_CHAT_IDS","123456789,987654321")]).unwrap();
+        for _ in 0..2 {
+            normalize_capture(&mut cfg.for_account(1).unwrap(),&ta_config::Ids::from([-123456789]));
+        }
+        return;
+    }
+    let out=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","tests::capture_reports_only_filter_counts_on_each_run","--nocapture"])
+        .env(CHILD,"1").output().unwrap();
+    let err=String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !err.contains("123456789") && !err.contains("987654321"),"{err}");
+    assert_eq!(err.matches("auto-corrected 1").count(),2,"missing correction count: {err}");
+    assert_eq!(err.matches("not in the archive yet").count(),2,"missing unresolved count: {err}");
+}
