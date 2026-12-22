@@ -951,11 +951,14 @@ async fn first_backup_refuses_a_hot_telethon_journal_without_publishing_a_store(
 }
 
 /// A version 7 Telethon session with an authorization key, as 9.x leaves it.
-#[cfg(unix)]
 async fn telethon_file(path: &Path) {
-    use sqlx::Connection;
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    use sqlx::{ConnectOptions, Connection};
+    let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "CREATE TABLE version (version integer primary key);
         INSERT INTO version VALUES (7);
