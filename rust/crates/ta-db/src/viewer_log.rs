@@ -119,4 +119,20 @@ mod tests {
         assert!(!lines[0].contains('\n') && !lines[0].contains('\r') && !lines[0].contains('\0'));
         assert!(lines[0].starts_with("WARNING - first line INFO - forged second line"));
     }
+
+
+    #[tokio::test]
+    async fn emit_replaces_unicode_line_and_paragraph_separators() {
+        let lines = capture(|| async {
+            warn("first\u{2028}second\u{2029}third");
+        })
+        .await;
+        assert_eq!(lines.len(), 1);
+        assert!(
+            !lines[0].contains('\u{2028}') && !lines[0].contains('\u{2029}'),
+            "U+2028/U+2029 must be replaced, got: {:?}",
+            lines[0]
+        );
+        assert_eq!(lines[0], "WARNING - first second third");
+    }
 }

@@ -167,3 +167,25 @@ pub fn boolean(
         }
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boolean_does_not_trim_whitespace() {
+        for raw in [" true ", " false", "1 ", "	true"] {
+            let mut query = HashMap::new();
+            query.insert("flag".to_owned(), raw.to_owned());
+            let mut errors = Vec::new();
+            let _ = boolean(&query, "flag", false, &mut errors);
+            assert_eq!(
+                errors.len(),
+                1,
+                "whitespace-padded boolean {raw:?} must fail with bool_parsing"
+            );
+            assert_eq!(errors[0]["type"], "bool_parsing");
+        }
+    }
+}

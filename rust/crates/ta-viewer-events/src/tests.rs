@@ -2460,3 +2460,69 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
         "expected Rejected /internal/push missing secret log, got: {lines_missing:?}"
     );
 }
+
+
+#[tokio::test]
+async fn deliver_with_transport_rejects_private_endpoint_before_post() {
+    let (app, pool, first, _other, _tmp) = fixture().await;
+    let p256dh = B64.encode(
+        p256::ecdh::EphemeralSecret::generate()
+            .public_key()
+            .to_sec1_bytes(),
+    );
+    let auth = B64.encode([7u8; 16]);
+    sqlx::query(
+        "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+    )
+    .bind("https://127.0.0.1/push")
+    .bind(&p256dh)
+    .bind(&auth)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notice = push::Notice::from_event(
+        &first,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
+    )
+    .unwrap();
+    let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let posts_ref = posts.clone();
+    push::deliver_with_transport(&app, notice, move |_ep, _auth, _body| {
+        let posts_ref = posts_ref.clone();
+        async move {
+            posts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(201)
+        }
+    })
+    .await;
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "private loopback endpoint must be rejected before POST"
+    );
+}
+
+#[tokio::test]
+async fn displayed_never_rewrites_bare_id_when_other_form_configured() {
+    let (mut app, pool, _first, _other, _tmp) = fixture().await;
+    sqlx::query(
+        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES (-1000000000811, 'channel', 'Chan 811', 'c811', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut settings = app.settings.clone();
+    settings.display = Some(vec![811, -811]);
+    app = App::new(app.db.clone(), settings);
+    assert!(
+        !app.displayed(-1_000_000_000_811).await.unwrap(),
+        "7,-7 must never expose unconfigured channel -1000000000811"
+    );
+    let mut settings_rev = app.settings.clone();
+    settings_rev.display = Some(vec![-811, 811]);
+    let app_rev = App::new(app.db.clone(), settings_rev);
+    assert!(
+        !app_rev.displayed(-1_000_000_000_811).await.unwrap(),
+        "-7,7 must never expose unconfigured channel -1000000000811"
+    );
+}

@@ -395,4 +395,86 @@ ERROR - forged second line'); END;",
             );
         }
     }
+
+
+    #[tokio::test]
+    async fn closed_database_503_logs_cause_on_login_chats_and_folders() {
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let login_app = router(
+            ViewerConfig::new(WEB),
+            ta_viewer_access::router_from_vars(db.clone(), Router::new(), |k| match k {
+                "VIEWER_USERNAME" => "master-user".to_owned(),
+                "VIEWER_PASSWORD" => "master-pass-123".to_owned(),
+                _ => String::new(),
+            }),
+        );
+        let chats_app = router(
+            ViewerConfig::new(WEB),
+            ta_viewer_access::router_from_vars(
+                db.clone(),
+                ta_viewer_chats::router(db.clone()),
+                |k| match k {
+                    "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+                    _ => String::new(),
+                },
+            ),
+        );
+        db.close().await;
+
+        let lines = ta_db::viewer_log::capture(|| async {
+            let r_login = login_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"username":"viewer-user","password":"wrong-pass"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_login.status(), 503);
+
+            let r_chats = chats_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/chats")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_chats.status(), 503);
+
+            let r_folders = chats_app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/folders")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_folders.status(), 503);
+        })
+        .await;
+
+        assert_eq!(lines.len(), 3, "expected 3 503 log lines, got: {lines:?}");
+        for (route, line) in [
+            ("/api/login", &lines[0]),
+            ("/api/chats", &lines[1]),
+            ("/api/folders", &lines[2]),
+        ] {
+            assert!(
+                line.contains(route) && line.contains("PoolClosed"),
+                "expected 503 log on {route} to include PoolClosed cause, got: {line:?}"
+            );
+        }
+    }
 }

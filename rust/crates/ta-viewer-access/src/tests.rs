@@ -2090,3 +2090,107 @@ async fn display_chat_ids_never_rewrites_bare_id_when_marked_channel_also_config
     let lone = crate::store::normalize(&db, &[7]).await.unwrap();
     assert_eq!(lone, vec![-1_000_000_000_007]);
 }
+
+
+#[tokio::test]
+async fn display_chat_ids_never_rewrites_when_opposite_sign_or_all_three_configured() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES
+         (-1000000000701, 'channel', 'Chan 701', 'c701', 0),
+         (-1000000000702, 'channel', 'Chan 702', 'c702', 0),
+         (-1000000000703, 'channel', 'Chan 703', 'c703', 0)"
+    );
+    // Both orders of 701,-701: channel -1000000000701 is NOT on the list and must stay hidden.
+    for display in ["701,-701", "-701,701"] {
+        let cfg = Config::from_vars(|k| match k {
+            "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+            "DISPLAY_CHAT_IDS" => display.to_owned(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let probe = Router::new().route(
+            "/allows-701",
+            axum::routing::get(
+                |axum::Extension(p): axum::Extension<Principal>| async move {
+                    axum::Json(json!({
+                        "user": p.scope.allows(1, 701, "u701"),
+                        "group": p.scope.allows(1, -701, "g701"),
+                        "chan": p.scope.allows(1, -1_000_000_000_701, "c701"),
+                    }))
+                },
+            ),
+        );
+        let app = build(db.clone(), probe, cfg);
+        let r = request(&app, "/allows-701", "", &[], 200).await;
+        assert_eq!(
+            r.body,
+            json!({"user": true, "group": true, "chan": false}),
+            "display={display}: unconfigured channel must not become visible"
+        );
+    }
+    // All three forms in both orders: bare 702 is not rewritten.
+    for display in [
+        "702,-702,-1000000000702",
+        "-1000000000702,-702,702",
+    ] {
+        let cfg = Config::from_vars(|k| match k {
+            "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+            "DISPLAY_CHAT_IDS" => display.to_owned(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let probe = Router::new().route(
+            "/allows-702",
+            axum::routing::get(
+                |axum::Extension(p): axum::Extension<Principal>| async move {
+                    axum::Json(json!({
+                        "user": p.scope.allows(1, 702, "u702"),
+                        "group": p.scope.allows(1, -702, "g702"),
+                        "chan": p.scope.allows(1, -1_000_000_000_702, "c702"),
+                    }))
+                },
+            ),
+        );
+        let app = build(db.clone(), probe, cfg);
+        let r = request(&app, "/allows-702", "", &[], 200).await;
+        assert_eq!(
+            r.body,
+            json!({"user": true, "group": true, "chan": true}),
+            "display={display}: all three forms must stay allowed"
+        );
+    }
+    // Lone 703 with only channel -1000000000703 archived is still corrected.
+    let cfg = Config::from_vars(|k| match k {
+        "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+        "DISPLAY_CHAT_IDS" => "703".to_owned(),
+        _ => String::new(),
+    })
+    .unwrap();
+    let probe = Router::new().route(
+        "/allows-703",
+        axum::routing::get(
+            |axum::Extension(p): axum::Extension<Principal>| async move {
+                axum::Json(json!({
+                    "user": p.scope.allows(1, 703, "u703"),
+                    "chan": p.scope.allows(1, -1_000_000_000_703, "c703"),
+                }))
+            },
+        ),
+    );
+    let app = build(db.clone(), probe, cfg);
+    let r = request(&app, "/allows-703", "", &[], 200).await;
+    assert_eq!(r.body, json!({"user": false, "chan": true}));
+}
+
+#[test]
+fn allow_anonymous_viewer_is_not_trimmed() {
+    let cfg = Config::from_vars(|k| match k {
+        "ALLOW_ANONYMOUS_VIEWER" => " true ".to_owned(),
+        _ => String::new(),
+    })
+    .unwrap();
+    assert!(!cfg.anonymous, "ALLOW_ANONYMOUS_VIEWER must not be trimmed");
+    assert!(!cfg.auth_configured(), "whitespace-padded ALLOW_ANONYMOUS_VIEWER must not count as configured");
+}
