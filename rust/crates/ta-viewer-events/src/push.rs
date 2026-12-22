@@ -694,7 +694,13 @@ async fn real_http_transport(
 }
 
 async fn deliver(app: &App, notice: Notice) {
-    deliver_with(app, notice, |raw: String| async move { endpoint(&raw).await }, real_http_transport).await;
+    deliver_with(
+        app,
+        notice,
+        |raw: String| async move { endpoint(&raw).await },
+        real_http_transport,
+    )
+    .await;
 }
 
 pub(crate) async fn deliver_with<R, RFut, F, Fut>(
@@ -754,14 +760,13 @@ where
     Fut: std::future::Future<Output = Option<u16>> + Send,
 {
     let resolve = |raw: String| async move {
-            if let Ok(url) = Url::parse(&raw)
-                && url.scheme() == "https"
-                && url.host_str() == Some("push.example")
-            {
-                return Some((url, vec![SocketAddr::from(([198, 51, 100, 1], 443))]));
-            }
-            endpoint(&raw).await
+        if let Ok(url) = Url::parse(&raw)
+            && url.scheme() == "https"
+            && url.host_str() == Some("push.example")
+        {
+            return Some((url, vec![SocketAddr::from(([198, 51, 100, 1], 443))]));
         }
+        endpoint(&raw).await
     };
     deliver_with(app, notice, resolve, |_client, url, auth, body| {
         transport(url.to_string(), auth, body)
