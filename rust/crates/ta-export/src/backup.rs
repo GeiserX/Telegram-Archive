@@ -16,6 +16,8 @@ use std::io::{self, Write};
 /// Apply the query to parent messages within one snapshot. Format database
 /// datetimes as "YYYY-MM-DD HH:MM:SS[.ffffff]" and transcript dates as ISO.
 pub trait BackupSource {
+    /// Test for chat metadata, messages or media in the export snapshot.
+    fn has_chat(&mut self, id: i64) -> io::Result<bool>;
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>>;
     fn chats(&mut self) -> io::Result<Vec<Value>>;
     fn statistics(&mut self) -> io::Result<Statistics>;

@@ -152,23 +152,59 @@ macro_rules! rows {
 }
 pub(crate) use rows;
 
-/// Validate archive filters before opening a session or repairing any files.
-/// Media checks must still be able to repair retained attachments whose chat
-/// metadata is missing.
-pub async fn chat_exists(db: &Database, id: i64, include_media: bool) -> HandlerResult<bool> {
-    let query: &'static str = if include_media {
-        "SELECT id FROM chats WHERE id=$1 UNION ALL SELECT chat_id FROM media WHERE chat_id=$1 LIMIT 1"
-    } else {
-        "SELECT id FROM chats WHERE id=$1 LIMIT 1"
-    };
+/// Backfills update the chat row. Other commands can still use data from a
+/// legacy archive written with foreign keys off.
+#[derive(Clone, Copy)]
+pub enum ChatScope {
+    Metadata,
+    Media,
+    Archive,
+}
+
+impl ChatScope {
+    pub fn query(self) -> &'static str {
+        // The chats primary key starts with account_id. Seek to each next
+        // owner in that index, then probe the complete key. Even the accounts
+        // table can be incomplete in a legacy archive.
+        macro_rules! lookup {
+            ($extra:literal) => {
+                concat!(
+                    "WITH RECURSIVE owners(owner) AS (
+                         SELECT MIN(account_id) FROM chats
+                         UNION ALL
+                         SELECT (SELECT MIN(account_id) FROM chats WHERE account_id > owner)
+                         FROM owners WHERE owner IS NOT NULL
+                     )
+                     SELECT CAST(1 AS BIGINT) AS found WHERE EXISTS (
+                         SELECT 1 FROM owners WHERE EXISTS (
+                             SELECT 1 FROM chats WHERE account_id=owner AND id=$1
+                         )
+                     )",
+                    $extra
+                )
+            };
+        }
+        match self {
+            Self::Metadata => lookup!(""),
+            Self::Media => lookup!(" OR EXISTS (SELECT 1 FROM media WHERE chat_id=$1)"),
+            Self::Archive => lookup!(
+                " OR EXISTS (SELECT 1 FROM messages WHERE chat_id=$1)
+                  OR EXISTS (SELECT 1 FROM media WHERE chat_id=$1)"
+            ),
+        }
+    }
+}
+
+pub async fn chat_exists(db: &Database, id: i64, scope: ChatScope) -> HandlerResult<bool> {
+    let query = scope.query();
     let found: Option<(i64,)> = rows!(db, fetch_optional, query, id)
         .map_err(|_| Failure::failed("Cannot look up chat."))?;
     Ok(found.is_some())
 }
 
-pub async fn require_chat(db: &Database, chat: Option<i64>, include_media: bool) -> HandlerResult {
+pub async fn require_chat(db: &Database, chat: Option<i64>, scope: ChatScope) -> HandlerResult {
     if let Some(id) = chat
-        && !chat_exists(db, id, include_media).await?
+        && !chat_exists(db, id, scope).await?
     {
         return Err(Failure::failed("Chat not found."));
     }
@@ -178,6 +214,32 @@ pub async fn require_chat(db: &Database, chat: Option<i64>, include_media: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retained_chat_probes_use_indexes_even_without_an_account_row() {
+        use sqlx::{AssertSqlSafe, Row};
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE chats(account_id INTEGER, id BIGINT, PRIMARY KEY(account_id,id));
+             CREATE TABLE messages(chat_id BIGINT, id BIGINT);
+             CREATE INDEX by_chat ON messages(chat_id,id);
+             CREATE TABLE media(chat_id BIGINT, type TEXT);
+             CREATE INDEX by_type ON media(chat_id,type);
+             INSERT INTO chats VALUES (1,1),(9,7);",
+        ).execute(&pool).await.unwrap();
+        let query = ChatScope::Archive.query();
+        let plan = sqlx::query(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
+            .bind(7_i64).fetch_all(&pool).await.unwrap();
+        for row in plan {
+            let detail: String = row.get("detail");
+            for table in ["chats", "messages", "media"] {
+                assert!(!detail.contains(&format!("SCAN {table}")), "{detail}");
+            }
+        }
+        let db = Database::Sqlite(pool);
+        assert!(chat_exists(&db, 7, ChatScope::Archive).await.unwrap());
+        assert!(!chat_exists(&db, 8, ChatScope::Archive).await.unwrap());
+    }
 
     /// 9.x read DATABASE_URL with SQLAlchemy, which keeps `%20` in a SQLite
     /// filename. The viewer does the same, so every command opens that file.

@@ -74,6 +74,11 @@ impl ChatLookup for Fixture {
     }
 }
 impl BackupSource for Fixture {
+    fn has_chat(&mut self, id: i64) -> io::Result<bool> {
+        Ok(self.chats.iter().any(|c| c["id"] == id)
+            || self.messages.iter().any(|m| m["chat_id"] == id))
+    }
+
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
         self.backup_query = Some(query);
         self.probe();

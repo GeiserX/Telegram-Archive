@@ -174,7 +174,7 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
         if let Some(id) = topic
-            && !crate::storage::chat_exists(db, id, false).await?
+            && !crate::storage::chat_exists(db, id, crate::storage::ChatScope::Metadata).await?
         {
             return Ok(false);
         }

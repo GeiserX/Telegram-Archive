@@ -315,7 +315,7 @@ pub enum BackupCommand {
 impl BackupArgs {
     pub fn run(
         &self,
-        source: &mut (impl BackupSource + ChatLookup),
+        source: &mut dyn BackupSource,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> i32 {
@@ -324,8 +324,8 @@ impl BackupArgs {
             chat_id: Some(id), ..
         }) = self.command
         {
-            match source.find(Lookup::Id(id), None) {
-                Ok(matches) if matches.is_empty() => {
+            match source.has_chat(id) {
+                Ok(found) if !found || id == 0 => {
                     let _ = writeln!(stderr, "Chat not found.");
                     return 1;
                 }
