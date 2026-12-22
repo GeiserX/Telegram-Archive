@@ -88,7 +88,7 @@ pub async fn optional_viewer_startup<T, E: Into<Error>>(
         Ok(value) => Ok(Some(value)),
         Err(error) if error.permissions() => Err(error.failure(step)),
         Err(error) => {
-            eprintln!("warning: {}", error.failure(step));
+            ta_say::err!("warning: {}", error.failure(step));
             Ok(None)
         }
     }
@@ -103,7 +103,7 @@ async fn run_step<T, E: Into<Error>>(
     let mut delay = Duration::from_millis(250);
     let mut pending = None::<String>;
     let report = |kind: &str| {
-        eprintln!(
+        ta_say::err!(
             "Waiting for the backup to finish the database migration… ({}s elapsed, {step}: {kind})",
             start.elapsed().as_secs()
         );
@@ -117,7 +117,7 @@ async fn run_step<T, E: Into<Error>>(
                     Ok(result) => break result,
                     Err(_) => match &pending {
                         Some(kind) => report(kind),
-                        None => eprintln!(
+                        None => ta_say::err!(
                             "Viewer startup pending ({}s elapsed, {step}: database operation in progress)",
                             start.elapsed().as_secs()
                         ),

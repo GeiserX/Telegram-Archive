@@ -132,7 +132,7 @@ impl App {
         match self.try_keys().await {
             Ok(keys) => keys,
             Err(err) => {
-                eprintln!("viewer push keys unavailable: {err}");
+                ta_say::err!("viewer push keys unavailable: {err}");
                 None
             }
         }

@@ -527,7 +527,7 @@ impl Catalog {
                 .filter(|&&id| !self.duplicate_form(id, wanted))
                 .count();
             if unresolved > 0 {
-                eprintln!(
+                ta_say::err!(
                     "Whitelist could not resolve {} configured chat(s) (dialog scan disabled).",
                     unresolved
                 );
@@ -559,7 +559,7 @@ impl Catalog {
         if needs_followed || !missing.is_subset(&proof.ids) {
             completed = self.bounded_scan(source, wanted, additions, limit).await;
             if completed.is_none() {
-                eprintln!("Whitelist dialog scan interrupted. Keeping partial results.");
+                ta_say::err!("Whitelist dialog scan interrupted. Keeping partial results.");
             }
         }
 
@@ -581,7 +581,7 @@ impl Catalog {
             } else {
                 ""
             };
-            eprintln!(
+            ta_say::err!(
                 "Whitelist could not resolve {} configured chat(s). Check CHAT_IDS{advice}.",
                 pending.len()
             );

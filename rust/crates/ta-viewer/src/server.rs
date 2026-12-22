@@ -5,9 +5,9 @@ use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot};
 
 pub fn serve() -> ExitCode {
     // CatchPanicLayer protects the response, but the default hook prints the payload first.
-    std::panic::set_hook(Box::new(|_| eprintln!("Viewer panicked")));
+    std::panic::set_hook(Box::new(|_| ta_say::err!("Viewer panicked")));
     let Ok(runtime) = Runtime::new() else {
-        eprintln!("Cannot start viewer runtime");
+        ta_say::err!("Cannot start viewer runtime");
         return ExitCode::FAILURE;
     };
     let result = runtime.block_on(run());
@@ -16,7 +16,7 @@ pub fn serve() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            ta_say::err!("{message}");
             ExitCode::FAILURE
         }
     }
@@ -33,7 +33,7 @@ async fn run() -> Result<(), String> {
     let address = listener
         .local_addr()
         .map_err(|_| "Cannot determine viewer address")?;
-    eprintln!("Viewer listening on {address}");
+    ta_say::err!("Viewer listening on {address}");
     let (stop, stopped) = oneshot::channel::<()>();
     let server = axum::serve(
         listener,
@@ -53,7 +53,7 @@ async fn run() -> Result<(), String> {
     match tokio::time::timeout(Duration::from_secs(3), server).await {
         Ok(result) => result.map_err(|_| "Viewer server failed".to_owned())?,
         Err(_) => {
-            eprintln!("Viewer shutdown timed out while draining requests");
+            ta_say::err!("Viewer shutdown timed out while draining requests");
             return Ok(());
         }
     }
@@ -74,7 +74,7 @@ impl Stopping {
         const NOT_RECORDED: &str =
             "Clean stop not recorded: stored push subscriptions will be cleared at the next start";
         if !self.delivery.stop(Duration::from_millis(500)).await {
-            eprintln!("{NOT_RECORDED}");
+            ta_say::err!("{NOT_RECORDED}");
             return;
         }
         let record = ta_viewer_events::clean_stop::record(&self.db);
@@ -82,7 +82,7 @@ impl Stopping {
             tokio::time::timeout(Duration::from_millis(500), record).await,
             Ok(Ok(()))
         ) {
-            eprintln!("{NOT_RECORDED}");
+            ta_say::err!("{NOT_RECORDED}");
         }
     }
 }
@@ -134,10 +134,10 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     {
         match matched {
             Some(true) => (),
-            Some(false) => eprintln!(
+            Some(false) => ta_say::err!(
                 "warning: Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount."
             ),
-            None => eprintln!(
+            None => ta_say::err!(
                 "warning: The backup database location could not be verified. Check the viewer and backup select the same archive."
             ),
         }
@@ -157,7 +157,7 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     })
     .await?;
     if cleared > 0 {
-        eprintln!(
+        ta_say::err!(
             "Cleared {cleared} stored push subscriptions at start. \
              Browsers subscribe again when the app is opened."
         );
@@ -186,10 +186,10 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
                         .await
                         .is_err()
                     {
-                        eprintln!("Transcript update unavailable");
+                        ta_say::err!("Transcript update unavailable");
                     }
                 }
-                Err(RecvError::Lagged(_)) => eprintln!("Missed transcript updates"),
+                Err(RecvError::Lagged(_)) => ta_say::err!("Missed transcript updates"),
                 Err(RecvError::Closed) => return,
             }
         }

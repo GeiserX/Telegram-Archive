@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Revisit previously captured messages without moving the forward checkpoint.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 
 mod cycle;
 mod rich;
@@ -51,7 +53,7 @@ pub async fn sweep(
     let skipped = report.dialogs.saturating_sub(eligible.len());
     let mut changes = run(&store, &source, cfg, eligible, false).await?;
     changes.skipped_chats += skipped;
-    eprintln!(
+    ta_say::err!(
         "Message reconciliation checked {}, edited {}, deleted {}, unknown {}, skipped chats {}, failed batches {}, deferred {}, rotation flood {}.",
         changes.checked,
         changes.edited,

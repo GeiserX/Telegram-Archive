@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Account-scoped, incremental Telegram capture. See [sweep].
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 
 mod dialogs;
 mod mapping;
@@ -115,7 +117,7 @@ pub async fn sweep(
         .followed(config.base.follow_chat_migrations)
         .await
         .unwrap_or_else(|_| {
-            eprintln!("Could not load followed migrations.");
+            ta_say::err!("Could not load followed migrations.");
             Default::default()
         });
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
@@ -276,7 +278,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             self.capture(archive).await?;
         }
         if adopted > 0 {
-            eprintln!(
+            ta_say::err!(
                 "FOLLOW_CHAT_MIGRATIONS adopted {adopted} supergroup(s), captured {} this run.",
                 self.report.completed.len() - before
             );

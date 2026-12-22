@@ -1,4 +1,6 @@
 //! Public presentation routes and common HTTP policy for Archive-TG.
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 mod assets;
 mod docs;
 mod health;

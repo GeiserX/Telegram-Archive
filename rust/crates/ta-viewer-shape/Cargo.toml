@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 ta-clock = { path = "../ta-clock" }
 axum = "0.8"
 chrono = "0.4"

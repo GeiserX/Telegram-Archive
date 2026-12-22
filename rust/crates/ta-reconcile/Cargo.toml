@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 chrono = "0.4"
 hex = "0.4"
 serde_json = "1"

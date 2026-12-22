@@ -16,6 +16,8 @@
 //! }
 //! ```
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 
 use std::{
     fs, io,

@@ -265,7 +265,7 @@ impl Listener<'_> {
             None | Some("") => Window::default(),
             Some(raw) => Window::decode(raw).unwrap_or_else(|| {
                 // The key names its account; the chat stays out of the log.
-                eprintln!(
+                ta_say::err!(
                     "Replacing an unreadable deletion limiter row (listener:deletion:{a}:*)."
                 );
                 Window::default()

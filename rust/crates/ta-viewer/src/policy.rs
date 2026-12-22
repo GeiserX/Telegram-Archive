@@ -124,7 +124,7 @@ pub(super) async fn apply(State(cors): State<Cors>, request: Request, next: Next
         let path = pattern
             .as_ref()
             .map_or("unrouted request", MatchedPath::as_str);
-        eprintln!("Viewer HTTP {} on {path}", response.status());
+        ta_say::err!("Viewer HTTP {} on {path}", response.status());
     }
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

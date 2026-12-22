@@ -9,6 +9,8 @@
 //! Request parsing, `raw_data`, exports, streams, non-JSON bodies and error responses are
 //! never touched. A listed field holding a value v10 has no rule for is sent as it was and
 //! reported on standard error by its path only, never by its value.
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 pub mod convert;
 pub mod http;
 pub mod manifest;
@@ -49,7 +51,7 @@ pub fn route_in<Z: chrono::TimeZone>(
 
 pub(crate) fn report(place: &str, outcome: &Outcome) {
     if let Some(first) = outcome.problems.first() {
-        eprintln!(
+        ta_say::err!(
             "v10 shape: {} value(s) in a {place} sent unchanged; first at {first}",
             outcome.problems.len()
         );

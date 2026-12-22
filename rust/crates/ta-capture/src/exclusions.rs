@@ -31,13 +31,13 @@ impl Catalog {
             return;
         }
         if !config.base.exclude_delete_existing {
-            eprintln!(
+            ta_say::err!(
                 "Keeping archived data for {} explicitly excluded chat(s).",
                 self.excluded.len()
             );
             return;
         }
-        eprintln!(
+        ta_say::err!(
             "Removing archived data for {} explicitly excluded chat(s).",
             self.excluded.len()
         );
@@ -49,11 +49,11 @@ impl Catalog {
                         .await
                         .is_err()
                     {
-                        eprintln!("Could not finish excluded chat file cleanup.");
+                        ta_say::err!("Could not finish excluded chat file cleanup.");
                     }
                 }
                 Ok(None) => (),
-                Err(_) => eprintln!("Could not delete an excluded chat."),
+                Err(_) => ta_say::err!("Could not delete an excluded chat."),
             }
         }
     }
