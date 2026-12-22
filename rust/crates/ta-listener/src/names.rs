@@ -271,7 +271,7 @@ impl SenderLookup {
             }
             let name = name.as_deref().or(stored.as_ref().and_then(sender_name));
             let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
-            outlet.release((row.chat, row.message), name, true);
+            outlet.named((row.chat, row.message), name);
         }
         // A message that came twice waits twice. One event gives its name.
         let mut told = HashSet::new();

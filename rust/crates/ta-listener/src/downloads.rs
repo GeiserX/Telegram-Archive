@@ -143,7 +143,8 @@ pub(crate) enum Work {
 /// What the loop writes when work ends.
 pub(crate) enum Done {
     File(String, Value),
-    Rich((i64, i64), Cut, Option<Box<types::Message>>),
+    /// None if the request failed.
+    Rich((i64, i64), Cut, Option<Option<Box<types::Message>>>),
 }
 
 struct Job {
@@ -206,15 +207,19 @@ pub(crate) fn queue(place: Place<'_>) -> Queue<'_> {
 impl Queue<'_> {
     /// Queue this work, once, if somebody runs the queue. With no place left, it is the backup's: a file's
     /// row waits for the retry pass. A hard deletion of `message` ends the work.
-    pub fn push(&self, message: (i64, i64), key: String, work: Work) {
+    /// False if nobody will do it.
+    pub fn push(&self, message: (i64, i64), key: String, work: Work) -> bool {
         if self.worker.is_some() {
-            return;
+            return false;
         }
         let (abort, stop) = AbortHandle::new_pair();
         let gate = Arc::<Gate<()>>::default();
         let mut active = lock(&self.active);
-        if active.len() >= LIMIT || active.contains_key(&key) {
-            return;
+        if active.contains_key(&key) {
+            return true;
+        }
+        if active.len() >= LIMIT {
+            return false;
         }
         let entry = Active {
             message,
@@ -229,6 +234,7 @@ impl Queue<'_> {
             gate,
             stop,
         });
+        true
     }
 
     /// Keep the files of this message from taking their place meanwhile.
@@ -311,9 +317,10 @@ impl<'a> FileDownloads<'a> {
                         }
                         Work::Rich(cut) => {
                             let _slot = texts.acquire().await.ok()?;
-                            // After a failure the journal row stays.
-                            let full = files.whole(message).await.ok()?;
-                            let full = full.filter(|m| cut.completes(m, message)).map(Box::new);
+                            let whole = |m: Option<types::Message>| {
+                                m.filter(|m| cut.completes(m, message)).map(Box::new)
+                            };
+                            let full = files.whole(message).await.ok().map(whole);
                             let _ = done.send(Done::Rich(message, cut.clone(), full));
                         }
                     }

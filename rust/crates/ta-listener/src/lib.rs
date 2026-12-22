@@ -357,6 +357,7 @@ impl<'a> Listener<'a> {
                 }
                 DeletionMode::Hard => {
                     self.files.cancel((chat, id));
+                    self.outlet().completed((chat, id), None, None);
                     removed.push((chat, id));
                     data["deletion_mode"] = "hard".into();
                     ta_clock::now().naive_utc().format("%FT%T%.6f").to_string()
@@ -512,6 +513,7 @@ impl<'a> Listener<'a> {
                     outgoing: row["is_outgoing"] == 1,
                     date: Some(msg.date().format("%FT%T+00:00").to_string()),
                     unnamed: !waits.is_empty(),
+                    cut: cut.as_ref().map(|cut| cut.name((chat, id))),
                 };
                 let held = self
                     .webhook(Hook::MessageNew, (chat, id), message, None)
@@ -555,10 +557,6 @@ impl<'a> Listener<'a> {
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
             return failure.map_or(Ok(()), Err);
-        }
-        if let Some(cut) = cut {
-            self.files
-                .push((chat, id), cut.name((chat, id)), Work::Rich(cut));
         }
         // A file not fetched now: the frame shows the row the archive holds,
         // so subscribers drop the attachment that an edit replaced, as in 9.x.
@@ -615,12 +613,23 @@ impl<'a> Listener<'a> {
                 }
                 self.emit(NotificationType::NewMessage, chat, data);
             }
-            store::Outcome::Applied { preserved, prior } => {
+            store::Outcome::Applied {
+                preserved,
+                mut prior,
+            } => {
+                prior.cut = cut.as_ref().map(|cut| cut.name((chat, id)));
                 let kind = kind.or_else(|| msg.metadata_kind());
                 self.edited(msg, &mut row, kind, preserved, Some(prior))
                     .await;
             }
             _ => self.stats.edits_skipped += 1,
+        }
+        // Only now, so that the message's own event waits for its text.
+        if let Some(cut) = cut {
+            let name = cut.name((chat, id));
+            if !self.files.push((chat, id), name.clone(), Work::Rich(cut)) {
+                self.outlet().completed((chat, id), Some(&name), None);
+            }
         }
         // Only now, so that no name overtakes the message's own event.
         for row in unnamed {
@@ -674,6 +683,11 @@ impl<'a> Listener<'a> {
             }
             Done::Rich(message, cut, full) => (message, cut, full),
         };
+        let text = full.iter().flatten().next().map(|m| driver::plain(m));
+        self.outlet()
+            .completed(message, Some(&cut.name(message)), text.as_deref());
+        // After a failure the journal row stays.
+        let Some(full) = full else { return Ok(()) };
         let full = full.filter(|_| !self.excluded.contains(&message.0));
         let msg = full.as_deref().map(Message::Regular);
         let mut row = msg.map_or(Value::Null, |m| {

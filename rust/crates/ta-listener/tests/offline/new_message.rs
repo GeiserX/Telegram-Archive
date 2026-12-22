@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The `message_new` webhook (#1040). The expected bodies are those that the
 //! 9.x listener sent for the same updates, with Telethon's own dispatch.
+use super::files::{Open, Slow, rich};
 use super::names::{from, joined, user};
 use super::*;
 use serde_json::json;
@@ -953,4 +954,69 @@ async fn a_stop_sends_every_waiting_event(db: Database) {
     assert_eq!(unique.len(), 101);
     let stats = l.webhook_stats();
     assert_eq!((stats.webhook_sent, stats.webhook_dropped), (101, 0));
+}
+
+/// The event of a cut text waits for the rest of it and for the name, in either
+/// order. It goes out once, also when the request for the text fails, and an
+/// edit and a deletion of that message stay behind it.
+#[tokio::test]
+async fn a_cut_text_goes_out_whole_and_once() {
+    for (name_first, broken) in [(true, false), (false, false), (false, true)] {
+        let server = hook(204).await;
+        let cfg = settings(&server, ALL, &[]);
+        let db = sqlite().await;
+        let mut l = live(&db, &cfg).await;
+        let (lookup, downloads) = (l.sender_lookup().unwrap(), l.file_downloads().unwrap());
+        let people = People {
+            hang: if name_first { [].into() } else { [USER].into() },
+            ..People::default()
+        };
+        let peer = hello(2, USER);
+        let place = |mut m: t::Message| {
+            (m.peer_id, m.from_id) = (peer.peer_id.clone(), peer.from_id.clone());
+            m
+        };
+        let mut files = Slow::new(0);
+        files.texts = vec![place(rich(2, "The north lot", false, None))];
+        files.broken = broken;
+        let feed = [
+            vec![new(place(rich(2, "The north", true, None)))],
+            vec![edit(hello(2, USER), 60)],
+            vec![new(hello(3, 0))],
+        ];
+        let (mut feed, mut client) = (Open::new(feed), Offline);
+        let checks = async {
+            people.asked_for(1).await;
+            files.starts(1).await;
+            // Only the message without a cut text or a missing name is told.
+            let first = events(&server, 1).await;
+            assert_eq!(ids(&first), [("message_new", 3)]);
+            if name_first {
+                files.permits.add_permits(1);
+            } else {
+                files.permits.add_permits(1);
+                events(&server, 1).await;
+                people.end.notify_one();
+            }
+            events(&server, 3).await
+        };
+        let sent = tokio::select! {
+            r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+            () = downloads.run(&files) => unreachable!(),
+            () = lookup.run(&people) => unreachable!(),
+            sent = checks => sent,
+        };
+        let text = if broken { "The north" } else { "The north lot" };
+        let name = if name_first { "Test User0" } else { "" };
+        assert_eq!(sent[1]["event"], "message_new", "{name_first} {broken}");
+        assert_eq!(
+            (&sent[1]["text"], &sent[1]["sender_name"]),
+            (&json!(text), &json!(name))
+        );
+        assert_eq!(sent[2]["event"], "message_edited");
+        assert_eq!(
+            (&sent[2]["new_text"], &sent[2]["sender_name"]),
+            (&json!("hello"), &json!(name))
+        );
+    }
 }

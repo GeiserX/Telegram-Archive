@@ -480,7 +480,7 @@ impl Cut {
 
 /// The wire text, or the rendered tree when that is empty, as 9.x's
 /// `message_plain_text` reads a message (message_utils.py:2022-2044).
-fn plain(m: &types::Message) -> String {
+pub(crate) fn plain(m: &types::Message) -> String {
     if !m.message.is_empty() {
         return m.message.clone();
     }

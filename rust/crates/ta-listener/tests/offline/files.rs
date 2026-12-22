@@ -92,12 +92,12 @@ async fn a_live_preview_with_a_cover_photo_and_a_video_stores_the_video() {
 
 /// Keeps every envelope until its ack. When none is left it waits, as an open
 /// connection does.
-struct Open {
+pub(super) struct Open {
     queue: VecDeque<UpdateAndPeers>,
     held: Option<u64>,
 }
 impl Open {
-    fn new(queue: impl IntoIterator<Item = Vec<e::Update>>) -> Self {
+    pub(super) fn new(queue: impl IntoIterator<Item = Vec<e::Update>>) -> Self {
         Self {
             queue: queue.into_iter().map(batch).collect(),
             held: None,
@@ -140,23 +140,25 @@ async fn reaches(pool: &SqlitePool, query: &'static str, wanted: i64) -> bool {
 }
 
 /// Telegram's side of the queue. A download ends only with a permit.
-struct Slow {
-    started: std::sync::Mutex<Vec<i64>>,
-    permits: tokio::sync::Semaphore,
-    texts: Vec<t::Message>,
+pub(super) struct Slow {
+    pub(super) started: std::sync::Mutex<Vec<i64>>,
+    pub(super) permits: tokio::sync::Semaphore,
+    pub(super) texts: Vec<t::Message>,
+    pub(super) broken: bool,
 }
 impl Slow {
-    fn new(permits: usize) -> Self {
+    pub(super) fn new(permits: usize) -> Self {
         Self {
             started: Default::default(),
             permits: tokio::sync::Semaphore::new(permits),
             texts: vec![],
+            broken: false,
         }
     }
     fn started(&self) -> usize {
         self.started.lock().unwrap().len()
     }
-    async fn starts(&self, files: usize) {
+    pub(super) async fn starts(&self, files: usize) {
         while self.started() < files {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -181,6 +183,9 @@ impl Files for Slow {
     async fn whole(&self, (_, id): (i64, i64)) -> ta_telegram::Result<Option<t::Message>> {
         self.started.lock().unwrap().push(id);
         self.permits.acquire().await.unwrap().forget();
+        if self.broken {
+            return Err(ta_telegram::Error::Disconnected);
+        }
         Ok(self.texts.iter().find(|m| i64::from(m.id) == id).cloned())
     }
     fn maps(&self) -> Option<&impl ta_assets::map::Source> {
@@ -509,7 +514,7 @@ async fn a_chat_refresh_holds_back_no_update_and_keeps_its_turn() {
     assert_eq!(*files.started.lock().unwrap(), [87, 88]);
 }
 
-fn rich(id: i32, text: &str, part: bool, edited: Option<i32>) -> t::Message {
+pub(super) fn rich(id: i32, text: &str, part: bool, edited: Option<i32>) -> t::Message {
     let mut m = plain(id, "");
     m.edit_date = edited;
     let text = t::TextPlain { text: text.into() }.into();

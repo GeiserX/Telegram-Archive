@@ -86,11 +86,55 @@ impl Outlet {
         }
     }
 
+    /// The lookup of the sender's name ended, with or without one.
+    pub fn named(&mut self, key: (i64, i64), name: Option<&str>) {
+        for (_, notice) in self.held.iter_mut().filter(|(k, _)| *k == key) {
+            let message = &mut notice.message;
+            message.unnamed = false;
+            message.sender_name = message.sender_name.take().or(name.map(str::to_owned));
+        }
+        self.settle(key);
+    }
+
+    /// The request for the rest of a text ended, with or without it. Without
+    /// the name of one, all requests for this message did.
+    pub fn completed(&mut self, key: (i64, i64), cut: Option<&str>, text: Option<&str>) {
+        for (_, notice) in self.held.iter_mut().filter(|(k, _)| *k == key) {
+            let message = &mut notice.message;
+            if message.cut.is_none() || (cut.is_some() && message.cut.as_deref() != cut) {
+                continue;
+            }
+            message.cut = None;
+            if let Some(text) = text {
+                let edited = notice.event == Hook::MessageEdited;
+                let old = if edited {
+                    &mut notice.new_text
+                } else {
+                    &mut message.text
+                };
+                *old = Some(text.to_owned());
+            }
+        }
+        self.settle(key);
+    }
+
+    /// Send the events of this message once none waits for a name or a text.
+    fn settle(&mut self, key: (i64, i64)) {
+        let mut waiting = self.held.iter().filter(|(k, _)| *k == key);
+        if !waiting.any(|(_, n)| n.message.waits()) {
+            self.release(key, true);
+        }
+    }
+
     /// Send the events of this message that wait, in order. The name goes into
     /// those that have none. `waited` is false for an event that did not wait.
-    pub fn release(&mut self, key: (i64, i64), name: Option<&str>, waited: bool) {
+    fn release(&mut self, key: (i64, i64), waited: bool) {
         let waiting: Vec<_> = self.held.extract_if(.., |(k, _)| *k == key).collect();
         let Some(hooks) = &mut self.hooks else { return };
+        let mut names = waiting
+            .iter()
+            .map(|(_, n)| n.message.sender_name.as_deref());
+        let name = names.find_map(|name| name);
         let mut events = Vec::new();
         for (_, notice) in &waiting {
             let edited = notice.event == Hook::MessageEdited;
@@ -133,6 +177,14 @@ pub(super) struct Before {
     pub date: Option<String>,
     /// A lookup of the sender's name follows.
     pub unnamed: bool,
+    /// The text arrived cut, and this request for the rest of it follows.
+    pub cut: Option<String>,
+}
+
+impl Before {
+    fn waits(&self) -> bool {
+        self.unnamed || self.cut.is_some()
+    }
 }
 
 pub(super) struct Delivery {
@@ -320,7 +372,8 @@ impl Listener<'_> {
     }
 
     /// Queue an event, or let it wait and return true. An unnamed sender's new
-    /// message waits for the lookup, and later events of that message behind it.
+    /// message waits for the lookup, and a cut text for its rest. Later events
+    /// of that message wait behind it.
     pub(super) async fn webhook(
         &mut self,
         event: Hook,
@@ -342,10 +395,10 @@ impl Listener<'_> {
         // A full wait takes no new message, but still the events of one that waits.
         let held = outlet.held.iter().any(|(k, _)| *k == key);
         let limit = if held { MAX_WAITED - 1 } else { LIMIT };
-        let waits = (held || notice.message.unnamed) && outlet.held.len() < limit;
+        let waits = (held || notice.message.waits()) && outlet.held.len() < limit;
         outlet.held.push((key, notice));
         if !waits {
-            outlet.release(key, None, held);
+            outlet.release(key, held);
         }
         waits
     }
@@ -361,7 +414,7 @@ impl Listener<'_> {
         let (hooks, mut pushes) = {
             let mut outlet = self.outlet();
             while let Some(&(key, _)) = outlet.held.first() {
-                outlet.release(key, None, true);
+                outlet.release(key, true);
             }
             // Without its sender the task ends after the last event. A later
             // event starts a new one.
