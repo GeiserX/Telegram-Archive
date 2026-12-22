@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The start of a backup write.
-use sqlx::{Database, Pool, Transaction};
+use sqlx::{Database, Pool, Result, Transaction};
 use std::time::Duration;
 
 /// Start a write as 9.x does (db/adapter.py:1085, `retry_on_locked`). Another
 /// program can hold the SQLite write lock longer than DATABASE_TIMEOUT: wait
 /// for it up to six times. Nothing is written yet, so a repeat is safe. With
 /// `live` it waits once: the update loop of the listener must not stop so long.
-pub async fn begin_write<D: Database>(
-    pool: &Pool<D>,
-    live: bool,
-) -> sqlx::Result<Transaction<'static, D>> {
+pub async fn begin_write<D: Database>(db: &Pool<D>, live: bool) -> Result<Transaction<'static, D>> {
     let mut pauses = [100, 200, 400, 800, 1600].into_iter().enumerate();
     loop {
         let started = if D::NAME == "SQLite" {
-            pool.begin_with("BEGIN IMMEDIATE").await
+            db.begin_with("BEGIN IMMEDIATE").await
         } else {
-            pool.begin().await
+            db.begin().await
         };
         let locked = matches!(&started, Err(e) if crate::sqlite_code(e).is_some_and(|c| matches!(c & 0xff, 5 | 6)));
         let Some((attempt, pause)) = pauses.next().filter(|_| locked && !live) else {
