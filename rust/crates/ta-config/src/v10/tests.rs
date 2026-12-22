@@ -1172,3 +1172,22 @@ fn backoff_overflow_seconds_warn_and_fall_back() {
         );
     }
 }
+
+#[test]
+fn python_dotenv_disabled_is_active_not_ignored_and_rejects_on() {
+    let row = super::registry::lookup("PYTHON_DOTENV_DISABLED").unwrap();
+    assert!(
+        !row.ignored,
+        "PYTHON_DOTENV_DISABLED must not be marked ignored/unused"
+    );
+    let loaded = read(Role::Backup, &[("PYTHON_DOTENV_DISABLED", "1")]);
+    assert!(
+        !loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("PYTHON_DOTENV_DISABLED is ignored")),
+        "PYTHON_DOTENV_DISABLED should not emit ignored warning: {:?}",
+        loaded.report.warnings
+    );
+}

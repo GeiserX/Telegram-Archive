@@ -309,6 +309,103 @@ mod tests {
     }
 
     #[test]
+    fn safe_location_never_leaks_derived_passwords_or_query_secrets() {
+        let tag = std::process::id();
+        let mut secrets = Vec::new();
+        let make_secret = |label: &str, sep: &str| {
+            format!("sec{tag}{label}{sep}tail{tag}")
+        };
+        let mut cases = Vec::new();
+        for (label, raw_sep, enc_sep) in [
+            ("sl", "/", "%2F"),
+            ("at", "@", "%40"),
+            ("co", ":", "%3A"),
+            ("qm", "?", "%3F"),
+            ("hs", "#", "%23"),
+            ("pc", "%", "%25"),
+            ("sp", " ", "%20"),
+        ] {
+            let raw_pw = make_secret(label, raw_sep);
+            let enc_pw = format!("sec{tag}{label}{enc_sep}tail{tag}");
+            secrets.push(raw_pw.clone());
+            secrets.push(format!("sec{tag}{label}"));
+            secrets.push(format!("tail{tag}"));
+            cases.push(format!("postgresql://alice:{raw_pw}@db.invalid:5433/archive"));
+            cases.push(format!("postgresql://alice:{enc_pw}@db.invalid:5433/archive"));
+        }
+        // Specific CodeRabbit repro: numeric prefix + `/` before `@`
+        let slash_pw = format!("1234/abc{tag}");
+        secrets.push(slash_pw.clone());
+        secrets.push(format!("abc{tag}"));
+        cases.push(format!("postgresql://alice:{slash_pw}@db.invalid/archive"));
+
+        // Query secrets: password, sslpassword, options, passfile
+        for key in ["password", "sslpassword", "options", "passfile"] {
+            let val = format!("q{key}{tag}val");
+            secrets.push(val.clone());
+            cases.push(format!("postgresql://alice@db.invalid/archive?{key}={val}"));
+        }
+
+        // No password, Unix socket, IPv6, unparseable
+        cases.push("postgresql://alice@db.invalid:5432/archive".to_owned());
+        cases.push("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".to_owned());
+        cases.push(format!("postgresql://alice:ipv6pw{tag}@[::1]:5433/archive"));
+        secrets.push(format!("ipv6pw{tag}"));
+        let bad_pw = format!("unparse{tag}secret");
+        secrets.push(bad_pw.clone());
+        cases.push(format!("host=db.invalid password={bad_pw}"));
+
+        for url in cases {
+            let shown = Target::Url(url.clone()).safe_location();
+            assert!(!shown.contains("?"), "query leaked in {shown} for {url}");
+            for secret in &secrets {
+                let bytes = secret.as_bytes();
+                for start in 0..bytes.len().saturating_sub(2) {
+                    let piece = &secret[start..start + 3];
+                    if piece.chars().all(|c| c.is_ascii_alphanumeric())
+                        && !["sec", "tai", "ail", "abc", "val", "opt", "ion", "pas", "ass", "swo", "wor", "ord", "ssl", "fil", "ile"].contains(&piece)
+                    {
+                        assert!(
+                            !shown.contains(piece),
+                            "secret fragment {piece:?} from {secret:?} leaked in {shown:?} for {url:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Verify exact normalized shapes
+        assert_eq!(
+            Target::Url(format!("postgresql://alice:{slash_pw}@db.invalid/archive")).safe_location(),
+            "postgresql://alice:***@db.invalid:5432/archive"
+        );
+        assert_eq!(
+            Target::Url("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".into()).safe_location(),
+            "postgresql://alice:***@/tmp/pg:5432/archive"
+        );
+        assert_eq!(
+            Target::Url(format!("postgresql://alice:ipv6pw{tag}@[::1]:5433/archive")).safe_location(),
+            "postgresql://alice:***@[::1]:5433/archive"
+        );
+        assert_eq!(
+            Target::Url("sqlite:///my_archive.db?mode=rw".into()).safe_location(),
+            "my_archive.db"
+        );
+        // Split POSTGRES_* settings
+        let split_pw = format!("splitpw{tag}xyz");
+        let env = Environment::from_map([
+            ("DB_TYPE", "postgresql"),
+            ("POSTGRES_HOST", "db.invalid"),
+            ("POSTGRES_PORT", "5434"),
+            ("POSTGRES_USER", "bob"),
+            ("POSTGRES_PASSWORD", split_pw.as_str()),
+            ("POSTGRES_DB", "tg"),
+        ]);
+        let split_shown = Target::resolve(&env).unwrap().safe_location();
+        assert_eq!(split_shown, "postgresql://bob:***@db.invalid:5434/tg");
+        assert!(!split_shown.contains(&split_pw));
+    }
+
+    #[test]
     fn padded_db_type_is_rejected_without_trimming() {
         let env = Environment::from_map([("DB_TYPE", " postgresql")]);
         let err = Target::resolve(&env)
