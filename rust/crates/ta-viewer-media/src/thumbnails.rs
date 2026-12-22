@@ -239,7 +239,7 @@ impl Cache {
     }
 }
 
-async fn save(path: PathBuf, output: PathBuf, video: bool) -> Result<(), Failure> {
+async fn save(path: PathBuf, output: PathBuf, video: bool) -> std::result::Result<(), Failure> {
     let bytes = if video {
         ta_thumbnails::frame(&path).await?
     } else {
@@ -256,8 +256,8 @@ async fn save(path: PathBuf, output: PathBuf, video: bool) -> Result<(), Failure
 }
 
 async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
-) -> Result<T, Failure> {
+    work: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
+) -> std::result::Result<T, Failure> {
     tokio::task::spawn_blocking(work)
         .await
         .unwrap_or_else(|_| Err(Failure::Other("the decoder stopped".into())))

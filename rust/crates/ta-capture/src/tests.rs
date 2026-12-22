@@ -126,6 +126,8 @@ fn topic(id: i32) -> e::ForumTopic {
     .into()
 }
 
+type Refusal = fn() -> RpcError;
+
 #[derive(Default)]
 struct Fake {
     starts: Mutex<Vec<i32>>,
@@ -176,7 +178,7 @@ struct Fake {
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
     /// These requests fail with these errors.
-    refuses: Vec<(&'static str, fn() -> RpcError)>,
+    refuses: Vec<(&'static str, Refusal)>,
 }
 
 impl Fake {
