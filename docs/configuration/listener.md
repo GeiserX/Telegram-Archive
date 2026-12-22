@@ -175,7 +175,7 @@ The limiter covers the listener only, the restart replay included: a burst of de
     Both values must be at least `1`. The backup and the viewer refuse to start otherwise.
 
 !!! note "Retired setting"
-    `MASS_OPERATION_BUFFER_DELAY` no longer does anything. Remove it. While it stays set, it must be a number or startup stops.
+    10.0 ignores `MASS_OPERATION_BUFFER_DELAY` with a warning. Remove it. In 9.x it did nothing, but it had to be a number.
 
 ## Checking that it runs
 

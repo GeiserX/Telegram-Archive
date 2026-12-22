@@ -17,7 +17,7 @@ Put `ffmpeg` and `ffprobe` on your `PATH`. The backup and the viewer use them fo
 
 Without them, no command fails. Videos get no thumbnail, and transcription sends the whole stored file instead of its audio track.
 
-`DOWNLOAD_DOCUMENT_MIME_TYPES` uses the system's list of file types, such as `/etc/mime.types`, to also match documents by file extension. For a type missing from that list, it matches only documents that declare that type, and the backup logs a warning. See [Media downloads](../configuration/media.md).
+`DOWNLOAD_DOCUMENT_MIME_TYPES` also matches documents by file extension. 10.0 has its own list of file types for this and does not read `/etc/mime.types`. For a type missing from that list, it matches only documents that declare that type, and the backup logs a warning. See [Media downloads](../configuration/media.md).
 
 ## Install
 

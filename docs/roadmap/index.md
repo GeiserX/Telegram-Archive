@@ -12,7 +12,7 @@ This page lists what Archive-TG does not do yet, written as what you will get on
 - **A Links tab in shared media.** A fourth tab next to Photos & Videos, Voice and Files lists every URL shared in the chat.
 - **Voice waveforms.** Voice messages show a real waveform you can scrub. Today the bubble shows a play button, the file name and the duration, and the [audio player](../viewer/using-the-viewer.md#audio-player) has a plain seek bar.
 - **Single-key shortcuts.** Keys such as `j` and `k` move between messages and chats. Today <kbd>Esc</kbd>, the arrow keys and <kbd>Enter</kbd> work in search, the info panel, dialogs and the lightbox, as listed under [Keyboard](../viewer/using-the-viewer.md#keyboard).
-- **More languages.** The interface is available in languages other than English. Today it is English only.
+- **More languages.** The interface is available in more languages. Today it has English, Arabic, Spanish, Simplified Chinese and Traditional Chinese.
 - **Offline reading.** Chats you already opened stay readable in the installed app without a connection. Today the app needs the viewer to be reachable.
 - **Swipe gestures on phones.** For example, a swipe takes you back to the chat list. Today the [phone layout](../viewer/using-the-viewer.md#on-a-phone) uses a back button.
 - **Archive counts in Statistics.** Statistics also counts the messages deleted in Telegram, edited and transcribed, and each count opens What changed for that kind. Today those counts are per chat, in the chat's info panel.
