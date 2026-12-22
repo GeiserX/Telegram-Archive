@@ -1659,3 +1659,38 @@ fn damaged_authenticated_backup_names_the_candidate() {
     let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
     assert!(err.contains(name) && err.contains("damaged"), "{err}");
 }
+
+#[test]
+fn authenticated_backup_with_sidecars_names_the_busy_candidate() {
+    for suffix in ["-wal", "-journal"] {
+        let f = Fixture::new();
+        f.migrate();
+        let folder = f.0.path().join("session");
+        fs::create_dir_all(&folder).unwrap();
+        let name = "telegram_backup.session.authenticated";
+        fs::write(folder.join(name), b"busy").unwrap();
+        fs::write(folder.join(format!("{name}{suffix}")), b"pending").unwrap();
+        fs::write(folder.join("telegram_backup.session.bak"), b"older").unwrap();
+        let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+        assert!(err.contains(name) && err.contains(suffix), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_authenticated_backup_names_the_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let name = "telegram_backup.session.authenticated";
+    let backup = folder.join(name);
+    fs::write(&backup, b"unreadable").unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&backup).is_ok() {
+        return;
+    }
+    let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+    assert!(err.contains(name) && err.contains("Permission denied"), "{err}");
+}
