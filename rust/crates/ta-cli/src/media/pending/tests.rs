@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{document, fixture, message, sql},
+    tests::{archive, document, fixture, message, sql},
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1173,23 +1173,13 @@ impl Transfer for Locked {
 
 #[tokio::test]
 async fn a_finished_download_is_recorded_after_a_lock_longer_than_one_wait() {
-    let (dir, memory) = fixture().await;
-    pending(&memory).await;
-    let file = dir.path().join("archive.db");
-    let Database::Sqlite(memory) = memory else {
+    let dir = tempfile::tempdir().unwrap();
+    let file = archive(&format!("sqlite:///{}/archive.db", dir.path().display())).await;
+    pending(&file).await;
+    let Database::Sqlite(other) = file else {
         unreachable!()
     };
-    // The connection may not create a file, but it fills an empty one.
-    std::fs::write(&file, "").unwrap();
-    sqlx::query("VACUUM INTO $1")
-        .bind(file.to_str().unwrap())
-        .execute(&memory)
-        .await
-        .unwrap();
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&file);
-    let other = sqlx::SqlitePool::connect_with(options.clone())
-        .await
-        .unwrap();
+    let options = other.connect_options().as_ref().clone();
     let options = options.busy_timeout(Duration::from_millis(100));
     let db = Database::Sqlite(sqlx::SqlitePool::connect_with(options).await.unwrap());
     let cfg = config(&dir);
