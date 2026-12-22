@@ -25,7 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 mod handoff;
 mod jobs;
-mod live;
+pub(crate) mod live;
 mod slot;
 
 type Slot = slot::Slot<Client>;

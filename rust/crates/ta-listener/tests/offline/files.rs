@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use ta_listener::Files;
+use ta_telegram::Download;
 
 fn photo(id: i64, size: i32) -> e::Photo {
     t::Photo {
@@ -137,6 +139,73 @@ async fn reaches(pool: &SqlitePool, query: &'static str, wanted: i64) -> bool {
     false
 }
 
+/// Telegram's side of the queue. A download ends only with a permit.
+struct Slow {
+    started: std::sync::Mutex<Vec<i64>>,
+    permits: tokio::sync::Semaphore,
+}
+impl Slow {
+    fn new(permits: usize) -> Self {
+        Self {
+            started: Default::default(),
+            permits: tokio::sync::Semaphore::new(permits),
+        }
+    }
+    fn started(&self) -> usize {
+        self.started.lock().unwrap().len()
+    }
+    async fn starts(&self, files: usize) {
+        while self.started() < files {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+}
+impl Files for Slow {
+    async fn file(
+        &self,
+        (_, message): (i64, i64),
+        file: &Download,
+        _: Option<&Document>,
+        to: &std::path::Path,
+    ) -> bool {
+        self.started.lock().unwrap().push(message);
+        self.permits.acquire().await.unwrap().forget();
+        std::fs::write(to, vec![1; file.expected_bytes.unwrap() as usize]).unwrap();
+        true
+    }
+    async fn still(&self, _: (i64, i64), _: &Download, _: Option<&Document>) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn file(message: i32, id: i64) -> t::Message {
+    let mut m = doc(id);
+    m.id = message;
+    m
+}
+
+/// The files of the chat, without links and unfinished downloads.
+fn stored(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root.join("7")).map_or(0, Iterator::count)
+}
+
+/// Runs the listener and its downloads beside `checks`.
+async fn beside<T>(
+    l: &mut Listener<'_>,
+    files: &Slow,
+    feed: impl IntoIterator<Item = Vec<e::Update>>,
+    checks: impl Future<Output = T>,
+) -> T {
+    let downloads = l.file_downloads().unwrap();
+    let (mut feed, mut client) = (Open::new(feed), Offline);
+    let checks = tokio::time::timeout(std::time::Duration::from_secs(20), checks);
+    tokio::select! {
+        r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+        () = downloads.run(files) => unreachable!(),
+        done = checks => done.expect("the checks end in time"),
+    }
+}
+
 #[tokio::test]
 async fn a_file_that_never_ends_holds_back_no_other_update() {
     let temp = tempfile::tempdir().unwrap();
@@ -145,15 +214,14 @@ async fn a_file_that_never_ends_holds_back_no_other_update() {
         ("LISTEN_DELETIONS", "true"),
     ]);
     let (mut l, p) = setup(&cfg).await;
-    let mut feed = Open::new([
+    let feed = [
         vec![new(plain(3, "old")), new(plain(4, "gone"))],
         vec![new(doc(12345))],
         vec![new(plain(5, "later"))],
         vec![edit(plain(3, "changed"), 60)],
         vec![delete(&[4])],
-    ]);
-    let mut client = Stalled(Default::default());
-    let updates = async {
+    ];
+    let missing = beside(&mut l, &Slow::new(0), feed, async {
         let checks = [
             (
                 "the message with the file",
@@ -176,11 +244,8 @@ async fn a_file_that_never_ends_holds_back_no_other_update() {
             }
         }
         missing
-    };
-    let missing = tokio::select! {
-        r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
-        missing = updates => missing,
-    };
+    })
+    .await;
     assert_eq!(missing, Vec::<&str>::new());
 }
 
@@ -190,20 +255,154 @@ async fn a_stop_does_not_wait_for_a_file() {
     let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
     let (mut l, p) = setup(&cfg).await;
     let mut feed = Open::new([vec![new(doc(12345))]]);
-    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut client = Stalled(reached.clone());
-    let stop = async {
-        while !reached.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (files, mut client) = (Slow::new(0), Offline);
+    let downloads = l.file_downloads().unwrap();
+    let limit = std::time::Duration::from_secs(5);
+    tokio::select! {
+        r = tokio::time::timeout(limit, l.drive(&mut feed, &mut client, files.starts(1))) => {
+            r.expect("the stop waited for the file").unwrap();
         }
-    };
-    let stopped = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        l.drive(&mut feed, &mut client, stop),
-    )
-    .await;
-    assert!(stopped.is_ok(), "the stop waited for the file");
-    // The file is pending for the backup's retry pass.
-    let row = "SELECT count(*) FROM media WHERE message_id=2 AND downloaded=0 AND telegram_file_id='12345'";
+        () = downloads.run(&files) => unreachable!(),
+    }
+    // The file is pending for the backup's retry pass, with all it needs.
+    let row = "SELECT count(*) FROM media WHERE message_id=2 AND downloaded=0 AND telegram_file_id='12345'
+               AND file_size=3 AND mime_type='application/octet-stream' AND file_path IS NULL";
     assert_eq!(scalar(&p, row).await, 1);
+    assert_eq!(stored(&cfg.media_path), 0);
+}
+
+const DONE: &str = "SELECT count(*) FROM media WHERE downloaded=1";
+
+#[tokio::test]
+async fn a_fourth_file_waits_for_a_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let feed = (1..=4).map(|n| vec![new(file(n, 100 + i64::from(n)))]);
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, "SELECT count(*) FROM media WHERE downloaded=0", 4).await);
+        files.starts(3).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(files.started(), 3);
+        files.permits.add_permits(1);
+        files.starts(4).await;
+        assert!(reaches(&p, DONE, 1).await);
+        files.permits.add_permits(3);
+        assert!(reaches(&p, DONE, 4).await);
+    })
+    .await;
+    assert_eq!(stored(&cfg.media_path), 4);
+}
+
+// More files than the queue holds: the rest are pending rows only, and the
+// updates go on.
+#[tokio::test]
+async fn a_full_queue_holds_back_no_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let feed = [
+        (1..=600)
+            .map(|n| new(file(n, 1000 + i64::from(n))))
+            .collect(),
+        vec![new(plain(601, "later"))],
+    ];
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=601", 1).await);
+        files.permits.add_permits(1000);
+        assert!(reaches(&p, DONE, 512).await);
+    })
+    .await;
+    let left = "SELECT count(*) FROM media WHERE downloaded=0";
+    assert_eq!((files.started(), scalar(&p, left).await), (512, 88));
+}
+
+// An edit that replaces the file is stored at once, whether the old file
+// downloads or still waits for a place. Both files are kept, as in 9.x: the
+// old one with the version before the edit.
+#[tokio::test]
+async fn an_edit_that_replaces_a_queued_file_keeps_both_files() {
+    for waiting in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+        let (mut l, p) = setup(&cfg).await;
+        let files = Slow::new(0);
+        let others = if waiting { 3 } else { 0 };
+        let mut feed: Vec<_> = (0..others)
+            .map(|n| vec![new(file(10 + n, 500 + i64::from(n)))])
+            .collect();
+        feed.push(vec![new(file(2, 100))]);
+        feed.push(vec![edit(file(2, 200), 60)]);
+        beside(&mut l, &files, feed, async {
+            let version =
+                "SELECT count(*) FROM media_versions WHERE telegram_file_id='100' AND downloaded=0";
+            assert!(reaches(&p, version, 1).await, "{waiting}");
+            files.starts(others as usize + usize::from(!waiting)).await;
+            assert_eq!(files.started.lock().unwrap().contains(&2), !waiting);
+            files.permits.add_permits(9);
+            let kept =
+                "SELECT count(*) FROM media_versions WHERE telegram_file_id='100' AND downloaded=1
+                        AND file_path LIKE '%/7/100_%' AND content_hash IS NOT NULL";
+            assert!(reaches(&p, kept, 1).await, "{waiting}");
+            let new = "SELECT count(*) FROM media WHERE telegram_file_id='200' AND downloaded=1";
+            assert!(reaches(&p, new, 1).await, "{waiting}");
+        })
+        .await;
+        assert_eq!(stored(&cfg.media_path), 2 + others as usize);
+        assert_eq!(
+            scalar(&p, "SELECT count(*) FROM media WHERE message_id=2").await,
+            1
+        );
+    }
+}
+
+// An edit of the text alone neither stops the file nor starts it again.
+#[tokio::test]
+async fn an_edit_that_keeps_the_file_leaves_its_download_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let mut changed = file(2, 100);
+    changed.message = "changed".into();
+    let feed = [vec![new(file(2, 100))], vec![edit(changed, 60)]];
+    beside(&mut l, &files, feed, async {
+        let text = "SELECT count(*) FROM messages WHERE id=2 AND text='changed'";
+        assert!(reaches(&p, text, 1).await);
+        files.permits.add_permits(9);
+        assert!(reaches(&p, DONE, 1).await);
+    })
+    .await;
+    assert_eq!((files.started(), stored(&cfg.media_path)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_file_of_a_deleted_message_leaves_no_file_and_no_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", temp.path().to_str().unwrap()),
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let feed = [
+        vec![new(file(2, 100))],
+        vec![delete(&[2])],
+        vec![new(file(3, 300))],
+    ];
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=3", 1).await);
+        assert_eq!(
+            scalar(&p, "SELECT count(*) FROM messages WHERE id=2").await,
+            0
+        );
+        files.permits.add_permits(9);
+        assert!(reaches(&p, DONE, 1).await);
+    })
+    .await;
+    assert_eq!(scalar(&p, "SELECT count(*) FROM media").await, 1);
+    assert_eq!(stored(&cfg.media_path), 1);
 }

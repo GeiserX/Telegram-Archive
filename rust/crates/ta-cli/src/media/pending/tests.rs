@@ -4,6 +4,8 @@ use super::super::{
     tests::{document, fixture, message, sql},
 };
 use super::*;
+#[path = "killed.rs"]
+mod killed;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use ta_telegram::tl::{Deserializable, Serializable};
 

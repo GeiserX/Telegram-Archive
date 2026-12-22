@@ -4259,6 +4259,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "grammers-session",
  "hex",
  "jiff 1.1.1",
  "qrcode",

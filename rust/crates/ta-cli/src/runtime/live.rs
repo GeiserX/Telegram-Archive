@@ -83,7 +83,7 @@ fn stopped_listening(e: ta_listener::Error) -> Failure {
 // Listener::run performs live downloads and rich-message lookups on its
 // shared Telegram account. The archive writer also accepts a history client
 // for replay. Reject any unexpected fallback instead of returning empty data.
-struct LiveOnly;
+pub(crate) struct LiveOnly;
 impl Client for LiveOnly {
     async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
         Err(Error::Client)
