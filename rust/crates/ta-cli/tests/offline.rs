@@ -730,6 +730,25 @@ async fn import_and_merge_persist_only_on_apply() {
 }
 
 #[test]
+fn import_with_no_room_for_a_file_name_keeps_the_id() {
+    let f = Fixture::new();
+    f.migrate();
+    fs::write(f.0.path().join("note.txt"), "sample").unwrap();
+    fs::write(
+        f.0.path().join("result.json"),
+        r#"{"id":4,"name":"Synthetic","type":"personal_chat",
+        "messages":[{"id":1,"date_unixtime":"0","text":"","file":"note.txt"}]}"#,
+    )
+    .unwrap();
+    let mut import = f.command();
+    import.env("MEDIA_MAX_FILENAME_BYTES", "-1");
+    let (out, _) = invoke(import.args(["import", "-p", "."]), 0);
+    assert!(out.contains("Media files: 1"), "{out}");
+    let copy = f.0.path().join("backups/media/4/import_4_1");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "sample");
+}
+
+#[test]
 fn unsupported_operations_and_invalid_arguments_fail() {
     let f = Fixture::new();
     f.run(&["status", "--bad-flag"], 2);

@@ -569,6 +569,32 @@ async fn setup_proxy_and_anonymous() {
     );
 }
 
+/// As in 9.x: no session lasts, and the ways in without a session still work.
+#[tokio::test]
+async fn zero_session_days_keep_anonymous_and_proxy_access() {
+    let db = memory().await;
+    let with = |name: &'static str, value: &'static str| {
+        let cfg = Config::from_vars(|key| {
+            let set = [("AUTH_SESSION_DAYS", "0"), (name, value)];
+            let found = set.iter().find(|(k, _)| *k == key);
+            found.map_or("", |(_, value)| value).to_owned()
+        });
+        app(&db, cfg.unwrap())
+    };
+    let anonymous = with("ALLOW_ANONYMOUS_VIEWER", "true");
+    request(&anonymous, "/private", "", &[], 200).await;
+    let proxy = with("AUTH_PROXY_HEADER", "X-Identity");
+    request(&proxy, "/private", "", &[], 401).await;
+    request(&proxy, "/private", "", &[("x-identity", "sample")], 200).await;
+
+    let mut cfg = config();
+    cfg.lifetime = 0;
+    let password = app(&db, cfg);
+    let reply = request(&password, "/api/login", MASTER, &[], 200).await;
+    let cookie = reply.headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.contains("Max-Age=0"), "{cookie}");
+}
+
 #[tokio::test]
 async fn rate_limit_shared_and_invalid_input_is_free() {
     let db = memory().await;

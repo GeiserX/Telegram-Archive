@@ -226,6 +226,8 @@ impl Handlers for Commands {
                 .config
                 .media
                 .max_filename_bytes
+                // As in 9.x, no room leaves the id as the name.
+                .max(0)
                 .try_into()
                 .map_err(|_| Failure::failed("Invalid filename length."))?,
             ..Default::default()

@@ -15,6 +15,13 @@ mod staging;
 
 const CHAT: i64 = -1_000_000_000_007;
 const OWNER: i64 = 71;
+
+#[test]
+fn a_batch_size_of_zero_or_less_is_one_message() {
+    let sizes = [-3, 0, 1, 100].map(|setting| batch_size(setting).unwrap().get());
+    assert_eq!(sizes, [1, 1, 1, 100]);
+}
+
 fn peer() -> PeerRef {
     PeerId::channel(7).unwrap().to_ambient_ref()
 }

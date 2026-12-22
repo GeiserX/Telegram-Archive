@@ -80,6 +80,11 @@ pub struct Report {
     pub inaccessible: usize,
 }
 
+/// BATCH_SIZE. As in 9.x, zero or less writes every message at once.
+fn batch_size(setting: i64) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(setting.max(1).try_into().ok()?)
+}
+
 /// Run once per account, serially. The caller owns the authorized account and
 /// migrated database. The account's retry policy applies to every page/chunk.
 pub async fn sweep(
@@ -94,10 +99,7 @@ pub async fn sweep(
         return Err(Error::Invalid.into());
     }
     let index = u32::try_from(config.account.index).map_err(|_| Error::Invalid)?;
-    let batch = usize::try_from(config.base.batch_size)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .ok_or(Error::Invalid)?;
+    let batch = batch_size(config.base.batch_size).ok_or(Error::Invalid)?;
     let archive = Archive::open(
         db.clone(),
         config.base.media_path.clone(),
