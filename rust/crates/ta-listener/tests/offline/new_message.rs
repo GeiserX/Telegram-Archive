@@ -59,6 +59,7 @@ scenarios! {
     an_edit_and_a_deletion_wait_behind_their_new_message
     a_failed_lookup_releases_every_waiting_event_in_order
     a_lookup_that_ends_at_its_limit_releases_them_too
+    a_waiting_edit_follows_even_the_retry_of_its_new_message
     message_new_alone_keeps_waiting_through_an_edit
     waiting_edits_count_for_the_bound
     a_lookup_that_hangs_delays_only_its_own_event
@@ -689,6 +690,30 @@ async fn a_lookup_that_ends_at_its_limit_releases_them_too(db: Database) {
     .await;
     l.close_delivery().await;
     events(&server, 8).await;
+}
+
+async fn a_waiting_edit_follows_even_the_retry_of_its_new_message(db: Database) {
+    let server = MockServer::start().await;
+    // The first request fails, so the sender tries that event again.
+    Mock::given(path("/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/events"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(4, USER)).await.unwrap();
+    l.apply(&mut Offline, &changed(4, USER)).await.unwrap();
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    let sent = events(&server, 3).await;
+    let kinds: Vec<_> = sent.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["message_new", "message_new", "message_edited"]);
 }
 
 async fn message_new_alone_keeps_waiting_through_an_edit(db: Database) {
