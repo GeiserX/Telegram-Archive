@@ -948,12 +948,30 @@ async fn changes_query_validation_matches_9x_table() {
         ("limit=0", 422, 1, Some("greater_than_equal"), Some("ge")),
         ("limit=-5", 422, 1, Some("greater_than_equal"), Some("ge")),
         ("limit=201", 422, 1, Some("less_than_equal"), Some("le")),
-        ("limit=99999999999999999999", 422, 1, Some("less_than_equal"), Some("le")),
-        ("limit=-99999999999999999999", 422, 1, Some("greater_than_equal"), Some("ge")),
+        (
+            "limit=99999999999999999999",
+            422,
+            1,
+            Some("less_than_equal"),
+            Some("le"),
+        ),
+        (
+            "limit=-99999999999999999999",
+            422,
+            1,
+            Some("greater_than_equal"),
+            Some("ge"),
+        ),
         ("limit=abc", 422, 1, Some("int_parsing"), None),
         ("limit=2.5", 422, 1, Some("int_parsing"), None),
         ("reactions=nope", 422, 1, Some("bool_parsing"), None),
-        ("limit=0&reactions=nope", 422, 2, Some("greater_than_equal"), Some("ge")),
+        (
+            "limit=0&reactions=nope",
+            422,
+            2,
+            Some("greater_than_equal"),
+            Some("ge"),
+        ),
     ];
     for &(qs, want_status, want_len, want_type, want_ctx) in cases {
         let uri = if qs.is_empty() {
@@ -969,7 +987,10 @@ async fn changes_query_validation_matches_9x_table() {
                 assert_eq!(detail[0]["type"], t, "qs={qs} detail={detail:?}");
             }
             if let Some(k) = want_ctx {
-                assert!(detail[0]["ctx"].get(k).is_some(), "qs={qs} detail={detail:?}");
+                assert!(
+                    detail[0]["ctx"].get(k).is_some(),
+                    "qs={qs} detail={detail:?}"
+                );
             }
             if qs == "limit=0&reactions=nope" {
                 assert_eq!(detail[0]["loc"], json!(["query", "limit"]));

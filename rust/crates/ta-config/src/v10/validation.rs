@@ -435,8 +435,7 @@ impl Report {
                 }
             }
             let get = |key: &str| self.values.get(key).map_or("", String::as_str);
-            if !get("VIEWER_USERNAME").trim().is_empty()
-                && get("VIEWER_PASSWORD").trim().is_empty()
+            if !get("VIEWER_USERNAME").trim().is_empty() && get("VIEWER_PASSWORD").trim().is_empty()
             {
                 self.warnings
                     .push("Set VIEWER_PASSWORD with VIEWER_USERNAME.".into());

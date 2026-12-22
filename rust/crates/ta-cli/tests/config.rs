@@ -348,7 +348,10 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let db_path = root.join("telegram_backup.db");
-    let db_url = format!("sqlite:///{}?mode=rwc", db_path.display().to_string().trim_start_matches('/'));
+    let db_url = format!(
+        "sqlite:///{}?mode=rwc",
+        db_path.display().to_string().trim_start_matches('/')
+    );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -365,7 +368,8 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
         .env_clear()
         .env("TZ", "UTC")
         .env("BACKUP_PATH", root)
-        .env("DATABASE_URL", &db_url).env("DB_PATH", &db_path)
+        .env("DATABASE_URL", &db_url)
+        .env("DB_PATH", &db_path)
         .args(["viewer", "config", "check"])
         .output()
         .unwrap();
@@ -375,7 +379,9 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
         String::from_utf8_lossy(&check.stderr)
     );
     assert_eq!(
-        check_out.matches("Viewer authentication is not configured").count(),
+        check_out
+            .matches("Viewer authentication is not configured")
+            .count(),
         1,
         "expected config check to warn once, got:
 {check_out}"
@@ -420,7 +426,9 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(
-        stderr_buf.matches("Viewer authentication is not configured").count(),
+        stderr_buf
+            .matches("Viewer authentication is not configured")
+            .count(),
         1,
         "expected viewer startup to log unconfigured auth once, got:
 {stderr_buf}"

@@ -92,10 +92,10 @@ struct Log {
 
 pub async fn audit(admin: Admin, Query(params): Query<Params>) -> Result {
     let mut errors = Vec::new();
-    let limit = ta_scope::query::number(&params, "limit", Some(1), Some(500), &mut errors)
-        .unwrap_or(100);
-    let offset = ta_scope::query::number(&params, "offset", Some(0), None, &mut errors)
-        .unwrap_or(0);
+    let limit =
+        ta_scope::query::number(&params, "limit", Some(1), Some(500), &mut errors).unwrap_or(100);
+    let offset =
+        ta_scope::query::number(&params, "offset", Some(0), None, &mut errors).unwrap_or(0);
     if !errors.is_empty() {
         return Err(crate::Error::new(
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,

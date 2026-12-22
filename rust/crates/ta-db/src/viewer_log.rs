@@ -84,7 +84,10 @@ mod tests {
         });
         let lines_a = a.await.unwrap();
         let lines_b = b.await.unwrap();
-        assert_eq!(lines_a, vec!["INFO - task-a-line-1", "WARNING - task-a-line-2"]);
+        assert_eq!(
+            lines_a,
+            vec!["INFO - task-a-line-1", "WARNING - task-a-line-2"]
+        );
         assert_eq!(lines_b, vec!["ERROR - task-b-line-1"]);
     }
 

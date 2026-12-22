@@ -167,7 +167,7 @@ pub(super) async fn apply(State(cors): State<Cors>, mut request: Request, next: 
 
 #[cfg(test)]
 mod tests {
-    use axum::{Router, body::Body, http::Request, routing::get};
+    use axum::{Router, body::Body, http::Request, response::IntoResponse, routing::get};
     use tower::ServiceExt;
 
     use crate::{ViewerConfig, router};
@@ -311,5 +311,88 @@ mod tests {
             "expected ERROR with DatabaseError (code 1) on /api/search/messages, got: {:?}",
             lines[0]
         );
+    }
+
+    #[tokio::test]
+    async fn db_error_quoting_row_values_and_newline_in_path_are_redacted() {
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let ta_db::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        // A SQLite trigger that raises an abort error embedding a synthetic private row value and a newline.
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail_audit_secret BEFORE INSERT ON viewer_audit_log              BEGIN SELECT RAISE(ABORT, 'SYNTHETIC_ROW_SECRET_444
+ERROR - forged second line'); END;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let err = sqlx::query(
+            "INSERT INTO viewer_audit_log(username, role, action, endpoint) VALUES ('u', 'viewer', 'a', '/e')",
+        )
+        .execute(pool)
+        .await
+        .unwrap_err();
+        let described = ta_db::describe_sqlx_error(&err);
+        assert!(
+            described.starts_with("DatabaseError"),
+            "expected DatabaseError class, got: {described}"
+        );
+        assert!(
+            !described.contains("SYNTHETIC_ROW_SECRET_444") && !described.contains("forged"),
+            "row value leaked in describe_sqlx_error: {described}"
+        );
+
+        // Route returning a DB error with that ErrorCause, called with a percent-encoded newline in the path.
+        let cause = described.clone();
+        let routes = Router::new().route(
+            "/api/item/{slug}",
+            get(move || {
+                let cause = cause.clone();
+                async move {
+                    let mut resp = (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({"detail": "Internal server error"})),
+                    )
+                        .into_response();
+                    resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+                    resp
+                }
+            }),
+        );
+        let app = router(ViewerConfig::new(WEB), routes);
+        let lines = ta_db::viewer_log::capture(|| async {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/item/SYNTHETIC_PATH_333%0AERROR%20-%20forged")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 500);
+        })
+        .await;
+        assert_eq!(lines.len(), 1, "expected 1 log line, got: {lines:?}");
+        assert!(
+            lines[0].contains("on /api/item/{slug}: DatabaseError"),
+            "expected route template and redacted DB cause, got: {:?}",
+            lines[0]
+        );
+        for forbidden in [
+            "SYNTHETIC_PATH_333",
+            "SYNTHETIC_ROW_SECRET_444",
+            "forged",
+            "\n",
+        ] {
+            assert!(
+                !lines[0].contains(forbidden),
+                "forbidden token {forbidden:?} leaked in 500 log: {:?}",
+                lines[0]
+            );
+        }
     }
 }

@@ -595,7 +595,7 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
     if let Some(oidc) = &cfg.oidc {
         log::info(format!(
             "OpenID Connect single sign-on is ENABLED (Issuer: {})",
-            oidc.issuer()
+            oidc.issuer_for_log()
         ));
     }
     let auth = Arc::new(Auth {

@@ -1065,15 +1065,28 @@ fn viewer_config_check_warns_when_no_login_method_is_configured() {
 #[test]
 fn viewer_auth_check_trims_whitespace_password_and_proxy_header() {
     let cases: &[(&str, &[(&str, &str)])] = &[
-        ("whitespace-only password", &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")]),
-        ("whitespace-only username", &[("VIEWER_USERNAME", "   "), ("VIEWER_PASSWORD", "secret")]),
-        ("whitespace-only proxy header", &[("AUTH_PROXY_HEADER", "   ")]),
+        (
+            "whitespace-only password",
+            &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")],
+        ),
+        (
+            "whitespace-only username",
+            &[("VIEWER_USERNAME", "   "), ("VIEWER_PASSWORD", "secret")],
+        ),
+        (
+            "whitespace-only proxy header",
+            &[("AUTH_PROXY_HEADER", "   ")],
+        ),
         ("share-token-only (no password, proxy, or anonymous)", &[]),
     ];
     for (label, vars) in cases {
         let loaded = read(Role::Viewer, vars);
         assert!(
-            loaded.report.warnings.iter().any(|w| w.contains("Viewer authentication is not configured")),
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Viewer authentication is not configured")),
             "{label}: expected missing-viewer-auth warning, got: {:?}",
             loaded.report.warnings
         );

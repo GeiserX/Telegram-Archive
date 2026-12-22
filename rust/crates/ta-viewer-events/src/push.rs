@@ -4,11 +4,11 @@ use crate::{
     vapid,
 };
 use axum::{
-    response::IntoResponse,
     Extension, Json,
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode, header::USER_AGENT},
+    response::IntoResponse,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -638,7 +638,6 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
     }
 }
 
-
 async fn real_http_transport(raw_endpoint: String, auth: String, body: Vec<u8>) -> Option<u16> {
     let Some((url, addresses)) = endpoint(&raw_endpoint).await else {
         crate::log::warn("Push notification error: invalid endpoint");
@@ -707,7 +706,7 @@ where
     let sent = std::sync::atomic::AtomicUsize::new(0);
     let chat = &notice.chat;
     let body_bytes = body.as_bytes();
-            let transport = &transport;
+    let transport = &transport;
     stream::iter(&subs)
         .for_each_concurrent(SENDS, |sub| {
             let sent = &sent;

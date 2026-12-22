@@ -970,4 +970,3 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(count(&file).await, 10);
 }
-

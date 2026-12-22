@@ -2023,7 +2023,10 @@ async fn a_stalled_lookup_falls_back_to_the_cache_before_it_goes_stale() {
 async fn whitespace_auth_and_share_token_only_behave_as_unconfigured() {
     let db = memory().await;
     for (label, vars) in [
-        ("whitespace password", &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")][..]),
+        (
+            "whitespace password",
+            &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")][..],
+        ),
         ("whitespace proxy", &[("AUTH_PROXY_HEADER", "   ")][..]),
         ("share-token-only", &[][..]),
     ] {
@@ -2057,12 +2060,14 @@ async fn display_chat_ids_never_rewrites_bare_id_when_marked_channel_also_config
         .unwrap();
         let probe = Router::new().route(
             "/allows-7",
-            axum::routing::get(|axum::Extension(p): axum::Extension<Principal>| async move {
-                axum::Json(json!({
-                    "user7": p.scope.allows(1, 7, "u7"),
-                    "chan7": p.scope.allows(1, -1_000_000_000_007, "c7"),
-                }))
-            }),
+            axum::routing::get(
+                |axum::Extension(p): axum::Extension<Principal>| async move {
+                    axum::Json(json!({
+                        "user7": p.scope.allows(1, 7, "u7"),
+                        "chan7": p.scope.allows(1, -1_000_000_000_007, "c7"),
+                    }))
+                },
+            ),
         );
         let app = build(db.clone(), probe, cfg);
         // Prime the running viewer while only the channel is archived.

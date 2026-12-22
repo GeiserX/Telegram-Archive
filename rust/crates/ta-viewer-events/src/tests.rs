@@ -2345,7 +2345,9 @@ async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
         "expected 3 warnings + 1 sent summary, got: {lines:?}"
     );
     assert!(
-        lines.iter().any(|l| l == "INFO - Sent 1 push notifications"),
+        lines
+            .iter()
+            .any(|l| l == "INFO - Sent 1 push notifications"),
         "{lines:?}"
     );
     for status in [403, 404, 410] {

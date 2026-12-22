@@ -46,7 +46,6 @@ async fn resolve(
     Ok((chat, (kind == "private").then_some(account)))
 }
 
-
 pub(crate) async fn read(
     State(state): State<Shared>,
     principal: User,

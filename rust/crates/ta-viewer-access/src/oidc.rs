@@ -43,8 +43,17 @@ struct Pending {
 }
 
 impl Oidc {
-    pub(crate) fn issuer(&self) -> &str {
-        &self.issuer
+    pub(crate) fn issuer_for_log(&self) -> String {
+        match reqwest::Url::parse(&self.issuer) {
+            Ok(mut url) => {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.as_str().trim_end_matches('/').to_owned()
+            }
+            Err(_) => "(invalid issuer URL)".to_owned(),
+        }
     }
 
     pub(super) fn from_vars(get: impl Fn(&str) -> String) -> Option<Self> {
@@ -226,7 +235,11 @@ pub(super) async fn callback(
     let identity = match oidc.exchange(pending, code.to_string()).await {
         Ok(identity) => identity,
         Err(err) => {
-            crate::log::warn(format!("OIDC login failed from {}: {err}", meta.ip));
+            let ip = meta
+                .ip
+                .parse::<std::net::IpAddr>()
+                .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+            crate::log::warn(format!("OIDC login failed from {ip}: {err}"));
             return refuse("invalid_token", "(oidc)").await;
         }
     };

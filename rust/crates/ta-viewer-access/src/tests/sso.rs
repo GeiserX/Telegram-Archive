@@ -686,3 +686,104 @@ async fn oidc_logging_reports_startup_discovery_and_token_failures_without_secre
         "client secret leaked in token logs: {token_lines:?}"
     );
 }
+
+#[tokio::test]
+async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_header() {
+    let db = memory().await;
+    // 1. Provider URL with embedded credentials and query secret must be stripped in startup log.
+    let cred_cfg = settings(&[(
+        "OIDC_ISSUER",
+        "https://oidcuser:SYNTHETIC_URL_SECRET_777@issuer.example/tenant?token=SYNTHETIC_QS_666",
+    )]);
+    let startup_lines = crate::log::capture(|| async {
+        let _ = build(db.clone(), Router::new(), cred_cfg);
+    })
+    .await;
+    assert_eq!(startup_lines.len(), 1, "{startup_lines:?}");
+    assert!(
+        startup_lines[0].contains("https://issuer.example/tenant"),
+        "expected sanitized issuer host/path, got: {:?}",
+        startup_lines[0]
+    );
+    for forbidden in ["SYNTHETIC_URL_SECRET_777", "oidcuser", "SYNTHETIC_QS_666"] {
+        assert!(
+            !startup_lines[0].contains(forbidden),
+            "credential {forbidden:?} leaked in OIDC startup log: {:?}",
+            startup_lines[0]
+        );
+    }
+
+    // 2. Provider error body echoing client secret + auth code + newline, plus forged X-Forwarded-For.
+    let cfg = settings(&[
+        ("OIDC_CLIENT_SECRET", "SYNTHETIC_CLIENT_SECRET_999"),
+        ("TRUST_PROXY_HEADERS", "true"),
+    ]);
+    let body = "invalid_client: SYNTHETIC_CLIENT_SECRET_999 code=SYNTHETIC_AUTH_CODE_888\nERROR - forged second line";
+    let app = with_http(&db, cfg, move |req| {
+        let path = req.uri().path().to_owned();
+        async move {
+            match path.as_str() {
+                "/tenant/.well-known/openid-configuration" => Ok(response(metadata())),
+                "/keys" => Ok(response(json!({"keys": []}))),
+                "/token" => Ok(http::Response::builder()
+                    .status(400)
+                    .body(body.as_bytes().to_vec())
+                    .unwrap()),
+                _ => Ok(http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap()),
+            }
+        }
+    });
+    let started = request(&app, START, "", &[], 302).await;
+    let state_cookie = cookie(&started.headers, "oidc_state");
+    let query = started.headers["location"]
+        .to_str()
+        .unwrap()
+        .split_once('?')
+        .unwrap()
+        .1;
+    let state: String = form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let cb = format!("{CALLBACK}?code=SYNTHETIC_AUTH_CODE_888&state={state}");
+    let lines = crate::log::capture(|| async {
+        failed(
+            &request(
+                &app,
+                &cb,
+                "",
+                &[
+                    ("cookie", &state_cookie),
+                    ("x-forwarded-for", "SYNTHETIC_HEADER_555"),
+                ],
+                302,
+            )
+            .await,
+            "invalid_token",
+        );
+    })
+    .await;
+    assert_eq!(lines.len(), 1, "expected 1 log line, got: {lines:?}");
+    assert!(
+        lines[0].contains("OIDC login failed from unknown:") && lines[0].contains("HTTP 400"),
+        "expected sanitized failure log, got: {:?}",
+        lines[0]
+    );
+    for forbidden in [
+        "SYNTHETIC_CLIENT_SECRET_999",
+        "SYNTHETIC_AUTH_CODE_888",
+        "SYNTHETIC_HEADER_555",
+        "forged second line",
+        "\n",
+    ] {
+        assert!(
+            !lines[0].contains(forbidden),
+            "forbidden token {forbidden:?} leaked in OIDC log: {:?}",
+            lines[0]
+        );
+    }
+}
