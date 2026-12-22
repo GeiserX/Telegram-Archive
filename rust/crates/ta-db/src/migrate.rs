@@ -366,7 +366,7 @@ pub const POSTGRES_CHANGE_INDEXES: [&str; 1] = ["ix_media_transcripts_event_at"]
 async fn build_transcript_index(
     conn: &mut sqlx::PgConnection,
     name: &str,
-    progress: Option<&mut Progress>,
+    mut progress: Option<&mut Progress>,
 ) -> sqlx::Result<()> {
     // A concurrent build is itself INVALID until its last phase. Only
     // one migrator may decide whether an invalid entry is stale. Other
@@ -391,11 +391,11 @@ async fn build_transcript_index(
         Some((true, _)) => return Ok(()),
         Some((false, qualified)) => {
             // IF NOT EXISTS alone would silently keep the failed build.
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            let drop_index = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP INDEX CONCURRENTLY IF EXISTS {qualified}"
             )))
-            .execute(guard.as_mut())
-            .await?;
+            .execute(guard.as_mut());
+            with_index_heartbeat(drop_index, progress.as_deref_mut()).await?;
         }
         None => {}
     }
@@ -409,24 +409,32 @@ async fn build_transcript_index(
          ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
     )
     .execute(guard.as_mut());
+    with_index_heartbeat(build, progress).await?;
+    ta_say::err!(
+        "Built index {name} in {:.1} s.",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+async fn with_index_heartbeat(
+    statement: impl std::future::Future<Output = sqlx::Result<sqlx::postgres::PgQueryResult>>,
+    progress: Option<&mut Progress>,
+) -> sqlx::Result<()> {
     if let Some(beat) = progress {
         // Only the borrow times out. Keep polling the original statement
         // under the same advisory lock until PostgreSQL finishes.
-        let mut build = std::pin::pin!(build);
+        let mut statement = std::pin::pin!(statement);
         let interval = std::time::Duration::from_secs(10);
         loop {
-            match tokio::time::timeout(interval, build.as_mut()).await {
+            match tokio::time::timeout(interval, statement.as_mut()).await {
                 Ok(result) => break result?,
                 Err(_) => beat(),
             }
         }
     } else {
-        build.await?
+        statement.await?
     };
-    ta_say::err!(
-        "Built index {name} in {:.1} s.",
-        started.elapsed().as_secs_f64()
-    );
     Ok(())
 }
 
@@ -840,6 +848,19 @@ impl Session<'_> {
                 if !skipped.is_empty() {
                     // One read-only failure answers for the rest.
                     skipped.push(*name);
+                    continue;
+                }
+                // SQLite's IF NOT EXISTS also succeeds when the name belongs
+                // to another table. Never alter that table or claim a build.
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT tbl_name FROM main.sqlite_schema WHERE type='index' AND name=? COLLATE NOCASE"
+                ).bind(*name).fetch_optional(&mut **c).await?;
+                if let Some(owner) = owner
+                    && !owner.eq_ignore_ascii_case(table)
+                {
+                    ta_say::err!(
+                        "Could not build index {name} on {table}. The name is already used on {owner}. Review that table, then rename or drop its index and run migrate again."
+                    );
                     continue;
                 }
                 // On a large archive one index takes minutes, and the step

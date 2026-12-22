@@ -1132,10 +1132,16 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool, reco
     use tokio::time::{self, Instant};
 
     if !recovering {
-        sqlx::query("DROP INDEX ix_media_transcripts_event_at").execute(pg).await.unwrap();
+        sqlx::query("DROP INDEX ix_media_transcripts_event_at")
+            .execute(pg)
+            .await
+            .unwrap();
     }
     let mut writer = pg.begin().await.unwrap();
-    let blocker:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *writer).await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
     sqlx::query("LOCK TABLE media_transcripts IN ROW EXCLUSIVE MODE")
         .execute(&mut *writer)
         .await
@@ -1174,7 +1180,8 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool, reco
         writer.rollback().await.unwrap();
         assert!(
             fresh,
-            "PostgreSQL index {} lost its heartbeat past the 300s startup grace", if recovering {"drop"} else {"build"}
+            "PostgreSQL index {} lost its heartbeat past the 300s startup grace",
+            if recovering { "drop" } else { "build" }
         );
     };
     let (result, ()) = tokio::join!(migration, watch);
