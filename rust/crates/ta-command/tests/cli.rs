@@ -1122,7 +1122,8 @@ fn disabled_dotenv_and_repeated_startup() {
 
 #[test]
 fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
-    const USAGE: &str = "usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...\n";
+    const USAGE: &str =
+        "usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...\n";
     let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
     for (args, expected) in [
         (&["--data-d", "--help"][..], format!("{USAGE}archive-tg: error: argument --data-dir: expected one argument\n")),

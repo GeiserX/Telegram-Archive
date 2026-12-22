@@ -152,7 +152,9 @@ impl Diagnostic {
         match self {
             Self::Detail(prefix) => format!("{prefix} {detail}"),
             Self::TypeOnly(prefix) => format!("{prefix} {kind}"),
-            Self::Merge => format!("Merge failed: {kind}. Nothing was committed to the target database."),
+            Self::Merge => {
+                format!("Merge failed: {kind}. Nothing was committed to the target database.")
+            }
         }
     }
 
@@ -161,9 +163,16 @@ impl Diagnostic {
         // have their final text. A lost commit acknowledgement is one of them.
         let complete = match self {
             Self::Detail(prefix) | Self::TypeOnly(prefix) => message.starts_with(prefix),
-            Self::Merge => message.starts_with("Merge refused:") || message.starts_with("Merge failed:"),
+            Self::Merge => {
+                message.starts_with("Merge refused:") || message.starts_with("Merge failed:")
+            }
         };
-        if complete || matches!(message.as_str(), "Chat not found." | "Gap-fill failed for all configured accounts.") {
+        if complete
+            || matches!(
+                message.as_str(),
+                "Chat not found." | "Gap-fill failed for all configured accounts."
+            )
+        {
             return message;
         }
         let kind = if message.starts_with("Database error:") {
@@ -201,12 +210,16 @@ impl Command {
 
     /// Report invalid settings before a command has an installed environment.
     pub fn settings_failure(&self, error: &str) -> String {
-        self.diagnostic().unwrap_or(Diagnostic::Detail("error:")).render(error, "ValueError")
+        self.diagnostic()
+            .unwrap_or(Diagnostic::Detail("error:"))
+            .render(error, "ValueError")
     }
 }
 
 fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
-    let diagnostic = cmd.diagnostic().unwrap_or(Diagnostic::Detail("Configuration error:"));
+    let diagnostic = cmd
+        .diagnostic()
+        .unwrap_or(Diagnostic::Detail("Configuration error:"));
     let kind = if matches!(error, ConfigError::Invalid { .. }) {
         "ValueError"
     } else {

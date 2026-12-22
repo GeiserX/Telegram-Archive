@@ -1513,7 +1513,10 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
         (&["list-chats"], "List chats failed:"),
         (&["check-media"], "Media check failed:"),
         (&["export", "-o", "backup.json"], "Export failed:"),
-        (&["export-chat", "--chat", "7", "-o", "x.json"], "Export failed:"),
+        (
+            &["export-chat", "--chat", "7", "-o", "x.json"],
+            "Export failed:",
+        ),
         (&["import", "-p", "missing"], "Import failed:"),
         (&["merge", "--source", "missing"], "Merge failed:"),
         (&["fill-gaps"], "Gap-fill failed:"),
@@ -1544,7 +1547,10 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
                 );
                 assert!(!err.contains("synthetic"));
                 if prefix == "Merge failed:" {
-                    assert!(err.trim_end().ends_with("Nothing was committed to the target database."));
+                    assert!(
+                        err.trim_end()
+                            .ends_with("Nothing was committed to the target database.")
+                    );
                 }
                 assert!(!err.contains(&format!("{prefix} {prefix}")));
             }
@@ -1693,8 +1699,15 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
                 .args(["--data-dir", ".", command, "-c", "123456789"]),
             1,
         );
-        let message = if command == "backfill-topics" { out } else { err };
-        assert!(message.lines().any(|line| line == "Chat not found."), "{command}");
+        let message = if command == "backfill-topics" {
+            out
+        } else {
+            err
+        };
+        assert!(
+            message.lines().any(|line| line == "Chat not found."),
+            "{command}"
+        );
     }
 }
 
@@ -1716,7 +1729,10 @@ fn round2_sensitive_commands_report_only_the_error_type() {
     let password = "p".repeat(12);
     let url = format!("postgresql://user:{password}@127.0.0.1:1/x");
     for (args, prefix) in [
-        (&["export-chat", "--chat", "7", "-o", "x.json"][..], "Export failed:"),
+        (
+            &["export-chat", "--chat", "7", "-o", "x.json"][..],
+            "Export failed:",
+        ),
         (&["check-media"], "Media check failed:"),
         (&["backfill-details"], "Details backfill failed:"),
         (&["merge", "--source", "missing"], "Merge failed:"),
@@ -1732,25 +1748,38 @@ fn round2_sensitive_commands_report_only_the_error_type() {
             for migrate in ["0", "1"] {
                 // PostgreSQL retries a refused connection for 30 seconds. Exercise
                 // that path once and use an invalid URL for the remaining opens.
-                let value = if key == "DATABASE_URL" && (args[0] != "export-chat" || migrate != "0") {
+                let value = if key == "DATABASE_URL" && (args[0] != "export-chat" || migrate != "0")
+                {
                     "invalid://synthetic"
                 } else {
                     value
                 };
-                let result = f.native()
+                let result = f
+                    .native()
                     .env("TELEGRAM_API_ID", "1")
                     .env("TELEGRAM_API_HASH", "x".repeat(32))
                     .env("TELEGRAM_PHONE", "+10000000000")
                     .env("TA_CONTAINER_MIGRATE", migrate)
                     .env(key, value)
-                    .args(["--data-dir", "."]).args(args).output().unwrap();
+                    .args(["--data-dir", "."])
+                    .args(args)
+                    .output()
+                    .unwrap();
                 assert_eq!(result.status.code(), Some(1));
                 assert!(result.stdout.is_empty());
                 let err = String::from_utf8(result.stderr).unwrap();
                 assert!(!err.contains(&password));
                 assert!(!err.contains("127.0.0.1") && !err.contains("user:"));
-                let suffix = if args[0] == "merge" { ". Nothing was committed to the target database." } else { "" };
-                assert!(err.lines().any(|s| s == format!("{prefix} {kind}{suffix}")), "{} must report only {kind} for {key}", args[0]);
+                let suffix = if args[0] == "merge" {
+                    ". Nothing was committed to the target database."
+                } else {
+                    ""
+                };
+                assert!(
+                    err.lines().any(|s| s == format!("{prefix} {kind}{suffix}")),
+                    "{} must report only {kind} for {key}",
+                    args[0]
+                );
             }
         }
     }
@@ -1767,7 +1796,10 @@ async fn retained_chat_data() -> Fixture {
          VALUES (1,7,1,'2018-02-01 10:29:05','retained',0,0);
          INSERT INTO media(id,chat_id,type,downloaded,download_attempts)
          VALUES ('attachment',8,'document',0,0);",
-    ).execute(&mut *conn).await.unwrap();
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     drop(conn);
     db.close().await;
     f
@@ -1778,9 +1810,17 @@ async fn round2_export_accepts_retained_data() {
     let f = retained_chat_data().await;
     for id in ["7", "8"] {
         let name = format!("{id}.json");
-        invoke(f.native().args(["--data-dir", ".", "export", "-c", id, "-o", &name]), 0);
-        let backup: Value = serde_json::from_slice(&fs::read(f.0.path().join(name)).unwrap()).unwrap();
-        assert_eq!(backup["messages"].as_array().unwrap().len(), usize::from(id == "7"));
+        invoke(
+            f.native()
+                .args(["--data-dir", ".", "export", "-c", id, "-o", &name]),
+            0,
+        );
+        let backup: Value =
+            serde_json::from_slice(&fs::read(f.0.path().join(name)).unwrap()).unwrap();
+        assert_eq!(
+            backup["messages"].as_array().unwrap().len(),
+            usize::from(id == "7")
+        );
     }
 }
 
@@ -1794,13 +1834,18 @@ async fn check_retained_data(command: &str, expected: &str) {
                 .env("TELEGRAM_API_ID", "1")
                 .env("TELEGRAM_API_HASH", "x".repeat(32))
                 .env("TELEGRAM_PHONE", "+10000000000")
-                .args(["--data-dir", ".", command, "-c", id]), 1);
+                .args(["--data-dir", ".", command, "-c", id]),
+            1,
+        );
         if command == "backfill-topics" {
             assert_eq!(out, "Chat not found.\n");
             assert!(!err.contains("Chat not found."));
         } else {
             assert!(out.is_empty());
-            assert!(err.lines().any(|line| line.ends_with(expected)), "{command} -c {id} expected {expected}");
+            assert!(
+                err.lines().any(|line| line.ends_with(expected)),
+                "{command} -c {id} expected {expected}"
+            );
             assert!(!err.contains("Gap-fill failed: Gap-fill failed"));
         }
     }
@@ -1815,7 +1860,11 @@ async fn round2_fill_gaps_accepts_retained_data() {
 #[cfg(unix)]
 #[tokio::test]
 async fn round2_reclassification_accepts_retained_data() {
-    check_retained_data("reclassify-round-videos", "could not resume an authorized Telegram account.").await;
+    check_retained_data(
+        "reclassify-round-videos",
+        "could not resume an authorized Telegram account.",
+    )
+    .await;
 }
 
 #[cfg(unix)]
@@ -1878,14 +1927,23 @@ fn round2_config_accepts_global_options_in_any_order() {
 fn round2_usage_lists_global_and_auth_options() {
     let f = Fixture::new();
     for (args, options) in [
-        (&[][..], &["--version", "--env-file PATH", "--data-dir PATH"][..]),
+        (
+            &[][..],
+            &["--version", "--env-file PATH", "--data-dir PATH"][..],
+        ),
         (&["auth"], &["import-telethon"]),
     ] {
         let (help, _) = invoke(f.native().args(args).arg("--help"), 0);
         let (_, error) = invoke(f.native().args(args).arg("--unknown"), 2);
         for option in options {
-            assert!(help.lines().next().unwrap().contains(option), "help usage lacks {option}");
-            assert!(error.lines().next().unwrap().contains(option), "error usage lacks {option}");
+            assert!(
+                help.lines().next().unwrap().contains(option),
+                "help usage lacks {option}"
+            );
+            assert!(
+                error.lines().next().unwrap().contains(option),
+                "error usage lacks {option}"
+            );
         }
     }
 }
@@ -1898,11 +1956,22 @@ async fn round2_status_uses_the_first_occurrence_in_autumn() {
     sqlx::raw_sql(
         "INSERT OR IGNORE INTO accounts(id) VALUES (1);
          INSERT INTO metadata(key,value) VALUES ('listener_active_since','2026-10-25T02:30:00');",
-    ).execute(&db).await.unwrap();
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     db.close().await;
-    let (out, _) = invoke(f.native().env("TZ", "Europe/Madrid").args(["--data-dir", ".", "status", "--json"]), 1);
+    let (out, _) = invoke(
+        f.native()
+            .env("TZ", "Europe/Madrid")
+            .args(["--data-dir", ".", "status", "--json"]),
+        1,
+    );
     let status: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(status["listeners"][0]["active_since"], "2026-10-25T00:30:00Z");
+    assert_eq!(
+        status["listeners"][0]["active_since"],
+        "2026-10-25T00:30:00Z"
+    );
 }
 
 #[test]
@@ -1911,6 +1980,8 @@ fn round2_listener_docs_describe_utc() {
         include_str!("../../../../docs/reference/cli.md"),
         include_str!("../../../../docs/configuration/listener.md"),
     ] {
-        assert!(page.lines().any(|line| line.contains("`active_since`") && line.contains("UTC") && line.contains("`Z`")));
+        assert!(page.lines().any(|line| line.contains("`active_since`")
+            && line.contains("UTC")
+            && line.contains("`Z`")));
     }
 }

@@ -29,8 +29,7 @@ fn main() -> ExitCode {
         if prefix.command.is_some() {
             break;
         }
-        if (role == Role::Viewer || word == "viewer") && prefix.data_dir.is_some()
-        {
+        if (role == Role::Viewer || word == "viewer") && prefix.data_dir.is_some() {
             ta_say::err!("viewer does not accept --data-dir.");
             return ExitCode::from(2);
         }
@@ -194,7 +193,10 @@ fn main() -> ExitCode {
             ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {
-            let message = command.map_or_else(|| format!("error: {error}"), |cmd| cmd.settings_failure(error));
+            let message = command.map_or_else(
+                || format!("error: {error}"),
+                |cmd| cmd.settings_failure(error),
+            );
             ta_say::err!("{message}");
         }
         let Ok(loaded) = loaded.install() else {

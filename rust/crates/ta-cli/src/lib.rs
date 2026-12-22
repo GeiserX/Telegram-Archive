@@ -176,8 +176,12 @@ impl Handlers for Commands {
                 ta_merge::MergeError::Refused(reason) => {
                     Failure::Failed(format!("Merge refused: {reason}"))
                 }
-                ta_merge::MergeError::CommitUnconfirmed => Failure::Failed(format!("Merge failed: {e}.")),
-                _ => Failure::Failed(format!("Merge failed: {e}. Nothing was committed to the target database.")),
+                ta_merge::MergeError::CommitUnconfirmed => {
+                    Failure::Failed(format!("Merge failed: {e}."))
+                }
+                _ => Failure::Failed(format!(
+                    "Merge failed: {e}. Nothing was committed to the target database."
+                )),
             })?;
         for line in ta_merge::format_report(&report) {
             writeln!(ctx.out, "{line}")?;

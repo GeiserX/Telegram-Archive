@@ -226,10 +226,16 @@ mod tests {
              CREATE TABLE media(chat_id BIGINT, type TEXT);
              CREATE INDEX by_type ON media(chat_id,type);
              INSERT INTO chats VALUES (1,1),(9,7);",
-        ).execute(&pool).await.unwrap();
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let query = ChatScope::Archive.query();
         let plan = sqlx::query(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
-            .bind(7_i64).fetch_all(&pool).await.unwrap();
+            .bind(7_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         for row in plan {
             let detail: String = row.get("detail");
             for table in ["chats", "messages", "media"] {

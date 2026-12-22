@@ -804,11 +804,23 @@ async fn round2_http_status_uses_the_first_occurrence_in_autumn() {
         assert!(status.success());
         return;
     }
-    let app = http::wrap(Router::new().route("/api/status", get(async || {
-        axum::Json(json!({"listeners": [{"active_since": "2026-10-25T02:30:00"}]}))
-    })));
-    let response = app.oneshot(Request::builder().uri("/api/status").body(Body::empty()).unwrap()).await.unwrap();
+    let app = http::wrap(Router::new().route(
+        "/api/status",
+        get(async || axum::Json(json!({"listeners": [{"active_since": "2026-10-25T02:30:00"}]}))),
+    ));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let status: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(status["listeners"][0]["active_since"], "2026-10-25T00:30:00Z");
+    assert_eq!(
+        status["listeners"][0]["active_since"],
+        "2026-10-25T00:30:00Z"
+    );
 }
