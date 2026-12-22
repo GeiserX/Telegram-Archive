@@ -303,6 +303,7 @@ Each item is fixed or answered before the cut-over. The numbers are stable: revi
 | 118 | A log line about an audit row that could not be written, or about a failed login, names no login. 9.16.0 prints the name that was typed. | `telegram_archive/web/main.py:2846`, `:2897` at tag `v9.16.0` | changed on purpose |
 | 119 | A line about an avatar, a map picture or a custom emoji that failed gives the kind of the error, such as `I/O error (NotFound)`. 9.16.0 gives the name of the Python exception. | `telegram_archive/map_preview.py:217-242`, `telegram_archive/custom_emoji.py:178-235` at tag `v9.16.0` | changed on purpose |
 | 120 | After a lost connection, "Reconnected to Telegram" comes with the next answer from Telegram, because the library reconnects by itself and does not report it. 9.16.0 logs it when the connection opens. | `telegram_archive/connection.py:537-542` at tag `v9.16.0` | changed on purpose |
+| 121 | When Telegram's own thumbnail of a video cannot be written to the thumbnail cache, the backup and the listener log "Video thumbnail generation failed", also without ffmpeg (`ta-thumbnails` `src/still.rs`). The cache folder is the problem there, and the user can repair it. 9.16.0 tries ffmpeg next, and without ffmpeg it logs no warning. A missing ffmpeg alone gives no warning in v10 or in 9.16.0. | `telegram_archive/telegram_backup.py:283`, `telegram_archive/web/thumbnails.py:170-227` at tag `v9.16.0` | changed on purpose |
 
 ## Decisions (2026-12-13)
 
