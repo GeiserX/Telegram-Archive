@@ -5,6 +5,7 @@ mod connect;
 mod identity;
 mod legacy;
 mod migrate;
+mod profile;
 mod schema;
 mod settings;
 mod share;
@@ -23,6 +24,7 @@ pub use migrate::{
     HEAD, Migrated, OPTIONAL_INDEXES, POSTGRES_CHANGE_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
 };
+pub use profile::SenderProfile;
 pub use schema::Capabilities;
 pub use settings::{literal_sqlite_name, sqlite_url};
 pub use share::{

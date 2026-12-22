@@ -15142,6 +15142,12 @@
                             // a search, a filter and a pinned jump window included, which the
                             // 3 s refresh of the newest 50 never reaches) and the pinned list.
                             const editRows = new Set([...messages.value, ...pinnedMessages.value].filter(m => m.id === data.message_id))
+                            // The name of a sender the first event could not name. The
+                            // message was not edited, so the row takes the name alone.
+                            if (data.sender_name) {
+                                for (const row of editRows) row.sender_name = data.sender_name
+                                break
+                            }
                             for (const editMsg of editRows) {
                                 editMsg.text = data.new_text
                                 editMsg.edit_date = data.edit_date

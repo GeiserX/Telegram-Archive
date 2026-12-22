@@ -73,11 +73,11 @@ For the rate-limit settings, see [Mass-operation protection](#mass-operation-pro
 
 The listener keeps a set of tracked chats. It loads the set when it connects and reloads it after every scheduled backup. If a reload fails, the previous set stays in use.
 
-In type-based mode, only a global or matching per-type exclusion stops live updates to a stored chat after restart, including edits and deletions, and the listener keeps its existing messages.
+In type-based mode, only a global or matching per-type exclusion stops live updates to a stored chat after restart, including edits and deletions, and the listener keeps its existing messages. A reaction that arrived just before that restart and was not written yet is dropped too.
 
-For new messages and edits, the listener accepts a first event from an unseen chat when the backup's chat filter would accept it. That filter covers the exclude lists, the include lists and `CHAT_TYPES`. See [Choosing chats](choosing-chats.md). A first message from a bot is judged as a private chat until the next backup run classifies it.
+When a new message or an edit identifies the chat type, the listener accepts a first event from an unseen chat if the backup's chat filter would accept it. That filter covers the exclude lists, the include lists and `CHAT_TYPES`. See [Choosing chats](choosing-chats.md). A first message from a bot is judged as a private chat until the next backup run classifies it.
 
-Deletions, pins, reactions and chat actions carry no chat type. For a chat that is not tracked yet, the listener processes them only when the chat is in an explicit include list or include folder.
+Deletions, pins, reactions and chat actions carry no chat type, and Telegram sometimes sends a message or an edit without enough details to tell it. For an unseen chat, the listener then processes the event only when the chat is in an explicit include list or include folder. It cannot check the exclude lists at that point, so a chat that is in both an include list and an exclude list can be stored.
 
 When `CHAT_IDS` is set, the listener processes only those chats, plus supergroups adopted through `FOLLOW_CHAT_MIGRATIONS`.
 
@@ -86,6 +86,10 @@ The listener skips forum topics listed in `SKIP_TOPIC_IDS`. That covers their ne
 ## New messages
 
 With `LISTEN_NEW_MESSAGES=true`, the listener saves each new message as it arrives. It stores the text, the sender, the chat, the album id, the link preview, a poll with its question, answers and results, the forward origin and the formatting.
+
+In a group, Telegram often sends only the sender's id. The listener then takes the name from that account's own private chat with the sender. Otherwise it asks Telegram through the same account. The message is saved and shown first, and its name appears a moment later, so a slow or refused request delays no message. A Web Push for the message waits up to 5 seconds for the name. A line such as "Someone joined the group" gets the person's name the same way.
+
+One request serves all messages of a person that wait at that time. When Telegram asks for a flood wait, all lookups of that account pause until it ends. After `MAX_FLOOD_RETRIES` waits, or one above `MAX_FLOOD_WAIT_SECONDS`, the listener gives up on that person. At most 4096 messages per account wait at once. Messages beyond that are stored without a lookup, and the log says how many. A sender name that stays missing is filled in when a later backup reads the message again. A line that says "Someone" stays as it is.
 
 The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md).
 

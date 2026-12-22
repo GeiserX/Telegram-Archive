@@ -261,6 +261,7 @@ mod tests {
                 last: None,
                 phone: None,
                 deleted: false,
+                partial: false,
                 username: None,
                 participants: None,
                 avatar: None,

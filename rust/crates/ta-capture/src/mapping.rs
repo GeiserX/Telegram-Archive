@@ -6,10 +6,7 @@ use std::collections::HashMap;
 use ta_backup::{Document, Error, Message, Result, User};
 use ta_backup::{HistoryMetadata, MediaMetadata, SenderProfile};
 use ta_config::{AccountScopedConfig, MediaConfig};
-use ta_telegram::{
-    Download, PeerId,
-    tl::{enums as e, types as t},
-};
+use ta_telegram::{Download, PeerId, tl::enums as e};
 
 pub type Names = HashMap<i64, String>;
 
@@ -48,15 +45,24 @@ pub fn names(users: &[e::User], chats: &[e::Chat]) -> Names {
     names
 }
 
-pub(crate) fn profile(u: &t::User) -> SenderProfile {
-    SenderProfile {
-        first: u.first_name.clone(),
-        last: u.last_name.clone(),
-        username: u.username.clone(),
-        phone: u.phone.clone(),
-        bot: u.bot,
-        deleted: u.deleted,
+/// The people a history page carries, by id.
+pub fn profiles(users: &[e::User]) -> HashMap<i64, SenderProfile> {
+    let mut profiles = HashMap::new();
+    for user in users {
+        if let e::User::User(u) = user {
+            let profile = SenderProfile {
+                first: u.first_name.clone(),
+                last: u.last_name.clone(),
+                username: u.username.clone(),
+                phone: u.phone.clone(),
+                bot: u.bot,
+                deleted: u.deleted,
+                partial: u.min,
+            };
+            profiles.insert(u.id, profile);
+        }
     }
+    profiles
 }
 
 pub struct Mapped {
@@ -249,7 +255,7 @@ fn counts(reactions: Option<e::MessageReactions>) -> Option<Vec<(String, i32)>> 
     )
 }
 
-pub(crate) fn topic(raw: &e::Message) -> Option<i64> {
+pub fn topic(raw: &e::Message) -> Option<i64> {
     let reply = match raw {
         e::Message::Service(m) if matches!(m.action, e::MessageAction::TopicCreate(_)) => {
             return Some(i64::from(m.id));
@@ -272,16 +278,8 @@ pub fn convert(
     config: &AccountScopedConfig<'_>,
     owner: i64,
     chat: i64,
-) -> Result<Option<Mapped>> {
-    Ok(
-        map_history(raw, names, config, owner, chat)?.map(|(mut mapped, meta)| {
-            // Gap recovery has no partial-reaction guard.
-            if meta.reactions_min {
-                mapped.message.reactions = None;
-            }
-            mapped
-        }),
-    )
+) -> Result<Option<(Mapped, HistoryMetadata)>> {
+    map_history(raw, names, config, owner, chat)
 }
 
 /// Validate the envelope before filtering or attempting fallible payload conversion.
@@ -312,7 +310,7 @@ pub(crate) fn map_history(
 }
 
 /// Only for a validated, in-scope message. No transport or storage operations.
-pub(crate) fn map_content(
+pub fn map_content(
     raw: e::Message,
     names: &Names,
     config: &AccountScopedConfig<'_>,

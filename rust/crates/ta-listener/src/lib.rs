@@ -8,6 +8,7 @@ mod delivery;
 mod driver;
 mod guard;
 mod media;
+mod names;
 mod reactions;
 mod store;
 mod wire;
@@ -16,7 +17,10 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 use ta_backup::{Archive, Client, Update, User};
 use ta_config::{AccountScopedConfig, CaptureDecision, ChatKind, DeletionMode, Ids, LogLevel};
 use ta_db::Database;
@@ -27,6 +31,7 @@ use wire::{Message, Peers, marked};
 
 pub use delivery::DisabledDelivery;
 pub use driver::Source;
+pub use names::{SenderLookup, Senders};
 pub use ta_notify::realtime::RealtimeConfig;
 
 /// Asks a running listener to reload the archived chats it follows, between
@@ -106,7 +111,9 @@ pub struct Listener<'a> {
     polls: IndexMap<i64, PollTargets>,
     stats: Stats,
     delivery: Option<delivery::Delivery>,
-    notify: Option<tokio::sync::broadcast::Sender<Value>>,
+    outlet: Arc<Mutex<delivery::Outlet>>,
+    names: names::Queue,
+    lookup: Option<SenderLookup>,
     scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
     receipt: Option<(u64, NaiveDateTime)>,
@@ -147,6 +154,9 @@ impl<'a> Listener<'a> {
         .await?
         .deduplicate_media(config.base.deduplicate_media)
         .thumbnail_cache(config.base.thumbnail_cache.clone());
+        let outlet = Arc::default();
+        let (names, lookup) =
+            names::queue(db.clone(), archive.account_id(), owner, Arc::clone(&outlet));
         let mut this = Self {
             config,
             archive,
@@ -160,7 +170,9 @@ impl<'a> Listener<'a> {
             polls: IndexMap::new(),
             stats: Stats::default(),
             delivery: None,
-            notify: None,
+            outlet,
+            names,
+            lookup: Some(lookup),
             scope: Arc::default(),
             receipt: None,
             replacing: HashSet::new(),
@@ -181,9 +193,21 @@ impl<'a> Listener<'a> {
         ScopeReload(self.scope.clone())
     }
 
+    /// The lookup of names that updates left out, once, for a caller of `drive`
+    /// or `apply` that serves it with the account's own client. `run` takes it
+    /// itself.
+    pub fn sender_lookup(&mut self) -> Option<SenderLookup> {
+        self.lookup.take()
+    }
+
+    fn outlet(&self) -> MutexGuard<'_, delivery::Outlet> {
+        self.outlet.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Best-effort viewer events. Subscribers must enforce their own grants.
     pub fn subscribe(&mut self) -> tokio::sync::broadcast::Receiver<Value> {
-        self.notify
+        self.outlet()
+            .local
             .get_or_insert_with(|| tokio::sync::broadcast::channel(256).0)
             .subscribe()
     }
@@ -417,7 +441,7 @@ impl<'a> Listener<'a> {
         );
         let kind = file.as_ref().map(|f| f.kind);
         let replacing = own.as_deref().unwrap_or(&self.replacing);
-        let (outcome, storage) = self
+        let (outcome, storage, stored) = self
             .save(
                 client,
                 &msg,
@@ -427,6 +451,10 @@ impl<'a> Listener<'a> {
                 file.as_ref().map(|f| (f, replacing)),
             )
             .await?;
+        if let Some(name) = stored.as_ref().and_then(|s| s.sender_name.as_ref()) {
+            row["sender_name"] = json!(name);
+        }
+        let mut unnamed = stored.map_or_else(Vec::new, |s| self.unnamed(msg, peers, &row, s));
         // The insert has committed. Media and snapshots can fail and
         // replay this same envelope without inserting a second row.
         if !service && matches!(outcome, store::Outcome::Inserted) {
@@ -523,8 +551,13 @@ impl<'a> Listener<'a> {
                 for field in ["first_name", "last_name", "username"] {
                     row[field] = sender[field].clone();
                 }
-                self.emit(NotificationType::NewMessage, chat, json!({"message":row}))
-                    .await;
+                let mut data = json!({"message":row});
+                if !unnamed.is_empty() {
+                    // A lookup follows. The viewer holds the push for its end.
+                    data["name_pending"] = true.into();
+                    unnamed.iter_mut().for_each(|r| r.shown = true);
+                }
+                self.emit(NotificationType::NewMessage, chat, data).await;
             }
             store::Outcome::Applied {
                 preserved,
@@ -561,7 +594,41 @@ impl<'a> Listener<'a> {
             }
             _ => self.stats.edits_skipped += 1,
         }
+        // Only now, so that no name overtakes the message's own event.
+        for row in unnamed {
+            self.names.push(row);
+        }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// The names this stored row lacks and the update does not carry: its
+    /// sender's, and that of the person its service line is about.
+    fn unnamed(
+        &mut self,
+        msg: Message<'_>,
+        peers: &Peers<'_>,
+        row: &Value,
+        stored: store::Stored,
+    ) -> Vec<names::Unnamed> {
+        let sender = row["sender_id"].as_i64().unwrap_or_default();
+        let unknown = |id: &i64| *id > 0 && peers.identity(*id).is_null();
+        let by_name = row["sender_name"].is_null().then_some(sender);
+        let by_name = by_name.filter(unknown);
+        let by_line = msg.subject().filter(|_| stored.own_text).filter(unknown);
+        let people = [by_name, by_line.filter(|id| by_name != Some(*id))];
+        let place = |user| {
+            Some(names::Unnamed {
+                user,
+                chat: msg.chat(),
+                message: msg.id(),
+                sender,
+                created: stored.created,
+                service: msg.service().cloned(),
+                shown: false,
+                _place: self.names.place()?,
+            })
+        };
+        people.into_iter().flatten().filter_map(place).collect()
     }
 
     /// Apply one whole envelope in wire order. Coalesce reactions within it,

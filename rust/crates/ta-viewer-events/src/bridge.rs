@@ -139,9 +139,14 @@ pub(super) async fn deliver(app: &App, payload: Value) -> sqlx::Result<()> {
     // Unscoped legacy notifications cannot identify one of several copies.
     if let [chat] = chats.as_slice()
         && !chat.chat_ref.is_empty()
-        && let Some(event) = super::feed::incoming(chat, &payload)
+        && let Some(mut event) = super::feed::incoming(chat, &payload)
     {
         super::push::notify(app, chat, &event);
+        let waited = event.as_object_mut().and_then(|e| e.remove("name_pending"));
+        if waited == Some(json!(false)) {
+            // A lookup ended without a name. That concerns only the push.
+            return Ok(());
+        }
         app.feeds.publish(chat, event).await;
     }
     Ok(())

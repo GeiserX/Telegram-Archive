@@ -583,7 +583,7 @@ Event frames all carry `type` and `chat_ref`:
 | `type` | Fields |
 |--------|--------|
 | `new_message` | `message` |
-| `edit` | `message_id`, `new_text`, `edit_date`, `edit_hide`, and `entities` when the frame carries the new formatting (left out when `new_text` was cut to fit). `media` when the edit replaced the photo or file (see below) |
+| `edit` | `message_id`, `new_text`, `edit_date`, `edit_hide`, and `entities` when the frame carries the new formatting (left out when `new_text` was cut to fit). `media` when the edit replaced the photo or file (see below). `sender_name` when the event is no edit: it gives the name of a sender that the `new_message` event could not name yet, and the other fields repeat what is stored |
 | `delete` | `message_id`, `deletion_mode`, `deleted_at` |
 | `pin` | `message_ids`, `pinned` |
 | `reaction` | `message_id`, `reactions` (the live set; an emoji missing from it was taken back) |

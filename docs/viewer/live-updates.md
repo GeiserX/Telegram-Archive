@@ -22,7 +22,7 @@ The viewer forwards these event types to open tabs:
 | Event | Sent when |
 |-------|-----------|
 | `new_message` | The listener saves a new message. |
-| `edit` | The listener applies an edit of the text, the formatting or the media. Needs `LISTEN_EDITS=true`, the default. |
+| `edit` | The listener applies an edit of the text, the formatting or the media. Needs `LISTEN_EDITS=true`, the default. The same event, with `sender_name`, brings the name of a sender the listener had to look up. The page adds the name and does not mark the message as edited. |
 | `delete` | The listener applies a deletion. Needs `LISTEN_DELETIONS=true`, off by default. |
 | `pin` | The listener sees a message pinned or unpinned. |
 | `reaction` | Reaction counts on a message change. Needs `LISTEN_REACTIONS=true`, the default. |
@@ -122,7 +122,7 @@ The main menu's **Notifications** row has a switch that turns them on and off at
 
 Basic mode uses the page's WebSocket. It fires only when a new message arrives in the chat that is open and the tab is hidden. It shows the chat title and the first 100 characters of the text. A message without text shows `New message received`. When the browser has a Web Push subscription, the page skips basic notifications so you do not get two.
 
-Full mode uses Web Push. The browser's push service delivers the notification, so the viewer tab does not need to be open.
+Full mode uses Web Push. The browser's push service delivers the notification, so the viewer tab does not need to be open. When the listener still looks up the sender's name, the push for that message waits up to 5 seconds and then goes out without it. A push that waits when the viewer stops is dropped, like any push still queued.
 
 ## Set up Web Push
 

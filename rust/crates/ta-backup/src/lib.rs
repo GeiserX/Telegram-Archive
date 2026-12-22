@@ -146,15 +146,7 @@ pub struct HistoryMetadata {
     pub media: Option<MediaMetadata>,
 }
 
-#[derive(Clone, Default)]
-pub struct SenderProfile {
-    pub first: Option<String>,
-    pub last: Option<String>,
-    pub username: Option<String>,
-    pub phone: Option<String>,
-    pub bot: bool,
-    pub deleted: bool,
-}
+pub use ta_db::SenderProfile;
 
 /// Independent of download admission. Filtered edits can still replace media.
 /// With a document, file_id must be None or equal to the document ID.
@@ -681,7 +673,7 @@ impl Archive {
         for item in batch {
             if let Some(profile) = item.metadata.as_ref().and_then(|f| f.sender.as_ref()) {
                 tx.profile(item.message.sender.id, profile, now).await?;
-            } else if recovery && item.message.sender.id > 0 {
+            } else if recovery && item.metadata.is_none() && item.message.sender.id > 0 {
                 tx.sender(&item.message.sender, now).await?;
             }
             let inserted = tx

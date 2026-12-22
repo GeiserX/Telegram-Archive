@@ -1007,3 +1007,150 @@ async fn short_floods_are_local_to_one_reader_and_obey_retry_limits() {
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(4));
 }
+
+fn sender_user(id: i64) -> t::User {
+    // Flags (access_hash, first_name), flags2, id, hash and the name.
+    let mut bytes = 3_i32.to_bytes();
+    bytes.extend(0_i32.to_bytes());
+    bytes.extend(id.to_bytes());
+    bytes.extend(77_i64.to_bytes());
+    bytes.extend("Test User".to_owned().to_bytes());
+    t::User::from_bytes(&bytes).unwrap()
+}
+
+// 9.x's Telethon asks users.getUsers when it holds the access hash
+// (sendergetter.py `get_sender`), once per lookup.
+#[tokio::test]
+async fn a_sender_with_a_known_access_hash_is_fetched_by_id() {
+    let mock = Mock::new([Ok(vec![enums::User::from(sender_user(5))].to_bytes())]);
+    cache(&*mock.session, &[sender_user(5).into()], &[])
+        .await
+        .unwrap();
+    let user = mock.backup().sender(chat().id, 8, 5).await.unwrap();
+    assert_eq!(user.unwrap().first_name.as_deref(), Some("Test User"));
+    let request: tl::functions::users::GetUsers = mock.request(0);
+    let expected = t::InputUser {
+        user_id: 5,
+        access_hash: 77,
+    };
+    assert_eq!(request.id, [expected.into()]);
+    assert_eq!(mock.sent.lock().unwrap().len(), 1);
+}
+
+// Without the hash, also when only a min constructor was seen, Telethon reads
+// the message again and takes the sender from that reply (message.py
+// `_refetch_sender`). The reply may itself hold a min sender.
+#[tokio::test]
+async fn a_sender_without_an_access_hash_is_read_from_its_message() {
+    let mut min = sender_user(5);
+    min.min = true;
+    let reply = Messages::Messages(t::messages::Messages {
+        messages: vec![service(chat(), 8)],
+        topics: vec![],
+        chats: vec![],
+        users: vec![sender_user(6).into(), min.clone().into()],
+    });
+    let mock = Mock::new([Ok(reply.to_bytes())]);
+    cache(&*mock.session, &[min.clone().into()], &[])
+        .await
+        .unwrap();
+    let user = mock.backup().sender(chat().id, 8, 5).await.unwrap();
+    assert_eq!(user, Some(min));
+    let request: messages::GetMessages = mock.request(0);
+    assert_eq!(request.id, [t::InputMessageId { id: 8 }.into()]);
+    assert_eq!(mock.sent.lock().unwrap().len(), 1);
+}
+
+// A missing name must not cost more requests than in 9.x, so a lookup is one
+// attempt. The caller decides what a flood wait or an interruption means.
+#[tokio::test(start_paused = true)]
+async fn a_sender_request_is_sent_once() {
+    let failures = || {
+        [
+            rpc(420, "FLOOD_WAIT_9"),
+            Err(InvocationError::Io(io::ErrorKind::ConnectionReset.into())),
+            rpc(500, "INTERNAL"),
+        ]
+    };
+    // By id, and through the message.
+    for known in [true, false] {
+        for (i, failure) in failures().into_iter().enumerate() {
+            let mock = Mock::new([failure]);
+            if known {
+                cache(&*mock.session, &[sender_user(5).into()], &[])
+                    .await
+                    .unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let error = mock.backup().sender(chat().id, 8, 5).await.unwrap_err();
+            assert_eq!(matches!(error, Error::Flood { seconds: 9, .. }), i == 0);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(mock.sent.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+// The lookup shares the account's connection. While its request is open, and
+// after Telegram refused it with a flood wait, history goes on at once.
+#[tokio::test(start_paused = true)]
+async fn a_sender_request_delays_no_other_read() {
+    struct Busy(Mock);
+    impl Wire for Busy {
+        fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, Response> {
+            let users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+            if body[..4] == users.to_le_bytes() {
+                // Telegram answers this one only after a while.
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    rpc(420, "FLOOD_WAIT_3000")
+                });
+            }
+            self.0.send(dc, body)
+        }
+    }
+    let busy = Busy(Mock::new([messages(vec![]), messages(vec![])]));
+    cache(&*busy.0.session, &[sender_user(5).into()], &[])
+        .await
+        .unwrap();
+    let backup = Backup {
+        wire: &busy,
+        ..busy.0.backup()
+    };
+    let start = tokio::time::Instant::now();
+    let lookup = backup.sender(chat().id, 8, 5);
+    tokio::pin!(lookup);
+    tokio::select! {
+        biased;
+        _ = &mut lookup => unreachable!(),
+        page = backup.history(chat(), 3, None, 10) => drop(page.unwrap()),
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(matches!(lookup.await, Err(Error::Flood { .. })));
+    let refused = start.elapsed();
+    backup.history(chat(), 3, None, 10).await.unwrap();
+    assert_eq!(start.elapsed(), refused);
+}
+
+// Telethon reads a message outside a channel by its id alone
+// (`get_messages(None, ids=...)`), so a short update, which carries no peers,
+// is enough. A channel needs its own access hash.
+#[tokio::test]
+async fn only_a_channel_must_be_known_to_read_the_sender_from_a_message() {
+    let reply = Messages::Messages(t::messages::Messages {
+        messages: vec![],
+        topics: vec![],
+        chats: vec![],
+        users: vec![sender_user(5).into()],
+    });
+    let mock = Mock::new([Ok(reply.to_bytes())]);
+    let private = PeerId::user(9).unwrap();
+    let user = mock.backup().sender(private, 8, 5).await.unwrap();
+    assert_eq!(user.map(|u| u.id), Some(5));
+    let request: messages::GetMessages = mock.request(0);
+    assert_eq!(request.id, [t::InputMessageId { id: 8 }.into()]);
+
+    let mock = Mock::new([]);
+    let channel = PeerId::channel(2).unwrap();
+    assert_eq!(mock.backup().sender(channel, 8, 5).await.unwrap(), None);
+    assert!(mock.sent.lock().unwrap().is_empty());
+}

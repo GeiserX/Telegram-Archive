@@ -6,16 +6,34 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
-from telethon import events, types, utils
+from telethon import errors, events, types, utils
+from telethon._updates import EntityCache, EntityType
 
 from rust.parity.backup.reference import Traffic
 
 
 class ListenerTraffic(Traffic):
+    def __init__(self, envelope, step):
+        super().__init__(envelope, step)
+        self.refused = envelope.get("refused", [])
+        self._self_id = self.owner.id
+        # Telethon's own cache of access hashes. It holds no names.
+        self._mb_entity_cache = EntityCache({user: (1, EntityType.USER) for user in self.senders})
+
+    async def get_entity(self, entity):
+        user = utils.get_peer_id(entity)
+        # 9.15.1 asks twice for a person who is also the sender. Rust asks once.
+        if self.trace[-1:] != [["sender", user]]:
+            self.trace.append(["sender", user])
+        if user in self.refused:
+            raise errors.PeerIdInvalidError(None)
+        return self.senders[user]
+
     async def deliver(self, item, pts):
         peer = utils.get_peer(self.peer)
         mid = item["id"]
@@ -29,9 +47,25 @@ class ListenerTraffic(Traffic):
                     self.documents[doc["id"]] = doc
                 message = self.message(item)
                 message.reactions = reactions
+                if "sender" in item and not item.get("carried"):
+                    # Telethon's own get_sender resolves this one.
+                    message._sender = None
+                    message._client = self
                 builder = events.NewMessage if item["kind"] == "new" else events.MessageEdited
                 event = builder.Event(message)
                 event._chat = self.peer
+            case "service":
+                users = item.get("users", [])
+                action = {
+                    "add": lambda: types.MessageActionChatAddUser(users),
+                    "link": lambda: types.MessageActionChatJoinedByLink(item["sender"]),
+                    "remove": lambda: types.MessageActionChatDeleteUser(users[0]),
+                }[item["action"]]()
+                date = datetime.fromisoformat(item["date"])
+                message = types.MessageService(mid, peer, date, action=action, from_id=types.PeerUser(item["sender"]))
+                event = events.ChatAction.build(types.UpdateNewMessage(message, pts, 1))
+                event._entities = {}
+                event._set_client(self)
             case "reaction":
                 event = types.UpdateMessageReactions(peer, mid, reactions)
             case "pin":

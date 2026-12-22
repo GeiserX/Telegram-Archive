@@ -35,6 +35,14 @@ fn constructor(obj: &impl tl::Serializable) -> String {
     name
 }
 
+/// A deleted account has no name, also when its object still carries one.
+/// `min` marks a partial user, which leaves fields out.
+pub fn user(u: &t::User) -> Value {
+    let name = |field: &Option<String>| field.clone().filter(|_| !u.deleted);
+    json!({"id":u.id,"first_name":name(&u.first_name),"last_name":name(&u.last_name),
+        "username":name(&u.username),"phone":u.phone,"bot":u.bot,"deleted":u.deleted,"min":u.min})
+}
+
 pub struct Peers<'a> {
     users: &'a [e::User],
     chats: &'a [e::Chat],
@@ -67,8 +75,7 @@ impl<'a> Peers<'a> {
     pub fn identity(&self, id: i64) -> Value {
         if id > 0 {
             if let Some(e::User::User(u)) = self.users.iter().find(|u| u.id() == id) {
-                return json!({"id":id,"first_name":u.first_name,"last_name":u.last_name,"username":u.username,
-                    "phone":u.phone,"bot":u.bot,"deleted":u.deleted});
+                return user(u);
             }
             return Value::Null;
         }
@@ -250,6 +257,22 @@ impl Message<'_> {
         }
         ta_messages::extract_topic_id(&json!({"reply_to":self.reply()}))
     }
+    pub fn service(&self) -> Option<&t::MessageService> {
+        match self {
+            Self::Service(m) => Some(m),
+            Self::Regular(_) => None,
+        }
+    }
+    /// The person a service line is about. As 9.x's `event.user_id`: the first
+    /// one added, the one removed, and otherwise the sender.
+    pub fn subject(self) -> Option<i64> {
+        let Self::Service(m) = self else { return None };
+        match &m.action {
+            e::MessageAction::ChatAddUser(v) => v.users.first().copied(),
+            e::MessageAction::ChatDeleteUser(v) => Some(v.user_id),
+            _ => m.from_id.as_ref().map(marked),
+        }
+    }
     pub fn snapshot(self, peers: &Peers<'_>, owner: i64) -> Value {
         let chat = self.chat();
         let (from, out) = match self {
@@ -282,32 +305,24 @@ impl Message<'_> {
                 }
             }
             Self::Service(m) => {
-                use e::MessageAction::*;
-                let mut a = json!({"_":constructor(&m.action)});
-                let mut actor = None;
-                match &m.action {
-                    ChatCreate(v) => a["title"] = json!(v.title),
-                    ChatEditTitle(v) => a["title"] = json!(v.title),
-                    ChannelCreate(v) => a["title"] = json!(v.title),
-                    TopicCreate(v) => a["title"] = json!(v.title),
-                    ChatAddUser(v) => {
-                        actor = v.users.first().copied();
-                        a["users"] = json!(v.users)
-                    }
-                    ChatDeleteUser(v) => {
-                        actor = Some(v.user_id);
-                        a["user_id"] = v.user_id.into()
-                    }
-                    _ => {}
-                }
+                let actor = match &m.action {
+                    e::MessageAction::ChatAddUser(v) => v.users.first().copied(),
+                    e::MessageAction::ChatDeleteUser(v) => Some(v.user_id),
+                    _ => None,
+                };
                 input["affected_name"] = actor
                     .and_then(|id| ta_messages::sender_display_name(&peers.identity(id)))
                     .into();
-                input["action"] = a;
+                input["action"] = ta_capture::service_action(&m.action);
             }
         }
         let mut row = ta_messages::message_snapshot(&input);
         row["forward_from_id"] = Value::Null;
+        // As in 9.x, a live service message has no formatting list. The next
+        // backup that reads it adds one.
+        if let (Self::Service(_), Some(raw)) = (self, row["raw_data"].as_object_mut()) {
+            raw.shift_remove("entities");
+        }
         row
     }
 }

@@ -3,11 +3,11 @@
 use chrono::DateTime;
 use grammers_session::updates::State;
 use serde_json::{Value, json};
-use std::{collections::HashMap, env, io, path::PathBuf};
+use std::{collections::HashMap, env, io, path::PathBuf, sync::Mutex};
 use ta_backup::{Client, Document, Folder, Message, Result, User};
 use ta_config::Config;
 use ta_db::Database;
-use ta_listener::Listener;
+use ta_listener::{Listener, Senders};
 use ta_telegram::{
     UpdateAndPeers,
     tl::{Deserializable, Serializable, enums as e, types as t},
@@ -43,6 +43,53 @@ impl Client for Traffic {
         self.trace
             .push(json!(["download", id, doc.id, bytes.len()]));
         Ok(bytes.clone())
+    }
+}
+
+/// The account's client for senders that an update names only by id.
+struct Members {
+    users: HashMap<i64, t::User>,
+    refused: Vec<i64>,
+    trace: Mutex<Vec<Value>>,
+}
+
+impl Members {
+    fn new(input: &Value) -> Self {
+        let list = |key: &str| input[key].as_array().cloned().unwrap_or_default();
+        Self {
+            users: list("senders")
+                .iter()
+                .map(|entry| {
+                    // Flags (first_name and an optional last_name), flags2, id and the names.
+                    let last = entry["last_name"].as_str();
+                    let flags = 2_i32 | (i32::from(last.is_some()) << 2);
+                    let id = entry["id"].as_i64().unwrap();
+                    let mut bytes = flags.to_bytes();
+                    bytes.extend(0_i32.to_bytes());
+                    bytes.extend(id.to_bytes());
+                    for name in entry["first_name"].as_str().into_iter().chain(last) {
+                        bytes.extend(name.to_owned().to_bytes());
+                    }
+                    (id, t::User::from_bytes(&bytes).unwrap())
+                })
+                .collect(),
+            refused: list("refused").iter().filter_map(Value::as_i64).collect(),
+            trace: Mutex::default(),
+        }
+    }
+}
+
+impl Senders for Members {
+    async fn sender(&self, _: i64, _: i32, user: i64) -> ta_telegram::Result<Option<t::User>> {
+        self.trace.lock().unwrap().push(json!(["sender", user]));
+        if self.refused.contains(&user) {
+            return Err(ta_telegram::Error::Rpc {
+                code: 400,
+                name: "USER_ID_INVALID".into(),
+                value: None,
+            });
+        }
+        Ok(self.users.get(&user).cloned())
     }
 }
 
@@ -109,6 +156,35 @@ impl Traffic {
                 pts_count: 1,
             }
             .into(),
+            "service" => {
+                let user = event["sender"].as_i64().unwrap();
+                let users: Vec<_> = event["users"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64)
+                    .collect();
+                let action: e::MessageAction = match event["action"].as_str().unwrap() {
+                    "add" => t::MessageActionChatAddUser { users }.into(),
+                    "link" => t::MessageActionChatJoinedByLink { inviter_id: user }.into(),
+                    "remove" => t::MessageActionChatDeleteUser { user_id: users[0] }.into(),
+                    other => panic!("unknown synthetic action {other}"),
+                };
+                // Decode the mandatory fields with the TL flags clear.
+                let mut bytes = 0_i32.to_bytes();
+                bytes.extend(id.to_bytes());
+                bytes.extend(peer.to_bytes());
+                bytes.extend(timestamp(&event["date"]).to_bytes());
+                bytes.extend(action.to_bytes());
+                let mut m = t::MessageService::from_bytes(&bytes).unwrap();
+                m.from_id = Some(t::PeerUser { user_id: user }.into());
+                t::UpdateNewMessage {
+                    message: m.into(),
+                    pts,
+                    pts_count: 1,
+                }
+                .into()
+            }
             kind @ ("new" | "edit") => {
                 // Decode the mandatory fields with both TL flag words clear.
                 let mut bytes = vec![0; 8];
@@ -118,7 +194,10 @@ impl Traffic {
                 bytes.extend(event["text"].as_str().unwrap().to_owned().to_bytes());
                 let mut m = t::Message::from_bytes(&bytes).unwrap();
                 // An anonymous group admin sends without from_id (#862).
-                m.from_id = (event["anonymous"] != true).then_some(peer);
+                m.from_id = match event["sender"].as_i64() {
+                    Some(user_id) => Some(t::PeerUser { user_id }.into()),
+                    None => (event["anonymous"] != true).then_some(peer),
+                };
                 m.out = event["out"] == true;
                 m.post_author = event["post_author"].as_str().map(str::to_owned);
                 m.edit_date = event.get("edit_date").map(timestamp);
@@ -246,7 +325,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env::args_os().nth(1).expect("expected archive root"));
     let input: Value = serde_json::from_reader(io::stdin().lock())?;
     let mut traffic = Traffic::default();
-    let batch = traffic.batch(&input);
+    let mut batch = traffic.batch(&input);
+    let members = Members::new(&input);
+    for event in input["updates"].as_array().unwrap() {
+        if event["carried"] == true {
+            let user = &members.users[&event["sender"].as_i64().unwrap()];
+            batch.1.push(user.clone().into());
+        }
+    }
     let mut cfg = Config::from_map([
         ("BACKUP_PATH", root.join("backup").to_str().unwrap()),
         ("LISTEN_DELETIONS", "true"),
@@ -286,6 +372,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     listener.apply(&mut traffic, &batch).await?;
+    let mut lookup = listener.sender_lookup().ok_or("lookup is out")?;
+    lookup.settle(&members).await;
+    drop(lookup);
+    traffic.trace.append(&mut members.trace.lock().unwrap());
     let stats = listener.stats();
     let report = json!({
         "traffic": traffic.trace,

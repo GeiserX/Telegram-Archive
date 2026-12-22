@@ -14,7 +14,7 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use sqlx::FromRow;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
@@ -22,8 +22,8 @@ use std::{
 use ta_db::{Claimant, Collision, Database, PushOwner};
 use ta_scope::{ChatScope, Principal};
 use tokio::{
-    sync::{mpsc, watch},
-    time::timeout,
+    sync::{mpsc, oneshot, watch},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
@@ -490,6 +490,22 @@ const SENDS: usize = 8;
 // Preview length in code points. A notice keeps one more to know if it was cut.
 const PREVIEW: usize = 100;
 
+/// How long the push for a message waits for its sender's name, from the
+/// arrival of the message (#1026). Nothing else waits: a held push takes no
+/// place in the queue.
+const NAME_WAIT: Duration = Duration::from_secs(5);
+
+/// The pushes that wait, by account, chat and message. The waiting task owns
+/// its entry and alone removes it. The sender is taken when the wait ends.
+type Key = (i32, i64, i64);
+type Waiting = Mutex<HashMap<Key, Option<oneshot::Sender<Option<String>>>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) struct Queue {
     tx: mpsc::Sender<Notice>,
     // Taken once by `start`. Until then notices wait here, so tests can
@@ -497,6 +513,8 @@ pub(crate) struct Queue {
     pub(super) rx: Mutex<Option<mpsc::Receiver<Notice>>>,
     // Set once at a clean stop: the task takes no more notices.
     pub(super) stop: watch::Sender<bool>,
+    // At most QUEUE per account, so that no account uses up another's.
+    waiting: Arc<Waiting>,
 }
 
 impl Default for Queue {
@@ -506,6 +524,71 @@ impl Default for Queue {
             tx,
             rx: Mutex::new(Some(rx)),
             stop: watch::Sender::new(false),
+            waiting: Arc::default(),
+        }
+    }
+}
+
+impl Queue {
+    /// Queue the push of a message. With `pending` it first waits for the end
+    /// of the name lookup, up to NAME_WAIT. A repeated event joins a push that
+    /// waits, and ends the wait when it has a name or no lookup. A push whose
+    /// wait is over then waits for room in the queue. A clean stop drops a
+    /// waiting push, like any notice still queued.
+    fn push(&self, mut notice: Notice, pending: bool) {
+        let key = (notice.chat.account_id, notice.chat.id, notice.message_id);
+        let (found, name) = oneshot::channel();
+        {
+            let mut waiting = lock(&self.waiting);
+            let room = waiting.keys().filter(|k| k.0 == key.0).count() < QUEUE;
+            match waiting.entry(key) {
+                Entry::Occupied(mut held) => {
+                    if (notice.sender.is_some() || !pending)
+                        && let Some(found) = held.get_mut().take()
+                    {
+                        let _ = found.send(notice.sender);
+                    }
+                    return;
+                }
+                Entry::Vacant(place) if pending && room => {
+                    place.insert(Some(found));
+                }
+                Entry::Vacant(_) => {
+                    // Full or closed: drop this notice, keep the socket path moving.
+                    let _ = self.tx.try_send(notice);
+                    return;
+                }
+            }
+        }
+        let deadline = Instant::now() + NAME_WAIT;
+        let waiting = self.waiting.clone();
+        let tx = self.tx.downgrade();
+        let mut stop = self.stop.subscribe();
+        tokio::spawn(async move {
+            let stopped = async {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            };
+            let send = async {
+                let name = timeout_at(deadline, name).await;
+                notice.sender = name.ok().and_then(Result::ok).flatten();
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(notice).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = stopped => {}
+                () = send => {}
+            }
+            lock(&waiting).remove(&key);
+        });
+    }
+
+    /// End the wait of a message's push, with the name if one was found.
+    fn release(&self, key: Key, name: Option<&str>) {
+        let mut waiting = lock(&self.waiting);
+        if let Some(found) = waiting.get_mut(&key).and_then(Option::take) {
+            let _ = found.send(name.map(str::to_owned));
         }
     }
 }
@@ -642,8 +725,12 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
         return;
     }
     if let Some(notice) = Notice::from_event(chat, event) {
-        // Full or closed: drop this notice, keep the socket path moving.
-        let _ = app.push.tx.try_send(notice);
+        app.push.push(notice, event["name_pending"] == true);
+    } else if let Some(id) = event["message_id"].as_i64() {
+        let name = event["sender_name"].as_str();
+        if name.is_some() || event["name_pending"] == false {
+            app.push.release((chat.account_id, chat.id, id), name);
+        }
     }
 }
 
@@ -719,14 +806,28 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
     };
     // Scope, display filter and owner liveness are checked here, and again
     // per device right before its POST (`Subscription::current`).
-    let Ok(subs) = recipients(app, &notice.chat).await else {
-        return;
+    let subs = match recipients(app, &notice.chat).await {
+        Ok(subs) => subs,
+        Err(err) => {
+            crate::log::error(format!(
+                "Failed to get push subscriptions: {}",
+                ta_db::describe_sqlx_error(&err)
+            ));
+            return;
+        }
     };
     if subs.is_empty() {
         return;
     }
-    let Ok(payload) = notice.render(app).await else {
-        return;
+    let payload = match notice.render(app).await {
+        Ok(payload) => payload,
+        Err(err) => {
+            crate::log::warn(format!(
+                "Realtime callback failed: {}",
+                ta_db::describe_sqlx_error(&err)
+            ));
+            return;
+        }
     };
     let body = payload.to_string();
     let sent = std::sync::atomic::AtomicUsize::new(0);

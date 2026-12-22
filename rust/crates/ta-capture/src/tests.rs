@@ -138,6 +138,8 @@ struct Fake {
     check_options: bool,
     /// One message for the target and an earlier, optionally interrupted chat.
     sweep_target: Option<PeerId>,
+    /// The people that page carries.
+    users: Vec<e::User>,
     flood: bool,
     refresh: Option<i64>,
     /// This many first saves fail with an expired reference.
@@ -218,7 +220,7 @@ impl Source for Fake {
                     .into_iter()
                     .collect(),
                 names: Names::new(),
-                profiles: Default::default(),
+                profiles: mapping::profiles(&self.users),
                 next: None,
             });
         }
@@ -436,6 +438,7 @@ fn forum_dialog() -> Dialog {
         last: None,
         phone: None,
         deleted: false,
+        partial: false,
         username: None,
         participants: Some(9),
         avatar: None,
@@ -1375,9 +1378,10 @@ fn selects_largest_photo_and_respects_chat_and_size_filters() {
     ] {
         let config = Config::from_map([(setting, value)]).unwrap();
         let scoped = config.for_account(1).unwrap();
-        let output = mapping::convert(m.clone().into(), &Default::default(), &scoped, OWNER, CHAT)
-            .unwrap()
-            .unwrap();
+        let (output, _) =
+            mapping::convert(m.clone().into(), &Default::default(), &scoped, OWNER, CHAT)
+                .unwrap()
+                .unwrap();
         assert_eq!(output.file.is_some(), admitted);
         if admitted {
             assert_eq!(output.message.document.unwrap().size, 1_048_577);
@@ -1426,7 +1430,7 @@ fn wrong_peer_is_rejected_and_topic_creation_uses_its_own_id() {
         .unwrap();
     assert_eq!(fields.raw["action_type"], "topic_create");
     assert_eq!(fields.raw["new_title"], "Thread");
-    let output = mapping::convert(m.into(), &Default::default(), &scoped, OWNER, CHAT)
+    let (output, _) = mapping::convert(m.into(), &Default::default(), &scoped, OWNER, CHAT)
         .unwrap()
         .unwrap();
     assert_eq!(output.extra.unwrap().top, Some(9));
@@ -2922,4 +2926,76 @@ fn two_archived_forms_report_an_unresolved_exclusion() {
         "two_archived_forms_report_an_unresolved_exclusion",
         "GLOBAL_EXCLUDE_CHAT_IDS",
     );
+}
+
+#[path = "../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// As the gap-fill, listener and import tests do, for a sweep of the person's
+/// private chat: the sender row and the chat row follow one table.
+async fn people_of_a_backup(db: Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_map([("BATCH_SIZE", "50")]).unwrap();
+    let archive = Archive::open(db.clone(), dir.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let mut wrong = Vec::new();
+    // A deleted dialog can also have no new message, so only the dialog tells.
+    let silent = people::CASES
+        .iter()
+        .filter(|c| c.deleted && c.stored.is_some());
+    let all = people::CASES.iter().map(|c| (c, true));
+    for (case, talks) in all.chain(silent.map(|c| (c, false))) {
+        people::seed(&db, 8, case.stored, case.gone).await;
+        if !talks {
+            let read = "INSERT INTO sync_status(account_id,chat_id,last_message_id,message_count)
+                 VALUES(1,8,1,1)";
+            people::run(&db, read.into()).await;
+        }
+        let mut bytes = vec![0; 8];
+        bytes.extend(8_i64.to_bytes());
+        let mut user = t::User::from_bytes(&bytes).unwrap();
+        [user.first_name, user.last_name, user.username, user.phone] =
+            case.sent.map(|f| f.map(str::to_owned));
+        (user.min, user.deleted) = (case.min, case.deleted);
+        let users = vec![e::User::User(user)];
+        let id = PeerId::user(8).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.insert(8, Dialog::entity(&id.into(), &users, &[]).unwrap());
+        TelegramClient::new(
+            Fake {
+                sweep_target: Some(id),
+                users,
+                ..Default::default()
+            },
+            Store {
+                db: db.clone(),
+                account: 1,
+            },
+            config.for_account(1).unwrap(),
+            OWNER,
+            catalog,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .run(&archive)
+        .await
+        .unwrap();
+        let messages = people::count(&db, "SELECT count(*) FROM messages").await;
+        assert_eq!(messages, i64::from(talks), "{}", case.name);
+        people::check(&db, 8, case, &["users", "chats"], &mut wrong).await;
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_backup_empties_no_field_that_a_partial_user_lacks() {
+    people_of_a_backup(people::sqlite().await).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_backup_empties_no_field_that_a_partial_user_lacks_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    people_of_a_backup(db).await;
 }

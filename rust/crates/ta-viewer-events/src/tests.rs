@@ -2292,6 +2292,410 @@ async fn channels_pg(pool: &sqlx::PgPool) -> i64 {
         .unwrap()
 }
 
+// A message whose sender the listener still looks for (#1026), and the event
+// that names it. The first push waits for that name, up to push::NAME_WAIT.
+fn unnamed(id: i64) -> Value {
+    let mut payload = live(json!({"id":id,"text":"hello"}));
+    payload["data"]["name_pending"] = true.into();
+    payload
+}
+
+fn naming(id: i64) -> Value {
+    json!({"type":"edit","account_id":1,"chat_id":7,"data":{"message_id":id,"new_text":"hello",
+        "edit_date":null,"edit_hide":0,"sender_name":"Test User"}})
+}
+
+struct Pushes {
+    app: Arc<App>,
+    chat: access::Chat,
+}
+
+impl Pushes {
+    // The clock stands still from here, and nothing below uses the database.
+    async fn new() -> Self {
+        let (app, _) = fixture().await;
+        let chat = app.resolve("one").await.unwrap().unwrap();
+        tokio::time::pause();
+        Self { app, chat }
+    }
+    fn event(&self, payload: &Value) {
+        let event = feed::incoming(&self.chat, payload).unwrap();
+        push::notify(&self.app, &self.chat, &event);
+    }
+    async fn after(&self, millis: u64) -> Vec<(i64, Option<String>)> {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(millis)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        queued(&self.app)
+            .into_iter()
+            .map(|n| (n.message_id, n.sender))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_push_waits_for_the_name_and_goes_out_once() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    assert_eq!(pushes.after(4_900).await, []);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    // The limit passes, and the name comes again: no second push.
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+#[tokio::test]
+async fn a_push_goes_out_without_the_name_at_its_limit() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    assert_eq!(pushes.after(4_900).await, []);
+    // The same for a lookup that failed: no name ever comes.
+    assert_eq!(pushes.after(200).await, [(5, None)]);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+#[tokio::test]
+async fn a_push_with_a_known_name_does_not_wait() {
+    let pushes = Pushes::new().await;
+    pushes.event(&live(
+        json!({"id":5,"text":"hello","sender_name":"Test User"}),
+    ));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+#[tokio::test]
+async fn waiting_pushes_hold_back_no_other() {
+    let pushes = Pushes::new().await;
+    for id in 1..=50 {
+        pushes.event(&unnamed(id));
+    }
+    pushes.event(&live(
+        json!({"id":51,"text":"hello","sender_name":"Other User"}),
+    ));
+    assert_eq!(pushes.after(0).await, [(51, Some("Other User".into()))]);
+    pushes.event(&naming(50));
+    assert_eq!(pushes.after(0).await, [(50, Some("Test User".into()))]);
+    assert_eq!(pushes.after(5_100).await.len(), 49);
+}
+
+#[tokio::test]
+async fn a_repeated_event_does_not_add_a_waiting_push() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&unnamed(5));
+    assert_eq!(pushes.after(5_100).await, [(5, None)]);
+}
+
+// Waiting is bounded like the queue. Past the bound a push goes out at once.
+#[tokio::test]
+async fn too_many_waiting_pushes_do_not_wait() {
+    let pushes = Pushes::new().await;
+    let extra = i64::try_from(push::QUEUE).unwrap() + 1;
+    for id in 1..=extra {
+        pushes.event(&unnamed(id));
+    }
+    assert_eq!(pushes.after(0).await, [(extra, None)]);
+}
+
+// One account that fills the bound takes no other account's wait.
+#[tokio::test]
+async fn waiting_pushes_are_counted_per_account() {
+    let mut pushes = Pushes::new().await;
+    for id in 1..=i64::try_from(push::QUEUE).unwrap() {
+        pushes.event(&unnamed(id));
+    }
+    pushes.chat.account_id = 2;
+    pushes.event(&unnamed(5));
+    assert_eq!(pushes.after(0).await, []);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+}
+
+// Waits of two accounts can end together, with more pushes than the queue
+// holds. The rest waits for room.
+#[tokio::test]
+async fn pushes_released_together_wait_for_room_in_the_queue() {
+    let mut pushes = Pushes::new().await;
+    for id in 1..=i64::try_from(push::QUEUE).unwrap() {
+        pushes.event(&unnamed(id));
+    }
+    pushes.chat.account_id = 2;
+    pushes.event(&unnamed(501));
+    assert_eq!(pushes.after(5_100).await.len(), push::QUEUE);
+    assert_eq!(pushes.after(0).await.len(), 1);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// A clean stop also drops a push that waits for room.
+#[tokio::test]
+async fn a_push_that_waits_for_room_ends_at_a_clean_stop() {
+    let mut pushes = Pushes::new().await;
+    for id in 1..=i64::try_from(push::QUEUE).unwrap() {
+        pushes.event(&unnamed(id));
+    }
+    pushes.chat.account_id = 2;
+    pushes.event(&unnamed(501));
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(5_100)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let tasks = || pushes.app.push.stop.receiver_count();
+    assert_eq!(tasks(), 1);
+    pushes.app.push.stop.send_replace(true);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(tasks(), 0);
+    assert_eq!(queued(&pushes.app).len(), push::QUEUE);
+    assert_eq!(pushes.after(0).await, []);
+}
+
+// The replay of a message whose lookup is over has no name to wait for.
+#[tokio::test]
+async fn a_replay_without_a_lookup_releases_the_waiting_push() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&live(json!({"id":5,"text":"hello"})));
+    assert_eq!(pushes.after(0).await, [(5, None)]);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// As any notice that is still queued at a clean stop.
+#[tokio::test]
+async fn a_push_that_waits_at_a_clean_stop_is_dropped() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    assert_eq!(pushes.after(0).await, []);
+    pushes.app.push.stop.send_replace(true);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// The page gets the name as an `edit` event under the same account and chat,
+// and never the listener's note that a name is pending.
+#[tokio::test]
+async fn the_name_reaches_only_the_sockets_of_its_own_chat() {
+    let (app, _) = fixture().await;
+    app.feeds.attach_bridge();
+    let chat = |name| {
+        let app = app.clone();
+        async move { app.resolve(name).await.unwrap().unwrap() }
+    };
+    let mut one = app
+        .feeds
+        .subscribe(&app.db, chat("one").await)
+        .await
+        .unwrap();
+    let mut two = app
+        .feeds
+        .subscribe(&app.db, chat("two").await)
+        .await
+        .unwrap();
+    // The end of a lookup without a name concerns only the push.
+    for payload in [unnamed(5), ended(6), naming(5)] {
+        bridge::deliver(&app, payload).await.unwrap();
+    }
+    let mut next = async || one.next().await.unwrap().unwrap()[0].clone();
+    assert_eq!(
+        next().await,
+        json!({"type":"new_message","chat_ref":"one","message":{"id":5,"text":"hello"}})
+    );
+    assert_eq!(
+        next().await,
+        json!({"type":"edit","chat_ref":"one","message_id":5,"new_text":"hello",
+            "edit_date":null,"edit_hide":0,"sender_name":"Test User"})
+    );
+    let other = tokio::time::timeout(Duration::from_millis(50), two.next()).await;
+    assert!(other.is_err());
+}
+
+fn known(id: i64) -> Value {
+    live(json!({"id":id,"text":"hello","sender_name":"Test User"}))
+}
+
+// The listener can deliver a message again. The replay can carry the name
+// that the first event lacked.
+#[tokio::test]
+async fn a_replay_with_the_name_releases_the_waiting_push() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&known(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// As in 9.x, an event that comes again after its push is a push again.
+#[tokio::test]
+async fn a_replay_after_the_push_is_a_new_event() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    pushes.event(&known(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// The lookup ended without a name. The push need not wait for its limit.
+#[tokio::test]
+async fn a_push_goes_out_at_the_end_of_a_failed_lookup() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&ended(5));
+    assert_eq!(pushes.after(0).await, [(5, None)]);
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+fn ended(id: i64) -> Value {
+    json!({"type":"edit","account_id":1,"chat_id":7,"data":{"message_id":id,"name_pending":false}})
+}
+
+#[tokio::test]
+async fn each_message_of_one_sender_gets_its_own_push() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&unnamed(6));
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    pushes.event(&naming(6));
+    assert_eq!(pushes.after(0).await, [(6, Some("Test User".into()))]);
+}
+
+// The name came, and the message comes again before the waiting task ran. The
+// entry is still that task's own.
+#[tokio::test]
+async fn a_key_that_comes_back_belongs_to_the_first_push() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    pushes.event(&naming(5));
+    pushes.event(&unnamed(5));
+    pushes.event(&naming(5));
+    assert_eq!(pushes.after(0).await, [(5, Some("Test User".into()))]);
+    assert_eq!(pushes.after(20_000).await, []);
+}
+
+// An event without a message id names no message to compare.
+#[tokio::test]
+async fn events_without_an_id_are_not_repeats_of_each_other() {
+    let pushes = Pushes::new().await;
+    for _ in 0..2 {
+        pushes.event(&live(json!({"text":"hello"})));
+    }
+    assert_eq!(pushes.after(0).await, [(0, None), (0, None)]);
+}
+
+// The five seconds belong to the message, not to the task that waits.
+#[tokio::test]
+async fn the_push_limit_counts_from_the_arrival_of_the_message() {
+    let pushes = Pushes::new().await;
+    pushes.event(&unnamed(5));
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(pushes.after(0).await, [(5, None)]);
+}
+
+// Fast pairs of events leave no more tasks than pushes may wait. Past the
+// limit a push goes out at once.
+#[tokio::test]
+async fn waiting_pushes_keep_a_fixed_number_of_tasks() {
+    let pushes = Pushes::new().await;
+    let limit = i64::try_from(push::QUEUE).unwrap();
+    for id in 1..=limit + 40 {
+        pushes.event(&unnamed(id));
+        pushes.event(&naming(id));
+    }
+    assert!(pushes.app.push.stop.receiver_count() <= push::QUEUE);
+    let at_once: Vec<_> = queued(&pushes.app)
+        .into_iter()
+        .map(|n| (n.message_id, n.sender))
+        .collect();
+    let expected: Vec<_> = (limit + 1..=limit + 40).map(|id| (id, None)).collect();
+    assert_eq!(at_once, expected);
+    let named = pushes.after(0).await;
+    assert_eq!(named.len(), push::QUEUE);
+    assert!(named.iter().all(|(_, name)| name.is_some()));
+}
+
+#[tokio::test]
+async fn push_logs_a_failed_subscription_lookup() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let notice = push::Notice::from_event(
+        &chat,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
+    )
+    .unwrap();
+    // The keys load before the table goes, so only the lookup fails.
+    assert!(app.keys().await.is_some());
+    sqlx::raw_sql("ALTER TABLE push_subscriptions RENAME TO push_subscriptions_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let lines = crate::log::capture(|| async {
+        push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
+            .await;
+    })
+    .await;
+
+    assert_eq!(lines.len(), 1, "expected one error line, got: {lines:?}");
+    assert!(
+        lines[0].starts_with("ERROR - Failed to get push subscriptions: "),
+        "{lines:?}"
+    );
+    assert!(!lines[0].contains("hello"), "{lines:?}");
+}
+
+#[tokio::test]
+async fn push_logs_a_failed_name_lookup() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    sqlx::query(
+        "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+    )
+    .bind("https://push.example/201")
+    .bind(sample["keys"]["p256dh"].as_str().unwrap())
+    .bind(sample["keys"]["auth"].as_str().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notice = push::Notice::from_event(
+        &chat,
+        &json!({"type": "new_message", "message": {"id": 1, "sender_id": 5, "text": "hello"}}),
+    )
+    .unwrap();
+    // The device is found; only the name of the sender cannot be read.
+    sqlx::raw_sql("ALTER TABLE users RENAME TO users_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let lines = crate::log::capture(|| async {
+        push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
+            .await;
+    })
+    .await;
+
+    assert_eq!(lines.len(), 1, "expected one warning, got: {lines:?}");
+    assert!(
+        lines[0].starts_with("WARNING - Realtime callback failed: "),
+        "{lines:?}"
+    );
+    assert!(!lines[0].contains("hello"), "{lines:?}");
+}
+
 #[tokio::test]
 async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
     let (app, pool) = fixture().await;
