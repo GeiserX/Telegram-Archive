@@ -240,5 +240,5 @@ async fn a_user_that_may_not_move_a_counter_gets_a_warning_and_a_start() {
     assert_eq!(counter(&mut pg, "message_versions").await, (6, true));
     start(&url("fixture")).await;
     assert_eq!(counter(&mut pg, "reactions").await, (8, true));
-    assert_eq!(*WARNINGS.lock().unwrap(), [above.clone()]);
+    assert_eq!(*WARNINGS.lock().unwrap(), std::slice::from_ref(above));
 }
