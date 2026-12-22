@@ -61,6 +61,8 @@ pub(crate) struct Unnamed {
     pub shown: bool,
     /// Only the webhook's event waits. Another entry names the row.
     pub held: bool,
+    /// The number of the request it waits for. 0: not asked yet.
+    pub request: usize,
     /// The row's place in the queue.
     pub _place: OwnedSemaphorePermit,
 }
@@ -111,7 +113,8 @@ impl Drop for Queue {
 struct Person {
     rows: Vec<Unnamed>,
     floods: u32,
-    asked: bool,
+    /// The newest request, while it is open.
+    request: usize,
     held: bool,
 }
 
@@ -176,24 +179,28 @@ impl SenderLookup {
     /// One request runs at a time. A message whose webhook event waits gets its
     /// own beside it, as in 9.x: no slow answer delays another message's event.
     pub async fn settle(&mut self, source: &impl Senders) {
-        let mut open = FuturesUnordered::new();
+        let (mut open, mut last) = (FuturesUnordered::new(), 0);
         loop {
             self.receive();
             let paused = self.paused.filter(|end| *end > Instant::now());
             for (&user, person) in &mut self.waiting {
-                if paused.is_some() || !(person.held || open.is_empty()) || person.asked {
+                if paused.is_some() || !(person.held || open.is_empty()) {
                     continue;
                 }
-                person.asked = true;
-                let (chat, message) = (person.rows[0].chat, person.rows[0].message);
+                let mut new = person.rows.iter_mut().filter(|r| r.request == 0);
+                let Some(row) = new.next() else { continue };
+                last += 1;
+                (row.request, person.request) = (last, last);
+                let (request, chat, message) = (last, row.chat, row.message);
+                new.for_each(|r| r.request = request);
                 open.push(async move {
                     match message.try_into() {
-                        Ok(message) => (user, source.sender(chat, message, user).await),
-                        Err(_) => (user, Ok(None)),
+                        Ok(message) => (user, request, source.sender(chat, message, user).await),
+                        Err(_) => (user, request, Ok(None)),
                     }
                 });
             }
-            let (user, reply) = tokio::select! {
+            let (user, request, reply) = tokio::select! {
                 Some(row) = self.rows.recv(), if !open.is_empty() => {
                     self.add(row);
                     continue;
@@ -205,27 +212,38 @@ impl SenderLookup {
                     None => return,
                 },
             };
+            // Rows that arrived during the request share its answer.
+            self.receive();
             // Another request for this person may have answered already.
             let Some(person) = self.waiting.get_mut(&user) else {
                 continue;
             };
+            if person.request == request {
+                person.request = 0;
+            }
+            let flood = matches!(reply, Err(Error::Flood { .. }));
             if let Err(Error::Flood { seconds, .. }) = reply {
                 // As 9.x: so many waits, each at most so long, then no name.
                 let pause = self.retry.after_flood(person.floods, seconds);
                 self.paused = self.paused.max(Instant::now().checked_add(pause));
                 person.floods += 1;
-                person.asked = false;
                 if person.floods <= self.retry.retries
                     && Duration::from_secs(seconds.into()) <= self.retry.max_wait
                 {
+                    let own = person.rows.iter_mut().filter(|r| r.request == request);
+                    own.for_each(|r| r.request = 0);
                     continue;
                 }
             }
-            // Rows that arrived during the request share its answer.
-            self.receive();
-            let person = self.waiting.shift_remove(&user).unwrap_or_default();
             let profile = reply.ok().flatten().filter(|u| u.id == user);
-            self.finish(person.rows, profile).await;
+            // Without a name, a row with a request of its own waits for that one.
+            let all = flood || profile.is_some();
+            let rows = person.rows.extract_if(.., |r| all || r.request == request);
+            let rows = rows.collect();
+            if person.rows.is_empty() {
+                self.waiting.shift_remove(&user);
+            }
+            self.finish(rows, profile).await;
         }
     }
 
@@ -235,10 +253,12 @@ impl SenderLookup {
         }
     }
 
-    fn add(&mut self, row: Unnamed) {
+    fn add(&mut self, mut row: Unnamed) {
         let person = self.waiting.entry(row.user).or_default();
         if row.held {
-            (person.held, person.asked) = (true, false);
+            person.held = true;
+        } else {
+            row.request = person.request;
         }
         person.rows.push(row);
     }

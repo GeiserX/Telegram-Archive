@@ -761,7 +761,8 @@ async fn a_lookup_that_ends_at_its_limit_releases_them_too(db: Database) {
         edits_and_deletions_during_the_lookup(&mut l).await;
         people.asked_for(1).await;
         assert_eq!(ids(&events(&server, 1).await), [("message_new", 7)]);
-        people.end.notify_one();
+        // Each message has its own request, and each ends at the limit.
+        people.end.notify_waiters();
         assert_waited(&events(&server, 8).await, "");
     })
     .await;
@@ -1061,4 +1062,67 @@ async fn a_cut_edit_goes_out_whole() {
     };
     assert_eq!(sent[1]["event"], "message_edited");
     assert_eq!(sent[1]["new_text"], "The north lot");
+}
+
+/// Two requests for one person: each ends when the test says so, one
+/// without a name and the other with one.
+struct Pair {
+    people: People,
+    ends: [tokio::sync::Notify; 2],
+    fails: usize,
+    reply: fn() -> ta_telegram::Result<Option<t::User>>,
+}
+
+impl Senders for Pair {
+    async fn sender(&self, _: i64, _: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
+        let turn = {
+            let mut asked = self.people.asked.lock().unwrap();
+            asked.push(id);
+            asked.len() - 1
+        };
+        self.ends[turn].notified().await;
+        if turn == self.fails {
+            return (self.reply)();
+        }
+        Ok(Some(user(id, "Test User")))
+    }
+}
+
+/// Each message asks for itself, as in 9.x. A request without a name lets only
+/// its own message go, so the other one still gets the name.
+#[tokio::test]
+async fn a_failed_request_costs_only_its_own_message_the_name() {
+    type Reply = fn() -> ta_telegram::Result<Option<t::User>>;
+    let failed: Reply = || Err(ta_telegram::Error::Disconnected);
+    for (fails, reply) in [(0, failed), (1, failed), (0, || Ok(None))] {
+        let server = hook(204).await;
+        let cfg = settings(&server, "message_new", &[]);
+        let db = sqlite().await;
+        let mut l = live(&db, &cfg).await;
+        let lookup = l.sender_lookup().unwrap();
+        let pair = Pair {
+            people: People::default(),
+            ends: Default::default(),
+            fails,
+            reply,
+        };
+        beside(lookup, &pair, async {
+            l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+            pair.people.asked_for(1).await;
+            l.apply(&mut Offline, &bare(2, USER)).await.unwrap();
+            pair.people.asked_for(2).await;
+            pair.ends[fails].notify_one();
+            let id = |turn: usize| turn as i64 + 1;
+            let sent = events(&server, 1).await;
+            assert_eq!(
+                (&sent[0]["message_id"], &sent[0]["sender_name"]),
+                (&json!(id(fails)), &json!(""))
+            );
+            pair.ends[1 - fails].notify_one();
+            let sent = events(&server, 2).await;
+            let named = (&sent[1]["message_id"], &sent[1]["sender_name"]);
+            assert_eq!(named, (&json!(id(1 - fails)), &json!("Test User")));
+        })
+        .await;
+    }
 }

@@ -756,6 +756,7 @@ impl<'a> Listener<'a> {
                 service: msg.service().cloned(),
                 shown: false,
                 held: false,
+                request: 0,
                 _place: self.names.place()?,
             })
         };
