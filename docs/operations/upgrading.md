@@ -45,7 +45,7 @@ A few results differ on unusual archives.
 - [Backup health check](troubleshooting.md#backup-container). The first start migrates before the scheduler runs. The container stays healthy while SQLite makes progress or PostgreSQL builds a change-feed index concurrently. The stock compose file needs no change, and a 9.x health check that runs `python3 /app/scripts/healthcheck_backup.py` still runs `archive-tg check-health`. If your compose file replaces the backup health check with another test, switch it to `archive-tg check-health`. Otherwise it cannot see the migration, and `docker compose up --wait` or a tool that restarts unhealthy containers stops a long migration, which then starts again from the beginning.
 - [Viewer health check](troubleshooting.md#viewer-container). The default URL now follows the viewer's `VIEWER_PORT`. Keep an explicit `HEALTHCHECK_URL` to check a fixed address, such as `http://127.0.0.1:8000/api/health`.
 - [Notifications](../viewer/live-updates.md#notification-modes). `ENABLE_NOTIFICATIONS=true` still makes the viewer report notifications as enabled even with `PUSH_NOTIFICATIONS=off`. Remove the old switch and set `PUSH_NOTIFICATIONS` to `off`, `basic` or `full` to keep your preferred mode.
-- [Secrets in diagnostics](troubleshooting.md#secrets-in-diagnostics). `config show` can expose credentials in webhook templates and shell commands. Remove them from any output you share.
+- [Secrets in diagnostics](troubleshooting.md#secrets-in-diagnostics). `config show` can expose credentials in webhook templates and shell commands. Remove them from any output you share. Also check URL settings for keys in the path or query before you share the output.
 
 ### Unraid { #unraid-100 }
 

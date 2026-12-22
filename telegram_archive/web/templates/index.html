@@ -16705,11 +16705,13 @@
                             }
                             if (res.status === 503) {
                                 const errData = await res.json().catch(() => null)
-                                if (errData?.detail === 'Viewer authentication is not configured') {
-                                    loginError.value = t('Viewer authentication is not configured')
-                                } else {
-                                    loginError.value = errData?.detail || t('Unexpected error, please try again')
+                                const known503 = {
+                                    'Viewer authentication is not configured': t('Viewer authentication is not configured'),
+                                    'Password sign-in is not configured': t('Password sign-in is not configured'),
+                                    'Database temporarily unavailable': t('Database temporarily unavailable'),
+                                    'Database temporarily unavailable, please try again later': t('Database temporarily unavailable, please try again later'),
                                 }
+                                loginError.value = known503[errData?.detail] || errData?.detail || t('Unexpected error, please try again')
                                 return
                             }
                             throw new Error('Login failed')

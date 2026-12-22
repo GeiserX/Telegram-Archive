@@ -829,5 +829,7 @@
   "Copy chat link": "Copy chat link",
   "Pick an expiry time in the future.": "Pick an expiry time in the future.",
   "Enter both the date and the time, or clear the field.": "Enter both the date and the time, or clear the field.",
-  "Viewer authentication is not configured": "Viewer authentication is not configured"
+  "Viewer authentication is not configured": "Viewer authentication is not configured",
+  "Password sign-in is not configured": "Password sign-in is not configured",
+  "Database temporarily unavailable, please try again later": "Database temporarily unavailable, please try again later"
 }

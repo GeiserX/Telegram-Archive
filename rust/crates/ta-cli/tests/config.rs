@@ -412,9 +412,11 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     let mut child = viewer_cmd.spawn().unwrap();
 
     let stderr = child.stderr.take().unwrap();
-    let stderr_buf = read_lines_until(stderr, "Viewer listening on", Duration::from_secs(10));
+    let (stderr_buf, reader_handle) =
+        read_lines_until(stderr, "Viewer listening on", Duration::from_secs(10));
     let _ = child.kill();
     let _ = child.wait();
+    let _ = reader_handle.join();
     assert_eq!(
         stderr_buf
             .matches("Viewer authentication is not configured")
@@ -456,15 +458,27 @@ fn read_lines_until<R: std::io::Read + Send + 'static>(
     stream: R,
     stop: &str,
     timeout: std::time::Duration,
-) -> String {
+) -> (String, std::thread::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let mut buf = String::new();
-    let mut reader = std::io::BufReader::new(stream);
     let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        let mut line = String::new();
-        match std::io::BufRead::read_line(&mut reader, &mut line) {
-            Ok(0) => break,
-            Ok(_) => {
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
                 buf.push_str(&line);
                 if line.contains(stop) {
                     break;
@@ -473,7 +487,7 @@ fn read_lines_until<R: std::io::Read + Send + 'static>(
             Err(_) => break,
         }
     }
-    buf
+    (buf, handle)
 }
 
 #[test]
@@ -493,13 +507,14 @@ fn startup_reader_respects_timeout_when_stderr_blocks() {
         let _ = tx.send(());
     });
     let start = std::time::Instant::now();
-    let _ = read_lines_until(
+    let (_, reader_handle) = read_lines_until(
         BlockingReader(rx),
         "Viewer listening on",
         std::time::Duration::from_millis(50),
     );
     let elapsed = start.elapsed();
     let _ = guard.join();
+    let _ = reader_handle.join();
     assert!(
         elapsed < std::time::Duration::from_millis(200),
         "blocking read exceeded timeout: took {elapsed:?}"

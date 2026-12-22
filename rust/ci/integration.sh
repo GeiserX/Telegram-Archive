@@ -18,6 +18,7 @@ pg_ctl -D "$socket/pg" -l "$socket/log" -o "-h '' -k $socket" -w start
 createuser --superuser viewer_test
 createdb --owner=viewer_test access_test
 createdb messages_test
+createdb messages_errors_test
 createdb chats_test
 createdb search_test
 createdb stats_test

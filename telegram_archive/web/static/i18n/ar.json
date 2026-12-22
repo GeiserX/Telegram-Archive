@@ -829,5 +829,7 @@
   "Copy chat link": "نسخ رابط الدردشة",
   "Pick an expiry time in the future.": "اختر وقت انتهاء في المستقبل.",
   "Enter both the date and the time, or clear the field.": "أدخل التاريخ والوقت معًا، أو امسح الحقل.",
-  "Viewer authentication is not configured": "مصادقة العارض غير مُعدّة"
+  "Viewer authentication is not configured": "مصادقة العارض غير مُعدّة",
+  "Password sign-in is not configured": "تسجيل الدخول بكلمة المرور غير مُعدّ",
+  "Database temporarily unavailable, please try again later": "قاعدة البيانات غير متاحة مؤقتًا، يُرجى المحاولة لاحقًا"
 }

@@ -1426,7 +1426,7 @@ async fn postgres_nul_byte_and_permission_denied_return_500_not_503() {
     let opts = sqlx::postgres::PgConnectOptions::new()
         .socket(&socket)
         .username("fixture")
-        .database("messages_test");
+        .database("messages_errors_test");
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_with(opts)
         .await
@@ -1464,7 +1464,7 @@ async fn postgres_nul_byte_and_permission_denied_return_500_not_503() {
     let noperm_opts = sqlx::postgres::PgConnectOptions::new()
         .socket(&socket)
         .username("fixture_noperm")
-        .database("messages_test");
+        .database("messages_errors_test");
     let noperm_pool = sqlx::postgres::PgPoolOptions::new()
         .connect_with(noperm_opts)
         .await

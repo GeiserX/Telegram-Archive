@@ -100,6 +100,7 @@ impl Failure {
     const TOKEN: Self = Self(401, "Invalid or expired token", None);
     const DB: Self = Self(503, "Database temporarily unavailable", None);
     const SETUP: Self = Self(503, "Viewer authentication is not configured", None);
+    const NO_PASSWORD: Self = Self(503, "Password sign-in is not configured", None);
     const BAD: Self = Self(400, "Invalid request", None);
     const INTERNAL: Self = Self(500, "Internal server error", None);
     const NO_SHARE: Self = Self(403, "Share links need password authentication", None);

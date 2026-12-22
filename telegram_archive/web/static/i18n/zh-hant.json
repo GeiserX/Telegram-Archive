@@ -829,5 +829,7 @@
   "Copy chat link": "複製聊天連結",
   "Pick an expiry time in the future.": "請選擇未來的到期時間。",
   "Enter both the date and the time, or clear the field.": "請同時輸入日期和時間，或清空此欄位。",
-  "Viewer authentication is not configured": "未設定檢視器驗證"
+  "Viewer authentication is not configured": "未設定檢視器驗證",
+  "Password sign-in is not configured": "未設定密碼登入",
+  "Database temporarily unavailable, please try again later": "資料庫暫時無法使用，請稍後再試"
 }

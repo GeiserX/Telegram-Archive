@@ -33,6 +33,10 @@ fn parse_int(raw: &str) -> Option<ParsedInt> {
         }
     }
     let cleaned = whole.replace('_', "");
+    let digits = cleaned.strip_prefix(['+', '-']).unwrap_or(&cleaned);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     match cleaned.parse::<i64>() {
         Ok(v) => Some(ParsedInt::Value(v)),
         Err(err) => match err.kind() {

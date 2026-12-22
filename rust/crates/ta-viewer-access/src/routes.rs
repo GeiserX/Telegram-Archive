@@ -207,6 +207,9 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
                     .into_response(),
             );
         }
+        if auth.cfg.auth_configured() {
+            return Err(Failure::NO_PASSWORD);
+        }
         return Err(Failure::SETUP);
     }
     let meta = RequestInfo::read(&req, &auth.cfg);

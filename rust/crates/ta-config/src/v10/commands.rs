@@ -302,16 +302,21 @@ fn classify(setting: Option<&Setting>, name: &str, value: &str, source: &str) ->
     } else if is_phone(name) {
         Shown::Phone(mask_phone(value))
     } else if setting.url {
-        if value.contains('@') && !value.contains("://") {
-            Shown::Hidden
-        } else if let Some(stripped) = strip_url_userinfo(value) {
-            if stripped.contains('@') {
+        if value.contains('@') {
+            let http_scheme = value.trim().split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            });
+            if !http_scheme {
                 Shown::Hidden
+            } else if let Some(stripped) = strip_url_userinfo(value) {
+                if stripped.contains('@') {
+                    Shown::Hidden
+                } else {
+                    Shown::RedactedUrl(stripped)
+                }
             } else {
-                Shown::RedactedUrl(stripped)
+                Shown::Hidden
             }
-        } else if value.contains('@') {
-            Shown::Hidden
         } else {
             Shown::Plain(value.to_owned())
         }
@@ -492,6 +497,8 @@ fn single_line(value: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 fn show(reg: &Registry, report: &Report, all: bool, json: bool) -> Output {
@@ -714,9 +721,10 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
             let _ = writeln!(lines, "# {name}=");
         }
         Shown::RedactedUrl(stripped) => {
+            let safe = single_line(&stripped);
             let _ = writeln!(
                 lines,
-                "# credentials not printed ({stripped}); copy your current line:"
+                "# credentials not printed ({safe}); copy your current line:"
             );
             let _ = writeln!(lines, "# {name}=");
         }
