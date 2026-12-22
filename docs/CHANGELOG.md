@@ -6,7 +6,7 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
-## [9.16.2] - RELEASE-DATE
+## [9.16.2] - 2026-12-22
 
 A backup to PostgreSQL no longer stops at a single message it cannot store. No database migration is needed.
 
