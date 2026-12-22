@@ -3041,7 +3041,9 @@ async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
 async fn private_message_without_an_entity_uses_the_known_sender() {
     let cfg = config(&[]);
     let (mut listener, pool) = setup(&cfg).await;
-    sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(123456789,'Testa',0)")
+    sqlx::query("INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+                VALUES($1,123456789,'test','private','Testa',0)")
+        .bind(listener.account_id())
         .execute(&pool)
         .await
         .unwrap();

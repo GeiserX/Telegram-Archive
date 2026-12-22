@@ -627,9 +627,7 @@ impl Listener<'_> {
             self.update_text(&mut tx, msg, row, prior, edit, replaced)
                 .await?
         } else {
-            // A short update can omit the sender entity. Resolve it from
-            // the archive in this transaction, without changing a supplied
-            // name or consulting user rows for a channel or anonymous admin.
+            // Store the sender name the receiving account saw.
             let mut sender_name = row["sender_name"].as_str().map(str::to_owned);
             if sender_name.is_none()
                 && let Some(uid) = sender.filter(|id| *id > 0)
@@ -637,7 +635,9 @@ impl Listener<'_> {
                 let known: Option<(Option<String>, Option<String>, Option<String>)> = rows!(
                     &mut tx,
                     fetch_optional,
-                    "SELECT first_name,last_name,username FROM users WHERE id=$1",
+                    "SELECT first_name,last_name,username FROM chats
+                     WHERE account_id=$1 AND id=$2 AND type='private'",
+                    a,
                     uid
                 );
                 if let Some((first, last, username)) = known {
