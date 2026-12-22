@@ -2660,7 +2660,9 @@ async fn status_reports_a_missing_table_once() {
     ] {
         let (out, err) = invoke(f.native().args(options).args(["status", "--json"]), 1);
         assert!(out.is_empty());
-        let mut locations = err.lines().filter(|line| line.starts_with("Database: "));
+        let mut locations = err
+            .lines()
+            .filter(|line| line.contains(" - telegram_archive.db.base - INFO - Database: "));
         assert!(locations.next().unwrap().ends_with("telegram_backup.db"));
         assert!(locations.next().is_none());
         assert_eq!(err.matches("Status failed").count(), 1);

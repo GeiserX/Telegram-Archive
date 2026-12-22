@@ -781,7 +781,7 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 // No backup ran on this archive, so the viewer warns that it
                 // cannot verify the backup's database. Count the other lines.
-                if line.starts_with("warning: The backup database location") {
+                if line.contains(" - WARNING - warning: The backup database location") {
                     continue;
                 }
                 let _ = tx.send(line);
@@ -790,7 +790,7 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
         let mut lines = Vec::new();
         loop {
             let line = rx.recv_timeout(Duration::from_secs(120)).unwrap();
-            let bound = line.starts_with("Viewer listening");
+            let bound = line.contains(" - INFO - Viewer listening");
             lines.push(line);
             if bound {
                 return (viewer, lines);
@@ -842,11 +842,10 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
 
     let (child, lines) = start();
     assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(
-        lines[0],
-        "Cleared 1 stored push subscriptions at start. \
-         Browsers subscribe again when the app is opened."
-    );
+    let cleared = " - telegram_archive.web.main - INFO - \
+         Cleared 1 stored push subscriptions at start. \
+         Browsers subscribe again when the app is opened.";
+    assert!(lines[0].ends_with(cleared), "{lines:?}");
     assert_eq!(count(&file).await, 0);
     stop(child, "-TERM");
 }
@@ -901,7 +900,7 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 // No backup ran on this archive, so the viewer warns that it
                 // cannot verify the backup's database. Count the other lines.
-                if line.starts_with("warning: The backup database location") {
+                if line.contains(" - WARNING - warning: The backup database location") {
                     continue;
                 }
                 let _ = tx.send(line);
@@ -909,7 +908,7 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
         });
         let mut lines = Vec::new();
         while let Ok(line) = rx.recv_timeout(Duration::from_secs(120)) {
-            let bound = line.starts_with("Viewer listening");
+            let bound = line.contains(" - INFO - Viewer listening");
             lines.push(line);
             if bound {
                 return (Some(viewer), lines);
@@ -958,9 +957,10 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (viewer, lines) = start(busy.local_addr().unwrap().port());
     assert!(viewer.is_none());
-    assert_eq!(
-        lines.last().map(String::as_str),
-        Some("Cannot bind viewer address")
+    let last = lines.last().unwrap();
+    assert!(
+        last.ends_with(" - telegram_archive.web.main - ERROR - Cannot bind viewer address"),
+        "{lines:?}"
     );
     assert_eq!(count(&file).await, 11);
     drop(busy);
