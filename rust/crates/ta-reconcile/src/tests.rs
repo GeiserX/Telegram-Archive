@@ -11,6 +11,7 @@ use ta_telegram::{
     },
 };
 
+mod access;
 mod edits;
 #[cfg(unix)]
 mod postgres;
@@ -22,6 +23,8 @@ struct Synthetic {
     pins: RefCell<VecDeque<ReadResult<Messages>>>,
     updates: RefCell<VecDeque<ReadResult<e::Updates>>>,
     access: RefCell<VecDeque<ReadResult<bool>>>,
+    /// Telegram's own replies for the access check, instead of `access`.
+    pages: Option<(e::messages::PeerDialogs, Option<e::messages::ChatFull>)>,
     requests: RefCell<Vec<Vec<i32>>>,
     /// Close this pool at the next lookup: the database is gone.
     lost: RefCell<Option<SqlitePool>>,
@@ -39,11 +42,15 @@ impl Source for Synthetic {
             .unwrap()
             .to_ambient_ref())
     }
-    async fn confirm(&self, _: PeerRef, _: &[i32]) -> ReadResult<bool> {
-        self.access
-            .borrow_mut()
-            .pop_front()
-            .expect("unexpected deletion candidate")
+    async fn confirm(&self, peer: PeerRef, batch: &wire::Batch<'_>) -> ReadResult<Option<i32>> {
+        if let Some((dialogs, full)) = &self.pages {
+            let limit = full.as_ref().map_or(Some(0), |f| source::limit(peer, f));
+            return Ok(limit.filter(|_| source::readable(peer, &batch.deleted, dialogs)));
+        }
+        let access = self.access.borrow_mut().pop_front();
+        Ok(access
+            .expect("unexpected deletion candidate")?
+            .then_some(0))
     }
     async fn lookup(&self, _: PeerRef, ids: &[i32], _: bool) -> ReadResult<Messages> {
         self.requests.borrow_mut().push(ids.to_vec());
