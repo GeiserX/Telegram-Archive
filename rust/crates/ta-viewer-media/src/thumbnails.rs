@@ -5,6 +5,7 @@ use std::{
     io::Write,
     time::{Duration, Instant},
 };
+use ta_thumbnails::Failure;
 use tokio::{
     fs,
     sync::{Mutex, watch},
@@ -180,16 +181,22 @@ impl Cache {
             // Old 400px stills used only the stem. Only reuse an unambiguous one.
             let legacy = self.legacy_still(&media, &entry, &dest).await;
             if let Some(still) = legacy
-                && save(still, dest.clone(), false).await.is_some()
+                && save(still, dest.clone(), false).await.is_ok()
             {
-                Some(())
+                true
             } else {
-                save(source.clone(), dest.clone(), true).await
+                save(source.clone(), dest.clone(), true)
+                    .await
+                    .inspect_err(Failure::log_video)
+                    .is_ok()
             }
         } else {
-            save(source.clone(), dest.clone(), false).await
+            save(source.clone(), dest.clone(), false)
+                .await
+                .inspect_err(Failure::log_image)
+                .is_ok()
         };
-        if success.is_none() {
+        if !success {
             let mut failed = self.failed.lock().await;
             if failed.len() >= 1024 {
                 failed.clear()
@@ -232,22 +239,28 @@ impl Cache {
     }
 }
 
-async fn save(path: PathBuf, output: PathBuf, video: bool) -> Option<()> {
+async fn save(path: PathBuf, output: PathBuf, video: bool) -> Result<(), Failure> {
     let bytes = if video {
-        ta_thumbnails::video(&path).await?
+        ta_thumbnails::frame(&path).await?
     } else {
-        tokio::task::spawn_blocking(move || ta_thumbnails::image(&path))
-            .await
-            .ok()??
+        blocking(move || ta_thumbnails::image(&path)).await?
     };
-    tokio::task::spawn_blocking(move || {
-        let mut temp = tempfile::NamedTempFile::new_in(output.parent()?).ok()?;
-        temp.write_all(&bytes).ok()?;
-        temp.persist(output).ok()?;
-        Some(())
+    blocking(move || {
+        let folder = output.parent().unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+        temp.write_all(&bytes)?;
+        temp.persist(output).map_err(|e| e.error)?;
+        Ok(())
     })
     .await
-    .ok()?
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err(Failure::Other("the decoder stopped".into())))
 }
 
 fn unavailable() -> Error {
@@ -345,6 +358,62 @@ mod tests {
             .unwrap();
             assert_eq!(viewer, saved.path().join("320/7/clip.mp4.webp"));
         }
+    }
+
+    /// The lines of one request for chat 7's `name`, asked for twice: a file
+    /// that failed is not tried, and not logged, again for five minutes.
+    async fn lines(name: &str, content: &[u8], len: Option<u64>) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(media.join("7")).unwrap();
+        let source = media.join("7").join(name);
+        std::fs::write(&source, content).unwrap();
+        if let Some(len) = len {
+            let file = std::fs::File::options().write(true).open(&source).unwrap();
+            file.set_len(len).unwrap();
+        }
+        let cache = Arc::new(Cache::new(Some(&media), None));
+        let dest = cache
+            .destination(&media, &Path::new("7").join(name))
+            .await
+            .unwrap();
+        let log = ta_say::capture();
+        for _ in 0..2 {
+            let job = Job {
+                media: media.clone(),
+                source: source.clone(),
+                entry: source.clone(),
+                dest: dest.clone(),
+                is_video: false,
+            };
+            assert!(cache.get(job).await.is_none());
+        }
+        log.take()
+    }
+
+    #[tokio::test]
+    async fn an_image_without_a_thumbnail_logs_the_reason_once() {
+        let said = |text: &str| {
+            [format!(
+                "WARNING - telegram_archive.web.thumbnails - {text}"
+            )]
+        };
+        assert_eq!(
+            lines("Ana Lopez.png", b"not a picture", None).await,
+            said("Thumbnail generation failed: the image format is not supported")
+        );
+        assert_eq!(
+            lines("a.png", b"", Some(50 * 1024 * 1024 + 1)).await,
+            said("Source too large for thumbnail (52428801 bytes)")
+        );
+        let mut wide = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(5001, 5000)
+            .write_to(&mut wide, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            lines("b.png", wide.get_ref(), None).await,
+            said("Source too large for thumbnail (25005000 pixels)")
+        );
     }
 
     /// A media root with chat 7's `clip.mp4` linking into `_shared`, and an

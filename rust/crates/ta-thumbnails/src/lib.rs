@@ -1,6 +1,7 @@
 //! The viewer and HTML exports use the same still-frame and WebP settings.
 #![forbid(unsafe_code)]
 
+mod failure;
 mod resize;
 pub mod still;
 mod video;
@@ -9,7 +10,8 @@ use image::{ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use std::{fs, io::Cursor, path::Path};
 use turbojpeg::{Decompressor, PixelFormat, ScalingFactor};
 
-pub use video::video;
+pub use failure::Failure;
+pub use video::{frame, video};
 
 /// Decodes running at once in this process, shared by the viewer and by
 /// the backup and listener stills: 8 images, 2 videos.
@@ -21,38 +23,39 @@ const SIZE: u32 = 320;
 
 /// Decode and encode on a blocking worker. Check the original dimensions even
 /// when the decoder can produce a reduced-resolution preview.
-pub fn image(source: &Path) -> Option<Vec<u8>> {
-    if fs::metadata(source).ok()?.len() > 50 * 1024 * 1024 {
-        return None;
+pub fn image(source: &Path) -> Result<Vec<u8>, Failure> {
+    let bytes = fs::metadata(source)?.len();
+    if bytes > 50 * 1024 * 1024 {
+        return Err(Failure::Bytes(bytes));
     }
-    render(&fs::read(source).ok()?)
+    render(&fs::read(source)?)
 }
 
-fn render(bytes: &[u8]) -> Option<Vec<u8>> {
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+fn render(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let jpeg = reader.format() == Some(ImageFormat::Jpeg);
-    let decoder = reader.into_decoder().ok()?;
+    let decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
-        return None;
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels == 0 {
+        return Err(Failure::Other("the image has no pixels".into()));
+    }
+    if pixels > MAX_PIXELS {
+        return Err(Failure::Pixels(pixels));
     }
     // Keep image's decoder for other formats and JPEG color spaces like CMYK
     // that TurboJPEG cannot convert directly to RGB.
     let pixels = if jpeg && let Some(pixels) = decode_jpeg(bytes) {
         pixels
     } else {
-        image::DynamicImage::from_decoder(decoder)
-            .ok()?
-            .into_rgba8()
+        image::DynamicImage::from_decoder(decoder)?.into_rgba8()
     };
     let thumb = resize::thumbnail(pixels);
     webpx::Encoder::new_rgba(&thumb, thumb.width(), thumb.height())
         .quality(80.0)
         .method(4)
         .encode(webpx::Unstoppable)
-        .ok()
+        .map_err(|_| Failure::Other("the WebP encoder failed".into()))
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Option<RgbaImage> {
@@ -123,9 +126,12 @@ mod tests {
 
     #[test]
     fn rejects_invalid_images_and_large_files() {
-        assert!(render(b"invalid").is_none());
+        assert!(render(b"invalid").is_err());
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(50 * 1024 * 1024 + 1).unwrap();
-        assert!(image(file.path()).is_none());
+        assert!(matches!(
+            image(file.path()),
+            Err(Failure::Bytes(52_428_801))
+        ));
     }
 }
