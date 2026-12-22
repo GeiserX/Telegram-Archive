@@ -105,8 +105,10 @@ class TestMessageUpsertConflictRealEngine:
     async def test_reinserting_identical_message_is_a_no_op(self, real_adapter):
         """A re-scan of an unchanged message must not duplicate or mutate it."""
         await _seed_chat(real_adapter, 900003)
-        await real_adapter.insert_message(_message(900003, 10, text="hello"), account_id=1)
-        await real_adapter.insert_message(_message(900003, 10, text="hello"), account_id=1)
+        # The return value says whether the row is new: the listener's
+        # message_new webhook must not fire again for a replayed message.
+        assert await real_adapter.insert_message(_message(900003, 10, text="hello"), account_id=1) is True
+        assert await real_adapter.insert_message(_message(900003, 10, text="hello"), account_id=1) is False
 
         messages = await real_adapter.get_messages_paginated(900003, limit=10)
         assert len(messages) == 1

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional post-commit delivery. Offline callers never resolve HTTP endpoints.
 use crate::{Error, Hook, Listener, NotificationType, RealtimeConfig, Result};
+use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use ta_db::Database;
@@ -9,7 +10,7 @@ use ta_jobs::{
     transcription::{DrainSettings, ProviderOptions, TranscriptionClient, is_transcribable},
 };
 use ta_notify::{
-    event_webhook::{EventWebhookSender, WebhookConfig, WebhookEvent, WebhookStats},
+    event_webhook::{EventWebhookSender, MAX_IN_FLIGHT, WebhookConfig, WebhookEvent, WebhookStats},
     realtime::RealtimeNotifier,
 };
 use tokio::{sync::Mutex, task::JoinSet, time::timeout};
@@ -17,11 +18,16 @@ use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 // The same bound as an HTTP viewer push, which 9.x also gives 5 seconds.
 const VIEWER_PUSH: Duration = Duration::from_secs(5);
 
-/// Where viewer events go. The lookup of names shares it.
-#[derive(Clone, Default)]
+/// Where events go. The lookup of names shares it.
+#[derive(Default)]
 pub(super) struct Outlet {
     pub local: Option<tokio::sync::broadcast::Sender<Value>>,
     pub realtime: Option<Arc<RealtimeNotifier>>,
+    /// None without delivery, and while the listener closes it.
+    pub hooks: Option<EventWebhookSender>,
+    /// New messages, by chat and id, whose event waits for the sender's name.
+    /// At most as many as the sender takes at once, so a release drops none.
+    pub held: IndexMap<(i64, i64), Notice>,
 }
 
 impl Outlet {
@@ -35,17 +41,58 @@ impl Outlet {
             let _ = timeout(VIEWER_PUSH, notify).await;
         }
     }
+
+    /// Send the event that waits for this message's name, if one still does.
+    pub fn release(&mut self, key: (i64, i64), name: Option<String>) {
+        if let Some(mut notice) = self.held.shift_remove(&key) {
+            notice.message.sender_name = name;
+            self.fire(key, &notice);
+        }
+    }
+
+    fn fire(&mut self, (chat_id, message_id): (i64, i64), notice: &Notice) {
+        let Some(hooks) = &mut self.hooks else { return };
+        let edited = notice.event == Hook::MessageEdited;
+        let (text, new_text) = (notice.message.text.as_deref(), notice.new_text.as_deref());
+        hooks.fire(&WebhookEvent {
+            event: notice.event,
+            account_id: notice.account,
+            chat_id,
+            message_id,
+            chat_title: Some(&notice.title),
+            sender_id: notice.message.sender_id,
+            sender_name: notice.message.sender_name.as_deref(),
+            date: notice.message.date.as_deref(),
+            text: if edited { new_text } else { text },
+            old_text: text.filter(|_| edited),
+            new_text,
+            media_type: notice.message.media_type.as_deref(),
+            is_outgoing: notice.message.outgoing,
+        });
+    }
 }
 
+pub(super) struct Notice {
+    event: Hook,
+    account: i64,
+    title: String,
+    message: Before,
+    new_text: Option<String>,
+}
+
+#[derive(Default)]
 pub(super) struct Before {
     pub sender_id: Option<i64>,
     pub sender_name: Option<String>,
     pub text: Option<String>,
     pub media_type: Option<String>,
+    pub outgoing: bool,
+    pub date: Option<String>,
+    /// A lookup of the sender's name follows.
+    pub unnamed: bool,
 }
 
 pub(super) struct Delivery {
-    hooks: EventWebhookSender,
     audio: Option<Arc<Audio>>,
     tasks: JoinSet<()>,
     disabled: Vec<DisabledDelivery>,
@@ -162,6 +209,7 @@ impl Listener<'_> {
                 .events
                 .iter()
                 .filter_map(|event| match event.as_str() {
+                    "message_new" => Some(Hook::MessageNew),
                     "message_edited" => Some(Hook::MessageEdited),
                     "message_deleted" => Some(Hook::MessageDeleted),
                     _ => None,
@@ -201,8 +249,8 @@ impl Listener<'_> {
             })
         });
         self.outlet().realtime = Some(realtime);
+        self.outlet().hooks = Some(hooks);
         self.delivery = Some(Delivery {
-            hooks,
             audio,
             tasks: JoinSet::new(),
             disabled,
@@ -225,68 +273,62 @@ impl Listener<'_> {
     }
 
     pub(super) fn wants(&self, event: Hook, chat: i64) -> bool {
-        self.delivery
-            .as_ref()
-            .is_some_and(|d| d.hooks.wants(event, chat))
+        let outlet = self.outlet();
+        outlet.hooks.as_ref().is_some_and(|h| h.wants(event, chat))
     }
 
+    /// Queue an event. An unnamed sender's new message waits for the lookup.
+    /// Any other event of the same message sends the waiting one first.
     pub(super) async fn webhook(
         &mut self,
         event: Hook,
-        chat_id: i64,
-        message_id: i64,
-        prior: Before,
-        date: Option<&str>,
+        key: (i64, i64),
+        message: Before,
         new_text: Option<&str>,
     ) {
-        let Ok(title) = self.chat_title(chat_id).await else {
+        let Ok(title) = self.chat_title(key.0).await else {
             return;
         };
-        let account_id = self.account_id().into();
-        if let Some(d) = &mut self.delivery {
-            d.hooks.fire(&WebhookEvent {
-                event,
-                account_id,
-                chat_id,
-                message_id,
-                chat_title: Some(&title),
-                sender_id: prior.sender_id,
-                sender_name: prior.sender_name.as_deref(),
-                date,
-                text: if event == Hook::MessageEdited {
-                    new_text
-                } else {
-                    prior.text.as_deref()
-                },
-                old_text: if event == Hook::MessageEdited {
-                    prior.text.as_deref()
-                } else {
-                    None
-                },
-                new_text,
-                media_type: prior.media_type.as_deref(),
-            });
+        let notice = Notice {
+            event,
+            account: self.account_id().into(),
+            title,
+            message,
+            new_text: new_text.map(str::to_owned),
+        };
+        let mut outlet = self.outlet();
+        outlet.release(key, notice.message.sender_name.clone());
+        if notice.message.unnamed && outlet.held.len() < MAX_IN_FLIGHT {
+            outlet.held.insert(key, notice);
+        } else {
+            outlet.fire(key, &notice);
         }
     }
 
     pub fn webhook_stats(&mut self) -> WebhookStats {
-        self.delivery
-            .as_mut()
-            .map(|d| d.hooks.stats())
-            .unwrap_or_default()
+        let mut outlet = self.outlet();
+        outlet.hooks.as_mut().map(|h| h.stats()).unwrap_or_default()
     }
 
     /// Called by drive on all exits. Standalone apply/recover callers can
     /// finish fast deliveries too, without waiting on stalled services.
     pub async fn close_delivery(&mut self) {
-        if let Some(d) = &mut self.delivery {
+        let hooks = {
+            let mut outlet = self.outlet();
+            while let Some((&key, _)) = outlet.held.first() {
+                outlet.release(key, None);
+            }
+            outlet.hooks.take()
+        };
+        if let (Some(d), Some(mut hooks)) = (&mut self.delivery, hooks) {
             let _ = timeout(Duration::from_secs(2), async {
-                d.hooks.drain().await;
+                hooks.drain().await;
                 while d.tasks.join_next().await.is_some() {}
             })
             .await;
-            d.hooks.close().await;
+            hooks.close().await;
             d.tasks.shutdown().await;
+            self.outlet().hooks = Some(hooks);
         }
     }
 }
@@ -320,7 +362,6 @@ mod tests {
             .connect_lazy_with(options);
         listener.outlet().realtime = Some(Arc::new(RealtimeNotifier::postgres(pool)));
         listener.delivery = Some(Delivery {
-            hooks: EventWebhookSender::new(WebhookConfig::default()).unwrap(),
             audio: None,
             tasks: JoinSet::new(),
             disabled: vec![],

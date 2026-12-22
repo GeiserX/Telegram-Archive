@@ -15,7 +15,7 @@ use ta_telegram::{Error, tl::Deserializable, tl::Serializable};
 const GROUP: i64 = -9;
 const USER: i64 = 123_456_789;
 
-fn user(id: i64, first: &str) -> t::User {
+pub(super) fn user(id: i64, first: &str) -> t::User {
     // Flags (first_name only), flags2, id and the name.
     let mut bytes = 2i32.to_bytes();
     bytes.extend(0i32.to_bytes());
@@ -24,13 +24,13 @@ fn user(id: i64, first: &str) -> t::User {
     t::User::from_bytes(&bytes).unwrap()
 }
 
-fn from(id: i32, sender: i64) -> t::Message {
+pub(super) fn from(id: i32, sender: i64) -> t::Message {
     let mut m = msg(GROUP, id, "synthetic probe word");
     m.from_id = Some(t::PeerUser { user_id: sender }.into());
     m
 }
 
-fn joined(id: i32, sender: i64) -> e::Update {
+pub(super) fn joined(id: i32, sender: i64) -> e::Update {
     let action = t::MessageActionChatJoinedByLink { inviter_id: sender };
     action_by(id, sender, action.into())
 }

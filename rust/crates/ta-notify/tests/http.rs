@@ -34,6 +34,7 @@ fn event() -> WebhookEvent<'static> {
         old_text: Some("\\old"),
         new_text: Some("a&b = 🎉\n{event}"),
         media_type: None,
+        is_outgoing: true,
     }
 }
 
@@ -108,9 +109,37 @@ async fn default_payload_preserves_types_and_utf8() {
             "event": "message_edited", "account_id": 1, "chat_id": -2,
             "chat_title": "title\n\"A\"", "message_id": 3, "sender_id": "4", "sender_name": "",
             "date": "2024-01-01T00:00:00", "text":"a&b = 🎉\n{event}", "old_text": "\\old",
-            "new_text":"a&b = 🎉\n{event}", "media_type": ""
+            "new_text":"a&b = 🎉\n{event}", "media_type": "", "is_outgoing": 1
         })
     );
+}
+
+#[tokio::test]
+async fn new_messages_fire_only_when_selected() {
+    let server = bind().await;
+    let new_message = WebhookEvent {
+        event: Event::MessageNew,
+        old_text: None,
+        new_text: None,
+        is_outgoing: false,
+        ..event()
+    };
+    let default = EventWebhookSender::new(config(&server)).unwrap();
+    assert!(!default.wants(Event::MessageNew, -2));
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        events: [Event::MessageNew].into(),
+        ..config(&server)
+    })
+    .unwrap();
+    assert!(!sender.wants(Event::MessageEdited, -2));
+    sender.fire(&new_message);
+    let request = exchange(&server, 200).await;
+    sender.drain().await;
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["event"], "message_new");
+    assert_eq!(body["is_outgoing"], 0);
+    assert_eq!(body["new_text"], "");
+    assert_eq!(sender.stats().webhook_sent, 1);
 }
 
 #[tokio::test]

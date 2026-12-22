@@ -39,7 +39,6 @@ This page lists what Archive-TG does not do yet, written as what you will get on
 
 ## Integrations and export
 
-- **Webhooks for new messages.** The [event webhook](../configuration/event-webhook.md) can fire on new messages, not only on edits and deletions. Today new messages reach only Web Push and open viewer pages.
 - **API tokens for scripts.** Scripts call the viewer's HTTP API with an API token, and the `/docs` page renders. Today a script logs in the way the browser does and sends the session cookie, as the [HTTP API](../reference/api.md) page shows, and the `/docs` and `/redoc` pages render blank.
 - **PDF export.** Export a chat as a PDF. Today [export](../viewer/using-the-viewer.md#export-a-chat) writes JSON, or HTML pages that open offline with their media.
 - **Import from other tools.** Import backups made by other Telegram backup tools. Today `archive-tg import` reads Telegram Desktop exports, and two archives can be [merged](../operations/maintenance.md#merge-two-archives).

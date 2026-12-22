@@ -5,7 +5,7 @@
 use super::*;
 use std::process::Command;
 
-struct Cluster(tempfile::TempDir);
+pub(super) struct Cluster(tempfile::TempDir);
 
 impl Drop for Cluster {
     fn drop(&mut self) {
@@ -17,7 +17,7 @@ impl Drop for Cluster {
     }
 }
 
-async fn cluster() -> (Cluster, Database) {
+pub(super) async fn cluster() -> (Cluster, Database) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let init = Command::new("initdb")

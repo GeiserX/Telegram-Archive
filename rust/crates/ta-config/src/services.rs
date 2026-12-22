@@ -34,6 +34,9 @@ fn http_url(raw: &str) -> std::result::Result<bool, ()> {
     )
 }
 
+/// `message_new` is opt-in, so it is valid but never part of the default set.
+const WEBHOOK_EVENTS: [&str; 3] = ["message_deleted", "message_edited", "message_new"];
+
 #[derive(Clone)]
 pub struct EventWebhook {
     pub enabled: bool,
@@ -97,9 +100,13 @@ impl EventWebhook {
         let events = env.trimmed("EVENT_WEBHOOK_EVENTS");
         if !events.is_empty() {
             let requested: BTreeSet<_> = csv(events).map(str::to_lowercase).collect();
-            if requested.is_empty() || !requested.is_subset(&self.events) {
+            if requested.is_empty()
+                || !requested
+                    .iter()
+                    .all(|event| WEBHOOK_EVENTS.contains(&event.as_str()))
+            {
                 return Err(
-                    "EVENT_WEBHOOK_EVENTS requires message_edited or message_deleted, webhook disabled",
+                    "EVENT_WEBHOOK_EVENTS requires message_new, message_edited or message_deleted, webhook disabled",
                 );
             }
             self.events = requested;

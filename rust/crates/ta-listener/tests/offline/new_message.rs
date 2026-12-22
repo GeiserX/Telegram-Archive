@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The `message_new` webhook (#1040). The expected bodies are those that the
+//! 9.x listener sent for the same updates, with Telethon's own dispatch.
+use super::names::{from, joined, user};
+use super::*;
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use ta_listener::{RealtimeConfig, SenderLookup, Senders};
+use ta_telegram::tl::{Deserializable, Serializable};
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+const GROUP: i64 = -9;
+const USER: i64 = 123_456_789;
+const ALL: &str = "message_new,message_edited,message_deleted";
+
+async fn sqlite() -> Database {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    db
+}
+
+/// Each scenario runs on both databases.
+macro_rules! scenarios {
+    ($($name:ident)*) => {
+        mod on_sqlite {
+            $(#[tokio::test] async fn $name() { super::$name(super::sqlite().await).await })*
+        }
+        #[cfg(unix)]
+        mod on_postgres {
+            use super::super::postgres::cluster;
+            $(#[tokio::test] #[ignore = "needs initdb, pg_ctl and pg_trgm"] async fn $name() {
+                let (_cluster, db) = cluster().await;
+                super::$name(db.clone()).await;
+                db.close().await;
+            })*
+        }
+    };
+}
+scenarios! {
+    a_new_message_sends_its_event_once_as_9x_does
+    every_kind_of_message_sends_the_body_9x_sends
+    the_default_events_leave_new_messages_out
+    only_the_chosen_chats_send_events
+    a_failed_insert_sends_nothing
+    a_message_the_archive_holds_sends_nothing
+    each_album_item_sends_its_own_event
+    an_old_message_stored_from_an_edit_sends_nothing
+    an_edit_before_its_own_new_message_sends_one_event
+    a_service_message_sends_nothing
+    a_refused_event_changes_nothing_for_the_message
+    edits_and_deletions_say_whose_message_it_was
+    a_replay_after_a_failed_media_write_sends_no_second_event
+    a_late_name_is_in_the_one_event
+    a_lookup_without_a_name_still_sends_the_event
+    an_edit_or_a_deletion_sends_the_waiting_event_first
+    a_lookup_that_hangs_delays_only_its_own_event
+    a_long_download_delays_no_event
+    waiting_events_have_a_bound_and_none_is_lost
+}
+
+async fn hook(status: u16) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(path("/events"))
+        .respond_with(ResponseTemplate::new(status))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn settings(server: &MockServer, events: &str, more: &[(&str, &str)]) -> Config {
+    let url = format!("{}/events", server.uri());
+    let mut pairs = vec![
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_URL", &url),
+        ("LISTEN_DELETIONS", "true"),
+        ("LISTEN_CHAT_ACTIONS", "true"),
+    ];
+    if !events.is_empty() {
+        pairs.push(("EVENT_WEBHOOK_EVENTS", events));
+    }
+    pairs.extend(more);
+    config(&pairs)
+}
+
+async fn live<'a>(db: &Database, cfg: &'a Config) -> Listener<'a> {
+    // No viewer listens there. A refused push is no error.
+    let viewer = RealtimeConfig {
+        viewer_host: "127.0.0.1".into(),
+        viewer_port: 9,
+        ..Default::default()
+    };
+    Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap()
+        .with_delivery(viewer)
+        .unwrap()
+}
+
+/// The events so far. It waits until there are `count`, then a little longer
+/// for one too many.
+async fn events(server: &MockServer, count: usize) -> Vec<Value> {
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        let requests = server.received_requests().await.unwrap();
+        if requests.len() >= count || Instant::now() > limit {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = server.received_requests().await.unwrap();
+    let events: Vec<Value> = requests.iter().map(|r| r.body_json().unwrap()).collect();
+    assert_eq!(events.len(), count, "{events:#?}");
+    events
+}
+
+fn ids(events: &[Value]) -> Vec<(&str, i64)> {
+    let id = |e: &'_ Value| e["message_id"].as_i64().unwrap();
+    let mut ids: Vec<_> = events
+        .iter()
+        .map(|e| (e["event"].as_str().unwrap(), id(e)))
+        .collect();
+    ids.sort_by_key(|e| e.1);
+    ids
+}
+
+/// The body 9.x sends for message `id` in the group, with these changes.
+fn body(id: i64, name: &str, changes: Value) -> Value {
+    let mut body = json!({"event":"message_new","account_id":1,"chat_id":GROUP,
+        "chat_title":"Test Group","message_id":id,"sender_id":USER.to_string(),
+        "sender_name":name,"date":"1970-01-01T00:00:40+00:00","text":"hello","old_text":"",
+        "new_text":"","media_type":"","is_outgoing":0});
+    for (key, value) in changes.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+fn hello(id: i32, sender: i64) -> t::Message {
+    let mut m = from(id, sender);
+    m.message = "hello".into();
+    m
+}
+
+fn chat_bytes(head: &[i32], id: i64, title: &str, tail: &[i32]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = head.iter().flat_map(|v| v.to_bytes()).collect();
+    bytes.extend(id.to_bytes());
+    bytes.extend(title.to_owned().to_bytes());
+    bytes.extend(e::ChatPhoto::Empty.to_bytes());
+    bytes.extend(tail.iter().flat_map(|v| v.to_bytes()));
+    bytes
+}
+
+/// An envelope with the group, a channel and these people.
+fn envelope(updates: Vec<e::Update>, people: Vec<t::User>) -> UpdateAndPeers {
+    let group = chat_bytes(&[0], 9, "Test Group", &[3, 1, 1]);
+    // Bit 5 makes it a broadcast channel.
+    let channel = chat_bytes(&[1 << 5, 0], 8, "Test Channel", &[1]);
+    let (updates, _, _) = batch(updates);
+    (
+        updates,
+        people.into_iter().map(Into::into).collect(),
+        vec![
+            t::Chat::from_bytes(&group).unwrap().into(),
+            t::Channel::from_bytes(&channel).unwrap().into(),
+        ],
+    )
+}
+
+fn bare(id: i32, sender: i64) -> UpdateAndPeers {
+    envelope(vec![new(hello(id, sender))], vec![])
+}
+
+/// Names each person after the id, except those whose request never ends.
+#[derive(Default)]
+struct People {
+    hang: HashSet<i64>,
+    unknown: HashSet<i64>,
+    asked: Mutex<Vec<i64>>,
+}
+
+impl People {
+    /// Waits until so many requests are out.
+    async fn asked_for(&self, count: usize) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while self.asked.lock().unwrap().len() < count {
+            assert!(Instant::now() < limit, "fewer than {count} requests");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl Senders for People {
+    async fn sender(&self, _: i64, _: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
+        self.asked.lock().unwrap().push(id);
+        if self.hang.contains(&id) {
+            pending::<()>().await;
+        }
+        let known = !self.unknown.contains(&id);
+        Ok(known.then(|| user(id, &format!("Test User{}", id - USER))))
+    }
+}
+
+/// Runs the lookup beside `work`, as `run` does.
+async fn beside<T>(lookup: SenderLookup, people: &People, work: impl Future<Output = T>) -> T {
+    tokio::select! {
+        () = lookup.run(people) => unreachable!(),
+        done = work => done,
+    }
+}
+
+async fn execute(db: &Database, sqlite: &'static str, postgres: &'static str) {
+    match db {
+        Database::Sqlite(p) => drop(sqlx::raw_sql(sqlite).execute(p).await.unwrap()),
+        Database::Postgres(p) => drop(sqlx::raw_sql(postgres).execute(p).await.unwrap()),
+    }
+}
+
+async fn stored(db: &Database) -> i64 {
+    const COUNT: &str = "SELECT count(*) FROM messages";
+    match db {
+        Database::Sqlite(p) => sqlx::query_scalar(COUNT).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_scalar(COUNT).fetch_one(p).await.unwrap(),
+    }
+}
+
+async fn a_new_message_sends_its_event_once_as_9x_does(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    let mut m = hello(1, USER);
+    m.message = "say \"hi\"\n🎉".into();
+    let update = envelope(vec![new(m)], vec![user(USER, "Test Carried")]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    // Telegram delivers it twice.
+    l.apply(&mut Offline, &update).await.unwrap();
+    let text = json!({"text":"say \"hi\"\n🎉"});
+    assert_eq!(events(&server, 1).await, [body(1, "Test Carried", text)]);
+    l.close_delivery().await;
+    assert_eq!(l.webhook_stats().webhook_sent, 1);
+}
+
+async fn every_kind_of_message_sends_the_body_9x_sends(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[("LISTEN_NEW_MESSAGES_MEDIA", "false")]);
+    let mut l = live(&db, &cfg).await;
+    let media = |id, media: e::MessageMedia| {
+        let mut m = hello(id, USER);
+        m.message.clear();
+        m.media = Some(media);
+        new(m)
+    };
+    let point = t::GeoPoint {
+        long: 2.0,
+        lat: 1.0,
+        access_hash: 0,
+        accuracy_radius: None,
+    };
+    let contact = t::MessageMediaContact {
+        phone_number: "+10000000000".into(),
+        first_name: "Test".into(),
+        last_name: String::new(),
+        vcard: String::new(),
+        user_id: 0,
+    };
+    let mut own = hello(30, 100);
+    own.out = true;
+    let mut anonymous = hello(31, USER);
+    anonymous.from_id = None;
+    let mut post = msg(-1_000_000_000_008, 34, "hello");
+    post.post = true;
+    let updates = vec![
+        media(20, t::MessageMediaGeo { geo: point.into() }.into()),
+        media(22, doc(12345).media.unwrap()),
+        media(24, contact.into()),
+        new(own),
+        new(anonymous),
+        new(msg(7, 32, "hello")),
+        t::UpdateNewChannelMessage {
+            message: post.into(),
+            pts: 2,
+            pts_count: 1,
+        }
+        .into(),
+    ];
+    let people = vec![
+        user(USER, "Test Carried"),
+        user(100, "Owner"),
+        user(7, "Peer Name"),
+    ];
+    l.apply(&mut Offline, &envelope(updates, people))
+        .await
+        .unwrap();
+    let kind = |id, kind| body(id, "Test Carried", json!({"text":"","media_type":kind}));
+    let channel = -1_000_000_000_008_i64;
+    let expected = [
+        kind(20, "geo"),
+        kind(22, "document"),
+        kind(24, "contact"),
+        body(30, "Owner", json!({"sender_id":"100","is_outgoing":1})),
+        body(31, "Test Group", json!({"sender_id":"-9"})),
+        body(
+            32,
+            "Peer Name",
+            json!({"chat_id":7,"chat_title":"Peer Name","sender_id":"7"}),
+        ),
+        body(
+            34,
+            "Test Channel",
+            json!({"chat_id":channel,"chat_title":"Test Channel","sender_id":channel.to_string()}),
+        ),
+    ];
+    let mut sent = events(&server, expected.len()).await;
+    sent.sort_by_key(|e| e["message_id"].as_i64());
+    assert_eq!(sent, expected);
+}
+
+async fn the_default_events_leave_new_messages_out(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "", &[]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+    // Nothing waits either: the lookup's end sends nothing.
+    let people = People::default();
+    l.sender_lookup().unwrap().settle(&people).await;
+    assert_eq!(stored(&db).await, 1);
+    events(&server, 0).await;
+}
+
+async fn only_the_chosen_chats_send_events(db: Database) {
+    let server = hook(204).await;
+    let only = [("EVENT_WEBHOOK_CHAT_IDS", "7")];
+    let cfg = settings(&server, "message_new", &only);
+    let mut l = live(&db, &cfg).await;
+    let updates = vec![new(hello(1, USER)), new(msg(7, 2, "hello"))];
+    let people = vec![user(USER, "Test User"), user(7, "Peer")];
+    l.apply(&mut Offline, &envelope(updates, people))
+        .await
+        .unwrap();
+    assert_eq!(stored(&db).await, 2);
+    assert_eq!(ids(&events(&server, 1).await), [("message_new", 2)]);
+}
+
+async fn a_failed_insert_sends_nothing(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    refuse(&db, "messages").await;
+    assert!(l.apply(&mut Offline, &bare(1, USER)).await.is_err());
+    l.close_delivery().await;
+    events(&server, 0).await;
+}
+
+/// Makes every insert into the table fail.
+async fn refuse(db: &Database, table: &str) {
+    let sqlite = format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'refused'); END"
+    );
+    let postgres = format!(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION refuse()"
+    );
+    match db {
+        Database::Sqlite(p) => {
+            let sql = sqlx::AssertSqlSafe(sqlite);
+            sqlx::raw_sql(sql).execute(p).await.unwrap();
+        }
+        Database::Postgres(p) => {
+            let sql = sqlx::AssertSqlSafe(postgres);
+            sqlx::raw_sql(sql).execute(p).await.unwrap();
+        }
+    }
+}
+
+async fn a_message_the_archive_holds_sends_nothing(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    // Another writer stores the message before the live listener meets it.
+    let mut first = Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    first.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    l.close_delivery().await;
+    assert_eq!(stored(&db).await, 1);
+    events(&server, 0).await;
+}
+
+async fn each_album_item_sends_its_own_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    let item = |id| {
+        let mut m = hello(id, USER);
+        m.grouped_id = Some(9);
+        new(m)
+    };
+    let album = envelope(vec![item(42), item(43)], vec![user(USER, "Test User")]);
+    l.apply(&mut Offline, &album).await.unwrap();
+    let sent = events(&server, 2).await;
+    assert_eq!(ids(&sent), [("message_new", 42), ("message_new", 43)]);
+}
+
+async fn an_old_message_stored_from_an_edit_sends_nothing(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    // A new message of its own beside it changes nothing.
+    let updates = vec![edit(hello(7, USER), 50), new(hello(8, USER))];
+    let update = envelope(updates, vec![user(USER, "Test User")]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    assert_eq!(l.stats().edits_stored_as_new, 1);
+    assert_eq!(ids(&events(&server, 1).await), [("message_new", 8)]);
+}
+
+/// After a gap, Telegram sends the edits apart from the new messages, and the
+/// transport puts the edits first in the same envelope.
+async fn an_edit_before_its_own_new_message_sends_one_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    let edited = || {
+        let mut m = hello(6, USER);
+        m.message = "edited".into();
+        m
+    };
+    let mut current = edited();
+    current.edit_date = Some(50);
+    let update = envelope(vec![edit(edited(), 50), new(current)], vec![]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    let expected = body(6, "Test User0", json!({"text":"edited"}));
+    assert_eq!(events(&server, 1).await, [expected]);
+}
+
+async fn a_service_message_sends_nothing(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[("INCLUDE_CHAT_IDS", "-9")]);
+    let mut l = live(&db, &cfg).await;
+    let update = envelope(vec![joined(3, USER)], vec![]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    l.close_delivery().await;
+    assert_eq!(stored(&db).await, 1);
+    events(&server, 0).await;
+}
+
+async fn a_refused_event_changes_nothing_for_the_message(db: Database) {
+    let server = hook(400).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+    l.close_delivery().await;
+    assert_eq!((stored(&db).await, l.stats().new_messages_saved), (1, 1));
+    assert_eq!(l.stats().errors, 0);
+    assert_eq!(l.webhook_stats().webhook_failed, 1);
+}
+
+async fn edits_and_deletions_say_whose_message_it_was(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "", &[]);
+    let mut l = live(&db, &cfg).await;
+    let mut own = hello(30, 100);
+    own.out = true;
+    let update = envelope(
+        vec![new(own), new(hello(31, 100))],
+        vec![user(100, "Owner")],
+    );
+    l.apply(&mut Offline, &update).await.unwrap();
+    // The flag of the stored row counts, not that of the update.
+    let changed = |id, out| {
+        let mut m = hello(id, 100);
+        (m.message, m.out) = ("changed".into(), out);
+        edit(m, 70)
+    };
+    let update = envelope(vec![changed(30, false), changed(31, true)], vec![]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    l.apply(&mut Offline, &batch(vec![delete(&[30, 31])]))
+        .await
+        .unwrap();
+    let mut flags: Vec<_> = events(&server, 4)
+        .await
+        .iter()
+        .map(|e| {
+            let event = e["event"].as_str().unwrap().to_owned();
+            (event, e["message_id"].as_i64(), e["is_outgoing"].as_i64())
+        })
+        .collect();
+    flags.sort();
+    let flag = |event: &str, id, own| (event.to_owned(), Some(id), Some(own));
+    assert_eq!(
+        flags,
+        [
+            flag("message_deleted", 30, 1),
+            flag("message_deleted", 31, 0),
+            flag("message_edited", 30, 1),
+            flag("message_edited", 31, 0),
+        ]
+    );
+}
+
+async fn a_replay_after_a_failed_media_write_sends_no_second_event(db: Database) {
+    let server = hook(204).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = [("BACKUP_PATH", dir.path().to_str().unwrap())];
+    let cfg = settings(&server, "message_new", &path);
+    let mut l = live(&db, &cfg).await;
+    let mut lookup = l.sender_lookup().unwrap();
+    // The first message names its sender. The event of the second one waits.
+    for (id, people) in [(2, vec![user(USER, "Test Carried")]), (3, vec![])] {
+        let mut file = hello(id, USER + i64::from(id) - 2);
+        file.media = doc(12345).media;
+        let update = envelope(vec![new(file)], people);
+        refuse(&db, "media").await;
+        assert!(l.apply(&mut Offline, &update).await.is_err());
+        // The event does not wait for the media.
+        assert_eq!(ids(&events(&server, 1).await), [("message_new", 2)]);
+        execute(
+            &db,
+            "DROP TRIGGER refuse",
+            "DROP TRIGGER refuse ON media; DROP FUNCTION refuse()",
+        )
+        .await;
+        l.apply(&mut Offline, &update).await.unwrap();
+        lookup.settle(&People::default()).await;
+    }
+    let sent = events(&server, 2).await;
+    assert_eq!(ids(&sent), [("message_new", 2), ("message_new", 3)]);
+    assert_eq!(sent[1]["sender_name"], "Test User1");
+}
+
+async fn a_late_name_is_in_the_one_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(2, USER)).await.unwrap();
+    // Stored, but its event waits.
+    assert_eq!(stored(&db).await, 1);
+    events(&server, 0).await;
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    let expected = body(2, "Test User0", json!({}));
+    assert_eq!(events(&server, 1).await, [expected]);
+    l.close_delivery().await;
+    events(&server, 1).await;
+}
+
+async fn a_lookup_without_a_name_still_sends_the_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(3, USER)).await.unwrap();
+    let people = People {
+        unknown: [USER].into(),
+        ..People::default()
+    };
+    l.sender_lookup().unwrap().settle(&people).await;
+    let expected = body(3, "", json!({}));
+    assert_eq!(events(&server, 1).await, [expected]);
+}
+
+async fn an_edit_or_a_deletion_sends_the_waiting_event_first(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    let updates = vec![new(hello(4, USER)), new(hello(5, USER))];
+    l.apply(&mut Offline, &envelope(updates, vec![]))
+        .await
+        .unwrap();
+    events(&server, 0).await;
+    let mut changed = hello(4, USER);
+    changed.message = "changed".into();
+    let update = envelope(vec![edit(changed, 50)], vec![]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    // The event carries the text the message came with.
+    let sent = events(&server, 2).await;
+    assert_eq!(sent[0], body(4, "", json!({})));
+    assert_eq!(sent[1]["event"], "message_edited");
+    assert_eq!(sent[1]["old_text"], "hello");
+    l.apply(&mut Offline, &batch(vec![delete(&[5])]))
+        .await
+        .unwrap();
+    let sent = events(&server, 4).await;
+    assert_eq!(sent[2], body(5, "", json!({})));
+    assert_eq!(sent[3]["event"], "message_deleted");
+    // The name arrives, and nothing is left to send.
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    l.close_delivery().await;
+    events(&server, 4).await;
+}
+
+async fn a_lookup_that_hangs_delays_only_its_own_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    let lookup = l.sender_lookup().unwrap();
+    let people = People {
+        hang: [USER + 3].into(),
+        ..People::default()
+    };
+    beside(lookup, &people, async {
+        l.apply(&mut Offline, &bare(9, USER + 3)).await.unwrap();
+        // The request for the first sender is out and gets no answer.
+        people.asked_for(1).await;
+        l.apply(&mut Offline, &bare(10, USER + 4)).await.unwrap();
+        let sender = json!({"sender_id":(USER + 4).to_string()});
+        let expected = body(10, "Test User4", sender);
+        assert_eq!(events(&server, 1).await, [expected]);
+        // As in 9.x, each message asks for itself.
+        l.apply(&mut Offline, &bare(11, USER + 3)).await.unwrap();
+        people.asked_for(3).await;
+    })
+    .await;
+    // The listener stops. The waiting events go out without the name.
+    l.close_delivery().await;
+    let sent = events(&server, 3).await;
+    let all = [9, 10, 11].map(|id| ("message_new", id));
+    assert_eq!(ids(&sent), all);
+    let nameless = sent.iter().filter(|e| e["sender_name"] == "").count();
+    assert_eq!(nameless, 2);
+}
+
+/// A download that lasts until the test ends it.
+struct Slow<'a>(&'a tokio::sync::Notify);
+impl Client for Slow<'_> {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        self.0.notified().await;
+        Ok(vec![1, 2, 3])
+    }
+}
+
+async fn a_long_download_delays_no_event(db: Database) {
+    let server = hook(204).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = [("BACKUP_PATH", dir.path().to_str().unwrap())];
+    let cfg = settings(&server, "message_new", &path);
+    let mut l = live(&db, &cfg).await;
+    let mut viewer = l.subscribe();
+    let lookup = l.sender_lookup().unwrap();
+    let mut file = hello(12, USER);
+    file.media = doc(12345).media;
+    let update = envelope(vec![new(file)], vec![]);
+    let end = tokio::sync::Notify::new();
+    let expected = body(12, "Test User0", json!({"media_type":"document"}));
+    beside(lookup, &People::default(), async {
+        let mut slow = Slow(&end);
+        let (applied, ()) = tokio::join!(l.apply(&mut slow, &update), async {
+            assert_eq!(events(&server, 1).await, [expected]);
+            end.notify_one();
+        });
+        applied.unwrap();
+        // The viewer still gets the message first and then the name.
+        let shown = viewer.recv().await.unwrap();
+        assert_eq!(shown["data"]["name_pending"], true);
+        let named = viewer.recv().await.unwrap();
+        assert_eq!(named["data"]["sender_name"], "Test User0");
+    })
+    .await;
+    events(&server, 1).await;
+}
+
+async fn waiting_events_have_a_bound_and_none_is_lost(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    let lookup = l.sender_lookup().unwrap();
+    let people = People {
+        hang: (0..200).map(|i| USER + i).collect(),
+        ..People::default()
+    };
+    beside(lookup, &people, async {
+        for i in 0..101 {
+            let update = bare(1 + i, USER + i64::from(i));
+            l.apply(&mut Offline, &update).await.unwrap();
+        }
+        // One hundred wait. The next one goes out at once, without the name.
+        let sent = events(&server, 1).await;
+        let sender = json!({"sender_id":(USER + 100).to_string()});
+        assert_eq!(sent, [body(101, "", sender)]);
+    })
+    .await;
+    l.close_delivery().await;
+    let sent = events(&server, 101).await;
+    let unique: HashSet<_> = ids(&sent).into_iter().collect();
+    assert_eq!(unique.len(), 101);
+    let stats = l.webhook_stats();
+    assert_eq!((stats.webhook_sent, stats.webhook_dropped), (101, 0));
+}

@@ -4,7 +4,7 @@ The Python 3.14 reference uses the locked development dependencies. Recount with
 `python -m pytest tests --collect-only -q` from the repository root. Each count includes
 parameterized cases. Collection can vary by platform. A collected case can still skip at runtime.
 
-The baseline contains 8,213 cases across 243 test modules. The shared fixtures live in
+The baseline contains 8,226 cases across 243 test modules. The shared fixtures live in
 [conftest.py](../../tests/conftest.py). The Rust suite must cover the same observable behavior.
 Keep running packaging, browser and image checks against the product they exercise.
 
@@ -33,7 +33,7 @@ Keep running packaging, browser and image checks against the product they exerci
 | [chat_ref_acl](../../tests/test_chat_ref_acl.py) | 66 |
 | [chat_scope_equivalence](../../tests/test_chat_scope_equivalence.py) | 31 |
 | [check_media_photo_size](../../tests/test_check_media_photo_size.py) | 27 |
-| [config](../../tests/test_config.py) | 220 |
+| [config](../../tests/test_config.py) | 221 |
 | [config_account_filters](../../tests/test_config_account_filters.py) | 31 |
 | [config_bool_vocab](../../tests/test_config_bool_vocab.py) | 7 |
 | [config_extended](../../tests/test_config_extended.py) | 3 |
@@ -61,7 +61,7 @@ Keep running packaging, browser and image checks against the product they exerci
 | [entity_formatting](../../tests/test_entity_formatting.py) | 32 |
 | [entity_rendering_frontend](../../tests/test_entity_rendering_frontend.py) | 13 |
 | [entrypoint_schema_detection](../../tests/test_entrypoint_schema_detection.py) | 12 |
-| [event_webhook](../../tests/test_event_webhook.py) | 29 |
+| [event_webhook](../../tests/test_event_webhook.py) | 30 |
 | [exception_logs_hide_paths](../../tests/test_exception_logs_hide_paths.py) | 3 |
 | [export_backup](../../tests/test_export_backup.py) | 16 |
 | [export_changed_since](../../tests/test_export_changed_since.py) | 31 |
@@ -100,7 +100,7 @@ Keep running packaging, browser and image checks against the product they exerci
 | [listener_chat_actions](../../tests/test_listener_chat_actions.py) | 28 |
 | [listener_extended](../../tests/test_listener_extended.py) | 160 |
 | [listener_reactions](../../tests/test_listener_reactions.py) | 25 |
-| [listener_webhook](../../tests/test_listener_webhook.py) | 11 |
+| [listener_webhook](../../tests/test_listener_webhook.py) | 22 |
 | [location_contact_capture](../../tests/test_location_contact_capture.py) | 74 |
 | [location_contact_frontend](../../tests/test_location_contact_frontend.py) | 36 |
 | [log_chat_titles](../../tests/test_log_chat_titles.py) | 22 |

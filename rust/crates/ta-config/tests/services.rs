@@ -55,7 +55,10 @@ fn webhook_defaults_and_malformed_options() {
     let hook = Config::from_map(&env).unwrap().event_webhook;
     assert!(hook.enabled);
     assert_eq!(hook.method, "POST");
-    assert_eq!(hook.events.len(), 2);
+    assert_eq!(
+        hook.events.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["message_deleted", "message_edited"]
+    );
     assert_eq!(
         hook.headers["Content-Type"],
         "application/json; charset=utf-8"
@@ -67,6 +70,7 @@ fn webhook_defaults_and_malformed_options() {
         ("EVENT_WEBHOOK_HEADERS", r#"{"x":2}"#),
         ("EVENT_WEBHOOK_HEADERS", "[]"),
         ("EVENT_WEBHOOK_EVENTS", ",,"),
+        ("EVENT_WEBHOOK_EVENTS", "message_new,message_pinned"),
     ] {
         let mut invalid = env.clone();
         invalid.insert(key, bad);
@@ -74,6 +78,25 @@ fn webhook_defaults_and_malformed_options() {
         assert!(!c.event_webhook.enabled);
         assert!(c.warnings[0].contains(key));
     }
+}
+
+#[test]
+fn webhook_new_messages_are_opt_in_and_need_their_listener_switch() {
+    let mut env = BTreeMap::from([
+        ("EVENT_WEBHOOK_ENABLED", "yes"),
+        ("EVENT_WEBHOOK_URL", "https://example.invalid/path"),
+        ("EVENT_WEBHOOK_EVENTS", " Message_New "),
+    ]);
+    let c = Config::from_map(&env).unwrap();
+    assert!(c.event_webhook.enabled && c.warnings.is_empty());
+    assert_eq!(
+        c.event_webhook.events.iter().collect::<Vec<_>>(),
+        ["message_new"]
+    );
+    assert!(!c.listener_summary().join(" ").contains("cannot fire"));
+    env.insert("LISTEN_NEW_MESSAGES", "false");
+    let summary = Config::from_map(&env).unwrap().listener_summary().join(" ");
+    assert!(summary.contains("message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false"));
 }
 
 #[test]
