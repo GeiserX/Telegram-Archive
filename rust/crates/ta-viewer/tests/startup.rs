@@ -345,3 +345,25 @@ async fn first_heartbeat_is_progress_before_the_busy_timeout() {
     let guide = include_str!("../../../../docs/operations/upgrading.md");
     assert!(guide.contains("Viewer startup pending") && guide.contains("15 seconds"));
 }
+
+/// 9.x gives the viewer's times milliseconds and ignores LOG_LEVEL there.
+#[tokio::test]
+async fn viewer_log_lines_do_not_print_parts_of_the_database_url() {
+    let mut viewer = viewer_command()
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("VIEWER_PORT", "0")
+        .env("LOG_LEVEL", "ERROR")
+        .env("DATABASE_TIMEOUT", "0.05")
+        .env("DATABASE_URL", "postgresql://a@127.0.0.1:1/a?sfxqkx=sfxqkx")
+        .kill_on_drop(true)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(viewer.stderr.take().unwrap()).lines();
+    let line = timeout(Duration::from_secs(10), lines.next_line());
+    let line = line.await.unwrap().unwrap().unwrap();
+    let text = " - telegram_archive.db.connect - WARNING - \
+        ignoring an archive database URL option: it has no effect here";
+    let time = line.strip_suffix(text).unwrap_or_else(|| panic!("{line}"));
+    assert_eq!(time.len(), "2026-01-01 00:00:00,000".len(), "{time}");
+}

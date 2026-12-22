@@ -3025,3 +3025,47 @@ async fn migrate_reports_an_index_name_owned_by_another_table() {
     .unwrap();
     assert_eq!(owner, "unrelated");
 }
+
+/// The lines of the archive's own log, in the form and at the levels of 9.x.
+#[test]
+fn log_lines_do_not_print_parts_of_the_database_url() {
+    use std::process::Stdio;
+    let f = Fixture::new();
+    // The first password holds a raw `?`.
+    let urls = [
+        "postgresql://archive:prefix?sfxqkx@127.0.0.1:1/a",
+        "postgresql://archive:prefix?sfxqkx&more@127.0.0.1:1/a?sfxqkx=1",
+        "postgresql://archive@127.0.0.1:1/a?sfxqkx=sfxqkx",
+    ];
+    let cases = [
+        (urls[0], "", None),
+        (urls[1], "", Some(1)),
+        (urls[2], "", Some(1)),
+        (urls[2], "warn", Some(1)),
+        (urls[2], "unknown", Some(1)),
+        (urls[2], "ERROR", Some(0)),
+        (urls[2], "FATAL", Some(0)),
+    ];
+    // A refused connection is tried again for a while, so all run at once.
+    let runs = cases.map(|(url, level, printed)| {
+        let mut cmd = f.command();
+        cmd.env("DATABASE_URL", url).env("LOG_LEVEL", level);
+        cmd.arg("stats")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        (url, level, printed, cmd.spawn().unwrap())
+    });
+    for (url, level, printed, run) in runs {
+        let output = run.wait_with_output().unwrap();
+        let (out, err) = (output.stdout, String::from_utf8(output.stderr).unwrap());
+        assert!(!err.contains("sfxqkx"), "{url}: {err}");
+        assert!(!String::from_utf8_lossy(&out).contains("telegram_archive."));
+        let line = " - telegram_archive.db.connect - WARNING - \
+            ignoring an archive database URL option: it has no effect here";
+        let times: Vec<_> = err.lines().filter_map(|l| l.strip_suffix(line)).collect();
+        assert!(printed.is_none_or(|n| times.len() == n), "{level}: {err}");
+        for time in times {
+            chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S").unwrap();
+        }
+    }
+}
