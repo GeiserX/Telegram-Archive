@@ -4,6 +4,7 @@
 import json
 import sys
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -217,3 +218,11 @@ def test_only_a_duplicate_delivery_changes_the_native_save_count():
     assert reference[-1] == report(1)
     assert harness.candidate_rows("reuse", "shared-link", reference) == reference
     assert harness.candidate_rows("edits", "duplicate", reference) == reference
+
+
+def test_upgrade_guide_explains_the_duplicate_counter_difference():
+    guide = Path(__file__).resolve().parents[3] / "docs/operations/upgrading.md"
+    lines = guide.read_text(encoding="utf-8").splitlines()
+    assert any(
+        "new-messages counter" in line and "redeliver" in line and "9.15.1" in line and "10.0" in line for line in lines
+    ), "upgrade guide omits the duplicate delivery counter change"
