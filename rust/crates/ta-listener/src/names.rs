@@ -252,7 +252,7 @@ impl SenderLookup {
         let name = name.and_then(|user| ta_messages::sender_display_name(&user));
         for row in rows.extract_if(.., |r| r.held) {
             let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
-            outlet.release((row.chat, row.message), name.clone());
+            outlet.release((row.chat, row.message), name.as_deref());
         }
         for batch in rows.chunks(BATCH) {
             let filled = match &named {

@@ -10,7 +10,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::{Captures, Regex};
 use reqwest::{
     Method, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -158,7 +158,8 @@ pub struct EventWebhookSender {
     chat_ids: HashSet<i64>,
     template: String,
     auto: Filter,
-    tasks: JoinSet<bool>,
+    /// Each task returns how many of its events arrived, and how many it had.
+    tasks: JoinSet<(u64, u64)>,
     stats: WebhookStats,
 }
 
@@ -178,6 +179,9 @@ impl EventWebhookSender {
                 .entry(CONTENT_TYPE)
                 .or_insert(HeaderValue::from_static("application/json; charset=utf-8"));
             auto = auto_filter_for(ct.to_str().map_err(|_| ConfigError::Header)?);
+            headers
+                .entry(USER_AGENT)
+                .or_insert(HeaderValue::from_static(ta_http::USER_AGENT));
             let method = if config.method == "PUT" {
                 Method::PUT
             } else {
@@ -211,29 +215,51 @@ impl EventWebhookSender {
     /// Enqueue without waiting for network I/O. A missing Tokio runtime counts
     /// as a delivery failure, leaving the archive operation unaffected.
     pub fn fire(&mut self, event: &WebhookEvent<'_>) {
-        if !self.wants(event.event, event.chat_id) {
+        self.fire_in_order(std::slice::from_ref(event));
+    }
+
+    /// Enqueue the events of one message as one delivery. Each event waits
+    /// until the one before it has arrived or failed for good.
+    pub fn fire_in_order(&mut self, events: &[WebhookEvent<'_>]) {
+        let wanted = |e: &&WebhookEvent<'_>| self.wants(e.event, e.chat_id);
+        let events: Vec<_> = events.iter().filter(wanted).collect();
+        if events.is_empty() {
             return;
         }
+        let count = events.len() as u64;
         self.reap();
         if self.tasks.len() >= MAX_IN_FLIGHT {
-            self.stats.webhook_dropped += 1;
+            self.stats.webhook_dropped += count;
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.stats.webhook_failed += 1;
+            self.stats.webhook_failed += count;
             return;
         };
         let Some(endpoint) = self.endpoint.clone() else {
             return;
         };
-        let context = serde_json::to_value(event).expect("only primitive event fields");
-        let body = render_template(&self.template, &context, self.auto);
-        self.tasks.spawn_on(deliver(endpoint, body), &runtime);
+        let render = |event| {
+            let context = serde_json::to_value(event).expect("only primitive event fields");
+            render_template(&self.template, &context, self.auto)
+        };
+        let bodies: Vec<_> = events.into_iter().map(render).collect();
+        let delivery = async move {
+            let mut sent = 0;
+            for body in &bodies {
+                sent += u64::from(deliver(&endpoint, body).await);
+            }
+            (sent, count)
+        };
+        self.tasks.spawn_on(delivery, &runtime);
     }
 
-    fn record(&mut self, result: Result<bool, JoinError>) {
+    fn record(&mut self, result: Result<(u64, u64), JoinError>) {
         match result {
-            Ok(true) => self.stats.webhook_sent += 1,
+            Ok((sent, count)) => {
+                self.stats.webhook_sent += sent;
+                self.stats.webhook_failed += count - sent;
+            }
             Err(e) if e.is_cancelled() => (),
             _ => self.stats.webhook_failed += 1,
         }
@@ -264,12 +290,12 @@ impl EventWebhookSender {
     }
 }
 
-async fn deliver(endpoint: Endpoint, body: String) -> bool {
+async fn deliver(endpoint: &Endpoint, body: &str) -> bool {
     for delay in [0, 1, 4] {
         if delay != 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        if let Ok(status) = endpoint.send_headers(&body).await {
+        if let Ok(status) = endpoint.send_headers(body).await {
             if status.is_success() {
                 return true;
             }

@@ -5,6 +5,8 @@ use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
 };
 use std::path::Path;
+/// Many servers refuse a request that names no client.
+pub use ta_export::USER_AGENT;
 
 fn roots(pem: Option<&[u8]>) -> Option<RootCertStore> {
     let Some(pem) = pem else {

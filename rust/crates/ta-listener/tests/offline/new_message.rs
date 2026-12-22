@@ -56,7 +56,12 @@ scenarios! {
     a_replay_after_a_failed_media_write_sends_no_second_event
     a_late_name_is_in_the_one_event
     a_lookup_without_a_name_still_sends_the_event
-    an_edit_or_a_deletion_sends_the_waiting_event_first
+    an_edit_and_a_deletion_wait_behind_their_new_message
+    a_failed_lookup_releases_every_waiting_event_in_order
+    a_lookup_that_ends_at_its_limit_releases_them_too
+    a_waiting_edit_follows_even_the_retry_of_its_new_message
+    message_new_alone_keeps_waiting_through_an_edit
+    waiting_edits_count_for_the_bound
     a_lookup_that_hangs_delays_only_its_own_event
     a_long_download_delays_no_event
     waiting_events_have_a_bound_and_none_is_lost
@@ -175,10 +180,12 @@ fn bare(id: i32, sender: i64) -> UpdateAndPeers {
     envelope(vec![new(hello(id, sender))], vec![])
 }
 
-/// Names each person after the id, except those whose request never ends.
+/// Names each person after the id, except those whose request hangs: for ever,
+/// or until it fails at the limit.
 #[derive(Default)]
 struct People {
     hang: HashSet<i64>,
+    limit: Option<Duration>,
     unknown: HashSet<i64>,
     asked: Mutex<Vec<i64>>,
 }
@@ -198,7 +205,11 @@ impl Senders for People {
     async fn sender(&self, _: i64, _: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
         self.asked.lock().unwrap().push(id);
         if self.hang.contains(&id) {
-            pending::<()>().await;
+            match self.limit {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => pending().await,
+            }
+            return Err(ta_telegram::Error::Invalid("no answer"));
         }
         let known = !self.unknown.contains(&id);
         Ok(known.then(|| user(id, &format!("Test User{}", id - USER))))
@@ -569,35 +580,180 @@ async fn a_lookup_without_a_name_still_sends_the_event(db: Database) {
     assert_eq!(events(&server, 1).await, [expected]);
 }
 
-async fn an_edit_or_a_deletion_sends_the_waiting_event_first(db: Database) {
-    let server = hook(204).await;
-    let cfg = settings(&server, ALL, &[]);
-    let mut l = live(&db, &cfg).await;
-    let updates = vec![new(hello(4, USER)), new(hello(5, USER))];
+fn changed(id: i32, sender: i64) -> UpdateAndPeers {
+    let mut m = hello(id, sender);
+    m.message = "changed".into();
+    envelope(vec![edit(m, 50)], vec![])
+}
+
+/// Three messages of one unnamed sender: an edit, a deletion, then both.
+/// A message of a named sender arrives in between.
+async fn edits_and_deletions_during_the_lookup(l: &mut Listener<'_>) {
+    let updates = [4, 5, 6].map(|id| new(hello(id, USER))).into();
     l.apply(&mut Offline, &envelope(updates, vec![]))
         .await
         .unwrap();
-    events(&server, 0).await;
-    let mut changed = hello(4, USER);
-    changed.message = "changed".into();
-    let update = envelope(vec![edit(changed, 50)], vec![]);
-    l.apply(&mut Offline, &update).await.unwrap();
-    // The event carries the text the message came with.
-    let sent = events(&server, 2).await;
-    assert_eq!(sent[0], body(4, "", json!({})));
-    assert_eq!(sent[1]["event"], "message_edited");
-    assert_eq!(sent[1]["old_text"], "hello");
+    l.apply(&mut Offline, &changed(4, USER)).await.unwrap();
     l.apply(&mut Offline, &batch(vec![delete(&[5])]))
         .await
         .unwrap();
-    let sent = events(&server, 4).await;
-    assert_eq!(sent[2], body(5, "", json!({})));
-    assert_eq!(sent[3]["event"], "message_deleted");
-    // The name arrives, and nothing is left to send.
+    l.apply(&mut Offline, &changed(6, USER)).await.unwrap();
+    let named = envelope(
+        vec![new(hello(7, USER + 1))],
+        vec![user(USER + 1, "Test Named")],
+    );
+    l.apply(&mut Offline, &named).await.unwrap();
+    l.apply(&mut Offline, &batch(vec![delete(&[6])]))
+        .await
+        .unwrap();
+}
+
+/// Each message's own events in order, all with this name and the right text.
+fn assert_waited(sent: &[Value], name: &str) {
+    let of = |id: i64| -> Vec<_> {
+        let mine = sent.iter().filter(|e| e["message_id"] == id);
+        mine.map(|e| {
+            if id != 7 {
+                assert_eq!(e["sender_name"], name, "{e}");
+            }
+            (e["event"].as_str().unwrap(), e["text"].as_str().unwrap())
+        })
+        .collect()
+    };
+    let (new, edited) = (("message_new", "hello"), ("message_edited", "changed"));
+    assert_eq!(of(4), [new, edited]);
+    assert_eq!(of(5), [new, ("message_deleted", "hello")]);
+    assert_eq!(of(6), [new, edited, ("message_deleted", "changed")]);
+    assert_eq!(of(7), [new]);
+}
+
+async fn an_edit_and_a_deletion_wait_behind_their_new_message(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    edits_and_deletions_during_the_lookup(&mut l).await;
+    // Only the other message's event is out. The archive waited for nothing.
+    assert_eq!(ids(&events(&server, 1).await), [("message_new", 7)]);
+    assert_eq!(
+        (l.stats().edits_applied, l.stats().deletions_applied),
+        (2, 2)
+    );
     let mut lookup = l.sender_lookup().unwrap();
     lookup.settle(&People::default()).await;
+    let sent = events(&server, 8).await;
+    assert_waited(&sent, "Test User0");
+    let first = sent.iter().find(|e| e["message_id"] == 4).unwrap();
+    assert_eq!(first, &body(4, "Test User0", json!({})));
+    // Nothing is left to send.
     l.close_delivery().await;
-    events(&server, 4).await;
+    events(&server, 8).await;
+    // An edit after the wait goes out at once.
+    let mut again = hello(4, USER);
+    again.message = "again".into();
+    let again = envelope(vec![edit(again, 60)], vec![]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &again).await.unwrap();
+    assert_eq!(events(&server, 9).await[8]["text"], "again");
+}
+
+async fn a_failed_lookup_releases_every_waiting_event_in_order(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    edits_and_deletions_during_the_lookup(&mut l).await;
+    let people = People {
+        unknown: [USER].into(),
+        ..People::default()
+    };
+    l.sender_lookup().unwrap().settle(&people).await;
+    assert_waited(&events(&server, 8).await, "");
+    l.close_delivery().await;
+    events(&server, 8).await;
+}
+
+async fn a_lookup_that_ends_at_its_limit_releases_them_too(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    let lookup = l.sender_lookup().unwrap();
+    let people = People {
+        hang: [USER].into(),
+        limit: Some(Duration::from_millis(1500)),
+        ..People::default()
+    };
+    beside(lookup, &people, async {
+        edits_and_deletions_during_the_lookup(&mut l).await;
+        people.asked_for(1).await;
+        assert_eq!(ids(&events(&server, 1).await), [("message_new", 7)]);
+        assert_waited(&events(&server, 8).await, "");
+    })
+    .await;
+    l.close_delivery().await;
+    events(&server, 8).await;
+}
+
+async fn a_waiting_edit_follows_even_the_retry_of_its_new_message(db: Database) {
+    let server = MockServer::start().await;
+    // The first request fails, so the sender tries that event again.
+    Mock::given(path("/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/events"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    l.apply(&mut Offline, &bare(4, USER)).await.unwrap();
+    l.apply(&mut Offline, &changed(4, USER)).await.unwrap();
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    let sent = events(&server, 3).await;
+    let kinds: Vec<_> = sent.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["message_new", "message_new", "message_edited"]);
+}
+
+async fn message_new_alone_keeps_waiting_through_an_edit(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    edits_and_deletions_during_the_lookup(&mut l).await;
+    assert_eq!(ids(&events(&server, 1).await), [("message_new", 7)]);
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    let mut sent = events(&server, 4).await;
+    sent.sort_by_key(|e| e["message_id"].as_i64());
+    assert_eq!(
+        sent[..3],
+        [4, 5, 6].map(|id| body(id, "Test User0", json!({})))
+    );
+}
+
+async fn waiting_edits_count_for_the_bound(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let mut l = live(&db, &cfg).await;
+    let updates = (1..100).map(|id| new(hello(id, USER))).collect();
+    l.apply(&mut Offline, &envelope(updates, vec![]))
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &changed(1, USER)).await.unwrap();
+    events(&server, 0).await;
+    // One hundred wait. The next edit goes out at once, its new message first.
+    l.apply(&mut Offline, &changed(2, USER)).await.unwrap();
+    let sent = events(&server, 2).await;
+    let kinds = [&sent[0], &sent[1]].map(|e| (e["event"].as_str(), e["message_id"].as_i64()));
+    let expected = ["message_new", "message_edited"].map(|kind| (Some(kind), Some(2)));
+    assert_eq!(kinds, expected);
+    let mut lookup = l.sender_lookup().unwrap();
+    lookup.settle(&People::default()).await;
+    let sent = events(&server, 101).await;
+    let unique: HashSet<_> = ids(&sent).into_iter().collect();
+    assert_eq!(unique.len(), 101);
+    assert_eq!(l.webhook_stats().webhook_dropped, 0);
 }
 
 async fn a_lookup_that_hangs_delays_only_its_own_event(db: Database) {

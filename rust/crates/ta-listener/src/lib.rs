@@ -490,9 +490,9 @@ impl<'a> Listener<'a> {
                     date: Some(msg.date().format("%FT%T+00:00").to_string()),
                     unnamed: !waits.is_empty(),
                 };
-                self.webhook(Hook::MessageNew, (chat, id), message, None)
+                let held = self
+                    .webhook(Hook::MessageNew, (chat, id), message, None)
                     .await;
-                let held = self.outlet().held.contains_key(&(chat, id));
                 for mut row in waits.into_iter().filter(|_| held) {
                     row.held = true;
                     self.names.push(row);

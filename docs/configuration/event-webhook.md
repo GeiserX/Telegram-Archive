@@ -23,7 +23,7 @@ The webhook never fires for:
 
 An album is several messages in Telegram, one per photo or video, so it fires `message_new` once for each item.
 
-`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. One case waits a little longer: when Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. It goes out without the name when Telegram does not answer with one, when the message is edited or deleted first, or when 100 events already wait. A restart can lose an event that waits.
+`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. One case waits a little longer: when Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. If that message is edited or deleted meanwhile, those events wait behind it. They go out without the name when Telegram does not answer with one, or when 100 events already wait. A restart can lose an event that waits.
 
 ## Prerequisites
 
@@ -55,7 +55,7 @@ Set these in the backup service's environment, for example in `.env`.
 | `EVENT_WEBHOOK_ENABLED` | `false` | Turns the webhook on. Accepts `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`. Any other value stops startup with an error. |
 | `EVENT_WEBHOOK_URL` | empty | Target URL. Required. Must be `http://` or `https://` with a hostname. With `http://` the message text and your headers, tokens included, travel in cleartext. Use it only on a trusted, isolated network, and `https://` everywhere else. |
 | `EVENT_WEBHOOK_METHOD` | `POST` | `POST` or `PUT`, in any case. |
-| `EVENT_WEBHOOK_HEADERS` | empty | A JSON object whose values are all strings, sent unchanged on every request. When the object has no `Content-Type`, the backup adds `Content-Type: application/json; charset=utf-8`. |
+| `EVENT_WEBHOOK_HEADERS` | empty | A JSON object whose values are all strings, sent unchanged on every request. When the object has no `Content-Type`, the backup adds `Content-Type: application/json; charset=utf-8`. Requests name themselves `User-Agent: Archive-TG/<version>` unless the object has a `User-Agent`. |
 | `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | Which events fire, comma-separated, in any case: `message_new`, `message_edited`, `message_deleted`. The list replaces the default, so name every event you want. |
 | `EVENT_WEBHOOK_CHAT_IDS` | empty | Comma-separated chat ids to fire for. Empty means every chat the listener processes. |
 | `EVENT_WEBHOOK_BODY_TEMPLATE` | empty | Request body with placeholders. Empty means the [default body](#default-body). |

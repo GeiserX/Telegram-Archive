@@ -531,3 +531,22 @@ async fn stalled_get_retries_and_keeps_opaque_id_one_segment() {
     .await;
     assert_eq!(c.get_job("one/two?x#y").await.unwrap()["status"], "done");
 }
+
+/// Every request does it: the server question, the upload and the fallback.
+#[tokio::test]
+async fn each_request_names_the_program_once() {
+    let s = MockServer::start().await;
+    reply(&s, "GET", "/v1/server", 404, json!({})).await;
+    for status in [400, 200] {
+        let route = "/v1/audio/transcriptions";
+        reply(&s, "POST", route, status, json!({"text":"ok"})).await;
+    }
+    let mut c = client(&s, json!({}));
+    assert_eq!(run(&mut c).await.unwrap().text, "ok");
+    let requests = s.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for r in requests {
+        let agents: Vec<_> = r.headers.get_all("user-agent").iter().collect();
+        assert_eq!(agents, [ta_http::USER_AGENT]);
+    }
+}

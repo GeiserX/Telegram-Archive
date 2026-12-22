@@ -99,6 +99,22 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn client(host: &str, addresses: &[SocketAddr]) -> Option<reqwest::ClientBuilder> {
+    let Some(tls) = ta_http::tls_config(None) else {
+        crate::log::warn("Push notification error: TLS configuration unavailable");
+        return None;
+    };
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .user_agent(ta_http::USER_AGENT)
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve_to_addrs(host, addresses);
+    Some(client)
+}
+
 async fn endpoint(raw: &str) -> Option<(Url, Vec<SocketAddr>)> {
     let url = Url::parse(raw).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -735,23 +751,11 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
 }
 
 fn build_client(url: &Url, addresses: &[SocketAddr]) -> Option<reqwest::Client> {
-    let Some(tls) = ta_http::tls_config(None) else {
-        crate::log::warn("Push notification error: TLS configuration unavailable");
-        return None;
-    };
     let Some(host) = url.host_str() else {
         crate::log::warn("Push notification error: invalid endpoint host");
         return None;
     };
-    let Ok(client) = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .resolve_to_addrs(host, addresses)
-        .build()
-    else {
+    let Ok(client) = client(host, addresses)?.build() else {
         crate::log::warn("Push notification error: HTTP client unavailable");
         return None;
     };

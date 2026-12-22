@@ -4398,6 +4398,7 @@ dependencies = [
  "base64 0.23.1",
  "reqwest",
  "rustls",
+ "ta-export",
  "webpki-root-certs",
  "webpki-roots",
 ]
@@ -4576,6 +4577,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-export",
  "ta-http",
  "tempfile",
  "tokio",
