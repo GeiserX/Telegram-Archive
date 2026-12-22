@@ -109,7 +109,7 @@ pub async fn sweep(
         db,
         account: archive.account_id(),
     };
-    config.normalize_filter_ids(&store.chat_ids().await?);
+    normalize_capture(&mut config, &store.chat_ids().await?);
     let source = account.backup();
     let followed = store
         .followed(config.base.follow_chat_migrations)
@@ -121,6 +121,10 @@ pub async fn sweep(
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
     client.run(&archive).await
+}
+
+fn normalize_capture(config: &mut AccountScopedConfig<'_>, archived: &ta_config::Ids) {
+    config.normalize_filter_ids(archived);
 }
 
 /// Transfer a gap attachment with reference checks and the media parallel policy.

@@ -935,6 +935,17 @@ pub(crate) async fn discover(
                 )?;
             }
         }
+        admit_includes(&source, &mut catalog, config).await?;
+    }
+    catalog.unresolved = catalog
+        .primary
+        .iter()
+        .filter(|id| !catalog.peers.contains_key(id))
+        .count();
+    Ok(catalog)
+}
+
+async fn admit_includes(source: &impl DirectSource, catalog: &mut Catalog, config: &AccountScopedConfig<'_>) -> std::result::Result<(), CaptureError> {
         let includes: Ids = [
             &config.global,
             &config.private,
@@ -949,7 +960,7 @@ pub(crate) async fn discover(
             .filter(|id| !catalog.peers.contains_key(id))
             .copied()
             .collect();
-        direct(&source, &mut catalog, &missing).await?;
+        direct(source, catalog, &missing).await?;
         catalog.primary = includes;
         // A directly resolved include, absent from both lists, is synthetic.
         catalog.direct_admissions = missing
@@ -962,13 +973,7 @@ pub(crate) async fn discover(
             })
             .copied()
             .collect();
-    }
-    catalog.unresolved = catalog
-        .primary
-        .iter()
-        .filter(|id| !catalog.peers.contains_key(id))
-        .count();
-    Ok(catalog)
+    Ok(())
 }
 
 #[cfg(test)]
