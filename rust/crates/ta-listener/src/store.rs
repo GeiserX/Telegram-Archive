@@ -845,7 +845,16 @@ impl Listener<'_> {
         };
         let previous = archived.clone().unwrap_or_default();
         let same = |key| previous[key] == incoming[key];
-        if msg.service().is_some() && !(same("service_type") && same("action_type")) {
+        // An import stores no action, and a migration must still reach its row.
+        let imported_migration = previous["action_type"].is_null()
+            && matches!(
+                incoming["action_type"].as_str(),
+                Some("chat_migrate_to" | "channel_migrate_from")
+            );
+        if msg.service().is_some()
+            && !imported_migration
+            && !(same("service_type") && same("action_type"))
+        {
             return Ok(None);
         }
         let entities_changed =
