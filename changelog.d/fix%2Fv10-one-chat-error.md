@@ -1,1 +1,3 @@
 - An error in one chat no longer ends the backup of the account. As in 9.x, the log names the error, the next chat runs, and the next backup continues that chat after its last saved message. This includes a FloodWait longer than `MAX_FLOOD_WAIT_SECONDS`. A lost database, a stop or a rejected session still ends the run.
+- The backup counts as running until its last step is done, as in 9.x: the check for deleted and edited messages, the media clean-up and retry, custom emoji, `VERIFY_MEDIA` and transcription. Before, `status` and the viewer said too early that no backup runs. A failure, a stop or Ctrl-C still clears the mark.
+- The statistics count the archive after the check for deleted messages, as in 9.x. If that check fails, the statistics are still written.

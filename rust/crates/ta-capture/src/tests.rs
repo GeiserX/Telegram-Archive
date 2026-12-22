@@ -575,6 +575,7 @@ async fn checkpoint_survives_flood_resumes_and_keeps_accounts_separate() {
         .unwrap();
     assert_eq!(before, 0);
     assert_eq!(*first.source.saves.lock().unwrap(), 2);
+    ta_backup::resets().await;
     let flag: String =
         sqlx::query_scalar("SELECT value FROM metadata WHERE key='backup_in_progress'")
             .fetch_one(pool)

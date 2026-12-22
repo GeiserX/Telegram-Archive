@@ -92,6 +92,7 @@ pub(super) async fn multiple_failures(db: &Database, a: &Archive, cfg: &Config) 
 /// although its final page did arrive.
 pub(super) fn unfinished(result: std::result::Result<Report, CaptureError>) {
     let report = result.unwrap();
+    assert!(report.running.is_some());
     assert_eq!((report.completed, report.unfinished), (vec![], vec![CHAT]));
 }
 

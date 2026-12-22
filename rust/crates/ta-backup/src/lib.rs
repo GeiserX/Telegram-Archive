@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 use store::Tx;
 use ta_db::Database;
@@ -277,32 +277,93 @@ pub struct Archive {
     /// Turns true when the flag reset of a sweep that panicked or was
     /// dropped has finished. A receiver can be cloned, so a dropped wait
     /// leaves it for the next one.
-    cut: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    cut: Cut,
 }
 
-/// Clears the in-progress flag when a sweep ends without reaching its own
-/// reset. Drop cannot wait, so the runtime that ran the sweep runs the reset,
-/// even when the sweep is dropped outside it. The reset clears only the flag
-/// this sweep set, so a late one never clears a newer sweep's flag.
-struct InProgress<'a> {
-    archive: Option<&'a Archive>,
+type Reset = tokio::sync::watch::Receiver<bool>;
+type Cut = Arc<Mutex<Option<Reset>>>;
+
+/// Every reset that a drop started. See [resets].
+static RESETS: Mutex<Vec<Reset>> = Mutex::new(Vec::new());
+
+/// Docker kills a container 10 seconds after a stop. A lost database must not
+/// use up that time.
+const RESET_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Wait for the flag resets of all backups that panicked or were dropped, for
+/// at most 3 seconds. Call it before the process exits.
+pub async fn resets() {
+    let list = || RESETS.lock().unwrap_or_else(PoisonError::into_inner);
+    let started = list().clone();
+    let _ = tokio::time::timeout(RESET_LIMIT, async {
+        for mut reset in started {
+            // An error means the runtime stopped and dropped the reset.
+            let _ = reset.wait_for(|done| *done).await;
+        }
+    })
+    .await;
+    list().retain(|reset| reset.has_changed().is_ok() && !*reset.borrow());
+}
+
+/// A backup that has set the in-progress flag. As 9.x clears the flag in
+/// `finally`, it stays set until [Running::end], after the last step of the
+/// backup, and a backup that fails, panics or is dropped still clears it.
+/// Drop cannot wait, so the runtime that ran the sweep runs the reset, even
+/// when the sweep is dropped outside it. The reset clears only the flag this
+/// sweep set, so a late one never clears a newer sweep's flag.
+#[derive(Debug)]
+pub struct Running {
+    db: Database,
+    media: PathBuf,
+    account: i32,
     runtime: Option<tokio::runtime::Handle>,
     stamp: Option<String>,
+    cut: Cut,
+    /// The sweep had chats to back up.
+    walked: bool,
 }
 
-impl Drop for InProgress<'_> {
+impl Running {
+    /// Count the archive for the viewer. Like 9.x, not for a sweep that found
+    /// no chat to back up.
+    pub async fn statistics(&self, clock: impl FnOnce() -> NaiveDateTime) -> Result<()> {
+        if !self.walked {
+            return Ok(());
+        }
+        Archive::statistics(&self.db, self.account, &self.media, clock).await
+    }
+
+    /// The backup is over. A flag that cannot be cleared never fails it.
+    pub async fn end(mut self) {
+        if let Some(stamp) = &self.stamp
+            && let Err(e) = Archive::clear_own(&self.db, self.account, stamp).await
+        {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Failed to clear backup_in_progress flag: {e}"
+            );
+        }
+        self.stamp = None;
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
-        let Some(archive) = self.archive else { return };
         let (Some(runtime), Some(stamp)) = (self.runtime.take(), self.stamp.take()) else {
             return;
         };
-        let (db, account) = (archive.db.clone(), archive.account);
+        let (db, account) = (self.db.clone(), self.account);
         let (done, cut) = tokio::sync::watch::channel(false);
         runtime.spawn(async move {
             let _ = Archive::clear_own(&db, account, &stamp).await;
             let _ = done.send(true);
         });
-        *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
+        RESETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(cut.clone());
+        *self.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
     }
 }
 
@@ -382,7 +443,7 @@ impl Archive {
             account,
             deduplicate: true,
             thumbnail_cache: None,
-            cut: Mutex::new(None),
+            cut: Default::default(),
         })
     }
 
@@ -423,21 +484,44 @@ impl Archive {
         batch_size: NonZeroUsize,
         clock: impl FnOnce() -> NaiveDateTime,
     ) -> Result<()> {
+        let running = self.run(client, now, batch_size).await?;
+        let counted = running.statistics(clock).await;
+        running.end().await;
+        counted
+    }
+
+    /// Back up the chats and folders of the account. The caller then runs the
+    /// later steps, [Running::statistics] among them, and calls [Running::end].
+    pub async fn run(
+        &self,
+        client: &mut impl Client,
+        now: NaiveDateTime,
+        batch_size: NonZeroUsize,
+    ) -> Result<Running> {
         self.settle().await;
-        // As 9.x clears the flag in `finally`, a sweep that fails, panics or
-        // is dropped still clears it. The first error wins.
-        let mut guard = InProgress {
-            archive: Some(self),
+        let mut running = Running {
+            db: self.db.clone(),
+            media: self.media.clone(),
+            account: self.account,
             runtime: tokio::runtime::Handle::try_current().ok(),
             stamp: None,
+            cut: self.cut.clone(),
+            walked: false,
         };
-        let outcome = match self.start(now, &mut guard.stamp).await {
-            Ok(()) => self.capture(client, now, batch_size.get(), clock).await,
+        let outcome = match self.start(now, &mut running.stamp).await {
+            Ok(()) => self.capture(client, now, batch_size.get()).await,
             Err(e) => Err(e),
         };
-        let finished = self.finish().await;
-        guard.archive = None;
-        outcome.and(finished)
+        match outcome {
+            Ok(walked) => {
+                running.walked = walked;
+                Ok(running)
+            }
+            Err(e) => {
+                running.end().await;
+                Err(e)
+            }
+        }
     }
 
     /// Wait for the flag reset of a sweep that panicked or was dropped. A new
@@ -460,12 +544,11 @@ impl Archive {
         client: &mut impl Client,
         now: NaiveDateTime,
         batch_size: usize,
-        clock: impl FnOnce() -> NaiveDateTime,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let regular = client.dialogs(false).await?;
         let archived = client.dialogs(true).await?;
         if regular.is_empty() && archived.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut seen = HashSet::new();
         let mut senders = HashMap::new();
@@ -515,7 +598,7 @@ impl Archive {
             }
             Err(error) => return Err(error),
         }
-        self.statistics(clock).await
+        Ok(true)
     }
 
     async fn chat(

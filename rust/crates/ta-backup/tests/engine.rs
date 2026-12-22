@@ -899,6 +899,7 @@ async fn postgres_capture() {
     assert_eq!(remaining, (0, 0));
     one_chat_fails(&db, &a).await;
     a_long_wait_costs_one_chat(&db, &a).await;
+    the_flag_outlives_the_messages(&db, &a).await;
     a_cut_connection_costs_one_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
@@ -4030,6 +4031,107 @@ async fn an_error_in_one_chat_leaves_the_others() {
     let (db, _, _dir, a) = setup().await;
     one_chat_fails(&db, &a).await;
     a_long_wait_costs_one_chat(&db, &a).await;
+}
+
+async fn counted(db: &Database) -> i64 {
+    let (_, messages, _) = saved(db).await;
+    messages
+}
+
+/// The flag stays set after the messages, until the caller has done the later
+/// steps of the backup. The statistics count what is there at that time.
+async fn the_flag_outlives_the_messages(db: &Database, a: &Archive) {
+    empty(db).await;
+    let two = 2.try_into().unwrap();
+    a.sweep(&mut three_chats(), time(), two).await.unwrap();
+    assert_eq!((counted(db).await, flag(db).await), (15, "0".into()));
+    let later = || time() + TimeDelta::days(1);
+    let running = a.run(&mut three_chats(), later(), two).await.unwrap();
+    assert_eq!(flag(db).await, "1");
+    sql(db, "DELETE FROM messages WHERE chat_id=44 AND id>1".into()).await;
+    assert_eq!(counted(db).await, 15);
+    running.statistics(later).await.unwrap();
+    assert_eq!((counted(db).await, flag(db).await), (11, "1".into()));
+    running.end().await;
+    assert_eq!(flag(db).await, "0");
+
+    // A later step that fails or panics drops it. The exit waits for the reset.
+    let dropped = a.run(&mut three_chats(), later(), two).await.unwrap();
+    drop(dropped);
+    ta_backup::resets().await;
+    assert_eq!(flag(db).await, "0");
+
+    // An older backup that ends late leaves the flag of a newer one.
+    let older = a.run(&mut three_chats(), later(), two).await.unwrap();
+    let newer = a.run(&mut three_chats(), later(), two).await.unwrap();
+    older.end().await;
+    assert_eq!(flag(db).await, "1");
+    newer.end().await;
+    assert_eq!(flag(db).await, "0");
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn the_in_progress_flag_outlives_the_messages() {
+    let (db, _, _dir, a) = setup().await;
+    the_flag_outlives_the_messages(&db, &a).await;
+}
+
+/// A killed backup leaves its flag. The next one, good or failed, clears it.
+#[tokio::test]
+async fn the_next_backup_clears_the_flag_of_a_killed_one() {
+    let (db, pool, _dir, a) = setup().await;
+    for stop in [None, Some(3)] {
+        a.sweep(&mut three_chats(), time(), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE metadata SET value='1' WHERE key='backup_in_progress'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        empty(&db).await;
+        let mut client = three_chats();
+        client.interrupt = stop;
+        let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+        assert_eq!(result.is_err(), stop.is_some());
+        assert_eq!(flag(&db).await, "0");
+    }
+}
+
+/// A database that does not answer holds up the exit for 3 seconds only.
+#[tokio::test]
+async fn a_blocked_reset_does_not_hold_up_the_exit() {
+    let (db, pool, _dir, a) = setup().await;
+    let running = a
+        .run(&mut three_chats(), time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    drop(running);
+    let start = std::time::Instant::now();
+    ta_backup::resets().await;
+    let waited = start.elapsed().as_secs_f64();
+    assert!((2.9..6.0).contains(&waited), "{waited}");
+    held.rollback().await.unwrap();
+    a.settle().await;
+    assert_eq!(flag(&db).await, "0");
+}
+
+/// 9.x only logs a flag that it cannot clear. A good backup stays good.
+#[tokio::test]
+async fn a_failed_reset_does_not_fail_the_sweep() {
+    let (_db, pool, _dir, a) = setup().await;
+    sqlx::query(
+        "CREATE TRIGGER keep_flag BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='0' BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    a.sweep(&mut three_chats(), time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(in_progress(&pool).await, "1");
 }
 
 /// The first chat gets a long wait on every run. The others are still saved.

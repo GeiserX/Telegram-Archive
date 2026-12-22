@@ -203,6 +203,8 @@ async fn cleanup(
 
 // Both one-shot and scheduled backups enter here with the same borrowed
 // account as capture. Never use a configuration index as an archive ID.
+// After a success the caller still drains the transcriptions and then ends
+// the report.
 pub async fn sweep(
     db: Database,
     client: &Account,
@@ -233,26 +235,48 @@ pub async fn sweep(
             );
         }
     }
-    let index = scope.account.index;
     let input = scope.account;
     let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
-    let root = &cfg.media_path;
-    let skip = skipped(&db, report.account_id, input)
+    match follow_up(&db, client, cfg, input, &mut report).await {
+        Ok(()) => Ok(report),
+        Err(e) => {
+            report.end().await;
+            Err(e)
+        }
+    }
+}
+
+/// The steps after the messages, in the order of 9.x: the statistics count
+/// what the deletion check and the media clean-up removed.
+async fn follow_up(
+    db: &Database,
+    client: &Account,
+    cfg: &ta_config::Config,
+    input: &ta_config::AccountConfig,
+    report: &mut ta_capture::Report,
+) -> Result<(), ta_capture::CaptureError> {
+    let (media, index, root) = (&cfg.media, input.index, &cfg.media_path);
+    let skip = skipped(db, report.account_id, input)
         .await
         .map_err(ta_backup::Error::from)?;
-    cleanup(&db, cfg, &report, input, &skip).await?;
+    cleanup(db, cfg, report, input, &skip).await?;
+    if let Some(running) = &report.running {
+        running
+            .statistics(|| chrono::Utc::now().naive_utc())
+            .await?;
+    }
     let source = client.backup().with_retry(Retry {
         retries: 3,
         max_wait: std::time::Duration::from_secs(media.media_flood_sleep_threshold.max(0) as u64),
         ..Retry::from_env()
     });
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
-    if retry_pending(&db, &reader, cfg, index, &mut report, &skip).await? {
-        let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
+    if retry_pending(db, &reader, cfg, index, report, &skip).await? {
+        let _ = ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
             .await;
     }
     if cfg.verify_media {
-        let r = verify::run(&db, &reader, cfg, report.account_id, skip).await?;
+        let r = verify::run(db, &reader, cfg, report.account_id, skip).await?;
         if r.media_root_not_visible {
             ta_say::say!(
                 Warn,
@@ -273,7 +297,7 @@ pub async fn sweep(
             );
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Every backup retries the media rows still pending, once, after its walk,

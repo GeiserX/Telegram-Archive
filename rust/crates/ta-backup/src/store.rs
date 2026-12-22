@@ -1157,14 +1157,6 @@ impl Archive {
         }
         Ok(())
     }
-    pub(super) async fn finish(&self) -> Result<()> {
-        Self::clear(&self.db, self.account).await
-    }
-    pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
-        let mut t = Self::lock(db, account).await?;
-        t.meta("backup_in_progress", "0").await?;
-        t.commit().await
-    }
     /// Clear the flag only while the sweep that wrote `stamp` owns it. A
     /// newer sweep writes its own stamp with its flag.
     pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
@@ -1308,12 +1300,17 @@ impl Archive {
         Ok(row.map(|r| r.0))
     }
 
-    pub(super) async fn statistics(&self, clock: impl FnOnce() -> Time) -> Result<()> {
-        let root = self.media.clone();
+    pub(super) async fn statistics(
+        db: &Database,
+        account: i32,
+        media: &std::path::Path,
+        clock: impl FnOnce() -> Time,
+    ) -> Result<()> {
+        let root = media.to_owned();
         let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root))
             .await
             .map_err(|_| Error::Storage)?;
-        let mut t = self.writer().await?;
+        let mut t = Self::lock(db, account).await?;
         let (chats,): (i64,) = rows!(&mut t, fetch_one, "SELECT COUNT(*) FROM chats");
         let messages: Vec<(i32, i64, i64)> = rows!(
             &mut t,

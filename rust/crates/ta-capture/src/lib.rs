@@ -26,7 +26,7 @@ use store::Store;
 use ta_assets::map::{Location, Previews};
 use ta_backup::{
     Archive, Client, Document, Error, Folder, ForumTopic, HistoryMetadata, Message, Result,
-    SharedDialog, SharedKind, User,
+    Running, SharedDialog, SharedKind, User,
 };
 use ta_config::AccountScopedConfig;
 use ta_db::Database;
@@ -78,6 +78,8 @@ pub struct Report {
     pub topics: usize,
     pub unresolved: usize,
     pub inaccessible: usize,
+    /// Set while the backup runs. The caller ends it after its last step.
+    pub running: Option<Running>,
 }
 
 /// Run once per account, serially. The caller owns the authorized account and
@@ -127,7 +129,19 @@ pub async fn sweep(
         });
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
-    client.run(&archive).await
+    let result = client.run(&archive).await;
+    // Empty after a success, because the report went to the caller.
+    client.report.end().await;
+    result
+}
+
+impl Report {
+    /// Clear the in-progress flag of this backup.
+    pub async fn end(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.end().await;
+        }
+    }
 }
 
 fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String)]) {
@@ -352,7 +366,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         // Never let one pass report the previous pass's failure.
         self.failure = None;
         let batch = self.batch;
-        let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
+        let result = archive.run(self, Utc::now().naive_utc(), batch).await;
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
@@ -361,7 +375,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         if let Err(Error::Unauthorized) = result {
             return Err(CaptureError::Unauthorized);
         }
-        result?;
+        // The first pass of a run hands its flag over to the second one, which
+        // set its own.
+        if let Some(earlier) = self.report.running.replace(result?) {
+            earlier.end().await;
+        }
         Ok(())
     }
 
