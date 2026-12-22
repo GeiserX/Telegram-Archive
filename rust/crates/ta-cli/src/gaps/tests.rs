@@ -598,11 +598,9 @@ fn only_auth_errors_read_as_a_rejected_session() {
 mod parity_1029 {
     use super::*;
     use chrono::NaiveDateTime;
-    use serde_json::json;
-    use std::collections::HashMap;
-    use ta_backup::{
-        Client, Document, Folder, HistoryMetadata, MediaMetadata, Message, SenderProfile, User,
-    };
+    use serde_json::Value;
+    use std::collections::{BTreeMap, HashMap};
+    use ta_backup::{Client, Document, Folder, HistoryMetadata, Message, SenderProfile, User};
 
     const GROUP_BARE: i64 = 1234567890;
     const GROUP: i64 = -1_001_234_567_890;
@@ -611,6 +609,7 @@ mod parity_1029 {
     const FWD_USER: i64 = 555002;
     const SENDER_USER: i64 = 123456789;
     const EXISTING_USER: i64 = 123456790;
+    const NO_PROFILE_USER: i64 = 999;
     const BASE_TS: i32 = 1_735_689_600;
 
     fn peer_group() -> e::Peer {
@@ -1119,6 +1118,11 @@ mod parity_1029 {
             ("filtered_video", m19.into()),
             ("rich_part", m20.into()),
             ("reactions_min_and_deleted_sender", m21.into()),
+            ("sender_without_profile_existing_row", {
+                let mut m22 = base_msg(22, "from existing user without profile");
+                m22.from_id = Some(e::Peer::from(PeerId::user(NO_PROFILE_USER).unwrap()));
+                m22.into()
+            }),
         ]
     }
 
@@ -1198,307 +1202,37 @@ mod parity_1029 {
         }
     }
 
-    fn tl_peer(p: &e::Peer) -> i64 {
-        match p {
-            e::Peer::User(u) => u.user_id,
-            e::Peer::Chat(c) => -c.chat_id,
-            e::Peer::Channel(c) => -1_000_000_000_000 - c.channel_id,
-        }
-    }
-
-    fn tl_entity(e: &e::MessageEntity) -> serde_json::Value {
-        match e {
-            e::MessageEntity::Bold(a) => {
-                json!({"_":"MessageEntityBold","offset":a.offset,"length":a.length})
-            }
-            e::MessageEntity::Italic(a) => {
-                json!({"_":"MessageEntityItalic","offset":a.offset,"length":a.length})
-            }
-            e::MessageEntity::TextUrl(a) => {
-                json!({"_":"MessageEntityTextUrl","offset":a.offset,"length":a.length,"url":a.url})
-            }
-            e::MessageEntity::CustomEmoji(a) => {
-                json!({"_":"MessageEntityCustomEmoji","offset":a.offset,"length":a.length,"document_id":a.document_id})
-            }
-            _ => json!({}),
-        }
-    }
-
-    fn tl_media(m: &e::MessageMedia) -> serde_json::Value {
-        match m {
-            e::MessageMedia::Poll(v) => {
-                let e::Poll::Poll(p) = &v.poll;
-                let e::PollResults::Results(r) = &v.results;
-                let answers: Vec<_> = p
-                    .answers
-                    .iter()
-                    .filter_map(|a| {
-                        let e::PollAnswer::Answer(a) = a else {
-                            return None;
-                        };
-                        let e::TextWithEntities::Entities(t) = &a.text;
-                        Some(json!({"text": t.text, "option": a.option}))
-                    })
-                    .collect();
-                let e::TextWithEntities::Entities(q) = &p.question;
-                let res: Vec<_> = r
-                    .results
-                    .iter()
-                    .flatten()
-                    .map(|e::PollAnswerVoters::Voters(a)| {
-                        json!({"option": a.option, "voters": a.voters, "correct": a.correct})
-                    })
-                    .collect();
-                json!({"_":"MessageMediaPoll","poll":{"id":p.id,"answers":answers,"question":q.text,"closed":p.closed,"public_voters":p.public_voters,"multiple_choice":p.multiple_choice,"quiz":p.quiz},"results":{"total_voters":r.total_voters,"results":res}})
-            }
-            e::MessageMedia::Geo(v) => {
-                let e::GeoPoint::Point(g) = &v.geo else {
-                    return serde_json::Value::Null;
-                };
-                json!({"_":"MessageMediaGeo","geo":{"lat":g.lat,"long":g.long,"accuracy_radius":g.accuracy_radius}})
-            }
-            e::MessageMedia::Contact(v) => {
-                json!({"_":"MessageMediaContact","user_id":v.user_id,"first_name":v.first_name,"last_name":v.last_name,"phone_number":v.phone_number,"vcard":v.vcard})
-            }
-            _ => serde_json::Value::Null,
-        }
-    }
-
     struct BackupClient {
         items: VecDeque<(Message, HistoryMetadata)>,
         current_meta: Option<HistoryMetadata>,
     }
 
     impl BackupClient {
+        /// Runs the real `ta_capture::convert` mapper (same mapper `TelegramClient` runs),
+        /// not a hand-rolled test copy.
         fn from_tl(
             messages: &[e::Message],
             names: &ta_capture::Names,
             profiles: &HashMap<i64, SenderProfile>,
+            config: &AccountScopedConfig<'_>,
+            owner: i64,
         ) -> Self {
             let mut items = VecDeque::new();
             for raw in messages {
                 let mut raw = raw.clone();
-                // Simulate normal backup's complete_rich for part=true rich messages.
                 if let e::Message::Message(m) = &mut raw
                     && m.id == 20
                 {
                     m.rich_message = Some(rich_tree("cut-off full text", false));
                 }
-                let id = i64::from(raw.id());
-                let (from, out, date, edited, reply, reactions, media, mut input, top) = match raw {
-                    e::Message::Message(m) => {
-                        let top = match &m.reply_to {
-                            Some(e::MessageReplyHeader::Header(r)) if r.forum_topic => {
-                                r.reply_to_top_id.or(r.reply_to_msg_id).map(i64::from)
-                            }
-                            _ => None,
-                        };
-                        let mut input = json!({
-                            "message": m.message,
-                            "edit_hide": m.edit_hide,
-                            "pinned": m.pinned,
-                            "post_author": m.post_author,
-                            "grouped_id": m.grouped_id,
-                            "media": m.media.as_ref().map(tl_media),
-                        });
-                        input["rich_message"] =
-                            m.rich_message.as_ref().map(ta_capture::rich_message).into();
-                        input["entities"] = m.entities.iter().flatten().map(tl_entity).collect();
-                        if let Some(e::MessageFwdHeader::Header(f)) = &m.fwd_from {
-                            let fid = f.from_id.as_ref().map(tl_peer);
-                            let fname = f
-                                .from_name
-                                .as_ref()
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| fid.and_then(|i| names.get(&i)));
-                            input["fwd_from"] = json!({"from_id": fid, "from_name": fname, "channel_post": f.channel_post});
-                        }
-                        (
-                            m.from_id.clone(),
-                            m.out,
-                            m.date,
-                            m.edit_date,
-                            m.reply_to.clone(),
-                            m.reactions.clone(),
-                            m.media.clone(),
-                            input,
-                            top,
-                        )
-                    }
-                    e::Message::Service(m) => {
-                        let a = match &m.action {
-                            e::MessageAction::ChatEditTitle(v) => {
-                                json!({"_":"MessageActionChatEditTitle","title":v.title})
-                            }
-                            _ => json!({}),
-                        };
-                        (
-                            m.from_id.clone(),
-                            m.out,
-                            m.date,
-                            None,
-                            m.reply_to.clone(),
-                            m.reactions.clone(),
-                            None,
-                            json!({"action": a}),
-                            None,
-                        )
-                    }
-                    e::Message::Empty(_) => continue,
+                let Some((mut mapped, mut meta)) =
+                    ta_capture::convert(raw, names, config, owner, GROUP).unwrap()
+                else {
+                    continue;
                 };
-                let sender_id = from.as_ref().map_or(GROUP, tl_peer);
-                let sender_name = names.get(&sender_id).cloned().unwrap_or_default();
-                let date_dt = chrono::DateTime::from_timestamp(date.into(), 0)
-                    .unwrap()
-                    .naive_utc();
-                let edit_dt = edited.map(|s| {
-                    chrono::DateTime::from_timestamp(s.into(), 0)
-                        .unwrap()
-                        .naive_utc()
-                });
-                input["id"] = id.into();
-                input["sender_id"] = sender_id.into();
-                input["sender"] = json!({"title": sender_name});
-                input["date"] = date_dt.format("%FT%T").to_string().into();
-                input["edit_date"] = json!(edit_dt.map(|d| d.format("%FT%T").to_string()));
-                if let Some(e::MessageReplyHeader::Header(r)) = reply {
-                    input["reply_to"] = json!({
-                        "reply_to_msg_id": r.reply_to_msg_id,
-                        "reply_to_top_id": r.reply_to_top_id,
-                        "forum_topic": r.forum_topic,
-                        "quote_text": r.quote_text,
-                    });
-                }
-                let mut row = ta_messages::message_snapshot(&input);
-                let reactions_min =
-                    matches!(&reactions, Some(e::MessageReactions::Reactions(r)) if r.min);
-                let rx_counts = match reactions {
-                    Some(e::MessageReactions::Reactions(r)) => Some(
-                        r.results
-                            .into_iter()
-                            .filter_map(|e::ReactionCount::Count(c)| match c.reaction {
-                                e::Reaction::Paid => Some(("paid".into(), c.count)),
-                                _ => None,
-                            })
-                            .collect(),
-                    ),
-                    None => Some(vec![]),
-                };
-                let mut meta = HistoryMetadata {
-                    top,
-                    quote: row["reply_to_text"].as_str().map(str::to_owned),
-                    forward_from: row["forward_from_id"].as_i64(),
-                    hidden: row["edit_hide"] == 1,
-                    pinned: row["is_pinned"] == 1,
-                    outgoing: out,
-                    reactions_min,
-                    sender: profiles.get(&sender_id).cloned(),
-                    raw: row["raw_data"].take(),
-                    ..Default::default()
-                };
-                let mut document = None;
-                match media {
-                    Some(e::MessageMedia::Photo(p)) => {
-                        if let Some(e::Photo::Photo(ph)) = p.photo {
-                            meta.media = Some(MediaMetadata {
-                                kind: "photo",
-                                file_id: Some(ph.id),
-                                name: Some(ta_messages::fallback_media_filename(
-                                    Some(&ph.id.to_string()),
-                                    "photo",
-                                    None,
-                                    None,
-                                )),
-                                size: Some(4),
-                                width: Some(640),
-                                height: Some(480),
-                                ..Default::default()
-                            });
-                            document = Some(Document {
-                                id: ph.id,
-                                name: String::new(),
-                                size: 4,
-                                mime_type: String::new(),
-                            });
-                        }
-                    }
-                    Some(e::MessageMedia::Document(d)) => {
-                        if let Some(e::Document::Document(doc)) = d.document {
-                            if doc.id == 9002 {
-                                meta.media = Some(MediaMetadata {
-                                    kind: "document",
-                                    file_id: Some(doc.id),
-                                    name: Some("9002_report.pdf".into()),
-                                    size: Some(doc.size),
-                                    mime: Some(doc.mime_type.clone()),
-                                    ..Default::default()
-                                });
-                                document = Some(Document {
-                                    id: doc.id,
-                                    name: "report.pdf".into(),
-                                    size: doc.size as u64,
-                                    mime_type: doc.mime_type,
-                                });
-                            } else if doc.id == 9003 {
-                                meta.media = Some(MediaMetadata {
-                                    kind: "document",
-                                    file_id: Some(doc.id),
-                                    name: Some("9003_huge.pdf".into()),
-                                    size: Some(doc.size),
-                                    mime: Some(doc.mime_type),
-                                    skip_reason: Some("oversize"),
-                                    ..Default::default()
-                                });
-                            } else if doc.id == 9004 {
-                                meta.media = Some(MediaMetadata {
-                                    kind: "video",
-                                    file_id: Some(doc.id),
-                                    name: Some(ta_messages::fallback_media_filename(
-                                        Some("9004"),
-                                        "video",
-                                        Some("video/mp4"),
-                                        None,
-                                    )),
-                                    size: Some(doc.size),
-                                    mime: Some(doc.mime_type),
-                                    width: Some(320),
-                                    height: Some(240),
-                                    duration: Some(7),
-                                    skip_reason: Some("filtered"),
-                                });
-                            }
-                        }
-                    }
-                    Some(_) => {
-                        if let Some(kind) = ta_messages::METADATA_ONLY_MEDIA_TYPES
-                            .iter()
-                            .copied()
-                            .find(|&k| k != "poll" && meta.raw.get(k).is_some())
-                        {
-                            meta.media = Some(MediaMetadata {
-                                kind,
-                                size: (!ta_messages::MAP_PREVIEW_TYPES.contains(&kind))
-                                    .then_some(0),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                    None => {}
-                }
-                let msg = Message {
-                    id,
-                    date: date_dt,
-                    sender: User {
-                        id: sender_id,
-                        first_name: sender_name,
-                    },
-                    text: row["text"].as_str().unwrap_or_default().to_owned(),
-                    reply_to: row["reply_to_msg_id"].as_i64(),
-                    edit_date: edit_dt,
-                    document,
-                    reactions: rx_counts,
-                };
-                items.push_back((msg, meta));
+                mapped.message.reactions.get_or_insert_default();
+                meta.sender = profiles.get(&mapped.message.sender.id).cloned();
+                items.push_back((mapped.message, meta));
             }
             Self {
                 items,
@@ -1559,278 +1293,196 @@ mod parity_1029 {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct StoredMsg {
-        id: i64,
-        sender_id: Option<i64>,
-        sender_name: Option<String>,
-        date: String,
-        text: Option<String>,
-        reply_to_msg_id: Option<i64>,
-        reply_to_top_id: Option<i64>,
-        reply_to_text: Option<String>,
-        forward_from_id: Option<i64>,
-        edit_date: Option<String>,
-        edit_hide: Option<i32>,
-        raw_data: Option<String>,
-        is_outgoing: i32,
-        is_pinned: i32,
-        is_deleted: i32,
-    }
+    type TableDump = BTreeMap<String, Vec<BTreeMap<String, Value>>>;
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct StoredMedia {
-        message_id: i64,
-        id: String,
-        kind: String,
-        file_name: Option<String>,
-        file_size: Option<i64>,
-        mime_type: Option<String>,
-        width: Option<i32>,
-        height: Option<i32>,
-        duration: Option<i32>,
-        downloaded: i32,
-        skip_reason: Option<String>,
-    }
+    /// Clock-time columns normalized one by one (null vs non-null is still preserved).
+    const CLOCK_COLUMNS: &[&str] = &[
+        "created_at",
+        "updated_at",
+        "download_date",
+        "first_seen",
+        "captured_at",
+        "last_sync_date",
+        "account_deleted_at",
+    ];
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct StoredUser {
-        id: i64,
-        first_name: Option<String>,
-        last_name: Option<String>,
-        username: Option<String>,
-        phone: Option<String>,
-        is_bot: i32,
-        deleted: bool,
-    }
+    /// Sync counters and per-open chat ref normalized one by one.
+    const SYNC_COUNTER_COLUMNS: &[&str] = &[
+        "last_synced_message_id",
+        "last_message_id",
+        "message_count",
+        "ref",
+    ];
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct FullSnapshot {
-        messages: Vec<StoredMsg>,
-        media: Vec<StoredMedia>,
-        users: Vec<StoredUser>,
-        custom_emoji: Vec<i64>,
-        reactions: Vec<(i64, String, i32)>,
-        reaction_history: Vec<(i64, String, i32, String)>,
-    }
+    /// Metadata keys whose values are wall-clock timestamps.
+    const CLOCK_METADATA_KEYS: &[&str] = &["last_backup_time", "stats_calculated_at"];
 
-    type MsgTuple = (
-        i64,
-        Option<i64>,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i32>,
-        Option<String>,
-        i32,
-        i32,
-        i32,
-    );
+    /// All tables that must exist and be compared whole-row between backup and gap-fill.
+    const EXPECTED_TABLES: &[&str] = &[
+        "messages",
+        "media",
+        "users",
+        "custom_emoji",
+        "reactions",
+        "reaction_history",
+        "message_versions",
+        "message_snapshots",
+        "media_versions",
+        "chats",
+        "sync_status",
+        "metadata",
+    ];
 
-    type MediaTuple = (
-        i64,
-        String,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i32>,
-        Option<i32>,
-        Option<i32>,
-        i32,
-        Option<String>,
-    );
-
-    type UserTuple = (
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i32,
-        bool,
-    );
-
-    async fn snapshot_db(db: &Database) -> FullSnapshot {
-        macro_rules! read_all {
-            ($pool:expr) => {{
-                let msgs: Vec<MsgTuple> = sqlx::query_as(
-                    "SELECT id,sender_id,sender_name,CAST(date AS TEXT),text,reply_to_msg_id,\
-                     reply_to_top_id,reply_to_text,forward_from_id,CAST(edit_date AS TEXT),\
-                     edit_hide,raw_data,is_outgoing,is_pinned,is_deleted \
-                     FROM messages WHERE account_id=1 AND chat_id=$1 AND id BETWEEN 2 AND 21 ORDER BY id",
-                )
-                .bind(GROUP)
-                .fetch_all($pool)
-                .await
-                .unwrap();
-                let media: Vec<MediaTuple> = sqlx::query_as(
-                    "SELECT message_id,id,type,file_name,file_size,mime_type,width,height,\
-                     duration,downloaded,skip_reason \
-                     FROM media WHERE account_id=1 AND chat_id=$1 AND message_id BETWEEN 2 AND 21 \
-                     ORDER BY message_id,id",
-                )
-                .bind(GROUP)
-                .fetch_all($pool)
-                .await
-                .unwrap();
-                let users: Vec<UserTuple> = sqlx::query_as(
-                    "SELECT id,first_name,last_name,username,phone,is_bot,\
-                     (account_deleted_at IS NOT NULL) \
-                     FROM users WHERE id IN ($1,$2) ORDER BY id",
-                )
-                .bind(SENDER_USER)
-                .bind(EXISTING_USER)
-                .fetch_all($pool)
-                .await
-                .unwrap();
-                let custom_emoji: Vec<i64> = sqlx::query_scalar(
-                    "SELECT document_id FROM custom_emoji ORDER BY document_id",
-                )
-                .fetch_all($pool)
-                .await
-                .unwrap();
-                let reactions: Vec<(i64, String, i32)> = sqlx::query_as(
-                    "SELECT message_id,emoji,count FROM reactions \
-                     WHERE account_id=1 AND chat_id=$1 AND message_id BETWEEN 2 AND 21 \
-                     ORDER BY message_id,emoji",
-                )
-                .bind(GROUP)
-                .fetch_all($pool)
-                .await
-                .unwrap();
-                let reaction_history: Vec<(i64, String, i32, String)> = sqlx::query_as(
-                    "SELECT message_id,emoji,count,source FROM reaction_history \
-                     WHERE account_id=1 AND chat_id=$1 AND message_id BETWEEN 2 AND 21 \
-                     ORDER BY message_id,emoji",
-                )
-                .bind(GROUP)
-                .fetch_all($pool)
-                .await
-                .unwrap();
-                FullSnapshot {
-                    messages: msgs
-                        .into_iter()
-                        .map(|r| StoredMsg {
-                            id: r.0,
-                            sender_id: r.1,
-                            sender_name: r.2,
-                            date: r.3,
-                            text: r.4,
-                            reply_to_msg_id: r.5,
-                            reply_to_top_id: r.6,
-                            reply_to_text: r.7,
-                            forward_from_id: r.8,
-                            edit_date: r.9,
-                            edit_hide: r.10,
-                            raw_data: r.11,
-                            is_outgoing: r.12,
-                            is_pinned: r.13,
-                            is_deleted: r.14,
-                        })
-                        .collect(),
-                    media: media
-                        .into_iter()
-                        .map(|r| StoredMedia {
-                            message_id: r.0,
-                            id: r.1,
-                            kind: r.2,
-                            file_name: r.3,
-                            file_size: r.4,
-                            mime_type: r.5,
-                            width: r.6,
-                            height: r.7,
-                            duration: r.8,
-                            downloaded: r.9,
-                            skip_reason: r.10,
-                        })
-                        .collect(),
-                    users: users
-                        .into_iter()
-                        .map(|r| StoredUser {
-                            id: r.0,
-                            first_name: r.1,
-                            last_name: r.2,
-                            username: r.3,
-                            phone: r.4,
-                            is_bot: r.5,
-                            deleted: r.6,
-                        })
-                        .collect(),
-                    custom_emoji,
-                    reactions,
-                    reaction_history,
-                }
-            }};
-        }
-        match db {
-            Database::Sqlite(p) => read_all!(p),
-            Database::Postgres(p) => read_all!(p),
-        }
-    }
-
-    async fn seed_existing_user(db: &Database) {
-        let sql = "INSERT INTO users(id,first_name,last_name,username,phone,is_bot) \
-                   VALUES($1,'Keep','Me','keepme','+10000000002',0)";
+    async fn dump_all_tables(db: &Database, media_root: &std::path::Path) -> TableDump {
+        let root_str = media_root.to_str().unwrap();
+        let canonical = media_root
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned));
+        let normalize_root = |s: String| {
+            let s = if let Some(ref c) = canonical {
+                s.replace(c, "<media_root>")
+            } else {
+                s
+            };
+            s.replace(root_str, "<media_root>")
+        };
+        let mut out = TableDump::new();
         match db {
             Database::Sqlite(p) => {
-                sqlx::query(sql)
-                    .bind(EXISTING_USER)
-                    .execute(p)
+                let names: Vec<(String,)> = sqlx::query_as(
+                    "SELECT name FROM sqlite_master \
+                     WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%fts%' \
+                     ORDER BY 1",
+                )
+                .fetch_all(p)
+                .await
+                .unwrap();
+                for (table,) in names {
+                    let cols: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                        "SELECT name FROM pragma_table_info('{table}')"
+                    )))
+                    .fetch_all(p)
                     .await
                     .unwrap();
+                    let obj = cols
+                        .iter()
+                        .map(|(c,)| {
+                            format!(
+                                "'{c}',CASE WHEN typeof(\"{c}\")='blob' THEN hex(\"{c}\") ELSE \"{c}\" END"
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                        "SELECT json_object({obj}) FROM \"{table}\""
+                    )))
+                    .fetch_all(p)
+                    .await
+                    .unwrap();
+                    let parsed = rows
+                        .into_iter()
+                        .map(|(raw,)| serde_json::from_str(&normalize_root(raw)).unwrap())
+                        .collect();
+                    out.insert(table, parsed);
+                }
             }
             Database::Postgres(p) => {
-                sqlx::query(sql)
-                    .bind(EXISTING_USER)
-                    .execute(p)
+                let names: Vec<(String,)> = sqlx::query_as(
+                    "SELECT table_name::text FROM information_schema.tables \
+                     WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY 1",
+                )
+                .fetch_all(p)
+                .await
+                .unwrap();
+                for (table,) in names {
+                    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                        "SELECT row_to_json(x)::text FROM \"{table}\" x"
+                    )))
+                    .fetch_all(p)
                     .await
                     .unwrap();
+                    let parsed = rows
+                        .into_iter()
+                        .map(|(raw,)| serde_json::from_str(&normalize_root(raw)).unwrap())
+                        .collect();
+                    out.insert(table, parsed);
+                }
             }
         }
+        for (table, rows) in &mut out {
+            for row in rows.iter_mut() {
+                for &col in CLOCK_COLUMNS {
+                    if let Some(v) = row.get_mut(col)
+                        && !v.is_null()
+                    {
+                        *v = Value::String("<clock>".into());
+                    }
+                }
+                if matches!(table.as_str(), "chats" | "sync_status") {
+                    for &col in SYNC_COUNTER_COLUMNS {
+                        if let Some(v) = row.get_mut(col)
+                            && !v.is_null()
+                        {
+                            *v = Value::String("<sync_counter>".into());
+                        }
+                    }
+                }
+                if table == "metadata"
+                    && let Some(Value::String(key)) = row.get("key").cloned()
+                {
+                    if CLOCK_METADATA_KEYS.contains(&key.as_str()) {
+                        if let Some(v) = row.get_mut("value") {
+                            *v = Value::String("<clock>".into());
+                        }
+                    } else if key == "cached_stats"
+                        && let Some(Value::String(raw_json)) = row.get("value").cloned()
+                        && let Ok(parsed) = serde_json::from_str::<Value>(&raw_json)
+                    {
+                        row.insert("value".into(), parsed);
+                    }
+                }
+                if matches!(table.as_str(), "reactions" | "reaction_history") {
+                    row.remove("id");
+                }
+            }
+            rows.sort_by_key(|r| serde_json::to_string(r).unwrap());
+        }
+        out
     }
 
-    async fn seed_gap_db(db: &Database) {
-        seed_existing_user(db).await;
-        macro_rules! seed {
-            ($p:expr) => {{
-                sqlx::query(
-                    "INSERT INTO chats(account_id,id,type,title,ref,last_synced_message_id) \
-                     VALUES(1,$1,'supergroup','Test Group','gap-ref',60)",
-                )
-                .bind(GROUP)
-                .execute($p)
-                .await
-                .unwrap();
-                for id in [1_i64, 60] {
-                    sqlx::query(
-                        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) \
-                         VALUES(1,$1,$2,CURRENT_TIMESTAMP,0,0)",
-                    )
-                    .bind(GROUP)
-                    .bind(id)
-                    .execute($p)
-                    .await
-                    .unwrap();
+    async fn seed_existing_users(db: &Database) {
+        let sql = "INSERT INTO users(id,first_name,last_name,username,phone,is_bot) \
+                   VALUES($1,$2,$3,$4,$5,0)";
+        let rows = [
+            (EXISTING_USER, "Keep", "Me", "keepme", "+10000000002"),
+            (NO_PROFILE_USER, "Nine", "Kept", "nine", "+10000000008"),
+        ];
+        for (id, first, last, username, phone) in rows {
+            match db {
+                Database::Sqlite(p) => {
+                    sqlx::query(sql)
+                        .bind(id)
+                        .bind(first)
+                        .bind(last)
+                        .bind(username)
+                        .bind(phone)
+                        .execute(p)
+                        .await
+                        .unwrap();
                 }
-                sqlx::query(
-                    "INSERT INTO sync_status(account_id,chat_id,last_message_id,message_count) \
-                     VALUES(1,$1,60,2)",
-                )
-                .bind(GROUP)
-                .execute($p)
-                .await
-                .unwrap();
-            }};
-        }
-        match db {
-            Database::Sqlite(p) => seed!(p),
-            Database::Postgres(p) => seed!(p),
+                Database::Postgres(p) => {
+                    sqlx::query(sql)
+                        .bind(id)
+                        .bind(first)
+                        .bind(last)
+                        .bind(username)
+                        .bind(phone)
+                        .execute(p)
+                        .await
+                        .unwrap();
+                }
+            }
         }
     }
 
@@ -1838,16 +1490,22 @@ mod parity_1029 {
         db_b: &Database,
         db_g: &Database,
         root: &std::path::Path,
-    ) -> (Vec<(&'static str, e::Message)>, FullSnapshot, FullSnapshot) {
+    ) -> (Vec<(&'static str, e::Message)>, TableDump, TableDump) {
         let cases = synthetic_messages();
         let names = synthetic_names();
         let profiles = synthetic_profiles();
         let raw_msgs: Vec<e::Message> = cases.iter().map(|(_, m)| m.clone()).collect();
+        let boundary_first: e::Message = base_msg(1, "boundary first").into();
+        let boundary_last: e::Message = base_msg(60, "boundary last").into();
+        let mut all_msgs = Vec::with_capacity(raw_msgs.len() + 2);
+        all_msgs.push(boundary_first.clone());
+        all_msgs.extend(raw_msgs.clone());
+        all_msgs.push(boundary_last.clone());
         let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
             .unwrap()
             .naive_utc();
 
-        // 1) Normal backup (including map preview download for msg 8 location)
+        // 1) Normal backup (with real ta_capture::convert mapper + map preview capture)
         let mut config_b = Config::from_map([
             ("BATCH_SIZE", "50"),
             ("GAP_THRESHOLD", "1"),
@@ -1857,13 +1515,14 @@ mod parity_1029 {
         .unwrap();
         config_b.backup_path = root.join("backup_cfg");
         config_b.media_path = root.join("media_b");
-        seed_existing_user(db_b).await;
-        let archive_b = Archive::open(db_b.clone(), root.join("media_b"), OWNER, 1, "b")
+        seed_existing_users(db_b).await;
+        let archive_b = Archive::open(db_b.clone(), root.join("media_b"), OWNER, 1, "acc")
             .await
             .unwrap();
-        let mut client = BackupClient::from_tl(&raw_msgs, &names, &profiles);
+        let scoped_b = config_b.for_account(1).unwrap();
+        let mut client_b = BackupClient::from_tl(&all_msgs, &names, &profiles, &scoped_b, OWNER);
         archive_b
-            .sweep(&mut client, now, std::num::NonZeroUsize::new(50).unwrap())
+            .sweep(&mut client_b, now, std::num::NonZeroUsize::new(50).unwrap())
             .await
             .unwrap();
         let map_src = GapSource {
@@ -1878,37 +1537,50 @@ mod parity_1029 {
                 && let Some(loc) = Location::from_message(GROUP, m)
             {
                 previews_b
-                    .capture(
-                        db_b,
-                        1,
-                        &config_b.for_account(1).unwrap(),
-                        Some(&map_src),
-                        loc,
-                    )
+                    .capture(db_b, 1, &scoped_b, Some(&map_src), loc)
                     .await
                     .unwrap();
             }
         }
+        ta_viewer_stats::calculate_and_store_statistics(db_b, Some(config_b.backup_path.clone()))
+            .await
+            .unwrap();
 
-        // 2) Gap-fill with matching config (MAX_MEDIA_SIZE_MB=1, DOWNLOAD_MEDIA_TYPES excludes video)
-        let mut config = Config::from_map([
+        // 2) Gap-fill: seed only boundaries [1, 60] via backup, then recover [2..=22] via Scan::run
+        let mut config_g = Config::from_map([
             ("BATCH_SIZE", "50"),
             ("GAP_THRESHOLD", "1"),
             ("MAX_MEDIA_SIZE_MB", "1"),
             ("DOWNLOAD_MEDIA_TYPES", "photo,document"),
         ])
         .unwrap();
-        config.backup_path = root.join("gap_cfg");
-        config.media_path = root.join("media_g");
-        let archive_g = Archive::open(db_g.clone(), root.join("media_g"), OWNER, 1, "g")
+        config_g.backup_path = root.join("gap_cfg");
+        config_g.media_path = root.join("media_g");
+        seed_existing_users(db_g).await;
+        let archive_g = Archive::open(db_g.clone(), root.join("media_g"), OWNER, 1, "acc")
             .await
             .unwrap();
-        seed_gap_db(db_g).await;
+        let scoped_g = config_g.for_account(1).unwrap();
+        let mut seed_client = BackupClient::from_tl(
+            &[boundary_first, boundary_last],
+            &names,
+            &profiles,
+            &scoped_g,
+            OWNER,
+        );
+        archive_g
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
 
         let scan = Scan {
             db: db_g,
             archive: &archive_g,
-            config: config.for_account(1).unwrap(),
+            config: scoped_g,
             owner: OWNER,
             source: GapSource {
                 messages: raw_msgs.clone(),
@@ -1918,136 +1590,120 @@ mod parity_1029 {
             },
         };
         let report = scan.run(Some(GROUP)).await.unwrap();
+        assert_eq!(report.errors, 0, "gap-fill had errors: {report:?}");
+        assert_eq!(
+            report.skipped_messages, 0,
+            "gap-fill skipped messages: {report:?}"
+        );
         assert_eq!(report.total_recovered, cases.len());
 
-        (cases, snapshot_db(db_b).await, snapshot_db(db_g).await)
+        let snap_b = dump_all_tables(db_b, &config_b.media_path).await;
+        let snap_g = dump_all_tables(db_g, &config_g.media_path).await;
+        (cases, snap_b, snap_g)
     }
 
-    fn assert_full_message_rows(
+    fn assert_all_tables_equal(
         cases: &[(&'static str, e::Message)],
-        snap_b: &FullSnapshot,
-        snap_g: &FullSnapshot,
+        snap_b: &TableDump,
+        snap_g: &TableDump,
     ) {
+        for &table in EXPECTED_TABLES {
+            assert!(
+                snap_b.contains_key(table) && snap_g.contains_key(table),
+                "expected table {table} in both dumps"
+            );
+        }
         let mut diffs = Vec::new();
-        for ((kind, _), (b, g)) in cases
-            .iter()
-            .zip(snap_b.messages.iter().zip(snap_g.messages.iter()))
-        {
-            if b != g {
+        for (table, rows_b) in snap_b {
+            let rows_g = &snap_g[table];
+            if rows_b != rows_g {
                 diffs.push(format!(
-                    "msg {} ({kind}):\n  backup={b:?}\n  gap   ={g:?}",
-                    b.id
+                    "table {table} ({} vs {} rows):\n  backup={:?}\n  gap   ={:?}",
+                    rows_b.len(),
+                    rows_g.len(),
+                    rows_b,
+                    rows_g
                 ));
             }
         }
         assert!(
             diffs.is_empty(),
-            "gap-fill message rows diverged from backup ({} diffs):\n{}",
+            "gap-fill diverged from backup across whole-row table comparison ({} diffs):\n{}",
             diffs.len(),
             diffs.join("\n")
         );
-    }
 
-    fn assert_side_tables(snap_b: &FullSnapshot, snap_g: &FullSnapshot) {
-        let mut diffs = Vec::new();
-        if snap_b.media != snap_g.media {
-            diffs.push(format!(
-                "media:\n  backup={:?}\n  gap   ={:?}",
-                snap_b.media, snap_g.media
-            ));
-        }
-        if snap_b.users != snap_g.users {
-            diffs.push(format!(
-                "users:\n  backup={:?}\n  gap   ={:?}",
-                snap_b.users, snap_g.users
-            ));
-        }
-        if snap_b.custom_emoji != snap_g.custom_emoji {
-            diffs.push(format!(
-                "custom_emoji:\n  backup={:?}\n  gap   ={:?}",
-                snap_b.custom_emoji, snap_g.custom_emoji
-            ));
-        }
-        if snap_b.reactions != snap_g.reactions {
-            diffs.push(format!(
-                "reactions:\n  backup={:?}\n  gap   ={:?}",
-                snap_b.reactions, snap_g.reactions
-            ));
-        }
-        if snap_b.reaction_history != snap_g.reaction_history {
-            diffs.push(format!(
-                "reaction_history:\n  backup={:?}\n  gap   ={:?}",
-                snap_b.reaction_history, snap_g.reaction_history
-            ));
-        }
-        assert!(
-            diffs.is_empty(),
-            "gap-fill side tables diverged from backup ({} diffs):\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-        // Positive non-vacuous checks: map preview downloaded, skip_reasons recorded,
-        // custom_emoji & min-reactions saved, and existing user profile not clobbered.
-        assert!(
-            snap_g
-                .media
+        // Positive non-vacuous checks across messages, media (including telegram_file_id on skipped media),
+        // users (including NO_PROFILE_USER "Nine"), custom_emoji, and reactions.
+        assert_eq!(snap_g["messages"].len(), cases.len() + 2);
+        let msg_row = |id: i64| {
+            snap_g["messages"]
                 .iter()
-                .any(|m| m.message_id == 8 && m.kind == "geo" && m.downloaded == 1),
-            "expected downloaded geo map preview for msg 8"
-        );
-        assert!(
-            snap_g
-                .media
+                .find(|r| r["id"].as_i64() == Some(id))
+                .expect("message row present")
+        };
+        assert!(msg_row(2)["deleted_at"].is_null());
+        assert_eq!(msg_row(20)["text"].as_str(), Some("cut-off full text"));
+
+        let media_row = |msg_id: i64| {
+            snap_g["media"]
                 .iter()
-                .any(|m| m.message_id == 18 && m.skip_reason.as_deref() == Some("oversize")),
-            "expected oversize skip_reason for msg 18"
-        );
+                .find(|r| r["message_id"].as_i64() == Some(msg_id))
+                .expect("media row present")
+        };
+        assert_eq!(media_row(8)["type"].as_str(), Some("geo"));
+        assert_eq!(media_row(8)["downloaded"].as_i64(), Some(1));
+        assert!(media_row(10)["file_path"].as_str().is_some());
+        assert!(media_row(10)["content_hash"].as_str().is_some());
+        // 5(c): telegram_file_id on skipped media rows
+        assert_eq!(media_row(18)["skip_reason"].as_str(), Some("oversize"));
+        assert_eq!(media_row(18)["telegram_file_id"].as_str(), Some("9003"));
+        assert_eq!(media_row(19)["skip_reason"].as_str(), Some("filtered"));
+        assert_eq!(media_row(19)["telegram_file_id"].as_str(), Some("9004"));
+
+        assert!(!snap_g["custom_emoji"].is_empty());
         assert!(
-            snap_g
-                .media
+            snap_g["reactions"]
                 .iter()
-                .any(|m| m.message_id == 19 && m.skip_reason.as_deref() == Some("filtered")),
-            "expected filtered skip_reason for msg 19"
+                .any(|r| r["message_id"].as_i64() == Some(21) && r["removed_at"].is_null())
         );
-        assert!(
-            !snap_g.custom_emoji.is_empty(),
-            "expected custom_emoji rows"
-        );
-        assert!(
-            snap_g.reactions.iter().any(|r| r.0 == 21),
-            "expected min=true reaction row for msg 21"
-        );
-        assert!(
-            snap_g
-                .users
+
+        // 5(a): EXISTING_USER and NO_PROFILE_USER ("Nine") must both be preserved intact.
+        let user_row = |id: i64| {
+            snap_g["users"]
                 .iter()
-                .any(|u| u.id == EXISTING_USER && u.username.as_deref() == Some("keepme")),
-            "expected EXISTING_USER profile preserved without NULL overwrite"
+                .find(|r| r["id"].as_i64() == Some(id))
+                .expect("user row present")
+        };
+        assert_eq!(user_row(EXISTING_USER)["username"].as_str(), Some("keepme"));
+        assert_eq!(
+            user_row(NO_PROFILE_USER)["first_name"].as_str(),
+            Some("Nine")
+        );
+        assert_eq!(
+            user_row(NO_PROFILE_USER)["last_name"].as_str(),
+            Some("Kept")
+        );
+        assert_eq!(user_row(NO_PROFILE_USER)["username"].as_str(), Some("nine"));
+        assert_eq!(
+            user_row(NO_PROFILE_USER)["phone"].as_str(),
+            Some("+10000000008")
         );
     }
 
     #[tokio::test]
-    async fn gap_fill_matches_backup_full_message_rows_sqlite() {
+    async fn gap_fill_matches_backup_whole_rows_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let db_b = Database::connect("sqlite::memory:").await.unwrap();
         db_b.migrate().await.unwrap();
         let db_g = Database::connect("sqlite::memory:").await.unwrap();
         db_g.migrate().await.unwrap();
         let (cases, snap_b, snap_g) = capture_both(&db_b, &db_g, dir.path()).await;
-        assert_full_message_rows(&cases, &snap_b, &snap_g);
+        assert_all_tables_equal(&cases, &snap_b, &snap_g);
     }
 
-    #[tokio::test]
-    async fn gap_fill_matches_backup_side_tables_sqlite() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_b = Database::connect("sqlite::memory:").await.unwrap();
-        db_b.migrate().await.unwrap();
-        let db_g = Database::connect("sqlite::memory:").await.unwrap();
-        db_g.migrate().await.unwrap();
-        let (_, snap_b, snap_g) = capture_both(&db_b, &db_g, dir.path()).await;
-        assert_side_tables(&snap_b, &snap_g);
-    }
-
+    /// 5(b): reactions with min=true through `fill_range` must not overwrite stored reactions,
+    /// and a newer listener edit must not be overwritten by an older gap-fill message.
     #[tokio::test]
     async fn gap_fill_preserves_newer_listener_edit_and_min_reactions_guard() {
         let dir = tempfile::tempdir().unwrap();
@@ -2055,10 +1711,32 @@ mod parity_1029 {
         db.migrate().await.unwrap();
         let mut config = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
         config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
         let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "g")
             .await
             .unwrap();
-        seed_gap_db(&db).await;
+        seed_existing_users(&db).await;
+        let scoped = config.for_account(1).unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[base_msg(1, "first").into(), base_msg(60, "last").into()],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
 
         let Database::Sqlite(pool) = &db else {
             unreachable!()
@@ -2112,42 +1790,25 @@ mod parity_1029 {
             }
             .into(),
         );
-        let scoped = config.for_account(1).unwrap();
-        let names = synthetic_names();
-        let source = GapSource {
-            messages: vec![older.clone().into()],
-            names: names.clone(),
-            profiles: synthetic_profiles(),
-            done: Mutex::new(false),
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: GapSource {
+                messages: vec![older.into()],
+                names,
+                profiles,
+                done: Mutex::new(false),
+            },
         };
-        let (mapped, meta) = ta_capture::convert(older.into(), &names, &scoped, OWNER, GROUP)
-            .unwrap()
-            .unwrap();
-        let mut dl = telegram::DownloadOnly {
-            received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
-                .unwrap()
-                .naive_utc(),
-            source: &source,
-            peer: PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref(),
-            message: 5,
-            file: mapped.file,
-            metadata: Some(meta),
-            config: &scoped.base.media,
-        };
-        let prepared = archive
-            .prepare_recovery(GROUP, mapped.message, &mut dl)
+        let peer = PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref();
+        let mut skipped = 0;
+        let _ = scan
+            .fill_range(peer, GROUP, 1, 60, &mut skipped)
             .await
             .unwrap();
-        archive
-            .recover(
-                GROUP,
-                &[prepared],
-                chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
-                    .unwrap()
-                    .naive_utc(),
-            )
-            .await
-            .unwrap();
+        assert_eq!(skipped, 0);
 
         let (text, edit_date): (String, String) = sqlx::query_as(
             "SELECT text,CAST(edit_date AS TEXT) FROM messages WHERE account_id=1 AND chat_id=$1 AND id=5",
@@ -2167,13 +1828,498 @@ mod parity_1029 {
         .unwrap();
         assert_eq!(versions, vec![("older gap text".into(), "backup".into())]);
         let rx: Vec<(String, i32)> = sqlx::query_as(
-            "SELECT emoji,count FROM reactions WHERE account_id=1 AND chat_id=$1 AND message_id=5 ORDER BY emoji",
+            "SELECT emoji,count FROM reactions WHERE account_id=1 AND chat_id=$1 AND message_id=5 AND removed_at IS NULL ORDER BY emoji",
         )
         .bind(GROUP)
         .fetch_all(pool)
         .await
         .unwrap();
         assert_eq!(rx, vec![("👍".into(), 9)]);
+    }
+
+    struct RecordingSource {
+        messages: Vec<e::Message>,
+        names: ta_capture::Names,
+        profiles: HashMap<i64, SenderProfile>,
+        log: Mutex<Vec<String>>,
+        flood: bool,
+        media_bytes: Vec<u8>,
+    }
+
+    impl ta_assets::map::Source for RecordingSource {
+        async fn dc(&self) -> ta_telegram::Result<i32> {
+            self.log.lock().unwrap().push("dc".into());
+            Ok(4)
+        }
+        async fn chunk(
+            &self,
+            _: i32,
+            _: &t::InputWebFileGeoPointLocation,
+            _: i32,
+        ) -> ta_telegram::Result<(i32, Vec<u8>)> {
+            self.log.lock().unwrap().push("map".into());
+            if self.flood {
+                return Err(ta_telegram::Error::Flood {
+                    seconds: 3600,
+                    premium: false,
+                });
+            }
+            Ok((4, vec![0xff, 0xd8, 0xff, 1]))
+        }
+    }
+
+    impl Source for RecordingSource {
+        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
+            Ok(Some(Entity {
+                peer: PeerId::from_bot_api_dialog_id(chat)
+                    .unwrap()
+                    .to_ambient_ref(),
+                name: "Test Group".into(),
+            }))
+        }
+        async fn page(&self, _: PeerRef, after: i32, before: i32) -> Result<Page> {
+            Ok(Page {
+                received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+                    .unwrap()
+                    .naive_utc(),
+                messages: self
+                    .messages
+                    .iter()
+                    .filter(|m| m.id() > after && m.id() < before)
+                    .cloned()
+                    .collect(),
+                names: self.names.clone(),
+                profiles: self.profiles.clone(),
+                next: None,
+            })
+        }
+        async fn rich(&self, _: PeerRef, id: i32) -> ta_telegram::Result<Vec<e::Message>> {
+            self.log.lock().unwrap().push(format!("rich {id}"));
+            if self.flood {
+                return Err(ta_telegram::Error::Flood {
+                    seconds: 3600,
+                    premium: false,
+                });
+            }
+            Ok(vec![])
+        }
+        async fn download_to(
+            &self,
+            _: PeerRef,
+            _: i64,
+            _: &ta_capture::Attachment,
+            _: &MediaConfig,
+            path: &std::path::Path,
+        ) -> Result<()> {
+            std::fs::write(path, &self.media_bytes)?;
+            Ok(())
+        }
+    }
+
+    /// Round-2 point 1: rich_paused and Previews::history() must persist across gaps in a run.
+    #[tokio::test]
+    async fn flood_wait_pauses_rich_and_map_across_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
+        let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "g")
+            .await
+            .unwrap();
+        let scoped = config.for_account(1).unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[
+                base_msg(1, "a").into(),
+                base_msg(10, "b").into(),
+                base_msg(20, "c").into(),
+                base_msg(30, "d").into(),
+            ],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let part = |id| {
+            let mut m = base_msg(id, "");
+            m.rich_message = Some(rich_tree("cut", true));
+            e::Message::from(m)
+        };
+        let place = |id| {
+            let mut m = base_msg(id, "");
+            m.media = Some(
+                t::MessageMediaGeo {
+                    geo: t::GeoPoint {
+                        long: -3.7,
+                        lat: f64::from(id),
+                        access_hash: 1,
+                        accuracy_radius: Some(10),
+                    }
+                    .into(),
+                }
+                .into(),
+            );
+            e::Message::from(m)
+        };
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: RecordingSource {
+                messages: vec![
+                    part(2),
+                    part(3),
+                    place(4),
+                    place(5),
+                    part(12),
+                    place(13),
+                    part(22),
+                    place(23),
+                ],
+                names,
+                profiles,
+                log: Mutex::new(vec![]),
+                flood: true,
+                media_bytes: vec![],
+            },
+        };
+        let report = scan.run(Some(GROUP)).await.unwrap();
+        assert_eq!(report.total_recovered, 8);
+        assert_eq!(
+            *scan.source.log.lock().unwrap(),
+            vec!["rich 2", "dc", "map"],
+            "FloodWait pause must persist across all three gaps"
+        );
+    }
+
+    /// Round-2 point 2: topic filter runs before rich_message fetch, matching backup and 9.15.1.
+    #[tokio::test]
+    async fn skipped_topic_does_not_fetch_rich_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config = Config::from_map([
+            ("BATCH_SIZE", "50"),
+            ("GAP_THRESHOLD", "1"),
+            ("SKIP_TOPIC_IDS", "-1001234567890:100"),
+        ])
+        .unwrap();
+        config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
+        let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "g")
+            .await
+            .unwrap();
+        let scoped = config.for_account(1).unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let mut hidden = base_msg(2, "");
+        hidden.rich_message = Some(rich_tree("cut", true));
+        let mut reply: t::MessageReplyHeader =
+            t::MessageReplyHeader::from_bytes(&[0; 256]).unwrap();
+        reply.forum_topic = true;
+        reply.reply_to_msg_id = Some(100);
+        hidden.reply_to = Some(reply.into());
+
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: RecordingSource {
+                messages: vec![hidden.into()],
+                names,
+                profiles,
+                log: Mutex::new(vec![]),
+                flood: false,
+                media_bytes: vec![],
+            },
+        };
+        let report = scan.run(Some(GROUP)).await.unwrap();
+        assert_eq!(report.total_recovered, 0);
+        assert!(
+            scan.source.log.lock().unwrap().is_empty(),
+            "skipped topic must not send a rich request: {:?}",
+            *scan.source.log.lock().unwrap()
+        );
+    }
+
+    /// Round-2 point 3: an absent reaction list counts as empty and reconciles stale stored reactions.
+    #[tokio::test]
+    async fn absent_reactions_clear_stale_stored_reactions_on_gap_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config = Config::from_map([("BATCH_SIZE", "50"), ("GAP_THRESHOLD", "1")]).unwrap();
+        config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
+        let archive = Archive::open(db.clone(), dir.path().join("media"), OWNER, 1, "g")
+            .await
+            .unwrap();
+        let scoped = config.for_account(1).unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let stale_ts = chrono::DateTime::from_timestamp((BASE_TS - 3600).into(), 0)
+            .unwrap()
+            .naive_utc();
+        sqlx::query(
+            "INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,is_outgoing,is_pinned) \
+             VALUES(1,$1,5,$2,'Test User',$3,'with stale reaction',0,0)",
+        )
+        .bind(GROUP)
+        .bind(SENDER_USER)
+        .bind(stale_ts)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO reactions(account_id,chat_id,message_id,emoji,count,created_at) \
+             VALUES(1,$1,5,'👍',4,$2)",
+        )
+        .bind(GROUP)
+        .bind(stale_ts)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let mut absent = base_msg(5, "with stale reaction");
+        absent.reactions = None;
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: RecordingSource {
+                messages: vec![absent.into()],
+                names,
+                profiles,
+                log: Mutex::new(vec![]),
+                flood: false,
+                media_bytes: vec![],
+            },
+        };
+        let peer = PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref();
+        let mut skipped = 0;
+        let _ = scan
+            .fill_range(peer, GROUP, 1, 10, &mut skipped)
+            .await
+            .unwrap();
+
+        let active: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT emoji,count FROM reactions \
+             WHERE account_id=1 AND chat_id=$1 AND message_id=5 AND removed_at IS NULL",
+        )
+        .bind(GROUP)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert!(
+            active.is_empty(),
+            "absent reaction list must reconcile stale stored reactions as empty, got {active:?}"
+        );
+    }
+
+    /// Round-2 point 4: open_archive must apply DEDUPLICATE_MEDIA=false and THUMBNAIL_CACHE_DIR.
+    #[tokio::test]
+    async fn open_archive_honors_deduplicate_media_false_and_thumbnail_cache_dir() {
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_dir = dir.path().join("custom_thumbs");
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config = Config::from_map([
+            ("BATCH_SIZE", "50"),
+            ("GAP_THRESHOLD", "1"),
+            ("DEDUPLICATE_MEDIA", "false"),
+            ("THUMBNAIL_CACHE_DIR", thumb_dir.to_str().unwrap()),
+        ])
+        .unwrap();
+        config.backup_path = dir.path().to_owned();
+        config.media_path = dir.path().join("media");
+        let scoped = config.for_account(1).unwrap();
+        let archive = open_archive(&db, OWNER, &scoped).await.unwrap();
+        let names = synthetic_names();
+        let profiles = synthetic_profiles();
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        let mut seed_client = BackupClient::from_tl(
+            &[base_msg(1, "a").into(), base_msg(10, "b").into()],
+            &names,
+            &profiles,
+            &scoped,
+            OWNER,
+        );
+        archive
+            .sweep(
+                &mut seed_client,
+                now,
+                std::num::NonZeroUsize::new(50).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let png_doc = |id: i32, doc_id: i64, fname: &str| {
+            let mut m = base_msg(id, fname);
+            m.media = Some(
+                t::MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: false,
+                    round: false,
+                    voice: false,
+                    document: Some(
+                        t::Document {
+                            id: doc_id,
+                            access_hash: 0,
+                            file_reference: vec![1],
+                            date: BASE_TS + id,
+                            mime_type: "image/png".into(),
+                            size: ONE_BY_ONE_PNG.len() as i64,
+                            thumbs: None,
+                            video_thumbs: None,
+                            dc_id: 2,
+                            attributes: vec![
+                                t::DocumentAttributeFilename {
+                                    file_name: fname.into(),
+                                }
+                                .into(),
+                            ],
+                        }
+                        .into(),
+                    ),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                }
+                .into(),
+            );
+            e::Message::from(m)
+        };
+        let scan = Scan {
+            db: &db,
+            archive: &archive,
+            config: scoped,
+            owner: OWNER,
+            source: RecordingSource {
+                messages: vec![png_doc(2, 9501, "a.png"), png_doc(3, 9502, "b.png")],
+                names,
+                profiles,
+                log: Mutex::new(vec![]),
+                flood: false,
+                media_bytes: ONE_BY_ONE_PNG.to_vec(),
+            },
+        };
+        let report = scan.run(Some(GROUP)).await.unwrap();
+        assert_eq!(report.total_recovered, 2);
+
+        // DEDUPLICATE_MEDIA=false: no _shared directory and neither stored file is a symlink.
+        assert!(
+            !config.media_path.join("_shared").exists(),
+            "DEDUPLICATE_MEDIA=false must not create _shared directory"
+        );
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT file_path FROM media WHERE account_id=1 AND chat_id=$1 ORDER BY message_id",
+        )
+        .bind(GROUP)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(paths.len(), 2);
+        for p in &paths {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            assert!(
+                !meta.file_type().is_symlink(),
+                "DEDUPLICATE_MEDIA=false must store regular files, not symlink {p}"
+            );
+        }
+
+        // THUMBNAIL_CACHE_DIR: pre-generated thumbnails must land in custom_thumbs, not media/.thumbnails.
+        let mut thumb_files = Vec::new();
+        for entry in std::fs::read_dir(&thumb_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                for sub in std::fs::read_dir(&path).unwrap() {
+                    thumb_files.push(sub.unwrap().path());
+                }
+            } else {
+                thumb_files.push(path);
+            }
+        }
+        assert!(
+            !thumb_files.is_empty(),
+            "THUMBNAIL_CACHE_DIR must receive pre-generated thumbnails"
+        );
+        assert!(
+            !config.media_path.join(".thumbnails").exists(),
+            "default media/.thumbnails must not be used when THUMBNAIL_CACHE_DIR is set"
+        );
     }
 
     #[cfg(unix)]
@@ -2264,21 +2410,10 @@ mod parity_1029 {
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "needs initdb, pg_ctl and pg_trgm"]
-    async fn gap_fill_matches_backup_full_message_rows_postgres() {
+    async fn gap_fill_matches_backup_whole_rows_postgres() {
         with_postgres_pair(async |db_b, db_g, root| {
             let (cases, snap_b, snap_g) = capture_both(&db_b, &db_g, root).await;
-            assert_full_message_rows(&cases, &snap_b, &snap_g);
-        })
-        .await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "needs initdb, pg_ctl and pg_trgm"]
-    async fn gap_fill_matches_backup_side_tables_postgres() {
-        with_postgres_pair(async |db_b, db_g, root| {
-            let (_, snap_b, snap_g) = capture_both(&db_b, &db_g, root).await;
-            assert_side_tables(&snap_b, &snap_g);
+            assert_all_tables_equal(&cases, &snap_b, &snap_g);
         })
         .await;
     }

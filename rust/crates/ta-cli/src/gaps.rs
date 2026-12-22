@@ -142,14 +142,12 @@ pub(super) async fn run(ctx: Context<'_>, chat_id: Option<i64>) -> HandlerResult
 }
 
 /// Borrowed clients remain connected. Only the command owns shutdown.
-pub(super) async fn scan_account(
+async fn open_archive(
     db: &Database,
-    client: &Account,
-    config: AccountScopedConfig<'_>,
-    chat_id: Option<i64>,
-) -> Result<Summary> {
-    let owner = client.me().id();
-    let archive = Archive::open(
+    owner: i64,
+    config: &AccountScopedConfig<'_>,
+) -> Result<Archive> {
+    Archive::open(
         db.clone(),
         config.base.media_path.clone(),
         owner,
@@ -160,7 +158,17 @@ pub(super) async fn scan_account(
             .map_err(|_| Error::Invalid)?,
         &config.account.label,
     )
-    .await?;
+    .await
+}
+
+pub(super) async fn scan_account(
+    db: &Database,
+    client: &Account,
+    config: AccountScopedConfig<'_>,
+    chat_id: Option<i64>,
+) -> Result<Summary> {
+    let owner = client.me().id();
+    let archive = open_archive(db, owner, &config).await?;
     Scan {
         db,
         archive: &archive,
