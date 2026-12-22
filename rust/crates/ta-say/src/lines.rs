@@ -10,6 +10,9 @@ use std::{
 /// `telegram_archive.*` is a target that already has its name of 9.x.
 const PRINTED: [&str; 3] = ["ta_notify", "ta_thumbnails", "telegram_archive"];
 
+/// The statements that DB_ECHO asks for. Their text holds no bound value.
+const ECHO: &str = "sqlx::query";
+
 struct Lines {
     /// The viewer's times carry milliseconds, as in 9.x.
     time: &'static str,
@@ -72,21 +75,23 @@ fn logged(level: Level, target: &'static str, text: fmt::Arguments<'_>) -> bool 
 
 impl Log for Lines {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata
-            .target()
-            .split([':', '.'])
-            .next()
-            .is_some_and(|part| PRINTED.contains(&part))
+        let target = metadata.target();
+        let part = target.split([':', '.']).next();
+        target == ECHO || part.is_some_and(|part| PRINTED.contains(&part))
     }
 
     fn log(&self, record: &Record<'_>) {
         if self.enabled(record.metadata()) {
             let time = chrono::Local::now().format(self.time);
-            let name = record.target().replace("::", ".");
+            let echo = record.target() == ECHO;
+            let name = if echo { "db.base" } else { record.target() };
+            let name = name.replace("::", ".");
             let name = ["telegram_archive.", "ta_", "notify."]
                 .iter()
                 .fold(&*name, |name, part| name.trim_start_matches(part));
             let level = match record.level() {
+                // They come as errors, so that no LOG_LEVEL but CRITICAL hides them.
+                Level::Error if echo => "INFO",
                 Level::Warn => "WARNING",
                 level => level.as_str(),
             };
