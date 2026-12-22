@@ -444,7 +444,7 @@ impl Subscription {
         transport: &F,
     ) -> bool
     where
-        R: Fn(&str) -> RFut + Sync,
+        R: Fn(String) -> RFut + Sync,
         RFut: std::future::Future<Output = Option<(Url, Vec<SocketAddr>)>> + Send,
         F: Fn(reqwest::Client, Url, String, Vec<u8>) -> Fut + Sync,
         Fut: std::future::Future<Output = Option<u16>> + Send,
@@ -456,7 +456,7 @@ impl Subscription {
         // Resolve DNS and build the pinned HTTP client BEFORE checking `current()`
         // so a logout or grant revocation during the lookup (up to 5 s) cancels
         // delivery before any POST is sent.
-        let Some((url, addresses)) = resolve(&self.endpoint).await else {
+        let Some((url, addresses)) = resolve(self.endpoint.clone()).await else {
             crate::log::warn("Push notification error: invalid endpoint");
             return false;
         };
@@ -694,7 +694,7 @@ async fn real_http_transport(
 }
 
 async fn deliver(app: &App, notice: Notice) {
-    deliver_with(app, notice, endpoint, real_http_transport).await;
+    deliver_with(app, notice, |raw: String| async move { endpoint(&raw).await }, real_http_transport).await;
 }
 
 pub(crate) async fn deliver_with<R, RFut, F, Fut>(
@@ -703,7 +703,7 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
     resolve: R,
     transport: F,
 ) where
-    R: Fn(&str) -> RFut + Sync,
+    R: Fn(String) -> RFut + Sync,
     RFut: std::future::Future<Output = Option<(Url, Vec<SocketAddr>)>> + Send,
     F: Fn(reqwest::Client, Url, String, Vec<u8>) -> Fut + Sync,
     Fut: std::future::Future<Output = Option<u16>> + Send,
@@ -753,9 +753,7 @@ where
     F: Fn(String, String, Vec<u8>) -> Fut + Sync,
     Fut: std::future::Future<Output = Option<u16>> + Send,
 {
-    let resolve = |raw: &str| {
-        let raw = raw.to_owned();
-        async move {
+    let resolve = |raw: String| async move {
             if let Ok(url) = Url::parse(&raw)
                 && url.scheme() == "https"
                 && url.host_str() == Some("push.example")

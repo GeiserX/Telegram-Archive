@@ -2559,9 +2559,8 @@ async fn subscription_deleted_during_lookup_sends_no_post() {
     push::deliver_with(
         &app,
         notice,
-        move |raw: &str| {
+        move |raw: String| {
             let pool = pool_for_lookup.clone();
-            let raw = raw.to_owned();
             async move {
                 // Simulate the device signing out while DNS resolution is in flight.
                 sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = $1")
