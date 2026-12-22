@@ -97,10 +97,16 @@ async fn transfer(
     let mut thumb = None;
     let ids = [id];
     let time = download_limit(policy);
+    let inside = policy.media_flood_sleep_threshold;
     for attempt in 0..refresh.max_attempts {
-        let read = waited(|| timed(Some(refresh.timeout), reader.lookup(row.chat_id, &ids))).await;
+        let read = waited(0, || {
+            timed(Some(refresh.timeout), reader.lookup(row.chat_id, &ids))
+        })
+        .await;
         let found = match read {
             Ok(Some(mut replies)) => Some(replies.remove(&id).flatten()),
+            // The message was read before: this costs the file, not its chat.
+            Err(Error::Flood { .. }) if current.is_some() => return Ok(Err(Fetch::Failed)),
             Err(e) if current.is_some() && super::refresh_passes(&e) => None,
             Err(e) => return Err(e),
             Ok(None) => None,
@@ -138,7 +144,11 @@ async fn transfer(
         let dir = tempfile::tempdir_in(&cfg.media_path)?;
         let path = dir.path().join("media");
         let options = DownloadOptions::default();
-        match waited(|| timed(time, reader.save(download, &path, &options))).await {
+        match waited(inside, || {
+            timed(time, reader.save(download, &path, &options))
+        })
+        .await
+        {
             Ok(Some(FileOutcome::Saved { .. })) => return Ok(Ok((dir, thumb))),
             Ok(Some(FileOutcome::Exists)) => return Ok(Err(Fetch::Failed)),
             Ok(None) | Err(Error::RefreshFile | Error::Size | Error::Short) => continue,
@@ -150,6 +160,8 @@ async fn transfer(
                     tokio::time::sleep(refresh.location_wait(attempt)).await;
                 }
             }
+            // As in 9.x (telegram_backup.py:2878-2881), it costs this file.
+            Err(Error::Flood { .. }) => return Ok(Err(Fetch::Failed)),
             Err(e) => return Err(e),
         }
     }
@@ -184,20 +196,31 @@ struct Telegram<'a> {
     cfg: &'a Config,
     reader: &'a Reader<'a>,
     refresh: &'a RefreshPolicy,
+    /// Chats whose messages Telegram refused with a long FloodWait.
+    flooded: Ids,
     failure: Option<Error>,
 }
 
 #[async_trait::async_trait]
 impl Fetcher for Telegram<'_> {
     async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<Fetched, Fetch> {
-        if self.failure.is_some() {
+        if self.failure.is_some() || self.flooded.contains(&row.chat_id) {
             return Err(Fetch::Unavailable);
         }
         match transfer(self.db, self.reader, self.cfg, self.refresh, row, message).await {
             Ok(result) => result,
-            Err(
-                e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
-            ) => {
+            // 9.x reads the messages of a chat together, so its other files fail
+            // too, and the next chat goes on (telegram_backup.py:2791-2797).
+            Err(e @ Error::Flood { .. }) => {
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Cannot access chat for media verification: {e}"
+                );
+                self.flooded.insert(row.chat_id);
+                Err(Fetch::Unavailable)
+            }
+            Err(e @ (Error::Stopped | Error::Unauthorized | Error::Store)) => {
                 self.failure = Some(e);
                 Err(Fetch::Unavailable)
             }
@@ -301,6 +324,7 @@ pub(super) async fn run(
         cfg,
         reader,
         refresh: RefreshPolicy::from_env(),
+        flooded: Ids::new(),
         failure: None,
     };
     let (report, repaired) = scan(db, cfg, account, skip, &mut fetcher)
@@ -717,44 +741,118 @@ mod tests {
         assert_eq!(saves, 1);
     }
 
-    // A FloodWait stops verification for the account, as on every other path.
-    // A refresh that meets one does not try the old reference again.
+    // A refresh that meets a long FloodWait does not try the old reference
+    // again. It costs the file, never the run.
     #[tokio::test]
-    async fn a_flood_during_a_refresh_stops_verification() {
+    async fn a_flood_during_a_refresh_costs_the_file() {
         let flood = || Error::Flood {
             seconds: 4000,
             premium: false,
         };
         let (result, saves, lookups) = verify_with(Refresh::Fails(flood)).await;
-        assert!(matches!(result, Err(Error::Flood { .. })), "{result:?}");
+        assert!(matches!(result, Ok(Fetch::Failed)), "{result:?}");
         assert_eq!((saves, lookups), (1, 2));
     }
 
     // As in the retry pass: the wait is outside the limits and costs nothing.
     #[tokio::test]
     async fn a_long_wait_in_verification_costs_no_attempt_and_sends_nothing() {
-        use super::super::tests::{Scripted, strict, wait};
+        use super::super::tests::{Scripted, strict, wait, wired};
+        use ta_telegram::mock::Mock;
         let (dir, db) = super::super::tests::fixture().await;
         let mut cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
         cfg.media.download_timeout_seconds = 30;
         std::fs::create_dir_all(&cfg.media_path).unwrap();
         let refresh = strict("1");
-        for seconds in [61, 3600] {
-            for steps in [
-                vec![("lookup", wait(seconds)), ("lookup", None), ("save", None)],
-                vec![("lookup", None), ("save", wait(seconds)), ("save", None)],
-            ] {
-                let source = Scripted::new(steps);
-                let done = transfer(&db, &source, &cfg, &refresh, &video(), 1).await;
-                let waits = source.done();
-                assert!(matches!(done, Ok(Ok(_))), "{seconds}");
-                assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
-            }
+        let ask = async |source: &Scripted| {
+            let mock = Mock::new(|request: &[u8]| source.answer(request));
+            let reader = wired(mock.backup(), &cfg);
+            transfer(&db, &reader, &cfg, &refresh, &video(), 1).await
+        };
+        // Both limits are 30 seconds. A download waits 50 seconds inside its
+        // own limit, as in 9.x.
+        for (seconds, steps) in [
+            (50, ["lookup", "lookup", "save"]),
+            (61, ["lookup", "lookup", "save"]),
+            (3600, ["lookup", "lookup", "save"]),
+            (61, ["lookup", "save", "save"]),
+            (3600, ["lookup", "save", "save"]),
+        ] {
+            let flooded = usize::from(steps[1] == "save");
+            let steps = steps.into_iter().enumerate();
+            let source =
+                Scripted::new(steps.map(|(i, s)| (s, wait(seconds).filter(|_| i == flooded))));
+            let done = ask(&source).await;
+            let waits = source.done();
+            assert!(matches!(done, Ok(Ok(_))), "{seconds}");
+            assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
         }
+        let source = Scripted::new((0..6).map(|_| ("lookup", wait(5))));
+        let done = ask(&source).await;
+        assert_eq!(source.done().len(), 5);
+        assert!(matches!(done, Err(Error::Flood { .. })));
         let source = Scripted::new([("lookup", wait(3601))]);
-        let done = transfer(&db, &source, &cfg, &refresh, &video(), 1).await;
+        let done = ask(&source).await;
         assert!(source.done().is_empty());
         assert!(matches!(done, Err(Error::Flood { seconds: 3601, .. })));
+        let source = Scripted::new([("lookup", None), ("save", wait(3601))]);
+        let done = ask(&source).await;
+        assert!(source.done().is_empty());
+        assert!(matches!(done, Ok(Err(Fetch::Failed))));
+    }
+
+    // Two files of chat 7 and one of chat 8 are missing. As in 9.x
+    // (telegram_backup.py:2791-2797), a chat whose messages can not be read
+    // fails with one request, and its rows stay as they are.
+    #[tokio::test]
+    async fn a_long_wait_costs_verification_one_chat_or_one_file() {
+        use super::super::tests::{chunk, found, sql, wired};
+        use ta_telegram::mock::Mock;
+        let other = || {
+            let mut m = document(41, 3);
+            m.peer_id = ta_telegram::PeerId::user(8).unwrap().into();
+            Ok(found(m))
+        };
+        let flood = || Err((420, "FLOOD_WAIT_4000".to_owned()));
+        let refused = || Err((401, "SESSION_REVOKED".to_owned()));
+        let file = || Ok(chunk(b"abc".to_vec()));
+        let cases = [
+            (vec![flood(), other(), file()], Some((1, 2, 0))),
+            // The first file of chat 7 fails and waits for the retry pass.
+            (
+                vec![
+                    Ok(found(document(41, 3))),
+                    flood(),
+                    flood(),
+                    other(),
+                    file(),
+                ],
+                Some((1, 2, 1)),
+            ),
+            (vec![refused()], None),
+        ];
+        for (replies, expected) in cases {
+            let (dir, db) = super::super::tests::fixture().await;
+            sql(
+                &db,
+                "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+                   VALUES (1,7,2,CURRENT_TIMESTAMP,0,0);
+                 INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,
+                   file_size,downloaded,telegram_file_id)
+                   VALUES (1,7,2,'v2','video','second','7/second',3,1,'41');",
+            )
+            .await;
+            let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+            for chat in ["7", "8"] {
+                std::fs::create_dir_all(cfg.media_path.join(chat)).unwrap();
+            }
+            let left = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+            let mock = Mock::new(|_: &[u8]| left.lock().unwrap().pop_front().unwrap());
+            let r = run(&db, &wired(mock.backup(), &cfg), &cfg, 1, Ids::new()).await;
+            assert!(left.lock().unwrap().is_empty(), "{expected:?}");
+            let counts = r.ok().map(|r| (r.redownloaded, r.failed, r.refetch));
+            assert_eq!(counts, expected);
+        }
     }
 
     #[tokio::test]

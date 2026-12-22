@@ -275,29 +275,30 @@ fn stop(error: &Error) -> bool {
         error,
         Error::Stopped
             | Error::Cancelled
-            | Error::Flood { .. }
             | Error::WrongAccount
             | Error::Unauthorized
             | Error::Store
     )
 }
 
-/// The media passes' reader. As in 9.x (telegram_backup.py:609-662), a wait up
-/// to MEDIA_FLOOD_SLEEP_THRESHOLD ends inside the request. [waited] has the rest.
+/// The media passes' reader. No request sleeps for a FloodWait: [waited] does.
+/// Only a transfer waits inside its request, up to MEDIA_FLOOD_SLEEP_THRESHOLD,
+/// so that it goes on at its offset, as in 9.x (telegram_backup.py:609-662).
 pub(super) fn reader<'a>(source: Backup<'a>, cfg: &Config) -> Backup<'a> {
-    let threshold = cfg.media.media_flood_sleep_threshold;
     source
         .with_retry(Retry {
-            max_wait: Duration::from_secs(threshold.max(0) as u64),
+            max_wait: Duration::ZERO,
             ..Retry::from_env()
         })
-        .with_short_floods(threshold)
+        .with_short_floods(cfg.media.media_flood_sleep_threshold)
 }
 
 /// Repeats `call` after a FloodWait within MAX_FLOOD_RETRIES and
 /// MAX_FLOOD_WAIT_SECONDS. The wait is outside `call` and its own [timed]
-/// limit, as in 9.x (telegram_backup.py:4947-4963, :4973-4992).
+/// limit, as in 9.x (telegram_backup.py:4947-4963, :4973-4992). A wait of up to
+/// `inside` seconds was already repeated inside the request, so it ends here.
 pub(super) async fn waited<T, F: Future<Output = ta_telegram::Result<T>>>(
+    inside: i64,
     call: impl Fn() -> F,
 ) -> ta_telegram::Result<T> {
     let mut failure = 0;
@@ -307,7 +308,12 @@ pub(super) async fn waited<T, F: Future<Output = ta_telegram::Result<T>>>(
             return result;
         };
         let retry = Retry::from_env();
-        if failure >= retry.retries || Duration::from_secs(seconds.into()) > retry.max_wait {
+        // A wait of 0 counts as 1, as in 9.x's Telethon.
+        let least = seconds.max(1);
+        if failure >= retry.retries
+            || i64::from(least) <= inside
+            || Duration::from_secs(least.into()) > retry.max_wait
+        {
             return result;
         }
         tokio::time::sleep(retry.after_flood(failure, seconds)).await;
@@ -348,7 +354,8 @@ impl Transfer for Reader<'_> {
         path: &Path,
         options: &DownloadOptions<'_>,
     ) -> ta_telegram::Result<FileOutcome> {
-        self.source.download_with(file, path, options).await
+        let source = self.source.only_short_floods();
+        source.download_with(file, path, options).await
     }
 }
 
@@ -693,8 +700,13 @@ impl Pass<'_> {
         let tries = self.refresh.max_attempts;
         let limit = download_limit(policy);
         let ids = [row.message];
+        let inside = policy.media_flood_sleep_threshold;
         for attempt in 1..=tries {
-            match waited(|| timed(limit, source.save(request, path, &options))).await {
+            match waited(inside, || {
+                timed(limit, source.save(request, path, &options))
+            })
+            .await
+            {
                 Ok(Some(FileOutcome::Saved { bytes })) if bytes == live.size as u64 => {
                     return Ok(());
                 }
@@ -706,7 +718,7 @@ impl Pass<'_> {
                     // as 9.x does (telegram_backup.py:4913-4918, :5004-5019).
                     let refreshed = 'refresh: {
                         let lookup = || source.lookup(row.chat, &ids);
-                        let reply = waited(|| timed(Some(self.refresh.timeout), lookup())).await;
+                        let reply = waited(0, || timed(Some(self.refresh.timeout), lookup())).await;
                         let mut reply = match reply {
                             Ok(Some(reply)) => reply,
                             Ok(None) => break 'refresh None,
@@ -1067,12 +1079,19 @@ impl Pass<'_> {
             }
             let ids: Vec<_> = items.keys().copied().collect();
             for batch in ids.chunks(100) {
-                let replies = match waited(|| source.lookup(chat, batch)).await {
+                let replies = match waited(0, || source.lookup(chat, batch)).await {
                     Ok(replies) => replies,
                     Err(err) if stop(&err) => return Err(err.into()),
-                    Err(_) => {
-                        report.failed += batch.iter().map(|id| items[id].len()).sum::<usize>();
-                        continue;
+                    // As in 9.x (telegram_backup.py:3011-3017), it costs the
+                    // rest of this chat, a long FloodWait too.
+                    Err(err) => {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Cannot access chat for pending media retry: {err}"
+                        );
+                        report.failed += items.values().map(Vec::len).sum::<usize>();
+                        continue 'chats;
                     }
                 };
                 for id in batch {
@@ -1083,7 +1102,8 @@ impl Pass<'_> {
                     // Resolve the lowest pending ID before its twins even
                     // when another row had fewer attempts.
                     group.sort_by(|left, right| left.id.cmp(&right.id));
-                    for mut row in group {
+                    let mut group = group.into_iter();
+                    while let Some(mut row) = group.next() {
                         let done = match reply {
                             Some(m)
                                 if m.id != *id
@@ -1095,13 +1115,17 @@ impl Pass<'_> {
                             Some(m) if m.media.is_some() => {
                                 self.process(source, &scope, &mut row, m, &mut report).await
                             }
-                            _ => {
-                                report.skipped += 1;
-                                self.charge(&row).await.map_err(CaptureError::from)
-                            }
+                            _ => match self.charge(&row).await {
+                                Ok(()) => {
+                                    report.skipped += 1;
+                                    Ok(())
+                                }
+                                Err(e) => Err(e.into()),
+                            },
                         };
                         // As in 9.x (telegram_backup.py:3103), an archive error
-                        // costs the rest of this chat, never the next one.
+                        // costs the rest of this chat, never the next one. Each
+                        // row counts once, so the finished ones stay as they are.
                         if let Err(CaptureError::Archive(
                             e @ (ArchiveError::Database | ArchiveError::Storage),
                         )) = done
@@ -1111,7 +1135,8 @@ impl Pass<'_> {
                                 "telegram_backup",
                                 "Error retrying pending media for chat: {e}"
                             );
-                            report.failed += 1;
+                            let rest = items.values().map(Vec::len).sum::<usize>();
+                            report.failed += 1 + group.len() + rest;
                             continue 'chats;
                         }
                         done?;

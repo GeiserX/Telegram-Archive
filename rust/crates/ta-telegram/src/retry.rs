@@ -137,7 +137,8 @@ impl Retry {
         }
         let minimum = match error {
             Error::Flood { seconds, .. }
-                if Duration::from_secs(seconds.into()) <= self.max_wait =>
+                // A wait of 0 counts as 1, as in 9.x's Telethon.
+                if Duration::from_secs(seconds.max(1).into()) <= self.max_wait =>
             {
                 Some(Duration::from_secs(seconds.into()))
             }
@@ -212,6 +213,12 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(start.elapsed().is_zero());
+        let none = Retry {
+            max_wait: Duration::ZERO,
+            ..p
+        };
+        assert!(none.wait(0, flood(0)).await.is_err());
         assert!(start.elapsed().is_zero());
         p.wait(0, flood(3)).await.unwrap();
         assert!((Duration::from_millis(3500)..=Duration::from_secs(5)).contains(&start.elapsed()));

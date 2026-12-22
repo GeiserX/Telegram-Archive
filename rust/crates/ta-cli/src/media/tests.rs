@@ -421,6 +421,7 @@ pub(super) fn document(id: i64, size: i64) -> t::Message {
 struct MissingChannels {
     requests: std::cell::RefCell<Vec<usize>>,
     fail: bool,
+    flood: std::cell::Cell<bool>,
 }
 
 impl Directory for MissingChannels {
@@ -435,6 +436,9 @@ impl Directory for MissingChannels {
     ) -> ta_telegram::Result<(usize, Option<DialogCursor>)> {
         let mut requests = self.requests.borrow_mut();
         requests.push(remaining.min(100));
+        if self.flood.take() {
+            return Err(wait(5).unwrap());
+        }
         if self.fail {
             return Err(Error::Disconnected);
         }
@@ -469,6 +473,20 @@ async fn a_failed_dialog_refresh_is_not_retried() {
         assert!(reader.resolve(chat).await.is_err());
     }
     assert_eq!(*reader.source.requests.borrow(), [100]);
+}
+
+// The wait is outside the lookup, so the repeated lookup must go on with the
+// page that was refused.
+#[tokio::test]
+async fn a_dialog_refresh_goes_on_after_a_flood_wait() {
+    let source = MissingChannels::default();
+    source.flood.set(true);
+    let reader = MediaReader::new(source, 105);
+    let first = reader.resolve(-1_000_000_000_007).await;
+    assert!(matches!(first, Err(Error::Flood { .. })));
+    let second = reader.resolve(-1_000_000_000_007).await;
+    assert!(matches!(second, Err(Error::Invalid(_))));
+    assert_eq!(*reader.source.requests.borrow(), [100, 100, 5]);
 }
 
 #[path = "../../../../ci/delete_fixture.rs"]
@@ -694,11 +712,28 @@ impl Scripted {
         }
         let (expected, error) = self.steps.lock().unwrap().pop_front().expect(call);
         assert_eq!(call, expected);
-        if matches!(error, Some(Error::Flood { .. })) {
+        // A stopped clock would also end the next database call.
+        let last = self.steps.lock().unwrap().is_empty();
+        if matches!(error, Some(Error::Flood { .. })) && !last {
             tokio::time::pause();
             *self.flooded.lock().unwrap() = Some(tokio::time::Instant::now());
         }
         error.map_or(Ok(()), Err)
+    }
+
+    /// The same answers on the wire, below the real reader and its waits.
+    pub fn answer(&self, request: &[u8]) -> Result<Vec<u8>, (i32, String)> {
+        use ta_telegram::tl::{Identifiable, functions::upload::GetFile};
+        let file = request[..4] == GetFile::CONSTRUCTOR_ID.to_le_bytes();
+        match self.step(if file { "save" } else { "lookup" }) {
+            Err(Error::Flood { seconds, .. }) => Err((420, format!("FLOOD_WAIT_{seconds}"))),
+            Err(Error::RefreshFile) => Err((400, "FILE_REFERENCE_EXPIRED".into())),
+            // Telegram stops before the declared 3 bytes.
+            Err(Error::Short) if file => Ok(chunk(b"a".to_vec())),
+            Err(e) => panic!("{e}"),
+            Ok(()) if file => Ok(chunk(b"abc".to_vec())),
+            Ok(()) => Ok(found(document(41, 3))),
+        }
     }
 
     /// Every answer was asked for. Returns the waits and starts the clock.
@@ -709,6 +744,30 @@ impl Scripted {
         }
         self.waits.lock().unwrap().clone()
     }
+}
+
+pub(super) fn chunk(bytes: Vec<u8>) -> Vec<u8> {
+    e::upload::File::File(t::upload::File {
+        r#type: e::storage::FileType::FileUnknown,
+        mtime: 0,
+        bytes,
+    })
+    .to_bytes()
+}
+
+pub(super) fn found(message: t::Message) -> Vec<u8> {
+    e::messages::Messages::Messages(t::messages::Messages {
+        messages: vec![message.into()],
+        topics: vec![],
+        chats: vec![],
+        users: vec![],
+    })
+    .to_bytes()
+}
+
+/// The reader of the media passes, on `source` instead of a network.
+pub(super) fn wired<'a>(source: Backup<'a>, cfg: &Config) -> Reader<'a> {
+    Reader::new(pending::reader(source, cfg), 0)
 }
 
 impl Source for Scripted {

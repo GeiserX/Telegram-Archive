@@ -259,7 +259,7 @@ impl Pass<'_> {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     self.requested = true;
-                    match super::pending::waited(|| source.lookup(chat, &ids)).await {
+                    match super::pending::waited(0, || source.lookup(chat, &ids)).await {
                         Ok(found) => replies = found,
                         Err(Error::Flood { seconds, .. }) => {
                             self.report.flood = Some(seconds.max(1));

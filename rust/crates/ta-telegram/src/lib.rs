@@ -7,6 +7,8 @@
 mod account;
 mod download;
 mod messages;
+#[cfg(feature = "mock")]
+pub mod mock;
 mod mtproxy;
 mod pages;
 mod retry;
@@ -180,6 +182,13 @@ impl Backup<'_> {
     /// escalation. Copies of the reader keep independent operation thresholds.
     pub fn with_short_floods(mut self, seconds: i64) -> Self {
         self.retry.backoff.short_wait = Duration::from_secs(seconds.max(0) as u64);
+        self
+    }
+
+    /// Inside a request, wait out only what [Self::with_short_floods] allows.
+    /// A longer flood wait is returned at once.
+    pub fn only_short_floods(mut self) -> Self {
+        self.retry.max_wait = self.retry.backoff.short_wait;
         self
     }
 

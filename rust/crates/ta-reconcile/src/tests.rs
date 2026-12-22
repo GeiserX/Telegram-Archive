@@ -26,6 +26,8 @@ struct Synthetic {
     /// Telegram's own replies for the access check, instead of `access`.
     pages: Option<(e::messages::PeerDialogs, Option<e::messages::ChatFull>)>,
     requests: RefCell<Vec<Vec<i32>>>,
+    /// The lookups and access checks, in their order.
+    calls: RefCell<Vec<&'static str>>,
     /// Close this pool at the next lookup: the database is gone.
     lost: RefCell<Option<SqlitePool>>,
 }
@@ -43,6 +45,7 @@ impl Source for Synthetic {
             .to_ambient_ref())
     }
     async fn confirm(&self, peer: PeerRef, batch: &wire::Batch<'_>) -> ReadResult<Option<i32>> {
+        self.calls.borrow_mut().push("access");
         if let Some((dialogs, full)) = &self.pages {
             let limit = full.as_ref().map_or(Some(0), |f| source::limit(peer, f));
             return Ok(limit.filter(|_| source::readable(peer, &batch.deleted, dialogs)));
@@ -52,6 +55,7 @@ impl Source for Synthetic {
     }
     async fn lookup(&self, _: PeerRef, ids: &[i32], _: bool) -> ReadResult<Messages> {
         self.requests.borrow_mut().push(ids.to_vec());
+        self.calls.borrow_mut().push("lookup");
         let lost = self.lost.borrow_mut().take();
         if let Some(pool) = lost {
             pool.close().await;
@@ -695,8 +699,34 @@ async fn a_channel_deletion_is_recorded_whatever_the_count_says() {
             .await
             .unwrap();
         assert_eq!((r.deleted, r.unknown), (1, 0), "count {count}");
+        // The second lookup comes after the access check, or it proves nothing.
+        assert!(s.lookups.borrow().is_empty());
+        assert_eq!(*s.calls.borrow(), ["lookup", "access", "lookup"]);
         let deleted: Vec<_> = channel_states(&p).await.iter().map(|m| m.1).collect();
         assert_eq!(deleted, [0, 1, 0]);
+    }
+}
+
+#[tokio::test]
+async fn a_flood_wait_in_the_second_lookup_records_no_deletion() {
+    for mode in [ta_config::DeletionMode::Soft, ta_config::DeletionMode::Hard] {
+        let (db, p) = channel_fixture().await;
+        let store = Store::new(&db, 1, 10).await.unwrap();
+        let s = Synthetic::default();
+        let missing = channel_page(3, vec![empty(3), empty(2), empty(1)]);
+        s.lookups.borrow_mut().push_back(Ok(missing.into()));
+        s.access.borrow_mut().push_back(Ok(true));
+        s.lookups.borrow_mut().push_back(Err(ReadError::Flood {
+            seconds: 4000,
+            premium: false,
+        }));
+        let mut cfg = config();
+        cfg.listener.deletion_mode = mode;
+        let r = run(&store, &s, &cfg, vec![CHANNEL], false).await.unwrap();
+        assert!(s.lookups.borrow().is_empty());
+        assert_eq!((r.deleted, r.failed_batches), (0, 1));
+        let left: Vec<_> = channel_states(&p).await.iter().map(|m| m.1).collect();
+        assert_eq!(left, [0, 0, 0]);
     }
 }
 

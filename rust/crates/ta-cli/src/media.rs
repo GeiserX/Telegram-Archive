@@ -28,8 +28,8 @@ mod tests;
 mod verify;
 
 /// A failed message refresh that keeps the old reference, as 9.x does
-/// (telegram_backup.py:4913-4918). A FloodWait is not one: it stops the
-/// account on every path, so the retry pass and verification stop too.
+/// (telegram_backup.py:4913-4918). A FloodWait is not one: it ends this
+/// file's transfer, so nothing more is asked for it (ledger row 16).
 fn refresh_passes(error: &ta_telegram::Error) -> bool {
     !matches!(error, ta_telegram::Error::Flood { .. }) && ta_capture::refresh_failure_passes(error)
 }
@@ -436,14 +436,18 @@ type Reader<'a> = MediaReader<Backup<'a>>;
 
 struct MediaReader<S> {
     source: S,
-    budget: tokio::sync::Mutex<usize>,
+    /// How many dialogs may still be listed, and where the list goes on.
+    walk: tokio::sync::Mutex<(usize, DialogCursor)>,
 }
 
 impl<S: Directory> MediaReader<S> {
     fn new(source: S, limit: i64) -> Self {
         Self {
             source,
-            budget: tokio::sync::Mutex::new(usize::try_from(limit.max(0)).unwrap_or(usize::MAX)),
+            walk: tokio::sync::Mutex::new((
+                usize::try_from(limit.max(0)).unwrap_or(usize::MAX),
+                DialogCursor::all(),
+            )),
         }
     }
 
@@ -459,18 +463,22 @@ impl<S: Directory> MediaReader<S> {
         }
         // Spend the sweep's budget before the first RPC. A failed or
         // cancelled refresh must not restart on the next channel miss.
-        let mut budget = self.budget.lock().await;
-        let mut remaining = std::mem::take(&mut *budget);
-        let mut cursor = DialogCursor::all();
+        let mut walk = self.walk.lock().await;
+        let (mut remaining, mut cursor) = (std::mem::take(&mut walk.0), walk.1);
         while remaining > 0 {
-            let (count, next) = self.source.dialogs(cursor, remaining).await?;
+            let page = self.source.dialogs(cursor, remaining).await;
+            if matches!(page, Err(Error::Flood { .. })) {
+                // The caller asks again after the wait. Go on at this page.
+                *walk = (remaining, cursor);
+            }
+            let (count, next) = page?;
             remaining = remaining.saturating_sub(count);
             let Some(next) = next.filter(|_| count > 0) else {
                 break;
             };
             cursor = next;
         }
-        drop(budget);
+        drop(walk);
         self.source
             .peer(peer)
             .await?

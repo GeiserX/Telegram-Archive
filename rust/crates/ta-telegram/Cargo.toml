@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+# The reader without a network, for the tests of other crates.
+mock = []
+
 [dependencies]
 ta-say = { path = "../ta-say" }
 aes = "0.9"
