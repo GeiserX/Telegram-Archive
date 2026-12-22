@@ -1094,7 +1094,7 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     let shadowed = Database::connect(&url.replace("public%2Caux", "aux%2Cpublic"))
         .await
         .unwrap();
-    shadowed.migrate().await.unwrap();
+    check_concurrent_index_heartbeat(&shadowed, pg, true).await;
     shadowed.close().await;
     let unrelated: bool = sqlx::query_scalar(
         "SELECT indisvalid FROM pg_index WHERE indexrelid='aux.ix_media_transcripts_event_at'::regclass",
@@ -1122,20 +1122,20 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     );
     assert!(db.capabilities().await.unwrap().has_index(index));
     assert_eq!(page().await, without);
-    check_concurrent_index_heartbeat(&db, pg).await;
+    check_concurrent_index_heartbeat(&db, pg, false).await;
 }
 
-// Hold the concurrent build behind a real pre-existing writer. Advance
-// only the heartbeat clock once PostgreSQL confirms it is building.
-async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool) {
+// An old transaction blocks either phase. Advance the heartbeat clock
+// only after PostgreSQL confirms which statement is waiting.
+async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool, recovering: bool) {
     use std::time::Duration;
     use tokio::time::{self, Instant};
 
-    sqlx::query("DROP INDEX ix_media_transcripts_event_at")
-        .execute(pg)
-        .await
-        .unwrap();
+    if !recovering {
+        sqlx::query("DROP INDEX ix_media_transcripts_event_at").execute(pg).await.unwrap();
+    }
     let mut writer = pg.begin().await.unwrap();
+    let blocker:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *writer).await.unwrap();
     sqlx::query("LOCK TABLE media_transcripts IN ROW EXCLUSIVE MODE")
         .execute(&mut *writer)
         .await
@@ -1147,16 +1147,22 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool) {
     let watch = async {
         time::timeout(Duration::from_secs(30), async {
             loop {
-                let building: bool = sqlx::query_scalar(
+                let waiting: bool = if recovering {
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE datname=current_database() AND query LIKE 'DROP INDEX CONCURRENTLY%'
+                          AND $1=ANY(pg_blocking_pids(pid)))")
+                        .bind(blocker).fetch_one(pg).await.unwrap()
+                } else { sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index
                      WHERE datid = (SELECT oid FROM pg_database WHERE datname=current_database())
                        AND relid = 'media_transcripts'::regclass AND command = 'CREATE INDEX CONCURRENTLY')"
-                ).fetch_one(pg).await.unwrap();
-                if building {
+                ).fetch_one(pg).await.unwrap()
+                };
+                if waiting {
                     break;
                 }
             }
-        }).await.expect("PostgreSQL never entered the concurrent build");
+        }).await.expect("PostgreSQL never entered the expected concurrent index operation");
         time::pause();
         time::sleep(Duration::from_secs(310)).await;
         let mut last = None;
@@ -1168,7 +1174,7 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool) {
         writer.rollback().await.unwrap();
         assert!(
             fresh,
-            "PostgreSQL index build lost its heartbeat past the 300s startup grace"
+            "PostgreSQL index {} lost its heartbeat past the 300s startup grace", if recovering {"drop"} else {"build"}
         );
     };
     let (result, ()) = tokio::join!(migration, watch);
