@@ -249,7 +249,7 @@ fn counts(reactions: Option<e::MessageReactions>) -> Option<Vec<(String, i32)>> 
     )
 }
 
-pub(crate) fn topic(raw: &e::Message) -> Option<i64> {
+pub fn topic(raw: &e::Message) -> Option<i64> {
     let reply = match raw {
         e::Message::Service(m) if matches!(m.action, e::MessageAction::TopicCreate(_)) => {
             return Some(i64::from(m.id));
@@ -272,16 +272,8 @@ pub fn convert(
     config: &AccountScopedConfig<'_>,
     owner: i64,
     chat: i64,
-) -> Result<Option<Mapped>> {
-    Ok(
-        map_history(raw, names, config, owner, chat)?.map(|(mut mapped, meta)| {
-            // Gap recovery has no partial-reaction guard.
-            if meta.reactions_min {
-                mapped.message.reactions = None;
-            }
-            mapped
-        }),
-    )
+) -> Result<Option<(Mapped, HistoryMetadata)>> {
+    map_history(raw, names, config, owner, chat)
 }
 
 /// Validate the envelope before filtering or attempting fallible payload conversion.
@@ -312,7 +304,7 @@ pub(crate) fn map_history(
 }
 
 /// Only for a validated, in-scope message. No transport or storage operations.
-pub(crate) fn map_content(
+pub fn map_content(
     raw: e::Message,
     names: &Names,
     config: &AccountScopedConfig<'_>,

@@ -681,7 +681,7 @@ impl Archive {
         for item in batch {
             if let Some(profile) = item.metadata.as_ref().and_then(|f| f.sender.as_ref()) {
                 tx.profile(item.message.sender.id, profile, now).await?;
-            } else if recovery && item.message.sender.id > 0 {
+            } else if recovery && item.metadata.is_none() && item.message.sender.id > 0 {
                 tx.sender(&item.message.sender, now).await?;
             }
             let inserted = tx

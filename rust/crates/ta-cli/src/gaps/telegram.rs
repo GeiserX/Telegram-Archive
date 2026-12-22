@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::path::Path;
-use ta_backup::{Client, Document, Error, Folder, Message, Result, User};
+use std::{collections::HashMap, path::Path};
+use ta_backup::{
+    Client, Document, Error, Folder, HistoryMetadata, Message, Result, SenderProfile, User,
+};
 use ta_capture::{Attachment, Names};
 use ta_config::MediaConfig;
 use ta_telegram::{
-    Backup, PeerId, PeerRef,
+    Backup, PeerId, PeerRef, Retry,
     tl::enums::{self as e, messages::Messages},
 };
 
@@ -17,12 +19,18 @@ pub(super) struct Page {
     pub received: chrono::NaiveDateTime,
     pub messages: Vec<e::Message>,
     pub names: Names,
+    pub profiles: HashMap<i64, SenderProfile>,
     pub next: Option<i32>,
 }
 
-pub(super) trait Source: Sync {
+pub(super) trait Source: ta_assets::map::Source + Sync {
     async fn resolve(&self, chat: i64) -> Result<Option<Entity>>;
     async fn page(&self, peer: PeerRef, after: i32, before: i32) -> Result<Page>;
+    fn rich(
+        &self,
+        peer: PeerRef,
+        id: i32,
+    ) -> impl Future<Output = std::result::Result<Vec<e::Message>, ta_telegram::Error>> + Send;
     fn download_to(
         &self,
         peer: PeerRef,
@@ -108,8 +116,40 @@ impl Source for Backup<'_> {
             received,
             messages: history.messages().cloned().collect(),
             names: ta_capture::names(users, chats),
+            profiles: users
+                .iter()
+                .filter_map(|u| match u {
+                    e::User::User(u) => Some((
+                        u.id,
+                        SenderProfile {
+                            first: u.first_name.clone(),
+                            last: u.last_name.clone(),
+                            username: u.username.clone(),
+                            phone: u.phone.clone(),
+                            bot: u.bot,
+                            deleted: u.deleted,
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect(),
             next: history.next_after,
         })
+    }
+
+    async fn rich(
+        &self,
+        peer: PeerRef,
+        id: i32,
+    ) -> std::result::Result<Vec<e::Message>, ta_telegram::Error> {
+        Ok(
+            match self.with_retry(Retry::ONCE).rich_message(peer, id).await? {
+                Messages::Messages(p) => p.messages,
+                Messages::Slice(p) => p.messages,
+                Messages::ChannelMessages(p) => p.messages,
+                Messages::NotModified(_) => vec![],
+            },
+        )
     }
 
     async fn download_to(
@@ -144,12 +184,17 @@ pub(super) struct DownloadOnly<'a, S> {
     pub peer: PeerRef,
     pub message: i64,
     pub file: Option<Attachment>,
+    pub metadata: Option<HistoryMetadata>,
     pub config: &'a MediaConfig,
 }
 
 impl<S: Source> Client for DownloadOnly<'_, S> {
     fn history_observed_at(&self) -> chrono::NaiveDateTime {
         self.received
+    }
+
+    fn take_metadata(&mut self) -> Option<HistoryMetadata> {
+        self.metadata.take()
     }
 
     async fn download(&mut self, chat: i64, id: i64, doc: &Document) -> Result<Vec<u8>> {

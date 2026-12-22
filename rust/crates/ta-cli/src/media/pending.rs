@@ -327,7 +327,7 @@ fn observe(
     row: &Item,
     m: &t::Message,
 ) -> Option<Live> {
-    let mapped = ta_capture::convert(
+    let (mapped, _) = ta_capture::convert(
         e::Message::Message(m.clone()),
         &ta_capture::Names::new(),
         scope,
