@@ -16,6 +16,7 @@ mod replay;
 pub use captured::{Captured, capture};
 pub use lines::{log_archive, log_line, log_line_to, log_viewer};
 pub use log::Level;
+pub use replay::{Dropped, dropped_replay};
 
 use std::{
     fmt,

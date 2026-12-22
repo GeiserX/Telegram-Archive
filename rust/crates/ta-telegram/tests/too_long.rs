@@ -5,10 +5,9 @@ use grammers_session::{
     types::{ChannelState, UpdatesState},
     updates::MessageBoxes,
 };
-use std::process::Command;
+use ta_say::{Dropped, dropped_replay};
 use ta_telegram::tl::{enums, types};
 
-const LEVEL: &str = "TA_TEST_TOO_LONG_LEVEL";
 const MARKER: &str = "MARKER difference=TooLong(";
 
 fn boxes(pts: i32, channels: Vec<ChannelState>) -> MessageBoxes {
@@ -60,15 +59,24 @@ fn chats() -> Vec<enums::Chat> {
     ]
 }
 
-fn replay() {
+/// The library's own records give the channel and its state.
+#[test]
+fn the_library_still_tells_which_replay_it_dropped() {
     use enums::updates::{ChannelDifference, Difference};
+    ta_say::log_archive("WARNING");
     boxes(815, vec![]).apply_difference(Difference::TooLong(types::updates::DifferenceTooLong {
-        pts: 815,
+        pts: 900,
     }));
+    let account = Dropped {
+        channel: None,
+        pts: 900,
+    };
+    assert_eq!(dropped_replay(), Some(account));
     boxes(815, vec![]).apply_difference(Difference::Empty(types::updates::DifferenceEmpty {
         date: 1,
         seq: 1,
     }));
+    assert_eq!(dropped_replay(), None);
     let dialog = types::Dialog {
         pinned: false,
         unread_mark: false,
@@ -110,6 +118,11 @@ fn replay() {
             users: vec![],
         },
     ));
+    let dropped = Dropped {
+        channel: Some(4711),
+        pts: 815,
+    };
+    assert_eq!(dropped_replay(), Some(dropped));
     channel().apply_channel_difference(ChannelDifference::Difference(
         types::updates::ChannelDifference {
             r#final: true,
@@ -121,40 +134,5 @@ fn replay() {
             users: vec![],
         },
     ));
-}
-
-/// A logger belongs to one process, so the test runs itself again as a child.
-#[test]
-fn a_dropped_replay_is_one_warning_without_an_id_a_title_or_a_message() {
-    if let Ok(level) = std::env::var(LEVEL) {
-        ta_say::log_archive(&level);
-        ta_say::say!(Debug, "listener", "own debug line");
-        replay();
-        return;
-    }
-    let run = |level: &str| {
-        let name = "a_dropped_replay_is_one_warning_without_an_id_a_title_or_a_message";
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(LEVEL, level)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stderr).unwrap()
-    };
-    let tail = "new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost";
-    let warning = |whose| {
-        format!(
-            " - telegram_archive.update_state - WARNING - Telegram dropped {whose} replay as too long; {tail}"
-        )
-    };
-    let time = "2026-01-01 00:00:00".len();
-    for (level, own) in [("DEBUG", 1), ("INFO", 0), ("WARNING", 0)] {
-        let text = run(level);
-        let lines: Vec<_> = text.lines().map(|l| &l[time..]).collect();
-        assert_eq!(lines.len(), 2 + own, "{level}: {text}");
-        let expected = [warning("the account"), warning("a channel's")];
-        assert_eq!(lines[own..], expected, "{level}");
-    }
-    assert_eq!(run("ERROR"), "");
+    assert_eq!(dropped_replay(), None);
 }

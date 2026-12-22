@@ -8,7 +8,7 @@ use std::{
 };
 
 /// The parts of the program whose lines are printed. No library is one. Two
-/// records of one library become a line of ours, see [`replay`].
+/// records of one library tell of a dropped replay, see [`replay`].
 /// `telegram_archive.*` is a target that already has its name of 9.x.
 const PRINTED: [&str; 4] = ["ta_db", "ta_notify", "ta_thumbnails", "telegram_archive"];
 
@@ -129,10 +129,8 @@ impl Log for Lines {
                 .fold(&*name, |name, part| name.trim_start_matches(part));
             let name = format!("telegram_archive.{name}");
             self.print(record.level(), &name, *record.args());
-        } else if self.enabled(record.metadata())
-            && let Some(text) = replay::dropped(record)
-        {
-            self.print(Level::Warn, replay::NAME, format_args!("{text}"));
+        } else if self.enabled(record.metadata()) {
+            replay::watch(record);
         }
     }
 

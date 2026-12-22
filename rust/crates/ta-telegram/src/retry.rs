@@ -1,5 +1,5 @@
 use super::{Error, Result};
-use std::{cell::Cell, future::Future, time::Duration};
+use std::{cell::Cell, future::Future, sync::OnceLock, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +22,8 @@ pub struct Backoff {
     log_from: u32,
     /// The caller of a single attempt reports its failure.
     silent: bool,
+    /// What 9.x calls the fetch of a part of a file.
+    pub(super) transfer: &'static str,
 }
 
 /// The request that a line names. No name may carry a peer.
@@ -38,7 +40,7 @@ impl Call {
         Self::Request(std::any::type_name::<R>())
     }
 
-    fn name(self) -> String {
+    fn name(self, transfer: &str) -> String {
         let path = match self {
             Self::Named(name) => return name.into(),
             Self::History(_) => return "iter_messages".into(),
@@ -47,7 +49,7 @@ impl Call {
         let name = path.split('<').next().unwrap_or(path);
         let name = name.rsplit("::").next().unwrap_or(name);
         if matches!(name, "GetFile" | "GetWebFile") {
-            return "download_media".into();
+            return transfer.into();
         }
         let mut words = String::new();
         for c in name.chars() {
@@ -58,6 +60,13 @@ impl Call {
         }
         words
     }
+}
+
+/// A line under the logger that the call has in 9.x.
+macro_rules! say {
+    ($attempts:expr, $level:ident, $($arg:tt)*) => {
+        ta_say::log_line(ta_say::Level::$level, $attempts.logger(), format_args!($($arg)*))
+    };
 }
 
 /// The failed attempts of one call.
@@ -112,6 +121,7 @@ impl Backoff {
         limit: Duration::from_secs(3600),
         log_from: 10,
         silent: false,
+        transfer: "download_media",
     };
 
     /// The exponential part of a pause.
@@ -153,10 +163,11 @@ impl Retry {
         },
     };
 
-    /// Snapshot the process settings once per client. Explicit policies can still
+    /// The settings of the process, read once as in 9.x. Explicit policies can still
     /// override the attempt count and wait ceiling for deferred background work.
     pub fn from_env() -> Self {
-        Self::parse(|key| ta_config::environment::var(key).ok())
+        static READ: OnceLock<Retry> = OnceLock::new();
+        *READ.get_or_init(|| Self::parse(|key| ta_config::environment::var(key).ok()))
     }
 
     fn parse(get: impl Fn(&str) -> Option<String>) -> Self {
@@ -192,6 +203,18 @@ impl Retry {
             },
             _ => fallback,
         };
+        let log_from = match get("FLOOD_WAIT_LOG_THRESHOLD").map(|raw| raw.trim().parse::<i64>()) {
+            Some(Ok(seconds)) => seconds.clamp(0, u32::MAX.into()) as u32,
+            Some(Err(_)) => {
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Invalid FLOOD_WAIT_LOG_THRESHOLD, using default=10"
+                );
+                Backoff::FIXED.log_from
+            }
+            None => Backoff::FIXED.log_from,
+        };
         let limit = Duration::from_secs(integer("MAX_FLOOD_WAIT_SECONDS", 3600));
         Self {
             retries: integer("MAX_FLOOD_RETRIES", 5).min(u64::from(u32::MAX)) as u32,
@@ -200,10 +223,9 @@ impl Retry {
                 base: seconds("BACKOFF_MIN_SECONDS", Backoff::FIXED.base),
                 cap: seconds("BACKOFF_MAX_SECONDS", Backoff::FIXED.cap),
                 jitter: true,
-                short_wait: Duration::ZERO,
                 limit,
-                log_from: integer("FLOOD_WAIT_LOG_THRESHOLD", 10).min(u64::from(u32::MAX)) as u32,
-                silent: false,
+                log_from,
+                ..Backoff::FIXED
             },
         }
     }
@@ -282,11 +304,11 @@ impl Attempts {
         if lost && !self.down && !logged && !retry.backoff.silent {
             self.down = true;
             // The next request opens the new connection.
-            ta_say::say!(
+            say!(
+                self,
                 Warn,
-                "telegram_backup",
                 "Connection is down — reconnecting before retrying {}",
-                self.call.name()
+                self.name()
             );
         }
         Ok(())
@@ -295,12 +317,24 @@ impl Attempts {
     /// Telegram answered.
     pub(super) fn answered(&mut self) {
         if std::mem::take(&mut self.down) {
-            ta_say::say!(
+            say!(
+                self,
                 Info,
-                "telegram_backup",
                 "Reconnected to Telegram before retrying {}",
-                self.call.name()
+                self.name()
             );
+        }
+    }
+
+    fn name(&self) -> String {
+        self.call.name(self.retry.backoff.transfer)
+    }
+
+    /// 9.x asks who the account is in connection.py.
+    fn logger(&self) -> &'static str {
+        match self.call {
+            Call::Named("get_me") => "telegram_archive.connection",
+            _ => "telegram_archive.telegram_backup",
         }
     }
 
@@ -319,16 +353,16 @@ impl Attempts {
         let times = format_args!("wait={seconds}s, backoff={step:.0}s, jitter={jitter:.2}s");
         match self.call {
             Call::History(_) if seconds < log_from && self.failures == 0 => {}
-            Call::History(last) => ta_say::say!(
+            Call::History(last) => say!(
+                self,
                 Warn,
-                "telegram_backup",
                 "FloodWait: sleeping {sleep:.2}s ({times}) before resuming (last_msg_id={last}, retry={retry}/{retries})"
             ),
-            call => ta_say::say!(
+            _ => say!(
+                self,
                 Warn,
-                "telegram_backup",
                 "FloodWait: sleeping {sleep:.2}s ({times}) before retrying {} (retry={retry}/{retries})",
-                call.name()
+                self.name()
             ),
         }
     }
@@ -347,16 +381,16 @@ impl Attempts {
         let reason = error.describe();
         let (retry, retries) = (self.failures + 1, self.retry.retries);
         match self.call {
-            Call::History(_) => ta_say::say!(
+            Call::History(_) => say!(
+                self,
                 Warn,
-                "telegram_backup",
                 "Transient Error ({class}): sleeping {sleep:.2}s before resuming iteration (retry={retry}/{retries}): {reason}"
             ),
-            call => ta_say::say!(
+            _ => say!(
+                self,
                 Warn,
-                "telegram_backup",
                 "Transient Error ({class}): sleeping {sleep:.2}s before retrying {} (retry={retry}/{retries}): {reason}",
-                call.name()
+                self.name()
             ),
         }
     }
@@ -371,46 +405,46 @@ impl Attempts {
             return;
         }
         let spent = self.failures >= retries;
-        let name = self.call.name();
+        let name = self.name();
         let reason = error.describe();
         match (error, self.call) {
-            (Error::Flood { .. }, Call::History(last)) if spent => ta_say::say!(
+            (Error::Flood { .. }, Call::History(last)) if spent => say!(
+                self,
                 Error,
-                "telegram_backup",
                 "FloodWait: exceeded {retries} retries without progress, giving up (last_msg_id={last})"
             ),
-            (Error::Flood { .. }, _) if spent => ta_say::say!(
+            (Error::Flood { .. }, _) if spent => say!(
+                self,
                 Error,
-                "telegram_backup",
                 "FloodWait: exceeded {retries} retries on {name}, giving up"
             ),
             // A pass that leaves long waits to a later run, whatever the setting.
-            (Error::Flood { seconds, .. }, _) if max_wait < backoff.limit => ta_say::say!(
+            (Error::Flood { seconds, .. }, _) if max_wait < backoff.limit => say!(
+                self,
                 Warn,
-                "telegram_backup",
                 "FloodWait: required wait {seconds}s exceeds the {}s that this pass waits on {name}, leaving it for later",
                 max_wait.as_secs()
             ),
-            (Error::Flood { seconds, .. }, Call::History(last)) => ta_say::say!(
+            (Error::Flood { seconds, .. }, Call::History(last)) => say!(
+                self,
                 Error,
-                "telegram_backup",
                 "FloodWait: required wait {seconds}s exceeds MAX_FLOOD_WAIT_SECONDS={}; aborting (last_msg_id={last})",
                 max_wait.as_secs()
             ),
-            (Error::Flood { seconds, .. }, _) => ta_say::say!(
+            (Error::Flood { seconds, .. }, _) => say!(
+                self,
                 Error,
-                "telegram_backup",
                 "FloodWait: required wait {seconds}s exceeds MAX_FLOOD_WAIT_SECONDS={} on {name}",
                 max_wait.as_secs()
             ),
-            (_, Call::History(_)) => ta_say::say!(
+            (_, Call::History(_)) => say!(
+                self,
                 Error,
-                "telegram_backup",
                 "Transient Error: exceeded {retries} retries without progress while iterating, giving up: {reason}"
             ),
-            _ => ta_say::say!(
+            _ => say!(
+                self,
                 Error,
-                "telegram_backup",
                 "Transient Error: exceeded {retries} retries on {name}, giving up: {reason}"
             ),
         }
@@ -467,29 +501,33 @@ mod tests {
         assert!(!logged(read(Some("30")), 29) && logged(read(Some("30")), 30));
         assert!(logged(read(Some("0")), 0));
         let log = ta_say::capture();
-        let policy = read(Some("ten"));
-        let expected = [
-            "WARNING - telegram_archive.connection - warning: Invalid FLOOD_WAIT_LOG_THRESHOLD, using default=10",
-        ];
-        assert_eq!(log.take(), expected);
-        assert_eq!(policy.backoff.log_from, 10);
+        for value in ["ten", ""] {
+            let policy = read(Some(value));
+            let expected = [
+                "WARNING - telegram_archive.telegram_backup - Invalid FLOOD_WAIT_LOG_THRESHOLD, using default=10",
+            ];
+            assert_eq!(log.take(), expected, "{value:?}");
+            assert_eq!(policy.backoff.log_from, 10);
+        }
     }
 
     #[test]
     fn a_server_error_with_free_text_keeps_only_its_code() {
-        let error = Error::Rpc {
-            code: 500,
-            name: "No room for Example Person".into(),
-            value: None,
-        };
         let log = ta_say::capture();
-        for call in [Call::History(1), Call::Named("get_me")] {
-            let attempts = Retry::parse(|_| None).attempts(call);
-            attempts.log_transient(&error, false, Duration::from_secs(2));
-            attempts.log_end(&error);
+        for name in ["No room for Example Person", "EXAMPLE_PERSON"] {
+            let error = Error::Rpc {
+                code: 500,
+                name: name.into(),
+                value: None,
+            };
+            for call in [Call::History(1), Call::Named("get_me")] {
+                let attempts = Retry::parse(|_| None).attempts(call);
+                attempts.log_transient(&error, false, Duration::from_secs(2));
+                attempts.log_end(&error);
+            }
         }
         let lines = log.take();
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 8, "{lines:?}");
         for line in lines {
             assert!(line.ends_with(": Telegram RPC 500"), "{line}");
         }
@@ -498,7 +536,7 @@ mod tests {
     #[test]
     fn a_request_has_the_name_of_9x() {
         use crate::tl::functions as f;
-        let name = |call: Call| call.name();
+        let name = |call: Call| call.name("download_media");
         assert_eq!(name(Call::of::<f::messages::GetDialogs>()), "get_dialogs");
         assert_eq!(name(Call::of::<f::upload::GetFile>()), "download_media");
         assert_eq!(name(Call::of::<f::users::GetFullUser>()), "get_full_user");

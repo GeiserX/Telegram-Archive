@@ -554,12 +554,7 @@ impl Account {
     }
 
     async fn verify(&mut self, phone: &str) -> Result<()> {
-        let users = self
-            .backup()
-            .read(&tl::functions::users::GetUsers {
-                id: vec![tl::enums::InputUser::UserSelf],
-            })
-            .await?;
+        let users = self.backup().get_me().await?;
         let [tl::enums::User::User(user)] = users.as_slice() else {
             return Err(Error::Unauthorized);
         };

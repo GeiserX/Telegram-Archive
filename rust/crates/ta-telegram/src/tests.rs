@@ -1279,6 +1279,37 @@ async fn the_history_hides_only_a_first_short_wait() {
     assert_eq!(log.take(), expected);
 }
 
+/// connection.py:454 and telegram_backup.py:5120.
+#[tokio::test(start_paused = true)]
+async fn the_self_lookup_and_a_transfer_have_the_logger_and_name_of_9x() {
+    let log = ta_say::capture();
+    let own = Ok(vec![enums::User::from(sender_user(5))].to_bytes());
+    let flood = || rpc(420, "FLOOD_WAIT_5");
+    let mock = Mock::new([flood(), own, flood(), rpc(400, "X"), flood(), rpc(400, "X")]);
+    assert_eq!(mock.backup().get_me().await.unwrap().len(), 1);
+    let part = tl::functions::upload::GetFile {
+        precise: false,
+        cdn_supported: false,
+        location: enums::InputFileLocation::InputTakeoutFileLocation,
+        offset: 0,
+        limit: 4096,
+    };
+    assert!(mock.backup().read(&part).await.is_err());
+    let media = mock.backup().with_short_floods(1);
+    assert!(media.read(&part).await.is_err());
+    let line = |logger, name| {
+        format!(
+            "WARNING - telegram_archive.{logger} - FloodWait: sleeping 5.00s (wait=5s, backoff=2s, jitter=0.00s) before retrying {name} (retry=1/5)"
+        )
+    };
+    let expected = [
+        line("connection", "get_me"),
+        line("telegram_backup", "download_media"),
+        line("telegram_backup", "_fetch_media_bytes_bounded"),
+    ];
+    assert_eq!(log.take(), expected);
+}
+
 // 9.x absorbs short waits inside Telethon, whose INFO lines are hidden. A
 // single attempt is reported by its caller.
 #[tokio::test(start_paused = true)]
@@ -1351,7 +1382,9 @@ fn a_described_error_holds_no_path_and_no_text_of_telegram() {
             )),
             "I/O error (NotFound)",
         ),
-        (rpc("CHAT_INVALID"), "Telegram RPC 400: CHAT_INVALID"),
+        (rpc("PEER_ID_INVALID"), "Telegram RPC 400: PEER_ID_INVALID"),
+        (rpc("EXAMPLE_PERSON"), "Telegram RPC 400"),
+        (rpc("PEER_ID"), "Telegram RPC 400"),
         (rpc("secret words"), "Telegram RPC 400"),
     ] {
         assert_eq!(error.describe(), expected);
