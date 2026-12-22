@@ -426,16 +426,12 @@ impl Catalog {
         .then_some(candidate)
     }
 
-    // An exact configured match also resolves duplicate spellings for scanning.
-    // Never grant an admission to a third peer sharing this bare ID.
+    // Only classify possible duplicate spellings after discovery. The other
+    // spelling may be a real, distinct peer on a later page or retry.
     fn duplicate_form(&self, id: i64, wanted: &Ids) -> bool {
         !self.peers.contains_key(&id)
             && peer_forms(id)
                 .any(|other| wanted.contains(&other) && self.peers.contains_key(&other))
-    }
-
-    fn resolved(&self, id: i64, wanted: &Ids) -> bool {
-        self.whitelist_match(id, wanted).is_some() || self.duplicate_form(id, wanted)
     }
 
     fn complete_whitelist(&mut self, wanted: &Ids) {
@@ -450,6 +446,22 @@ impl Catalog {
                 self.primary.insert(found);
                 self.direct_admissions.insert(found);
             }
+        }
+    }
+
+    fn report_missing(&self, pending: &Ids, wanted: &Ids, advice: &str) {
+        let duplicates = pending.iter().filter(|&&id| self.duplicate_form(id, wanted)).count();
+        if duplicates > 0 {
+            let detail = if duplicates == 1 {
+                "configured chat was not found, but another configured chat has the same number"
+            } else {
+                "configured chats were not found, but each shares a number with another configured chat"
+            };
+            eprintln!("Whitelist: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS.");
+        }
+        let unresolved = pending.intersection(&self.primary).count();
+        if unresolved > 0 {
+            eprintln!("Whitelist: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}.");
         }
     }
 
@@ -482,7 +494,7 @@ impl Catalog {
             if budget == 0 && (excess || page.next.is_some()) {
                 return Ok(ScanEnd::Limited);
             }
-            if wanted.iter().all(|&id| self.resolved(id, wanted))
+            if wanted.iter().all(|id| self.peers.contains_key(id))
                 && additions.iter().all(|id| self.peers.contains_key(id))
             {
                 break;
@@ -521,17 +533,11 @@ impl Catalog {
         let missing: Ids = wanted
             .iter()
             .copied()
-            .filter(|&id| !self.resolved(id, wanted))
+            .filter(|id| !self.peers.contains_key(id))
             .collect();
         if limit <= 0 {
-            let unresolved = missing.len();
-            if unresolved > 0 {
-                eprintln!(
-                    "Whitelist could not resolve {} configured chat(s) (dialog scan disabled).",
-                    unresolved
-                );
-            }
             self.complete_whitelist(wanted);
+            self.report_missing(&missing, wanted, " (dialog scan disabled)");
             return;
         }
         let mut proof = Proof::load(store).await;
@@ -566,26 +572,22 @@ impl Catalog {
         // or an unrelated dialog may have supplied a missing peer reference.
         let mut pending: Ids = missing
             .into_iter()
-            .filter(|&id| !self.resolved(id, wanted))
+            .filter(|id| !self.peers.contains_key(id))
             .collect();
         if !pending.is_empty() {
             source.retry(self, &pending).await;
-            pending.retain(|&id| !self.resolved(id, wanted));
+            pending.retain(|id| !self.peers.contains_key(id));
         }
         self.complete_whitelist(wanted);
-        pending.retain(|id| self.primary.contains(id));
-        if !pending.is_empty() {
-            let advice = if completed == Some(ScanEnd::Limited) {
-                " or raise WHITELIST_RESOLVE_DIALOG_LIMIT"
-            } else {
-                ""
-            };
-            eprintln!(
-                "Whitelist could not resolve {} configured chat(s). Check CHAT_IDS{advice}.",
-                pending.len()
-            );
-        }
-        if completed.is_some() {
+        let advice = if completed == Some(ScanEnd::Limited) {
+            " or raise WHITELIST_RESOLVE_DIALOG_LIMIT"
+        } else {
+            ""
+        };
+        self.report_missing(&pending, wanted, advice);
+        // Only a completed walk proves absence. Keep exact misses in the
+        // proof even when an alternate spelling was admitted or reported.
+        if completed == Some(ScanEnd::Complete) {
             proof = Proof {
                 limit,
                 ids: pending,
@@ -1366,17 +1368,11 @@ mod tests {
         assert!(catalog.peers[&-2].archived);
         assert_eq!(catalog.order, [-2]);
         assert_eq!(*source.retries.borrow(), [Ids::from([-3])]);
-        assert_eq!(
-            Proof::load(&store).await,
-            Proof {
-                limit: 2,
-                ids: Ids::from([-3])
-            }
-        );
+        assert!(Proof::load(&store).await.ids.is_empty());
     }
 
     #[tokio::test]
-    async fn whitelist_new_miss_recovers_suppressed_and_unique_bare_matches_early() {
+    async fn whitelist_new_miss_recovers_suppressed_and_checks_exact_before_bare_matches() {
         let store = store().await;
         Proof {
             limit: 10,
@@ -1385,14 +1381,14 @@ mod tests {
         .save(&store)
         .await;
         let source = Script::default();
-        source.pages.borrow_mut().push_back(Ok(page(&[1, 2], true)));
+        source.pages.borrow_mut().extend([Ok(page(&[1, 2], true)), Ok(page(&[], false))]);
         let mut catalog = Catalog::default();
         catalog
             .fallback(&source, &store, &Ids::from([-1, 2]), &Ids::new(), 10)
             .await;
         assert_eq!(catalog.primary, Ids::from([-1, -2]));
-        assert!(source.retries.borrow().is_empty());
-        assert!(Proof::load(&store).await.ids.is_empty());
+        assert_eq!(*source.retries.borrow(), [Ids::from([2])]);
+        assert_eq!(Proof::load(&store).await.ids, Ids::from([2]));
     }
 
     #[tokio::test]
@@ -1656,8 +1652,8 @@ mod tests {
         for missing in [false, true] {
             if missing {
                 wanted.insert(987654321);
-                source.pages.borrow_mut().push_back(Ok(page(&[], false)));
             }
+            source.pages.borrow_mut().push_back(Ok(page(&[], false)));
             catalog
                 .fallback(&source, &store, &wanted, &Ids::new(), 1000)
                 .await;
@@ -1671,15 +1667,14 @@ mod tests {
                 usize::from(missing),
                 "duplicate forms counted as unresolved"
             );
-            let ids = if missing {
-                Ids::from([987654321])
-            } else {
-                Ids::new()
-            };
+            let mut ids = Ids::from([-user, 1234567890]);
+            if missing {
+                ids.insert(987654321);
+            }
             assert_eq!(
                 Proof::load(&store).await,
                 Proof {
-                    limit: if missing { 1000 } else { 0 },
+                    limit: 1000,
                     ids
                 }
             );
