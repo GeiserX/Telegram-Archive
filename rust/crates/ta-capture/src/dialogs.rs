@@ -1204,13 +1204,39 @@ mod tests {
         async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
             self.retries.borrow_mut().push(pending.clone());
             for &id in pending.intersection(&self.recovered) {
-                catalog.insert(id, group(-id));
+                catalog.insert(id, test_peer(id));
             }
         }
     }
 
     fn group(id: i64) -> Dialog {
         Dialog::entity(&PeerId::chat(id).unwrap().into(), &[], &[chat(id)]).unwrap()
+    }
+
+    fn user(id: i64) -> e::User {
+        let mut raw = vec![0; 8];
+        raw.extend(id.to_bytes());
+        t::User::from_bytes(&raw).unwrap().into()
+    }
+
+    fn test_peer(id: i64) -> Dialog {
+        let peer = PeerId::from_bot_api_dialog_id(id).unwrap();
+        if id > 0 {
+            return Dialog::entity(&peer.into(), &[user(id)], &[]).unwrap();
+        }
+        let mut d = group(peer.bare_id().unwrap());
+        d.peer = peer.to_ambient_ref();
+        d
+    }
+
+    fn user_page(id: i64, more: bool) -> ScanPage {
+        let mut result = page(&[id], more);
+        let e::messages::Dialogs::Dialogs(rows) = &mut result.raw else { unreachable!() };
+        let e::Dialog::Dialog(row) = &mut rows.dialogs[0] else { unreachable!() };
+        row.peer = PeerId::user(id).unwrap().into();
+        rows.chats.clear();
+        rows.users.push(user(id));
+        result
     }
 
     fn page(ids: &[i64], more: bool) -> ScanPage {
@@ -1479,34 +1505,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_alias_neither_extends_nor_restarts_the_dialog_walk() {
-        let store = store().await;
-        let source = Script::default();
-        source.pages.borrow_mut().extend([
-            Ok(page(&[7], true)),
-            Ok(page(&[], false)),
-            Ok(page(&[], false)),
-        ]);
+    async fn exact_peers_on_later_pages_or_retry_are_both_archived() {
+        let cfg = Config::from_map([("CHAT_IDS", "7,-7")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        for (first, later) in [(-7, 7), (7, -7)] {
+            for retry in [false, true] {
+                let mut catalog = Catalog::default();
+                catalog.insert(first, test_peer(first));
+                let mut source = Script::default();
+                source.pages.borrow_mut().push_back(Ok(page(&[19], true)));
+                if retry {
+                    source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+                    source.recovered.insert(later);
+                } else {
+                    source.pages.borrow_mut().push_back(Ok(if later > 0 {
+                        user_page(later, true)
+                    } else {
+                        page(&[-later], true)
+                    }));
+                }
+                catalog.fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10).await;
+                let archived: Ids = catalog.list(false, &scope).iter().map(|chat| chat.id).collect();
+                assert_eq!(archived, scope.chat_ids, "a configured peer disappeared before discovery");
+                assert!(source.pages.borrow().is_empty());
+                assert_eq!(source.retries.borrow().len(), usize::from(retry));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_alias_requires_one_complete_walk_and_retries_each_sweep() {
+        let channel = -1_000_000_000_007;
+        for (present, missing) in [(-7, 7), (7, -7), (channel, 7), (7, channel)] {
+            let store = store().await;
+            let source = Script::default();
+            source.pages.borrow_mut().extend([Ok(page(&[19], true)), Ok(page(&[], false))]);
+            let pair = format!("{present},{missing}");
+            let cfg = Config::from_map([("CHAT_IDS", pair.as_str())]).unwrap();
+            for second in [false, true] {
+                let mut scope = cfg.for_account(1).unwrap();
+                if second {
+                    scope.normalize_filter_ids(&Ids::from([present]));
+                }
+                let mut catalog = Catalog::default();
+                catalog.insert(present, test_peer(present));
+                catalog.fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10).await;
+                assert!(source.pages.borrow().is_empty(), "alias skipped the first full walk");
+                assert_eq!(Proof::load(&store).await.ids, Ids::from([missing]));
+                assert_eq!(catalog.primary, Ids::from([present]));
+            }
+            assert_eq!(*source.retries.borrow(), [Ids::from([missing]), Ids::from([missing])]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limited_or_timed_out_walk_cannot_suppress_an_exact_user() {
+        for timed_out in [false, true] {
+            let store = store().await;
+            let wanted = Ids::from([-7, 7]);
+            let mut catalog = Catalog::default();
+            catalog.insert(-7, group(7));
+            let mut source = Script::default();
+            if timed_out { source.delay = Duration::from_secs(301); }
+            source.pages.borrow_mut().push_back(Ok(page(&[19], true)));
+            catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+            assert!(Proof::load(&store).await.ids.is_empty());
+            assert_eq!(*source.retries.borrow(), [Ids::from([7])]);
+            let next = Script::default();
+            next.pages.borrow_mut().push_back(Ok(user_page(7, false)));
+            catalog.fallback(&next, &store, &wanted, &Ids::new(), 1).await;
+            assert!(catalog.peers.contains_key(&7));
+            assert_eq!(catalog.primary, wanted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_third_peer_with_the_same_number_is_never_admitted() {
+        let cfg = Config::from_map([("CHAT_IDS", "7,-7")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
         let mut catalog = Catalog::default();
-        let wanted = Ids::from([-7, 7]);
-        catalog
-            .fallback(&source, &store, &wanted, &Ids::new(), 1000)
-            .await;
-        assert_eq!(
-            source.pages.borrow().len(),
-            2,
-            "walk continued past a resolved alias"
-        );
-        catalog
-            .fallback(&source, &store, &wanted, &Ids::new(), 1000)
-            .await;
-        assert_eq!(
-            source.pages.borrow().len(),
-            2,
-            "duplicate spelling started another walk"
-        );
-        assert!(source.retries.borrow().is_empty());
-        assert_eq!(catalog.primary, Ids::from([-7]));
+        let channel = -1_000_000_000_007;
+        catalog.insert(channel, test_peer(channel));
+        catalog.insert(-7, group(7));
+        let source = Script::default();
+        source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+        catalog.fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10).await;
+        let admitted: Ids = catalog.list(false, &scope).iter().map(|chat| chat.id).collect();
+        assert_eq!(admitted, Ids::from([-7]));
+        assert!(catalog.list(true, &scope).is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitelist_counts_each_missing_peer_once_on_every_sweep() {
+        const CHILD: &str = "TA_TEST_MISSING_PEER_COUNTS";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let store = store().await;
+            let source = Script::default();
+            source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+            let wanted = if mode == "alone" { Ids::from([-7, 7]) } else { Ids::from([-7, 7, 123456789]) };
+            let limit = if mode == "disabled" { 0 } else { 10 };
+            for _ in 0..2 {
+                let mut catalog = Catalog::default();
+                catalog.insert(-7, group(7));
+                catalog.fallback(&source, &store, &wanted, &Ids::new(), limit).await;
+            }
+            return;
+        }
+        for mode in ["enabled", "disabled", "alone"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dialogs::tests::whitelist_counts_each_missing_peer_once_on_every_sweep", "--nocapture"])
+                .env(CHILD, mode).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{err}");
+            let reports: Vec<_> = err.lines().filter(|s| s.starts_with("Whitelist")).collect();
+            let each = if mode == "alone" { 1 } else { 2 };
+            assert_eq!(reports.len(), 2 * each, "one count per reason per sweep: {err}");
+            for sweep in reports.chunks(each) {
+                assert!(sweep.iter().all(|line| !line.contains('7') && !line.contains("123456789") && line.contains("CHAT_IDS")), "{err}");
+                assert!(sweep.iter().any(|line| line.contains("1 configured chat was not found") && line.contains("same number")), "{err}");
+                assert_eq!(sweep.iter().any(|line| line.contains("1 configured chat(s) remain unresolvable and were skipped this run")), mode != "alone", "{err}");
+            }
+        }
     }
 
     #[tokio::test]
