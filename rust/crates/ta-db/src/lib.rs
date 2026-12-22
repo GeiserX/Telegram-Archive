@@ -138,7 +138,7 @@ pub enum Error {
     #[error("the disk that holds the archive database is full: free some space and try again")]
     Full,
     /// SQLite 5 when the legacy rebuild asks for its exclusive lock. The
-    /// rebuild sets busy_timeout=0, so it fails at once instead of waiting.
+    /// rebuild briefly drains its own pool, then tries with busy_timeout=0.
     #[error(
         "the archive upgrade needs the database to itself: stop the viewer and every other program that uses it, then run the upgrade again"
     )]
