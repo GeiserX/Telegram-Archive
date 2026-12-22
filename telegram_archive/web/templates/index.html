@@ -10599,7 +10599,7 @@
                                 </label>
                                 <label class="admin-field-label">
                                     <span>{{ t('Expires (optional)') }}</span>
-                                    <input v-model="adminTokenForm.expires_at" type="datetime-local" class="admin-field" />
+                                    <input v-model="adminTokenForm.expires_at" type="datetime-local" :min="localDateTimeNow()" class="admin-field" />
                                 </label>
                             </div>
                             <h4 class="tg-section-title">{{ t('Allowed chats') }}</h4>
@@ -23574,6 +23574,7 @@
                 const loadAdminViewers = async () => {
                     try {
                         const res = await fetch('/api/admin/viewers', { credentials: 'include' })
+                        if (adminSessionEnded(res)) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (res.ok) { const data = await res.json(); adminViewers.value = data.viewers }
                     } catch (e) { console.error('Failed to load viewers:', e) }
                 }
@@ -23584,6 +23585,7 @@
                 const loadAdminChats = async () => {
                     try {
                         const res = await fetch('/api/admin/chats', { credentials: 'include' })
+                        if (adminSessionEnded(res)) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (res.ok) { const data = await res.json(); adminChats.value = data.chats }
                     } catch (e) { console.error('Failed to load chats:', e) }
                 }
@@ -23603,14 +23605,17 @@
                 const loadAdminAudit = async () => {
                     const seq = ++adminAuditSeq
                     const actions = AUDIT_ACTIONS[adminAuditFilter.value] || AUDIT_ACTIONS.all
+                    let ended = false
                     try {
                         const pages = await Promise.all(actions.map(async (action) => {
                             let url = `/api/admin/audit?limit=${AUDIT_LIMIT}`
                             if (action) url += `&action=${encodeURIComponent(action)}`
                             const res = await fetch(url, { credentials: 'include' })
+                            if (adminSessionEnded(res)) { ended = true; return [] }
                             if (!res.ok) throw new Error(`HTTP ${res.status}`)
                             return (await res.json()).logs || []
                         }))
+                        if (ended) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (seq !== adminAuditSeq) return
                         const rows = pages.flat().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id)
                         adminAuditLogs.value = rows.slice(0, AUDIT_LIMIT)
@@ -23897,8 +23902,17 @@
                 const loadAdminTokens = async () => {
                     try {
                         const res = await fetch('/api/admin/tokens', { credentials: 'include' })
+                        if (adminSessionEnded(res)) { adminTokenError.value = t('Your session ended. Sign in again.'); return }
                         if (res.ok) { const data = await res.json(); adminTokens.value = data.tokens }
                     } catch (e) { console.error('Failed to load tokens:', e) }
+                }
+
+                // The expiry field's earliest time: now, in the local
+                // "YYYY-MM-DDTHH:MM" form a datetime-local input reads.
+                const localDateTimeNow = () => {
+                    const d = new Date()
+                    const pad = (n) => String(n).padStart(2, '0')
+                    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
                 }
 
                 const createToken = async () => {
@@ -23910,8 +23924,14 @@
                         return
                     }
                     // Convert local datetime to UTC ISO for consistent expiry handling
+                    // A past time is stopped here, in the user's language; the
+                    // server's 400 stays as the backstop (#966).
                     let expiresUtc = null
                     if (adminTokenForm.value.expires_at) {
+                        if (new Date(adminTokenForm.value.expires_at).getTime() <= Date.now()) {
+                            adminTokenError.value = t('Pick an expiry time in the future.')
+                            return
+                        }
                         expiresUtc = new Date(adminTokenForm.value.expires_at).toISOString()
                     }
                     const body = {
@@ -24614,7 +24634,7 @@
                     adminNewToken,
                     adminNewTokenUrl,
                     loadAdminTokens,
-                    createToken,
+                    createToken, localDateTimeNow,
                     revokeToken,
                     deleteToken,
                     adminSessionsError,
