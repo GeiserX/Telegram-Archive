@@ -674,6 +674,57 @@ async fn a_flood_wait_ends_the_requests_for_long_texts() {
     assert_eq!((files.started(), scalar(&p, CUTS).await), (3, 8));
 }
 
+/// Gives each envelope after a permit.
+struct Paced<'a>(Open, &'a tokio::sync::Semaphore);
+impl Source for Paced<'_> {
+    async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
+        if self.0.held.is_none() {
+            self.1.acquire().await.unwrap().forget();
+        }
+        self.0.batch().await
+    }
+    fn pending_id(&self) -> u64 {
+        self.0.pending_id()
+    }
+    async fn ack(&mut self) -> ta_telegram::Result<()> {
+        self.0.ack().await
+    }
+}
+
+#[tokio::test]
+async fn long_texts_are_asked_for_again_after_the_flood_wait() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut files = Slow::new(9);
+    files.fails = Some(|| ta_telegram::Error::Flood {
+        seconds: 3,
+        premium: false,
+    });
+    let feed = (1..=3).map(|id| vec![new(rich(id, "The north", true, None))]);
+    let permits = tokio::sync::Semaphore::new(1);
+    let mut feed = Paced(Open::new(feed), &permits);
+    let (downloads, mut client) = (l.file_downloads().unwrap(), Offline);
+    let wait = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+    let checks = async {
+        files.starts(1).await;
+        wait(100).await;
+        permits.add_permits(1);
+        assert!(reaches(&p, CUTS, 2).await);
+        wait(100).await;
+        assert_eq!(*files.started.lock().unwrap(), [1]);
+        wait(3000).await;
+        permits.add_permits(1);
+        files.starts(2).await;
+    };
+    let limit = std::time::Duration::from_secs(60);
+    tokio::select! {
+        r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+        () = downloads.run(&files) => unreachable!(),
+        done = tokio::time::timeout(limit, checks) => done.expect("a later text is asked for"),
+    }
+    assert_eq!(*files.started.lock().unwrap(), [1, 3]);
+}
+
 #[tokio::test]
 async fn a_cut_text_of_a_chat_excluded_since_is_forgotten_without_a_request() {
     let cfg = config(&[]);

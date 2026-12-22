@@ -3125,16 +3125,24 @@ async fn a_preview_with_a_cover_photo_and_a_video_stores_the_video() {
 // A file stored under the photo's id stays as it is when the message is read
 // again: the video, as 9.x stores it, and the cover photo, as a preview had it
 // before its video came. As in 9.x (telegram_backup.py:5343-5371), there is no
-// second download and no second row. A photo that is gone becomes the video.
+// second download and no second row. A photo that is gone becomes the video,
+// from its shared copy if there is one.
 #[tokio::test]
 async fn a_stored_file_of_a_covered_preview_is_not_downloaded_again() {
+    for shared in [true, false] {
+        covered_preview(shared).await;
+    }
+}
+
+async fn covered_preview(shared: bool) {
     let root = tempfile::tempdir().unwrap();
     let media = root.path().join("media");
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.migrate().await.unwrap();
     let archive = Archive::open(db.clone(), media.clone(), OWNER, 1, "A")
         .await
-        .unwrap();
+        .unwrap()
+        .deduplicate_media(shared);
     let cfg = Config::from_map([] as [(&str, &str); 0]).unwrap();
     let url = "https://example.invalid/clip";
     let sweep = async || {
@@ -3174,10 +3182,12 @@ async fn a_stored_file_of_a_covered_preview_is_not_downloaded_again() {
     std::fs::remove_file(&cover).unwrap();
     // The first run stored the video. An older archive does not have it.
     std::fs::remove_file(cover.with_file_name("30.mp4")).unwrap();
-    assert_eq!(sweep().await, 1);
+    assert_eq!(sweep().await, usize::from(!shared));
     let after = state().await;
     assert_eq!(after.len(), 2);
     assert_eq!((after[0].3, &*after[0].7), (3, "30.mp4"));
+    let video = std::fs::read(cover.with_file_name("30.mp4")).unwrap();
+    assert_eq!(video.len(), 3);
 }
 
 // 9.x keeps a row for a photo that Telegram no longer gives

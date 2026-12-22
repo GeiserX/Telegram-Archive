@@ -10,9 +10,11 @@ use ta_listener::{Files, Listener};
 
 const ROOT: &str = "TA_TEST_KILLED_ROOT";
 const PLACED: &str = "TA_TEST_KILLED_PLACED";
+/// The messages that arrive while the file downloads.
+const LATER: i64 = 200;
 
 async fn open(root: &Path) -> Database {
-    let url = format!("sqlite://{}?mode=rwc", root.join("archive.db").display());
+    let url = format!("sqlite:///{}?mode=rwc", root.join("archive.db").display());
     let db = Database::connect(&url).await.unwrap();
     db.migrate().await.unwrap();
     db
@@ -59,20 +61,54 @@ async fn killed_listener() {
         .await
         .unwrap();
     let downloads = listener.file_downloads().unwrap();
-    let update = t::UpdateNewMessage {
-        message: document(41, 3).into(),
-        pts: 3,
-        pts_count: 1,
-    };
-    let state = grammers_session::updates::State {
-        date: 10,
-        seq: 1,
-        message_box: None,
-    };
-    let envelope = (vec![(update.into(), state)], vec![], vec![]);
-    listener.apply(&mut LiveOnly, &envelope).await.unwrap();
     let placed = std::env::var_os(PLACED).is_some();
-    downloads.run(&Server { db, root, placed }).await;
+    let envelope = |message: t::Message| {
+        let update = t::UpdateNewMessage {
+            message: message.into(),
+            pts: 3,
+            pts_count: 1,
+        };
+        let state = grammers_session::updates::State {
+            date: 10,
+            seq: 1,
+            message_box: None,
+        };
+        (vec![(update.into(), state)], vec![], vec![])
+    };
+    let updates = async {
+        let file = envelope(document(41, 3));
+        listener.apply(&mut LiveOnly, &file).await.unwrap();
+        while !placed && !root.join("half").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for id in (2..).take(if placed { 0 } else { LATER as usize }) {
+            let mut later = document(41, 3);
+            (later.id, later.media) = (id, None);
+            let later = envelope(later);
+            listener.apply(&mut LiveOnly, &later).await.unwrap();
+        }
+        // Linux only: the peak memory, to compare with 9.x.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        std::fs::write(root.join("peak"), status).unwrap();
+        std::future::pending::<()>().await;
+    };
+    let server = Server {
+        db,
+        root: root.clone(),
+        placed,
+    };
+    tokio::join!(updates, downloads.run(&server));
+}
+
+/// The files below `dir` that hold only the first half.
+fn halves(dir: &Path) -> usize {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries
+        .map(|path| match path.is_dir() {
+            true => halves(&path),
+            false => usize::from(std::fs::read(path).unwrap() == b"ab"),
+        })
+        .sum()
 }
 
 struct Telegram(std::sync::atomic::AtomicUsize);
@@ -107,6 +143,7 @@ async fn a_live_file_cut_by_a_kill_is_completed_by_the_next_backup() {
         if placed {
             child.env(PLACED, "1");
         }
+        let started = std::time::Instant::now();
         let mut child = child.spawn().unwrap();
         let chat = settings(root).media_path.join("7");
         let files = || std::fs::read_dir(&chat).map_or(0, Iterator::count);
@@ -114,30 +151,45 @@ async fn a_live_file_cut_by_a_kill_is_completed_by_the_next_backup() {
             if placed {
                 files() > 0
             } else {
-                root.join("half").exists()
+                root.join("peak").exists()
             }
         };
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             if reached() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let took = started.elapsed();
         let (there, running) = (reached(), child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(there && running, "placed: {placed}");
+        let peak = std::fs::read_to_string(root.join("peak")).unwrap_or_default();
+        if let Some(line) = peak.lines().find(|l| l.starts_with("VmHWM")) {
+            println!("all messages stored after {took:.1?}, {line}");
+        }
+        let cut = halves(root);
+        let messages = if placed { 1 } else { 1 + LATER };
         let (db, cfg) = (open(root).await, settings(root));
         let row = "SELECT (SELECT count(*) FROM messages),downloaded,telegram_file_id,file_path FROM media";
         let left: (i64, i32, String, Option<String>) = rows!(&db, fetch_one, row).unwrap();
-        assert_eq!(left, (1, 0, "41".into(), None), "placed: {placed}");
+        assert_eq!(left, (messages, 0, "41".into(), None), "placed: {placed}");
         let telegram = Telegram(Default::default());
         let report = super::pass(&db, &cfg).drain(&telegram, 1).await.unwrap();
         assert_eq!(report.downloaded, 1, "placed: {placed}");
         // The file that was in place is taken as it is.
         assert_eq!(telegram.0.into_inner(), usize::from(!placed));
         let done: (i64, i32, String, Option<String>) = rows!(&db, fetch_one, row).unwrap();
-        assert_eq!((done.0, done.1, files()), (1, 1, 1), "placed: {placed}");
+        assert_eq!(
+            (done.0, done.1, files()),
+            (messages, 1, 1),
+            "placed: {placed}"
+        );
         assert_eq!(std::fs::read(done.3.unwrap()).unwrap(), b"abc");
+        println!(
+            "placed: {placed}, half files: {cut}, {} later",
+            halves(root)
+        );
     }
 }
