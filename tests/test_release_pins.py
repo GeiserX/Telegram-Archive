@@ -18,12 +18,11 @@ from telegram_archive import __version__
 
 REPO = Path(__file__).resolve().parent.parent
 
-# A drumsergio/archive-tg[-viewer] or, before 10.0.0, drumsergio/telegram-archive[-viewer]
-# reference immediately followed by a tag. Bare-name references (Docker Hub
+# Any drumsergio/*archive* reference immediately followed by a tag. Bare-name references (Docker Hub
 # URLs, badge links, image tables) carry no ":" and are exempt by
 # construction; every tagged reference in the covered files is
 # whitespace-delimited.
-PIN = re.compile(r"drumsergio/(archive-tg|telegram-archive)(?:-viewer)?:(\S+)")
+PIN = re.compile(r"drumsergio/([\w.-]*archive[\w.-]*):(\S+)")
 
 PINNED_FILES = (
     "docker-compose.yml",
@@ -64,17 +63,10 @@ def test_legacy_migration_script_stays_on_a_python_image():
     assert {tag for _, _, tag in pins} == {"9.14.2"}
 
 
-def test_no_pin_asks_the_new_names_for_a_9x_image():
-    """The archive-tg names start at 10.0.0; a 9.x tag there does not exist."""
-    files = (*PINNED_FILES, "scripts/migrate-sqlite-to-postgres.py")
-    wrong = [
-        (path, lineno, tag)
-        for file in files
-        for path, lineno, repo, tag in _named_pins(file)
-        if repo == "archive-tg" and not re.match(r"(?:[1-9][0-9]+)\.", tag)
-    ]
-    assert not wrong, f"drumsergio/archive-tg has no image before 10.0.0: {wrong}"
+def test_pins_name_only_the_two_image_repositories():
+    for name in PINNED_FILES:
+        assert {repo for _, _, repo, _ in _named_pins(name)} == {"telegram-archive", "telegram-archive-viewer"}
 
 
-def test_legacy_migration_script_names_the_old_repository():
+def test_legacy_migration_script_names_the_backup_repository():
     assert {repo for _, _, repo, _ in _named_pins("scripts/migrate-sqlite-to-postgres.py")} == {"telegram-archive"}

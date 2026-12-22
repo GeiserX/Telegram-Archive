@@ -73,9 +73,9 @@ DOCKER USAGE:
   Keep Telegram credentials in telegram.env for the backup container only.
   Sign in once, then start the scheduler with the same data volume.
     docker run --rm -it --env-file .env --env-file telegram.env \
-      -v ./data:/data drumsergio/archive-tg:10.0.0 archive-tg auth
+      -v ./data:/data drumsergio/telegram-archive:10.0.0 archive-tg auth
     docker run -d --env-file .env --env-file telegram.env \
-      -v ./data:/data drumsergio/archive-tg:10.0.0 archive-tg schedule
+      -v ./data:/data drumsergio/telegram-archive:10.0.0 archive-tg schedule
 
   The v10 image wrapper translates supported 9.x Python module invocations
   to native archive-tg commands.

@@ -6,7 +6,7 @@
   <a href="https://github.com/GeiserX/Archive-TG/releases"><img src="https://img.shields.io/github/v/release/GeiserX/Archive-TG?style=flat-square" alt="Release"></a>
   <a href="https://github.com/GeiserX/Archive-TG/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeiserX/Archive-TG/rust.yml?style=flat-square&label=tests" alt="Tests"></a>
   <a href="https://github.com/GeiserX/Archive-TG/blob/main/LICENSE"><img src="https://img.shields.io/github/license/GeiserX/Archive-TG?style=flat-square" alt="License"></a>
-  <a href="https://hub.docker.com/r/drumsergio/archive-tg"><img src="https://img.shields.io/docker/pulls/drumsergio/archive-tg?style=flat-square&logo=docker" alt="Docker Pulls"></a>
+  <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker" alt="Docker Pulls"></a>
   <a href="https://codecov.io/gh/GeiserX/Archive-TG"><img src="https://codecov.io/gh/GeiserX/Archive-TG/graph/badge.svg" alt="Coverage"></a>
   <a href="https://owndata.club/projects/telegram-archive/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
@@ -43,9 +43,9 @@ Try the viewer with generated chats and media before connecting an account. Both
 ```bash
 demo=$(docker volume create)
 docker run --rm --network none --read-only --tmpfs /tmp -v "$demo:/data" --entrypoint generate-dummy-db \
-  drumsergio/archive-tg:10.0.0 --data-dir /data
+  drumsergio/telegram-archive:10.0.0 --data-dir /data
 docker run --rm --read-only --tmpfs /tmp -p 127.0.0.1:8000:8000 -v "$demo:/data" \
-  -e ALLOW_ANONYMOUS_VIEWER=true drumsergio/archive-tg-viewer:10.0.0
+  -e ALLOW_ANONYMOUS_VIEWER=true drumsergio/telegram-archive-viewer:10.0.0
 ```
 
 Open [the demo](http://127.0.0.1:8000). Anonymous access is for this disposable volume only. Stop the viewer with Ctrl+C, then remove the demo with `docker volume rm "$demo"`.

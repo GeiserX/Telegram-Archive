@@ -11,10 +11,8 @@ on:
         default: false
 
 env:
-  DOCKER_IMAGE: drumsergio/archive-tg
-  DOCKER_IMAGE_VIEWER: drumsergio/archive-tg-viewer
-  LEGACY_DOCKER_IMAGE: drumsergio/telegram-archive
-  LEGACY_DOCKER_IMAGE_VIEWER: drumsergio/telegram-archive-viewer
+  DOCKER_IMAGE: drumsergio/telegram-archive
+  DOCKER_IMAGE_VIEWER: drumsergio/telegram-archive-viewer
 
 permissions:
   contents: read
@@ -45,37 +43,6 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Same names rule as the release workflows: 9.x only under the old
-      # names, 10.x under both with one push per image (one digest), 11+ only
-      # under the new names. The dev deployment keeps working through 10.x.
-      - name: Choose the image repositories for this version
-        id: names
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=$(awk -F'"' '/^version = "/ {print $2; exit}' pyproject.toml)
-          number='(0|[1-9][0-9]*)'
-          if [[ ! $version =~ ^v?$number\.$number\.$number(-[0-9A-Za-z._-]+)?$ ]]; then
-            echo "::error::Cannot tell the release line of '$version'"
-            exit 1
-          fi
-          major=${BASH_REMATCH[1]}
-          backup=
-          viewer=
-          if (( major >= 10 )); then
-            backup=$DOCKER_IMAGE:dev
-            viewer=$DOCKER_IMAGE_VIEWER:dev
-          fi
-          if (( major <= 10 )); then
-            backup=${backup:+$backup,}$LEGACY_DOCKER_IMAGE:dev
-            viewer=${viewer:+$viewer,}$LEGACY_DOCKER_IMAGE_VIEWER:dev
-          fi
-          echo "Publishing $version as: $backup $viewer"
-          {
-            echo "backup=$backup"
-            echo "viewer=$viewer"
-          } >> "$GITHUB_OUTPUT"
-
       # Build and push main backup image
       - name: Build and push backup image (dev)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -87,7 +54,7 @@ jobs:
           # decision (speed), not by accident of the builder's architecture.
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.names.outputs.backup }}
+          tags: ${{ env.DOCKER_IMAGE }}:dev
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -100,6 +67,6 @@ jobs:
           target: viewer
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.names.outputs.viewer }}
+          tags: ${{ env.DOCKER_IMAGE_VIEWER }}:dev
           cache-from: type=gha
           cache-to: type=gha,mode=max

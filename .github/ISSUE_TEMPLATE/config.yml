@@ -7,5 +7,5 @@ contact_links:
     url: https://geiserx.github.io/Archive-TG/roadmap/
     about: See planned features before requesting
   - name: Docker Hub
-    url: https://hub.docker.com/r/drumsergio/archive-tg
+    url: https://hub.docker.com/r/drumsergio/telegram-archive
     about: The backup and viewer images

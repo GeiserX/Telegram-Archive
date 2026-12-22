@@ -8,9 +8,8 @@ actually in the registry", so the publish workflows read the manifest back
 and gate on it.
 
 With an expected digest as the second argument, the index must also be that
-digest. From 10.0.0 one build is published under two repository names, so
-this check is what proves both names serve the same images. The digest
-comes from `docker buildx imagetools inspect --format '{{json .Manifest}}'`,
+digest, so every tag of a release serves the build that was tested. The
+digest comes from `docker buildx imagetools inspect --format '{{json .Manifest}}'`,
 which adds it to the index; raw manifest bytes carry no digest, so an
 expected digest with raw input fails instead of passing unchecked.
 

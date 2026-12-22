@@ -159,8 +159,8 @@ EXPOSE 8000
 CMD ["uvicorn", "telegram_archive.web.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 # One build, two images, one binary. Build from the repository root:
-#   --target backup  for drumsergio/archive-tg (also the default)
-#   --target viewer  for drumsergio/archive-tg-viewer
+#   --target backup  for drumsergio/telegram-archive (also the default)
+#   --target viewer  for drumsergio/telegram-archive-viewer
 # Both copy the same telegram-archive executable from the builder stage. The
 # viewer image never gets a session folder, generate-dummy-db or Python.
 # python, python3, uvicorn and alembic link to each image's wrapper, so 9.x

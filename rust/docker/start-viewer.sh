@@ -28,7 +28,7 @@ fail() {
 }
 
 unsupported() {
-    echo "Unsupported viewer command. This image runs archive-tg viewer and archive-tg viewer config <command>. Run backup commands from the archive-tg image." >&2
+    echo "Unsupported viewer command. This image runs archive-tg viewer and archive-tg viewer config <command>. Run backup commands from the telegram-archive image." >&2
     exit 2
 }
 
@@ -58,7 +58,7 @@ case "${1:-}" in
         shift 3 ;;
     alembic)
         [ -z "$native" ] || unsupported
-        echo "The viewer never changes the database schema. Run archive-tg migrate from the archive-tg image." >&2
+        echo "The viewer never changes the database schema. Run archive-tg migrate from the telegram-archive image." >&2
         exit 2 ;;
     *)
         if [ -z "$native" ] && command -v "$1" >/dev/null 2>&1; then exec "$@"; fi

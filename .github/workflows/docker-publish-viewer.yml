@@ -36,8 +36,7 @@ on:
         type: string
 
 env:
-  DOCKER_IMAGE: drumsergio/archive-tg-viewer
-  LEGACY_DOCKER_IMAGE: drumsergio/telegram-archive-viewer
+  DOCKER_IMAGE: drumsergio/telegram-archive-viewer
 
 jobs:
   test:
@@ -155,7 +154,6 @@ jobs:
   build-and-push:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
-      images: ${{ steps.names.outputs.list }}
     # Publish edge on main. Only a stable release can move floating version tags.
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -200,47 +198,11 @@ jobs:
           echo "file=$file" >> "$GITHUB_OUTPUT"
           echo "target=$target" >> "$GITHUB_OUTPUT"
 
-      # 9.x keeps the old repository names only. Every 10.x build goes to the
-      # new names and, with the same digest, to the old ones, so a 10.x user of
-      # either name pulls identical images. v11 retires the old names. This
-      # stays inline: a dispatch republish checks out an older tree that has no
-      # new helper script.
-      - name: Choose the image repositories for this version
-        id: names
-        shell: bash
-        env:
-          DISPATCH_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/tags/* ]]; then
-            version=${GITHUB_REF#refs/tags/}
-          elif [[ -n $DISPATCH_TAG ]]; then
-            version=$DISPATCH_TAG
-          else
-            version=$(awk -F'"' '/^version = "/ {print $2; exit}' pyproject.toml)
-          fi
-          number='(0|[1-9][0-9]*)'
-          if [[ ! $version =~ ^v?$number\.$number\.$number(-[0-9A-Za-z._-]+)?$ ]]; then
-            echo "::error::Cannot tell the release line of '$version'"
-            exit 1
-          fi
-          major=${BASH_REMATCH[1]}
-          names=
-          if (( major >= 10 )); then names=$DOCKER_IMAGE; fi
-          if (( major <= 10 )); then names="${names:+$names }$LEGACY_DOCKER_IMAGE"; fi
-          echo "Publishing $version as: $names"
-          {
-            echo "list=$names"
-            echo 'images<<EOF'
-            tr ' ' '\n' <<< "$names"
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
-
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ steps.names.outputs.images }}
+          images: ${{ env.DOCKER_IMAGE }}
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
@@ -281,8 +243,7 @@ jobs:
       # 8.1.0 and everything before it shipped amd64-only while this
       # workflow stayed green: QEMU was set up, platforms: was not (#337).
       # Read every tag just pushed back from the registry and gate on it.
-      # Every tag under every name must also be the one digest just built, so
-      # the old and new repository names can never serve different images.
+      # Every tag must also be the one digest just built.
       - name: Verify every pushed tag is the built digest with amd64 and arm64
         shell: bash
         env:
@@ -328,24 +289,17 @@ jobs:
         shell: bash
         env:
           DIGEST: ${{ needs.build-and-push.outputs.digest }}
-          IMAGES: ${{ needs.build-and-push.outputs.images }}
         run: |
           set -euo pipefail
           test -n "$DIGEST"
-          test -n "$IMAGES"
-          # Every name must already hold the verified digest before any alias
-          # moves, so a name missing the image stops the run with no alias moved.
-          for image in $IMAGES; do
-            docker buildx imagetools inspect --format '{{json .Manifest}}' "$image@$DIGEST" \
-              | python3 .github/scripts/check_manifest_arches.py "$image@$DIGEST" "$DIGEST"
-          done
+          # Check the verified digest again before any alias moves.
+          docker buildx imagetools inspect --format '{{json .Manifest}}' "$DOCKER_IMAGE@$DIGEST" \
+            | python3 .github/scripts/check_manifest_arches.py "$DOCKER_IMAGE@$DIGEST" "$DIGEST"
           aliases=$(python3 .github/scripts/release_aliases.py)
           for alias in $aliases; do
-            for image in $IMAGES; do
-              tag="$image:$alias"
-              # One source in the same repository: the index is copied as is.
-              docker buildx imagetools create --tag "$tag" "$image@$DIGEST"
-              docker buildx imagetools inspect --format '{{json .Manifest}}' "$tag" \
-                | python3 .github/scripts/check_manifest_arches.py "$tag" "$DIGEST"
-            done
+            tag="$DOCKER_IMAGE:$alias"
+            # One source in the same repository: the index is copied as is.
+            docker buildx imagetools create --tag "$tag" "$DOCKER_IMAGE@$DIGEST"
+            docker buildx imagetools inspect --format '{{json .Manifest}}' "$tag" \
+              | python3 .github/scripts/check_manifest_arches.py "$tag" "$DIGEST"
           done

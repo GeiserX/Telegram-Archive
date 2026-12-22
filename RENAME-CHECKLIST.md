@@ -3,9 +3,9 @@
 ## Before release day
 
 - [ ] **Lead** requests ONE CodeRabbit review per PR on its final head.
-  Each repository has its own hourly slot. Include this repository's rename
-  PRs (#733, #735 and #737), TG-Archive-iOS #43, TG-Archive-Android #78,
-  docker-templates #32, referrals #17, GeiserX #547 and telegram-archive-mcp #89.
+  Each repository has its own hourly slot. Include TG-Archive-iOS #43,
+  TG-Archive-Android #78, docker-templates #32, referrals #17, GeiserX #547
+  and telegram-archive-mcp #89.
   Match each review to the final commit and handle every finding before merge.
 - [ ] **Lead** verifies a green CI build job from `ci.yml` on `pull_request`
   for the final commit of each app PR. Compare both run SHAs with the PR heads.
@@ -55,22 +55,18 @@ the database, the Python import and `.tg-archive.lock`.
   Check that each old repository URL redirects and both Git URLs resolve to the
   same HEAD. GoReleaser and postinstall need the new MCP repository before #89 lands.
 
-### 2. Create the image repositories and copy the 9.x manifests
+### 2. Check the two image repositories
 
-- [ ] **Account owner** creates public Docker Hub repositories
-  `drumsergio/archive-tg` and `drumsergio/archive-tg-viewer`. Add descriptions,
-  link the old listings to them and check all four pages signed out.
-- [ ] **Lead** verifies publishing access to all four repositories. Copy the
-  multi-platform manifests for `:9`, `:9.14` and `:9.14.2` from
-  `drumsergio/telegram-archive` to `drumsergio/archive-tg` and from
-  `drumsergio/telegram-archive-viewer` to `drumsergio/archive-tg-viewer`.
-  Compare the top-level digests from `docker buildx imagetools inspect IMAGE:TAG`
-  for all six pairs. Confirm linux/amd64 and linux/arm64 and pull both new `:9` tags.
+The Docker images keep their names. Create no new repository.
 
-### 3. Merge the stack to main and verify both sites
+- [ ] **Lead** verifies publishing access to `drumsergio/telegram-archive` and
+  `drumsergio/telegram-archive-viewer`. Record the top-level digests of `:9`
+  and `:latest` for both from `docker buildx imagetools inspect IMAGE:TAG`.
 
-- [ ] **Lead** merges the reviewed stack (#733, #735 and #737) into `main`
-  only after steps 1 and 2 pass. The push runs `docs.yml` and publishes
+### 3. Merge `rust/v10-switch` to main and verify both sites
+
+- [ ] **Lead** merges `rust/v10-switch` into `main` only after steps 1 and 2
+  pass. The branch already holds the rename. The push runs `docs.yml` and publishes
   `:edge`. Check the deployment at `https://geiserx.github.io/Archive-TG/`,
   the upgrade guide, the Docker Hub links and both image descriptions.
 - [ ] **Lead** waits for the first Pages deployment after the rename.
@@ -121,16 +117,9 @@ GitHub Pages does not redirect project sites after a repository rename.
   `pip check`, import `telegram_archive` and verify both `archive-tg --version`
   and `telegram-archive --version` print Archive-TG 10.0.0. Repeat with
   `pip install -U telegram-archive` over 9.14.2.
-- [ ] **Lead** checks both command names in each image. Compare the old and
-  new digests for `:10.0.0`, `:10.0`, `:10` and `:latest` for both images.
-
-### Follow-up Unraid Repository change
-
-- [ ] **Lead** verifies both `:9` digest pairs from step 2 again, then opens
-  a separate docker-templates PR to change Repository to
-  `drumsergio/archive-tg:9` and `drumsergio/archive-tg-viewer:9`. Never rename
-  the template files. Refresh an existing install and check its saved
-  TemplateURL, image tags and data mounts.
+- [ ] **Lead** checks both command names in each image. For each image,
+  `:10.0.0`, `:10.0`, `:10` and `:latest` must have one digest, and `:9` must
+  still have the digest from step 2.
 
 ## MCP server (archive-tg-mcp)
 
@@ -177,8 +166,5 @@ GitHub Pages does not redirect project sites after a repository rename.
   and check the review status in Play Console.
 - [ ] **Lead** merges referrals #17 and updates the referrals hub and awesome lists. Follow links
   from those pages and the profile README to the project, sites and stores.
-- [ ] **Lead** compares old and new Docker digests on every 10.x release.
-  At v11 stop publishing `telegram-archive` on PyPI, stop pushing both legacy
-  image names and retire the old CLI alias.
-  Check that the legacy tags still resolve to their final 10.x digests and
-  that only the new repositories receive v11.
+- [ ] **Lead** at v11 stops publishing `telegram-archive` on PyPI and retires
+  the old CLI alias.
