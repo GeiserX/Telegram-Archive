@@ -115,12 +115,16 @@ class Archive:
             self.backups[account] = backup
         return self.backups[account]
 
-    async def capture(self, account: int, kind: str, *, number: int = 10, carried: User | None = None) -> str | None:
+    async def capture(
+        self, account: int, kind: str, *, number: int = 10, carried: User | None = None, album: int | None = None
+    ) -> str | None:
         """Capture one message as ``account``'s backup does, and read back what the archive holds."""
         backup, admin = self.backup(account), User(id=ADMIN, first_name="Admin")
         common = {"id": number, "peer_id": GROUP, "date": WHEN, "from_id": PeerUser(ADMIN)}
         if kind == "forward":
-            message = Message(**common, message="hi", fwd_from=MessageFwdHeader(date=WHEN, from_id=PeerUser(PERSON)))
+            message = Message(
+                **common, message="hi", grouped_id=album, fwd_from=MessageFwdHeader(date=WHEN, from_id=PeerUser(PERSON))
+            )
         else:
             added = kind == "added"
             action = MessageActionChatAddUser([PERSON]) if added else MessageActionChatDeleteUser(PERSON)
@@ -178,7 +182,9 @@ async def test_the_order_of_the_accounts_own_sources(archive, kind):
     """The message, then the private chat, then the session."""
     await archive.seed()
     await archive.shared("Archfirst", "Archlast")
-    archive.backup(2).client.session.process_entities([person("Sessionfirst", "Sessionlast")])
+    session = archive.backup(2).client.session
+    session.process_entities([person("Sessionfirst", "Sessionlast")])
+    session.save()
     assert await archive.capture(2, kind, number=11) == expected(kind, "Sessionfirst Sessionlast")
     await archive.private_chat(2, "Chatfirst", "Chatlast")
     archive.backup(2, new_run=True)
@@ -212,16 +218,20 @@ async def test_a_name_found_late_in_a_run_is_used(archive):
     assert await archive.capture(2, "forward", number=13) == "Messagefirst"
 
 
+@pytest.mark.parametrize("album", [None, 5])
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_second_backup_keeps_a_good_name(archive, kind):
-    """A later read that finds no name neither blanks the stored one nor takes the shared one."""
+async def test_a_second_backup_keeps_a_good_name(archive, kind, album):
+    """A later read that finds no name neither blanks the stored one nor takes the shared one.
+
+    A message with other extras, here an album id, is the one whose extras a second read replaces.
+    """
     await archive.seed()
     await archive.shared("Archfirst", "Archlast")
-    good = expected(kind, "Messagefirst Messagelast")
-    assert await archive.capture(2, kind, carried=person("Messagefirst", "Messagelast")) == good
+    good, carried = expected(kind, "Messagefirst Messagelast"), person("Messagefirst", "Messagelast")
+    assert await archive.capture(2, kind, carried=carried, album=album) == good
     archive.backup(2, new_run=True)
     await archive.shared("Newarchfirst", "Newarchlast")
-    assert await archive.capture(2, kind) == good
+    assert await archive.capture(2, kind, album=album) == good
     assert archive.requests() == 0
 
 
