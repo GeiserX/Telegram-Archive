@@ -1430,8 +1430,10 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
 
-/// #983: a --data-dir typo in a container names the database path it opened
-/// and does not print "Building index" on a brand-new empty archive.
+/// #983: a --data-dir typo in a container prints "Created a new, empty archive
+/// at <path>." exactly once on first creation, prints neither "Building index "
+/// nor "Built index " on a brand-new empty archive, and does not repeat the
+/// creation line on a second run.
 #[tokio::test]
 async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
     let f = Fixture::new();
@@ -1444,14 +1446,32 @@ async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
     assert!(output.status.success(), "{output:?}");
     let err = String::from_utf8_lossy(&output.stderr);
     let expected = Path::new("typo").join("backups").join("telegram_backup.db");
-    assert!(
-        err.contains(&expected.display().to_string()),
-        "stderr did not name database path {}: {err}",
-        expected.display()
+    let suffix = format!("{}.", expected.display());
+    let created_lines = err
+        .lines()
+        .filter(|line| {
+            line.starts_with("Created a new, empty archive at ") && line.ends_with(&suffix)
+        })
+        .count();
+    assert_eq!(
+        created_lines, 1,
+        "expected exactly one creation line ending with {suffix}: {err}"
     );
     assert!(
-        !err.contains(BUILDING),
+        !err.contains("Building index ") && !err.contains("Built index "),
         "new empty archive printed index-building noise: {err}"
+    );
+
+    let mut second = f.command();
+    second
+        .env("TA_CONTAINER_MIGRATE", "1")
+        .args(["--data-dir", typo.to_str().unwrap(), "stats"]);
+    let second_out = second.output().unwrap();
+    assert!(second_out.status.success(), "{second_out:?}");
+    let second_err = String::from_utf8_lossy(&second_out.stderr);
+    assert!(
+        !second_err.contains("Created a new, empty archive"),
+        "second run on existing archive repeated creation line: {second_err}"
     );
 }
 
