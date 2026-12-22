@@ -3115,7 +3115,8 @@ async fn firststart81_a_dangling_session_symlink_stops_the_first_start() {
     );
     let explicit = import(&telethon_files(&dir)[1], &dir).await;
     assert!(
-        matches!(&explicit, Err(Error::InvalidSession(m)) if *m == DANGLING),
+        matches!(&explicit, Err(Error::SessionCandidate { path, source })
+            if *path == telethon_files(&dir)[0] && matches!(**source, Error::InvalidSession(DANGLING))),
         "{explicit:?}"
     );
     // No store, no staging, no lock file: nothing was created.

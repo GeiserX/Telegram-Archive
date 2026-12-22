@@ -435,8 +435,15 @@ pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
         return Err(already_exists());
     }
     let session = &telethon_files(session_path)[0];
-    let _one = import_lock(lock_folder(session)?).await;
-    let live = session_lock(session, std::future::pending()).await?;
+    let live_error = |error| {
+        if session == source || matches!(error, Error::SessionInUse(LOCK_HELD)) {
+            error
+        } else {
+            at_candidate(session, error)
+        }
+    };
+    let _one = import_lock(lock_folder(session).map_err(live_error)?).await;
+    let live = session_lock(session, std::future::pending()).await.map_err(live_error)?;
     import_watching(source, store_dir, &live).await
 }
 
