@@ -8,6 +8,7 @@ description = "Async event webhooks and realtime archive notifications"
 
 [dependencies]
 ta-config = { path = "../ta-config" }
+ta-export = { path = "../ta-export" }
 log = "0.4"
 percent-encoding = "2"
 regex = "1"

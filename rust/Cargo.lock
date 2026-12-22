@@ -4589,6 +4589,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-export",
  "ta-http",
  "tempfile",
  "tokio",

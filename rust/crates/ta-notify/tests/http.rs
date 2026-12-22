@@ -41,6 +41,7 @@ fn event() -> WebhookEvent<'static> {
 struct Request {
     line: String,
     headers: HashMap<String, String>,
+    agents: Vec<String>,
     body: String,
     at: Instant,
 }
@@ -60,6 +61,7 @@ async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) 
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
     let mut headers = HashMap::new();
+    let mut agents = Vec::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).await.unwrap();
@@ -67,6 +69,9 @@ async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) 
             break;
         }
         let (name, value) = header.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("user-agent") {
+            agents.push(value.trim().to_owned());
+        }
         headers.insert(name.to_lowercase(), value.trim().to_owned());
     }
     let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
@@ -84,8 +89,33 @@ async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) 
     Request {
         line,
         headers,
+        agents,
         body: String::from_utf8(bytes).unwrap(),
         at,
+    }
+}
+
+/// A web firewall often refuses a request that names no client. 9.x named its
+/// HTTP library.
+#[tokio::test]
+async fn a_request_names_the_program_or_the_configured_agent_once() {
+    let default = format!("Archive-TG/{}", ta_export::APP_VERSION);
+    let own = |name: &str| HashMap::from([(name.to_owned(), "own/1".to_owned())]);
+    for (headers, agent) in [
+        (HashMap::new(), default.as_str()),
+        (own("User-Agent"), "own/1"),
+        (own("USER-AGENT"), "own/1"),
+    ] {
+        let server = bind().await;
+        let mut sender = EventWebhookSender::new(WebhookConfig {
+            headers,
+            ..config(&server)
+        })
+        .unwrap();
+        sender.fire(&event());
+        let request = exchange(&server, 204).await;
+        sender.drain().await;
+        assert_eq!(request.agents, [agent]);
     }
 }
 

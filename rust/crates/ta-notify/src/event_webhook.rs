@@ -10,7 +10,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::{Captures, Regex};
 use reqwest::{
     Method, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -178,6 +178,11 @@ impl EventWebhookSender {
                 .entry(CONTENT_TYPE)
                 .or_insert(HeaderValue::from_static("application/json; charset=utf-8"));
             auto = auto_filter_for(ct.to_str().map_err(|_| ConfigError::Header)?);
+            // Many receivers refuse a request that names no client.
+            let agent = format!("Archive-TG/{}", ta_export::APP_VERSION);
+            headers
+                .entry(USER_AGENT)
+                .or_insert(HeaderValue::try_from(agent).map_err(|_| ConfigError::Header)?);
             let method = if config.method == "PUT" {
                 Method::PUT
             } else {
