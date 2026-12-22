@@ -331,6 +331,41 @@ async fn replay_reports_zero_new_messages() {
     assert_eq!(report.messages, 0, "replayed rows counted as new");
 }
 
+// The session ends in an optional step of the only chat. No later request would
+// tell it, so the step itself ends the run, with the sign-in message.
+#[tokio::test]
+async fn a_rejected_session_in_an_optional_step_ends_the_run() {
+    let mut part = raw(6);
+    part.message.clear();
+    part.rich_message = Some(rich("synthetic", true));
+    let cfg = Config::from_map([("DOWNLOAD_CHAT_DESCRIPTION", "true")]).unwrap();
+    for step in ["topics", "lookup", "icons", "pins", "rich", "description"] {
+        for (error, ends) in [
+            ((|| RpcError::Unauthorized) as fn() -> RpcError, true),
+            (|| RpcError::Stopped, true),
+            (|| RpcError::Disconnected, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (db, a, _) = setup(root.path()).await;
+            let source = Fake {
+                rejected: Some((step, error)),
+                ..scripted(vec![message(4), part.clone().into()])
+            };
+            let result = client(source, &db, 1, &cfg).run(&a).await;
+            match result {
+                Ok(report) => assert!(!ends && report.completed == [CHAT], "{step} {report:?}"),
+                Err(CaptureError::Unauthorized) => {
+                    assert!(ends && matches!(error(), RpcError::Unauthorized), "{step}")
+                }
+                Err(CaptureError::Archive(Error::Interrupted)) => {
+                    assert!(ends && matches!(error(), RpcError::Stopped), "{step}")
+                }
+                Err(e) => panic!("{step}: {e}"),
+            }
+        }
+    }
+}
+
 // A scheduled backup repeats the sweep once after a lost sender pool. That is
 // one run too, so the message keeps its place until the next backup.
 #[tokio::test]

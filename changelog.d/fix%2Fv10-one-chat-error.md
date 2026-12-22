@@ -10,3 +10,4 @@
 - The count of the archive at the end of a backup no longer holds up the other writers. Before, the listener and the viewer waited until the whole archive was counted.
 - As in 9.x, these log lines never name the chat, because the ID of a private chat is a person.
 - The scheduler reconnects and repeats a backup once when the connection to Telegram stopped in the middle of it. Both tries count as one run, so an unreadable message keeps its second chance until the next backup.
+- A rejected session or a stopped connection in the topics, the pinned messages, a chat description or a long formatted message ends the backup with the sign-in message, also in the last chat.

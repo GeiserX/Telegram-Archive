@@ -469,13 +469,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 self.report.inaccessible += 1;
                 return Ok(());
             }
-            // These two end the sweep. Any other failure costs only this chat.
-            Err(ta_telegram::Error::Stopped) => return Err(Error::Interrupted),
-            Err(ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
-                return Err(Error::Unauthorized);
-            }
             Err(ta_telegram::Error::Flood { seconds, .. }) => return Err(Error::Flood(seconds)),
-            Err(err) => return Err(failed(&mut self.failure, err)),
+            Err(err) => {
+                ends(&err)?;
+                return Err(failed(&mut self.failure, err));
+            }
         };
         if page.next.is_some_and(|id| id <= after) {
             return Err(Error::Invalid);
@@ -521,7 +519,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                         self.rich_paused =
                             Some(Instant::now() + Duration::from_secs(seconds.into()))
                     }
-                    Err(_) => {}
+                    Err(err) => ends(&err)?,
                 }
             }
             let location = match &raw {
@@ -579,6 +577,18 @@ fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
     Error::Client
 }
 
+/// A stopped client and a rejected session end the run, in an optional step
+/// too. Any other error costs only that step.
+fn ends(err: &ta_telegram::Error) -> Result<()> {
+    match err {
+        ta_telegram::Error::Stopped => Err(Error::Interrupted),
+        ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+            Err(Error::Unauthorized)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl<S: Source> Client for TelegramClient<'_, S> {
     // The transport runs 9.x's one loop of MEDIA_REFRESH_MAX_ATTEMPTS, short
     // files included, so the writer adds no attempts of its own.
@@ -624,11 +634,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         while let Some(c) = cursor {
             let page = match self.source.topics(c).await {
                 Ok(page) => page,
-                Err(_) => {
+                Err(err) => {
+                    ends(&err)?;
                     // Keep any accepted pages. Only a failed listing with no
                     // usable topics warrants the per-root fallback.
                     if topics.is_empty() {
-                        self.infer_topics(chat, peer).await;
+                        self.infer_topics(chat, peer).await?;
                     }
                     break;
                 }
@@ -647,10 +658,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 })
                 .collect();
             let mut icons = std::collections::HashMap::new();
-            if !ids.is_empty()
-                && let Ok(docs) = self.source.icons(&ids).await
-            {
-                for doc in docs {
+            if !ids.is_empty() {
+                let docs = self.source.icons(&ids).await;
+                docs.as_ref().map_or_else(ends, |_| Ok(()))?;
+                for doc in docs.unwrap_or_default() {
                     if let e::Document::Document(d) = doc
                         && let Some(alt) = d.attributes.iter().find_map(|a| match a {
                             e::DocumentAttribute::CustomEmoji(v) if !v.alt.is_empty() => {
@@ -718,7 +729,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                         self.descriptions_paused = true;
                         None
                     }
-                    Err(_) => None,
+                    Err(err) => {
+                        ends(&err)?;
+                        None
+                    }
                 }
             } else {
                 None
@@ -946,7 +960,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             // (telegram_backup.py:4254-4271). ta-backup keeps the previous
             // list on Client; no failure is recorded for a closed chat.
             Err(e) if transport::inaccessible(&e) => Err(Error::Client),
-            Err(e) => Err(failed(&mut self.failure, e)),
+            Err(e) => {
+                ends(&e)?;
+                Err(failed(&mut self.failure, e))
+            }
         }
     }
 
