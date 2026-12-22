@@ -27,6 +27,7 @@ impl Capabilities {
             .is_some_and(|cols| cols.contains(column))
     }
 
+    /// PostgreSQL indexes still building or left invalid are not ready.
     pub fn has_index(&self, index: &str) -> bool {
         self.indexes.contains(index)
     }
@@ -196,7 +197,7 @@ impl Session<'_> {
                 schema.transcripts_fts = schema.has_column("media_transcripts", "text_search");
                 sqlx::query_scalar(
                     "SELECT i.relname::text FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
-                     WHERE pg_table_is_visible(x.indrelid) AND i.relnamespace <> 'pg_catalog'::regnamespace"
+                     WHERE x.indisvalid AND pg_table_is_visible(x.indrelid) AND i.relnamespace <> 'pg_catalog'::regnamespace"
                 ).fetch_all(&mut **c).await?
             }
         };

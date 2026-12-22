@@ -559,6 +559,7 @@ class Dump:
     files: dict[str, list] = field(default_factory=dict)
     checks: dict[str, object] = field(default_factory=dict)  # must agree
     notes: dict[str, object] = field(default_factory=dict)  # reported when they differ
+    baselines: dict[tuple, str] = field(default_factory=dict)  # verified clocks for the viewer comparison
 
 
 def sqlite_open(path: Path) -> sqlite3.Connection:
@@ -675,6 +676,38 @@ def normalize_sql(text: str | None) -> str:
     return " ".join((text or "").replace('"', "").split()).rstrip(";").lower()
 
 
+def reaction_key(row: dict) -> tuple:
+    # The multi-account migration assigns legacy rows to account 1.
+    return (row.get("account_id", ["int", "1"])[1], row["chat_id"][1], row["message_id"][1], row["emoji"][1])
+
+
+def undated_baselines(original: Dump) -> set[tuple]:
+    """Only 037 groups without history or any source date need the clock."""
+    undated, dated = set(), set()
+    for encoded in original.rows.get("reactions", {}):
+        row = json.loads(encoded)
+        key = reaction_key(row)
+        if row.get("created_at") is None and row.get("removed_at") is None:
+            undated.add(key)
+        else:
+            dated.add(key)
+    undated.difference_update(dated)
+    for encoded in original.rows.get("reaction_history", {}):
+        undated.discard(reaction_key(json.loads(encoded)))
+    return undated
+
+
+def baseline_clock(cell, windows: tuple[Window, ...]) -> str | None:
+    value = as_timestamp(cell)
+    if value is None:
+        return None
+    # Only SQLite CURRENT_TIMESTAMP loses the fractional part of the start.
+    truncated = cell[0] == "text" and len(cell[1]) == 19
+    if any((w.start.replace(microsecond=0) if truncated else w.start) <= value <= w.end for w in windows):
+        return value.isoformat()
+    return None
+
+
 def dump(
     target: Target, prefixes: tuple[str, ...], windows: tuple[Window, ...] = (), *, original: Dump | None = None
 ) -> Dump:
@@ -685,6 +718,7 @@ def dump(
     if "chats" in data and "ref" in data["chats"][0]:
         columns, rows = data["chats"]
         refs, result.checks["chat_ref_errors"] = bind_refs([dict(zip(columns, row, strict=True)) for row in rows])
+    fallbacks = undated_baselines(original) if original is not None and windows else set()
     for table, (columns, rows) in sorted(data.items()):
         result.tables[table] = sorted(columns)
         counter = Counter()
@@ -703,12 +737,29 @@ def dump(
                 cell = unbind(encode(value), refs)
                 record[column] = (
                     mask_time(cell, windows)
-                    if windows and as_timestamp(cell) is not None and (column, cell[1]) not in existing
+                    if windows
+                    and (table, column) != ("reaction_history", "observed_at")
+                    and as_timestamp(cell) is not None
+                    and (column, cell[1]) not in existing
                     else cell
                 )
                 if column in paths and isinstance(value, str):
                     resolved = resolve_path(value, target.media, prefixes)
                     result.paths[json.dumps([table, column, value, resolved])] += 1
+            # A copied created_at or removed_at can land inside just one
+            # migration window. Compare it literally, even in the seed second.
+            if (
+                table == "reaction_history"
+                and fallbacks
+                and record["source"] == ["text", "baseline"]
+                and record["count"] != ["int", "0"]
+                and reaction_key(record) in fallbacks
+            ):
+                if stamp := baseline_clock(record["observed_at"], windows):
+                    result.baselines[reaction_key(record)] = stamp
+                    record["observed_at"] = ["migration-time", "037-baseline"]
+                else:
+                    result.checks["invalid_baseline_time"] = True
             counter[json.dumps(record, sort_keys=True, ensure_ascii=False)] += 1
         result.rows[table] = counter
     result.files = manifest(target.backups, target.excluded())
@@ -847,6 +898,8 @@ def own_checks(result: Dump, side: str) -> list[dict]:
     findings = []
     if result.checks.get("integrity", ["ok"]) != ["ok"]:
         findings.append({"kind": "integrity", "side": side, "detail": result.checks["integrity"][:SAMPLES]})
+    if result.checks.get("invalid_baseline_time"):
+        findings.append({"kind": "invalid-baseline-time", "side": side})
     if result.checks.get("chat_ref_errors"):
         findings.append({"kind": "chat-refs", "side": side, "detail": result.checks["chat_ref_errors"][:SAMPLES]})
     if result.checks.get("sequences_behind_rows"):
@@ -864,7 +917,18 @@ def schema_diff(repo: Path, left: Target, right: Target) -> list[dict]:
     env = {"HOME": str(left.root), "PATH": os.defpath, "TZ": "UTC", "PYTHON_DOTENV_DISABLED": "1"}
     with patch.dict(os.environ, env, clear=True):
         parity = runpy.run_path(str(repo / "tests" / "test_schema_parity.py"))
-        found = parity["_diff"](parity["_snapshot"](left.url()), parity["_snapshot"](right.url()))
+        before, after = parity["_snapshot"](left.url()), parity["_snapshot"](right.url())
+    if right.backend == "postgres":
+        # 9.x has no completion-time index. Keep checking the exact keys
+        # and uniqueness, and still flag changes to any existing index.
+        name = "ix_media_transcripts_event_at"
+        indexes = after.get("media_transcripts", {}).get("indexes", {})
+        if name not in before.get("media_transcripts", {}).get("indexes", {}) and indexes.get(name) == {
+            "columns": ["completed_at", "id"],
+            "unique": False,
+        }:
+            del indexes[name]
+    found = parity["_diff"](before, after)
     return [{"kind": "schema", "key": key, "detail": text} for key, text in sorted(found.items())]
 
 
@@ -1472,7 +1536,13 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
             # Viewers serve clones only. The repeat below also proves the Rust copy unchanged.
             from .answers import Viewers
 
-            viewers = Viewers(args.viewer, args.repo, args.pg_prefix, args.keep)
+            viewers = Viewers(
+                args.viewer,
+                args.repo,
+                args.pg_prefix,
+                args.keep,
+                baselines={"python": python.baselines, "rust": rust.baselines},
+            )
             if args.viewer_fixture == "none":
                 fixture = None
             elif args.viewer_fixture is not None:

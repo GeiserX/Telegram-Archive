@@ -151,6 +151,69 @@ def compared(left: compare.Target, right: compare.Target):
     return compare.diff(compare.dump(left, prefixes), compare.dump(right, prefixes), ("left", "right"))
 
 
+def reaction_dump(tmp_path, side, observed, *, created=None, removed=None, existing=False, mixed=False):
+    target = archive(
+        tmp_path,
+        side,
+        "a" * 22,
+        extra="""
+        CREATE TABLE reactions (account_id, chat_id, message_id, emoji, created_at, removed_at);
+        CREATE TABLE reaction_history (account_id, chat_id, message_id, emoji, count, observed_at, source);
+        """,
+    )
+    with closing(sqlite3.connect(target.sqlite_file)) as conn:
+        conn.execute("INSERT INTO reactions VALUES (1, 2, 3, 'x', ?, ?)", (created, removed))
+        if mixed:
+            conn.execute("INSERT INTO reactions VALUES (1, 2, 3, 'x', NULL, NULL)")
+        insert = "INSERT INTO reaction_history VALUES (1, 2, 3, 'x', 1, ?, 'baseline')"
+        if existing:
+            conn.execute(insert, (SEED_TIME,))
+        conn.commit()
+        original = compare.dump(target, PREFIXES)
+        if existing:
+            conn.execute("UPDATE reaction_history SET observed_at = ?", (observed,))
+        else:
+            conn.execute(insert, (observed,))
+        conn.commit()
+    # Only the Python migration starts in the second the seed was written.
+    start = datetime(2026, 1, 1, 10, 0, 0 if side == "python" else 1, 500000)
+    window = compare.Window(start, start + timedelta(milliseconds=400))
+    return compare.dump(target, PREFIXES, (window,), original=original)
+
+
+SEED_TIME = "2026-01-01 10:00:00.002298"
+
+
+def test_baseline_copied_in_the_seed_second_compares_exactly(tmp_path):
+    left = reaction_dump(tmp_path, "python", SEED_TIME, created=SEED_TIME)
+    right = reaction_dump(tmp_path, "rust", SEED_TIME, created=SEED_TIME)
+    assert compare.diff(left, right, ("python", "rust"))[0] == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [{"created": SEED_TIME}, {"removed": SEED_TIME}, {"created": SEED_TIME, "mixed": True}, {"existing": True}],
+)
+def test_baseline_drift_inside_each_window_is_visible(tmp_path, source):
+    left = reaction_dump(tmp_path, "python", SEED_TIME, **source)
+    right = reaction_dump(tmp_path, "rust", "2026-01-01 10:00:01.600000", **source)
+    findings, _ = compare.diff(left, right, ("python", "rust"))
+    assert [(f["kind"], f["table"]) for f in findings] == [("rows", "reaction_history")]
+
+
+def test_undated_baseline_accepts_each_migrations_clock(tmp_path):
+    left = reaction_dump(tmp_path, "python", "2026-01-01 10:00:00.700000")
+    right = reaction_dump(tmp_path, "rust", "2026-01-01 10:00:01")
+    assert not compare.own_checks(left, "python") and not compare.own_checks(right, "rust")
+    assert compare.diff(left, right, ("python", "rust"))[0] == []
+
+
+@pytest.mark.parametrize("bad", [None, "invalid", "2026-01-01 10:00:00", "2026-01-01 10:00:02"])
+def test_undated_baseline_must_be_valid_inside_its_own_window(tmp_path, bad):
+    right = reaction_dump(tmp_path, "rust", bad)
+    assert compare.own_checks(right, "rust")
+
+
 def test_identical_archives_with_different_refs_agree(tmp_path):
     left = archive(tmp_path, "left", "a" * 22)
     right = archive(tmp_path, "right", "b" * 22)
