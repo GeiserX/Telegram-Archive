@@ -247,6 +247,7 @@ async fn windows_ctrl_break_records_clean_stop() {
         .env("DATABASE_URL", &url)
         .env("ALLOW_ANONYMOUS_VIEWER", "true")
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .creation_flags(CREATE_NEW_PROCESS_GROUP);
     let mut child = command.spawn().unwrap();
     let pid = child.id().expect("viewer child pid");
