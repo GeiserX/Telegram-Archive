@@ -1179,6 +1179,8 @@ async fn a_finished_download_is_recorded_after_a_lock_longer_than_one_wait() {
     let Database::Sqlite(memory) = memory else {
         unreachable!()
     };
+    // The connection may not create a file, but it fills an empty one.
+    std::fs::write(&file, "").unwrap();
     sqlx::query("VACUUM INTO $1")
         .bind(file.to_str().unwrap())
         .execute(&memory)
