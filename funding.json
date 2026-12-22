@@ -5,21 +5,21 @@
     "role": "owner",
     "name": "Sergio Fernández",
     "email": "sergio@geiser.cloud",
-    "description": "Independent open source developer. I created Telegram Archive in 2025 and maintain it. I have also maintained genieacs-container, a Docker image and Helm chart for the GenieACS device management server, since 2019. I publish as GeiserX on GitHub.",
+    "description": "Independent open source developer. I created Archive-TG in 2025 and maintain it. I have also maintained genieacs-container, a Docker image and Helm chart for the GenieACS device management server, since 2019. I publish as GeiserX on GitHub.",
     "webpageUrl": {
       "url": "https://github.com/GeiserX"
     }
   },
   "projects": [
     {
-      "guid": "telegram-archive",
-      "name": "Telegram Archive",
-      "description": "Telegram Archive backs up Telegram accounts to a machine the user hosts. It saves messages, media, edits and deletions to SQLite or PostgreSQL on the user's own disk. A web viewer lets people read and search the archive, and the viewer never talks to Telegram.\n\nTelegram Desktop's own export is a one-off file, without earlier versions or deleted messages. Telegram Archive runs on a schedule, keeps both, and can import that export too. People can keep a full record of their conversations without giving it to another company.\n\nThe project started in November 2025. In December 2026 it has 274 GitHub stars, 52 forks and code from 19 outside contributors. Docker Hub counts about 238,000 pulls across its two images. It runs on amd64 and arm64 with Docker, or from pip, and the licence is GPL-3.0-or-later.",
+      "guid": "archive-tg",
+      "name": "Archive-TG",
+      "description": "Archive-TG backs up Telegram accounts to a machine the user hosts. It saves messages, media, edits and deletions to SQLite or PostgreSQL on the user's own disk. A web viewer lets people read and search the archive, and the viewer never talks to Telegram.\n\nTelegram Desktop's own export is a one-off file, without earlier versions or deleted messages. Archive-TG runs on a schedule, keeps both, and can import that export too. People can keep a full record of their conversations without giving it to another company.\n\nThe project started in November 2025 as Telegram Archive. In December 2026 it has 274 GitHub stars, 52 forks and code from 19 outside contributors. Docker Hub counts about 238,000 pulls across its two images. It runs on amd64 and arm64 with Docker, or from pip, and the licence is GPL-3.0-or-later.",
       "webpageUrl": {
-        "url": "https://github.com/GeiserX/Telegram-Archive"
+        "url": "https://github.com/GeiserX/Archive-TG"
       },
       "repositoryUrl": {
-        "url": "https://github.com/GeiserX/Telegram-Archive"
+        "url": "https://github.com/GeiserX/Archive-TG"
       },
       "licenses": ["spdx:GPL-3.0-or-later"],
       "tags": ["backup", "archiving", "telegram", "self-hosted", "privacy", "data", "database"]
