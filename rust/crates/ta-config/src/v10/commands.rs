@@ -1856,4 +1856,87 @@ mod tests {
             }
         }
     }
+
+    fn call_real(r: &Report, words: &[&str]) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        let code = run(&args(words), r, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).expect("utf-8 stdout"),
+            String::from_utf8(err).expect("utf-8 stderr"),
+        )
+    }
+
+    #[test]
+    fn migrate_escapes_line_breaks_in_redacted_url_comment() {
+        for (label, sep) in [("lf", "\n"), ("cr", "\r"), ("u2028", "\u{2028}")] {
+            let raw = format!("https://u:p@host.example/api{sep}VIEWER_PORT=9000{sep}#");
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", &raw, "env")]);
+            let (_, out, _) = call_real(&r, &["migrate"]);
+            for line in out.split('\n') {
+                assert!(
+                    !line.trim_start().starts_with("VIEWER_PORT=9000"),
+                    "{label}: line break escaped the comment into an active setting:\n{out}"
+                );
+            }
+            assert!(
+                !out.contains('\r'),
+                "{label}: raw CR remained in migrate output:\n{out:?}"
+            );
+            assert!(
+                !out.contains('\u{2028}'),
+                "{label}: raw U+2028 remained in migrate output:\n{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_http_url_with_at_sign_is_hidden_while_http_case_insensitive_redacts() {
+        for raw in [
+            "ftp://u:qx7z9v@host.example/path",
+            "socks5://u:qx7z9v@host.example:1080",
+            "custom://u:qx7z9v@host.example/api",
+        ] {
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", raw, "env")]);
+            let (_, out, _) = call_real(&r, &["show", "--json"]);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let row = parsed["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "TRANSCRIPTION_URL")
+                .unwrap();
+            assert_eq!(
+                row["value"],
+                serde_json::Value::Null,
+                "non-http(s) URL {raw:?} with @ must be hidden, got {row}"
+            );
+            assert_eq!(row["redacted"], true);
+        }
+        for (raw, expected) in [
+            (
+                "HTTP://u:qx7z9v@host.example/api",
+                "HTTP://host.example/api",
+            ),
+            (
+                "  HTTPS://u:qx7z9v@host.example/api",
+                "HTTPS://host.example/api",
+            ),
+        ] {
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", raw, "env")]);
+            let (_, out, _) = call_real(&r, &["show", "--json"]);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let row = parsed["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "TRANSCRIPTION_URL")
+                .unwrap();
+            assert_eq!(
+                row["value"], expected,
+                "http(s) URL {raw:?} should redact userinfo"
+            );
+            assert_eq!(row["redacted"], true);
+        }
+    }
 }

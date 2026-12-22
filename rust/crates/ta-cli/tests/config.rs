@@ -342,7 +342,7 @@ fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
 #[test]
 fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -411,23 +411,8 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
     keep_win(&mut viewer_cmd);
     let mut child = viewer_cmd.spawn().unwrap();
 
-    let mut stderr_buf = String::new();
     let stderr = child.stderr.take().unwrap();
-    let mut reader = std::io::BufReader::new(stderr);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let mut line = String::new();
-        match std::io::BufRead::read_line(&mut reader, &mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                stderr_buf.push_str(&line);
-                if line.contains("Viewer listening on") {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
+    let stderr_buf = read_lines_until(stderr, "Viewer listening on", Duration::from_secs(10));
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(
@@ -464,5 +449,59 @@ fn missing_env_file_reports_file_does_not_exist() {
     assert!(
         err.contains("does not exist") && !err.contains("entity not found"),
         "missing --env-file message was not plain: {err}"
+    );
+}
+
+fn read_lines_until<R: std::io::Read + Send + 'static>(
+    stream: R,
+    stop: &str,
+    timeout: std::time::Duration,
+) -> String {
+    let mut buf = String::new();
+    let mut reader = std::io::BufReader::new(stream);
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let mut line = String::new();
+        match std::io::BufRead::read_line(&mut reader, &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push_str(&line);
+                if line.contains(stop) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+#[test]
+fn startup_reader_respects_timeout_when_stderr_blocks() {
+    struct BlockingReader(std::sync::mpsc::Receiver<()>);
+    impl std::io::Read for BlockingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Unblock after 400ms so a blocking implementation fails cleanly instead of hanging.
+    let guard = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = tx.send(());
+    });
+    let start = std::time::Instant::now();
+    let _ = read_lines_until(
+        BlockingReader(rx),
+        "Viewer listening on",
+        std::time::Duration::from_millis(50),
+    );
+    let elapsed = start.elapsed();
+    let _ = guard.join();
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "blocking read exceeded timeout: took {elapsed:?}"
     );
 }

@@ -2195,3 +2195,27 @@ fn allow_anonymous_viewer_is_not_trimmed() {
         "whitespace-padded ALLOW_ANONYMOUS_VIEWER must not count as configured"
     );
 }
+
+#[tokio::test]
+async fn proxy_only_login_reports_password_signin_not_configured() {
+    let db = memory().await;
+    let proxy_only = Config::from_vars(|k| match k {
+        "AUTH_PROXY_HEADER" => "X-Remote-User".to_owned(),
+        _ => String::new(),
+    })
+    .unwrap();
+    let app_proxy = app(&db, proxy_only);
+    let resp = request(&app_proxy, "/api/login", MASTER, &[], 503).await;
+    assert_eq!(
+        resp.body["detail"], "Password sign-in is not configured",
+        "proxy-only auth must not report Viewer authentication is not configured"
+    );
+
+    let unconfigured = Config::from_vars(|_| String::new()).unwrap();
+    let app_none = app(&db, unconfigured);
+    let resp_none = request(&app_none, "/api/login", MASTER, &[], 503).await;
+    assert_eq!(
+        resp_none.body["detail"],
+        "Viewer authentication is not configured"
+    );
+}

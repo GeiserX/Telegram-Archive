@@ -188,4 +188,41 @@ mod tests {
             assert_eq!(errors[0]["type"], "bool_parsing");
         }
     }
+
+    #[test]
+    fn overflow_prefix_with_trailing_non_digits_stays_int_parsing() {
+        for raw in [
+            "99999999999999999999x",
+            "-99999999999999999999x",
+            "+99999999999999999999x",
+        ] {
+            let mut query = HashMap::new();
+            query.insert("limit".to_owned(), raw.to_owned());
+            let mut errors = Vec::new();
+            assert_eq!(
+                number(&query, "limit", Some(1), Some(200), &mut errors),
+                None
+            );
+            assert_eq!(errors.len(), 1, "raw={raw:?}");
+            assert_eq!(
+                errors[0]["type"], "int_parsing",
+                "non-numeric overflow-prefixed token {raw:?} must stay int_parsing, got {}",
+                errors[0]
+            );
+        }
+        for (raw, want) in [
+            ("99999999999999999999", "less_than_equal"),
+            ("-99999999999999999999", "greater_than_equal"),
+        ] {
+            let mut query = HashMap::new();
+            query.insert("limit".to_owned(), raw.to_owned());
+            let mut errors = Vec::new();
+            assert_eq!(
+                number(&query, "limit", Some(1), Some(200), &mut errors),
+                None
+            );
+            assert_eq!(errors.len(), 1, "raw={raw:?}");
+            assert_eq!(errors[0]["type"], want, "raw={raw:?}");
+        }
+    }
 }
