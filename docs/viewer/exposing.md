@@ -161,7 +161,7 @@ Administer the viewer through a second server block that does not set it, for ex
 
 ## A native viewer behind a local proxy
 
-When the viewer runs natively with `uvicorn` and the proxy runs on the same host, every request from the proxy comes from loopback. On PostgreSQL without `INTERNAL_PUSH_SECRET`, no secret exists. The viewer then accepts `/internal/push` from loopback with no further check. Anyone who can reach the proxy could push fake live events to open browsers. Block the route at the proxy, as in the [example](#example-nginx-server-block) and the [checklist](#checklist).
+When the viewer runs natively and the proxy runs on the same host, every request from the proxy comes from loopback. The loopback address alone does not open `/internal/push`. When a secret exists, every caller must send it. Without a secret, the viewer refuses the route on PostgreSQL. On SQLite it accepts only a direct loopback request, one without the headers that a proxy adds, such as `X-Forwarded-For`. Your proxy may add none of them, so block the route at the proxy, as in the [example](#example-nginx-server-block) and the [checklist](#checklist).
 
 ## Reporting a vulnerability
 

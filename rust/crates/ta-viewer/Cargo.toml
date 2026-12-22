@@ -39,6 +39,10 @@ ta-viewer-events = { path = "../ta-viewer-events" }
 ta-viewer-transcripts = { path = "../ta-viewer-transcripts" }
 ta-viewer-stats = { path = "../ta-viewer-stats" }
 ta-viewer-shape = { path = "../ta-viewer-shape" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
+
 [dev-dependencies]
 ta-db = { path = "../ta-db", features = ["test-log"] }
 ta-viewer-access = { path = "../ta-viewer-access", features = ["test-router"] }

@@ -722,7 +722,7 @@ These routes serve other parts of the system. Clients should not call them.
 
 | Route | Caller | Rules |
 |-------|--------|-------|
-| `POST /internal/push` | The backup container, in SQLite mode | Accepts only loopback and private source addresses. The viewer takes its secret from `INTERNAL_PUSH_SECRET`. In SQLite mode it falls back to the `.push-secret` file it creates next to the database. When a secret exists, every caller sends `Authorization: Bearer <secret>`. When none exists, only loopback callers get in; others get 403. PostgreSQL uses database notifications instead. |
+| `POST /internal/push` | The backup container, in SQLite mode | Accepts only loopback and private source addresses. The viewer takes its secret from `INTERNAL_PUSH_SECRET`. In SQLite mode it falls back to the `.push-secret` file it creates next to the database. When a secret exists, every caller sends `Authorization: Bearer <secret>`. Without a secret, SQLite mode accepts only a direct request from loopback, and every other caller gets 403. A request with `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Proto`, `X-Forwarded-Host` or `Via` is not direct. PostgreSQL uses database notifications instead, and without a secret the route refuses every request there. |
 | `POST /api/transcriptions/callback` | Your transcription server | Exists only when transcription is on and `TRANSCRIPTION_WEBHOOK_SECRET` holds a `whsec_` secret. Checks Standard Webhooks signatures, rejects bodies over 256 KiB and answers 204 to every genuine delivery. Not in the OpenAPI document. |
 
 !!! warning "Keep internal routes off the internet"
