@@ -448,22 +448,6 @@ fn publish(root: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Record a staged SQLite archive's identity into `dest_dir` before the file
-/// is moved or hard-linked to `published_file`. The file ID is read from
-/// `staged_db` (preserved across rename or hard-link) while the marker records
-/// `published_file` as its final path.
-pub fn record_staged_sqlite(
-    staged_db: &Path,
-    published_file: &Path,
-    revision: &str,
-    dest_dir: &Path,
-) -> Result<()> {
-    let path = canonical_sqlite_path(published_file)?;
-    let id = file_id(staged_db);
-    let value = sqlite_value(&path, revision, id)?;
-    publish(dest_dir, &value)
-}
-
 impl Database {
     async fn location(&self) -> Result<Location> {
         match self {

@@ -112,7 +112,7 @@ A name changes only when two names mean the same thing. Everything else keeps it
 
 Each target name is one that 9.14.2 already reads. A user who applies the renames can still roll back to 9.14.2.
 
-**Reported and ignored:** `LISTEN_ALBUMS` and `AVATAR_REFRESH_HOURS` (9.x already ignores them), `MASS_OPERATION_BUFFER_DELAY` (unused), `ALEMBIC_CONFIG` (Python only). A bad value in one of these no longer stops startup.
+**Reported and ignored:** `LISTEN_ALBUMS` and `AVATAR_REFRESH_HOURS` (9.x already ignores them), `MASS_OPERATION_BUFFER_DELAY` (unused), `ALEMBIC_CONFIG` and `PYTHON_DOTENV_DISABLED` (Python only). A bad value in one of these no longer stops startup.
 
 **Script-only names become flags:** `TELEGRAM_PHONE_CODE_HASH`, `SESSION_PATH`, `SQLITE_PATH` and `MEDIA_PATH` move to flags of the subcommands that replace those scripts. Through 10.x the subcommands still read the variable when the flag is absent.
 
