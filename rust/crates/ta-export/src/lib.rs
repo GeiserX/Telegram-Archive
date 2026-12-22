@@ -33,6 +33,8 @@
 
 /// Application release printed in HTML exports from both public entry points.
 pub const APP_VERSION: &str = env!("TA_APP_VERSION");
+/// Names the program in requests to other servers.
+pub const USER_AGENT: &str = concat!("Archive-TG/", env!("TA_APP_VERSION"));
 
 pub mod backup;
 pub mod cli;

@@ -93,6 +93,18 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn client(host: &str, addresses: &[SocketAddr]) -> Option<reqwest::ClientBuilder> {
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(ta_http::tls_config(None)?)
+        .user_agent(ta_http::USER_AGENT)
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve_to_addrs(host, addresses);
+    Some(client)
+}
+
 async fn endpoint(raw: &str) -> Option<(Url, Vec<SocketAddr>)> {
     let url = Url::parse(raw).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -422,15 +434,7 @@ impl Subscription {
     async fn send(&self, app: &App, chat: &Chat, keys: &vapid::Keys, payload: &[u8]) -> Option<()> {
         let body = vapid::encrypt(&self.p256dh, &self.auth, payload)?;
         let (url, addresses) = endpoint(&self.endpoint).await?;
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(ta_http::tls_config(None)?)
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .resolve_to_addrs(url.host_str()?, &addresses)
-            .build()
-            .ok()?;
+        let client = client(url.host_str()?, &addresses)?.build().ok()?;
         let auth = keys.authorization(&url.origin().ascii_serialization(), &app.settings.contact);
         if !self.current(app, chat).await.ok()? {
             return None;

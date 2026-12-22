@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     io,
+    path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -78,6 +79,16 @@ pub(super) struct Discovery {
     pub(crate) mock: Option<Arc<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>>,
 }
 
+pub(crate) fn client(ca: Option<&Path>) -> Option<reqwest::ClientBuilder> {
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(ta_http::tls_config(ca)?)
+        .user_agent(ta_http::USER_AGENT)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10));
+    Some(client)
+}
+
 impl<'a> openidconnect::AsyncHttpClient<'a> for Discovery {
     type Error = io::Error;
     type Future = std::pin::Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send + 'a>>;
@@ -100,14 +111,7 @@ impl Discovery {
             .http
             .get_or_init(|| {
                 let ca = ta_config::environment::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty());
-                let tls = ta_http::tls_config(ca.as_deref().map(std::path::Path::new))?;
-                reqwest::Client::builder()
-                    .tls_backend_preconfigured(tls)
-                    .https_only(true)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .ok()
+                client(ca.as_deref().map(Path::new))?.build().ok()
             })
             .as_ref()
             .ok_or_else(|| io::Error::other("HTTP client unavailable"))?;

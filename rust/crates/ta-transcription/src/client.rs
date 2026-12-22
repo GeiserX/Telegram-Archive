@@ -203,6 +203,7 @@ impl TranscriptionClient {
         let options = options.normalize()?;
         let http = Client::builder()
             .tls_backend_preconfigured(ta_http::tls_config(None).ok_or(ConfigError::Client)?)
+            .user_agent(ta_http::USER_AGENT)
             .default_headers(options.provider.headers(key)?)
             .connect_timeout(timing.connect)
             .redirect(reqwest::redirect::Policy::none())

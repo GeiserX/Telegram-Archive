@@ -26,6 +26,41 @@ fn settings() -> Settings {
     }
 }
 
+/// Sends one request with the production client, HTTPS apart, and returns
+/// every User-Agent value a local receiver reads.
+async fn agents(client: reqwest::ClientBuilder) -> Vec<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://push.invalid:{}/",
+        server.local_addr().unwrap().port()
+    );
+    let receive = async {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let ok = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        socket.write_all(ok).await.unwrap();
+        String::from_utf8(head).unwrap()
+    };
+    let client = client.https_only(false).build().unwrap();
+    let (head, sent) = tokio::join!(receive, client.get(url).send());
+    assert_eq!(sent.unwrap().status(), 204);
+    head.lines()
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_web_push_names_the_program_once() {
+    let client = push::client("push.invalid", &["127.0.0.1:0".parse().unwrap()]);
+    assert_eq!(agents(client.unwrap()).await, [ta_http::USER_AGENT]);
+}
+
 fn user(name: &str) -> Principal {
     Principal {
         username: name.to_owned(),
