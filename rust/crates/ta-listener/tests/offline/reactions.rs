@@ -545,10 +545,11 @@ async fn a_long_lock_loses_no_reaction_and_no_poll_update() {
     let idle = Notify::new();
     let updates = [batch(vec![react(3, false)]), batch(vec![poll])];
     let mut live = Live::new(&idle, updates);
+    let mut client = Offline;
     let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
     // One connection stores both updates, in order.
     let (driven, ()) = tokio::join!(
-        listener.drive(&mut live, &mut Offline, idle.notified()),
+        listener.drive(&mut live, &mut client, idle.notified()),
         async {
             time::sleep(Duration::from_millis(1200)).await;
             assert_eq!(scalar(&other, "SELECT count(*) FROM reactions").await, 0);
