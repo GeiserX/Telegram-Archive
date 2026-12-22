@@ -1461,6 +1461,29 @@ async fn repeated_short_waits_for_the_messages_end_after_max_flood_retries() {
     }
 }
 
+// A stop drops the pass while it waits. Nothing more is asked or charged.
+#[tokio::test]
+async fn a_stop_ends_a_long_wait_and_costs_no_attempt() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let (asked, requests) = (tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let mock = Mock::new(|_: &[u8]| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        asked.notify_one();
+        Err((420, "FLOOD_WAIT_3600".into()))
+    });
+    let reader = wired(mock.backup(), &cfg);
+    tokio::select! {
+        _ = p.drain(&reader, 1) => panic!("the pass did not wait"),
+        _ = asked.notified() => {}
+    }
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!((work.len(), work[0].attempts), (1, 0));
+}
+
 // MAX_FLOOD_WAIT_SECONDS is for the messages. As in 9.x, a download follows
 // MEDIA_FLOOD_SLEEP_THRESHOLD alone inside its request.
 #[tokio::test]
@@ -1737,10 +1760,6 @@ async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
     assert!(p.drain(&Chats(None), 1).await.is_err());
 }
 
-#[cfg(unix)]
-#[path = "../../../../ta-db/tests/people/mod.rs"]
-mod people;
-
 /// The old caption can not be stored. The new one and the new file are.
 async fn a_version_that_fails_costs_only_itself(db: Database, refuse: &'static str) {
     let run = async |statement: &'static str| {
@@ -1792,7 +1811,7 @@ async fn a_failed_message_version_costs_only_itself() {
 #[tokio::test]
 #[ignore = "needs initdb, pg_ctl and pg_trgm"]
 async fn a_failed_message_version_costs_only_itself_on_postgres() {
-    let (_cluster, db) = people::postgres().await;
+    let (_cluster, db) = crate::gaps::tests::people::postgres().await;
     let refuse = "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
         AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
         CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
