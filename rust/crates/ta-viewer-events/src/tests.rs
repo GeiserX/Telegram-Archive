@@ -2464,13 +2464,11 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
 
 #[tokio::test]
 async fn deliver_with_transport_rejects_private_endpoint_before_post() {
-    let (app, pool, first, _other, _tmp) = fixture().await;
-    let p256dh = B64.encode(
-        p256::ecdh::EphemeralSecret::generate()
-            .public_key()
-            .to_sec1_bytes(),
-    );
-    let auth = B64.encode([7u8; 16]);
+    let (app, pool) = fixture().await;
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let sample = body();
+    let p256dh = sample["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = sample["keys"]["auth"].as_str().unwrap().to_owned();
     sqlx::query(
         "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
     )
@@ -2504,7 +2502,7 @@ async fn deliver_with_transport_rejects_private_endpoint_before_post() {
 
 #[tokio::test]
 async fn displayed_never_rewrites_bare_id_when_other_form_configured() {
-    let (mut app, pool, _first, _other, _tmp) = fixture().await;
+    let (app, pool) = fixture().await;
     sqlx::query(
         "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES (-1000000000811, 'channel', 'Chan 811', 'c811', 0)",
     )
@@ -2513,9 +2511,9 @@ async fn displayed_never_rewrites_bare_id_when_other_form_configured() {
     .unwrap();
     let mut settings = app.settings.clone();
     settings.display = Some(vec![811, -811]);
-    app = App::new(app.db.clone(), settings);
+    let app_fwd = App::new(app.db.clone(), settings);
     assert!(
-        !app.displayed(-1_000_000_000_811).await.unwrap(),
+        !app_fwd.displayed(-1_000_000_000_811).await.unwrap(),
         "7,-7 must never expose unconfigured channel -1000000000811"
     );
     let mut settings_rev = app.settings.clone();

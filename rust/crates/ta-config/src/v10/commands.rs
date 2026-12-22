@@ -1488,6 +1488,15 @@ mod tests {
 
     #[test]
     fn show_strips_userinfo_from_url_settings_in_text_and_json() {
+        let call_real = |r: &Report, words: &[&str]| {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let code = run(&args(words), r, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).expect("utf-8 stdout"),
+                String::from_utf8(err).expect("utf-8 stderr"),
+            )
+        };
         let r = report(
             Role::Backup,
             &[
@@ -1499,23 +1508,17 @@ mod tests {
                 ),
             ],
         );
-        let (code, out, err) = call(&r, &["show"]);
+        let (code, out, err) = call_real(&r, &["show"]);
         assert_eq!(code, EXIT_OK, "{err}");
-        assert!(!out.contains("alice") && !out.contains("s3cr3t"), "leaked credentials in text:
-{out}");
-        assert!(!out.contains("cbuser") && !out.contains("cbpass"), "leaked callback credentials in text:
-{out}");
-        assert!(out.contains("https://akou.example.invalid/api"), "missing stripped URL:
-{out}");
-        assert!(out.contains("https://viewer.example.invalid/internal/transcription"), "missing stripped callback URL:
-{out}");
+        assert!(!out.contains("alice") && !out.contains("s3cr3t"), "leaked credentials in text:\n{out}");
+        assert!(!out.contains("cbuser") && !out.contains("cbpass"), "leaked callback credentials in text:\n{out}");
+        assert!(out.contains("https://akou.example.invalid/api"), "missing stripped URL:\n{out}");
+        assert!(out.contains("https://viewer.example.invalid/internal/transcription"), "missing stripped callback URL:\n{out}");
 
-        let (code, json_out, err) = call(&r, &["show", "--json"]);
+        let (code, json_out, err) = call_real(&r, &["show", "--json"]);
         assert_eq!(code, EXIT_OK, "{err}");
-        assert!(!json_out.contains("alice") && !json_out.contains("s3cr3t"), "leaked credentials in json:
-{json_out}");
-        assert!(!json_out.contains("cbuser") && !json_out.contains("cbpass"), "leaked callback credentials in json:
-{json_out}");
+        assert!(!json_out.contains("alice") && !json_out.contains("s3cr3t"), "leaked credentials in json:\n{json_out}");
+        assert!(!json_out.contains("cbuser") && !json_out.contains("cbpass"), "leaked callback credentials in json:\n{json_out}");
         let doc: serde_json::Value = serde_json::from_str(&json_out).expect("json");
         let find = |name: &str| {
             doc["settings"]
@@ -1534,7 +1537,6 @@ mod tests {
         );
         assert_eq!(find("TRANSCRIPTION_CALLBACK_URL")["redacted"], true);
 
-        // Also check viewer URL settings: HEALTHCHECK_URL, OIDC_ISSUER, OIDC_REDIRECT_URI.
         let rv = report(
             Role::Viewer,
             &[
@@ -1543,11 +1545,10 @@ mod tests {
                 ("OIDC_REDIRECT_URI", "https://ruser:rpass@viewer.example.invalid/auth/oidc/callback", "env"),
             ],
         );
-        let (code, vout, err) = call(&rv, &["show"]);
+        let (code, vout, err) = call_real(&rv, &["show"]);
         assert_eq!(code, EXIT_OK, "{err}");
         for secret in ["hcuser", "hcpass", "ouser", "opass", "ruser", "rpass"] {
-            assert!(!vout.contains(secret), "leaked {secret} in viewer text:
-{vout}");
+            assert!(!vout.contains(secret), "leaked {secret} in viewer text:\n{vout}");
         }
         assert!(vout.contains("http://127.0.0.1:8000/api/health"));
         assert!(vout.contains("https://idp.example.invalid/realms/main"));
