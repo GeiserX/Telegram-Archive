@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-files = { path = "../ta-files" }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"
