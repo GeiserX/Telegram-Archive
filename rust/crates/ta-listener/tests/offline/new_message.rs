@@ -17,6 +17,11 @@ const GROUP: i64 = -9;
 const USER: i64 = 123_456_789;
 const ALL: &str = "message_new,message_edited,message_deleted";
 
+/// The tests that send about 100 events at once take turns. Each holds about
+/// 200 sockets, and macOS allows 256 open files per process by default. The
+/// mock server stops for good when it cannot open one more.
+static MANY_SOCKETS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn sqlite() -> Database {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.migrate().await.unwrap();
@@ -767,6 +772,7 @@ async fn message_new_alone_keeps_waiting_through_an_edit(db: Database) {
 
 /// 9.x has no limit of its own for these lookups.
 async fn an_edit_behind_one_hundred_waiting_events_keeps_order_and_name(db: Database) {
+    let _turn = MANY_SOCKETS.lock().await;
     let server = hook(204).await;
     let cfg = settings(&server, ALL, &[]);
     let mut l = live(&db, &cfg).await;
@@ -876,6 +882,7 @@ async fn a_long_download_delays_no_event(db: Database) {
 }
 
 async fn event_101_waits_and_arrives_with_its_name(db: Database) {
+    let _turn = MANY_SOCKETS.lock().await;
     let server = hook(204).await;
     let cfg = settings(&server, "message_new", &[]);
     let mut l = live(&db, &cfg).await;
@@ -894,6 +901,7 @@ async fn event_101_waits_and_arrives_with_its_name(db: Database) {
 }
 
 async fn a_stop_sends_every_waiting_event(db: Database) {
+    let _turn = MANY_SOCKETS.lock().await;
     let server = hook(204).await;
     let cfg = settings(&server, "message_new", &[]);
     let mut l = live(&db, &cfg).await;
