@@ -6,10 +6,7 @@ use std::collections::HashMap;
 use ta_backup::{Document, Error, Message, Result, User};
 use ta_backup::{HistoryMetadata, MediaMetadata, SenderProfile};
 use ta_config::{AccountScopedConfig, MediaConfig};
-use ta_telegram::{
-    Download, PeerId,
-    tl::{enums as e, types as t},
-};
+use ta_telegram::{Download, PeerId, tl::enums as e};
 
 pub type Names = HashMap<i64, String>;
 
@@ -48,15 +45,24 @@ pub fn names(users: &[e::User], chats: &[e::Chat]) -> Names {
     names
 }
 
-pub(crate) fn profile(u: &t::User) -> SenderProfile {
-    SenderProfile {
-        first: u.first_name.clone(),
-        last: u.last_name.clone(),
-        username: u.username.clone(),
-        phone: u.phone.clone(),
-        bot: u.bot,
-        deleted: u.deleted,
+/// The people a history page carries, by id.
+pub fn profiles(users: &[e::User]) -> HashMap<i64, SenderProfile> {
+    let mut profiles = HashMap::new();
+    for user in users {
+        if let e::User::User(u) = user {
+            let profile = SenderProfile {
+                first: u.first_name.clone(),
+                last: u.last_name.clone(),
+                username: u.username.clone(),
+                phone: u.phone.clone(),
+                bot: u.bot,
+                deleted: u.deleted,
+                partial: u.min,
+            };
+            profiles.insert(u.id, profile);
+        }
     }
+    profiles
 }
 
 pub struct Mapped {

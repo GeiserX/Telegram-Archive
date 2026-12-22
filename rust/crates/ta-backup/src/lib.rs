@@ -154,6 +154,8 @@ pub struct SenderProfile {
     pub phone: Option<String>,
     pub bot: bool,
     pub deleted: bool,
+    /// Telegram marked the object as partial (`min`): a missing field says nothing.
+    pub partial: bool,
 }
 
 /// Independent of download admission. Filtered edits can still replace media.

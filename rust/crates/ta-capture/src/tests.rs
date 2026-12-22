@@ -436,6 +436,7 @@ fn forum_dialog() -> Dialog {
         last: None,
         phone: None,
         deleted: false,
+        partial: false,
         username: None,
         participants: Some(9),
         avatar: None,

@@ -656,6 +656,7 @@ mod parity_1029 {
                     phone: Some("+10000000001".into()),
                     bot: false,
                     deleted: false,
+                    partial: false,
                 },
             ),
             (
@@ -667,6 +668,7 @@ mod parity_1029 {
                     phone: None,
                     bot: false,
                     deleted: true,
+                    partial: false,
                 },
             ),
         ])

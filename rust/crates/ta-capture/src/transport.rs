@@ -189,13 +189,7 @@ impl Source for Backup<'_> {
             received,
             messages: history.messages().cloned().collect(),
             names: mapping::names(users, chats),
-            profiles: users
-                .iter()
-                .filter_map(|u| match u {
-                    e::User::User(u) => Some((u.id, mapping::profile(u))),
-                    _ => None,
-                })
-                .collect(),
+            profiles: mapping::profiles(users),
             next: history.next_after,
         })
     }

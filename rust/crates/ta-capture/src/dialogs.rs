@@ -28,6 +28,8 @@ pub(crate) struct Dialog {
     pub last: Option<String>,
     pub phone: Option<String>,
     pub deleted: bool,
+    /// A partial user (`min`): a missing field says nothing.
+    pub partial: bool,
     pub username: Option<String>,
     pub participants: Option<i32>,
     pub avatar: Option<ta_assets::avatar::Avatar>,
@@ -62,6 +64,7 @@ impl Dialog {
             last: None,
             phone: None,
             deleted: false,
+            partial: false,
             username: None,
             participants: None,
             avatar: None,
@@ -82,6 +85,7 @@ impl Dialog {
                 d.last = u.last_name.clone();
                 d.phone = u.phone.clone();
                 d.deleted = u.deleted;
+                d.partial = u.min;
                 d.username = u.username.clone();
                 d.kind.is_bot = u.bot;
                 d.kind.is_user = !u.bot;

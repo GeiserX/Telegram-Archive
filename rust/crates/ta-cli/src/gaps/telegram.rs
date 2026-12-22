@@ -116,23 +116,7 @@ impl Source for Backup<'_> {
             received,
             messages: history.messages().cloned().collect(),
             names: ta_capture::names(users, chats),
-            profiles: users
-                .iter()
-                .filter_map(|u| match u {
-                    e::User::User(u) => Some((
-                        u.id,
-                        SenderProfile {
-                            first: u.first_name.clone(),
-                            last: u.last_name.clone(),
-                            username: u.username.clone(),
-                            phone: u.phone.clone(),
-                            bot: u.bot,
-                            deleted: u.deleted,
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect(),
+            profiles: ta_capture::profiles(users),
             next: history.next_after,
         })
     }
