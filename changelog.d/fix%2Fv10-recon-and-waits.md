@@ -4,3 +4,4 @@
 - A FloodWait longer than these limits no longer ends the backup in the retry of pending media or in `VERIFY_MEDIA`. It costs one chat when it comes for the messages, and one file when it comes for a download.
 - A download that ends early is tried again at once in the retry of pending media and in `VERIFY_MEDIA`.
 - A database error in the retry of pending media or in `VERIFY_MEDIA` costs one chat or one file, not the rest of the run. An old message version that cannot be stored no longer holds back an edit there or in `SYNC_DELETIONS_EDITS`.
+- Pending media of a message that was deleted in a private chat or a basic group is given up after `MEDIA_MAX_DOWNLOAD_ATTEMPTS`, as in 9.x. Before, every backup asked Telegram for it again.

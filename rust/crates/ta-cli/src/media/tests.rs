@@ -755,7 +755,7 @@ pub(super) fn chunk(bytes: Vec<u8>) -> Vec<u8> {
     .to_bytes()
 }
 
-pub(super) fn found(message: t::Message) -> Vec<u8> {
+pub(super) fn found(message: impl Into<e::Message>) -> Vec<u8> {
     e::messages::Messages::Messages(t::messages::Messages {
         messages: vec![message.into()],
         topics: vec![],

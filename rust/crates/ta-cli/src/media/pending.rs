@@ -1095,12 +1095,11 @@ impl Pass<'_> {
                     }
                 };
                 for id in batch {
-                    // A row without an answer waits for the next run. A later
-                    // failed batch of this chat must not count it.
                     let mut group = items.remove(id).unwrap_or_default();
-                    let Some(reply) = replies.get(id) else {
-                        continue;
-                    };
+                    // As in 9.x (telegram_backup.py:3030-3037), a message that
+                    // the reply does not hold costs an attempt. For one deleted
+                    // in a private chat, Telegram does not name the chat.
+                    let reply = replies.get(id).unwrap_or(&None);
                     // Resolve the lowest pending ID before its twins even
                     // when another row had fewer attempts.
                     group.sort_by(|left, right| left.id.cmp(&right.id));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{Scripted, chunk, document, fixture, message, sql, strict, wait, wired},
+    tests::{Scripted, chunk, document, fixture, found, message, sql, strict, wait, wired},
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -208,7 +208,7 @@ async fn skipped_topic_rows_leave_room_for_eligible_ones() {
 }
 
 #[tokio::test]
-async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch_errors_do_not() {
+async fn a_missing_message_or_attachment_costs_one_attempt_and_a_failed_batch_none() {
     let (dir, db) = fixture().await;
     sql(
         &db,
@@ -227,14 +227,14 @@ async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch
     let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
     assert_eq!(
         (source.0.load(Ordering::Relaxed), r.skipped, r.failed),
-        (2, 100, 1)
+        (2, 101, 1)
     );
     let mut r = Report::default();
     let pending = pass(&db, &cfg).queue(&mut r).await.unwrap();
-    assert_eq!((r.capped, pending.len()), (100, 2));
+    assert_eq!((r.capped, pending.len()), (101, 1));
     let untouched: Vec<(i32,i64)> = rows!(&db,fetch_all,
        "SELECT account_id,message_id FROM media WHERE downloaded=0 AND download_attempts=0 ORDER BY account_id,message_id").unwrap();
-    assert_eq!(untouched, [(1, 2), (1, 101), (2, 1)]);
+    assert_eq!(untouched, [(1, 101), (2, 1)]);
 }
 
 enum Action<'a> {
@@ -1458,6 +1458,30 @@ async fn repeated_short_waits_for_the_messages_end_after_max_flood_retries() {
         let (r, attempts) = drained(&source, threshold).await;
         assert_eq!(source.done().len(), 5, "{seconds} {threshold}");
         assert_eq!((r.downloaded, r.failed, attempts), (0, 1, 0));
+    }
+}
+
+// Telegram answers for a deleted message of a private chat without the chat.
+// The file is asked for until MEDIA_MAX_DOWNLOAD_ATTEMPTS, not in every run.
+#[tokio::test]
+async fn a_message_deleted_in_a_private_chat_is_given_up_after_the_attempts() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.max_media_download_attempts = 2;
+    let requests = AtomicUsize::new(0);
+    let mock = Mock::new(|_: &[u8]| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        Ok(found(t::MessageEmpty {
+            id: 1,
+            peer_id: None,
+        }))
+    });
+    let reader = wired(mock.backup(), &cfg);
+    for (skipped, capped, asked) in [(1, 0, 1), (1, 0, 2), (0, 1, 2)] {
+        let r = pass(&db, &cfg).drain(&reader, 1).await.unwrap();
+        assert_eq!((r.skipped, r.capped, r.failed), (skipped, capped, 0));
+        assert_eq!(requests.load(Ordering::Relaxed), asked);
     }
 }
 
