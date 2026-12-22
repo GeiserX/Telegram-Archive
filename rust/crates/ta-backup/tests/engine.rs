@@ -3289,6 +3289,8 @@ async fn a_dangling_link_is_restored_without_deduplication() {
             .unwrap();
         let case = format!("shared {shared}, recorded {recorded}");
         assert_eq!(client.transfers, 1, "{case}");
+        // The warning at the end of a run counts recorded files only.
+        assert_eq!(a.broken_links(), usize::from(recorded), "{case}");
         assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
         assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{case}");
         let row: (Option<String>, i32) =

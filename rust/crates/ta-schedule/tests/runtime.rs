@@ -74,6 +74,7 @@ fn timer_gate_and_server_backoff() {
 #[derive(Default)]
 struct State {
     events: Vec<String>,
+    steps: Vec<Step>,
     clients: [Connection; 3],
     running: [bool; 3],
     starts: [usize; 3],
@@ -139,6 +140,9 @@ impl Fake {
 impl BackupJobs for Fake {
     fn event(&self, e: Event) {
         self.record(format!("{e:?}"));
+    }
+    fn step(&self, step: Step) {
+        self.state.lock().unwrap().steps.push(step);
     }
     async fn heartbeat(&self, t: i64) -> JobResult {
         let mut state = self.state.lock().unwrap();
@@ -662,4 +666,88 @@ async fn a_blocked_first_listener_does_not_delay_the_second_or_the_initial_sweep
     assert_eq!(count(&events, "start2"), 1, "{events:?}");
     assert_eq!(count(&events, "backup2"), 1, "{events:?}");
     assert_eq!(count(&events, "reload2"), 1, "{events:?}");
+}
+
+/// Every step of a run is told once, in the order 9.16.0 logs it.
+#[tokio::test(start_paused = true)]
+async fn a_run_tells_its_steps_in_order() {
+    let steps = |fake: &Fake| fake.state.lock().unwrap().steps.clone();
+    let quiet = Fake::default();
+    quiet.run(1, true, true, 61).await.unwrap();
+    let minute = Duration::from_secs(60);
+    assert_eq!(
+        steps(&quiet),
+        [
+            Step::Connecting(1),
+            Step::Connected(1),
+            Step::Started,
+            Step::InitialBackup,
+            Step::DrainEvery(minute),
+            Step::ListenerStarting(1),
+            Step::InitialBackupDone(1),
+            Step::GapFill {
+                index: 1,
+                initial: true
+            },
+            Step::ListenerStarted(1),
+            Step::GapFill {
+                index: 1,
+                initial: false
+            },
+            Step::BackupDone {
+                failed: 0,
+                gap_errors: true
+            },
+            Step::DrainDelayed(minute * 2),
+            Step::Shutdown,
+            Step::ListenerStopping(1),
+            Step::ListenerStopped(1),
+        ]
+    );
+}
+
+/// A scheduled backup counts the accounts that failed. The first one does not
+/// say "completed" for them, and the startup backup has no closing line.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_backup_counts_the_failed_accounts() {
+    let fake = Fake {
+        failed_backup: true,
+        ..Default::default()
+    };
+    fake.run(2, false, false, 61).await.unwrap();
+    let steps = fake.state.lock().unwrap().steps.clone();
+    let done: Vec<_> = steps
+        .iter()
+        .filter(|s| matches!(s, Step::BackupDone { .. } | Step::InitialBackupDone(_)))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            &Step::InitialBackupDone(2),
+            &Step::BackupDone {
+                failed: 1,
+                gap_errors: true
+            }
+        ]
+    );
+}
+
+/// "Listener task not running" is for a listener that ended or did not start,
+/// once per attempt, and never for the first start.
+#[tokio::test(start_paused = true)]
+async fn only_a_failed_listener_is_told_as_a_retry() {
+    for (dead, failed_start) in [(true, false), (false, true), (false, false)] {
+        let fake = Fake {
+            dead,
+            failed_start,
+            ..Default::default()
+        };
+        fake.run(1, true, false, 30).await.unwrap();
+        let steps = fake.state.lock().unwrap().steps.clone();
+        let retries = steps
+            .iter()
+            .filter(|s| **s == Step::ListenerRetry(1))
+            .count();
+        assert_eq!(retries, usize::from(dead || failed_start), "{steps:?}");
+    }
 }

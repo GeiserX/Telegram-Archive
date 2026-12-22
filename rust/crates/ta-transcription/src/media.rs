@@ -168,3 +168,47 @@ async fn run_extract(path: &Path) -> io::Result<Option<TempPath>> {
     let written = status.success() && tokio::fs::metadata(&dest).await?.len() > 0;
     Ok(written.then_some(dest))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lines;
+
+    /// Without ffprobe or ffmpeg every file of a drain would say so.
+    #[test]
+    fn a_missing_tool_is_one_warning_and_then_a_debug_line() {
+        let warned = AtomicBool::new(false);
+        let missing = failure(&io::ErrorKind::NotFound.into());
+        lines::start();
+        for _ in 0..3 {
+            warn_once(&warned, format_args!("ffprobe {missing}; sending the file"));
+        }
+        let text = "transcription: Transcription: ffprobe not installed; sending the file";
+        assert_eq!(
+            lines::take(),
+            [
+                format!("WARN {text}"),
+                format!("DEBUG {text}"),
+                format!("DEBUG {text}")
+            ]
+        );
+    }
+
+    /// A file ffprobe cannot read, or no ffprobe at all: a line without the
+    /// path of the file.
+    #[tokio::test]
+    async fn a_failed_audio_check_is_logged_without_the_path() {
+        let file = tempfile::Builder::new()
+            .prefix("private-name")
+            .tempfile()
+            .unwrap();
+        lines::start();
+        assert!(probe_audio(file.path()).await.is_none());
+        assert!(extract_audio(file.path()).await.is_none());
+        let said = lines::take();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("sending the file without the audio check"));
+        assert!(said[1].contains("sending the stored file instead of its audio track"));
+        assert!(!said.iter().any(|l| l.contains("private-name")), "{said:?}");
+    }
+}

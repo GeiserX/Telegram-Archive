@@ -311,10 +311,12 @@ mod tests {
     #[tokio::test]
     async fn dead_listener_closes_while_a_sweep_holds_the_client() {
         let slot = connected().await;
-        worker(&slot, true, |_| async { Err(Failure::Other("archive operation failed".into())) }.boxed())
-            .await
-            .send(())
-            .unwrap();
+        worker(&slot, true, |_| {
+            async { Err(Failure::Other("archive operation failed".into())) }.boxed()
+        })
+        .await
+        .send(())
+        .unwrap();
         settle(&slot).await;
         assert_eq!(slot.listener(), Listener::Dead);
         let sweep = slot.client.lock().await;
@@ -333,6 +335,25 @@ mod tests {
         assert!(sweep.is_some());
         assert!(slot.connection().connected);
         assert!(slot.spent());
+    }
+
+    /// A listener that ends during its start gives its cause to the line of
+    /// the failed start. Its close is not a second failure.
+    #[tokio::test]
+    async fn a_listener_that_ends_during_its_start_gives_its_cause_once() {
+        let slot = connected().await;
+        worker(&slot, false, |_| async { Err(Failure::Flood(300)) }.boxed())
+            .await
+            .send(())
+            .unwrap();
+        assert!(slot.take_ready().unwrap().await.is_err());
+        assert_eq!(slot.ended().await, JobError);
+        assert_eq!(
+            slot.take_reason().as_deref(),
+            Some("rate limited for 300 seconds")
+        );
+        assert_eq!(slot.close().await, Err(JobError));
+        assert_eq!(slot.take_reason(), None);
     }
 
     #[tokio::test]

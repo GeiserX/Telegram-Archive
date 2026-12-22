@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod dialogs;
+#[cfg(test)]
+#[path = "../../ta-say/tests/common/lines.rs"]
+mod lines;
 mod mapping;
 mod migrations;
 mod progress;
@@ -137,7 +140,22 @@ pub async fn sweep(
         });
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
-    client.run(&archive).await
+    let verify = client.config.base.verify_media;
+    let result = client.run(&archive).await;
+    // VERIFY_MEDIA checks and repairs every row, so it has nothing to add.
+    let met = archive.broken_links();
+    if met > 0 && !verify {
+        broken_links(met);
+    }
+    result
+}
+
+fn broken_links(met: usize) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "This run met {met} downloaded media file(s) whose link into media/_shared points at nothing. An archive can hold more: run `archive-tg check-media` to count them, then `archive-tg check-media --repair` to restore them."
+    );
 }
 
 fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String)]) {
@@ -395,11 +413,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     }
 
     /// Say that this chat's turn begins, once. LOG_CHAT_TITLES adds its name.
-    fn start(&mut self, chat: i64) -> Result<()> {
+    /// False when it began before.
+    fn start(&mut self, chat: i64) -> Result<bool> {
         let dialog = self.catalog.peers.get(&chat).ok_or(Error::Invalid)?;
         let titles = self.config.base.log_chat_titles;
-        self.progress.start(chat, dialog, titles);
-        Ok(())
+        Ok(self.progress.start(chat, dialog, titles))
     }
 
     // ta-backup commits each full batch before asking for another row, and
@@ -604,7 +622,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn topics(&mut self, chat: i64) -> Result<Vec<ForumTopic>> {
-        self.start(chat)?;
+        let last = !self.start(chat)?;
         let peer = self.dialog(chat)?.peer;
         let mut topics = Vec::new();
         let mut cursor = Some(ta_telegram::TopicCursor::first(peer));
@@ -614,21 +632,13 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 Err(e) => {
                     // Keep any accepted pages. Only a failed listing with no
                     // usable topics warrants the per-root fallback.
-                    let reason = reason(&e);
-                    if topics.is_empty() {
-                        ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "GetForumTopicsRequest failed ({reason}), falling back to message inference"
-                        );
-                        self.infer_topics(chat, peer).await;
+                    let inferred = if topics.is_empty() {
+                        self.infer_topics(chat, peer).await
                     } else {
-                        ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "GetForumTopicsRequest failed mid-pagination ({reason}); keeping {} topics fetched so far",
-                            topics.len()
-                        );
+                        0
+                    };
+                    if last {
+                        topics::failed(&reason(&e), topics.len(), inferred);
                     }
                     return Ok(topics);
                 }
@@ -649,12 +659,14 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             let mut icons = std::collections::HashMap::new();
             if !ids.is_empty() {
                 let docs = self.source.icons(&ids).await.unwrap_or_else(|e| {
-                    ta_say::say!(
-                        Warn,
-                        "telegram_backup",
-                        "  \u{2192} Could not resolve topic emojis: {}",
-                        reason(&e)
-                    );
+                    if last {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "  \u{2192} Could not resolve topic emojis: {}",
+                            reason(&e)
+                        );
+                    }
                     Vec::new()
                 });
                 for doc in docs {
@@ -703,12 +715,14 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 }
             }
         }
-        ta_say::say!(
-            Info,
-            "telegram_backup",
-            "  \u{2192} Backed up {} forum topics via API",
-            topics.len()
-        );
+        if last {
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "  \u{2192} Backed up {} forum topics via API",
+                topics.len()
+            );
+        }
         Ok(topics)
     }
 
@@ -719,32 +733,33 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         }
         self.start(chat)?;
         let peer = self.dialog(chat)?.peer;
-        let details =
-            if self.config.base.media.download_chat_description && !self.descriptions_paused {
-                match self.source.description(peer).await {
-                    Ok(observed) => Some(observed),
-                    Err(ta_telegram::Error::Flood { seconds, .. }) => {
-                        ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "Chat descriptions are skipped for the rest of this run after a FloodWait of {seconds}s"
-                        );
-                        self.descriptions_paused = true;
-                        None
-                    }
-                    Err(e) => {
-                        ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "Could not fetch a chat description: {}",
-                            reason(&e)
-                        );
-                        None
-                    }
+        let details = if self.config.base.media.download_chat_description
+            && !self.descriptions_paused
+        {
+            match self.source.description(peer).await {
+                Ok(observed) => Some(observed),
+                Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Chat descriptions are skipped for the rest of this run after a FloodWait of {seconds}s"
+                    );
+                    self.descriptions_paused = true;
+                    None
                 }
-            } else {
-                None
-            };
+                Err(e) => {
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Could not fetch a chat description: {}",
+                        reason(&e)
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let d = self.dialog(chat)?;
         self.store.describe(chat, d, details).await?;
         if let Some(avatar) = d.avatar {

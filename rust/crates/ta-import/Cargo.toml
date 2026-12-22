@@ -14,8 +14,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 sha1 = "0.11"
 sha2 = "0.11"
+ta-say = { path = "../ta-say" }
 tempfile = "3"
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+log = "0.4"

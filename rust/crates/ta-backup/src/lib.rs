@@ -271,6 +271,8 @@ pub struct Archive {
     owner: i64,
     deduplicate: bool,
     thumbnail_cache: Option<PathBuf>,
+    /// The messages of this run whose stored file sits behind a broken link.
+    broken_links: Mutex<std::collections::HashSet<(i64, i64)>>,
     /// Turns true when the flag reset of a sweep that panicked or was
     /// dropped has finished. A receiver can be cloned, so a dropped wait
     /// leaves it for the next one.
@@ -379,6 +381,7 @@ impl Archive {
             account,
             deduplicate: true,
             thumbnail_cache: None,
+            broken_links: Mutex::default(),
             cut: Mutex::new(None),
         })
     }
@@ -388,6 +391,12 @@ impl Archive {
     pub fn deduplicate_media(mut self, on: bool) -> Self {
         self.deduplicate = on;
         self
+    }
+
+    /// How many downloaded media rows this run met whose link into
+    /// `_shared` points at nothing.
+    pub fn broken_links(&self) -> usize {
+        self.broken_links.lock().unwrap().len()
     }
 
     /// THUMBNAIL_CACHE_DIR as the viewer reads it, where a stored file's

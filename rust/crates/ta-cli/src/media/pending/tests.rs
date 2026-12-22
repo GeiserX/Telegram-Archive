@@ -1015,7 +1015,21 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
         };
         let first = check_media(&db, root, options(true)).await.unwrap();
         assert_eq!((first.truncated, first.refetch), (1, 1));
+        crate::lines::start();
         let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+        let said = crate::lines::take();
+        let said: Vec<_> = said
+            .iter()
+            .filter(|l| l.contains(" media file wh"))
+            .collect();
+        assert_eq!(
+            said,
+            [if matches {
+                "INFO telegram_backup: Replaced a media file whose earlier download had stopped early"
+            } else {
+                "WARN telegram_backup: Kept a new download beside a cut-short media file whose bytes differ from it"
+            }]
+        );
         if !matches {
             assert_eq!(fs::read(&chat).unwrap(), cut);
             assert_eq!(fs::read(&alias).unwrap(), cut);

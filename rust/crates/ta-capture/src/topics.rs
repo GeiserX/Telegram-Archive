@@ -63,9 +63,10 @@ impl<S: Source> TelegramClient<'_, S> {
         }
     }
 
-    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) {
+    /// The number of topics stored.
+    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) -> usize {
         if peer.id.bot_api_dialog_id() != Some(chat) {
-            return;
+            return 0;
         }
         // Release the database connection before asking for any root messages.
         let Ok(ids) = self.store.topic_ids(chat).await else {
@@ -74,7 +75,7 @@ impl<S: Source> TelegramClient<'_, S> {
                 "telegram_backup",
                 "Could not read forum topic IDs for inference."
             );
-            return;
+            return 0;
         };
         let mut found = 0;
         for id in ids {
@@ -116,13 +117,31 @@ impl<S: Source> TelegramClient<'_, S> {
                 found += 1;
             }
         }
-        if found > 0 {
-            ta_say::say!(
-                Info,
-                "telegram_backup",
-                "  \u{2192} Inferred {found} forum topics from messages"
-            );
-        }
+        found
+    }
+}
+
+/// The listing of a forum's topics failed: say what the archive has instead.
+pub(super) fn failed(reason: &str, kept: usize, inferred: usize) {
+    if kept > 0 {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "GetForumTopicsRequest failed mid-pagination ({reason}); keeping {kept} topics fetched so far"
+        );
+        return;
+    }
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "GetForumTopicsRequest failed ({reason}), falling back to message inference"
+    );
+    if inferred > 0 {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "  \u{2192} Inferred {inferred} forum topics from messages"
+        );
     }
 }
 
@@ -353,7 +372,22 @@ mod tests {
         ])
         .unwrap();
         let mut sweep = client(&db, &config);
+        crate::lines::start();
         let report = sweep.run(&archive).await.unwrap();
+        // Both reads fail; only the one after the history says so.
+        let said = crate::lines::take();
+        let said: Vec<_> = said
+            .iter()
+            .filter(|l| l.contains("orum topics") || l.contains("ForumTopics"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "INFO telegram_backup: Checking for forum topics...",
+                "WARN telegram_backup: GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
+                "INFO telegram_backup:   \u{2192} Inferred 3 forum topics from messages",
+            ]
+        );
         assert_eq!(report.completed, [CHAT]);
         assert_eq!((report.topics, report.messages), (3, 1));
         assert_eq!(
@@ -461,7 +495,15 @@ mod tests {
             Err(Error::Disconnected),
         ]);
         assert!(sweep.topics(CHAT).await.unwrap().is_empty());
+        crate::lines::start();
         let partial = sweep.topics(CHAT).await.unwrap();
+        assert_eq!(
+            crate::lines::take(),
+            [
+                "INFO telegram_backup: Checking for forum topics...",
+                "WARN telegram_backup: GetForumTopicsRequest failed mid-pagination (rate limited for 1 seconds (premium: false)); keeping 1 topics fetched so far",
+            ]
+        );
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "Listed");
         assert!(sweep.source.roots.lock().unwrap().is_empty());

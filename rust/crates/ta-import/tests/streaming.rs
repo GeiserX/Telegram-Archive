@@ -508,6 +508,7 @@ fn nested_arrays_and_missing_or_late_owner() {
             Event::Begin(_) => '[',
             Event::End(_) => ']',
             Event::Owner(_) => 'o',
+            Event::NoOwner => 'n',
             Event::Message(_) => 'm',
         });
         Ok(())

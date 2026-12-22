@@ -193,10 +193,7 @@ impl Report {
             Event::CloseListenerFailed(i) => {
                 // Without a reason, `ListenerFailed` already gave it.
                 if let Some(reason) = reason {
-                    error!(
-                        "{}Listener task died with error: {reason}",
-                        self.prefix(i)
-                    );
+                    error!("{}Listener task died with error: {reason}", self.prefix(i));
                 }
             }
             Event::OpenDrainFailed => {
@@ -209,11 +206,7 @@ impl Report {
         }
     }
 
-    pub(super) fn gaps(
-        &self,
-        index: usize,
-        result: &Result<(u64, u64), String>,
-    ) {
+    pub(super) fn gaps(&self, index: usize, result: &Result<(u64, u64), String>) {
         let prefix = self.prefix(index);
         let initial = self.initial.load(Ordering::Relaxed);
         match result {
@@ -265,11 +258,19 @@ pub(super) fn start_lines(cfg: &Config) -> Vec<String> {
         format!("Backup path: {}", cfg.backup_path.display()),
         format!(
             "Download media: {}",
-            if cfg.media.download_media { "True" } else { "False" }
+            if cfg.media.download_media {
+                "True"
+            } else {
+                "False"
+            }
         ),
         format!(
             "Chat types: {}",
-            if types.is_empty() { "(whitelist-only mode)" } else { &types }
+            if types.is_empty() {
+                "(whitelist-only mode)"
+            } else {
+                &types
+            }
         ),
     ];
     for account in &cfg.accounts {
@@ -286,7 +287,10 @@ pub(super) fn start_lines(cfg: &Config) -> Vec<String> {
                 scopes.iter().map(|s| s.exclude_ids.len()).sum::<usize>(),
             )
         };
-        lines.push(format!("Capture scope [account {}]: {scope}", account.index));
+        lines.push(format!(
+            "Capture scope [account {}]: {scope}",
+            account.index
+        ));
     }
     lines
 }

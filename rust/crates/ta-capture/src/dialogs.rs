@@ -1046,7 +1046,11 @@ pub(crate) async fn discover(
                 Info,
                 "telegram_backup",
                 "Fetching {}...",
-                if archived { "archived dialogs" } else { "dialog list" }
+                if archived {
+                    "archived dialogs"
+                } else {
+                    "dialog list"
+                }
             );
             let mut found = 0;
             let mut cursor = Some(DialogCursor::first(tab));
@@ -1316,6 +1320,64 @@ mod tests {
         assert_eq!(source.batches.take(), [4, 1, 1, 1, 1]);
         // Only the accessible peer missing from the dialogs gets a full lookup.
         assert_eq!(source.lookups.take(), [-4]);
+    }
+
+    /// A chat of CHAT_IDS that Telegram refuses is said once each, by its
+    /// error and never by its id.
+    #[tokio::test]
+    async fn a_refused_included_chat_is_logged_with_its_error() {
+        let source = Direct {
+            bad: HashMap::from([
+                (-2, (400, "PEER_ID_INVALID")),
+                (-3, (406, "CHANNEL_PRIVATE")),
+            ]),
+            ..Default::default()
+        };
+        crate::lines::start();
+        direct(&source, &mut Catalog::default(), &Ids::from([-1, -2, -3]))
+            .await
+            .unwrap();
+        let mut said = crate::lines::take();
+        said.sort();
+        assert_eq!(
+            said,
+            [
+                "WARN telegram_backup:   \u{2192} Could not fetch included chat: Telegram RPC 400: PEER_ID_INVALID",
+                "WARN telegram_backup:   \u{2192} Could not fetch included chat: Telegram RPC 406: CHANNEL_PRIVATE",
+            ]
+        );
+        direct(&source, &mut Catalog::default(), &Ids::from([-2]))
+            .await
+            .unwrap();
+        assert_eq!(crate::lines::take().len(), 1, "a chunk of one");
+    }
+
+    #[test]
+    fn a_missing_include_folder_and_failed_contacts_are_logged() {
+        let cfg = Config::from_map([
+            ("INCLUDE_FOLDER_IDS", "2,3"),
+            ("GROUPS_INCLUDE_FOLDER_IDS", "3"),
+        ])
+        .unwrap();
+        let mut catalog = Catalog::default();
+        crate::lines::start();
+        catalog.resolve(&cfg.for_account(1).unwrap());
+        catalog.add_contacts(Err(ta_telegram::Error::Disconnected));
+        let failed = format!(
+            "WARN telegram_backup: Could not fetch contacts for folder resolution: {}",
+            ta_telegram::Error::Disconnected
+        );
+        assert_eq!(
+            crate::lines::take(),
+            [
+                "WARN telegram_backup: 2 configured include folder id(s) are not among this account's Telegram folders; no chats are admitted through them",
+                &failed,
+            ]
+        );
+        // Without a folder setting nothing is missing.
+        let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+        Catalog::default().resolve(&cfg.for_account(1).unwrap());
+        assert!(crate::lines::take().is_empty());
     }
 
     #[tokio::test]

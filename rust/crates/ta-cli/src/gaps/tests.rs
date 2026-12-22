@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::telegram::Page;
 use super::*;
+use crate::lines;
 use std::{collections::VecDeque, sync::Mutex};
 use ta_config::{Config, MediaConfig};
 use ta_telegram::{
@@ -200,7 +201,24 @@ async fn interrupted_page_keeps_committed_batch_and_rescans_only_remaining_holes
         (4, 8, Err(Error::Interrupted)),
         (8, 11, page(&[9, 10], None)),
     ]);
+    lines::start();
     let report = first.run(None).await.unwrap();
+    assert_eq!(
+        lines::take(),
+        [
+            "INFO telegram_backup: Gap-fill: scanning 1 chat(s) with threshold=1",
+            "INFO telegram_backup: Gap-fill: chat has 2 gap(s)",
+            "INFO telegram_backup:   \u{2192} Filling gap (size 7)",
+            &format!(
+                "ERROR telegram_backup:     Error filling gap (size 7): {}",
+                Error::Interrupted
+            ),
+            "INFO telegram_backup:   \u{2192} Filling gap (size 3)",
+            "INFO telegram_backup:     Recovered 2 messages",
+            "INFO telegram_backup: Gap-fill complete with errors: 1 chats scanned, 2 gaps found, 2 messages recovered, 1 error(s)",
+            "INFO telegram_backup: Stats recalculated after gap-fill recovery",
+        ]
+    );
     assert_eq!(
         (
             report.chats_scanned,
@@ -221,7 +239,6 @@ async fn interrupted_page_keeps_committed_batch_and_rescans_only_remaining_holes
         (report.total_gaps, report.total_recovered, report.errors),
         (1, 4, 0)
     );
-    assert!(!report.stats_failed);
     assert_eq!(f.ids(1).await, (1..=11).collect::<Vec<_>>());
     assert_eq!(f.ids(2).await, [2, 3, 4, 5, 6, 7, 9, 10]);
     let status:(i64,i64,i64,i64)=sqlx::query_as(
@@ -269,7 +286,12 @@ async fn strict_threshold_and_leading_holes_are_report_only() {
     let mut f = Fixture::new(&[5, 8]).await;
     f.config.gap_threshold = 3;
     f.seed(1, 20, &[4, 7]).await;
+    lines::start();
     let report = f.scan([]).run(None).await.unwrap();
+    assert_eq!(
+        lines::take().last().unwrap(),
+        "INFO telegram_backup: Gap-fill complete: 2 chats scanned, 0 gaps found, 0 messages recovered; 1 chat(s) have history missing before their earliest archived message (reported only, never auto-fetched)"
+    );
     assert_eq!(
         (
             report.chats_scanned,
@@ -624,6 +646,27 @@ async fn a_flood_wait_in_a_media_refresh_ends_the_range() {
             assert_eq!(f.ids(1).await, [1, 2, 3, 5, 6, 8]);
             assert_eq!(media, [(2, 0), (3, 1)]);
         }
+    }
+}
+
+/// A chat that cannot be read says why, without its id.
+#[tokio::test]
+async fn a_chat_the_scan_cannot_read_is_logged() {
+    let f = Fixture::new(&[1]).await;
+    f.seed(1, 18, &[1]).await;
+    f.seed(1, 19, &[1]).await;
+    lines::start();
+    f.scan([]).run(None).await.unwrap();
+    let said = lines::take();
+    for expected in [
+        "WARN telegram_backup: Gap-fill: skipping chat (no access)".to_owned(),
+        format!(
+            "ERROR telegram_backup: Gap-fill: failed to get entity for chat: {}",
+            Error::Client
+        ),
+    ] {
+        let count = said.iter().filter(|l| **l == expected).count();
+        assert_eq!(count, 1, "{expected}: {said:?}");
     }
 }
 

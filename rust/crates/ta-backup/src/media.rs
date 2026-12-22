@@ -739,6 +739,21 @@ impl Archive {
         Ok(download)
     }
 
+    /// Counted for the one warning at the end of the run.
+    pub(super) fn note_broken_link(&self, chat: i64, message: i64, stored: &str) {
+        let broken = self.media.canonicalize().is_ok_and(|root| {
+            ta_media::layout::resolve_stored_media_path(&root, Path::new(stored)).is_some_and(
+                |path| {
+                    ta_media::layout::broken_shared_link_target(&path, &root.join("_shared"))
+                        .is_some()
+                },
+            )
+        });
+        if broken {
+            self.broken_links.lock().unwrap().insert((chat, message));
+        }
+    }
+
     async fn receive(
         &self,
         client: &mut impl Client,

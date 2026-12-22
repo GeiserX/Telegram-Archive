@@ -664,3 +664,38 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
         "overstated protected media: {err}"
     );
 }
+
+/// The end of a backup in 9.16.0's words: how long it took, what is new and
+/// the stored totals. A run before the first totals leaves only those out.
+#[tokio::test]
+async fn a_finished_backup_logs_its_duration_and_totals() {
+    let (_dir, db) = fixture().await;
+    let rule = "=".repeat(60);
+    let start = [
+        &*rule,
+        "Backup completed successfully!",
+        "Duration: 1.50 seconds",
+        "New messages: 4",
+    ];
+    assert_eq!(
+        finished(&db, 1.5, 4).await,
+        [&start[..], &[&*rule]].concat()
+    );
+    ta_viewer_stats::calculate_and_store_statistics(&db, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        finished(&db, 1.5, 4).await,
+        [
+            &start[..],
+            &[
+                "Total chats: 3",
+                "Total messages: 3",
+                "Total media files: 3",
+                "Total storage: 0.0 MB",
+                &*rule
+            ]
+        ]
+        .concat()
+    );
+}

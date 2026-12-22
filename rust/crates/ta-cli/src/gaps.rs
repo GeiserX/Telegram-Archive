@@ -458,11 +458,7 @@ impl<S: Source> Scan<'_, S> {
             match filled {
                 Ok(count) => {
                     detail.recovered += count;
-                    ta_say::say!(
-                        Info,
-                        "telegram_backup",
-                        "    Recovered {count} messages"
-                    );
+                    ta_say::say!(Info, "telegram_backup", "    Recovered {count} messages");
                 }
                 Err(Error::Unauthorized) => {
                     signed_out = true;

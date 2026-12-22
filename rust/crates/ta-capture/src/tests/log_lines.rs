@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The lines of a backup, with 9.16.0's words. They name no chat.
+use super::*;
+use crate::lines;
+
+const NONE: [(&str, &str); 0] = [];
+
+/// The result of one sweep of the synthetic forum, and its lines.
+async fn sweep(
+    source: Fake,
+    config: &[(&str, &str)],
+    dialog: Dialog,
+) -> (std::result::Result<Report, CaptureError>, Vec<String>) {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map(config.iter().copied()).unwrap();
+    let mut client = client(source, &db, archive.account_id(), &config);
+    client.catalog.insert(CHAT, dialog);
+    lines::start();
+    let result = client.run(&archive).await;
+    (result, lines::take())
+}
+
+fn denied() -> RpcError {
+    RpcError::Rpc {
+        code: 400,
+        name: "CHANNEL_PRIVATE".into(),
+        value: None,
+    }
+}
+
+fn wait() -> RpcError {
+    RpcError::Flood {
+        seconds: 40,
+        premium: false,
+    }
+}
+
+#[tokio::test]
+async fn a_backup_logs_its_progress_in_the_words_of_9x() {
+    let (result, said) = sweep(Fake::default(), &NONE, forum_dialog()).await;
+    assert_eq!(result.unwrap().messages, 3);
+    assert_eq!(
+        said,
+        [
+            "INFO telegram_backup: Backing up 1 dialogs after filtering",
+            "INFO telegram_backup: No additional archived dialogs to back up",
+            "INFO telegram_backup: [1/1] Backing up",
+            "INFO telegram_backup:   \u{2192} Backed up 3 new messages",
+            "INFO telegram_backup: Checking for forum topics...",
+            "INFO telegram_backup:   \u{2192} Backed up 2 forum topics via API",
+            "INFO telegram_backup: Backing up chat folders...",
+        ]
+    );
+}
+
+/// LOG_CHAT_TITLES=true adds the title of a group or channel, as
+/// docs/operations/troubleshooting.md says. Without it no line has a name.
+#[tokio::test]
+async fn only_log_chat_titles_puts_a_title_in_the_log() {
+    let (_, said) = sweep(Fake::default(), &NONE, forum_dialog()).await;
+    assert!(!said.iter().any(|l| l.contains("Forum")), "{said:?}");
+    let (_, said) = sweep(
+        Fake::default(),
+        &[
+            ("LOG_CHAT_TITLES", "true"),
+            ("PRIORITY_CHAT_IDS", "-1000000000007"),
+        ],
+        forum_dialog(),
+    )
+    .await;
+    assert_eq!(
+        said[1],
+        "INFO telegram_backup: \u{1f4cc} 1 priority chat(s) will be processed first"
+    );
+    assert_eq!(said[3], "INFO telegram_backup: [1/1] Backing up: \"Forum\"");
+    let mut archived = forum_dialog();
+    archived.archived = true;
+    let (_, said) = sweep(Fake::default(), &[("LOG_CHAT_TITLES", "true")], archived).await;
+    assert_eq!(
+        said[..4],
+        [
+            "INFO telegram_backup: Backing up 0 dialogs after filtering",
+            "INFO telegram_backup: Backing up 1 additional archived dialogs...",
+            "INFO telegram_backup:   [Archived 1/1]: \"Forum\"",
+            "INFO telegram_backup:     \u{2192} Backed up 3 new messages",
+        ]
+    );
+}
+
+/// The other person of a private chat is not named, with the setting too.
+#[test]
+fn a_private_chat_has_no_name_in_the_log() {
+    let mut progress = progress::Progress::default();
+    let mut dialog = forum_dialog();
+    dialog.name = "Test Person".into();
+    lines::start();
+    progress.start(8, &dialog, true);
+    assert_eq!(
+        lines::take(),
+        ["INFO telegram_backup: [1/0] Backing up: private chat"]
+    );
+}
+
+#[tokio::test]
+async fn a_chat_without_access_is_skipped_with_the_code() {
+    let source = Fake {
+        refuses: vec![("page", denied)],
+        ..Default::default()
+    };
+    let (result, said) = sweep(source, &NONE, forum_dialog()).await;
+    assert_eq!(result.unwrap().inaccessible, 1);
+    assert!(
+        said.contains(
+            &"WARN telegram_backup:   \u{2192} Skipped (no access): Telegram RPC 400: CHANNEL_PRIVATE"
+                .into()
+        ),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|l| l.contains("new messages")), "{said:?}");
+}
+
+/// Best-effort requests keep the sweep going and say what is missing.
+#[tokio::test]
+async fn a_failed_side_request_is_logged_and_the_backup_goes_on() {
+    for (request, error, expected) in [
+        (
+            "description",
+            denied as fn() -> RpcError,
+            "WARN telegram_backup: Could not fetch a chat description: Telegram RPC 400: CHANNEL_PRIVATE",
+        ),
+        (
+            "description",
+            wait,
+            "WARN telegram_backup: Chat descriptions are skipped for the rest of this run after a FloodWait of 40s",
+        ),
+        (
+            "icons",
+            denied,
+            "WARN telegram_backup:   \u{2192} Could not resolve topic emojis: Telegram RPC 400: CHANNEL_PRIVATE",
+        ),
+    ] {
+        let source = Fake {
+            refuses: vec![(request, error)],
+            ..Default::default()
+        };
+        let config = [("DOWNLOAD_CHAT_DESCRIPTION", "true")];
+        let (result, said) = sweep(source, &config, forum_dialog()).await;
+        assert_eq!(result.unwrap().messages, 3);
+        let count = said.iter().filter(|l| *l == expected).count();
+        assert_eq!(count, 1, "{request}: {said:?}");
+    }
+}
+
+/// A partial rich message names its cause. A flood wait is said once, not
+/// once per message.
+#[tokio::test]
+async fn a_partial_rich_message_logs_its_cause_once_per_wait() {
+    let partial = |id| {
+        let mut m = raw(id);
+        m.rich_message = Some(rich("part", true));
+        e::Message::from(m)
+    };
+    for (error, expected, count) in [
+        (
+            denied as fn() -> RpcError,
+            "WARN telegram_backup: Could not fetch the rest of a partial rich message: Telegram RPC 400: CHANNEL_PRIVATE",
+            2,
+        ),
+        (
+            wait,
+            "WARN telegram_backup: Partial rich messages stay partial for 40s after a FloodWait",
+            1,
+        ),
+    ] {
+        let source = Fake {
+            refuses: vec![("rich", error)],
+            ..scripted(vec![partial(4), partial(5)])
+        };
+        let (result, said) = sweep(source, &NONE, forum_dialog()).await;
+        assert_eq!(result.unwrap().messages, 2);
+        let seen = said.iter().filter(|l| *l == expected).count();
+        assert_eq!(seen, count, "{said:?}");
+    }
+}
+
+/// A sentence for the log never holds a path.
+#[test]
+fn a_reason_gives_no_path() {
+    let file = std::io::Error::other("/home/someone/session");
+    assert_eq!(reason(&file.into()), "file I/O failed");
+}
+
+#[test]
+fn broken_shared_links_are_one_warning_with_a_count() {
+    lines::start();
+    broken_links(2);
+    let said = lines::take();
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].starts_with("WARN telegram_backup: This run met 2 downloaded media file(s)")
+            && said[0].contains("archive-tg check-media"),
+        "{said:?}"
+    );
+}

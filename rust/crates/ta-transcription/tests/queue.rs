@@ -1,4 +1,6 @@
 mod common;
+#[path = "../../ta-say/tests/common/lines.rs"]
+mod lines;
 use async_trait::async_trait;
 use common::*;
 use serde_json::json;
@@ -656,4 +658,154 @@ async fn signed_callback_fills_only_rows_holding_its_job() {
     let outcomes = q.rows.lock().unwrap().outcomes.len();
     assert_eq!(outcomes, 1);
     assert!(s.received_requests().await.unwrap().is_empty());
+}
+
+/// The lines since [`lines::start`], without those of ffprobe and ffmpeg,
+/// which come once per process.
+fn said() -> Vec<String> {
+    let mut said = lines::take();
+    said.retain(|l| !l.contains("Transcription: ff"));
+    said
+}
+
+/// A user sees why a voice note stays without text: the server's answer, one
+/// line for a run that sent nothing, and the counts of a run.
+#[tokio::test]
+async fn a_drain_logs_what_the_server_did() {
+    let summary = |counts: &str| {
+        format!(
+            "INFO transcription: Transcription drain: {counts}; 0 filled from the event feed, 0 from the poll"
+        )
+    };
+    // Nothing answers: one line, and no summary of a run that never began.
+    let s = MockServer::start().await;
+    let (_file, q) = fixture(3);
+    let mut c = client(&s, json!({}));
+    for _ in 0..3 {
+        reply(&s, "GET", "/v1/server", 503, json!({})).await;
+    }
+    lines::start();
+    drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        said(),
+        ["WARN transcription: Transcription server unreachable (http_503); skipping this run"]
+    );
+    // The configured provider is not the server that answers.
+    let s = MockServer::start().await;
+    let mut c = client(&s, json!({"provider":"akou"}));
+    reply(&s, "GET", "/v1/server", 404, json!({})).await;
+    drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        said(),
+        [
+            "WARN transcription: Transcription: TRANSCRIPTION_PROVIDER=akou but the server did not answer as akou with jobs; nothing sent, the media stays queued"
+        ]
+    );
+    // Two refused files end the run and name the settings to check.
+    let s = MockServer::start().await;
+    let (_file, q) = fixture(5);
+    let mut c = client(&s, json!({"provider":"deepgram"}));
+    for _ in 0..2 {
+        reply(&s, "POST", "/v1/listen", 422, json!({})).await;
+    }
+    drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        said(),
+        [
+            "WARN transcription: Transcription failed (http_422)",
+            "WARN transcription: Transcription failed (http_422)",
+            "WARN transcription: Transcription server refused 2 files and answered none this run; ending the run. Check TRANSCRIPTION_MODEL and TRANSCRIPTION_LANGUAGE",
+            &summary(
+                "0 done, 0 copied, 2 failed, 0 skipped, 0 submitted, 0 refused, 0 unreachable, 0 sent back to download of 5 media"
+            ),
+        ]
+    );
+    // A request the server refuses for the account ends the run at once.
+    let s = MockServer::start().await;
+    let (_file, q) = fixture(5);
+    let mut c = client(&s, json!({"provider":"deepgram"}));
+    reply(&s, "POST", "/v1/listen", 401, json!({})).await;
+    drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        said(),
+        [
+            "WARN transcription: Transcription server refused the request (http_401); the media stays queued",
+            &summary(
+                "0 done, 0 copied, 0 failed, 0 skipped, 0 submitted, 1 refused, 0 unreachable, 0 sent back to download of 5 media"
+            ),
+        ]
+    );
+}
+
+/// A drain that only looked is a debug line: the timer runs one every few
+/// minutes.
+#[tokio::test]
+async fn an_idle_drain_logs_only_a_debug_line() {
+    let s = MockServer::start().await;
+    let mut c = client(&s, json!({}));
+    detect(&s).await;
+    lines::start();
+    drain_transcriptions(&Memory::default(), 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    let said = said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("DEBUG transcription: Transcription drain: 0 done"));
+}
+
+/// 9.16.0 names the callback setting when akou does not accept its host, and
+/// the answer that fits no request.
+#[tokio::test]
+async fn a_refused_callback_and_a_wrong_answer_are_logged() {
+    let s = MockServer::start().await;
+    let mut c = client(&s, json!({}));
+    let (_file, q) = fixture(3);
+    detect(&s).await;
+    let done = json!({"id":"k","status":"done","diarize":true});
+    reply(&s, "POST", "/v1/jobs", 200, done).await;
+    let refusal = json!({"error":{"code":"callback_not_allowed"}});
+    reply(&s, "POST", "/v1/jobs", 403, refusal).await;
+    lines::start();
+    drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        said()[..2],
+        [
+            "WARN transcription: Transcription job answered with other options than asked; stored as failed",
+            "WARN transcription: Transcription: akou refused TRANSCRIPTION_CALLBACK_URL (callback_not_allowed); add its host to the key's callback-host allowlist or unset it. Ending this run",
+        ]
+    );
+}
+
+/// A file the server finds too large names the setting that avoids it.
+#[tokio::test]
+async fn a_file_too_large_for_the_server_names_the_setting() {
+    let s = MockServer::start().await;
+    let mut c = client(&s, json!({"provider":"deepgram"}));
+    let (_file, q) = fixture(1);
+    reply(&s, "POST", "/v1/listen", 413, json!({})).await;
+    let settings = DrainSettings {
+        max_upload_mb: Some(25),
+        ..Default::default()
+    };
+    lines::start();
+    drain_transcriptions(&q, 1, &mut c, &settings)
+        .await
+        .unwrap();
+    let said = said();
+    assert!(
+        said[0].starts_with(
+            "WARN transcription: Transcription server refused a file as too large (HTTP 413)"
+        ) && said[0].contains("TRANSCRIPTION_MAX_UPLOAD_MB (25 MB)"),
+        "{said:?}"
+    );
 }

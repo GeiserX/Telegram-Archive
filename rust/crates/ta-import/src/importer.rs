@@ -171,6 +171,7 @@ impl<S: Storage> Run<'_, S> {
         }
         let id = effective_id(&meta, options)?;
         if id == 0 {
+            ta_say::say!(Warn, "telegram_import", "Skipping a chat entry with no ID");
             return Ok(None);
         }
         let key = ChatKey {
@@ -228,6 +229,14 @@ impl<S: Storage> Run<'_, S> {
                 ChatPatch::new(kind, meta.name.clone(), existing.as_ref()),
             )?;
         }
+        if !media_only {
+            ta_say::say!(
+                Info,
+                "telegram_import",
+                "Importing chat (type: {})",
+                known_kind(kind)
+            );
+        }
         Ok(Some(Chat {
             key,
             stats: ChatSummary {
@@ -265,6 +274,23 @@ impl<S: Storage> Run<'_, S> {
                 chat.first_rejected = Some(chat.first_rejected.map_or(id, |first| first.min(id)));
             }
             chat.stats.skipped_messages += 1;
+            match id {
+                Some(id) if id > 0 => ta_say::say!(
+                    Warn,
+                    "telegram_import",
+                    "Skipping message {id}: no valid date"
+                ),
+                // A lone null ID stands for a missing HTML page, which has
+                // its own warning.
+                Some(_) if raw.as_object().is_none_or(|fields| fields.len() > 1) => {
+                    ta_say::say!(
+                        Warn,
+                        "telegram_import",
+                        "Skipping a message without a valid ID"
+                    )
+                }
+                _ => {}
+            }
             return Ok(());
         };
         if !self.options.skip_media
@@ -307,6 +333,18 @@ impl<S: Storage> Run<'_, S> {
         let batch = std::mem::take(&mut chat.messages);
         if !self.options.dry_run && !batch.is_empty() {
             self.db.upsert_messages(chat.key, batch)?;
+            if chat
+                .stats
+                .messages
+                .is_multiple_of(self.options.batch_size.max(1))
+            {
+                ta_say::say!(
+                    Info,
+                    "telegram_import",
+                    "  Progress: {} messages",
+                    chat.stats.messages
+                );
+            }
         }
         for (position, pending) in chat.media.drain(..) {
             let outcome = pending.save(
@@ -371,6 +409,12 @@ impl<S: Storage> Run<'_, S> {
                         .is_none_or(|id| id > stats.max_message_id)
                 {
                     self.db.advance_sync(chat.key, stats.max_message_id)?;
+                } else if let Some(first) = chat.minimum.filter(|&first| first > 1) {
+                    ta_say::say!(
+                        Warn,
+                        "telegram_import",
+                        "Export starts at message id {first}, not the chat head - sweep cursor left unchanged so the next backup run can still fetch the older history"
+                    );
                 }
                 if let Some(resume) = &mut self.resume {
                     resume.progress.completed.insert(chat.key.chat_id);
@@ -380,11 +424,33 @@ impl<S: Storage> Run<'_, S> {
         }
         if !chat.media_only {
             self.summary.chats_imported += 1;
+            ta_say::say!(
+                Info,
+                "telegram_import",
+                "{} {} messages and {} media files",
+                if self.options.dry_run {
+                    "Would import"
+                } else {
+                    "Imported"
+                },
+                stats.messages,
+                stats.media
+            );
         }
         self.summary.total_messages += stats.messages;
         self.summary.total_media += stats.media;
         self.summary.details.push(stats);
         Ok(())
+    }
+}
+
+/// The export's own word for a chat's type. Any other text stays unsaid.
+fn known_kind(kind: &str) -> &str {
+    let known = !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    if known && kind.len() <= 32 {
+        kind
+    } else {
+        "unknown"
     }
 }
 
@@ -465,6 +531,12 @@ fn import_html(
     if options.chat_id_override.unwrap_or_default() == 0 {
         return Err(Error::MissingId);
     }
+    ta_say::say!(
+        Info,
+        "telegram_import",
+        "Detected HTML export format ({} file(s))",
+        numbers.len()
+    );
     let mut meta = ChatMeta {
         id: None,
         kind: Some("html_export".into()),
@@ -618,6 +690,15 @@ pub fn import(
             })
         }
     };
+    ta_say::say!(Info, "telegram_import", "Reading result.json...");
+    if !progress.completed.is_empty() {
+        ta_say::say!(
+            Info,
+            "telegram_import",
+            "Resuming interrupted import: {} chat(s) already complete",
+            progress.completed.len()
+        );
+    }
     // Before overwriting any archived rows, validate the staged export
     // through EOF, including identities after the last batch. A fresh import
     // still commits new chats incrementally if the input is truncated.
@@ -646,6 +727,11 @@ pub fn import(
     stream_export(file, |event| {
         match event {
             Event::Owner(id) => run.owner = Some(id),
+            Event::NoOwner => ta_say::say!(
+                Warn,
+                "telegram_import",
+                "personal_information not seen before chats \u{2014} messages will carry no is_outgoing flag"
+            ),
             Event::Begin(meta) => chat = run.begin(meta)?,
             Event::Message(raw) => {
                 if let Some(c) = &mut chat {

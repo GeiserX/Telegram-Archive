@@ -50,24 +50,24 @@ impl Progress {
         }
     }
 
-    /// `chat` is next. A forum is read again after every history.
-    pub(crate) fn start(&mut self, chat: i64, dialog: &Dialog, titles: bool) {
-        if self.silent {
-            return;
-        }
+    /// `chat` is next. False when its turn began before: a forum's topics are
+    /// read again after its history, and only that read is logged.
+    pub(crate) fn start(&mut self, chat: i64, dialog: &Dialog, titles: bool) -> bool {
         if !self.started.insert(chat) {
-            if self.started.len() == self.main + self.archived.len() && !self.topics {
+            if !self.silent && !self.topics {
                 self.topics = true;
                 info!("Checking for forum topics...");
             }
-            return;
+            return false;
+        }
+        if self.silent {
+            return true;
         }
         let entity = json!({
             "_": if chat > 0 { "User" } else { "Chat" },
             "title": dialog.name,
         });
-        let title =
-            ta_messages::chat_title_for_log(&entity, &json!({ "log_chat_titles": titles }));
+        let title = ta_messages::chat_title_for_log(&entity, &json!({ "log_chat_titles": titles }));
         let total = self.archived.len();
         match self.archived.iter().position(|&id| id == chat) {
             Some(at) => {
@@ -83,6 +83,7 @@ impl Progress {
                 if dialog.archived { " (archived)" } else { "" }
             ),
         }
+        true
     }
 
     fn indent(&self, chat: i64) -> &'static str {
@@ -96,10 +97,7 @@ impl Progress {
     pub(crate) fn done(&self, chat: i64, new: usize) {
         // An archived chat without anything new adds no line.
         if !self.silent && (new > 0 || !self.archived.contains(&chat)) {
-            info!(
-                "{}\u{2192} Backed up {new} new messages",
-                self.indent(chat)
-            );
+            info!("{}\u{2192} Backed up {new} new messages", self.indent(chat));
         }
     }
 

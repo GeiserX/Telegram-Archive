@@ -9,6 +9,7 @@ use ta_telegram::{
 use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
+mod log_lines;
 mod migration;
 mod receipt;
 mod staging;
@@ -174,6 +175,17 @@ struct Fake {
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
+    /// These requests fail with these errors.
+    refuses: Vec<(&'static str, fn() -> RpcError)>,
+}
+
+impl Fake {
+    fn refusal(&self, request: &str) -> Rpc<()> {
+        match self.refuses.iter().find(|(name, _)| *name == request) {
+            Some((_, error)) => Err(error()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Source for Fake {
@@ -202,6 +214,7 @@ impl Source for Fake {
     }
 
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
+        self.refusal("page")?;
         if let Some(target) = self.sweep_target {
             if p.id == PeerId::chat(8).unwrap() && self.flood {
                 return Err(RpcError::Flood {
@@ -287,6 +300,7 @@ impl Source for Fake {
     }
 
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
+        self.refusal("topics")?;
         let mut current = topic(2);
         if let e::ForumTopic::Topic(t) = &mut current {
             t.pinned = *self.pins_seen.lock().unwrap();
@@ -308,13 +322,16 @@ impl Source for Fake {
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
+        self.refusal("rich")?;
         Ok(self.whole.clone())
     }
     async fn description(&self, _: PeerRef) -> Rpc<(Option<String>, Option<i32>)> {
+        self.refusal("description")?;
         Ok((Some("Example forum".into()), Some(13)))
     }
     async fn icons(&self, ids: &[i64]) -> Rpc<Vec<e::Document>> {
         assert!(ids.contains(&55));
+        self.refusal("icons")?;
         let e::MessageMedia::Document(d) = media(55) else {
             unreachable!()
         };

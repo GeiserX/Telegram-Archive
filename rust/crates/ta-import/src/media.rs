@@ -226,6 +226,14 @@ pub(crate) enum Outcome {
     Retry,
 }
 
+fn broken() {
+    ta_say::say!(
+        Warn,
+        "telegram_import",
+        "Skipping imported media after a filesystem error"
+    );
+}
+
 fn directory(key: ChatKey) -> String {
     // Keep a single component so publication can open it without following
     // any intermediate symlinks. Opaque IDs and display names stay stable.
@@ -320,6 +328,11 @@ impl Pending {
                 // Desktop emits parenthesized notices for omitted files.
                 // Unsafe references and notices are not missing attachments.
                 let notice = self.source.starts_with("(File ") && self.source.ends_with(')');
+                ta_say::say!(
+                    Warn,
+                    "telegram_import",
+                    "Skipping imported media outside the export root or missing from the export"
+                );
                 let retry = matches!(
                     err.kind(),
                     io::ErrorKind::NotFound
@@ -334,11 +347,17 @@ impl Pending {
             }
         };
         let Ok(metadata) = input.metadata() else {
+            broken();
             return Ok(Outcome::Retry);
         };
         self.row.file_size = metadata.len();
         let dir = root.join(directory(key));
         if dir.is_symlink() || dir.join(&self.row.file_name).is_symlink() {
+            ta_say::say!(
+                Warn,
+                "telegram_import",
+                "Skipping imported media with an unsafe destination"
+            );
             return Ok(Outcome::Skipped);
         }
         if dry_run {
@@ -359,6 +378,7 @@ impl Pending {
             (self.row.file_name, self.row.file_path) = self.recovered(key);
         }
         let Ok(created) = copy_media(&mut input, root, &dir, &self.row) else {
+            broken();
             return Ok(Outcome::Retry);
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));

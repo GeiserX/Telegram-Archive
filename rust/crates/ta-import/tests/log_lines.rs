@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The lines of an import, with 9.16.0's words. They name no chat, person or
+//! file.
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+use ta_import::*;
+use tempfile::tempdir;
+
+#[path = "../../ta-say/tests/common/lines.rs"]
+mod lines;
+
+fn message(id: i64) -> Value {
+    json!({"id":id,"date_unixtime":0,"from":"Private Person","from_id":"user3","text":"private text"})
+}
+
+fn run(root: &Path, export: &str, options: &Options) -> Vec<String> {
+    fs::write(root.join("result.json"), export).unwrap();
+    lines::start();
+    let done = import(
+        &mut MemoryStore::default(),
+        root,
+        &root.join("media"),
+        options,
+    );
+    let said = lines::take();
+    done.unwrap();
+    assert!(
+        !said.iter().any(|l| l.to_lowercase().contains("private p")
+            || l.contains("private t")
+            || l.contains(".bin")),
+        "{said:?}"
+    );
+    said
+}
+
+fn options() -> Options {
+    Options {
+        account_id: 2,
+        batch_size: 2,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_import_logs_its_chats_progress_and_totals() {
+    let dir = tempdir().unwrap();
+    let messages = json!([message(1), message(2), message(3)]);
+    let export = format!(
+        r#"{{"personal_information":{{"user_id":3}},"chats":{{"list":[
+            {{"name":"No id","type":"personal_chat","messages":[]}},
+            {{"id":4,"name":"Private Person","type":"personal_chat","messages":{messages}}}]}}}}"#
+    );
+    assert_eq!(
+        run(dir.path(), &export, &options()),
+        [
+            "INFO telegram_import: Reading result.json...",
+            "WARN telegram_import: Skipping a chat entry with no ID",
+            "INFO telegram_import: Importing chat (type: personal_chat)",
+            "INFO telegram_import:   Progress: 2 messages",
+            "INFO telegram_import: Imported 3 messages and 0 media files",
+        ]
+    );
+    let dry = Options {
+        dry_run: true,
+        ..options()
+    };
+    let said = run(dir.path(), &export, &dry);
+    assert_eq!(
+        said.last().unwrap(),
+        "INFO telegram_import: Would import 3 messages and 0 media files"
+    );
+}
+
+#[test]
+fn an_import_logs_what_it_leaves_out() {
+    let dir = tempdir().unwrap();
+    let messages = json!([
+        message(8),
+        {"id":9},
+        {"date_unixtime":0},
+        {"id":10,"date_unixtime":0,"from_id":"user3","file":"files/absent.bin"},
+    ]);
+    // The type is the export's word. Any other text stays out of the log.
+    let export = format!(
+        r#"{{"chats":{{"list":[{{"id":4,"name":"N","type":"Private Person","messages":{messages}}}]}}}}"#
+    );
+    assert_eq!(
+        run(dir.path(), &export, &options()),
+        [
+            "INFO telegram_import: Reading result.json...",
+            "WARN telegram_import: personal_information not seen before chats \u{2014} messages will carry no is_outgoing flag",
+            "INFO telegram_import: Importing chat (type: unknown)",
+            "WARN telegram_import: Skipping message 9: no valid date",
+            "WARN telegram_import: Skipping a message without a valid ID",
+            "WARN telegram_import: Skipping imported media outside the export root or missing from the export",
+            "INFO telegram_import:   Progress: 2 messages",
+            "WARN telegram_import: Export starts at message id 8, not the chat head - sweep cursor left unchanged so the next backup run can still fetch the older history",
+            "INFO telegram_import: Imported 2 messages and 0 media files",
+        ]
+    );
+}
+
+#[test]
+fn an_html_import_logs_the_number_of_files() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("messages.html"),
+        r#"<div class="page_header"><div class="text bold">Private Person</div></div><div class="history"></div>"#,
+    )
+    .unwrap();
+    lines::start();
+    let options = Options {
+        chat_id_override: Some(4),
+        ..options()
+    };
+    let _ = import(
+        &mut MemoryStore::default(),
+        dir.path(),
+        dir.path(),
+        &options,
+    );
+    assert_eq!(
+        lines::take()[0],
+        "INFO telegram_import: Detected HTML export format (1 file(s))"
+    );
+}
+
+/// An import that goes on after an interruption counts the finished chats.
+#[test]
+fn a_resumed_import_logs_the_finished_chats() {
+    let dir = tempdir().unwrap();
+    let export = format!(
+        r#"{{"chats":{{"list":[{{"id":4,"type":"personal_chat","messages":[{}]}},{{"id":5,"type":"personal_chat","messages":[{}]}}]}}}}"#,
+        message(1),
+        message(1)
+    );
+    fs::write(dir.path().join("result.json"), export).unwrap();
+    let mut db = MemoryStore::default();
+    let media = dir.path().join("media");
+    assert!(import(&mut Interrupted(&mut db), dir.path(), &media, &options()).is_err());
+    lines::start();
+    import(&mut db, dir.path(), &media, &options()).unwrap();
+    assert_eq!(
+        lines::take()[1],
+        "INFO telegram_import: Resuming interrupted import: 1 chat(s) already complete"
+    );
+}
+
+/// Fails the messages of the second chat.
+struct Interrupted<'a>(&'a mut MemoryStore);
+
+impl Storage for Interrupted<'_> {
+    fn metadata(&mut self, k: &str) -> Result<Option<String>> {
+        self.0.metadata(k)
+    }
+    fn set_metadata(&mut self, k: &str, v: &str) -> Result<()> {
+        self.0.set_metadata(k, v)
+    }
+    fn message_count(&mut self, k: ChatKey) -> Result<i64> {
+        self.0.message_count(k)
+    }
+    fn chat_names(&mut self, k: ChatKey) -> Result<Option<Names>> {
+        self.0.chat_names(k)
+    }
+    fn upsert_chat(&mut self, k: ChatKey, p: ChatPatch) -> Result<()> {
+        self.0.upsert_chat(k, p)
+    }
+    fn user_names(&mut self, id: i64) -> Result<Option<Names>> {
+        self.0.user_names(id)
+    }
+    fn set_first_name(&mut self, id: i64, n: &str) -> Result<()> {
+        self.0.set_first_name(id, n)
+    }
+    fn upsert_messages(&mut self, k: ChatKey, m: Vec<Message>) -> Result<()> {
+        if self.0.messages.len() == 1 {
+            return Err(Error::Storage("interrupted batch".into()));
+        }
+        self.0.upsert_messages(k, m)
+    }
+    fn media_rows(&mut self, k: ChatKey, id: i64) -> Result<Vec<media::Media>> {
+        self.0.media_rows(k, id)
+    }
+    fn upsert_media(&mut self, k: ChatKey, m: media::Media) -> Result<()> {
+        self.0.upsert_media(k, m)
+    }
+    fn publish_media(&mut self, k: ChatKey, m: media::Media) -> Result<bool> {
+        self.0.publish_media(k, m)
+    }
+    fn refresh_media(&mut self, k: ChatKey, m: media::Media) -> Result<bool> {
+        self.0.refresh_media(k, m)
+    }
+    fn advance_sync(&mut self, k: ChatKey, s: i64) -> Result<()> {
+        self.0.advance_sync(k, s)
+    }
+}

@@ -789,19 +789,6 @@ impl Pass<'_> {
                 Ok(DownloadOutcome::Stored(file))
                     if file.size == size && (hash.is_none() || file.content_hash == hash) =>
                 {
-                    match file.publication {
-                        download::Publication::KeptBeside => ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "Kept a new download beside a cut-short media file whose bytes differ from it"
-                        ),
-                        download::Publication::Extended => ta_say::say!(
-                            Info,
-                            "telegram_backup",
-                            "Replaced a media file whose earlier download had stopped early"
-                        ),
-                        _ => {}
-                    }
                     Ok(file)
                 }
                 _ => Err(Error::Size),
@@ -815,6 +802,19 @@ impl Pass<'_> {
         let _ = finish.send(result.is_ok());
         let published = worker.await.map_err(|_| Error::Stopped)?;
         result?;
+        match published.as_ref().map(|file| &file.publication) {
+            Ok(download::Publication::KeptBeside) => ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Kept a new download beside a cut-short media file whose bytes differ from it"
+            ),
+            Ok(download::Publication::Extended) => ta_say::say!(
+                Info,
+                "telegram_backup",
+                "Replaced a media file whose earlier download had stopped early"
+            ),
+            _ => {}
+        }
         published
     }
 
