@@ -28,6 +28,7 @@ fn page(ids: &[i32], next: Option<i32>) -> Result<Page> {
             .naive_utc(),
         messages: ids.iter().map(|&id| message(id).into()).collect(),
         names: [(CHAT, "Fixture".to_string())].into(),
+        profiles: Default::default(),
         next,
     })
 }
@@ -46,7 +47,24 @@ struct Fake {
     download_errors: Mutex<VecDeque<Error>>,
 }
 
+impl ta_assets::map::Source for Fake {
+    async fn dc(&self) -> ta_telegram::Result<i32> {
+        Err(ta_telegram::Error::Stopped)
+    }
+    async fn chunk(
+        &self,
+        _: i32,
+        _: &t::InputWebFileGeoPointLocation,
+        _: i32,
+    ) -> ta_telegram::Result<(i32, Vec<u8>)> {
+        Err(ta_telegram::Error::Stopped)
+    }
+}
+
 impl Source for Fake {
+    async fn rich(&self, _: PeerRef, _: i32) -> ta_telegram::Result<Vec<e::Message>> {
+        Ok(vec![])
+    }
     async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
         self.resolved.lock().unwrap().push(chat);
         match chat {
@@ -1107,7 +1125,23 @@ mod parity_1029 {
     struct GapSource {
         messages: Vec<e::Message>,
         names: ta_capture::Names,
+        profiles: HashMap<i64, SenderProfile>,
         done: Mutex<bool>,
+    }
+
+    impl ta_assets::map::Source for GapSource {
+        async fn dc(&self) -> ta_telegram::Result<i32> {
+            Ok(3)
+        }
+        async fn chunk(
+            &self,
+            dc: i32,
+            _: &t::InputWebFileGeoPointLocation,
+            offset: i32,
+        ) -> ta_telegram::Result<(i32, Vec<u8>)> {
+            assert_eq!((dc, offset), (3, 0));
+            Ok((4, vec![0xff, 0xd8, 0xff, 1]))
+        }
     }
 
     impl Source for GapSource {
@@ -1128,6 +1162,7 @@ mod parity_1029 {
                         .naive_utc(),
                     messages: vec![],
                     names: self.names.clone(),
+                    profiles: HashMap::new(),
                     next: None,
                 });
             }
@@ -1138,8 +1173,17 @@ mod parity_1029 {
                     .naive_utc(),
                 messages: self.messages.clone(),
                 names: self.names.clone(),
+                profiles: self.profiles.clone(),
                 next: None,
             })
+        }
+        async fn rich(&self, _: PeerRef, id: i32) -> ta_telegram::Result<Vec<e::Message>> {
+            if id == 20 {
+                let mut full = base_msg(20, "");
+                full.rich_message = Some(rich_tree("cut-off full text", false));
+                return Ok(vec![full.into()]);
+            }
+            Ok(vec![])
         }
         async fn download_to(
             &self,
@@ -1359,7 +1403,12 @@ mod parity_1029 {
                             meta.media = Some(MediaMetadata {
                                 kind: "photo",
                                 file_id: Some(ph.id),
-                                name: Some(format!("{}_photo.jpg", ph.id)),
+                                name: Some(ta_messages::fallback_media_filename(
+                                    Some(&ph.id.to_string()),
+                                    "photo",
+                                    None,
+                                    None,
+                                )),
                                 size: Some(4),
                                 width: Some(640),
                                 height: Some(480),
@@ -1404,7 +1453,12 @@ mod parity_1029 {
                                 meta.media = Some(MediaMetadata {
                                     kind: "video",
                                     file_id: Some(doc.id),
-                                    name: Some("9004_video.mp4".into()),
+                                    name: Some(ta_messages::fallback_media_filename(
+                                        Some("9004"),
+                                        "video",
+                                        Some("video/mp4"),
+                                        None,
+                                    )),
                                     size: Some(doc.size),
                                     mime: Some(doc.mime_type),
                                     width: Some(320),
@@ -1793,7 +1847,16 @@ mod parity_1029 {
             .unwrap()
             .naive_utc();
 
-        // 1) Normal backup
+        // 1) Normal backup (including map preview download for msg 8 location)
+        let mut config_b = Config::from_map([
+            ("BATCH_SIZE", "50"),
+            ("GAP_THRESHOLD", "1"),
+            ("MAX_MEDIA_SIZE_MB", "1"),
+            ("DOWNLOAD_MEDIA_TYPES", "photo,document"),
+        ])
+        .unwrap();
+        config_b.backup_path = root.join("backup_cfg");
+        config_b.media_path = root.join("media_b");
         seed_existing_user(db_b).await;
         let archive_b = Archive::open(db_b.clone(), root.join("media_b"), OWNER, 1, "b")
             .await
@@ -1803,6 +1866,29 @@ mod parity_1029 {
             .sweep(&mut client, now, std::num::NonZeroUsize::new(50).unwrap())
             .await
             .unwrap();
+        let map_src = GapSource {
+            messages: vec![],
+            names: HashMap::new(),
+            profiles: HashMap::new(),
+            done: Mutex::new(true),
+        };
+        let mut previews_b = Previews::history();
+        for raw in &raw_msgs {
+            if let e::Message::Message(m) = raw
+                && let Some(loc) = Location::from_message(GROUP, m)
+            {
+                previews_b
+                    .capture(
+                        db_b,
+                        1,
+                        &config_b.for_account(1).unwrap(),
+                        Some(&map_src),
+                        loc,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
 
         // 2) Gap-fill with matching config (MAX_MEDIA_SIZE_MB=1, DOWNLOAD_MEDIA_TYPES excludes video)
         let mut config = Config::from_map([
@@ -1813,6 +1899,7 @@ mod parity_1029 {
         ])
         .unwrap();
         config.backup_path = root.join("gap_cfg");
+        config.media_path = root.join("media_g");
         let archive_g = Archive::open(db_g.clone(), root.join("media_g"), OWNER, 1, "g")
             .await
             .unwrap();
@@ -1826,6 +1913,7 @@ mod parity_1029 {
             source: GapSource {
                 messages: raw_msgs.clone(),
                 names: names.clone(),
+                profiles: profiles.clone(),
                 done: Mutex::new(false),
             },
         };
@@ -1897,6 +1985,44 @@ mod parity_1029 {
             "gap-fill side tables diverged from backup ({} diffs):\n{}",
             diffs.len(),
             diffs.join("\n")
+        );
+        // Positive non-vacuous checks: map preview downloaded, skip_reasons recorded,
+        // custom_emoji & min-reactions saved, and existing user profile not clobbered.
+        assert!(
+            snap_g
+                .media
+                .iter()
+                .any(|m| m.message_id == 8 && m.kind == "geo" && m.downloaded == 1),
+            "expected downloaded geo map preview for msg 8"
+        );
+        assert!(
+            snap_g
+                .media
+                .iter()
+                .any(|m| m.message_id == 18 && m.skip_reason.as_deref() == Some("oversize")),
+            "expected oversize skip_reason for msg 18"
+        );
+        assert!(
+            snap_g
+                .media
+                .iter()
+                .any(|m| m.message_id == 19 && m.skip_reason.as_deref() == Some("filtered")),
+            "expected filtered skip_reason for msg 19"
+        );
+        assert!(
+            !snap_g.custom_emoji.is_empty(),
+            "expected custom_emoji rows"
+        );
+        assert!(
+            snap_g.reactions.iter().any(|r| r.0 == 21),
+            "expected min=true reaction row for msg 21"
+        );
+        assert!(
+            snap_g
+                .users
+                .iter()
+                .any(|u| u.id == EXISTING_USER && u.username.as_deref() == Some("keepme")),
+            "expected EXISTING_USER profile preserved without NULL overwrite"
         );
     }
 
@@ -1991,9 +2117,10 @@ mod parity_1029 {
         let source = GapSource {
             messages: vec![older.clone().into()],
             names: names.clone(),
+            profiles: synthetic_profiles(),
             done: Mutex::new(false),
         };
-        let mapped = ta_capture::convert(older.into(), &names, &scoped, OWNER, GROUP)
+        let (mapped, meta) = ta_capture::convert(older.into(), &names, &scoped, OWNER, GROUP)
             .unwrap()
             .unwrap();
         let mut dl = telegram::DownloadOnly {
@@ -2004,6 +2131,7 @@ mod parity_1029 {
             peer: PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref(),
             message: 5,
             file: mapped.file,
+            metadata: Some(meta),
             config: &scoped.base.media,
         };
         let prepared = archive
@@ -2011,10 +2139,9 @@ mod parity_1029 {
             .await
             .unwrap();
         archive
-            .recover_enriched(
+            .recover(
                 GROUP,
                 &[prepared],
-                mapped.extra.as_slice(),
                 chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
                     .unwrap()
                     .naive_utc(),

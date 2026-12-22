@@ -272,16 +272,8 @@ pub fn convert(
     config: &AccountScopedConfig<'_>,
     owner: i64,
     chat: i64,
-) -> Result<Option<Mapped>> {
-    Ok(
-        map_history(raw, names, config, owner, chat)?.map(|(mut mapped, meta)| {
-            // Gap recovery has no partial-reaction guard.
-            if meta.reactions_min {
-                mapped.message.reactions = None;
-            }
-            mapped
-        }),
-    )
+) -> Result<Option<(Mapped, HistoryMetadata)>> {
+    map_history(raw, names, config, owner, chat)
 }
 
 /// Validate the envelope before filtering or attempting fallible payload conversion.

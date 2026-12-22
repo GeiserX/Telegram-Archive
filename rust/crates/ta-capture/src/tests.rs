@@ -1375,9 +1375,10 @@ fn selects_largest_photo_and_respects_chat_and_size_filters() {
     ] {
         let config = Config::from_map([(setting, value)]).unwrap();
         let scoped = config.for_account(1).unwrap();
-        let output = mapping::convert(m.clone().into(), &Default::default(), &scoped, OWNER, CHAT)
-            .unwrap()
-            .unwrap();
+        let (output, _) =
+            mapping::convert(m.clone().into(), &Default::default(), &scoped, OWNER, CHAT)
+                .unwrap()
+                .unwrap();
         assert_eq!(output.file.is_some(), admitted);
         if admitted {
             assert_eq!(output.message.document.unwrap().size, 1_048_577);
@@ -1426,7 +1427,7 @@ fn wrong_peer_is_rejected_and_topic_creation_uses_its_own_id() {
         .unwrap();
     assert_eq!(fields.raw["action_type"], "topic_create");
     assert_eq!(fields.raw["new_title"], "Thread");
-    let output = mapping::convert(m.into(), &Default::default(), &scoped, OWNER, CHAT)
+    let (output, _) = mapping::convert(m.into(), &Default::default(), &scoped, OWNER, CHAT)
         .unwrap()
         .unwrap();
     assert_eq!(output.extra.unwrap().top, Some(9));

@@ -5,12 +5,14 @@ use crate::{
     storage::{rows, with_db},
 };
 use chrono::Utc;
-use std::io::Write;
+use std::{io::Write, time::Duration};
+use ta_assets::map::{Location, Previews};
 use ta_backup::{Archive, Error, Prepared, Result};
 use ta_command::{Context, Failure, HandlerResult};
 use ta_config::{AccountScopedConfig, ChatKind};
 use ta_db::Database;
-use ta_telegram::{Account, PeerRef};
+use ta_telegram::{Account, PeerRef, tl::enums as e};
+use tokio::time::Instant;
 
 mod telegram;
 use telegram::{Entity, Source};
@@ -326,16 +328,37 @@ impl<S: Source> Scan<'_, S> {
         let batch_size =
             usize::try_from(self.config.base.batch_size.max(1)).map_err(|_| Error::Invalid)?;
         let mut batch = Batch::default();
+        let mut rich_paused: Option<Instant> = None;
+        let mut previews = Previews::history();
         while after < before.saturating_sub(1) {
             let page = self.source.page(peer, after, before).await?;
             let mut last = after;
-            for raw in page.messages {
+            for mut raw in page.messages {
                 let id = raw.id();
                 if id <= last || id >= before {
                     return Err(Error::Invalid);
                 }
                 last = id;
-                let mapped =
+                if let e::Message::Message(m) = &mut raw
+                    && m.message.is_empty()
+                    && let Some(e::RichMessage::Message(r)) = &m.rich_message
+                    && r.part
+                    && rich_paused.is_none_or(|until| Instant::now() >= until)
+                {
+                    match self.source.rich(peer, m.id).await {
+                        Ok(rows) => complete_rich(m, rows),
+                        Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                            rich_paused =
+                                Some(Instant::now() + Duration::from_secs(seconds.into()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let location = match &raw {
+                    e::Message::Message(m) => Location::from_message(chat, m),
+                    _ => None,
+                };
+                let (mapped, mut meta) =
                     match ta_capture::convert(raw, &page.names, &self.config, self.owner, chat) {
                         Ok(Some(row)) => row,
                         Ok(None) => continue,
@@ -344,12 +367,15 @@ impl<S: Source> Scan<'_, S> {
                             continue;
                         }
                     };
+                meta.sender = page.profiles.get(&mapped.message.sender.id).cloned();
+                let location = location.filter(|_| meta.media.is_some());
                 let mut download = telegram::DownloadOnly {
                     received: page.received,
                     source: &self.source,
                     peer,
                     message: i64::from(id),
                     file: mapped.file,
+                    metadata: Some(meta),
                     config: &self.config.base.media,
                 };
                 let prepared = self
@@ -357,7 +383,10 @@ impl<S: Source> Scan<'_, S> {
                     .prepare_recovery(chat, mapped.message, &mut download)
                     .await;
                 match prepared {
-                    Ok(row) => batch.rows.push(row),
+                    Ok(row) => {
+                        batch.rows.push(row);
+                        batch.maps.extend(location);
+                    }
                     Err(Error::Unauthorized) => return Err(Error::Unauthorized),
                     // A FloodWait from a media refresh ends the range like a
                     // FloodWait on its history page: the uncommitted batch
@@ -368,9 +397,8 @@ impl<S: Source> Scan<'_, S> {
                         continue;
                     }
                 }
-                batch.extras.extend(mapped.extra);
                 if batch.rows.len() >= batch_size {
-                    recovered += self.commit(chat, &mut batch).await?;
+                    recovered += self.commit(chat, &mut batch, &mut previews).await?;
                 }
             }
             match page.next {
@@ -379,24 +407,57 @@ impl<S: Source> Scan<'_, S> {
                 _ => return Err(Error::Invalid),
             }
         }
-        Ok(recovered + self.commit(chat, &mut batch).await?)
+        Ok(recovered + self.commit(chat, &mut batch, &mut previews).await?)
     }
 
-    async fn commit(&self, chat: i64, batch: &mut Batch) -> Result<usize> {
+    async fn commit(&self, chat: i64, batch: &mut Batch, previews: &mut Previews) -> Result<usize> {
         let count = batch.rows.len();
         if count > 0 {
             self.archive
-                .recover_enriched(chat, &batch.rows, &batch.extras, Utc::now().naive_utc())
+                .recover(chat, &batch.rows, Utc::now().naive_utc())
                 .await?;
             batch.rows.clear();
-            batch.extras.clear();
+            for location in batch.maps.drain(..) {
+                let _ = previews
+                    .capture(
+                        self.db,
+                        self.archive.account_id(),
+                        &self.config,
+                        Some(&self.source),
+                        location,
+                    )
+                    .await;
+            }
         }
         Ok(count)
+    }
+}
+
+fn complete_rich(original: &mut ta_telegram::tl::types::Message, rows: Vec<e::Message>) {
+    let Some(tree) = &original.rich_message else {
+        return;
+    };
+    let prefix = ta_messages::render_rich_message(&ta_capture::rich_message(tree)).0;
+    for row in rows {
+        if let e::Message::Message(m) = row
+            && m.id == original.id
+            && m.peer_id == original.peer_id
+            && m.edit_date == original.edit_date
+            && m.message.is_empty()
+            && let Some(tree @ e::RichMessage::Message(r)) = &m.rich_message
+            && !r.part
+            && ta_messages::render_rich_message(&ta_capture::rich_message(tree))
+                .0
+                .starts_with(&prefix)
+        {
+            original.rich_message = m.rich_message;
+            break;
+        }
     }
 }
 
 #[derive(Default)]
 struct Batch {
     rows: Vec<Prepared>,
-    extras: Vec<ta_capture::Extra>,
+    maps: Vec<Location>,
 }
