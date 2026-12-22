@@ -481,7 +481,10 @@ fn invalid_launch_settings_fail_without_disclosing_values() {
             .output()
             .unwrap();
         assert!(!result.status.success());
-        assert_eq!(String::from_utf8(result.stderr).unwrap().trim(), expected);
+        let err = String::from_utf8(result.stderr).unwrap();
+        let end = format!(" - telegram_archive.web.main - ERROR - {expected}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.trim_end().ends_with(&end), "{err}");
     }
 }
 
