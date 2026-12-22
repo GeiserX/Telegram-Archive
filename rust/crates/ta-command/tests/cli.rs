@@ -1326,20 +1326,15 @@ fn migrate_status_reports_the_stamp_without_migrating() {
 }
 
 
-#[tokio::test]
-async fn direct_run_prints_webhook_and_transcription_warnings_once() {
-    let mut env = Environment::from_map([
+#[test]
+fn direct_run_prints_webhook_and_transcription_warnings_once() {
+    let mut f = Fixture::new(&[
         ("EVENT_WEBHOOK_ENABLED", "true"),
         ("EVENT_WEBHOOK_URL", "notaurl"),
         ("TRANSCRIPTION_ENABLED", "true"),
         ("TRANSCRIPTION_URL", "notaurl"),
     ]);
-    let mut handlers = Stub::default();
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = run("archive-tg", ["stats"], &mut env, &mut handlers, &mut out, &mut err).await;
-    assert_eq!(code, 0);
-    let stderr = String::from_utf8(err).unwrap();
+    let (_, stderr) = f.expect(BIN, &["stats"], 0);
     assert_eq!(
         stderr
             .matches("EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled")
