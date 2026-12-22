@@ -267,6 +267,7 @@ const CLEAN_UP: std::time::Duration = std::time::Duration::from_secs(5);
 /// With `cleans`, in any process, only the second Ctrl+C ends there. The first
 /// one drops the work in `main`, and a thread ends the wait even if `main` is
 /// blocked on a full pipe.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn end_on_interrupt(cleans: bool) {
     #[cfg(unix)]
     if cleans && let Ok((mut signal, sender)) = std::os::unix::net::UnixStream::pair() {
