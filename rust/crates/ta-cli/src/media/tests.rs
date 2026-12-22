@@ -482,6 +482,23 @@ async fn include_skip_deletes(postgres: bool) {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let db = fixture(postgres, "skip_include", root, id).await;
+        // An unrelated chat of the same owner must keep both its row and file.
+        const CONTROL: &str = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+            VALUES(1,-8,'control','group',1);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            VALUES(1,-8,1,CURRENT_TIMESTAMP,0,0);
+            INSERT INTO media(account_id,chat_id,message_id,id,downloaded,file_name,file_path)
+            VALUES(1,-8,1,'keep',1,'keep','-8/keep');";
+        match &db {
+            Database::Sqlite(pool) => {
+                sqlx::raw_sql(CONTROL).execute(pool).await.unwrap();
+            }
+            Database::Postgres(pool) => {
+                sqlx::raw_sql(CONTROL).execute(pool).await.unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("-8")).unwrap();
+        fs::write(root.join("-8/keep"), b"control").unwrap();
         let exact = id.to_string();
         // Account 2 names the real group in the include list but a user in the skip list.
         // Account 1 requests the same group using the bare number and skips it exactly.
@@ -520,14 +537,22 @@ async fn include_skip_deletes(postgres: bool) {
                     2,
                 )
                 .await;
+                let (kept,): (i64,) = rows!(
+                    &db,
+                    fetch_one,
+                    "SELECT count(*) FROM media WHERE account_id=1 AND chat_id=-8 AND id='keep'"
+                )
+                .unwrap();
+                assert_eq!(kept, 1);
+                assert!(root.join("-8/keep").is_file());
             }
         }
     }
 }
 
 async fn exact_skip_deletes(postgres: bool) {
-    include_skip_deletes(postgres).await;
     use delete_fixture::{CHANNEL, check, config, fixture};
+    include_skip_deletes(postgres).await;
     for (id, other) in [(-7, "7"), (CHANNEL, "7"), (7, "-7")] {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();

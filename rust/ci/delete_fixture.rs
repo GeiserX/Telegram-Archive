@@ -78,11 +78,19 @@ pub fn config(root: &Path, key: &str, id: i64, other: &str, extra: (&str, &str))
 }
 
 pub async fn check(db: &Database, root: &Path, id: i64, media: i64, chats: i64) {
-    const COUNTS:&str="SELECT (SELECT count(*) FROM chats),(SELECT count(*) FROM messages),
-        (SELECT count(*) FROM media),(SELECT count(*) FROM media_versions),(SELECT count(*) FROM media_transcripts)";
+    const COUNTS:&str="SELECT (SELECT count(*) FROM chats WHERE id=$1),(SELECT count(*) FROM messages WHERE chat_id=$1),
+        (SELECT count(*) FROM media WHERE chat_id=$1),(SELECT count(*) FROM media_versions),(SELECT count(*) FROM media_transcripts)";
     let rows: (i64, i64, i64, i64, i64) = match db {
-        Database::Sqlite(pool) => sqlx::query_as(COUNTS).fetch_one(pool).await.unwrap(),
-        Database::Postgres(pool) => sqlx::query_as(COUNTS).fetch_one(pool).await.unwrap(),
+        Database::Sqlite(pool) => sqlx::query_as(COUNTS)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        Database::Postgres(pool) => sqlx::query_as(COUNTS)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
     };
     let folder = root.join(id.to_string());
     let files =

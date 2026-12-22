@@ -1418,12 +1418,14 @@ mod tests {
                 "PRIVATE_EXCLUDE_CHAT_IDS",
                 "GROUPS_EXCLUDE_CHAT_IDS",
                 "CHANNELS_EXCLUDE_CHAT_IDS",
+                "GLOBAL_INCLUDE_CHAT_IDS",
+                "GROUPS_INCLUDE_CHAT_IDS",
                 "SKIP_MEDIA_CHAT_IDS",
                 "PRIORITY_CHAT_IDS",
             ] {
                 let store = store().await;
                 let source = Script::default();
-                let excluded = key.contains("EXCLUDE");
+                let excluded = key.contains("EXCLUDE") || key.contains("INCLUDE");
                 let cfg = Config::from_map([("CHAT_IDS", "7"), (key, &id.to_string())]).unwrap();
                 for second in [false, true] {
                     let mut scope = cfg.for_account(1).unwrap();
