@@ -3172,6 +3172,8 @@ async fn a_stored_file_of_a_covered_preview_is_not_downloaded_again() {
     assert_eq!(state().await, before);
     assert_eq!(std::fs::read(&cover).unwrap(), b"ab");
     std::fs::remove_file(&cover).unwrap();
+    // The first run stored the video. An older archive does not have it.
+    std::fs::remove_file(cover.with_file_name("30.mp4")).unwrap();
     assert_eq!(sweep().await, 1);
     let after = state().await;
     assert_eq!(after.len(), 2);
