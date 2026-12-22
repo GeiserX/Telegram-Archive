@@ -677,7 +677,8 @@ async fn a_version_that_fails_costs_only_itself(db: Database) {
         db,
         "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES(4,'stable','private',0);
         INSERT INTO messages(chat_id,id,text,date,is_pinned,is_outgoing) VALUES
-            (4,1,'old','2000-01-01',0,0),(4,2,'old','2000-01-01',0,0),(4,3,'old','2000-01-01',0,0);
+            (4,1,'old','2000-01-01 00:00:00',0,0),(4,2,'old','2000-01-01 00:00:00',0,0),
+            (4,3,'old','2000-01-01 00:00:00',0,0);
         CREATE UNIQUE INDEX one_version ON message_versions(account_id)"
     );
     fs::write(

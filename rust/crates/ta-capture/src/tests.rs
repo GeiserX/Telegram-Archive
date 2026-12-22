@@ -2611,7 +2611,9 @@ async fn a_failed_row_of_a_deleted_account(db: Database, refuse: &'static str) {
     }
     .unwrap();
     let mut dialog = forum_dialog();
-    (dialog.kind, dialog.forum, dialog.deleted) = (ChatKind::default(), false, true);
+    (dialog.forum, dialog.deleted) = (false, true);
+    // Without a kind the chat filter leaves the dialog out of the backup.
+    dialog.kind = ChatKind::archived("private", false);
     dialog.peer.id = PeerId::user(8).unwrap();
     let mut catalog = Catalog::default();
     catalog.insert(8, dialog);
