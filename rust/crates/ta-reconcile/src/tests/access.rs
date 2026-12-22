@@ -341,6 +341,15 @@ fn cases() -> Vec<Case> {
         case.dialogs = dialogs(USER, top, vec![user(|u| u.deleted = true)], vec![]);
         cases.push(case);
     }
+    // The lookup misses message 3, and the chat still returns it as its last.
+    let mut case = channel_case("last message looked up", &joined, None, open, NONE);
+    let last = Some(posted(3, "last").into());
+    case.dialogs = dialogs(CHANNEL, last, vec![], vec![joined.clone()]);
+    cases.push(case);
+    let mut case = user_case("last message looked up", |_| {}, None, NONE);
+    let last = Some(message(3, "last").into());
+    case.dialogs = dialogs(USER, last, vec![user(|_| {})], vec![]);
+    cases.push(case);
     // A last message with a restriction label is still there.
     let mut case = channel_case("labelled last message", &joined, None, open, ALL);
     case.dialogs = dialogs(
@@ -386,6 +395,8 @@ pub(super) async fn every_case(db: &Database) {
                 .await
                 .unwrap();
             });
+            let at = format!("{} {mode:?}", case.name);
+            println!("case: {at}");
             let store = Store::new(db, 1, 10).await.unwrap();
             let s = Synthetic {
                 pages: Some((case.dialogs, case.full)),
@@ -405,7 +416,6 @@ pub(super) async fn every_case(db: &Database) {
             let mut cfg = config();
             cfg.listener.deletion_mode = mode;
             let r = run(&store, &s, &cfg, vec![case.chat], false).await.unwrap();
-            let at = format!("{} {mode:?}", case.name);
             assert_eq!(r.deleted, case.deleted.len(), "{at}");
             assert_eq!(r.unknown, unknown, "{at}");
             assert!(s.lookups.borrow().is_empty(), "{at}");
