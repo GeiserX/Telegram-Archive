@@ -25,16 +25,19 @@ sys.path.insert(0, str(ROOT))
 V10_COLUMNS = (("chat_folders", "ref"),)
 
 
-def without_v10_columns(diff, rust_side, where):
+def without_v10_additions(diff, rust_side, where):
     """A schema diff between a Python and a Rust archive, after it showed
     every v10 column on the Rust side ("orm" left, "alembic" right)."""
     for table, column in V10_COLUMNS:
         assert diff.pop(f"column-only-in-{rust_side}:{table}.{column}", None), (where, f"no v10 {table}.{column}")
+    if where.startswith("postgresql"):
+        key = f"index-only-in-{rust_side}:media_transcripts.ix_media_transcripts_event_at"
+        assert diff.pop(key, None), (where, "no PostgreSQL transcript event index")
     return diff
 
 
 NAMES = ("orm", "alembic", "fresh", "early", "avatar", "partial", "reference")
-# The only indexes v10 may add to a 9.x archive: SQLite expression indexes for
+# The SQLite indexes v10 may add to a 9.x archive: expression indexes for
 # the change feed. Reflection skips expression indexes, so they are listed by
 # name from sqlite_schema.
 V10_INDEXES = {
@@ -215,7 +218,7 @@ def exercise(directory, sqlite_only):
             url = urls[name]
             reference = urls["replay" if name == "unstamped021" else f"oracle{rev:03}"]
             diff = parity["_diff"](parity["_snapshot"](reference), parity["_snapshot"](url))
-            without_v10_columns(diff, "alembic", url)
+            without_v10_additions(diff, "alembic", url)
             assert not diff, (name, diff)
             assert rows(url) == rows(reference), name
             carried = violations(reference)
@@ -230,7 +233,7 @@ def exercise(directory, sqlite_only):
             url = urls[name]
             diff = parity["_diff"](expected, parity["_snapshot"](url))
             if name == "reference":
-                without_v10_columns(diff, "orm", url)
+                without_v10_additions(diff, "orm", url)
             assert not diff, (name, diff)
             if name == "orm":
                 engine = sa.create_engine(url)
