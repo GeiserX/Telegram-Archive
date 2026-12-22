@@ -1,4 +1,6 @@
-"""Sign every viewer out before a rollback from v10 to 9.14.2.
+"""Sign every viewer out before a rollback from v10 to the 9.x release you ran before.
+
+That is 9.14.2 or later; 9.15.1 is the latest 9.x release.
 
 v10 stores SHA-256 of each viewer cookie in ``viewer_sessions``. A 9.x viewer
 compares the cookie with that column as is, so after a rollback a stored digest
@@ -8,7 +10,7 @@ nothing else. Share links (``viewer_tokens``) and the archive stay as they
 are. Users sign in again after the rollback. A later return to v10 clears the
 stored push subscriptions at its first start.
 
-Run it once, with both containers stopped, in the restored 9.14.2 viewer
+Run it once, with both containers stopped, in the restored 9.x viewer
 service, so it reads that service's database settings::
 
     docker compose run --no-deps --rm -T --entrypoint python telegram-viewer \\
@@ -57,7 +59,7 @@ class RollbackCheckFailed(Exception):
 
 
 def resolve_database_url(environ: Mapping[str, str]) -> str:
-    """Return the URL the 9.14.2 viewer would open, without touching the disk.
+    """Return the URL the restored 9.x viewer would open, without touching the disk.
 
     Mirrors ``DatabaseManager._build_database_url`` in
     ``telegram_archive/db/base.py`` (unchanged since 9.14.2), minus its
