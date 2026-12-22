@@ -176,9 +176,9 @@ impl ChatScope {
                          FROM owners WHERE owner IS NOT NULL
                      )
                      SELECT CAST(1 AS BIGINT) AS found WHERE EXISTS (
-                         SELECT 1 FROM owners WHERE EXISTS (
+                         SELECT 1 FROM owners WHERE (
                              SELECT 1 FROM chats WHERE account_id=owner AND id=$1
-                         )
+                         ) IS NOT NULL
                      )",
                     $extra
                 )
