@@ -5,7 +5,6 @@ use super::super::{
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ta_telegram::tl::{Deserializable, Serializable};
 
 fn config(dir: &tempfile::TempDir) -> Config {
     Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap()
