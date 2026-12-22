@@ -1327,7 +1327,12 @@ impl Archive {
         let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root))
             .await
             .map_err(|_| Error::Storage)?;
-        let mut t = Self::lock(db, account).await?;
+        // The count of a large archive takes long. Read without the write
+        // lock, so that the other writers do not wait for it.
+        let mut t = match db {
+            Database::Sqlite(p) => Tx::Lite(p.begin().await?),
+            Database::Postgres(p) => Tx::Pg(p.begin().await?),
+        };
         let (chats,): (i64,) = rows!(&mut t, fetch_one, "SELECT COUNT(*) FROM chats");
         let messages: Vec<(i32, i64, i64)> = rows!(
             &mut t,
@@ -1337,6 +1342,8 @@ impl Archive {
         let media:Vec<(i32,Option<i64>,i64,i64)>=rows!(&mut t,fetch_all,
             "SELECT account_id,chat_id,COUNT(*),CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM media WHERE downloaded=1
             GROUP BY account_id,chat_id ORDER BY account_id,chat_id");
+        t.commit().await?;
+        let counted = iso(clock());
         let total: i64 = messages.iter().map(|r| r.2).sum();
         let files: i64 = media.iter().map(|r| r.2).sum();
         let size = if bytes == 0 {
@@ -1365,8 +1372,9 @@ impl Archive {
             grouped(false),
             grouped(true)
         );
+        let mut t = Self::lock(db, account).await?;
         t.meta("cached_stats", &stats).await?;
-        t.meta("stats_calculated_at", &iso(clock())).await?;
+        t.meta("stats_calculated_at", &counted).await?;
         t.commit().await
     }
 }

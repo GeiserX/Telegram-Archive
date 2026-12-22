@@ -7,3 +7,4 @@
 - An import skips a chat entry that has no id, with one warning, and imports the other chats, as in 9.x. An export of one chat without an id still asks for `--chat-id`.
 - The check for deleted and edited messages leaves out a message whose stored data is damaged and names it in the log. Before, that one message undid the changes of the 100 messages around it on every run.
 - A user row that cannot record a deleted account no longer stops the backup of that chat. As in 9.x, the log has one warning, and the messages are saved.
+- The count of the archive at the end of a backup no longer holds up the other writers. Before, the listener and the viewer waited until the whole archive was counted.
