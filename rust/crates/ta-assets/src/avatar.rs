@@ -78,7 +78,7 @@ impl Avatar {
         save: impl Fn(Download, PathBuf) -> F,
     ) {
         if let Err(e) = self.download(root, chat, save).await {
-            eprintln!("Could not download an avatar: {e}");
+            ta_say::say!(Warn, "telegram_backup", "Could not download an avatar: {e}");
         }
     }
 

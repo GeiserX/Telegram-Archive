@@ -227,14 +227,15 @@ async fn unconfigured_viewer_logs_missing_authentication_before_listening() {
     );
     // The form of 9.x, with milliseconds.
     let name = " - telegram_archive.web.main - ERROR - Viewer authentication is not configured";
-    let time = output
-        .lines()
-        .find_map(|line| Some(line.split_once(name)?.0));
-    assert_eq!(
-        time.map(str::len),
-        Some("2026-01-01 00:00:00,000".len()),
-        "{output}"
-    );
+    assert_eq!(output.matches(name).count(), 1, "{output}");
+    for line in output.lines() {
+        let time = line.split_once(" - telegram_archive.web.main - ");
+        assert_eq!(
+            time.map(|(time, _)| time.len()),
+            Some("2026-01-01 00:00:00,000".len()),
+            "{output}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -338,7 +339,7 @@ async fn first_heartbeat_is_progress_before_the_busy_timeout() {
     tx.rollback().await.unwrap();
     viewer.ready().await;
     assert!(
-        line.starts_with("Viewer startup pending")
+        line.contains(" - telegram_archive.web.main - INFO - Viewer startup pending")
             && line.ends_with("s elapsed, database operation in progress)"),
         "{line}"
     );

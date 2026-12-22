@@ -96,7 +96,11 @@ pub async fn rewrite<Z: TimeZone>(
         return response;
     }
     let Some(size) = response.body().size_hint().exact() else {
-        eprintln!("v10 shape: a listed route answered with a stream; sent unchanged");
+        ta_say::say!(
+            Warn,
+            "web.main",
+            "v10 shape: a listed route answered with a stream; sent unchanged"
+        );
         return response;
     };
     // A listed handler already built the entire JSON page. Bound collection
@@ -105,7 +109,11 @@ pub async fn rewrite<Z: TimeZone>(
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body, limit).await else {
         // The body was already consumed, so the original cannot be sent any more.
-        eprintln!("v10 shape: a listed response body could not be read");
+        ta_say::say!(
+            Error,
+            "web.main",
+            "v10 shape: a listed response body could not be read"
+        );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({"detail": "Internal server error"})),

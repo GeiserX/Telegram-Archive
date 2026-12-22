@@ -76,7 +76,11 @@ impl Retry {
                 Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
                     Ok(parsed) => parsed,
                     Err(_) => {
-                        ta_say::err!("warning: Invalid {key}, using default={fallback}");
+                        ta_say::say!(
+                            Warn,
+                            "connection",
+                            "warning: Invalid {key}, using default={fallback}"
+                        );
                         fallback
                     }
                 },
@@ -88,7 +92,9 @@ impl Retry {
             Some(raw) if !raw.trim().is_empty() => match ta_config::parse_backoff_seconds(&raw) {
                 Some(parsed) => parsed,
                 None => {
-                    ta_say::err!(
+                    ta_say::say!(
+                        Warn,
+                        "connection",
                         "warning: Invalid {key}, using default={:.1}",
                         fallback.as_secs_f64()
                     );

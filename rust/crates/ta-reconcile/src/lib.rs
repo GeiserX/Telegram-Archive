@@ -51,7 +51,9 @@ pub async fn sweep(
     let skipped = report.dialogs.saturating_sub(eligible.len());
     let mut changes = run(&store, &source, cfg, eligible, false).await?;
     changes.skipped_chats += skipped;
-    eprintln!(
+    ta_say::say!(
+        Info,
+        "telegram_backup",
         "Message reconciliation checked {}, edited {}, deleted {}, unknown {}, skipped chats {}, failed batches {}, deferred {}, rotation flood {}.",
         changes.checked,
         changes.edited,

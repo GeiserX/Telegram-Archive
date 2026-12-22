@@ -59,23 +59,38 @@ impl Summary {
 
     fn print(&self, out: &mut dyn Write, err: &mut dyn Write) -> HandlerResult {
         if self.errors > 0 {
-            writeln!(err, "Gap-fill complete with {} error(s).", self.errors)?;
+            ta_say::say_to!(
+                err,
+                Info,
+                "telegram_backup",
+                "Gap-fill complete with {} error(s).",
+                self.errors
+            )?;
         }
         if self.skipped_messages > 0 {
-            writeln!(
+            ta_say::say_to!(
                 err,
+                Warn,
+                "telegram_backup",
                 "Gap-fill skipped {} unprocessable message(s).",
                 self.skipped_messages
             )?;
         }
         if self.map_preview_failed {
-            writeln!(
+            ta_say::say_to!(
                 err,
+                Warn,
+                "telegram_backup",
                 "Could not store one or more map previews during gap-fill; run backfill-details --apply to retry."
             )?;
         }
         if self.stats_failed {
-            writeln!(err, "Could not refresh cached statistics after gap-fill.")?;
+            ta_say::say_to!(
+                err,
+                Warn,
+                "telegram_backup",
+                "Could not refresh cached statistics after gap-fill."
+            )?;
         }
         writeln!(out, "\nGap-fill complete:")?;
         writeln!(out, "  Chats scanned: {}", self.chats_scanned)?;
@@ -131,10 +146,21 @@ pub(super) async fn run(ctx: Context<'_>, chat_id: Option<i64>) -> HandlerResult
                 Ok(summary) => total.add_account(summary),
                 Err(e) => {
                     if matches!(e, Error::Unauthorized) {
-                        writeln!(ctx.err, "{}", runtime::signed_out(i))?;
+                        ta_say::say_to!(
+                            ctx.err,
+                            Error,
+                            "connection",
+                            "{}",
+                            runtime::signed_out(i)
+                        )?;
                     }
                     failed += 1;
-                    writeln!(ctx.err, "Account {i}: gap-fill failed.")?;
+                    ta_say::say_to!(
+                        ctx.err,
+                        Error,
+                        "telegram_backup",
+                        "Account {i}: gap-fill failed."
+                    )?;
                 }
             }
         }
@@ -219,7 +245,9 @@ impl<S: Source> Scan<'_, S> {
                 && filters.capture_decision(id, ChatKind::archived(kind, *bot != 0))
                     == CaptureDecision::Excluded
             {
-                ta_say::err!(
+                ta_say::say!(
+                    Info,
+                    "telegram_backup",
                     "The requested chat is in an exclude list. Filling gaps because you named it explicitly."
                 );
             }
@@ -238,7 +266,11 @@ impl<S: Source> Scan<'_, S> {
             }
         }
         if excluded > 0 {
-            ta_say::err!("Gap-fill skipped {excluded} stored chat(s) in exclude lists.");
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "Gap-fill skipped {excluded} stored chat(s) in exclude lists."
+            );
         }
         Ok(selected)
     }

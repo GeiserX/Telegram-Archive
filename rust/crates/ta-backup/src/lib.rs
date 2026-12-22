@@ -490,7 +490,11 @@ impl Archive {
             // 9.x makes the avatar folder for every chat. A folder that
             // cannot be made costs only the avatars, never the history.
             if let Err(e) = tokio::fs::create_dir_all(self.media.join(avatars)).await {
-                eprintln!("Could not create the avatar folder: {e}");
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Could not create the avatar folder: {e}"
+                );
             }
             if forum {
                 self.refresh_topics(client, chat, now).await?;
@@ -557,7 +561,11 @@ impl Archive {
             match client.pinned(chat, 100).await {
                 Ok(pins) => self.pins(chat, &pins).await?,
                 Err(Error::Client) => {
-                    eprintln!("Could not refresh pinned messages. Keeping the previous list.")
+                    ta_say::say!(
+                        Debug,
+                        "telegram_backup",
+                        "Could not refresh pinned messages. Keeping the previous list."
+                    )
                 }
                 Err(err) => return Err(err),
             }
@@ -568,7 +576,11 @@ impl Archive {
         match client.folders().await {
             Ok(folders) => self.folders(&folders, now).await?,
             Err(Error::Client) => {
-                eprintln!("Could not refresh chat folders. Keeping the previous list.")
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Could not refresh chat folders. Keeping the previous list."
+                )
             }
             Err(error) => return Err(error),
         }
@@ -584,7 +596,11 @@ impl Archive {
         let topics = match client.topics(chat).await {
             Ok(topics) => topics,
             Err(Error::Client) => {
-                eprintln!("Could not refresh forum topics. Continuing history capture.");
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Could not refresh forum topics. Continuing history capture."
+                );
                 return Ok(());
             }
             Err(err) => return Err(err),

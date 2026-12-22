@@ -9,7 +9,8 @@
 #![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod lines;
-pub use lines::{log_archive, log_viewer};
+pub use lines::{log_archive, log_line, log_line_to, log_viewer};
+pub use log::Level;
 
 use std::{
     fmt,
@@ -53,7 +54,35 @@ pub fn status(written: io::Result<()>) -> u8 {
     }
 }
 
-/// `err!("...", args)`: one best-effort line to stderr. See [`err_line`].
+/// `say!(Warn, "telegram_backup", "...", args)`: one log line of the running
+/// program, under the name its logger has in 9.x. See [`log_line`].
+#[macro_export]
+macro_rules! say {
+    ($level:ident, $name:literal, $($arg:tt)*) => {
+        $crate::log_line(
+            $crate::Level::$level,
+            ::std::concat!("telegram_archive.", $name),
+            ::std::format_args!($($arg)*),
+        )
+    };
+}
+
+/// `say_to!(err, Warn, "telegram_backup", "...", args)`: [`say!`] for code
+/// that reports to a given writer. See [`log_line_to`].
+#[macro_export]
+macro_rules! say_to {
+    ($out:expr, $level:ident, $name:literal, $($arg:tt)*) => {
+        $crate::log_line_to(
+            &mut *$out,
+            $crate::Level::$level,
+            ::std::concat!("telegram_archive.", $name),
+            ::std::format_args!($($arg)*),
+        )
+    };
+}
+
+/// `err!("...", args)`: one best-effort line to stderr, without time, name and
+/// level. Only for command output and usage errors. See [`err_line`].
 #[macro_export]
 macro_rules! err {
     ($($arg:tt)*) => {

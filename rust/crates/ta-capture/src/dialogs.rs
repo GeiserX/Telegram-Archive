@@ -478,7 +478,9 @@ impl Catalog {
             }
         }
         if corrected > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "Whitelist: auto-corrected {corrected} configured ID(s) during dialog discovery."
             );
         }
@@ -495,7 +497,9 @@ impl Catalog {
             } else {
                 "configured chats were not found, but each shares a number with another configured chat"
             };
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "Whitelist: WARNING: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS{advice}. Missing chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
@@ -511,13 +515,17 @@ impl Catalog {
             })
             .count();
         if excluded > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "Whitelist: WARNING: {excluded} configured chat(s) are not backed up. The matching alternate ID is in an exclude list. To back up that chat, write its full ID in CHAT_IDS (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         let unresolved = remaining.count() - excluded;
         if unresolved > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "Whitelist: WARNING: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}. These chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
@@ -622,7 +630,11 @@ impl Catalog {
         if needs_followed || !missing.is_subset(&proof.ids) {
             completed = self.bounded_scan(source, wanted, additions, limit).await;
             if completed.is_none() {
-                eprintln!("Whitelist dialog scan interrupted. Keeping partial results.");
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Whitelist dialog scan interrupted. Keeping partial results."
+                );
             }
         }
 
@@ -1008,7 +1020,9 @@ async fn admit_includes(
             .filter(|id| !folders.global_ids.contains(id))
             .count();
         if inactive > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "WARNING: {inactive} per-type include ID(s) ignored because a global include list is set. Add these chats to the global list to back them up."
             );
         }
@@ -1024,7 +1038,9 @@ async fn admit_includes(
     if catalog.unresolved > 0 {
         let count = catalog.unresolved;
         let noun = if count == 1 { "entry" } else { "entries" };
-        eprintln!(
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
             "WARNING: {count} unmatched {noun} in the include lists. These chats are not backed up. Write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
         );
     }

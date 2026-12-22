@@ -79,7 +79,11 @@ impl Drain {
         let runner = match notifier(db, cfg, env) {
             Ok(sender) => runner.with_notifier(Arc::new(sender)),
             Err(_) => {
-                ta_say::err!("Transcript notifications unavailable. Check viewer push settings.");
+                ta_say::say!(
+                    Warn,
+                    "realtime",
+                    "Transcript notifications unavailable. Check viewer push settings."
+                );
                 runner
             }
         };

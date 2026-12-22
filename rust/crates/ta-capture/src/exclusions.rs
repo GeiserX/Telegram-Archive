@@ -34,7 +34,9 @@ impl Catalog {
             return;
         }
         if !config.base.exclude_delete_existing {
-            eprintln!(
+            ta_say::say!(
+                Info,
+                "telegram_backup",
                 "Keeping archived data for {} explicitly excluded chat(s).",
                 self.excluded.len()
             );
@@ -42,14 +44,18 @@ impl Catalog {
         }
         let kept = self.excluded.len() - self.exact_exclusions.len();
         if kept > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "WARNING: EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         if self.exact_exclusions.is_empty() {
             return;
         }
-        eprintln!(
+        ta_say::say!(
+            Info,
+            "telegram_backup",
             "Removing archived data for {} explicitly excluded chat(s).",
             self.exact_exclusions.len()
         );
@@ -61,11 +67,19 @@ impl Catalog {
                         .await
                         .is_err()
                     {
-                        eprintln!("Could not finish excluded chat file cleanup.");
+                        ta_say::say!(
+                            Error,
+                            "telegram_backup",
+                            "Could not finish excluded chat file cleanup."
+                        );
                     }
                 }
                 Ok(None) => (),
-                Err(_) => eprintln!("Could not delete an excluded chat."),
+                Err(_) => ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Could not delete an excluded chat."
+                ),
             }
         }
     }

@@ -1,0 +1,1 @@
+- Every log line of the backup, the listener, the scheduler and the viewer again has the time, the logger name and the level it had in 9.x, and `LOG_LEVEL` applies to it. In the 10.0 previews most of these lines were bare text that `LOG_LEVEL` could not hide. Command output, usage errors, migration progress and the messages of the settings check stay plain text.

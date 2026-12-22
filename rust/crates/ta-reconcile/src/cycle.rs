@@ -168,7 +168,11 @@ impl<'a> Cycle<'a> {
                    "done":self.progress.done,"partial":self.progress.partial})
         };
         if store.save_meta(&self.key, data.to_string()).await.is_err() {
-            eprintln!("Could not save reaction refresh progress.");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not save reaction refresh progress."
+            );
         }
     }
 }

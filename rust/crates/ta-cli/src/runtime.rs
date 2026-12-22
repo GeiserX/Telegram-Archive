@@ -17,7 +17,7 @@ use ta_schedule::{
     cron::{Cron, capture_mode_lines},
     runtime::{
         self, Account, BackupJobs, Connection, DrainStats, Event, JobError, JobResult, Listener,
-        Settings,
+        Settings, Tick,
     },
 };
 use ta_telegram::{Account as Client, Options};
@@ -133,7 +133,7 @@ async fn try_resume(
         // other accounts' clients.
         match e {
             ta_telegram::Error::StoreHeld(_) => {
-                ta_say::err!("Account {index}: {STORE_HELD}");
+                ta_say::say!(Error, "session_lock", "Account {index}: {STORE_HELD}");
                 Unresumed::Held
             }
             // As 9.14.2's connect() says before it gives up on the account.
@@ -143,21 +143,23 @@ async fn try_resume(
                 } else {
                     ""
                 };
-                ta_say::err!(
+                ta_say::say!(
+                    Error,
+                    "connection",
                     "Account {index}: {}{account_only} {AUTH_COMMAND}",
                     ta_backup::SIGN_IN
                 );
                 Unresumed::Failed
             }
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
-                ta_say::err!("{}", signed_out(index));
+                ta_say::say!(Error, "connection", "{}", signed_out(index));
                 Unresumed::Failed
             }
             e => {
                 let store = ta_telegram::telethon::store_dir(&account.session_path);
                 let sources = ta_telegram::telethon::telethon_files(&account.session_path);
                 let reason = session_failure(&e, &sources[0], &store);
-                ta_say::err!("Account {index}: {reason}");
+                ta_say::say!(Error, "connection", "Account {index}: {reason}");
                 Unresumed::Failed
             }
         }
@@ -205,7 +207,7 @@ pub async fn backup_account(
     .await
     .is_err()
     {
-        ta_say::err!("Transcription drain failed.");
+        ta_say::say!(Warn, "telegram_backup", "Transcription drain failed.");
     }
     Ok(())
 }
@@ -235,8 +237,10 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
                 .await
                 .is_err()
         {
-            writeln!(
+            ta_say::say_to!(
                 ctx.err,
+                Warn,
+                "telegram_backup",
                 "warning: Cannot record the backup database identity for the viewer."
             )?;
         }
@@ -347,16 +351,20 @@ async fn sweep_held<S: Sweeps>(
                     // Shut the held clients down before reporting.
                     shutdown_all(sweeps, held).await;
                     // Best effort: a closed stderr must not change the outcome.
-                    let _ = writeln!(
+                    let _ = ta_say::say_to!(
                         err,
+                        Error,
+                        "telegram_backup",
                         "Account {i}: could not resume an authorized Telegram account."
                     );
                     return Err(Failure::Reported);
                 }
                 // As 9.14.2's run_backup: this account fails, the others run.
                 Err(Unresumed::Failed) => {
-                    let _ = writeln!(
+                    let _ = ta_say::say_to!(
                         err,
+                        Error,
+                        "telegram_backup",
                         "Account {i}: could not resume an authorized Telegram account."
                     );
                     unresumed[n] = true;
@@ -390,8 +398,10 @@ async fn sweep_held<S: Sweeps>(
                 Ok(client) => client,
                 Err(_) => {
                     // Best effort: a closed stderr must not change the outcome.
-                    let _ = writeln!(
+                    let _ = ta_say::say_to!(
                         err,
+                        Error,
+                        "telegram_backup",
                         "Account {i}: could not resume an authorized Telegram account."
                     );
                     failed += 1;
@@ -402,13 +412,23 @@ async fn sweep_held<S: Sweeps>(
         let result = sweeps.sweep(&client, i).await;
         let mut account_failed = false;
         if sweeps.shutdown(client).await.is_err() {
-            let _ = writeln!(err, "Account {i}: shutdown failed.");
+            let _ = ta_say::say_to!(
+                err,
+                Warn,
+                "telegram_backup",
+                "Account {i}: shutdown failed."
+            );
             account_failed = true;
         }
         match result {
             Ok(r) => {
                 if sweeps.after_backup(i64::from(r.account_id)).await.is_err() {
-                    let _ = writeln!(err, "Account {i}: transcription drain failed.");
+                    let _ = ta_say::say_to!(
+                        err,
+                        Warn,
+                        "telegram_backup",
+                        "Account {i}: transcription drain failed."
+                    );
                 }
                 writeln!(
                     out,
@@ -423,11 +443,16 @@ async fn sweep_held<S: Sweeps>(
                 )?;
             }
             Err(ta_capture::CaptureError::Unauthorized) => {
-                let _ = writeln!(err, "{}", signed_out(i));
+                let _ = ta_say::say_to!(err, Error, "connection", "{}", signed_out(i));
                 account_failed = true;
             }
             Err(e) => {
-                let _ = writeln!(err, "Account {i}: backup failed: {e}.");
+                let _ = ta_say::say_to!(
+                    err,
+                    Error,
+                    "telegram_backup",
+                    "Account {i}: backup failed: {e}."
+                );
                 account_failed = true;
             }
         }
@@ -481,8 +506,10 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
             .await
             .is_err()
         {
-            writeln!(
+            ta_say::say_to!(
                 ctx.err,
+                Warn,
+                "scheduler",
                 "warning: Cannot record the backup database identity for the viewer."
             )?;
         }
@@ -492,7 +519,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
             Utc::now(),
             zone,
         ) {
-            writeln!(ctx.err, "{line}")?;
+            ta_say::say_to!(ctx.err, Info, "scheduler", "{line}")?;
         }
         let jobs = Jobs {
             db,
@@ -651,7 +678,7 @@ impl BackupJobs for Jobs<'_> {
                     return Err(JobError);
                 }
                 Err(ta_capture::CaptureError::Unauthorized) => {
-                    ta_say::err!("{}", signed_out(i));
+                    ta_say::say!(Error, "connection", "{}", signed_out(i));
                     return Err(JobError);
                 }
                 // Retry once, on a fresh client, only when the sender pool
@@ -767,7 +794,7 @@ impl BackupJobs for Jobs<'_> {
                 .await
                 .map_err(|e| {
                     if matches!(e, ta_backup::Error::Unauthorized) {
-                        ta_say::err!("{}", signed_out(account.index));
+                        ta_say::say!(Error, "connection", "{}", signed_out(account.index));
                     }
                     JobError
                 })?;
@@ -800,8 +827,18 @@ impl BackupJobs for Jobs<'_> {
 /// teardown too, and a closed stderr must not skip the shutdowns after it.
 fn report(event: &Event) {
     match event {
-        Event::ConnectFailed(index) => ta_say::err!("Scheduler could not connect account {index}."),
-        _ => ta_say::err!("Scheduler: {event:?}"),
+        Event::ConnectFailed(index) => {
+            ta_say::say!(
+                Error,
+                "scheduler",
+                "Scheduler could not connect account {index}."
+            )
+        }
+        Event::Tick(Tick::Run(_)) => ta_say::say!(Info, "scheduler", "Scheduler: {event:?}"),
+        Event::SweepFailed(_) | Event::ListenerFailed(_) => {
+            ta_say::say!(Error, "scheduler", "Scheduler: {event:?}")
+        }
+        _ => ta_say::say!(Warn, "scheduler", "Scheduler: {event:?}"),
     }
 }
 
@@ -958,8 +995,10 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
 
 /// Run one listener per configured account, without scheduling a history sweep.
 pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
-    writeln!(
+    ta_say::say_to!(
         ctx.err,
+        Info,
+        "listener",
         "The listener holds the account sessions, so no other process can use them while it runs. For backups and live updates together, run the schedule command instead."
     )?;
     #[cfg(unix)]
@@ -977,8 +1016,10 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
             .await
             .is_err()
         {
-            writeln!(
+            ta_say::say_to!(
                 ctx.err,
+                Warn,
+                "listener",
                 "warning: Cannot record the backup database identity for the viewer."
             )?;
         }
@@ -1094,10 +1135,10 @@ async fn shut<J: BackupJobs>(
 ) -> bool {
     let clean = teardown(jobs, index).await;
     if let Some(why) = why {
-        let _ = writeln!(err, "Account {index}: {why}.");
+        let _ = ta_say::say_to!(err, Error, "listener", "Account {index}: {why}.");
     }
     if !clean {
-        let _ = writeln!(err, "Account {index}: shutdown failed.");
+        let _ = ta_say::say_to!(err, Warn, "listener", "Account {index}: shutdown failed.");
     }
     clean
 }

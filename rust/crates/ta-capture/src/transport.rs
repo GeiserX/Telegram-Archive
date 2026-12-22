@@ -3,13 +3,7 @@ use crate::{
     dialogs::Dialog,
     mapping::{self, Attachment, Names},
 };
-use std::{
-    collections::HashMap,
-    io::{self, Write},
-    path::Path,
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::HashMap, path::Path, sync::OnceLock, time::Duration};
 use ta_config::{AccountScopedConfig, MediaConfig};
 use ta_telegram::{
     Backup, Download, Error, FileOutcome, Observation, Page, PeerId, PeerRef, Result, TopicCursor,
@@ -91,9 +85,12 @@ impl RefreshPolicy {
             match raw.trim().parse::<i64>() {
                 Ok(value) => value.max(0) as u64,
                 Err(_) => {
-                    // Never print the raw value. A closed or full stderr
-                    // must not panic the run, as eprintln! would.
-                    let _ = writeln!(io::stderr(), "Invalid {key}, using default={default}");
+                    // Never print the raw value.
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Invalid {key}, using default={default}"
+                    );
                     default
                 }
             }
@@ -107,7 +104,11 @@ impl RefreshPolicy {
             match raw.trim().parse::<f64>() {
                 Ok(value) if !value.is_nan() => value,
                 _ => {
-                    let _ = writeln!(io::stderr(), "Invalid {key}, using default={default:.1}");
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Invalid {key}, using default={default:.1}"
+                    );
                     default
                 }
             }

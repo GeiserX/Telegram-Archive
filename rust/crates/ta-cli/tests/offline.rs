@@ -1227,7 +1227,15 @@ fn a_legacy_listener_entry_point_ignores_help() {
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
+            // Two runs differ in the time of their log lines.
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .map(|line| {
+                    line.find(" - telegram_archive.")
+                        .map_or(line, |at| &line[at..])
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
         )
     };
     let plain = run(&[]);
@@ -1725,7 +1733,10 @@ async fn native_stats_logs_database_location_unless_log_level_error() {
     let err = String::from_utf8_lossy(&output.stderr);
     let expected = Path::new("backups").join("telegram_backup.db");
     assert!(
-        err.contains("Database:") && err.contains(&expected.display().to_string()),
+        err.matches(" - telegram_archive.db.base - INFO - Database: ")
+            .count()
+            == 1
+            && err.contains(&expected.display().to_string()),
         "native stats did not log database location {}: {err}",
         expected.display()
     );
@@ -1739,6 +1750,38 @@ async fn native_stats_logs_database_location_unless_log_level_error() {
         !quiet_err.contains("Database:"),
         "LOG_LEVEL=ERROR should suppress Database location line: {quiet_err}"
     );
+}
+
+/// As in 9.16.0, each start line has its own level.
+#[test]
+fn log_level_selects_the_start_lines_and_each_comes_once() {
+    let f = Fixture::new();
+    f.migrate();
+    let shown = |level: &str| {
+        let (_, err) = invoke(
+            session_command(&f, "schedule")
+                .env("LOG_LEVEL", level)
+                .env("EXCLUDE_DELETE_EXISTING", "true"),
+            1,
+        );
+        let lines: Vec<_> = err
+            .lines()
+            .filter_map(|line| line.split_once(" - telegram_archive."))
+            .map(|(time, line)| {
+                assert_eq!(time.len(), "2026-01-01 00:00:00".len(), "{err}");
+                line.to_owned()
+            })
+            .collect();
+        let count = |text| lines.iter().filter(|line| line.starts_with(text)).count();
+        [
+            count("config - INFO - Configuration loaded successfully"),
+            count("scheduler - INFO - Capture mode: "),
+            count("config - WARNING - EXCLUDE_DELETE_EXISTING deletes"),
+        ]
+    };
+    assert_eq!(shown("INFO"), [1, 1, 1]);
+    assert_eq!(shown("WARNING"), [0, 0, 1]);
+    assert_eq!(shown("ERROR"), [0, 0, 0]);
 }
 
 /// F6 (#960): when PYTHON_DOTENV_DISABLED is truthy (9.x parity), the venv

@@ -115,7 +115,11 @@ pub async fn sweep(
         .followed(config.base.follow_chat_migrations)
         .await
         .unwrap_or_else(|_| {
-            eprintln!("Could not load followed migrations.");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not load followed migrations."
+            );
             Default::default()
         });
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
@@ -141,27 +145,41 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String
         .conflicting_entries(&archived, &excluded);
     if skips > 0 && config.base.media.download_media {
         let noun = if skips == 1 { "entry" } else { "entries" };
-        eprintln!(
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
             "WARNING: {skips} {noun} in SKIP_MEDIA_CHAT_IDS could not be corrected because another entry uses the same number. Media for the matching archived chat may still be downloaded. To skip it, write its full ID as shown in the archive."
         );
     }
     if excludes > 0 && !config.whitelist_mode() {
         let noun = if excludes == 1 { "entry" } else { "entries" };
-        eprintln!(
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
             "WARNING: {excludes} {noun} in the exclude lists could not be corrected because another entry uses the same number. The matching archived chat may still be eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
         );
     }
     if priorities > 0 {
         let noun = if priorities == 1 { "entry" } else { "entries" };
-        eprintln!(
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
             "WARNING: {priorities} {noun} in PRIORITY_CHAT_IDS could not be corrected because another entry uses the same number. To give the matching archived chat priority, write its full ID as shown in the archive."
         );
     }
     if corrected > 0 {
-        eprintln!("Capture filters: auto-corrected {corrected} configured ID(s).");
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Capture filters: auto-corrected {corrected} configured ID(s)."
+        );
     }
     if unresolved > 0 {
-        eprintln!("Capture filters: {unresolved} configured ID(s) not in the archive yet.");
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Capture filters: {unresolved} configured ID(s) not in the archive yet."
+        );
     }
 }
 
@@ -318,7 +336,9 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             self.capture(archive).await?;
         }
         if adopted > 0 {
-            eprintln!(
+            ta_say::say!(
+                Info,
+                "telegram_backup",
                 "FOLLOW_CHAT_MIGRATIONS adopted {adopted} supergroup(s), captured {} this run.",
                 self.report.completed.len() - before
             );

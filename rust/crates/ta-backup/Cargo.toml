@@ -19,6 +19,7 @@ ta-messages = { path = "../ta-messages" }
 ta-clock = { path = "../ta-clock" }
 ta-db = { path = "../ta-db" }
 ta-media = { path = "../ta-media" }
+ta-say = { path = "../ta-say" }
 ta-thumbnails = { path = "../ta-thumbnails" }
 tempfile = "3"
 thiserror = "2"
