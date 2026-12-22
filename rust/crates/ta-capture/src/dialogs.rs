@@ -1534,6 +1534,11 @@ mod tests {
             .env(CHILD,"1").output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{err}");
+        assert_eq!(
+            err.matches("1 per-type include").count(),
+            2,
+            "missing ignored-include count: {err}"
+        );
         assert!(
             !err.contains("still downloaded"),
             "excluded media reported as downloaded: {err}"
@@ -1541,7 +1546,6 @@ mod tests {
         for message in [
             "1 entry in the exclude lists",
             "1 entry in PRIORITY_CHAT_IDS",
-            "1 per-type include",
         ] {
             assert_eq!(err.matches(message).count(), 2, "missing {message}: {err}");
         }

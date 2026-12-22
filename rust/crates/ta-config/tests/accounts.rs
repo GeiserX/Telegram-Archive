@@ -794,7 +794,7 @@ fn row_four_only_exact_entries_authorize_deletion() {
             spelling == "-7"
         );
         assert_eq!(
-            view.account.exact_media_skips(&[-7]).contains(&-7),
+            view.account.exact_media_skips(&[-7]).contains(-7),
             spelling == "-7"
         );
     }
