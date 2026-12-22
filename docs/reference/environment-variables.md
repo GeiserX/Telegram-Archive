@@ -51,8 +51,8 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `ENABLE_NOTIFICATIONS` | `false` | viewer |  | <span id="enable_notifications"></span>Legacy. Notifications are on when this is true or PUSH_NOTIFICATIONS is basic or full. |
 | `EVENT_WEBHOOK_BODY_TEMPLATE` | empty | backup |  | <span id="event_webhook_body_template"></span>Request body template. Empty sends the built-in JSON body. |
 | `EVENT_WEBHOOK_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="event_webhook_chat_ids"></span>Chats whose events are sent. Empty sends every chat. |
-| `EVENT_WEBHOOK_ENABLED` | `false` | backup |  | <span id="event_webhook_enabled"></span>Send edit and deletion events to EVENT_WEBHOOK_URL. Needs the listener. |
-| `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | backup |  | <span id="event_webhook_events"></span>Events to send. |
+| `EVENT_WEBHOOK_ENABLED` | `false` | backup |  | <span id="event_webhook_enabled"></span>Send edit, deletion and, if selected, new-message events to EVENT_WEBHOOK_URL. Needs the listener. |
+| `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | backup |  | <span id="event_webhook_events"></span>Events to send: message_new, message_edited, message_deleted. message_new is off by default. |
 | `EVENT_WEBHOOK_HEADERS` | empty | backup | secret, `_FILE` | <span id="event_webhook_headers"></span>Extra request headers as a JSON object. They travel in cleartext unless EVENT_WEBHOOK_URL is https://. See [Settings](../configuration/event-webhook.md#settings). |
 | `EVENT_WEBHOOK_METHOD` | `POST` | backup |  | <span id="event_webhook_method"></span>HTTP method: POST or PUT. |
 | `EVENT_WEBHOOK_URL` | empty | backup | secret, `_FILE` | <span id="event_webhook_url"></span>Address the events go to. |

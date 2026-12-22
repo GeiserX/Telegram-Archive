@@ -9,6 +9,7 @@
 //! missing until a backup reads the message again.
 use crate::{NotificationType, delivery::Outlet, store, wire};
 use chrono::NaiveDateTime;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use serde_json::json;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -55,6 +56,8 @@ pub(crate) struct Unnamed {
     pub service: Option<types::MessageService>,
     /// The viewer got the message, and its push waits for the name.
     pub shown: bool,
+    /// Only the webhook's event waits. Another entry names the row.
+    pub held: bool,
     /// The row's place in the queue.
     pub _place: OwnedSemaphorePermit,
 }
@@ -103,6 +106,8 @@ impl Drop for Queue {
 struct Person {
     rows: Vec<Unnamed>,
     floods: u32,
+    asked: bool,
+    held: bool,
 }
 
 /// The other end: the one consumer of an account's queue.
@@ -162,25 +167,49 @@ impl SenderLookup {
 
     /// Look up every waiting person, then return. During a flood wait it
     /// returns at once and the rows keep waiting.
+    ///
+    /// One request runs at a time. A message whose webhook event waits gets its
+    /// own beside it, as in 9.x: no slow answer delays another message's event.
     pub async fn settle(&mut self, source: &impl Senders) {
+        let mut open = FuturesUnordered::new();
         loop {
             self.receive();
-            if self.paused.is_some_and(|end| end > Instant::now()) {
-                return;
+            let paused = self.paused.filter(|end| *end > Instant::now());
+            for (&user, person) in &mut self.waiting {
+                if paused.is_some() || !(person.held || open.is_empty()) || person.asked {
+                    continue;
+                }
+                person.asked = true;
+                let (chat, message) = (person.rows[0].chat, person.rows[0].message);
+                open.push(async move {
+                    match message.try_into() {
+                        Ok(message) => (user, source.sender(chat, message, user).await),
+                        Err(_) => (user, Ok(None)),
+                    }
+                });
             }
-            let Some((&user, person)) = self.waiting.first_mut() else {
-                return;
+            let (user, reply) = tokio::select! {
+                Some(row) = self.rows.recv(), if !open.is_empty() => {
+                    self.add(row);
+                    continue;
+                }
+                () = tokio::time::sleep_until(paused.unwrap_or_else(Instant::now)),
+                    if paused.is_some() && !open.is_empty() => continue,
+                answer = open.next() => match answer {
+                    Some(answer) => answer,
+                    None => return,
+                },
             };
-            let (chat, message) = (person.rows[0].chat, person.rows[0].message);
-            let reply = match message.try_into() {
-                Ok(message) => source.sender(chat, message, user).await,
-                Err(_) => Ok(None),
+            // Another request for this person may have answered already.
+            let Some(person) = self.waiting.get_mut(&user) else {
+                continue;
             };
             if let Err(Error::Flood { seconds, .. }) = reply {
                 // As 9.x: so many waits, each at most so long, then no name.
                 let pause = self.retry.after_flood(person.floods, seconds);
-                self.paused = Instant::now().checked_add(pause);
+                self.paused = self.paused.max(Instant::now().checked_add(pause));
                 person.floods += 1;
+                person.asked = false;
                 if person.floods <= self.retry.retries
                     && Duration::from_secs(seconds.into()) <= self.retry.max_wait
                 {
@@ -202,19 +231,29 @@ impl SenderLookup {
     }
 
     fn add(&mut self, row: Unnamed) {
-        self.waiting.entry(row.user).or_default().rows.push(row);
+        let person = self.waiting.entry(row.user).or_default();
+        if row.held {
+            (person.held, person.asked) = (true, false);
+        }
+        person.rows.push(row);
     }
 
     /// Write the name into the rows and tell the viewer about those it shows:
     /// the name for a row that took it, and the end of the wait for any other.
     /// A failed write leaves the rows without a name.
-    async fn finish(&self, rows: Vec<Unnamed>, profile: Option<types::User>) {
+    async fn finish(&self, mut rows: Vec<Unnamed>, profile: Option<types::User>) {
         if let Some(user) = &profile
             && rows.iter().any(|r| r.service.is_none())
         {
             let _ = store::fill_user(&self.db, self.account, &wire::user(user)).await;
         }
         let named = profile.filter(|u| !u.deleted);
+        let name = named.as_ref().map(wire::user);
+        let name = name.and_then(|user| ta_messages::sender_display_name(&user));
+        for row in rows.extract_if(.., |r| r.held) {
+            let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
+            outlet.release((row.chat, row.message), name.clone());
+        }
         for batch in rows.chunks(BATCH) {
             let filled = match &named {
                 Some(user) => store::name_rows(&self.db, self.account, self.owner, user, batch)
@@ -242,10 +281,12 @@ impl SenderLookup {
 
 impl Outlet {
     pub(crate) fn of(shared: &Mutex<Self>) -> Self {
-        shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            local: shared.local.clone(),
+            realtime: shared.realtime.clone(),
+            ..Self::default()
+        }
     }
 }
 

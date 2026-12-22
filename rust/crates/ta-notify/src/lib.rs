@@ -1,7 +1,7 @@
 //! Best-effort event webhooks and realtime notifications for Tokio applications.
 //!
 //! Callers supply ISO-8601 strings for datetime fields in JSON, and dispatch
-//! webhooks only after a live edit or deletion has committed. No delivery is
+//! webhooks only after a live new message, edit or deletion has committed. No delivery is
 //! persisted. Configuration and transport errors intentionally omit details.
 
 pub mod event_webhook;

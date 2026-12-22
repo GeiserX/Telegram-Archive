@@ -102,7 +102,7 @@ EXPLICIT_KINDS = {
     "CHAT_TYPES": _vocab("vocab_csv", CHAT_TYPES),
     "DOWNLOAD_MEDIA_TYPES": _vocab("vocab_csv", MEDIA_TYPES),
     "TRANSCRIPTION_TYPES": _vocab("vocab_csv", TRANSCRIPTION_TYPES),
-    "EVENT_WEBHOOK_EVENTS": _vocab("vocab_csv", {"message_edited", "message_deleted"}),
+    "EVENT_WEBHOOK_EVENTS": _vocab("vocab_csv", {"message_edited", "message_deleted", "message_new"}),
     "DOWNLOAD_DOCUMENT_MIME_TYPES": Kind("mime_csv"),
     "SKIP_TOPIC_IDS": Kind("topics"),
     "EVENT_WEBHOOK_URL": Kind("url", True),

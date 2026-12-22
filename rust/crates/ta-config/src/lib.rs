@@ -707,6 +707,11 @@ impl Config {
                     lines
                         .push("message_edited webhooks cannot fire with LISTEN_EDITS=false".into());
                 }
+                if hook.events.contains("message_new") && !listener.listen_new_messages {
+                    lines.push(
+                        "message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false".into(),
+                    );
+                }
             }
         }
         lines

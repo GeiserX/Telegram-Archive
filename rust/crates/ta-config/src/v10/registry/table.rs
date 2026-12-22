@@ -233,13 +233,13 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "EVENT_WEBHOOK_ENABLED",
         Some("false"),
-        "Send edit and deletion events to EVENT_WEBHOOK_URL. Needs the listener.",
+        "Send edit, deletion and, if selected, new-message events to EVENT_WEBHOOK_URL. Needs the listener.",
     )
     .backup(),
     row(
         "EVENT_WEBHOOK_EVENTS",
         Some("message_edited,message_deleted"),
-        "Events to send.",
+        "Events to send: message_new, message_edited, message_deleted. message_new is off by default.",
     )
     .backup(),
     row(

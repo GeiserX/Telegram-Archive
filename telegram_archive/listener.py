@@ -440,7 +440,8 @@ class TelegramListener:
             "edits_applied": 0,
             "edits_skipped": 0,  # No-op edits (already current / older evidence)
             # Edits of a message the archive had not stored yet, stored through
-            # the new-message path. No webhook and no live frame for them.
+            # the new-message path. No live frame for them, and no webhook
+            # unless the message is itself still being stored as new.
             "edits_stored_as_new": 0,
             "deletions_received": 0,
             "deletions_applied": 0,
@@ -466,8 +467,15 @@ class TelegramListener:
         # (yet) for POLL_LOOKUP_MISS_SECONDS.
         self._poll_messages: dict[int, tuple[float | None, list[tuple[int, int, int | None]]]] = {}
 
+        # (chat_id, message_id) of new messages whose handler is still running.
+        # Handlers run concurrently, so an edit right after the message can
+        # reach the archive first and store it through the back-fill path. This
+        # tells that message, which is new, from an old one an edit surfaced.
+        self._new_messages_in_flight: set[tuple[int, int]] = set()
+
         # Outbound event webhook (#336): fires on listener-applied edits and
-        # deletions. Inert unless EVENT_WEBHOOK_ENABLED with a valid URL.
+        # deletions, and on new messages when message_new is selected. Inert
+        # unless EVENT_WEBHOOK_ENABLED with a valid URL.
         self._event_webhook = EventWebhookSender(self.config, self.stats)
 
         # Log safety settings
@@ -836,8 +844,12 @@ class TelegramListener:
             name = f"{name} (@{chat['username']})" if name else chat["username"]
         return name
 
-    async def _fire_event_webhook(self, event: str, chat_id: int, **fields) -> None:
-        """Build the context and hand off to the sender; never raises into a handler."""
+    async def _fire_event_webhook(self, event: str, chat_id: int, *, is_outgoing: object, **fields) -> None:
+        """Build the context and hand off to the sender; never raises into a handler.
+
+        ``is_outgoing`` is required and always rendered 0 or 1: the default
+        body carries it unquoted, so a blank would break the JSON.
+        """
         try:
             if not self._event_webhook.wants(event, chat_id):
                 return
@@ -846,6 +858,7 @@ class TelegramListener:
                 "chat_id": chat_id,
                 "account_id": self.account_id,
                 "chat_title": await self._webhook_chat_title(chat_id),
+                "is_outgoing": 1 if is_outgoing else 0,
                 **fields,
             }
             self._event_webhook.fire(event, context)
@@ -896,6 +909,7 @@ class TelegramListener:
                 date=event_date,
                 text=prior.get("text"),
                 media_type=prior.get("media_type"),
+                is_outgoing=prior.get("is_outgoing"),
             )
 
     @staticmethod
@@ -1760,6 +1774,7 @@ class TelegramListener:
                     new_text=new_text,
                     old_text=(prior or {}).get("text"),
                     media_type=self._get_media_type(message.media) if message.media else None,
+                    is_outgoing=prior["is_outgoing"] if prior and "is_outgoing" in prior else message.out,
                 )
 
             except Exception as e:
@@ -1861,8 +1876,10 @@ class TelegramListener:
             message exactly the same way but announces nothing: no NEW_MESSAGE
             notification (so no viewer row, Web Push or desktop alert for an old
             message) and no new_messages_* counts; it counts in
-            edits_stored_as_new instead. It is registered below the definition,
-            not by a decorator, so the name always holds this function.
+            edits_stored_as_new instead. The one exception is the message_new
+            webhook of a message that is new after all, because its own handler
+            is still running (see _new_messages_in_flight). It is registered
+            below the definition, not by a decorator, so the name always holds this function.
 
             Returns True when the message row was written (Telethon ignores it;
             the edit handler counts with it).
@@ -1870,6 +1887,7 @@ class TelegramListener:
             self._last_update_at = datetime.now(UTC)
             received_at = received_at or self._last_update_at.replace(tzinfo=None)
             stored = False
+            in_flight = None
             try:
                 chat_id = self._get_marked_id(event.chat_id)
 
@@ -1903,6 +1921,11 @@ class TelegramListener:
                 # If LISTEN_NEW_MESSAGES is disabled, just track for edits/deletions
                 if not self.config.listen_new_messages:
                     return
+
+                message_key = (chat_id, message.id)
+                if not backfill:
+                    in_flight = message_key
+                    self._new_messages_in_flight.add(in_flight)
 
                 # Ensure chat exists in database (prevents FK violation for new chats)
                 chat_entity = await event.get_chat()
@@ -2018,7 +2041,7 @@ class TelegramListener:
                 # _message_media_lock).
                 async with self._message_media_lock(chat_id, message.id):
                     # Insert the message FIRST (required for FK constraint on media table)
-                    await self.db.insert_message(message_data, account_id=self.account_id)
+                    created = await self.db.insert_message(message_data, account_id=self.account_id)
                     stored = True
                     if backfill:
                         self.stats["edits_stored_as_new"] += 1
@@ -2032,6 +2055,24 @@ class TelegramListener:
                     # FRESHER snapshot for this message — our event-time capture must
                     # not clobber it (review finding, reproduced).
                     self._buffer_reaction_snapshot(chat_id, message, received_at, overwrite=False)
+
+                    # Only for a row this insert created: Telegram can deliver a
+                    # message twice (a restart replays up to a minute of updates),
+                    # and one the backup stored first is not announced. Before the
+                    # media download, which can take minutes, and inside the lock,
+                    # so message_new always precedes the message_edited of an edit.
+                    if created and (not backfill or message_key in self._new_messages_in_flight):
+                        await self._fire_event_webhook(
+                            "message_new",
+                            chat_id,
+                            message_id=message.id,
+                            sender_id=sender_id,
+                            sender_name=sender_name,
+                            date=message.date,
+                            text=message_data["text"],
+                            media_type=self._get_media_type(message.media) if message.media else None,
+                            is_outgoing=message_data["is_outgoing"],
+                        )
 
                     # v6.0.0: Handle media - create Media record AFTER message exists
                     # ws_media mirrors the API row's nested media dict for the WS notify payload
@@ -2067,6 +2108,8 @@ class TelegramListener:
                 # OSError would print the media path that describe_exception
                 # just removed. Type and (where safe) message are kept.
                 logger.error(f"Error in new message handler: {describe_exception(e)}")
+            finally:
+                self._new_messages_in_flight.discard(in_flight)
             return stored
 
         self.client.on(events.NewMessage)(on_new_message)
@@ -2198,6 +2241,8 @@ class TelegramListener:
                 if event.new_title is not None:
                     message_data["raw_data"]["new_title"] = event.new_title
 
+                # No message_new webhook: a join, a pin or a title change is not a
+                # message someone sent, and a busy group would flood the target.
                 await self.db.insert_message(message_data, account_id=self.account_id)
                 logger.info("📌 Service message saved")
 

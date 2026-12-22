@@ -1,4 +1,4 @@
-//! Single-pass templates and bounded delivery for live edit and deletion events.
+//! Single-pass templates and bounded delivery for live new-message, edit and deletion events.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,7 +12,7 @@ use reqwest::{
     Method, StatusCode,
     header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::task::{JoinError, JoinSet};
 
@@ -23,7 +23,7 @@ pub const DEFAULT_BODY_TEMPLATE: &str = concat!(
     r#""chat_title":"{chat_title}","message_id":{message_id},"#,
     r#""sender_id":"{sender_id}","sender_name":"{sender_name}","date":"{date}","#,
     r#""text":"{text}","old_text":"{old_text}","new_text":"{new_text}","#,
-    r#""media_type":"{media_type}"}"#,
+    r#""media_type":"{media_type}","is_outgoing":{is_outgoing}}"#,
 );
 pub const MAX_IN_FLIGHT: usize = 100;
 
@@ -89,11 +89,19 @@ pub fn render_template(template: &str, context: &Value, auto: Filter) -> String 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
+    /// Opt-in: absent from the default event set.
+    MessageNew,
     MessageEdited,
     MessageDeleted,
 }
 
+/// Templates render the flag as 0 or 1, never as a JSON or Python boolean.
+fn zero_or_one<S: Serializer>(flag: &bool, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u8(u8::from(*flag))
+}
+
 /// The caller supplies the prior snapshot for deletions and the new text for edits.
+/// It fires `MessageNew` once, only for a row its live insert created.
 #[derive(Serialize)]
 pub struct WebhookEvent<'a> {
     pub event: Event,
@@ -109,6 +117,8 @@ pub struct WebhookEvent<'a> {
     pub old_text: Option<&'a str>,
     pub new_text: Option<&'a str>,
     pub media_type: Option<&'a str>,
+    #[serde(serialize_with = "zero_or_one")]
+    pub is_outgoing: bool,
 }
 
 pub struct WebhookConfig {

@@ -734,7 +734,7 @@ async def test_update_message_text_reports_outcome(sqlite_adapter):
     )
 
     assert applied == "applied"
-    assert applied_prior == {"text": "original", "sender_id": None, "sender_name": None}
+    assert applied_prior == {"text": "original", "sender_id": None, "sender_name": None, "is_outgoing": 0}
     assert noop == "noop"
     assert noop_prior is None
     assert missing == "not_found"
@@ -855,6 +855,7 @@ async def test_mark_message_deleted_returns_pre_tombstone_snapshot(sqlite_adapte
         "sender_name": "Ana",
         "date": datetime(2026, 6, 26, 16, 0),
         "is_deleted": 0,
+        "is_outgoing": 0,
         "media_type": None,
     }
     assert again["is_deleted"] == 1
@@ -874,6 +875,7 @@ async def test_delete_message_returns_snapshot_including_media_type(sqlite_adapt
             "text": "hard-deleted",
             "sender_id": 502,
             "sender_name": "Bo",
+            "is_outgoing": 1,
         },
         account_id=1,
     )
@@ -890,6 +892,7 @@ async def test_delete_message_returns_snapshot_including_media_type(sqlite_adapt
         "sender_name": "Bo",
         "date": datetime(2026, 6, 26, 17, 0),
         "is_deleted": 0,
+        "is_outgoing": 1,
         "media_type": "photo",
     }
     assert missing is None
