@@ -252,6 +252,43 @@ mod sqlite_codes {
             assert_eq!(Error::sqlite(code), None, "{code}");
         }
     }
+
+    #[tokio::test]
+    async fn sqlite_ioerr_is_unavailable_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioerr.db");
+        let url = crate::sqlite_url(&path).unwrap();
+        let db = crate::Database::connect(&url).await.unwrap();
+        let crate::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA journal_mode=DELETE")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE filler (id INTEGER PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        // Block rollback-journal creation with a directory of the same name so SQLite returns SQLITE_IOERR (code 10).
+        let journal = dir.path().join("ioerr.db-journal");
+        std::fs::create_dir(&journal).unwrap();
+        let err = sqlx::query("INSERT INTO filler (id) VALUES (1)")
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        let code = crate::sqlite_code(&err);
+        assert_eq!(
+            code.map(|c| c & 0xff),
+            Some(10),
+            "expected SQLite IOERR (primary code 10), got code={code:?} err={err}"
+        );
+        assert!(
+            crate::is_unavailable_sqlx_error(&err),
+            "SQLite IOERR (code {code:?}) must map to 503 unavailable"
+        );
+    }
 }
 
 /// Redacted error cause attached to HTTP 5xx responses for server-side logging.

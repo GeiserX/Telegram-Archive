@@ -1754,4 +1754,96 @@ mod tests {
         assert!(vout.contains("https://idp.example.invalid/realms/main"));
         assert!(vout.contains("https://viewer.example.invalid/auth/oidc/callback"));
     }
+
+    #[test]
+    fn show_hides_url_with_at_without_scheme_or_remaining_after_strip() {
+        let call_real = |r: &Report, words: &[&str]| {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let code = run(&args(words), r, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).expect("utf-8 stdout"),
+                String::from_utf8(err).expect("utf-8 stderr"),
+            )
+        };
+        let tricky = [
+            "https://usr:qx7/z9v@akou.example.invalid/api",
+            "https://usr:qx7?z9v@akou.example.invalid/api",
+            "https://usr:qx7#z9v@akou.example.invalid/api",
+            "usr:qx7z9v@akou.example.invalid:80",
+            "//usr:qx7z9v@akou.example.invalid",
+            "https:/usr:qx7z9v@akou.example.invalid",
+            "https:usr:qx7z9v@akou.example.invalid",
+        ];
+        for raw in tricky {
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", raw, "env")]);
+            for cmd in [
+                &["show"][..],
+                &["show", "--json"][..],
+                &["show", "--all"][..],
+                &["migrate"][..],
+                &["check"][..],
+            ] {
+                let (_, out, err) = call_real(&r, cmd);
+                let combined = format!(
+                    "{out}
+{err}"
+                );
+                for piece in ["qx7", "z9v"] {
+                    assert!(
+                        !combined.contains(piece),
+                        "cmd={cmd:?} raw={raw:?} leaked {piece:?}:
+{combined}"
+                    );
+                }
+            }
+        }
+
+        // Generated test: insert 1 and 2 of `/`, `?`, `#`, `@`, `:` at every position of secret `qx7z9v`.
+        let base = "qx7z9v";
+        let specials = ['/', '?', '#', '@', ':'];
+        let mut secrets = Vec::new();
+        for pos in 0..=base.len() {
+            for &c1 in &specials {
+                let mut s1 = base.to_owned();
+                s1.insert(pos, c1);
+                secrets.push(s1.clone());
+                for pos2 in pos..=s1.len() {
+                    for &c2 in &specials {
+                        let mut s2 = s1.clone();
+                        s2.insert(pos2, c2);
+                        secrets.push(s2);
+                    }
+                }
+            }
+        }
+        // Every 3-letter window of `base` (characters that never appear in fixed CLI text).
+        let base_pieces: Vec<&str> = (0..=base.len() - 3).map(|i| &base[i..i + 3]).collect();
+        for secret in &secrets {
+            let raw = format!("https://u:{secret}@akou.example.invalid/api");
+            let r = report(Role::Backup, &[("TRANSCRIPTION_URL", &raw, "env")]);
+            for cmd in [
+                &["show"][..],
+                &["show", "--json"][..],
+                &["show", "--all"][..],
+                &["migrate"][..],
+                &["check"][..],
+            ] {
+                let (_, out, err) = call_real(&r, cmd);
+                let combined = format!(
+                    "{out}
+{err}"
+                );
+                for piece in &base_pieces {
+                    if secret.contains(piece) {
+                        assert!(
+                            !combined.contains(piece),
+                            "cmd={cmd:?} secret={secret:?} leaked {piece:?}:
+{combined}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
