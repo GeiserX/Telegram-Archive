@@ -116,8 +116,8 @@ impl Listener<'_> {
             }
         }
         let mut tracked: Ids = chats.iter().map(|c| c.0).collect();
-        // Rebuild from the input. A second peer with the same bare number
-        // can make a previously unique correction ambiguous.
+        // Correct only the stored scope. First contact must still match the
+        // written include IDs, even if another form is already archived.
         let mut filters = self.config.account.filters.clone();
         let mut excluded = Ids::new();
         if !filters.whitelist_mode() {
@@ -137,7 +137,6 @@ impl Listener<'_> {
             n => ta_say::err!("{n} stored chats are excluded and get no live messages"),
         }
         tracked.extend(&followed);
-        self.config.filters = filters;
         self.tracked = tracked;
         self.excluded = excluded;
         self.followed = followed;

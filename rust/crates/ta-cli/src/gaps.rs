@@ -196,7 +196,8 @@ impl<S: Source> Scan<'_, S> {
         }
         if let Some(id) = requested {
             if let Some((_, kind, bot, _)) = facts.iter().find(|row| row.0 == id)
-                && filters.explicitly_excluded(id, ChatKind::archived(kind, *bot != 0))
+                && filters.capture_decision(id, ChatKind::archived(kind, *bot != 0))
+                    == CaptureDecision::Excluded
             {
                 ta_say::err!(
                     "The requested chat is in an exclude list. Filling gaps because you named it explicitly."
