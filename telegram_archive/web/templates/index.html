@@ -10589,7 +10589,9 @@
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
                             <span class="tg-row-label font-semibold">{{ t('Add share token') }}</span>
                         </button>
-                        <form v-else class="admin-form" @submit.prevent="createToken">
+                        <!-- novalidate: createToken reports a bad expiry in the reader's language;
+                             the browser's own bubble would stop the submit first. -->
+                        <form v-else class="admin-form" novalidate @submit.prevent="createToken">
                             <h3 class="tg-section-title !mt-1">{{ t('New share token') }}</h3>
                             <p v-if="adminTokenError" class="warning-row rounded-lg mx-3 mb-2" role="alert">{{ adminTokenError }}</p>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-2 px-3">
@@ -14839,6 +14841,8 @@
                         navigator.serviceWorker.startMessages?.()
                     }
 
+                    // Taken on every load, shown only on the sign-in page (below).
+                    const sessionEnded = takeSessionEndedNotice()
                     try {
                         const res = await fetch('/api/auth/check', {
                             credentials: 'include'
@@ -14892,6 +14896,10 @@
                         authCheckFailed.value = true
                         // Show login form so user can try
                     } finally {
+                        // A link or single sign-on error is newer, so it stays.
+                        if (sessionEnded && !isAuthenticated.value && !loginError.value) {
+                            loginError.value = t('Your session ended. Sign in again.')
+                        }
                         checkingSession.value = false
                         loadingAuth.value = false
                     }
@@ -16575,12 +16583,31 @@
                 // instead of reloading without end.
                 const SESSION_END_RELOAD_KEY = 'session_end_reload_at'
                 const SESSION_END_RELOAD_GUARD_MS = 10000
+                // The sign-in page then says that the session ended (#976). The
+                // reload drops every message on screen, so the notice crosses it in
+                // session storage, and the next load takes it out: it shows once.
+                // Leaving on purpose (signingOut) says nothing.
+                const SESSION_ENDED_NOTICE_KEY = 'session_ended_notice'
+                let signingOut = false
+                const takeSessionEndedNotice = () => {
+                    try {
+                        const ended = sessionStorage.getItem(SESSION_ENDED_NOTICE_KEY) !== null
+                        sessionStorage.removeItem(SESSION_ENDED_NOTICE_KEY)
+                        return ended
+                    } catch (e) { return false /* no storage: no notice */ }
+                }
                 const reloadWhenSessionEnds = (now, before) => {
                     if (!before || now) return
+                    const onPurpose = signingOut
+                    signingOut = false
                     try {
                         const last = Number(sessionStorage.getItem(SESSION_END_RELOAD_KEY) || 0)
-                        if (Date.now() - last < SESSION_END_RELOAD_GUARD_MS) return
+                        if (Date.now() - last < SESSION_END_RELOAD_GUARD_MS) {
+                            if (!onPurpose) loginError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         sessionStorage.setItem(SESSION_END_RELOAD_KEY, String(Date.now()))
+                        if (!onPurpose) sessionStorage.setItem(SESSION_ENDED_NOTICE_KEY, '1')
                     } catch (e) { /* no storage: reload anyway */ }
                     window.location.reload()
                 }
@@ -16646,6 +16673,9 @@
                 }
 
                 const performLogout = async () => {
+                    // From here a 401 (a poll the server refuses meanwhile) is this
+                    // sign-out, not a session that ended on its own.
+                    signingOut = true
                     // Signing out is a view change: a jump on its way stops. A held link
                     // belongs to this session, so it goes too, and the next sign-in on
                     // this tab does not open it. A session that ends on its own keeps
@@ -23607,7 +23637,9 @@
                     const actions = AUDIT_ACTIONS[adminAuditFilter.value] || AUDIT_ACTIONS.all
                     let ended = false
                     try {
-                        const pages = await Promise.all(actions.map(async (action) => {
+                        // Every answer is in before any is judged, so a 401 is never
+                        // hidden by another request that failed first.
+                        const answers = await Promise.allSettled(actions.map(async (action) => {
                             let url = `/api/admin/audit?limit=${AUDIT_LIMIT}`
                             if (action) url += `&action=${encodeURIComponent(action)}`
                             const res = await fetch(url, { credentials: 'include' })
@@ -23617,7 +23649,9 @@
                         }))
                         if (ended) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (seq !== adminAuditSeq) return
-                        const rows = pages.flat().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id)
+                        const failed = answers.find((answer) => answer.status === 'rejected')
+                        if (failed) throw failed.reason
+                        const rows = answers.flatMap((answer) => answer.value).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id)
                         adminAuditLogs.value = rows.slice(0, AUDIT_LIMIT)
                         adminAuditCapped.value = rows.length >= AUDIT_LIMIT
                     } catch (e) { console.error('Failed to load audit logs:', e) }
@@ -23915,7 +23949,7 @@
                     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
                 }
 
-                const createToken = async () => {
+                const createToken = async (event) => {
                     adminTokenError.value = ''
                     adminNewToken.value = ''
                     const chatRefs = adminTokenForm.value.allowed_chat_refs
@@ -23926,9 +23960,16 @@
                     // Convert local datetime to UTC ISO for consistent expiry handling
                     // A past time is stopped here, in the user's language; the
                     // server's 400 stays as the backstop (#966).
+                    // A half-typed one reads as an empty value, which would create a
+                    // link that never expires.
                     let expiresUtc = null
+                    if (event?.target?.querySelector('input[type="datetime-local"]')?.validity.badInput) {
+                        adminTokenError.value = t('Enter both the date and the time, or clear the field.')
+                        return
+                    }
                     if (adminTokenForm.value.expires_at) {
-                        if (new Date(adminTokenForm.value.expires_at).getTime() <= Date.now()) {
+                        // Written so that a date the browser cannot read is refused too.
+                        if (!(new Date(adminTokenForm.value.expires_at).getTime() > Date.now())) {
                             adminTokenError.value = t('Pick an expiry time in the future.')
                             return
                         }
@@ -24007,10 +24048,14 @@
                     if (!sure) return
                     adminSessionsError.value = ''
                     adminSessionsMessage.value = ''
+                    // Ending this session too is leaving on purpose, unless the
+                    // server refuses.
+                    signingOut = !keepCurrent
                     try {
                         const res = await fetch(`/api/admin/sessions/end-all?keep_current=${keepCurrent ? 'true' : 'false'}`, {
                             method: 'POST', credentials: 'include'
                         })
+                        if (!res.ok) signingOut = false
                         if (adminSessionEnded(res)) {
                             adminSessionsError.value = t('Your session ended. Sign in again.')
                             return
@@ -24037,9 +24082,13 @@
                             showAdminPanel.value = false
                             return
                         }
+                        signingOut = false
                         adminSessionsMessage.value = plural(data.ended, 'Ended {count} session.', 'Ended {count} sessions.')
                         await loadAdminAudit()
-                    } catch (e) { adminSessionsError.value = t('Network error') }
+                    } catch (e) {
+                        signingOut = false
+                        adminSessionsError.value = t('Network error')
+                    }
                 }
 
                 // ---- App Back / browser history ---------------------------------
