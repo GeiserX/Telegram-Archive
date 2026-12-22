@@ -1343,3 +1343,46 @@ async fn an_unreadable_chat_does_not_stop_the_reaction_check_and_is_not_done() {
     let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
     assert_eq!(kept["done"], serde_json::json!([43]));
 }
+
+fn labelled(id: i32, text: &str) -> t::Message {
+    let mut m = posted(id, text);
+    m.restriction_reason = Some(vec![
+        t::RestrictionReason {
+            platform: "all".into(),
+            reason: "synthetic".into(),
+            text: String::new(),
+        }
+        .into(),
+    ]);
+    m
+}
+
+/// 9.16.0 never reads the label (telegram_backup.py:3867-3988).
+#[tokio::test]
+async fn a_message_with_a_restriction_label_is_present_and_blocks_nothing() {
+    let (db, p) = channel_fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut m = labelled(3, "after");
+    m.reactions = Some(reactions(false, &[5]));
+    s.lookups.borrow_mut().push_back(Ok(channel_page(
+        3,
+        vec![m.into(), empty(2), posted(1, "before").into()],
+    )
+    .into()));
+    s.access.borrow_mut().push_back(Ok(true));
+    let r = run(&store, &s, &config(), vec![CHANNEL], false)
+        .await
+        .unwrap();
+    assert_eq!((r.edited, r.deleted, r.unknown), (2, 1, 0));
+    let states = channel_states(&p).await;
+    assert_eq!(states[1].1, 1);
+    assert_eq!(states[2], (3, 0, "after".into()));
+    let count: i32 =
+        sqlx::query_scalar("SELECT count FROM reactions WHERE chat_id=$1 AND message_id=3")
+            .bind(CHANNEL)
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(count, 5);
+}

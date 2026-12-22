@@ -22,9 +22,9 @@ pub(crate) struct Batch<'a> {
 
 pub(crate) fn present(peer: PeerRef, message: &e::Message) -> bool {
     let origin = match message {
-        e::Message::Message(m) if m.restriction_reason.is_none() => &m.peer_id,
+        e::Message::Message(m) => &m.peer_id,
         e::Message::Service(m) => &m.peer_id,
-        e::Message::Empty(_) | e::Message::Message(_) => return false,
+        e::Message::Empty(_) => return false,
     };
     PeerId::from(origin) == peer.id && message.id() > 0
 }
