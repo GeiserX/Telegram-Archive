@@ -1,4 +1,4 @@
-use crate::{Backup, Error, PeerId, PeerRef, Result, cache, tl};
+use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, cache, tl};
 use grammers_session::types::PeerKind;
 use tl::{
     enums::{Message, Peer, messages::Messages},
@@ -157,16 +157,49 @@ impl Backup<'_> {
         })
     }
 
-    /// The profile of the user who sent `message` in `chat`, for an update that
-    /// named the sender only by id.
+    /// The full profile of the user who sent `message` in `chat`, for an
+    /// update that named the sender only by id. It sends one request, once.
+    ///
+    /// As 9.x's Telethon does (`SenderGetter.get_sender`), a cached access
+    /// hash asks for the user. Without one, also when only a min constructor
+    /// was seen, the message is read again and its reply names the sender.
     pub async fn sender(
         &self,
         chat: PeerId,
         message: i32,
         user: i64,
     ) -> Result<Option<types::User>> {
-        let _ = (chat, message, user);
-        Ok(None)
+        let id = PeerId::user(user).ok_or(Error::Invalid("sender"))?;
+        let once = self.with_retry(Retry::ONCE);
+        let users = if let Some(peer) = self.peer(id).await? {
+            let users = once
+                .read(&tl::functions::users::GetUsers {
+                    id: vec![peer.into()],
+                })
+                .await?;
+            cache(self.session, &users, &[]).await?;
+            users
+        } else {
+            // Only a channel's messages are read through its access hash.
+            let chat = if chat.kind() == PeerKind::Channel {
+                let Some(channel) = self.peer(chat).await? else {
+                    return Ok(None);
+                };
+                channel
+            } else {
+                chat.to_ambient_ref()
+            };
+            match once.lookup(chat, &[message]).await?.reply {
+                Messages::Messages(r) => r.users,
+                Messages::Slice(r) => r.users,
+                Messages::ChannelMessages(r) => r.users,
+                Messages::NotModified(_) => vec![],
+            }
+        };
+        Ok(users.into_iter().find_map(|found| match found {
+            tl::enums::User::User(found) if found.id == user => Some(found),
+            _ => None,
+        }))
     }
 
     /// Fetch IDs strictly above after and strictly below before. Telegram

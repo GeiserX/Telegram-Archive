@@ -59,6 +59,24 @@ for later reconciliation. Downloads use the account transport during `run`.
 For standalone `drive` or `apply`, the supplied backup client can provide
 document bytes. Photos and rich-message expansion require the account transport.
 
+An update can name a sender, or the person in a service line, only by id. The
+listener stores the message, sends its viewer event and puts the row in a queue
+of its own account, in memory, for at most 4096 rows. `run` serves the queue
+beside the updates with the account's own client. With `drive` or `apply`, the
+caller takes the one `sender_lookup()` and serves it. One request answers all
+rows of a person that wait. A flood wait pauses the lookups with the backoff of
+the other reads, up to `MAX_FLOOD_RETRIES` waits of at most
+`MAX_FLOOD_WAIT_SECONDS` each. Nothing is remembered after the answer.
+
+One conditional statement per row, in transactions of 100, fills an empty
+`sender_name` and a service line that still says "Someone". It requires the row
+the listener stored: the same ids, sender and `created_at`, not deleted. A
+message the viewer shows then gets a second `edit` event with `sender_name`. Its
+`new_message` event carried `name_pending: true`, and the viewer holds the push
+for up to five seconds. A lookup that brings no name ends that wait with an
+`edit` event that carries only `name_pending: false`. A later backup fills a
+missing sender name, not a line.
+
 `subscribe` provides best-effort account-tagged viewer events. A subscriber
 must enforce its own visibility rules, tolerate replays and reload on lag.
 Opening a listener keeps replay offline. Call `with_delivery` after checking

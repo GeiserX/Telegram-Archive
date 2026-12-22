@@ -7,6 +7,7 @@ use crate::{
     driver::key,
     guard::{Verdict, Window},
     media::Attachment,
+    names::Unnamed,
     wire::{Message, Peers},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -58,6 +59,25 @@ macro_rules! write {
     }
 }
 
+/// How many rows a statement changed.
+macro_rules! changed {
+    ($tx:expr,$sql:literal $(,$arg:expr)* $(,)?)=>{
+        match &mut *$tx {
+            Tx::Lite(t)=>sqlx::query($sql)$(.bind($arg))*.execute(&mut **t).await?.rows_affected(),
+            Tx::Pg(t)=>sqlx::query($sql)$(.bind($arg))*.execute(&mut **t).await?.rows_affected(),
+        }
+    }
+}
+
+/// What the archive holds of a message that was just stored or repeated.
+pub(super) struct Stored {
+    /// Tells this row from any other with the same ids.
+    pub created: Time,
+    pub sender_name: Option<String>,
+    /// The text is still the one this message brings, and not empty.
+    pub own_text: bool,
+}
+
 impl Tx {
     async fn commit(self) -> Result<()> {
         match self {
@@ -76,19 +96,114 @@ impl Tx {
     }
 }
 
+async fn writer(db: &Database, account: i32) -> Result<Tx> {
+    Ok(match db {
+        Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Postgres(p) => {
+            let mut tx = p.begin().await?;
+            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                .bind(account)
+                .fetch_one(&mut *tx)
+                .await?;
+            Tx::Pg(tx)
+        }
+    })
+}
+
+/// Add the user of a reply, or fill the fields the row lacks. A reply can be
+/// partial or older than the row, so it clears and replaces nothing. As in 9.x
+/// it moves `updated_at`. All accounts share this table and the account lock
+/// does not cover it, so one statement decides on the row as it is.
+pub(super) async fn fill_user(db: &Database, account: i32, user: &Value) -> Result<()> {
+    let now = Stamp(ta_clock::now().naive_utc());
+    let mut tx = writer(db, account).await?;
+    write!(&mut tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET
+        username=COALESCE(NULLIF(users.username,''),$2),
+        first_name=COALESCE(NULLIF(users.first_name,''),$3),
+        last_name=COALESCE(NULLIF(users.last_name,''),$4),
+        phone=COALESCE(NULLIF(users.phone,''),$5),
+        updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
+        user["id"].as_i64(),name(user,"username"),name(user,"first_name"),name(user,"last_name"),name(user,"phone"),
+        i32::from(user["bot"]==true),now,(user["deleted"]==true).then_some(now));
+    tx.commit().await
+}
+
+/// Put the name of `user` into these rows, and return which ones took it. One
+/// statement per row requires the very row that waits, not deleted, and fills
+/// an empty sender name and an unedited line that still lacks the name.
+pub(super) async fn name_rows(
+    db: &Database,
+    account: i32,
+    owner: i64,
+    user: &ta_telegram::tl::types::User,
+    rows: &[Unnamed],
+) -> Result<Vec<bool>> {
+    let name = ta_messages::sender_display_name(&crate::wire::user(user));
+    let user = [user.clone().into()];
+    let line = |m, users| {
+        let row = Message::Service(m).snapshot(&Peers::new(users, &[]), owner);
+        row["text"].as_str().map(str::to_owned)
+    };
+    let mut tx = writer(db, account).await?;
+    let mut filled = Vec::new();
+    for r in rows {
+        let name = name.as_deref().filter(|_| r.user == r.sender);
+        let stored = r.service.as_ref().and_then(|m| line(m, &[]));
+        let named = r.service.as_ref().and_then(|m| line(m, &user));
+        let named = named.filter(|n| Some(n) != stored.as_ref());
+        let rows = changed!(
+            &mut tx,
+            "UPDATE messages SET
+             sender_name=CASE WHEN COALESCE(sender_name,'')='' THEN COALESCE($6,sender_name) ELSE sender_name END,
+             text=CASE WHEN text=$7 AND edit_date IS NULL THEN COALESCE($8,text) ELSE text END
+             WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND sender_id=$4 AND created_at=$5 AND is_deleted=0
+             AND (($6 IS NOT NULL AND COALESCE(sender_name,'')='')
+               OR ($8 IS NOT NULL AND text=$7 AND edit_date IS NULL))",
+            account,
+            r.chat,
+            r.message,
+            r.sender,
+            Stamp(r.created),
+            name,
+            stored.as_deref(),
+            named.as_deref()
+        );
+        filled.push(rows == 1);
+    }
+    tx.commit().await?;
+    Ok(filled)
+}
+
+/// The event that gives an open page the sender's name. It repeats the edit
+/// fields as they are stored now, so it announces no edit. None for a message
+/// deleted meanwhile.
+pub(super) async fn name_event(
+    db: &Database,
+    account: i32,
+    chat: i64,
+    message: i64,
+) -> Result<Option<Value>> {
+    type Shown = (Option<String>, Option<String>, Option<Time>, Option<i32>);
+    let row: Option<Shown> = read!(
+        *db,
+        fetch_optional,
+        "SELECT sender_name,text,edit_date,edit_hide FROM messages
+         WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND is_deleted=0",
+        account,
+        chat,
+        message
+    );
+    Ok(row.map(|(name, text, edited, hidden)| {
+        json!({"chat_id":chat,"message_id":message,"new_text":text,
+            "edit_date":edited.map(|d| d.format("%FT%T").to_string()),
+            "edit_hide":hidden,"sender_name":name})
+    }))
+}
+
 impl Listener<'_> {
     async fn writer(&self) -> Result<Tx> {
-        Ok(match &self.db {
-            Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
-            Database::Postgres(p) => {
-                let mut tx = p.begin().await?;
-                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-                    .bind(self.account_id())
-                    .fetch_one(&mut *tx)
-                    .await?;
-                Tx::Pg(tx)
-            }
-        })
+        writer(&self.db, self.account_id()).await
     }
 
     /// Publish the two sets together only after both reads succeed.
@@ -448,6 +563,7 @@ type Prior = (
     Option<String>,
     Option<i64>,
     Option<String>,
+    Option<Time>,
 );
 
 impl Listener<'_> {
@@ -459,7 +575,7 @@ impl Listener<'_> {
         row: &Value,
         edit: bool,
         file: Option<(&Attachment, &HashSet<String>)>,
-    ) -> Result<(Outcome, Option<String>)> {
+    ) -> Result<(Outcome, Option<String>, Option<Stored>)> {
         let a = self.account_id();
         let c = msg.chat();
         let id = msg.id();
@@ -468,13 +584,13 @@ impl Listener<'_> {
         let prior: Option<Prior> = rows!(
             &mut tx,
             fetch_optional,
-            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
             a,
             c,
             id
         );
         if edit && prior.is_none() && !self.config.base.listener.listen_new_messages {
-            return Ok((Outcome::Missing, None));
+            return Ok((Outcome::Missing, None, None));
         }
         let incoming = &row["raw_data"];
         let text = row["text"].as_str().unwrap_or_default();
@@ -556,7 +672,7 @@ impl Listener<'_> {
                     .listener()
                     .dispatch(client, &peer, Update::New(m), now)
                     .await?;
-                return Ok((Outcome::Inserted, None));
+                return Ok((Outcome::Inserted, None, None));
             }
         }
         // As in 9.x, a service message changes its chat only with a new title. A
@@ -636,6 +752,19 @@ impl Listener<'_> {
         } else {
             (None, false)
         };
+        // Only a new row, or a new message that is delivered again, takes a name.
+        let mut stored = match &prior {
+            None => Some(Stored {
+                created: now,
+                sender_name: None,
+                own_text: !text.is_empty(),
+            }),
+            Some(p) => p.7.filter(|_| !edit).map(|created| Stored {
+                created,
+                sender_name: p.6.clone().filter(|n| !n.is_empty()),
+                own_text: !text.is_empty() && p.0.as_deref() == Some(text),
+            }),
+        };
         let outcome = if let Some(prior) = prior {
             self.update_text(&mut tx, msg, row, prior, edit, replaced)
                 .await?
@@ -663,13 +792,16 @@ impl Listener<'_> {
                     reply_to_top_id,edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0)",a,c,id,sender,sender_name.as_deref(),
                     Stamp(msg.date()),text,reply,msg.topic(),msg.edit_date().map(Stamp),(!service).then_some(hidden),archive_json(incoming),Stamp(now),outgoing);
+            if let Some(stored) = &mut stored {
+                stored.sender_name = sender_name;
+            }
             Outcome::Inserted
         };
         for doc in ta_messages::custom_emoji_ids_from_entities(&incoming["entities"]) {
             tx.emoji(doc).await?
         }
         tx.commit().await?;
-        Ok((outcome, storage))
+        Ok((outcome, storage, stored))
     }
 
     async fn update_text(
@@ -681,7 +813,7 @@ impl Listener<'_> {
         edit: bool,
         replaced: bool,
     ) -> Result<Outcome> {
-        let (old, date, edited, hidden, raw, sender_id, sender_name) = prior;
+        let (old, date, edited, hidden, raw, sender_id, sender_name, _) = prior;
         let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
         let text = row["text"].as_str().unwrap_or_default();
         let old_text = old.as_deref().unwrap_or_default();

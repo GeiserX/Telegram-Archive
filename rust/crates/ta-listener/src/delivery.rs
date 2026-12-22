@@ -17,6 +17,26 @@ use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 // The same bound as an HTTP viewer push, which 9.x also gives 5 seconds.
 const VIEWER_PUSH: Duration = Duration::from_secs(5);
 
+/// Where viewer events go. The lookup of names shares it.
+#[derive(Clone, Default)]
+pub(super) struct Outlet {
+    pub local: Option<tokio::sync::broadcast::Sender<Value>>,
+    pub realtime: Option<Arc<RealtimeNotifier>>,
+}
+
+impl Outlet {
+    pub async fn send(&self, account: i64, kind: NotificationType, chat: i64, data: Value) {
+        if let Some(tx) = &self.local {
+            let _ = tx.send(json!({"type":kind,"account_id":account,"data":data}));
+        }
+        if let Some(realtime) = &self.realtime {
+            // A stalled pg_notify must not hold the envelope's checkpoint.
+            let notify = realtime.notify(kind, chat, Some(account), data);
+            let _ = timeout(VIEWER_PUSH, notify).await;
+        }
+    }
+}
+
 pub(super) struct Before {
     pub sender_id: Option<i64>,
     pub sender_name: Option<String>,
@@ -25,7 +45,6 @@ pub(super) struct Before {
 }
 
 pub(super) struct Delivery {
-    realtime: Arc<RealtimeNotifier>,
     hooks: EventWebhookSender,
     audio: Option<Arc<Audio>>,
     tasks: JoinSet<()>,
@@ -181,8 +200,8 @@ impl Listener<'_> {
                 client: Mutex::new(client),
             })
         });
+        self.outlet().realtime = Some(realtime);
         self.delivery = Some(Delivery {
-            realtime,
             hooks,
             audio,
             tasks: JoinSet::new(),
@@ -201,14 +220,8 @@ impl Listener<'_> {
 
     pub(super) async fn emit(&self, kind: NotificationType, chat: i64, data: Value) {
         let account = i64::from(self.account_id());
-        if let Some(tx) = &self.notify {
-            let _ = tx.send(json!({"type":kind,"account_id":account,"data":data}));
-        }
-        if let Some(delivery) = &self.delivery {
-            // A stalled pg_notify must not hold the envelope's checkpoint.
-            let notify = delivery.realtime.notify(kind, chat, Some(account), data);
-            let _ = timeout(VIEWER_PUSH, notify).await;
-        }
+        let outlet = Outlet::of(&self.outlet);
+        outlet.send(account, kind, chat, data).await;
     }
 
     pub(super) fn wants(&self, event: Hook, chat: i64) -> bool {
@@ -305,8 +318,8 @@ mod tests {
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(3600))
             .connect_lazy_with(options);
+        listener.outlet().realtime = Some(Arc::new(RealtimeNotifier::postgres(pool)));
         listener.delivery = Some(Delivery {
-            realtime: Arc::new(RealtimeNotifier::postgres(pool)),
             hooks: EventWebhookSender::new(WebhookConfig::default()).unwrap(),
             audio: None,
             tasks: JoinSet::new(),

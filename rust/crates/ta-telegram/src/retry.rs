@@ -96,6 +96,22 @@ impl Retry {
         }
     }
 
+    /// The pause after a flood wait, for a caller that schedules its own next
+    /// attempt. `failure` counts the attempts that failed before this one.
+    pub fn after_flood(&self, failure: u32, seconds: u32) -> Duration {
+        self.pause(failure, Some(Duration::from_secs(seconds.into())))
+    }
+
+    fn pause(&self, failure: u32, minimum: Option<Duration>) -> Duration {
+        let mut bytes = [0; 4];
+        if self.backoff.jitter {
+            // A missing jitter source must not drop a server-mandated wait.
+            let _ = getrandom::fill(&mut bytes);
+        }
+        self.backoff
+            .delay(failure, minimum, u32::from_ne_bytes(bytes))
+    }
+
     pub(super) async fn wait(self, failure: u32, error: Error) -> Result<()> {
         if failure >= self.retries {
             return Err(error);
@@ -115,14 +131,7 @@ impl Retry {
             } => None,
             _ => return Err(error),
         };
-        let mut bytes = [0; 4];
-        if self.backoff.jitter {
-            // A missing jitter source must not drop a server-mandated wait.
-            let _ = getrandom::fill(&mut bytes);
-        }
-        let duration = self
-            .backoff
-            .delay(failure, minimum, u32::from_ne_bytes(bytes));
+        let duration = self.pause(failure, minimum);
         let Some(deadline) = tokio::time::Instant::now().checked_add(duration) else {
             return Err(error);
         };

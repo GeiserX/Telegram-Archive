@@ -35,6 +35,11 @@ fn constructor(obj: &impl tl::Serializable) -> String {
     name
 }
 
+pub fn user(u: &t::User) -> Value {
+    json!({"id":u.id,"first_name":u.first_name,"last_name":u.last_name,"username":u.username,
+        "phone":u.phone,"bot":u.bot,"deleted":u.deleted})
+}
+
 pub struct Peers<'a> {
     users: &'a [e::User],
     chats: &'a [e::Chat],
@@ -67,8 +72,7 @@ impl<'a> Peers<'a> {
     pub fn identity(&self, id: i64) -> Value {
         if id > 0 {
             if let Some(e::User::User(u)) = self.users.iter().find(|u| u.id() == id) {
-                return json!({"id":id,"first_name":u.first_name,"last_name":u.last_name,"username":u.username,
-                    "phone":u.phone,"bot":u.bot,"deleted":u.deleted});
+                return user(u);
             }
             return Value::Null;
         }
@@ -249,6 +253,22 @@ impl Message<'_> {
             return Some(self.id());
         }
         ta_messages::extract_topic_id(&json!({"reply_to":self.reply()}))
+    }
+    pub fn service(&self) -> Option<&t::MessageService> {
+        match self {
+            Self::Service(m) => Some(m),
+            Self::Regular(_) => None,
+        }
+    }
+    /// The person a service line is about. As 9.x's `event.user_id`: the first
+    /// one added, the one removed, and otherwise the sender.
+    pub fn subject(self) -> Option<i64> {
+        let Self::Service(m) = self else { return None };
+        match &m.action {
+            e::MessageAction::ChatAddUser(v) => v.users.first().copied(),
+            e::MessageAction::ChatDeleteUser(v) => Some(v.user_id),
+            _ => m.from_id.as_ref().map(marked),
+        }
     }
     pub fn snapshot(self, peers: &Peers<'_>, owner: i64) -> Value {
         let chat = self.chat();

@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Names for people that an update identifies only by id (#1026).
-use ta_telegram::{Backup, PeerId, Result, tl::types};
+//!
+//! The message is stored and shown first. Its row then waits in this account's
+//! own queue, in memory. One worker asks Telegram through the account's own
+//! client, once per person while rows of that person wait, writes the name into
+//! exactly those rows and forgets everything. As in 9.x, the next message
+//! without a name asks again. A name that a failure or a restart left out stays
+//! missing until a backup reads the message again.
+use crate::{NotificationType, delivery::Outlet, store, wire};
+use chrono::NaiveDateTime;
+use indexmap::IndexMap;
+use serde_json::json;
+use std::sync::{Arc, Mutex, PoisonError};
+use ta_db::Database;
+use ta_telegram::{Backup, Error, PeerId, Result, Retry, tl::types};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::{Duration, Instant},
+};
+
+/// The rows that may wait for a name at once.
+const LIMIT: usize = 4096;
+/// The rows named in one transaction. It holds the account's write lock.
+const BATCH: usize = 100;
 
 /// Looks up one person through the receiving account's own client.
 pub trait Senders: Sync {
@@ -21,15 +43,232 @@ impl Senders for Backup<'_> {
     }
 }
 
-/// The one consumer of an account's rows without a name. It does nothing yet.
-pub struct SenderLookup;
+/// One stored row that lacks the name of `user`. Its sender and its creation
+/// time tell it from any other row that has the same ids later.
+pub(crate) struct Unnamed {
+    pub user: i64,
+    pub chat: i64,
+    pub message: i64,
+    pub sender: i64,
+    pub created: NaiveDateTime,
+    /// A service message. Its line can say "Someone" for the person.
+    pub service: Option<types::MessageService>,
+    /// The viewer got the message, and its push waits for the name.
+    pub shown: bool,
+    /// The row's place in the queue.
+    pub _place: OwnedSemaphorePermit,
+}
+
+/// The listener's end of the queue.
+pub(crate) struct Queue {
+    rows: mpsc::UnboundedSender<Unnamed>,
+    places: Arc<Semaphore>,
+    skipped: usize,
+}
+
+impl Queue {
+    /// A place for one row. A full queue gives none: the row is stored without
+    /// a lookup. One line reports how many, once half of the queue is free.
+    pub fn place(&mut self) -> Option<OwnedSemaphorePermit> {
+        let place = self.places.clone().try_acquire_owned().ok();
+        if place.is_none() {
+            self.skipped += 1;
+        } else if self.places.available_permits() >= LIMIT / 2 {
+            self.report();
+        }
+        place
+    }
+
+    pub fn push(&self, row: Unnamed) {
+        let _ = self.rows.send(row);
+    }
+
+    fn report(&mut self) {
+        let skipped = std::mem::take(&mut self.skipped);
+        if skipped > 0 {
+            ta_say::err!(
+                "WARNING: {skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
+            );
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
+#[derive(Default)]
+struct Person {
+    rows: Vec<Unnamed>,
+    floods: u32,
+}
+
+/// The other end: the one consumer of an account's queue.
+pub struct SenderLookup {
+    db: Database,
+    account: i32,
+    owner: i64,
+    outlet: Arc<Mutex<Outlet>>,
+    rows: mpsc::UnboundedReceiver<Unnamed>,
+    waiting: IndexMap<i64, Person>,
+    // Telegram's flood wait ends here. Nothing is sent before.
+    paused: Option<Instant>,
+    retry: Retry,
+}
+
+pub(crate) fn queue(
+    db: Database,
+    account: i32,
+    owner: i64,
+    outlet: Arc<Mutex<Outlet>>,
+) -> (Queue, SenderLookup) {
+    let (tx, rows) = mpsc::unbounded_channel();
+    let queue = Queue {
+        rows: tx,
+        places: Arc::new(Semaphore::new(LIMIT)),
+        skipped: 0,
+    };
+    let lookup = SenderLookup {
+        db,
+        account,
+        owner,
+        outlet,
+        rows,
+        waiting: IndexMap::new(),
+        paused: None,
+        retry: Retry::from_env(),
+    };
+    (queue, lookup)
+}
 
 impl SenderLookup {
     /// Look up names as messages arrive. Run it beside `drive`.
-    pub async fn run(self, _: &impl Senders) {
-        std::future::pending().await
+    pub async fn run(mut self, source: &impl Senders) {
+        loop {
+            self.settle(source).await;
+            let paused = self.paused.filter(|_| !self.waiting.is_empty());
+            tokio::select! {
+                row = self.rows.recv() => match row {
+                    Some(row) => self.add(row),
+                    None => std::future::pending().await,
+                },
+                () = tokio::time::sleep_until(paused.unwrap_or_else(Instant::now)),
+                    if paused.is_some() => {}
+            }
+        }
     }
 
-    /// Look up every waiting person, then return.
-    pub async fn settle(&mut self, _: &impl Senders) {}
+    /// Look up every waiting person, then return. During a flood wait it
+    /// returns at once and the rows keep waiting.
+    pub async fn settle(&mut self, source: &impl Senders) {
+        loop {
+            self.receive();
+            if self.paused.is_some_and(|end| end > Instant::now()) {
+                return;
+            }
+            let Some((&user, person)) = self.waiting.first_mut() else {
+                return;
+            };
+            let (chat, message) = (person.rows[0].chat, person.rows[0].message);
+            let reply = match message.try_into() {
+                Ok(message) => source.sender(chat, message, user).await,
+                Err(_) => Ok(None),
+            };
+            if let Err(Error::Flood { seconds, .. }) = reply {
+                // As 9.x: so many waits, each at most so long, then no name.
+                let pause = self.retry.after_flood(person.floods, seconds);
+                self.paused = Instant::now().checked_add(pause);
+                person.floods += 1;
+                if person.floods <= self.retry.retries
+                    && Duration::from_secs(seconds.into()) <= self.retry.max_wait
+                {
+                    continue;
+                }
+            }
+            // Rows that arrived during the request share its answer.
+            self.receive();
+            let person = self.waiting.shift_remove(&user).unwrap_or_default();
+            let profile = reply.ok().flatten().filter(|u| u.id == user);
+            self.finish(person.rows, profile).await;
+        }
+    }
+
+    fn receive(&mut self) {
+        while let Ok(row) = self.rows.try_recv() {
+            self.add(row);
+        }
+    }
+
+    fn add(&mut self, row: Unnamed) {
+        self.waiting.entry(row.user).or_default().rows.push(row);
+    }
+
+    /// Write the name into the rows and tell the viewer about those it shows:
+    /// the name for a row that took it, and the end of the wait for any other.
+    /// A failed write leaves the rows without a name.
+    async fn finish(&self, rows: Vec<Unnamed>, profile: Option<types::User>) {
+        if let Some(user) = &profile
+            && rows.iter().any(|r| r.service.is_none())
+        {
+            let _ = store::fill_user(&self.db, self.account, &wire::user(user)).await;
+        }
+        let named = profile.filter(|u| !u.deleted);
+        for batch in rows.chunks(BATCH) {
+            let filled = match &named {
+                Some(user) => store::name_rows(&self.db, self.account, self.owner, user, batch)
+                    .await
+                    .unwrap_or_default(),
+                None => vec![],
+            };
+            for (i, row) in batch.iter().enumerate().filter(|(_, r)| r.shown) {
+                let mut event = None;
+                if filled.get(i) == Some(&true) {
+                    let read = store::name_event(&self.db, self.account, row.chat, row.message);
+                    event = read.await.ok().flatten();
+                }
+                let event = event.unwrap_or_else(
+                    || json!({"chat_id":row.chat,"message_id":row.message,"name_pending":false}),
+                );
+                let outlet = Outlet::of(&self.outlet);
+                outlet
+                    .send(self.account.into(), NotificationType::Edit, row.chat, event)
+                    .await;
+            }
+        }
+    }
+}
+
+impl Outlet {
+    pub(crate) fn of(shared: &Mutex<Self>) -> Self {
+        shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full queue skips lookups and says so once, with their number.
+    #[tokio::test]
+    async fn a_full_queue_counts_what_it_skips_and_reports_once() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let (mut queue, _lookup) = super::queue(db, 1, 100, Arc::default());
+        let mut places: Vec<_> = (0..LIMIT).map(|_| queue.place().unwrap()).collect();
+        for _ in 0..3 {
+            assert!(queue.place().is_none());
+        }
+        // One free place is no end of the rush.
+        places.pop();
+        places.push(queue.place().unwrap());
+        assert!(queue.place().is_none());
+        assert_eq!(queue.skipped, 4);
+        places.truncate(LIMIT / 2 - 1);
+        places.push(queue.place().unwrap());
+        assert_eq!(queue.skipped, 0);
+    }
 }

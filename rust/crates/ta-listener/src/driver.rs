@@ -81,9 +81,18 @@ impl<'a> Listener<'a> {
         let db = self.db.clone();
         let root = self.config.base.media_path.clone();
         let enabled = self.config.base.listener.enable_listener;
+        let lookup = self.lookup.take();
+        // Beside the updates, so a slow request here delays no message.
+        let names = async {
+            match lookup {
+                Some(lookup) => lookup.run(&account.backup()).await,
+                None => std::future::pending().await,
+            }
+        };
         let result = tokio::select! {
             result = self.drive(&mut source, client, shutdown) => result,
             () = ta_assets::emoji::listen(&db, &root, account.backup()), if enabled => unreachable!(),
+            () = names => unreachable!(),
         };
         self.telegram = None;
         result
