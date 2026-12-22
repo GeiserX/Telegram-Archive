@@ -5,7 +5,7 @@ use super::{Catalog, Dialog};
 use crate::Store;
 use std::{collections::HashSet, io, path::Path};
 use ta_backup::Result;
-use ta_config::AccountScopedConfig;
+use ta_config::{AccountScopedConfig, ExactExclusion};
 use ta_db::Database;
 use tokio::fs;
 
@@ -23,6 +23,9 @@ impl Catalog {
             && config.explicitly_excluded(id, kind)
         {
             self.excluded.insert(id);
+            if let Some(exact) = config.account.exact_exclusion(id, kind) {
+                self.exact_exclusions.insert(exact);
+            }
         }
     }
 
@@ -37,15 +40,24 @@ impl Catalog {
             );
             return;
         }
+        let kept = self.excluded.len() - self.exact_exclusions.len();
+        if kept > 0 {
+            eprintln!(
+                "WARNING: EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+            );
+        }
+        if self.exact_exclusions.is_empty() {
+            return;
+        }
         eprintln!(
             "Removing archived data for {} explicitly excluded chat(s).",
-            self.excluded.len()
+            self.exact_exclusions.len()
         );
-        for &chat in &self.excluded {
+        for &chat in &self.exact_exclusions {
             // One failed transaction must not abort capture or remove any files.
             match delete_rows(store, chat).await {
                 Ok(Some(files)) => {
-                    if cleanup(store, &config.base.media_path, chat, &files)
+                    if cleanup(store, &config.base.media_path, chat.id(), &files)
                         .await
                         .is_err()
                     {
@@ -63,7 +75,8 @@ impl Catalog {
 // Explicit child deletes also cover SQLite archives with cascades disabled.
 // Returns the file paths of the deleted media rows, or None if this account
 // does not hold the chat.
-async fn delete_rows(store: &Store, chat: i64) -> Result<Option<Vec<String>>> {
+async fn delete_rows(store: &Store, chat: ExactExclusion) -> Result<Option<Vec<String>>> {
+    let chat = chat.id();
     macro_rules! purge {
         ($begin:expr, $lock:literal) => {{
             let mut tx = $begin;
@@ -455,58 +468,122 @@ mod tests {
     }
 
     async fn exact_exclusions(postgres: bool) {
-        use delete_fixture::{CHANNEL,check,config,fixture};
-        for (id, other, typed) in [(-7,"7","GROUPS_EXCLUDE_CHAT_IDS"), (CHANNEL,"7","CHANNELS_EXCLUDE_CHAT_IDS"), (7,"-7","PRIVATE_EXCLUDE_CHAT_IDS")] {
+        use delete_fixture::{CHANNEL, check, config, fixture};
+        for (id, other, typed) in [
+            (-7, "7", "GROUPS_EXCLUDE_CHAT_IDS"),
+            (CHANNEL, "7", "CHANNELS_EXCLUDE_CHAT_IDS"),
+            (7, "-7", "PRIVATE_EXCLUDE_CHAT_IDS"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let root = root.path();
-            let db = fixture(postgres,"exclude_chat",root,id).await;
+            let db = fixture(postgres, "exclude_chat", root, id).await;
             let mut peer = crate::dialogs::tests::test_peer(id);
             if id == CHANNEL {
-                peer.kind = ta_config::ChatKind { is_channel:true,..Default::default() };
+                peer.kind = ta_config::ChatKind {
+                    is_channel: true,
+                    ..Default::default()
+                };
             }
             // Both backup entry points observe fresh dialogs every run.
             for (key, value, extra, excluded) in [
-                ("EXCLUDE_CHAT_IDS", "", ("EXCLUDE_FOLDER_IDS","7"), false),
-                ("EXCLUDE_CHAT_IDS", "", ("TG_ACCOUNT_2_INCLUDE_FOLDER_IDS","7"), false),
-                ("EXCLUDE_CHAT_IDS",other,("CHAT_TYPES","private,groups,channels"),true),
-                ("EXCLUDE_CHAT_IDS",other,("PRIORITY_CHAT_IDS",id.to_string().as_str()),false),
-                ("EXCLUDE_CHAT_IDS",other,("SKIP_MEDIA_CHAT_IDS",id.to_string().as_str()),false),
-                (typed,other,("INCLUDE_CHAT_IDS",id.to_string().as_str()),false),
-                (if id==7 {"GROUPS_EXCLUDE_CHAT_IDS"} else {"PRIVATE_EXCLUDE_CHAT_IDS"}, id.to_string().as_str(),("CHAT_TYPES","private,groups,channels"),false),
-                (typed,other,("CHAT_TYPES","private,groups,channels"),true),
+                ("EXCLUDE_CHAT_IDS", "", ("EXCLUDE_FOLDER_IDS", "7"), false),
+                (
+                    "EXCLUDE_CHAT_IDS",
+                    "",
+                    ("TG_ACCOUNT_2_INCLUDE_FOLDER_IDS", "7"),
+                    false,
+                ),
+                (
+                    "EXCLUDE_CHAT_IDS",
+                    other,
+                    ("CHAT_TYPES", "private,groups,channels"),
+                    true,
+                ),
+                (
+                    "EXCLUDE_CHAT_IDS",
+                    other,
+                    ("PRIORITY_CHAT_IDS", id.to_string().as_str()),
+                    false,
+                ),
+                (
+                    "EXCLUDE_CHAT_IDS",
+                    other,
+                    ("SKIP_MEDIA_CHAT_IDS", id.to_string().as_str()),
+                    false,
+                ),
+                (
+                    typed,
+                    other,
+                    ("INCLUDE_CHAT_IDS", id.to_string().as_str()),
+                    false,
+                ),
+                (
+                    if id == 7 {
+                        "GROUPS_EXCLUDE_CHAT_IDS"
+                    } else {
+                        "PRIVATE_EXCLUDE_CHAT_IDS"
+                    },
+                    id.to_string().as_str(),
+                    ("CHAT_TYPES", "private,groups,channels"),
+                    false,
+                ),
+                (
+                    typed,
+                    other,
+                    ("CHAT_TYPES", "private,groups,channels"),
+                    true,
+                ),
             ] {
-                let mut cfg = config(root,key,id,value,extra);
-                let store = Store {db:db.clone(), account:2};
+                let mut cfg = config(root, key, id, value, extra);
+                let store = Store {
+                    db: db.clone(),
+                    account: 2,
+                };
                 for enabled in [false, true, true] {
-                    cfg.exclude_delete_existing=enabled;
+                    cfg.exclude_delete_existing = enabled;
                     let mut scope = cfg.for_account(2).unwrap();
                     scope.normalize_filter_ids(&store.chat_ids().await.unwrap());
                     let mut catalog = Catalog::default();
-                    catalog.observe_exclusion(&scope,id,&peer);
-                    catalog.apply_exclusions(&store,&scope).await;
-                    check(&db,root,id,2,2).await;
-                    assert_eq!(catalog.excluded.contains(&id),excluded,"{key}");
+                    catalog.observe_exclusion(&scope, id, &peer);
+                    catalog.apply_exclusions(&store, &scope).await;
+                    check(&db, root, id, 2, 2).await;
+                    assert_eq!(catalog.excluded.contains(&id), excluded, "{key}");
                 }
             }
-            let cfg = config(root,typed,id,other,("CHAT_TYPES","private,groups,channels"));
-            let store = Store {db:db.clone(), account:1};
+            let cfg = config(
+                root,
+                typed,
+                id,
+                other,
+                ("CHAT_TYPES", "private,groups,channels"),
+            );
+            let store = Store {
+                db: db.clone(),
+                account: 1,
+            };
             let scope = cfg.for_account(1).unwrap();
             let mut catalog = Catalog::default();
-            catalog.observe_exclusion(&scope,id,&peer);
-            catalog.apply_exclusions(&store,&scope).await;
-            check(&db,root,id,1,1).await;
+            catalog.observe_exclusion(&scope, id, &peer);
+            catalog.apply_exclusions(&store, &scope).await;
+            check(&db, root, id, 1, 1).await;
         }
     }
 
     #[tokio::test]
     async fn sqlite_exact_exclusions() {
-        if !delete_fixture::inspect_warnings("dialogs::exclusions::tests::sqlite_exact_exclusions","EXCLUDE_DELETE_EXISTING",12) {
+        if !delete_fixture::inspect_warnings(
+            "dialogs::exclusions::tests::sqlite_exact_exclusions",
+            "EXCLUDE_DELETE_EXISTING",
+            12,
+        ) {
             exact_exclusions(false).await;
         }
     }
     #[tokio::test]
     #[ignore = "requires the private databases from ci/integration.sh"]
-    async fn postgres_exact_exclusions() { exact_exclusions(true).await; }
+    async fn postgres_exact_exclusions() {
+        exact_exclusions(true).await;
+    }
 
     async fn sqlite() -> Database {
         let db = Database::connect("sqlite::memory:").await.unwrap();

@@ -75,7 +75,7 @@ Telegram sometimes cannot resolve an id the session has not seen yet. This is us
 
 The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan. An interrupted scan does not put new ids on that list.
 
-Unlike 9.15.1, the backup keeps separately configured ids in include and exclude lists even when only one chat with that number is archived. It looks for each exact [CHAT_IDS] entry. On every run, it reports missing entries that share a number with another configured chat separately from other misses, using counts only.
+Unlike 9.15.1, the backup keeps different forms of the same number separate across all of an account’s chat id lists, including global and per-type include and exclude lists, `PRIORITY_CHAT_IDS` and `SKIP_MEDIA_CHAT_IDS`. It looks for each exact [CHAT_IDS] entry. If only one other form turns up, the backup can use it unless that form is separately listed in [CHAT_IDS], reserved by a followed migration or listed in any exclude list. An exact [CHAT_IDS] match still wins over an exclusion. The log gives a count for corrections during discovery. On every run, it reports missing entries that share a number with another configured chat separately from other misses, using counts only.
 
 ### Type-based mode
 
@@ -83,7 +83,7 @@ Type-based mode applies when [CHAT_IDS] is empty. The backup lists your regular 
 
 1. A chat in [GLOBAL_EXCLUDE_CHAT_IDS] is skipped.
 2. A chat in the exclude list for its type is skipped. The lists are [PRIVATE_EXCLUDE_CHAT_IDS], [GROUPS_EXCLUDE_CHAT_IDS] and [CHANNELS_EXCLUDE_CHAT_IDS].
-3. If [GLOBAL_INCLUDE_CHAT_IDS] or [GLOBAL_INCLUDE_FOLDER_IDS] is set, a chat is captured only when it is in one of them. [CHAT_TYPES] and the per-type include lists are ignored.
+3. If [GLOBAL_INCLUDE_CHAT_IDS] or [GLOBAL_INCLUDE_FOLDER_IDS] is set, a chat is captured only when it is in one of them. [CHAT_TYPES] and the per-type include lists are ignored. Unlike 9.15.1, this rule also applies to archived dialogs and chats fetched directly by id.
 4. If the include list for the chat's type is set, only the chats in that list are captured for that type. This holds even when the type is missing from [CHAT_TYPES]. The per-type lists are [PRIVATE_INCLUDE_CHAT_IDS], [GROUPS_INCLUDE_CHAT_IDS] and [CHANNELS_INCLUDE_CHAT_IDS], plus the matching folder variables.
 5. Otherwise [CHAT_TYPES] decides.
 
@@ -175,7 +175,7 @@ To find an id, run one backup first. Then use any of these:
 - The viewer's chat list shows `ID:` on each chat.
 - The chat info panel in the viewer shows the id as **Telegram ID**.
 
-At the start of a backup, a positive id in a filter list is corrected to its `-100` form if that is the only matching chat in the archive and the list does not already contain that form. If you configured both ids, the backup keeps both.
+At the start of a backup, an id is corrected only if one archived chat matches its number and no other form of that number appears in any chat id list for this account. Repeating the same id in several lists still allows correction. The log gives counts of corrected entries and entries missing from the archive, without listing ids.
 
 !!! danger "A typo in an id list stops startup"
     Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup with Python's generic `invalid literal for int()` error. The error does not say which variable is wrong, so check every id list when you see it.
@@ -241,7 +241,9 @@ A chat that becomes excluded keeps what the archive already holds. To delete it,
 EXCLUDE_DELETE_EXISTING=true
 ```
 
-On each run, the backup checks every chat in an exclude list. If the chat appears in that run's dialog lists, the backup deletes:
+Only an exact chat id in this account's global or matching per-type exclude list can delete data. If the backup corrected an id, it still skips the chat, keeps the data and warns once per run. Unlike 9.15.1, an unmatched exclude entry stays separate from a different id you configured with the same number. The other chat can still be backed up. A warning gives the count, even when deletion is off. To delete it, enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group).
+
+If an exactly excluded chat appears in that run's dialog lists, the backup deletes:
 
 - its messages, message versions, reactions and reaction history
 - its media rows and their transcripts

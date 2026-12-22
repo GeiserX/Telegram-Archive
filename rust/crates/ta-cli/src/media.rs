@@ -106,42 +106,49 @@ pub(crate) async fn maintain(
     Ok(())
 }
 
-async fn skipped(db: &Database, account: i32, mut ids: Ids) -> Result<Ids, sqlx::Error> {
-    if !ids.is_empty() {
+async fn skipped(
+    db: &Database,
+    account: i32,
+    input: &ta_config::AccountConfig,
+) -> Result<Ids, sqlx::Error> {
+    let mut filters = input.filters.clone();
+    if !filters.skip_media_chat_ids.is_empty() {
         let chats: Vec<(i64,)> = rows!(
             db,
             fetch_all,
             "SELECT id FROM chats WHERE account_id=$1",
             account
         )?;
-        ta_config::normalize_chat_ids(&mut ids, &chats.into_iter().map(|(id,)| id).collect());
+        filters.normalize_filter_ids(&chats.into_iter().map(|(id,)| id).collect());
     }
-    Ok(ids)
+    Ok(filters.skip_media_chat_ids)
 }
 
 async fn cleanup(
     db: &Database,
     cfg: &ta_config::Config,
     report: &ta_capture::Report,
+    input: &ta_config::AccountConfig,
     skip: &Ids,
 ) -> ta_backup::Result<()> {
     if !cfg.media.skip_media_delete_existing || skip.is_empty() {
         return Ok(());
     }
+    let kept = skip.difference(&input.filters.skip_media_chat_ids).count();
+    if kept > 0 {
+        ta_say::err!(
+            "WARNING: SKIP_MEDIA_DELETE_EXISTING kept media for {kept} skipped chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+        );
+    }
     // Capture already applied the account's filters. Defer inaccessible
     // dialogs until a sweep can actually read them.
     let policy = CleanupPolicy {
-        skip_media_chat_ids: report
-            .completed
-            .iter()
-            .copied()
-            .filter(|id| skip.contains(id))
-            .collect(),
+        skip_media_chat_ids: input.exact_media_skips(&report.completed),
         skip_media_delete_existing: true,
         ..Default::default()
     };
     let mut failed = 0;
-    for &chat in &policy.skip_media_chat_ids {
+    for chat in policy.skip_media_chat_ids.chats() {
         failed += ta_media_db::cleanup_skipped_chat(
             db,
             &cfg.media_path,
@@ -188,13 +195,13 @@ pub async fn sweep(
         }
     }
     let index = scope.account.index;
-    let skip = scope.skip_media_chat_ids.clone();
+    let input = scope.account;
     let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
     let root = &cfg.media_path;
-    let skip = skipped(&db, report.account_id, skip)
+    let skip = skipped(&db, report.account_id, input)
         .await
         .map_err(ta_backup::Error::from)?;
-    cleanup(&db, cfg, &report, &skip).await?;
+    cleanup(&db, cfg, &report, input, &skip).await?;
     let source = client.backup().with_retry(Retry {
         retries: 3,
         max_wait: std::time::Duration::from_secs(media.media_flood_sleep_threshold.max(0) as u64),

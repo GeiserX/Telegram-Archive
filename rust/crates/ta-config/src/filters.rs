@@ -225,9 +225,8 @@ impl AccountFilters {
         self.should_backup_chat_type(kind)
     }
 
-    pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
-        let mut counts = (0, 0);
-        for set in [
+    fn chat_id_lists(&mut self) -> [&mut Ids; 11] {
+        [
             &mut self.chat_ids,
             &mut self.priority_chat_ids,
             &mut self.skip_media_chat_ids,
@@ -239,8 +238,48 @@ impl AccountFilters {
             &mut self.groups.exclude_ids,
             &mut self.channels.include_ids,
             &mut self.channels.exclude_ids,
-        ] {
-            let (corrected, unresolved) = normalize_chat_ids(set, existing);
+        ]
+    }
+
+    pub fn exclude_ids(&self) -> Ids {
+        [&self.global, &self.private, &self.groups, &self.channels]
+            .into_iter()
+            .flat_map(|scope| scope.exclude_ids.iter().copied())
+            .collect()
+    }
+
+    /// Entries protected from correction because a different configured
+    /// spelling already identifies a chat in this account's archive.
+    pub fn conflicting_entries(&mut self, existing: &Ids) -> (usize, usize) {
+        let configured = self
+            .chat_id_lists()
+            .iter()
+            .flat_map(|set| set.iter().copied())
+            .collect::<Ids>();
+        let count = |set: &Ids| {
+            set.iter()
+                .filter(|&&id| {
+                    !existing.contains(&id)
+                        && forms(id).any(|other| {
+                            existing.contains(&other)
+                                && configured.contains(&other)
+                                && !set.contains(&other)
+                        })
+                })
+                .count()
+        };
+        (count(&self.skip_media_chat_ids), count(&self.exclude_ids()))
+    }
+
+    pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
+        // Snapshot before changing any list. A repeated ID is one spelling,
+        // even if it appears in both CHAT_IDS and SKIP_MEDIA_CHAT_IDS.
+        let whitelist = self.whitelist_mode();
+        let sets = self.chat_id_lists();
+        let configured: Ids = sets.iter().flat_map(|set| set.iter().copied()).collect();
+        let mut counts = (0, 0);
+        for set in sets {
+            let (corrected, unresolved) = normalize_list(set, existing, &configured, whitelist);
             counts.0 += corrected;
             counts.1 += unresolved;
         }
@@ -253,6 +292,24 @@ const MARK: i64 = 1_000_000_000_000;
 /// Only correct a unique alternative that is not separately configured.
 /// A user, group and channel can share the same bare number.
 pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
+    let configured = set.clone();
+    normalize_list(set, existing, &configured, false)
+}
+
+fn forms(id: i64) -> impl Iterator<Item = i64> {
+    let bare = if id < -MARK { -(id + MARK) } else { id.abs() };
+    [Some(bare), Some(-bare), (-MARK).checked_sub(bare)]
+        .into_iter()
+        .flatten()
+        .filter(move |_| bare > 0)
+}
+
+fn normalize_list(
+    set: &mut Ids,
+    existing: &Ids,
+    configured: &Ids,
+    whitelist: bool,
+) -> (usize, usize) {
     let mut counts = (0, 0);
     *set = set
         .iter()
@@ -261,18 +318,20 @@ pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
             if existing.contains(&id) {
                 return id;
             }
-            let bare = if id < -MARK { -(id + MARK) } else { id.abs() };
-            if bare > 0 {
-                let mut matches = [Some(bare), Some(-bare), (-MARK).checked_sub(bare)]
-                    .into_iter()
-                    .flatten()
-                    .filter(|x| existing.contains(x));
-                if let (Some(found), None) = (matches.next(), matches.next())
-                    && !set.contains(&found)
-                {
-                    counts.0 += 1;
-                    return found;
+            let mut others = forms(id)
+                .filter(|&x| x != id && configured.contains(&x))
+                .peekable();
+            if others.peek().is_some() {
+                // Whitelist discovery still looks for each exact peer.
+                if whitelist || !others.any(|x| existing.contains(&x)) {
+                    counts.1 += 1;
                 }
+                return id;
+            }
+            let mut matches = forms(id).filter(|x| existing.contains(x));
+            if let (Some(found), None) = (matches.next(), matches.next()) {
+                counts.0 += 1;
+                return found;
             }
             counts.1 += 1;
             id

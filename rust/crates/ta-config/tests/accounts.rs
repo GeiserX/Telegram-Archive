@@ -631,25 +631,55 @@ fn filter_normalization_preserves_separately_configured_peers() {
 #[test]
 fn account_wide_corrections_never_merge_distinct_configured_peers() {
     let channel = -1_000_000_000_007;
-    let mut pair = Ids::from([-7,7]);
-    normalize_chat_ids(&mut pair,&Ids::from([channel]));
-    assert_eq!(pair,Ids::from([-7,7]),"two configured peers became an unrelated channel");
-    for key in ["CHAT_IDS","PRIORITY_CHAT_IDS","SKIP_MEDIA_CHAT_IDS","INCLUDE_CHAT_IDS","EXCLUDE_CHAT_IDS",
-        "PRIVATE_INCLUDE_CHAT_IDS","GROUPS_INCLUDE_CHAT_IDS","CHANNELS_INCLUDE_CHAT_IDS",
-        "PRIVATE_EXCLUDE_CHAT_IDS","GROUPS_EXCLUDE_CHAT_IDS","CHANNELS_EXCLUDE_CHAT_IDS"] {
-        let anchor = if key=="PRIORITY_CHAT_IDS" { "CHAT_IDS" } else { "PRIORITY_CHAT_IDS" };
-        for (value,expected) in [("7",channel),("-7",7),("-1000000000007",7)] {
-            let cfg=Config::from_map([(anchor,"7"),(key,value)]).unwrap();
-            let mut scope=cfg.for_account(1).unwrap();
+    let mut pair = Ids::from([-7, 7]);
+    normalize_chat_ids(&mut pair, &Ids::from([channel]));
+    assert_eq!(
+        pair,
+        Ids::from([-7, 7]),
+        "two configured peers became an unrelated channel"
+    );
+    for key in [
+        "CHAT_IDS",
+        "PRIORITY_CHAT_IDS",
+        "SKIP_MEDIA_CHAT_IDS",
+        "INCLUDE_CHAT_IDS",
+        "EXCLUDE_CHAT_IDS",
+        "PRIVATE_INCLUDE_CHAT_IDS",
+        "GROUPS_INCLUDE_CHAT_IDS",
+        "CHANNELS_INCLUDE_CHAT_IDS",
+        "PRIVATE_EXCLUDE_CHAT_IDS",
+        "GROUPS_EXCLUDE_CHAT_IDS",
+        "CHANNELS_EXCLUDE_CHAT_IDS",
+    ] {
+        let anchor = if key == "PRIORITY_CHAT_IDS" {
+            "CHAT_IDS"
+        } else {
+            "PRIORITY_CHAT_IDS"
+        };
+        for (value, expected) in [("7", channel), ("-7", 7), ("-1000000000007", 7)] {
+            let cfg = Config::from_map([(anchor, "7"), (key, value)]).unwrap();
+            let mut scope = cfg.for_account(1).unwrap();
             scope.normalize_filter_ids(&Ids::from([channel]));
-            assert_eq!(if anchor=="CHAT_IDS" {&scope.chat_ids} else {&scope.priority_chat_ids}, &Ids::from([expected]), "{key}={value}");
+            assert_eq!(
+                if anchor == "CHAT_IDS" {
+                    &scope.chat_ids
+                } else {
+                    &scope.priority_chat_ids
+                },
+                &Ids::from([expected]),
+                "{key}={value}"
+            );
         }
     }
 }
 
 #[test]
 fn type_filters_do_not_report_a_separately_configured_spelling_as_unresolved() {
-    let cfg=Config::from_map([("INCLUDE_CHAT_IDS","7,-7,9")]).unwrap();
-    let mut scope=cfg.for_account(1).unwrap();
-    assert_eq!(scope.normalize_filter_ids(&Ids::from([-7])), (0,1),"only 9 is missing");
+    let cfg = Config::from_map([("INCLUDE_CHAT_IDS", "7,-7,9")]).unwrap();
+    let mut scope = cfg.for_account(1).unwrap();
+    assert_eq!(
+        scope.normalize_filter_ids(&Ids::from([-7])),
+        (0, 1),
+        "only 9 is missing"
+    );
 }

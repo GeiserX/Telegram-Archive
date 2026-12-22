@@ -467,7 +467,11 @@ async fn skip_cleanup_is_gated_transactional_and_keeps_another_accounts_absolute
     .await
     .unwrap();
     let mut policy = CleanupPolicy {
-        skip_media_chat_ids: [7].into(),
+        skip_media_chat_ids: ta_config::Config::from_map([("SKIP_MEDIA_CHAT_IDS", "7")])
+            .unwrap()
+            .account(1)
+            .unwrap()
+            .exact_media_skips(&[7]),
         ..Default::default()
     };
     assert_eq!(
@@ -695,7 +699,11 @@ async fn postgres_paged_repair_and_scoped_cleanup() {
         CREATE TRIGGER hold BEFORE DELETE ON media FOR EACH ROW EXECUTE FUNCTION hold_media();").await;
     fs::write(f.root().join("7/remove"), b"gone").unwrap();
     let policy = CleanupPolicy {
-        skip_media_chat_ids: [7].into(),
+        skip_media_chat_ids: ta_config::Config::from_map([("SKIP_MEDIA_CHAT_IDS", "7")])
+            .unwrap()
+            .account(1)
+            .unwrap()
+            .exact_media_skips(&[7]),
         skip_media_delete_existing: true,
         ..Default::default()
     };

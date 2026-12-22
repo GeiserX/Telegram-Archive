@@ -124,7 +124,26 @@ pub async fn sweep(
 }
 
 fn normalize_capture(config: &mut AccountScopedConfig<'_>, archived: &ta_config::Ids) {
-    config.normalize_filter_ids(archived);
+    let (skips, excludes) = config.filters.conflicting_entries(archived);
+    if skips > 0 && config.base.media.download_media {
+        let noun = if skips == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {skips} {noun} in SKIP_MEDIA_CHAT_IDS did not match an archived chat, but another configured chat has the same number. Its media is still downloaded. To skip it, write its full ID as shown in the archive."
+        );
+    }
+    if excludes > 0 && !config.whitelist_mode() {
+        let noun = if excludes == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {excludes} {noun} in the exclude lists did not match an archived chat, but another configured chat has the same number. It is still eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
+        );
+    }
+    let (corrected, unresolved) = config.normalize_filter_ids(archived);
+    if corrected > 0 {
+        eprintln!("Capture filters: auto-corrected {corrected} configured ID(s).");
+    }
+    if unresolved > 0 {
+        eprintln!("Capture filters: {unresolved} configured ID(s) not in the archive yet.");
+    }
 }
 
 /// Transfer a gap attachment with reference checks and the media parallel policy.

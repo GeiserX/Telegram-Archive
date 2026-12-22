@@ -79,7 +79,7 @@ On every run, `YOUTUBE_VIDEOS_DELETE_EXISTING=true` deletes the preview videos t
 
 ### Skip media for some chats
 
-`SKIP_MEDIA_CHAT_IDS` lists chats whose text is archived without media. `SKIP_MEDIA_DELETE_EXISTING=true` also deletes the media rows and files these chats already have. It runs once per process for each chat and cannot be undone. The backup deletes the rows first, then the recorded files and symlinks in the chat folder, and removes the folder when it is empty. A file or symlink that a row of another account still names stays, because every account's copy of a chat shares one chat folder. It keeps the files in `media/_shared`.
+`SKIP_MEDIA_CHAT_IDS` lists chats whose text is archived without media. `SKIP_MEDIA_DELETE_EXISTING=true` deletes existing media only for a chat whose exact id you entered in this account's skip list and whose backup completed. If the backup corrected an id, it still skips downloads, keeps the existing media and warns once per run. To delete the media, enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group). Unlike 9.15.1, if you list the same number under a different id in another chat filter, the backup keeps the ids separate. Media for that other chat still downloads if enabled. A warning gives the count even when deletion is off. Deletion cannot be undone. The backup deletes the rows first, then the recorded files and symlinks in the chat folder, and removes the folder when it is empty. A file or symlink that a row of another account still names stays, because every account's copy of a chat shares one chat folder. It keeps the files in `media/_shared`.
 
 ### Chat descriptions
 
