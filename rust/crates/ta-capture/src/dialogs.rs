@@ -137,6 +137,7 @@ impl Dialog {
 struct Rule {
     id: i32,
     title: String,
+    emoticon: Option<String>,
     include: Ids,
     exclude: Ids,
     groups: bool,
@@ -166,7 +167,10 @@ impl Rule {
                 f.title,
                 f.pinned_peers,
                 f.include_peers,
-                Self::default(),
+                Self {
+                    emoticon: f.emoticon,
+                    ..Self::default()
+                },
             ),
             e::DialogFilter::Filter(f) => (
                 f.id,
@@ -181,6 +185,7 @@ impl Rule {
                     contacts: f.contacts,
                     others: f.non_contacts,
                     exclude_archived: f.exclude_archived,
+                    emoticon: f.emoticon,
                     ..Self::default()
                 },
             ),
@@ -348,6 +353,7 @@ impl Catalog {
             .map(|r| Folder {
                 id: r.id,
                 title: r.title.clone(),
+                emoticon: r.emoticon.clone(),
                 chat_ids: chats
                     .iter()
                     .filter_map(|(id, kind, archived, bot)| {
@@ -2596,7 +2602,7 @@ mod tests {
                     entities: vec![],
                 }
                 .into(),
-                emoticon: None,
+                emoticon: Some("🚪".into()),
                 color: None,
                 pinned_peers: vec![
                     t::InputPeerChat { chat_id: 1 }.into(),
@@ -2612,6 +2618,7 @@ mod tests {
             7,
         )
         .unwrap();
+        assert_eq!(rule.emoticon.as_deref(), Some("🚪"));
         assert!(rule.matches(-1, "group", true, false, false));
         assert!(rule.matches(-4, "group", false, false, false));
         assert!(!rule.matches(-4, "group", true, false, false));

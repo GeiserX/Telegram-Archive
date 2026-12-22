@@ -39,6 +39,7 @@ struct Transport {
     archived_only: bool,
     forum: bool,
     folders_unavailable: bool,
+    folder_icon: Option<String>,
     topic_calls: usize,
     pin_calls: usize,
     transfers: usize,
@@ -70,6 +71,7 @@ impl Transport {
             archived_only: false,
             forum: false,
             folders_unavailable: false,
+            folder_icon: None,
             topic_calls: 0,
             pin_calls: 0,
             transfers: 0,
@@ -176,6 +178,7 @@ impl Client for Transport {
         Ok(vec![Folder {
             id: 4,
             title: "One".into(),
+            emoticon: self.folder_icon.clone(),
             chat_ids: vec![44, 45],
         }])
     }
@@ -2282,6 +2285,30 @@ async fn unavailable_folders_keep_membership_while_history_advances() {
     .await
     .unwrap();
     assert_eq!(state, (8, 1, 1));
+}
+
+#[tokio::test]
+async fn a_folder_icon_is_stored_changed_and_removed() {
+    let (_db, pool, _dir, archive) = setup().await;
+    let long = "x".repeat(51);
+    for (id, icon, stored) in [
+        (7, Some("🐱"), Some("🐱")),
+        (8, Some("🎓"), Some("🎓")),
+        (9, Some(long.as_str()), Some(&long[..50])),
+        (10, None, None),
+    ] {
+        let mut client = Transport::new(vec![message(id)]);
+        client.folder_icon = icon.map(Into::into);
+        archive
+            .sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let icon: Option<String> = sqlx::query_scalar("SELECT emoticon FROM chat_folders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(icon.as_deref(), stored);
+    }
 }
 
 #[tokio::test]

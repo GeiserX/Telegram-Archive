@@ -167,6 +167,8 @@ pub struct MediaMetadata {
 pub struct Folder {
     pub id: i32,
     pub title: String,
+    /// The icon chosen for the folder, an emoji.
+    pub emoticon: Option<String>,
     pub chat_ids: Vec<i64>,
 }
 

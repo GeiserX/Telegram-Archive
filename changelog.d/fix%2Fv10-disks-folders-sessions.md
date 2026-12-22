@@ -1,0 +1,1 @@
+- A backup stores the icon of a chat folder again, and updates it when it changes or is removed.
