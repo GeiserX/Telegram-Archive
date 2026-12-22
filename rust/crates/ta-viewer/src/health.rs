@@ -49,7 +49,7 @@ impl DatabaseProbe {
 
     /// Accept SQLAlchemy URLs, where three slashes precede a relative SQLite path.
     pub fn from_url(url: &str) -> Result<Self, &'static str> {
-        const INVALID: &str = "Invalid DATABASE_URL";
+        const INVALID: &str = "Invalid DATABASE_URL (percent-encode @ / ? # in the password)";
         if let Some((scheme, rest)) = url.split_once(':')
             && matches!(scheme, "sqlite" | "sqlite+aiosqlite")
         {

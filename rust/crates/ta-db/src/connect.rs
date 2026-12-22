@@ -70,13 +70,7 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
         }
         _ => match rest[..end].rfind('@') {
             Some(at) => (&rest[..at], None, &rest[at + 1..]),
-            None => {
-                let before_query = rest.split_once('?').map_or(rest, |(h, _)| h);
-                if before_query.contains('@') {
-                    return Err(Error::AmbiguousUrl);
-                }
-                return Ok(rest.to_owned());
-            }
+            None => return Ok(rest.to_owned()),
         },
     };
     // `db.invalid?sslmode=require&application_name=a@other.example` reads
@@ -85,19 +79,10 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
     if user.contains('?') {
         return Err(Error::AmbiguousUrl);
     }
-    // Refuse any raw `@` remaining before `?` (host or database path), and
-    // refuse `password@X?...@...` when there is no `/` before `?` so a raw `@`
-    // in a password cannot shift into the host, database name, or query.
-    let (before_query, after_query) = match host.split_once('?') {
-        Some((h, q)) => (h, Some(q)),
-        None => (host, None),
-    };
-    if before_query.contains('@')
-        || (password.is_some()
-            && !before_query.contains('/')
-            && after_query.is_some_and(|q| q.contains('@')))
-    {
-        return Err(Error::AmbiguousUrl);
+    // `make_url` would read a later raw `@` as part of the host name, which
+    // no server has, so 9.x could not connect with such a URL either.
+    if host[..host.find(['/', '?']).unwrap_or(host.len())].contains('@') {
+        return Err(Error::InvalidUrl);
     }
     let encode = |raw: &str| {
         let decoded = percent_decode_str(raw).decode_utf8_lossy();
@@ -111,6 +96,32 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
     out.push('@');
     out.push_str(host);
     Ok(out)
+}
+
+/// Whether no raw `@` remains anywhere after the userinfo that
+/// `encoded_userinfo` consumes (or anywhere in `rest` when it consumes none).
+/// When a raw `@` remains, a password ending at a later `@` could have spilled
+/// into host, port, path, or query, so callers hide the address and any driver
+/// or server text.
+fn postgres_url_unambiguous(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !matches!(
+        scheme,
+        "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
+    ) {
+        return false;
+    }
+    let end = rest.find([':', '/']).unwrap_or(rest.len());
+    let tail = match rest[end..].strip_prefix(':') {
+        Some(after) if after.contains('@') => after.split_once('@').map_or(rest, |(_, host)| host),
+        _ => match rest[..end].rfind('@') {
+            Some(at) => &rest[at + 1..],
+            None => rest,
+        },
+    };
+    !tail.contains('@')
 }
 
 /// The query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
@@ -494,7 +505,16 @@ async fn ambiguous_postgres_urls_hide_location_and_open_error() {
             "<database URL hidden>",
             "{url}"
         );
-        let err = with_timeout(url, 1.0).await.unwrap_err();
+        let err = match postgres_options(url) {
+            Ok(opts) => postgres(
+                opts.disable_statement_logging(),
+                Duration::from_secs(1),
+                postgres_url_unambiguous(url),
+            )
+            .await
+            .unwrap_err(),
+            Err(e) => e,
+        };
         let text = format!("{err} {err:?}");
         for start in 0..secret.len().saturating_sub(2) {
             let piece = &secret[start..start + 3];
@@ -566,11 +586,27 @@ fn generated_special_chars_in_secret_never_leak_any_3char_piece() {
         for v in &variants {
             let url = tmpl.replace("{}", v);
             let loc = safe_database_location(&url);
+            let open_text = postgres_options(&url).ok().map(|opts| {
+                let simulated = sqlx::Error::Protocol(format!(
+                    "database \"{}\" on \"{}\" for role \"{}\" does not exist",
+                    opts.get_database().unwrap_or_default(),
+                    opts.get_host(),
+                    opts.get_username(),
+                ));
+                let err = postgres_open_failed(&opts, postgres_url_unambiguous(&url), simulated);
+                format!("{err} {err:?}")
+            });
             for piece in &pieces {
                 assert!(
                     !loc.contains(piece),
                     "safe_database_location leaked {piece:?} for {url}: {loc}"
                 );
+                if let Some(ref text) = open_text {
+                    assert!(
+                        !text.contains(piece),
+                        "postgres_open_failed leaked {piece:?} for {url}: {text}"
+                    );
+                }
             }
         }
     }
@@ -642,7 +678,14 @@ pub(crate) fn target(url: &str) -> Result<Target<'_>> {
 pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     let db = match target(url)? {
         Target::Sqlite(target, options) => sqlite(target, *options, timeout, ACQUIRE).await,
-        Target::Postgres(opts) => postgres(opts.disable_statement_logging(), ACQUIRE).await,
+        Target::Postgres(opts) => {
+            postgres(
+                opts.disable_statement_logging(),
+                ACQUIRE,
+                postgres_url_unambiguous(url),
+            )
+            .await
+        }
     }?;
     match &db {
         Database::Sqlite(pool) => {
@@ -779,8 +822,18 @@ const ACQUIRE: Duration = Duration::from_secs(30);
 /// Bounds the one diagnostic attempt made after a pool timeout.
 const PROBE: Duration = Duration::from_secs(5);
 
-async fn postgres(opts: PgConnectOptions, acquire: Duration) -> Result<Database> {
-    let target = postgres_target(&opts);
+fn postgres_open_failed(opts: &PgConnectOptions, safe: bool, error: sqlx::Error) -> Error {
+    if safe {
+        let cause = sqlx_cause(&error);
+        open_failed(postgres_target(opts), cause, error.into())
+    } else {
+        let kind: Error = error.into();
+        let cause = format!("{kind}; percent-encode @ / ? # in the password");
+        open_failed("<database URL hidden>", cause, kind)
+    }
+}
+
+async fn postgres(opts: PgConnectOptions, acquire: Duration, safe: bool) -> Result<Database> {
     let pool = PgPoolOptions::new()
         .max_connections(15)
         .acquire_timeout(acquire)
@@ -813,9 +866,9 @@ async fn postgres(opts: PgConnectOptions, acquire: Duration) -> Result<Database>
                 .ok()
                 .flatten()
                 .unwrap_or(sqlx::Error::PoolTimedOut);
-            Err(open_failed(target, sqlx_cause(&error), error.into()))
+            Err(postgres_open_failed(&opts, safe, error))
         }
-        Err(error) => Err(open_failed(target, sqlx_cause(&error), error.into())),
+        Err(error) => Err(postgres_open_failed(&opts, safe, error)),
     }
 }
 
@@ -831,7 +884,7 @@ fn open_io(target: impl ToString, error: std::io::Error) -> Error {
 
 fn open_failed(target: impl ToString, cause: impl ToString, kind: Error) -> Error {
     Error::OpenAt {
-        target: target.to_string(),
+        target: sanitize_display(&target.to_string()),
         cause: cause.to_string(),
         kind: Box::new(kind),
     }
@@ -874,7 +927,9 @@ fn postgres_target(opts: &PgConnectOptions) -> String {
 /// Format a database URL strictly from its parsed connection options, with no
 /// password, no query string, and control characters replaced by spaces.
 pub fn safe_database_location(url: &str) -> String {
-    if let Ok(opts) = postgres_options(url) {
+    if postgres_url_unambiguous(url)
+        && let Ok(opts) = postgres_options(url)
+    {
         let host = match opts.get_socket() {
             Some(socket) => sanitize_display(&socket.display().to_string()),
             None => {
@@ -1017,8 +1072,8 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus>
         }
         Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
             let opts = postgres_options(url)?.disable_statement_logging();
-            let failed =
-                |e: sqlx::Error| open_failed(postgres_target(&opts), e.to_string(), e.into());
+            let safe = postgres_url_unambiguous(url);
+            let failed = |e: sqlx::Error| postgres_open_failed(&opts, safe, e);
             let mut conn = opts.connect().await.map_err(failed)?;
             sqlx::query("SET default_transaction_read_only = on")
                 .execute(&mut conn)
@@ -1340,7 +1395,9 @@ mod tests {
     async fn a_postgres_open_error_names_the_cause_and_never_the_password() {
         // Port 1 refuses the connection without any server.
         let (opts, secret) = fake_server("127.0.0.1:1");
-        let error = postgres(opts, Duration::from_secs(1)).await.unwrap_err();
+        let error = postgres(opts, Duration::from_secs(1), true)
+            .await
+            .unwrap_err();
         let message = error.to_string();
         assert!(
             message.starts_with("could not open archive database archive@127.0.0.1:1/archive: "),
@@ -1369,7 +1426,7 @@ mod tests {
         });
         let (opts, _) = fake_server(&host);
         let bound = Duration::from_secs(1) + PROBE + Duration::from_secs(10);
-        let error = tokio::time::timeout(bound, postgres(opts, Duration::from_secs(1)))
+        let error = tokio::time::timeout(bound, postgres(opts, Duration::from_secs(1), true))
             .await
             .expect("the diagnostic attempt must be bounded")
             .unwrap_err();

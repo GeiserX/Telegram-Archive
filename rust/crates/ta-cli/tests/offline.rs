@@ -2141,18 +2141,18 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         let head = format!("kx{tag}{label}");
         let tail = format!("zq{tag}{label}");
         url_cases.push((
-            format!("postgresql://alice:{head}{raw_sep}{tail}@127.0.0.1:1/archive"),
+            format!("postgresql://alice:{head}{raw_sep}{tail}@db.invalid:1/archive"),
             vec![head.clone(), tail.clone()],
         ));
         url_cases.push((
-            format!("postgresql://alice:{head}{enc_sep}{tail}@127.0.0.1:1/archive"),
+            format!("postgresql://alice:{head}{enc_sep}{tail}@db.invalid:1/archive"),
             vec![head, tail],
         ));
     }
     // Digits-only password prefix with raw `/`
     let dig_tail = format!("dg{tag}pw");
     url_cases.push((
-        format!("postgresql://alice:1234/{dig_tail}@127.0.0.1:1/archive"),
+        format!("postgresql://alice:1234/{dig_tail}@db.invalid:1/archive"),
         vec![dig_tail],
     ));
     // Query secrets: sslpassword, options, passfile, password
@@ -2162,7 +2162,7 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
     {
         let tok = format!("qk{tag}v{i}z");
         url_cases.push((
-            format!("postgresql://alice@127.0.0.1:1/archive?{key}={tok}"),
+            format!("postgresql://alice@db.invalid:1/archive?{key}={tok}"),
             vec![tok],
         ));
     }
@@ -2175,15 +2175,15 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
     let bad_pw = format!("bd{tag}pw");
     url_cases.push((format!("host=127.0.0.1 password={bad_pw}"), vec![bad_pw]));
     for (suffix, template) in [
-        ("a", "postgresql:///alice:{}@127.0.0.1:1/archive"),
-        ("b", "postgresql://al/ice:{}@127.0.0.1:1/archive"),
-        ("c", "postgresql://alice:p@{}/rt@127.0.0.1:1/archive"),
-        ("d", "postgresql://alice:p@{}?rt@127.0.0.1:1/archive"),
-        ("e", "postgresql://alice:p@{}?host=rt@127.0.0.1:1/archive"),
-        ("f", "postgresql://alice:p@{}?user=rt@127.0.0.1:1/archive"),
-        ("g", "postgresql://alice:p@{}/rt?r@127.0.0.1:1/a"),
-        ("h", "postgresql:///alice:{}?rt@127.0.0.1:1/a"),
-        ("i", "postgresql://al/ice:{}?rt@127.0.0.1:1/a"),
+        ("a", "postgresql:///alice:{}@db.invalid:1/archive"),
+        ("b", "postgresql://al/ice:{}@db.invalid:1/archive"),
+        ("c", "postgresql://alice:p@{}/rt@db.invalid:1/archive"),
+        ("d", "postgresql://alice:p@{}?rt@db.invalid:1/archive"),
+        ("e", "postgresql://alice:p@{}?host=rt@db.invalid:1/archive"),
+        ("f", "postgresql://alice:p@{}?user=rt@db.invalid:1/archive"),
+        ("g", "postgresql://alice:p@{}/rt?r@db.invalid:1/a"),
+        ("h", "postgresql:///alice:{}?rt@db.invalid:1/a"),
+        ("i", "postgresql://al/ice:{}?rt@db.invalid:1/a"),
     ] {
         let tok = format!("ra{tag}{suffix}z");
         url_cases.push((template.replace("{}", &tok), vec![tok]));
@@ -2263,7 +2263,11 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
     ];
     for (pos, &idx) in fail_indices.iter().enumerate() {
         let (url, secrets) = &url_cases[idx];
-        let mut cmds: Vec<&[&str]> = vec![&["stats"], &["backup"]];
+        let mut cmds: Vec<&[&str]> = if url.starts_with("postgresql:///") {
+            vec![&["migrate", "--status"]]
+        } else {
+            vec![&["stats"], &["backup"]]
+        };
         if pos == 0 {
             cmds.push(&["viewer"]);
         }

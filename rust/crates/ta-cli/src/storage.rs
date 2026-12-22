@@ -103,7 +103,12 @@ impl Target {
 
     pub fn safe_location(&self) -> String {
         match self {
-            Self::File(file) => file.display().to_string(),
+            Self::File(file) => file
+                .display()
+                .to_string()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
             Self::Url(url) => ta_db::safe_database_location(url),
         }
     }
@@ -452,10 +457,16 @@ mod tests {
         let target = Target::resolve(&env).unwrap();
         assert_eq!(target.safe_location(), "<database URL hidden>");
         let url = target.database_url().unwrap();
-        assert!(ta_db::postgres_options(&url).is_ok(), "POSTGRES_DB=d@b must parse: {url}");
+        assert!(
+            ta_db::postgres_options(&url).is_ok(),
+            "POSTGRES_DB=d@b must parse: {url}"
+        );
 
         let ctrl_file = Target::File(PathBuf::from("/tmp/bad\n\x1barchive.db"));
         let loc = ctrl_file.safe_location();
-        assert!(!loc.chars().any(char::is_control), "control char in {loc:?}");
+        assert!(
+            !loc.chars().any(char::is_control),
+            "control char in {loc:?}"
+        );
     }
 }

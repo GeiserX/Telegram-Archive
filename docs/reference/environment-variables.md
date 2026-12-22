@@ -33,7 +33,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Batches the backup writes before it saves a chat's position, as in 9.x. A finished chat always saves the rest. Values below 1 mean 1. |
 | `CORS_ORIGINS` | `*` | viewer |  | <span id="cors_origins"></span>Allowed cross-origin origins. With *, credentials are not allowed. |
 | `DATABASE_TIMEOUT` | `60.0` | backup, viewer |  | <span id="database_timeout"></span>Seconds to wait for SQLite locks or for a schema status check on either database. |
-| `DATABASE_URL` | unset | backup, viewer | secret, `_FILE` | <span id="database_url"></span>Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings. Percent-encode `@` in a database name as `%40`. |
+| `DATABASE_URL` | unset | backup, viewer | secret, `_FILE` | <span id="database_url"></span>Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings. |
 | `DB_ECHO` | `false` | backup, viewer |  | <span id="db_echo"></span>Log every SQL statement. A value 9.x read as false that now reads as true stops startup. |
 | `DB_PATH` | unset | backup, viewer |  | <span id="db_path"></span>SQLite database file. Unset means BACKUP_PATH/telegram_backup.db. |
 | `DB_TYPE` | `sqlite` | backup, viewer |  | <span id="db_type"></span>Database kind: sqlite or postgresql. |
