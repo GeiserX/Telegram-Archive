@@ -258,6 +258,18 @@ async def test_a_person_the_archive_cannot_name_is_asked_for_as_before(archive, 
     assert archive.requests() == 1
 
 
+@pytest.mark.parametrize("accounts", [(1,), (1, 2)])
+@pytest.mark.parametrize("kind", ["added", "removed"])
+async def test_a_stored_username_does_not_name_an_added_or_removed_person(archive, kind, accounts):
+    """These lines never use a username, so a row with nothing else still takes the one request."""
+    await archive.seed(accounts)
+    await archive.shared(None, None, "arch_user")
+    account = accounts[-1]
+    archive.backup(account).client.get_entity = AsyncMock(return_value=person("Askedfirst", "Askedlast"))
+    assert await archive.capture(account, kind) == expected(kind, "Askedfirst Askedlast")
+    assert archive.requests() == 1
+
+
 async def test_an_account_count_that_cannot_be_read_counts_as_several(archive, monkeypatch):
     await archive.seed(accounts=(1,))
     await archive.shared("Archfirst")

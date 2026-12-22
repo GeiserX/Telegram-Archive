@@ -470,6 +470,22 @@ class TestPhotoValidators:
         assert (await get(url, rest, **grant)).content == b"photo"
 
     @pytest.mark.parametrize("kind", URLS)
+    async def test_two_recorded_photos_have_two_etags(self, archive, kind):
+        """The account records a new photo of the same size and time: the kept copy is not confirmed."""
+        await seed(archive)
+        url, grant = self.URLS[kind], {"allowed_accounts": {1}}
+        photo_file(SENDER, PHOTO[1], body=b"first-one", mtime=self.OLD)
+        photo_file(SENDER, 6001, body=b"other-one", mtime=self.OLD)
+        first = await get(url, **grant)
+        async with archive.db_manager.async_session_factory() as session:
+            chat = await session.get(Chat, {"account_id": 1, "id": SENDER})
+            chat.avatar_photo_id = 6001
+            await session.commit()
+        second = await get(url, {"If-None-Match": first.headers["etag"]}, **grant)
+        assert (first.content, second.status_code, second.content) == (b"first-one", 200, b"other-one")
+        assert first.headers["etag"] != second.headers["etag"]
+
+    @pytest.mark.parametrize("kind", URLS)
     async def test_an_etag_from_before_the_update(self, archive, kind):
         """9.15.1 built it from the file's time and size, which another photo can share."""
         await self.seed(archive, self.OLD, self.OLD)
