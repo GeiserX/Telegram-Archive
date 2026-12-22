@@ -249,7 +249,7 @@ fn counts(reactions: Option<e::MessageReactions>) -> Option<Vec<(String, i32)>> 
     )
 }
 
-pub(crate) fn topic(raw: &e::Message) -> Option<i64> {
+pub fn topic(raw: &e::Message) -> Option<i64> {
     let reply = match raw {
         e::Message::Service(m) if matches!(m.action, e::MessageAction::TopicCreate(_)) => {
             return Some(i64::from(m.id));

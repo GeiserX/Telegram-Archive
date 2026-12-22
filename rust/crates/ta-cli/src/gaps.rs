@@ -147,7 +147,7 @@ async fn open_archive(
     owner: i64,
     config: &AccountScopedConfig<'_>,
 ) -> Result<Archive> {
-    Archive::open(
+    Ok(Archive::open(
         db.clone(),
         config.base.media_path.clone(),
         owner,
@@ -158,7 +158,9 @@ async fn open_archive(
             .map_err(|_| Error::Invalid)?,
         &config.account.label,
     )
-    .await
+    .await?
+    .deduplicate_media(config.base.deduplicate_media)
+    .thumbnail_cache(config.base.thumbnail_cache.clone()))
 }
 
 pub(super) async fn scan_account(
@@ -220,9 +222,14 @@ impl<S: Source> Scan<'_, S> {
     async fn run(&self, requested: Option<i64>) -> Result<Summary> {
         let mut summary = Summary::default();
         let mut signed_out = false;
+        let mut rich_paused: Option<Instant> = None;
+        let mut previews = Previews::history();
         for chat in self.chats(requested).await? {
             summary.chats_scanned += 1;
-            match self.scan_chat(chat, &mut summary).await {
+            match self
+                .scan_chat(chat, &mut summary, &mut rich_paused, &mut previews)
+                .await
+            {
                 Ok(()) => {}
                 // Every later request would be rejected too.
                 Err(Error::Unauthorized) => {
@@ -248,7 +255,13 @@ impl<S: Source> Scan<'_, S> {
         Ok(summary)
     }
 
-    async fn scan_chat(&self, chat: i64, summary: &mut Summary) -> Result<()> {
+    async fn scan_chat(
+        &self,
+        chat: i64,
+        summary: &mut Summary,
+        rich_paused: &mut Option<Instant>,
+        previews: &mut Previews,
+    ) -> Result<()> {
         let Some(Entity { peer, name }) = self.source.resolve(chat).await? else {
             return Ok(());
         };
@@ -302,7 +315,15 @@ impl<S: Source> Scan<'_, S> {
             // As in Python, the summary counts completed ranges. Batches
             // committed before an interruption still narrow the next scan.
             match self
-                .fill_range(peer, chat, lo, hi, &mut summary.skipped_messages)
+                .fill_range(
+                    peer,
+                    chat,
+                    lo,
+                    hi,
+                    &mut summary.skipped_messages,
+                    rich_paused,
+                    previews,
+                )
                 .await
             {
                 Ok(count) => detail.recovered += count,
@@ -323,6 +344,7 @@ impl<S: Source> Scan<'_, S> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fill_range(
         &self,
         peer: PeerRef,
@@ -330,6 +352,8 @@ impl<S: Source> Scan<'_, S> {
         lo: i64,
         hi: i64,
         skipped: &mut usize,
+        rich_paused: &mut Option<Instant>,
+        previews: &mut Previews,
     ) -> Result<usize> {
         let mut recovered = 0;
         let mut after = i32::try_from(lo).map_err(|_| Error::Invalid)?;
@@ -337,8 +361,6 @@ impl<S: Source> Scan<'_, S> {
         let batch_size =
             usize::try_from(self.config.base.batch_size.max(1)).map_err(|_| Error::Invalid)?;
         let mut batch = Batch::default();
-        let mut rich_paused: Option<Instant> = None;
-        let mut previews = Previews::history();
         while after < before.saturating_sub(1) {
             let page = self.source.page(peer, after, before).await?;
             let mut last = after;
@@ -348,6 +370,13 @@ impl<S: Source> Scan<'_, S> {
                     return Err(Error::Invalid);
                 }
                 last = id;
+                if self
+                    .config
+                    .base
+                    .should_skip_topic(chat, ta_capture::topic(&raw))
+                {
+                    continue;
+                }
                 if let e::Message::Message(m) = &mut raw
                     && m.message.is_empty()
                     && let Some(e::RichMessage::Message(r)) = &m.rich_message
@@ -357,7 +386,7 @@ impl<S: Source> Scan<'_, S> {
                     match self.source.rich(peer, m.id).await {
                         Ok(rows) => complete_rich(m, rows),
                         Err(ta_telegram::Error::Flood { seconds, .. }) => {
-                            rich_paused =
+                            *rich_paused =
                                 Some(Instant::now() + Duration::from_secs(seconds.into()));
                         }
                         Err(_) => {}
@@ -367,7 +396,7 @@ impl<S: Source> Scan<'_, S> {
                     e::Message::Message(m) => Location::from_message(chat, m),
                     _ => None,
                 };
-                let (mapped, mut meta) =
+                let (mut mapped, mut meta) =
                     match ta_capture::convert(raw, &page.names, &self.config, self.owner, chat) {
                         Ok(Some(row)) => row,
                         Ok(None) => continue,
@@ -376,6 +405,7 @@ impl<S: Source> Scan<'_, S> {
                             continue;
                         }
                     };
+                mapped.message.reactions.get_or_insert_default();
                 meta.sender = page.profiles.get(&mapped.message.sender.id).cloned();
                 let location = location.filter(|_| meta.media.is_some());
                 let mut download = telegram::DownloadOnly {
@@ -407,7 +437,7 @@ impl<S: Source> Scan<'_, S> {
                     }
                 }
                 if batch.rows.len() >= batch_size {
-                    recovered += self.commit(chat, &mut batch, &mut previews).await?;
+                    recovered += self.commit(chat, &mut batch, previews).await?;
                 }
             }
             match page.next {
@@ -416,7 +446,7 @@ impl<S: Source> Scan<'_, S> {
                 _ => return Err(Error::Invalid),
             }
         }
-        Ok(recovered + self.commit(chat, &mut batch, &mut previews).await?)
+        Ok(recovered + self.commit(chat, &mut batch, previews).await?)
     }
 
     async fn commit(&self, chat: i64, batch: &mut Batch, previews: &mut Previews) -> Result<usize> {

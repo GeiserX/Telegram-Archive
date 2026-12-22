@@ -15,7 +15,7 @@ pub use wire::{giveaway_until, rich as rich_message};
 
 use chrono::Utc;
 use dialogs::{Catalog, Dialog};
-pub use mapping::{Attachment, Extra, Mapped, Names, convert, names};
+pub use mapping::{Attachment, Extra, Mapped, Names, convert, names, topic};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     num::NonZeroUsize,

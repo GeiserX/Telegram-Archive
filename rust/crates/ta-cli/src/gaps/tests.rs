@@ -1805,7 +1805,15 @@ mod parity_1029 {
         let peer = PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref();
         let mut skipped = 0;
         let _ = scan
-            .fill_range(peer, GROUP, 1, 60, &mut skipped)
+            .fill_range(
+                peer,
+                GROUP,
+                1,
+                60,
+                &mut skipped,
+                &mut None,
+                &mut Previews::history(),
+            )
             .await
             .unwrap();
         assert_eq!(skipped, 0);
@@ -2157,7 +2165,15 @@ mod parity_1029 {
         let peer = PeerId::channel(GROUP_BARE).unwrap().to_ambient_ref();
         let mut skipped = 0;
         let _ = scan
-            .fill_range(peer, GROUP, 1, 10, &mut skipped)
+            .fill_range(
+                peer,
+                GROUP,
+                1,
+                10,
+                &mut skipped,
+                &mut None,
+                &mut Previews::history(),
+            )
             .await
             .unwrap();
 
