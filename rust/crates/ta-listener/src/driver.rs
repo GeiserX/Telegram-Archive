@@ -629,10 +629,9 @@ mod tests {
 
     /// telegram_backup.py:823-827. One wait is one line, however many
     /// messages ask during it.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_partial_rich_message_logs_its_error_and_one_line_for_each_wait() {
         let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
-        tokio::time::resume();
         db.migrate().await.unwrap();
         let cfg = ta_config::Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
         let scope = cfg.for_account(1).unwrap();
