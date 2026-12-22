@@ -231,6 +231,7 @@ pub(super) async fn callback(
         }
     };
     let Some(login) = oidc.account(&auth.cfg, &identity, meta.viewer_only) else {
+        crate::log::warn("OIDC login refused for a configured identity");
         return refuse("refused", &identity).await;
     };
     let Ok(key) = routes::session_key() else {
@@ -238,8 +239,14 @@ pub(super) async fn callback(
     };
     let user = match auth.issue(&key, login).await {
         Ok(user) => user,
-        Err(Failure(403, "Account disabled")) => return refuse("disabled", &identity).await,
-        Err(Failure::DENIED) => return refuse("refused", &identity).await,
+        Err(Failure(403, "Account disabled")) => {
+            crate::log::warn("OIDC login refused for a configured identity");
+            return refuse("disabled", &identity).await;
+        }
+        Err(Failure::DENIED) => {
+            crate::log::warn("OIDC login refused for a configured identity");
+            return refuse("refused", &identity).await;
+        }
         Err(_) => {
             crate::log::warn("OIDC login failed while resolving the account");
             return refuse("unavailable", &identity).await;
