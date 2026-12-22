@@ -14,3 +14,4 @@
 - An SQLite archive that another program keeps locked costs the backup only the chat that waited for it, as in 9.x. The log says that the archive is locked, not that the connection is lost.
 - A long FloodWait for the list of folders or for a supergroup followed earlier costs only that step, as in 9.x. Before, it ended the backup before the first chat.
 - The first backup of an archive from before 8.0 no longer skips the clean-up of YouTube videos and of voice notes stored twice.
+- After a lost database connection, the second try of a chat also makes the map previews and the pinned messages that were still missing.

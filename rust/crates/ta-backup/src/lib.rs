@@ -730,10 +730,11 @@ impl Archive {
             Ok(pins) => self.pins(chat, &pins).await,
             Err(err) => Err(err),
         };
-        // 9.x never fails a chat for its pins, its topics or the folders.
+        // 9.x never fails a chat for its pins, its topics or the folders. A lost
+        // connection gives the chat its second try, for the pins and the maps.
         match pins {
             Ok(()) => {}
-            Err(e) if !e.ends_the_run() => {
+            Err(e) if !e.ends_the_run() && !matches!(e, Error::Disconnected) => {
                 ta_say::say!(
                     Debug,
                     "telegram_backup",

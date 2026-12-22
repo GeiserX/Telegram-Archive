@@ -313,6 +313,8 @@ struct TelegramClient<'a, S> {
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
     held: Held,
+    /// Map previews that a failed chat still needs, for its second try.
+    waiting: BTreeMap<i64, Vec<Location>>,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -348,6 +350,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             rich_paused: None,
             descriptions_paused: false,
             held: Held::new(),
+            waiting: BTreeMap::new(),
             previews: Previews::history(),
         }
     }
@@ -436,7 +439,8 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     async fn finish_maps(&mut self) -> Result<()> {
         let h = self.history.as_mut().ok_or(Error::Invalid)?;
         h.batch_len = 0;
-        for location in h.maps.drain(..) {
+        // A preview leaves the list only when it is done.
+        while let Some(location) = h.maps.first().cloned() {
             if self
                 .previews
                 .capture(
@@ -451,6 +455,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             {
                 self.report.downloads += 1;
             }
+            h.maps.remove(0);
         }
         Ok(())
     }
@@ -712,7 +717,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
 
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
         // A second try is not another chat.
-        if !self.report.unfinished.contains(&chat) {
+        if !self.report.unfinished.contains(&chat) && !self.report.completed.contains(&chat) {
             self.report.unfinished.push(chat);
             self.report.dialogs += 1;
         }
@@ -766,6 +771,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 .await;
         }
 
+        if let Some(failed) = self.history.take() {
+            self.waiting.insert(failed.chat, failed.maps);
+        }
+        // The messages after the cursor are read again, with their locations.
+        let mut maps = self.waiting.remove(&chat).unwrap_or_default();
+        maps.retain(|location| location.id <= i64::from(after));
         self.history = Some(History {
             peer,
             chat,
@@ -775,7 +786,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             received: None,
             ready: VecDeque::new(),
             batch_len: 0,
-            maps: Vec::new(),
+            maps,
             current: None,
             metadata: None,
             progress: failures::Progress::new(i64::from(after)),
@@ -939,7 +950,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
         // The batch before these is stored, so the chat itself cannot fail.
         self.finish_maps().await.inspect_err(|e| {
-            ta_say::say!(Error, "telegram_backup", "Error backing up chat: {e}.")
+            // The writer names a lost connection and tries the chat again.
+            if !matches!(e, Error::Disconnected) {
+                ta_say::say!(Error, "telegram_backup", "Error backing up chat: {e}.")
+            }
         })?;
         let h = self.history.take().ok_or(Error::Invalid)?;
         if h.chat != chat {
@@ -948,7 +962,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         h.progress.finish(&self.store, chat).await;
         // Every page is stored now, or the chat was inaccessible.
         self.report.unfinished.retain(|&id| id != chat);
-        if h.complete {
+        if h.complete && !self.report.completed.contains(&chat) {
             self.report.completed.push(chat);
         }
         match self.source.pins(h.peer).await {
