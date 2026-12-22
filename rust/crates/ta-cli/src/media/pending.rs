@@ -1095,10 +1095,12 @@ impl Pass<'_> {
                     }
                 };
                 for id in batch {
+                    // A row without an answer waits for the next run. A later
+                    // failed batch of this chat must not count it.
+                    let mut group = items.remove(id).unwrap_or_default();
                     let Some(reply) = replies.get(id) else {
                         continue;
                     };
-                    let mut group = items.remove(id).unwrap_or_default();
                     // Resolve the lowest pending ID before its twins even
                     // when another row had fewer attempts.
                     group.sort_by(|left, right| left.id.cmp(&right.id));

@@ -1473,7 +1473,8 @@ async fn a_message_with_a_restriction_label_is_present_and_blocks_nothing() {
     let r = run(&store, &s, &config(), vec![CHANNEL], false)
         .await
         .unwrap();
-    assert_eq!((r.edited, r.deleted, r.unknown), (2, 1, 0));
+    // The text of message 1 is the stored one, so only message 3 is an edit.
+    assert_eq!((r.edited, r.deleted, r.unknown), (1, 1, 0));
     let states = channel_states(&p).await;
     assert_eq!(states[1].1, 1);
     assert_eq!(states[2], (3, 0, "after".into()));
