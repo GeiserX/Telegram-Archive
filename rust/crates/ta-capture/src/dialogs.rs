@@ -500,7 +500,7 @@ impl Catalog {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Whitelist: WARNING: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS{advice}. Missing chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
+                "Whitelist: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS{advice}. Missing chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         let remaining = pending.intersection(&self.primary);
@@ -518,7 +518,7 @@ impl Catalog {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Whitelist: WARNING: {excluded} configured chat(s) are not backed up. The matching alternate ID is in an exclude list. To back up that chat, write its full ID in CHAT_IDS (-100... for a channel or supergroup, -... for a basic group)."
+                "Whitelist: {excluded} configured chat(s) are not backed up. The matching alternate ID is in an exclude list. To back up that chat, write its full ID in CHAT_IDS (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         let unresolved = remaining.count() - excluded;
@@ -526,7 +526,7 @@ impl Catalog {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Whitelist: WARNING: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}. These chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
+                "Whitelist: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}. These chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
     }
@@ -1023,7 +1023,7 @@ async fn admit_includes(
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "WARNING: {inactive} per-type include ID(s) ignored because a global include list is set. Add these chats to the global list to back them up."
+                "{inactive} per-type include ID(s) ignored because a global include list is set. Add these chats to the global list to back them up."
             );
         }
     }
@@ -1041,7 +1041,7 @@ async fn admit_includes(
         ta_say::say!(
             Warn,
             "telegram_backup",
-            "WARNING: {count} unmatched {noun} in the include lists. These chats are not backed up. Write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+            "{count} unmatched {noun} in the include lists. These chats are not backed up. Write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
         );
     }
     // A directly resolved include, absent from both lists, is synthetic.
@@ -1412,15 +1412,11 @@ mod tests {
         assert!(out.status.success(), "{err}");
         // Only the two global sweeps suppress a per-type entry. All four
         // sweeps still have two unmatched entries after direct lookup.
-        assert_eq!(
-            err.matches("WARNING: 1 per-type include").count(),
-            2,
-            "{err}"
-        );
-        assert_eq!(err.matches("WARNING:").count(), 6, "{err}");
+        assert_eq!(err.matches("1 per-type include").count(), 2, "{err}");
+        assert_eq!(err.matches(" include list").count(), 6, "{err}");
         let warnings: Vec<_> = err
             .lines()
-            .filter(|line| line.contains("WARNING: 2 unmatched"))
+            .filter(|line| line.contains("2 unmatched"))
             .collect();
         assert_eq!(warnings.len(), 4, "missing per-run include warning: {err}");
         for line in warnings {

@@ -47,7 +47,7 @@ impl Catalog {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "WARNING: EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+                "EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         if self.exact_exclusions.is_empty() {

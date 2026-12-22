@@ -204,7 +204,7 @@ On PostgreSQL an id sequence can fall behind the rows in its table, for example 
 
 The backup checks the id sequences of all tables each time it migrates the database, so also at every start of the backup container. It moves a sequence that is behind and leaves the others alone. If rows with their own ids arrive while the backup runs, restart the backup. With a native install, run `archive-tg migrate`. The viewer never moves a sequence, so start the backup before the viewer.
 
-The database user needs `SELECT` and `UPDATE` on the sequences. The user that created the tables has both. Without them the start continues with one warning that names the tables. A table with an id above 2,000,000,000 also gets a warning: its sequence ignores that id, because it ends at 2,147,483,647.
+The database user needs `SELECT` and `UPDATE` on the sequences and `UPDATE` on the tables. The user that created the tables has all of these. If a right is missing, or if another program uses a table for more than 10 seconds, the start continues. A warning then names the tables and the cause. A table with an id above 2,000,000,000 also gets a warning: its sequence ignores that id, because it ends at 2,147,483,647.
 
 To fix `reactions` by hand, run this statement, which is also in `scripts/fix_reactions_sequence.sql`:
 

@@ -241,7 +241,7 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
                 ctx.err,
                 Warn,
                 "telegram_backup",
-                "warning: Cannot record the backup database identity for the viewer."
+                "Cannot record the backup database identity for the viewer."
             )?;
         }
         let live = Live {
@@ -510,7 +510,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
                 ctx.err,
                 Warn,
                 "scheduler",
-                "warning: Cannot record the backup database identity for the viewer."
+                "Cannot record the backup database identity for the viewer."
             )?;
         }
         for line in capture_mode_lines(
@@ -1020,7 +1020,7 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 ctx.err,
                 Warn,
                 "listener",
-                "warning: Cannot record the backup database identity for the viewer."
+                "Cannot record the backup database identity for the viewer."
             )?;
         }
         let jobs = Jobs {

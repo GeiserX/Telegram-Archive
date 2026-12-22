@@ -235,9 +235,41 @@ async fn a_user_that_may_not_move_a_counter_gets_a_warning_and_a_start() {
         "{line}"
     );
     assert!(!line.contains("message_versions"), "{line}");
+    assert!(
+        line.contains("SELECT and UPDATE on the id sequences"),
+        "{line}"
+    );
     assert_eq!(counter(&mut pg, "reactions").await, (1, false));
     // One refused counter does not keep the others back.
     assert_eq!(counter(&mut pg, "message_versions").await, (6, true));
+
+    // Now one table is in use for the whole start, and one may not be locked.
+    run(
+        &mut pg,
+        "GRANT UPDATE ON ALL SEQUENCES IN SCHEMA public TO counters_reader;
+         REVOKE UPDATE,DELETE,TRUNCATE ON viewer_tokens FROM counters_reader",
+    )
+    .await;
+    let mut writer = PgConnection::connect(&url("fixture")).await.unwrap();
+    let mut open = writer.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE reactions IN ROW EXCLUSIVE MODE")
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    start(&url("counters_reader")).await;
+    open.rollback().await.unwrap();
+    let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap());
+    let [_, used, right] = &warnings[..] else {
+        panic!("{warnings:?}");
+    };
+    for (line, table, cause) in [
+        (used, "of reactions (55P03).", "Another program used"),
+        (right, "of viewer_tokens (42501).", "UPDATE on these tables"),
+    ] {
+        assert!(line.contains(table) && line.contains(cause), "{line}");
+        assert!(!line.contains("sequences"), "{line}");
+    }
+
     start(&url("fixture")).await;
     assert_eq!(counter(&mut pg, "reactions").await, (8, true));
     assert_eq!(*WARNINGS.lock().unwrap(), std::slice::from_ref(above));

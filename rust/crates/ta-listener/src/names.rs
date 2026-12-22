@@ -95,7 +95,7 @@ impl Queue {
             ta_say::say!(
                 Warn,
                 "listener",
-                "WARNING: {skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
+                "{skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
             );
         }
     }

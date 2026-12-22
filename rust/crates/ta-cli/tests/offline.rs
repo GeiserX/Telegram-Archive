@@ -1898,11 +1898,7 @@ fn loose_store_modes_are_tightened_before_resume() {
     let (_, err) = invoke(&mut session_command(&f, "backup"), 1);
     // This empty synthetic store has no login. Opening it still repairs its mode.
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(
-        err.matches("INFO: Tightened session store").count(),
-        1,
-        "{err}"
-    );
+    assert_eq!(err.matches("Tightened session store").count(), 1, "{err}");
     assert!(
         err.contains("session/telegram_backup") && err.contains("from 0755 to 0700"),
         "{err}"
