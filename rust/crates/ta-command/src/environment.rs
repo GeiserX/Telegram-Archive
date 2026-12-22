@@ -7,12 +7,13 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
+use ta_config::v10::Loaded;
 
 #[derive(Default)]
 pub struct Environment {
     values: BTreeMap<String, String>,
     discover_from: Option<PathBuf>,
-    warnings_reported: bool,
+    loaded_warnings: Option<Vec<String>>,
 }
 
 impl Environment {
@@ -36,7 +37,7 @@ impl Environment {
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
             discover_from: None,
-            warnings_reported: false,
+            loaded_warnings: None,
         }
     }
 
@@ -45,14 +46,19 @@ impl Environment {
         self
     }
 
-    /// Mark that the caller already reported configuration warnings for this run.
-    pub fn with_warnings_reported(mut self) -> Self {
-        self.warnings_reported = true;
-        self
+    /// The settings and the warnings of a loaded configuration. [crate::run]
+    /// prints those warnings, so the caller must not.
+    pub fn from_loaded(loaded: &Loaded) -> Self {
+        Self {
+            loaded_warnings: Some(loaded.report.warnings.clone()),
+            ..Self::from_map(loaded.effective())
+        }
     }
 
-    pub(crate) fn warnings_reported(&self) -> bool {
-        self.warnings_reported
+    /// Hand the loader's warnings to one invocation. A later one parses the
+    /// configuration again and finds its own.
+    pub(crate) fn take_loaded_warnings(&mut self) -> Option<Vec<String>> {
+        self.loaded_warnings.take()
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -85,7 +91,7 @@ impl Environment {
         Self {
             values,
             discover_from: None,
-            warnings_reported: self.warnings_reported,
+            loaded_warnings: None,
         }
     }
 

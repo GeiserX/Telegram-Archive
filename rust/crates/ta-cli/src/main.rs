@@ -156,8 +156,12 @@ fn main() -> ExitCode {
             folders(parsed.and_then(|parsed| parsed.data_dir)),
             migrate,
         );
-        for warning in &loaded.report.warnings {
-            ta_say::err!("warning: {warning}");
+        // ta_command prints the warnings of every command it runs. The viewer
+        // and a failed load never reach it.
+        if role == Role::Viewer || loaded.config().is_none() {
+            for warning in &loaded.report.warnings {
+                ta_say::err!("warning: {warning}");
+            }
         }
         for error in &loaded.report.errors {
             ta_say::err!("error: {error}");
@@ -168,7 +172,7 @@ fn main() -> ExitCode {
         if role == Role::Viewer {
             return ta_viewer::serve();
         }
-        ta_command::Environment::from_map(loaded.effective()).with_warnings_reported()
+        ta_command::Environment::from_loaded(loaded)
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
