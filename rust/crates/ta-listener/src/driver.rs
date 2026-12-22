@@ -89,10 +89,18 @@ impl<'a> Listener<'a> {
                 None => std::future::pending().await,
             }
         };
+        let downloads = self.file_downloads();
+        let files = async {
+            match downloads {
+                Some(downloads) => downloads.run(&account.backup()).await,
+                None => std::future::pending().await,
+            }
+        };
         let result = tokio::select! {
             result = self.drive(&mut source, client, shutdown) => result,
             () = ta_assets::emoji::listen(&db, &root, account.backup()), if enabled => unreachable!(),
             () = names => unreachable!(),
+            () = files => unreachable!(),
         };
         self.telegram = None;
         result
@@ -151,6 +159,11 @@ impl<'a> Listener<'a> {
                                     // A sweep changed the archived chats. Apply
                                     // them between envelopes, keeping the windows.
                                     reload(self, &scope).await?;
+                                }
+                                Some((storage, media)) = self.files.done.recv() => {
+                                    if let Some(delivery) = &mut self.delivery {
+                                        delivery.download(storage, &media);
+                                    }
                                 }
                                 batch = &mut receive => break batch.map(|_| ())?,
                             }

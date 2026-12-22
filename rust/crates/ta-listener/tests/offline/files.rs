@@ -87,3 +87,123 @@ async fn a_live_preview_with_a_cover_photo_and_a_video_stores_the_video() {
         assert_eq!(rows, vec![expected; stored], "{url} {youtube}");
     }
 }
+
+/// Keeps every envelope until its ack. When none is left it waits, as an open
+/// connection does.
+struct Open {
+    queue: VecDeque<UpdateAndPeers>,
+    held: Option<u64>,
+}
+impl Open {
+    fn new(queue: impl IntoIterator<Item = Vec<e::Update>>) -> Self {
+        Self {
+            queue: queue.into_iter().map(batch).collect(),
+            held: None,
+        }
+    }
+}
+impl Source for Open {
+    async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
+        match self.queue.front() {
+            Some(envelope) => {
+                self.held.get_or_insert_with(ta_telegram::envelope_id);
+                Ok(envelope)
+            }
+            None => pending().await,
+        }
+    }
+    fn pending_id(&self) -> u64 {
+        self.held.unwrap_or(0)
+    }
+    async fn ack(&mut self) -> ta_telegram::Result<()> {
+        self.queue.pop_front();
+        self.held = None;
+        Ok(())
+    }
+}
+
+fn plain(id: i32, text: &str) -> t::Message {
+    msg(7, id, text)
+}
+
+/// Waits until the query gives this number, at most 5 seconds.
+async fn reaches(pool: &SqlitePool, query: &'static str, wanted: i64) -> bool {
+    for _ in 0..250 {
+        if scalar(pool, query).await == wanted {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_file_that_never_ends_holds_back_no_other_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", temp.path().to_str().unwrap()),
+        ("LISTEN_DELETIONS", "true"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut feed = Open::new([
+        vec![new(plain(3, "old")), new(plain(4, "gone"))],
+        vec![new(doc(12345))],
+        vec![new(plain(5, "later"))],
+        vec![edit(plain(3, "changed"), 60)],
+        vec![delete(&[4])],
+    ]);
+    let mut client = Stalled(Default::default());
+    let updates = async {
+        let checks = [
+            (
+                "the message with the file",
+                "SELECT count(*) FROM messages WHERE id=2",
+            ),
+            ("a new message", "SELECT count(*) FROM messages WHERE id=5"),
+            (
+                "an edit",
+                "SELECT count(*) FROM messages WHERE id=3 AND text='changed'",
+            ),
+            (
+                "a deletion",
+                "SELECT count(*) FROM messages WHERE id=4 AND is_deleted=1",
+            ),
+        ];
+        let mut missing = vec![];
+        for (what, query) in checks {
+            if !reaches(&p, query, 1).await {
+                missing.push(what);
+            }
+        }
+        missing
+    };
+    let missing = tokio::select! {
+        r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+        missing = updates => missing,
+    };
+    assert_eq!(missing, Vec::<&str>::new());
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut feed = Open::new([vec![new(doc(12345))]]);
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut client = Stalled(reached.clone());
+    let stop = async {
+        while !reached.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        l.drive(&mut feed, &mut client, stop),
+    )
+    .await;
+    assert!(stopped.is_ok(), "the stop waited for the file");
+    // The file is pending for the backup's retry pass.
+    let row = "SELECT count(*) FROM media WHERE message_id=2 AND downloaded=0 AND telegram_file_id='12345'";
+    assert_eq!(scalar(&p, row).await, 1);
+}

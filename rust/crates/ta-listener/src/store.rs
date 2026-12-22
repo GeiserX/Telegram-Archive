@@ -4,9 +4,10 @@
 use crate::{
     Ids, Listener, Result, Target,
     delivery::Before,
+    downloads::Place,
     driver::key,
     guard::{Verdict, Window},
-    media::Attachment,
+    media::{Attachment, File},
     names::Unnamed,
     wire::{Message, Peers},
 };
@@ -832,6 +833,19 @@ impl Listener<'_> {
             }
             Outcome::Inserted
         };
+        // A file that downloads later: its row commits with the message, so
+        // whatever stops the download, the retry pass finds it.
+        if let (Some((file, _)), Some(storage)) = (file, &storage)
+            && self.files.worker.is_none()
+            && file.wanted(&self.config, c)
+        {
+            let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());
+            write!(&mut tx,"INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_name,file_size,
+                    mime_type,width,height,duration,downloaded,created_at)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,0,$13) ON CONFLICT(account_id,id) DO NOTHING",
+                    a,storage,c,id,file.kind,&file.id,&file.name,file.attrs["file_size"].as_i64(),
+                    file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),Stamp(now));
+        }
         for doc in ta_messages::custom_emoji_ids_from_entities(&incoming["entities"]) {
             tx.emoji(doc).await?
         }
@@ -1109,18 +1123,36 @@ impl Listener<'_> {
                 "mime_type":mime,"width":width,"height":height,"duration":duration,"downloaded":downloaded})
         }))
     }
-    pub(super) async fn capture(
+}
+
+impl Place<'_> {
+    /// Whether this file's row, or the version an edit made of it, is still
+    /// there and still waits for the file.
+    pub(super) async fn waits(&self, storage: &str, file: &str) -> Result<bool> {
+        let row: Option<(i32,)> = read!(
+            self.db,
+            fetch_optional,
+            "SELECT 1 FROM media WHERE account_id=$1 AND id=$2 AND telegram_file_id=$3 AND downloaded=0
+             UNION ALL SELECT 1 FROM media_versions
+             WHERE account_id=$1 AND media_id=$2 AND telegram_file_id=$3 AND downloaded=0 LIMIT 1",
+            self.account,
+            storage,
+            file
+        );
+        Ok(row.is_some())
+    }
+
+    /// Write the row of a downloaded file. None if the row is another file's
+    /// by now, or its message is gone.
+    pub(super) async fn record(
         &self,
-        client: &mut impl Client,
-        msg: Message<'_>,
+        (c, id): (i64, i64),
         file: &Attachment,
         storage: &str,
+        saved: &File,
     ) -> Result<Option<Value>> {
-        let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
-        let Some(saved) = file.fetch(self, client, c, id).await else {
-            return Ok(None);
-        };
-        let mut tx = self.writer().await?;
+        let a = self.account;
+        let mut tx = writer(&self.db, a).await?;
         let current: Option<(String, Option<String>)> = rows!(
             &mut tx,
             fetch_optional,
@@ -1130,6 +1162,14 @@ impl Listener<'_> {
             id
         );
         if current.is_some_and(|(key, fid)| key != storage || fid.is_some_and(|s| s != file.id)) {
+            // An edit replaced the file meanwhile. As in 9.x, the version
+            // before the edit keeps the file it had.
+            write!(&mut tx,"UPDATE media_versions SET file_path=$4,file_name=$5,file_size=$6,content_hash=$7,mime_type=$8,
+                downloaded=1,download_date=$9,skip_reason=NULL
+                WHERE account_id=$1 AND media_id=$2 AND telegram_file_id=$3 AND downloaded=0",
+                a,storage,&file.id,&saved.path,&file.name,saved.bytes,&saved.hash,file.attrs["mime_type"].as_str(),
+                Stamp(ta_clock::now().naive_utc()));
+            tx.commit().await?;
             return Ok(None);
         }
         let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());

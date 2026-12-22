@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod delivery;
+mod downloads;
 mod driver;
 mod guard;
 mod media;
@@ -30,6 +31,7 @@ use tokio::time::{Duration, Instant};
 use wire::{Message, Peers, marked};
 
 pub use delivery::DisabledDelivery;
+pub use downloads::{FileDownloads, Files};
 pub use driver::Source;
 pub use names::{SenderLookup, Senders};
 pub use ta_notify::realtime::RealtimeConfig;
@@ -114,6 +116,7 @@ pub struct Listener<'a> {
     outlet: Arc<Mutex<delivery::Outlet>>,
     names: names::Queue,
     lookup: Option<SenderLookup>,
+    files: downloads::Queue<'a>,
     scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
     receipt: Option<(u64, NaiveDateTime)>,
@@ -159,8 +162,14 @@ impl<'a> Listener<'a> {
         let outlet = Arc::default();
         let (names, lookup) =
             names::queue(db.clone(), archive.account_id(), owner, Arc::clone(&outlet));
+        let files = downloads::queue(downloads::Place {
+            base: config.base,
+            db: db.clone(),
+            account: archive.account_id(),
+        });
         let mut this = Self {
             config,
+            files,
             archive,
             telegram: None,
             previews: ta_assets::map::Previews::listener(),
@@ -200,6 +209,13 @@ impl<'a> Listener<'a> {
     /// itself.
     pub fn sender_lookup(&mut self) -> Option<SenderLookup> {
         self.lookup.take()
+    }
+
+    /// The downloads of live files, once, for a caller of `drive` or `apply`
+    /// that runs them beside it. Until somebody takes them, each file downloads
+    /// in turn with its message. `run` takes them itself.
+    pub fn file_downloads(&mut self) -> Option<FileDownloads<'a>> {
+        self.files.worker.take()
     }
 
     fn outlet(&self) -> MutexGuard<'_, delivery::Outlet> {
@@ -321,6 +337,12 @@ impl<'a> Listener<'a> {
             // The limiter decides in the deletion's own transaction. A
             // retry meets its stored decision and is not charged again.
             let now = guard::clock();
+            // A hard delete stops the message's files. One that takes its
+            // place just now ends first, so none appears after its row is gone.
+            let held = match cfg.deletion_mode {
+                DeletionMode::Hard => self.files.hold((chat, id)).await,
+                DeletionMode::Soft => vec![],
+            };
             let Some(prior) = self.remove(chat, id, now).await? else {
                 continue;
             };
@@ -333,11 +355,13 @@ impl<'a> Listener<'a> {
                     date
                 }
                 DeletionMode::Hard => {
+                    self.files.cancel((chat, id));
                     removed.push((chat, id));
                     data["deletion_mode"] = "hard".into();
                     ta_clock::now().naive_utc().format("%FT%T%.6f").to_string()
                 }
             };
+            drop(held);
             self.stats.deletions_applied += 1;
             self.emit(NotificationType::Delete, chat, data).await;
             if let Some(mut prior) = prior {
@@ -499,35 +523,42 @@ impl<'a> Listener<'a> {
                 }
             }
         }
-        let replacement = storage
+        let mut shown = storage
             .clone()
             .filter(|_| edit && matches!(outcome, store::Outcome::Applied { .. }));
-        if let Some(storage) = &replacement {
+        if let Some(storage) = &shown {
             own.unwrap_or(&mut self.replacing).insert(storage.clone());
         }
         let mut failure = None;
-        if let (Some(file), Some(storage)) = (file.as_ref(), storage) {
-            match self.capture(client, msg, file, &storage).await {
-                Ok(Some(media)) => {
-                    if let Some(delivery) = &mut self.delivery {
-                        delivery.download(storage, &media);
+        if let (Some(file), Some(storage)) = (file, storage)
+            && file.wanted(&self.config, chat)
+        {
+            if self.files.worker.is_none() {
+                self.files.push((chat, id), storage.clone(), file);
+                shown = Some(storage);
+            } else {
+                match self.capture(client, (chat, id), &file, &storage).await {
+                    Ok(Some(media)) => {
+                        if let Some(delivery) = &mut self.delivery {
+                            delivery.download(storage, &media);
+                        }
+                        row["media"] = media;
                     }
-                    row["media"] = media;
+                    Ok(None) => {}
+                    // The edit is committed. Deliver it now: the retry for the
+                    // media row finds the text unchanged and would deliver nothing.
+                    Err(e) if edit => failure = Some(e),
+                    Err(e) => return Err(e),
                 }
-                Ok(None) => {}
-                // The edit is committed. Deliver it now: the retry for the
-                // media row finds the text unchanged and would deliver nothing.
-                Err(e) if edit => failure = Some(e),
-                Err(e) => return Err(e),
             }
         }
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
             return failure.map_or(Ok(()), Err);
         }
-        // A replacement not fetched now: the frame shows the row the archive
-        // holds, as 9.x does, so subscribers drop the old attachment.
-        if let Some(storage) = &replacement
+        // A file not fetched now: the frame shows the row the archive holds,
+        // so subscribers drop the attachment that an edit replaced, as in 9.x.
+        if let Some(storage) = &shown
             && row.get("media").is_none()
             && let Some(media) = self.media_row(storage).await?
         {
@@ -625,6 +656,25 @@ impl<'a> Listener<'a> {
             self.names.push(row);
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Download the file in turn, for a caller that runs no downloads.
+    async fn capture(
+        &self,
+        client: &mut impl Client,
+        message: (i64, i64),
+        file: &media::Attachment,
+        storage: &str,
+    ) -> Result<Option<Value>> {
+        let place = self.files.worker.as_ref().map(FileDownloads::place);
+        let files = downloads::Inline(tokio::sync::Mutex::new(client));
+        let Some(place) = place else { return Ok(None) };
+        let Some((saved, _)) = file.fetch(place, &files, message, None).await else {
+            return Ok(None);
+        };
+        let row = place.record(message, file, storage, &saved).await?;
+        file.still(place, &files, message, &saved).await;
+        Ok(row)
     }
 
     /// The names this stored row lacks and the update does not carry: its

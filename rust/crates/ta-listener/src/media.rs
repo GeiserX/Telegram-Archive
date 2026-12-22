@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Listener, wire::Message};
+use crate::{
+    downloads::{Files, Place},
+    wire::Message,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use ta_backup::{Client, Document};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use ta_backup::Document;
 use ta_telegram::{Download, tl::enums as e};
-use tokio::fs;
+use tokio::{
+    fs,
+    sync::{Mutex as Gate, OwnedMutexGuard},
+};
 
 pub(super) struct Attachment {
     pub id: String,
@@ -124,25 +133,29 @@ impl Attachment {
                 || cfg.document_mime_allowed(self.attrs["mime_type"].as_str(), Some(&self.name)))
     }
 
+    /// Whether the settings let the listener download this file.
+    pub fn wanted(&self, config: &ta_config::AccountScopedConfig<'_>, chat: i64) -> bool {
+        let cfg = &config.base.media;
+        let max = cfg.get_max_media_size_bytes() as u64;
+        config.base.listener.listen_new_messages_media
+            && config.should_download_media_for_chat(chat)
+            && self.allowed(cfg)
+            && self.download.expected_bytes.is_some_and(|n| n <= max)
+    }
+
+    /// Download the file. One from the queue names its pending row and its
+    /// gate: the file takes its place only while the row waits for it, and the
+    /// gate stays closed until the caller has written the row.
     pub async fn fetch(
         &self,
-        listener: &Listener<'_>,
-        client: &mut impl Client,
-        chat: i64,
-        id: i64,
-    ) -> Option<File> {
-        let cfg = &listener.config.base.media;
-        if !listener.config.base.listener.listen_new_messages_media
-            || !listener.config.should_download_media_for_chat(chat)
-            || !self.allowed(cfg)
-        {
-            return None;
-        }
+        place: &Place<'_>,
+        files: &impl Files,
+        message: (i64, i64),
+        own: Option<(&str, Arc<Gate<()>>)>,
+    ) -> Option<(File, Option<OwnedMutexGuard<()>>)> {
+        let chat = message.0;
         let expected = self.download.expected_bytes?;
-        if expected > cfg.get_max_media_size_bytes() as u64 {
-            return None;
-        }
-        let dir = listener.config.base.media_path.join(chat.to_string());
+        let dir = place.base.media_path.join(chat.to_string());
         fs::create_dir_all(&dir).await.ok()?;
         // The chat folder may be a link to another disk, as 9.x allows.
         if !fs::metadata(&dir).await.ok()?.is_dir() {
@@ -162,18 +175,18 @@ impl Attachment {
                 // behind a shared link, or keeps the download beside it. It
                 // restores the target of a dangling link under its name.
                 if !repair {
-                    return file;
+                    return Some((file?, None));
                 }
             }
             // Download to a private sibling. The shared publisher checks
             // for concurrent writers and only links complete files.
-            let root = listener.config.base.media_path.clone();
-            let account_id = i64::from(listener.account_id());
+            let root = place.base.media_path.clone();
+            let account_id = i64::from(place.account);
             let name = self.name.clone();
-            let deduplicate = listener.config.base.deduplicate_media;
+            let deduplicate = place.base.deduplicate_media;
             // Reuse a shared file with the same bytes that this account
             // already archived. The publisher asks from a blocking thread.
-            let db = listener.db.clone();
+            let db = place.db.clone();
             let runtime = tokio::runtime::Handle::current();
             // Stage where the publisher stages (_shared, or the chat folder
             // without deduplication), so the move below never crosses a
@@ -194,17 +207,23 @@ impl Attachment {
             // There is nothing to transfer, so Telegram is not asked.
             if expected == 0 {
                 fs::write(&stage, b"").await.ok()?;
-            } else if let Some(tg) = listener.telegram {
-                tg.download(&self.download, &stage).await.ok()?;
-            } else {
-                let doc = self.document.as_ref()?;
-                let bytes = client.download(chat, id, doc).await.ok()?;
-                if bytes.len() as u64 != expected {
-                    return None;
-                }
-                fs::write(&stage, bytes).await.ok()?;
+            } else if !files
+                .file(message, &self.download, self.document.as_ref(), &stage)
+                .await
+            {
+                return None;
             }
-            tokio::task::spawn_blocking(move || {
+            let held = match own {
+                Some((storage, gate)) => {
+                    let held = gate.lock_owned().await;
+                    if !place.waits(storage, &self.id).await.ok()? {
+                        return None;
+                    }
+                    Some(held)
+                }
+                None => None,
+            };
+            let file = tokio::task::spawn_blocking(move || {
                 use ta_media::download::{DeclaredSize, Download, DownloadOutcome, store_download};
                 let _temp = temp;
                 if stage.symlink_metadata().ok()?.len() != expected {
@@ -240,28 +259,34 @@ impl Attachment {
                 inspect(saved.path, expected)
             })
             .await
-            .ok()?
+            .ok()??;
+            Some((file, held))
         };
         // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
         // to the backup only, as in 9.x, whose listener downloads without one.
-        let file = transfer.await?;
+        transfer.await
+    }
+
+    pub async fn still(
+        &self,
+        place: &Place<'_>,
+        files: &impl Files,
+        message: (i64, i64),
+        file: &File,
+    ) {
         // The 320 px still for the viewer, as 9.x's listener saves it after a
         // download (listener.py:1501-1510). Best effort, and the file stays.
         let telegram = async {
-            match (listener.telegram.as_ref(), &self.thumb, &self.document) {
-                (Some(tg), Some(thumb), _) => tg.read_small(thumb).await,
-                (None, Some(_), Some(doc)) => client.video_thumb(chat, id, doc).await,
-                _ => None,
-            }
+            let thumb = self.thumb.as_ref()?;
+            files.still(message, thumb, self.document.as_ref()).await
         };
         ta_thumbnails::still::pregenerate(
-            &listener.config.base.media_path,
-            listener.config.base.thumbnail_cache.as_deref(),
+            &place.base.media_path,
+            place.base.thumbnail_cache.as_deref(),
             Path::new(&file.path),
             telegram,
         )
         .await;
-        Some(file)
     }
 }
 
