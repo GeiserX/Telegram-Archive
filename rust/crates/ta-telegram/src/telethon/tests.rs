@@ -2652,7 +2652,8 @@ async fn firststart81_a_9x_that_starts_on_the_live_path_while_a_backup_is_import
         let holder = FS81_LATE.with(|late| late.borrow_mut().take());
 
         assert!(
-            matches!(&result, Err(Error::SessionInUse(m)) if *m == want),
+            matches!(&result, Err(Error::SessionCandidate { path, source })
+                if *path == real_path(&live) && matches!(**source, Error::SessionInUse(m) if m == want)),
             "round {round}: {result:?}"
         );
         assert!(!dir.exists(), "round {round}");
@@ -3291,7 +3292,8 @@ async fn firststart81_a_live_file_restored_before_its_backup_is_tried_stops_the_
     BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(FS81_TRIED.with(|n| n.get()), 2);
     assert!(
-        matches!(&result, Err(Error::SessionInUse(m)) if *m == CHANGED),
+        matches!(&result, Err(Error::SessionCandidate { path, source })
+            if *path == real_path(&live) && matches!(**source, Error::SessionInUse(CHANGED))),
         "{result:?}"
     );
     assert!(!store_dir(&dir).exists());

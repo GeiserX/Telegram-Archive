@@ -107,6 +107,13 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
     }
 }
 
+fn at_candidate(path: &Path, error: Error) -> Error {
+    Error::SessionCandidate {
+        path: path.to_owned(),
+        source: Box::new(error),
+    }
+}
+
 /// [`import_if_missing`] up to, but not including, the publish: the store is
 /// built in its private staging directory and nothing exists at its path
 /// yet. The import and session locks stay held until the returned
@@ -126,10 +133,7 @@ pub(crate) async fn stage_if_missing(
         if path == files[0] {
             error
         } else {
-            Error::SessionCandidate {
-                path: path.to_owned(),
-                source: Box::new(error),
-            }
+            at_candidate(path, error)
         }
     };
     // Probe in 9.x's order and stop at the first file present: a backup name
@@ -181,7 +185,7 @@ pub(crate) async fn stage_if_missing(
             }
             // Signs of a running 9.x are not damage: stop, never fall back
             // to an older backup while 9.x may still be running.
-            Err(e @ Error::SessionInUse(_)) => return Err(e),
+            Err(e @ (Error::SessionInUse(_) | Error::SessionCandidate { .. })) => return Err(e),
             // Mirror 9.x: an empty, damaged or logged-out file falls through
             // to its backups. Report the first damage if none can be used.
             Err(e @ Error::InvalidSession(_)) => {
@@ -496,7 +500,7 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
     // 9.x older than the lock wrote or restored it; a 9.x that takes the
     // lock cannot. The live file is the last watched path.
     if copied.last() != Some(&live.seen) {
-        return Err(Error::SessionInUse(CHANGED));
+        return Err(watched.error(&live.real, Error::SessionInUse(CHANGED)));
     }
     let imported = write(&session, &holder.path().join("store"), store_dir).await?;
     Ok(Stage {
@@ -516,15 +520,16 @@ impl Stage {
         tests::BEFORE_PUBLISH.with(|hook| hook.borrow().as_ref().map(|f| f(&self.source)));
         // 9.x resolves the folder it locks once, when it starts. If the live
         // path now resolves elsewhere, a 9.x starting now locks another folder.
-        if resolve_live(&live.given)? != live.real {
-            return Err(Error::SessionInUse(CHANGED));
+        let current = resolve_live(&live.given).map_err(|e| self.watched.error(&live.given, e))?;
+        if current != live.real {
+            return Err(self.watched.error(&live.given, Error::SessionInUse(CHANGED)));
         }
         // A last look before the rename, for a 9.x that started meanwhile.
         // Metadata cannot prove that no process holds the file: this narrows
         // the window, it does not close it.
         self.watched.no_wal()?;
-        if self.watched.stamps()? != self.copied {
-            return Err(Error::SessionInUse(CHANGED));
+        if let Some(path) = self.watched.changed(&self.copied)? {
+            return Err(self.watched.error(path, Error::SessionInUse(CHANGED)));
         }
         publish(&self.holder.path().join("store"), store_dir, &self.parent)?;
         Ok(self.imported)
@@ -567,22 +572,22 @@ async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telet
     // The upgrade stops 9.x first. If something still writes the file, the
     // copy could mix moments, so retry until every watched file and its log
     // are unchanged across the copy, then give up.
-    let mut stable = None;
-    for _ in 0..3 {
+    let mut attempts = 0;
+    let copied = loop {
         // Never copy while a log exists: then the main file alone is whole.
         watched.no_wal()?;
         let before = watched.stamps()?;
         private_copy(source, &copy)?;
         #[cfg(test)]
         tests::DURING_COPY.with(|hook| hook.borrow().as_ref().map(|f| f(source)));
-        if before == watched.stamps()? {
-            stable = Some(before);
-            break;
+        let Some(path) = watched.changed(&before)? else {
+            break before;
+        };
+        attempts += 1;
+        if attempts == 3 {
+            return Err(watched.error(path, Error::SessionInUse(CHANGED)));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    let Some(copied) = stable else {
-        return Err(Error::SessionInUse(CHANGED));
     };
     let mut db = SqliteConnectOptions::new()
         .filename(&copy)
@@ -651,11 +656,21 @@ impl Watched {
         Self { paths }
     }
 
+    // With a separate source and live file, either may be the one that
+    // changed. The caller alone cannot tell which path to print.
+    fn error(&self, path: &Path, error: Error) -> Error {
+        if self.paths.len() == 1 {
+            error
+        } else {
+            at_candidate(path, error)
+        }
+    }
+
     /// Refuse when any watched file has a write-ahead log, of any size.
     fn no_wal(&self) -> Result<()> {
         for path in &self.paths {
-            if exists(&sidecar(path, "-wal"))? {
-                return Err(Error::SessionInUse(WAL_PRESENT));
+            if exists(&sidecar(path, "-wal")).map_err(|e| self.error(path, e))? {
+                return Err(self.error(path, Error::SessionInUse(WAL_PRESENT)));
             }
         }
         Ok(())
@@ -663,7 +678,12 @@ impl Watched {
 
     /// Size, mtime and inode of every watched file and its SQLite sidecars.
     fn stamps(&self) -> Result<Stamps> {
-        self.paths.iter().map(|path| session_stamps(path)).collect()
+        self.paths.iter().map(|path| session_stamps(path).map_err(|e| self.error(path, e))).collect()
+    }
+
+    fn changed(&self, before: &Stamps) -> Result<Option<&Path>> {
+        let after = self.stamps()?;
+        Ok(before.iter().zip(&after).position(|(a, b)| a != b).map(|i| self.paths[i].as_path()))
     }
 }
 
