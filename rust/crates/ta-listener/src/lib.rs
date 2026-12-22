@@ -3,6 +3,8 @@
 //! Only the Telegram envelope advances update state. Live writes never advance
 //! the backup history cursor, including when an edit fills a missing message.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 
 mod delivery;
 mod driver;

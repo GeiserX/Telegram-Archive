@@ -19,7 +19,7 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_INVALID: i32 = 1;
 /// The command line is wrong.
 pub const EXIT_USAGE: i32 = 2;
-/// Standard output or standard error could not be written (sysexits `EX_IOERR`).
+/// Standard output could not be written (sysexits `EX_IOERR`).
 pub const EXIT_IO: i32 = 74;
 
 const USAGE: &str = "\
@@ -118,12 +118,10 @@ fn emit(out: Output, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         let _ = writeln!(stderr, "error: cannot write standard output: {error}");
         return EXIT_IO;
     }
-    if let Err(_error) = stderr
+    // The result is out. A closed stderr loses the warnings and nothing else.
+    let _ = stderr
         .write_all(out.stderr.as_bytes())
-        .and_then(|()| stderr.flush())
-    {
-        return EXIT_IO;
-    }
+        .and_then(|()| stderr.flush());
     out.code
 }
 
@@ -1377,7 +1375,7 @@ and later 9.x"
     }
 
     #[test]
-    fn write_failures_return_an_error() {
+    fn only_a_failed_stdout_write_is_an_error() {
         let r = backup();
         let mut err = Vec::<u8>::new();
         let code = run_with(&TEST_REGISTRY, &args(&["show"]), &r, &mut Broken, &mut err);
@@ -1395,7 +1393,8 @@ and later 9.x"
             &mut Vec::<u8>::new(),
             &mut Broken,
         );
-        assert_eq!(code, EXIT_IO);
+        // Diagnostics are best effort: the command's own result stands.
+        assert_eq!(code, EXIT_USAGE);
     }
 
     #[test]

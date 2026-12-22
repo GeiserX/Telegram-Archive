@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 ta-config = { path = "../ta-config" }
 ta-notify = { path = "../ta-notify" }
 subtle = "2"

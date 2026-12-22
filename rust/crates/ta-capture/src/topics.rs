@@ -69,7 +69,7 @@ impl<S: Source> TelegramClient<'_, S> {
         }
         // Release the database connection before asking for any root messages.
         let Ok(ids) = self.store.topic_ids(chat).await else {
-            eprintln!("Could not read forum topic IDs for inference.");
+            ta_say::err!("Could not read forum topic IDs for inference.");
             return;
         };
         for id in ids {

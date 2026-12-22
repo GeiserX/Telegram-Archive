@@ -224,6 +224,12 @@ impl Loaded {
         Self::resolve(role, vars, file, container, false)
     }
 
+    /// Validate exactly these settings, without looking for a settings file.
+    pub fn from_values(role: Role, vars: Values, database_only: bool) -> Self {
+        // Discovery is what a container skips; nothing else depends on it.
+        Self::resolve(role, vars, None, true, database_only)
+    }
+
     fn resolve(
         role: Role,
         vars: Values,

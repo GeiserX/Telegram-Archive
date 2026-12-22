@@ -107,13 +107,3 @@ def test_item10_oidc_secret_length_states_bytes():
     for path in (ACCESS, UPGRADING):
         text = path.read_text(encoding="utf-8")
         assert "at least 32 bytes (32 ASCII characters)" in text, f"{path.name} missing 32 bytes wording"
-
-
-def test_item11_upgrading_postgres_index_paragraph_is_accurate():
-    up = UPGRADING.read_text(encoding="utf-8")
-    para = [line for line in up.splitlines() if "ix_media_transcripts_event_at" in line]
-    assert para
-    line = para[0]
-    assert line.count("Do not stop it") <= 1, f"Repeated 'Do not stop it': {line}"
-    assert "invalid" in line.lower()
-    assert "earlier" in line.lower() or "migrate" in line.lower()

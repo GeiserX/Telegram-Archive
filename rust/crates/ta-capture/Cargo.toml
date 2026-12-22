@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 ta-assets = { path = "../ta-assets" }
 serde_json = { version = "1", features = ["preserve_order"] }
 ta-messages = { path = "../ta-messages" }

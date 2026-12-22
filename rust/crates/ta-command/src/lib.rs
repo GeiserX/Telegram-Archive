@@ -22,6 +22,7 @@ pub use num_bigint::BigInt as Integer;
 use clap::error::ErrorKind;
 use std::{
     ffi::OsString,
+    fs,
     io::{self, Write},
 };
 use ta_config::{Config, ConfigError, LogLevel};
@@ -31,27 +32,20 @@ const DEPRECATED: &str = "Note: the 'src' module name is deprecated and will kee
 /// Run the installed command, a package module or its legacy src alias.
 /// Returns 0 for success/help, 1 for an operational failure and 2 for
 /// syntax errors or refused single-chat exports.
+///
+/// Only a failed write to `out`, the command's result, is an error. `err`
+/// takes diagnostics, which are best effort here and in every handler.
 pub async fn run(
     entry: &str,
     args: impl IntoIterator<Item = impl Into<OsString>>,
-    env: &mut Environment,
+    mut env: Environment,
     handlers: &mut impl Handlers,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let mut warnings = Warnings::new(env);
-    warnings.report(None, err);
-    let result = match startup(entry, args, env, out, err) {
-        // backfill-topics overrides apply to this invocation only: its
-        // cursor reset and follow-up backup, never later commands on `env`.
-        Ok(Some(cmd)) => {
-            let local = match &cmd {
-                Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
-                _ => None,
-            };
-            let env = local.as_ref().unwrap_or(&*env);
-            dispatch(cmd, env, &mut warnings, handlers, out, err).await
-        }
+    let err = &mut ta_say::BestEffort(err);
+    let result = match startup(entry, args, &mut env, out, err) {
+        Ok(Some(cmd)) => dispatch(cmd, &env, handlers, out, err).await,
         Ok(None) => return 0,
         Err(failure) => Err(failure),
     };
@@ -64,38 +58,6 @@ pub async fn run(
     };
     let _ = writeln!(err, "{message}");
     code
-}
-
-/// The configuration warnings of one invocation. Every command prints them
-/// here, and only the first report that has them prints anything.
-enum Warnings {
-    /// The caller's loader found these, the typed parser's included.
-    Loaded(Vec<String>),
-    /// Nothing is known until the configuration parses.
-    Unparsed,
-    Reported,
-}
-
-impl Warnings {
-    fn new(env: &mut Environment) -> Self {
-        env.take_loaded_warnings()
-            .map_or(Self::Unparsed, Self::Loaded)
-    }
-
-    /// Best effort, as [ta_say::err_line]: a lost warning never stops a command.
-    fn report(&mut self, parsed: Option<&Config>, err: &mut dyn Write) {
-        let warnings = match (&mut *self, parsed) {
-            (Self::Loaded(warnings), _) => std::mem::take(warnings),
-            (Self::Unparsed, Some(config)) => {
-                config.warnings.iter().map(ToString::to_string).collect()
-            }
-            (Self::Unparsed, None) | (Self::Reported, _) => return,
-        };
-        *self = Self::Reported;
-        for warning in warnings {
-            let _ = writeln!(err, "warning: {warning}");
-        }
-    }
 }
 
 impl From<io::Error> for Failure {
@@ -123,38 +85,57 @@ fn startup(
         _ => return Err(unknown()),
     }
     // These modules invoke main directly and do not parse argv.
-    let cmd = match module {
-        "setup_auth" => Command::Auth {
+    let mut data_dir = None;
+    let command = match module {
+        "setup_auth" => Ok(Some(Command::Auth {
             qr: false,
             action: None,
-        },
-        "telegram_backup" => Command::Backup,
-        "scheduler" => Command::Schedule,
-        "listener" => Command::Listener,
-        "config" => Command::Config,
+        })),
+        "telegram_backup" => Ok(Some(Command::Backup)),
+        "scheduler" => Ok(Some(Command::Schedule)),
+        "listener" => Ok(Some(Command::Listener)),
+        "config" => Ok(Some(Command::Config)),
         "" | "__main__" | "export_backup" => {
-            let export_only = module == "export_backup";
-            let parsed = match args::parse_with(export_only, args) {
-                Ok(parsed) => parsed,
+            match args::parse_with(module == "export_backup", args) {
+                Ok(parsed) => {
+                    data_dir = parsed.data_dir.filter(|p| !p.is_empty());
+                    Ok(parsed.command)
+                }
                 Err(e) if e.error.kind() == ErrorKind::DisplayHelp => {
                     write!(out, "{}", e.message)?;
                     return Ok(None);
                 }
-                Err(e) => return Err(Failure::Refused(e.message)),
-            };
-            if let Some(path) = parsed.data_dir.filter(|p| !p.is_empty()) {
-                env.data_dir(&path)?;
+                Err(e) => Err(Failure::Refused(e.message)),
             }
-            let Some(cmd) = parsed.command else {
-                write!(out, "{}", args::parser(export_only).render_help())?;
-                return Ok(None);
-            };
-            cmd
         }
         _ => return Err(unknown()),
     };
-    env.load_defaults(err)?;
-    Ok(Some(cmd))
+    // Complete the settings and report their warnings before the first step
+    // that can stop the command, a usage error included.
+    let folders = data_dir.map(|path| env.data_dir(&path)).transpose();
+    let loaded = match &command {
+        Ok(None) => Ok(()),
+        _ => env.load_defaults(err),
+    };
+    for warning in env.warnings(&command) {
+        writeln!(err, "warning: {warning}")?;
+    }
+    let command = command?;
+    for folder in folders?.into_iter().flatten() {
+        fs::create_dir_all(folder)?;
+    }
+    let Some(command) = command else {
+        let help = args::parser(module == "export_backup").render_help();
+        write!(out, "{help}")?;
+        return Ok(None);
+    };
+    loaded?;
+    // backfill-topics narrows the settings for its cursor reset and for the
+    // backup that follows it.
+    if let Command::BackfillTopics { chat_id } = &command {
+        env.topics(chat_id.to_string());
+    }
+    Ok(Some(command))
 }
 
 /// Checked conversion for handlers using signed 64-bit database IDs.
@@ -239,7 +220,6 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
 async fn dispatch(
     cmd: Command,
     env: &Environment,
-    warnings: &mut Warnings,
     handlers: &mut impl Handlers,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -284,8 +264,6 @@ async fn dispatch(
         }
         Err(e) => return Err(config_failure(&cmd, e)),
     };
-    // Before the folders and credentials, which can stop the command.
-    warnings.report(Some(&config), err);
     config
         .ensure_directories()
         .map_err(|e| config_failure(&cmd, e))?;

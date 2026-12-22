@@ -13,6 +13,7 @@ path = "src/main.rs"
 parity-clock = ["ta-clock/fixture"]
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 ta-viewer-export = { path = "../ta-viewer-export" }
 ta-clock = { path = "../ta-clock" }
 async-stream = "0.3"

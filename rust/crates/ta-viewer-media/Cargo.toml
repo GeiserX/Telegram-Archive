@@ -6,6 +6,7 @@ version = "0.1.0"
 publish = false
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 ta-config = { path = "../ta-config" }
 ta-db = { path = "../ta-db" }
 ta-export = { path = "../ta-export" }

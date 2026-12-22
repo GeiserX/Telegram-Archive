@@ -1503,7 +1503,16 @@ fn config_check_prints_each_config_warning_once() {
 #[test]
 fn config_show_prints_each_config_warning_once() {
     let (stdout, stderr) = config_command(&["show"]);
-    assert!(stdout.contains("TELEGRAM_API_ID"), "{stdout}{stderr}");
+    // The table, not the settings that `migrate` and `show --json` print.
+    let rows: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows[0], ["SETTING", "VALUE", "SOURCE"], "{stdout}{stderr}");
+    assert!(
+        rows.contains(&vec!["TELEGRAM_API_ID", "123456789", "environment"]),
+        "{stdout}{stderr}"
+    );
     assert_warned_once(&format!("{stdout}{stderr}"));
 }
 

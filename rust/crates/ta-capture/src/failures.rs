@@ -189,7 +189,9 @@ impl Progress {
                 }
                 Ok(false) => {}
                 Err(_) => {
-                    eprintln!("Could not confirm the message failure record. Holding the cursor.")
+                    ta_say::err!(
+                        "Could not confirm the message failure record. Holding the cursor."
+                    )
                 }
             }
         }
@@ -207,7 +209,7 @@ impl Progress {
     // The writer asks for pins only after all rows and the suffix are durable.
     pub async fn finish(self, store: &Store, chat: i64) {
         if self.retry > 0 {
-            eprintln!(
+            ta_say::err!(
                 "{} message(s) could not be processed and will be retried next run.",
                 self.retry
             );
@@ -215,10 +217,10 @@ impl Progress {
             && self.through > self.start
             && store.clear_recovered(chat, self.through).await.is_err()
         {
-            eprintln!("Could not clear the previous message failure.");
+            ta_say::err!("Could not clear the previous message failure.");
         }
         if self.passed > 0 {
-            eprintln!(
+            ta_say::err!(
                 "{} message(s) passed over after repeated failures. IDs recorded in backup metadata.",
                 self.passed
             );

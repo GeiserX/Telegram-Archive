@@ -1,5 +1,7 @@
 //! SQLx access to Python Archive-TG databases. Opening and schema
 //! inspection never run migrations. Call [Database::migrate] explicitly.
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 
 mod connect;
 mod identity;

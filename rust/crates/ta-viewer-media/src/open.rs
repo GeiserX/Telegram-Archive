@@ -99,7 +99,7 @@ pub(super) fn check(options: &Options) {
         ("MEDIA_OPEN_PATH_CMD", &options.open_path),
     ] {
         if let Some(Err(refused)) = template.as_deref().map(|t| render_for(NATIVE, t)) {
-            eprintln!("{setting} is refused: {}", refused.reason());
+            ta_say::err!("{setting} is refused: {}", refused.reason());
         }
     }
 }

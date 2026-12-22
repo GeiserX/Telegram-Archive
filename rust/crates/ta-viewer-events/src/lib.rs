@@ -1,5 +1,7 @@
 //! Viewer live updates and Web Push. Mount once, inside the viewer's Tokio runtime.
 //! Authentication populates the Principal extension on protected routes.
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::{

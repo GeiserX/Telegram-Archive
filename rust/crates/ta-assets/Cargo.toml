@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 chrono = "0.4"
 hex = "0.4"
 serde_json = "1"

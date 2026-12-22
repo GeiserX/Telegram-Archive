@@ -1,4 +1,6 @@
 //! Authenticated archive media. Mount behind the viewer's Principal middleware.
+#![deny(clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stderr))]
 use axum::{
     Extension, Json, Router,
     extract::{Path as Params, Query, State},

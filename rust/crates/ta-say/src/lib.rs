@@ -19,6 +19,22 @@ pub fn err_line(args: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{args}");
 }
 
+/// A diagnostic stream whose failed writes lose their text and nothing else.
+/// Wrap stderr in it where a program receives the stream, so that no later
+/// `?` on a diagnostic can end a command.
+pub struct BestEffort<'a>(pub &'a mut dyn Write);
+
+impl Write for BestEffort<'_> {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(text);
+        Ok(text.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
 /// Write one line of a command's product to stdout. The caller decides what
 /// a failed write means: [`closed`] tells a reader that went away apart from
 /// a real error.
