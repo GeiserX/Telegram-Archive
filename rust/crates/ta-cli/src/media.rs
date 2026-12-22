@@ -281,6 +281,7 @@ pub async fn sweep(
     db: Database,
     client: &Account,
     scope: AccountScopedConfig<'_>,
+    held: &mut ta_capture::Held,
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
     let cfg = scope.base;
     let media = &cfg.media;
@@ -289,7 +290,7 @@ pub async fn sweep(
     }
     remove_voice_twins(&db, client.me().id()).await;
     let input = scope.account;
-    let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
+    let mut report = ta_reconcile::sweep(db.clone(), client, scope, held).await?;
     match follow_up(&db, client, cfg, input, &mut report).await {
         Ok(()) => Ok(report),
         Err(e) => {

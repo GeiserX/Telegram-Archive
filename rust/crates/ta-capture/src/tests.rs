@@ -125,12 +125,17 @@ fn topic(id: i32) -> e::ForumTopic {
     .into()
 }
 
+type Failure = fn() -> RpcError;
+
 #[derive(Default)]
 struct Fake {
     starts: Mutex<Vec<i32>>,
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
+    /// This step (topics, lookup, icons, pins, rich or description) fails with
+    /// this error.
+    rejected: Option<(&'static str, Failure)>,
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
     script: Option<Vec<e::Message>>,
@@ -139,7 +144,7 @@ struct Fake {
     /// One message for the target and for an earlier chat.
     sweep_target: Option<PeerId>,
     /// That earlier chat always fails with this error.
-    refused: Option<fn() -> RpcError>,
+    refused: Option<Failure>,
     /// The people that page carries.
     users: Vec<e::User>,
     flood: bool,
@@ -176,6 +181,15 @@ struct Fake {
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
+}
+
+impl Fake {
+    fn step(&self, name: &str) -> Rpc<()> {
+        match self.rejected {
+            Some((step, error)) if step == name => Err(error()),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Source for Fake {
@@ -290,7 +304,14 @@ impl Source for Fake {
         })
     }
 
+    async fn lookup_message(&self, _: PeerRef, _: i32) -> Rpc<Option<e::Message>> {
+        self.step("lookup")?;
+        Ok(None)
+    }
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
+        self.step("topics")?;
+        // The single topics are asked for only when the list fails.
+        self.step("lookup").map_err(|_| RpcError::Disconnected)?;
         let mut current = topic(2);
         if let e::ForumTopic::Topic(t) = &mut current {
             t.pinned = *self.pins_seen.lock().unwrap();
@@ -302,6 +323,7 @@ impl Source for Fake {
     }
     async fn pins(&self, _: PeerRef) -> Rpc<Vec<i64>> {
         *self.pins_seen.lock().unwrap() = true;
+        self.step("pins")?;
         if self.pins_denied {
             return Err(RpcError::Rpc {
                 code: 400,
@@ -312,12 +334,15 @@ impl Source for Fake {
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
+        self.step("rich")?;
         Ok(self.whole.clone())
     }
     async fn description(&self, _: PeerRef) -> Rpc<(Option<String>, Option<i32>)> {
+        self.step("description")?;
         Ok((Some("Example forum".into()), Some(13)))
     }
     async fn icons(&self, ids: &[i64]) -> Rpc<Vec<e::Document>> {
+        self.step("icons")?;
         assert!(ids.contains(&55));
         let e::MessageMedia::Document(d) = media(55) else {
             unreachable!()

@@ -82,12 +82,17 @@ pub struct Report {
     pub running: Option<Running>,
 }
 
+/// Messages that failed in this run, by chat and ID. A message is given up only
+/// after it fails in two runs, so every repeat inside one run shares this.
+pub type Held = HashSet<(i64, i64)>;
+
 /// Run once per account, serially. The caller owns the authorized account and
 /// migrated database. The account's retry policy applies to every page/chunk.
 pub async fn sweep(
     db: Database,
     account: &Account,
     mut config: AccountScopedConfig<'_>,
+    held: &mut Held,
 ) -> std::result::Result<Report, CaptureError> {
     let e::User::User(me) = account.me() else {
         return Err(Error::Invalid.into());
@@ -132,10 +137,7 @@ pub async fn sweep(
     let (running, catalog) = listed(running, listing).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
     client.report.running = Some(running);
-    let result = client.run(&archive).await;
-    // Empty after a success, because the report went to the caller.
-    client.report.end().await;
-    result
+    client.finish(&archive, held).await
 }
 
 /// A backup that cannot list its chats is over.
@@ -310,8 +312,7 @@ struct TelegramClient<'a, S> {
     failure: Option<CaptureError>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
-    /// Messages that failed in this run. See [failures::Progress::failed].
-    held: HashSet<(i64, i64)>,
+    held: Held,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -346,9 +347,23 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             failure: None,
             rich_paused: None,
             descriptions_paused: false,
-            held: HashSet::new(),
+            held: Held::new(),
             previews: Previews::history(),
         }
+    }
+
+    /// Run to the end. The caller keeps `held` for a repeat in the same run.
+    async fn finish(
+        &mut self,
+        archive: &Archive,
+        held: &mut Held,
+    ) -> std::result::Result<Report, CaptureError> {
+        self.held = std::mem::take(held);
+        let result = self.run(archive).await;
+        *held = std::mem::take(&mut self.held);
+        // Empty after a success, because the report went to the caller.
+        self.report.end().await;
+        result
     }
 
     async fn run(&mut self, archive: &Archive) -> std::result::Result<Report, CaptureError> {

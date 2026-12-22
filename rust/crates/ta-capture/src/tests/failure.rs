@@ -331,6 +331,33 @@ async fn replay_reports_zero_new_messages() {
     assert_eq!(report.messages, 0, "replayed rows counted as new");
 }
 
+// A scheduled backup repeats the sweep once after a lost sender pool. That is
+// one run too, so the message keeps its place until the next backup.
+#[tokio::test]
+async fn a_repeated_sweep_in_the_same_run_gives_up_no_message() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, a, cfg) = setup(root.path()).await;
+    let rows = || vec![message(1), broken(2), message(3)];
+    let mut held = Held::new();
+    let source = Fake {
+        rejected: Some(("pins", || RpcError::Stopped)),
+        ..scripted(rows())
+    };
+    let first = client(source, &db, 1, &cfg).finish(&a, &mut held).await;
+    assert!(
+        matches!(first, Err(CaptureError::Archive(Error::Interrupted))),
+        "{first:?}"
+    );
+    for (end, given_up) in [(1, json!([])), (3, json!([2]))] {
+        let mut c = client(scripted(rows()), &db, 1, &cfg);
+        c.finish(&a, &mut held).await.unwrap().end().await;
+        assert_eq!(cursor(&db, 1).await, end);
+        assert_eq!(record(&db, 1).await.unwrap()["given_up_ids"], given_up);
+        // The next backup.
+        held.clear();
+    }
+}
+
 // The second try of a chat reads the same messages again. That is one run, so
 // a message that fails twice there keeps its place, and the chat counts once.
 #[cfg(unix)]

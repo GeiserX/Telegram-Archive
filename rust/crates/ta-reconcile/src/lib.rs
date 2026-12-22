@@ -37,9 +37,10 @@ pub async fn sweep(
     db: Database,
     client: &Account,
     scope: AccountScopedConfig<'_>,
+    held: &mut ta_capture::Held,
 ) -> std::result::Result<Report, CaptureError> {
     let cfg = scope.base;
-    let report = ta_capture::sweep(db.clone(), client, scope).await?;
+    let report = ta_capture::sweep(db.clone(), client, scope, held).await?;
     if report.dialogs == 0
         || (!cfg.sync_deletions_edits && cfg.listener.reaction_resweep_days <= 0.)
     {

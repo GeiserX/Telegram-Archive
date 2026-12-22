@@ -9,3 +9,4 @@
 - A user row that cannot record a deleted account no longer stops the backup of that chat. As in 9.x, the log has one warning, and the messages are saved.
 - The count of the archive at the end of a backup no longer holds up the other writers. Before, the listener and the viewer waited until the whole archive was counted.
 - As in 9.x, these log lines never name the chat, because the ID of a private chat is a person.
+- The scheduler reconnects and repeats a backup once when the connection to Telegram stopped in the middle of it. Both tries count as one run, so an unreadable message keeps its second chance until the next backup.
