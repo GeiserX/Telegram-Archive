@@ -600,3 +600,25 @@ fn session_names_never_put_the_store_on_the_lock_file() {
         assert!(Config::from_map([("SESSION_NAME", good)]).is_ok(), "{good}");
     }
 }
+
+#[test]
+fn filter_normalization_preserves_separately_configured_peers() {
+    for marked in [-7, -1_000_000_000_007] {
+        for pair in [format!("7,{marked}"), format!("{marked},7")] {
+            let cfg = Config::from_map([
+                ("CHAT_IDS", pair.as_str()),
+                ("GLOBAL_EXCLUDE_CHAT_IDS", pair.as_str()),
+            ]).unwrap();
+            for present in [marked, 7] {
+                let mut view = cfg.for_account(1).unwrap();
+                let counts = view.normalize_filter_ids(&Ids::from([present]));
+                assert_eq!(view.chat_ids, Ids::from([7, marked]), "an archived peer replaced a configured peer");
+                assert_eq!(view.global.exclude_ids, Ids::from([7, marked]));
+                assert_eq!(counts, (0, 2));
+            }
+        }
+        let mut lone = Ids::from([7]);
+        assert_eq!(normalize_chat_ids(&mut lone, &Ids::from([marked])), (1, 0));
+        assert_eq!(lone, Ids::from([marked]));
+    }
+}
