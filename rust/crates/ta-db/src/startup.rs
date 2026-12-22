@@ -63,6 +63,7 @@ impl Error {
             }
             Self::Postgres(code) => format!("PostgreSQL {code}"),
             Self::OtherSchemas(_) => "OtherSchemas".into(),
+            Self::Foreign(_) => "Foreign".into(),
             Self::OpenAt { .. } => "OpenAt".into(),
             error => format!("{error:?}"),
         }

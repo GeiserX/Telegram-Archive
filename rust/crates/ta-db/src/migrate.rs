@@ -1,7 +1,7 @@
 use crate::{Capabilities, Database, Error, Result, schema::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::NaiveDateTime;
-use sqlx::Connection;
+use sqlx::{Connection, PgConnection};
 use std::collections::{BTreeMap, HashSet};
 
 pub const HEAD: &str = "044";
@@ -466,6 +466,27 @@ fn read_only(error: &sqlx::Error) -> bool {
         if e.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == 8 && c != DBMOVED))
 }
 
+/// Refuse the visible tables and views that belong to no extension, or only
+/// those with one of these names.
+pub(crate) async fn foreign(c: &mut PgConnection, names: Option<&[&str]>) -> Result<()> {
+    let found: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%s %I.%I', CASE WHEN t.relkind IN ('v','m') THEN 'view' ELSE 'table' END, n.nspname, t.relname)
+         FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE t.relkind IN ('r','p','v','m','f') AND pg_table_is_visible(t.oid)
+           AND n.nspname <> 'pg_catalog' AND ($1::text[] IS NULL OR t.relname::text = ANY($1))
+           AND NOT EXISTS (SELECT 1 FROM pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+         ORDER BY t.relname LIMIT 5",
+    )
+    .bind(names)
+    .fetch_all(c)
+    .await?;
+    match found.join(", ").replace(char::is_control, " ") {
+        none if none.is_empty() => Ok(()),
+        found => Err(Error::Foreign(found)),
+    }
+}
+
 // PostgreSQL insufficient_privilege: the role does not own the table.
 fn not_owner(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(e) if e.code().as_deref() == Some("42501"))
@@ -547,12 +568,14 @@ impl Session<'_> {
             return Err(Error::Incompatible);
         }
         let revision = stamp.as_deref().or(before.legacy_revision);
+        // Never provision over a view-only database or spread changes over
+        // multiple search_path schemas. Inspection itself remains available.
+        if let (None, Self::Postgres(c)) = (revision, &mut *self) {
+            foreign(c, None).await?;
+        }
         if revision.is_none() && !before.empty() {
             return Err(Error::Legacy);
         }
-
-        // Never provision over a view-only database or spread changes over
-        // multiple search_path schemas. Inspection itself remains available.
         let unsafe_target: bool = match self {
             Self::Sqlite(c) => {
                 sqlx::query_scalar(
@@ -567,19 +590,20 @@ impl Session<'_> {
                     "SELECT DISTINCT t.relnamespace::regnamespace::text FROM pg_class t
                  WHERE t.relkind IN ('r','p','v','m','f') AND pg_table_is_visible(t.oid)
                    AND t.relnamespace <> 'pg_catalog'::regnamespace
-                   AND (t.relnamespace <> current_schema()::regnamespace OR $1)
+                   AND t.relnamespace <> current_schema()::regnamespace
+                   AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                       WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
                  ORDER BY 1",
                 )
-                .bind(revision.is_none())
                 .fetch_all(&mut **c)
                 .await?;
                 // 9.x upgraded such an archive in place. Name what is in the
                 // way and send the user through 9.14.2, which reaches the
                 // head, where v10 never runs this check.
-                if revision.is_some() && !schemas.is_empty() {
+                if !schemas.is_empty() {
                     return Err(Error::OtherSchemas(schemas.join(", ")));
                 }
-                !schemas.is_empty()
+                false
             }
         };
         if unsafe_target {

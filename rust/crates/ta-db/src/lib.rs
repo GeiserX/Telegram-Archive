@@ -170,6 +170,11 @@ pub enum Error {
         "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
     )]
     OtherSchemas(String),
+    /// Tables or views of the user, none of an extension.
+    #[error(
+        "the PostgreSQL database also holds {0}. For a new archive, use an empty database. If these are tables of an archive, restore a complete backup of it. Upgrade an 8.x archive with Telegram Archive 9.14.2 first, then start v10"
+    )]
+    Foreign(String),
 }
 
 fn describe_revisions(stamps: &[String]) -> String {
