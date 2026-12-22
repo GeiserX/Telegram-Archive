@@ -769,9 +769,11 @@ impl Listener<'_> {
             self.update_text(&mut tx, msg, row, prior, edit, replaced)
                 .await?
         } else {
-            // Store the sender name the receiving account saw.
+            // Store the sender name the receiving account saw. As in 9.x, a
+            // sender that the update reports as deleted has none.
             let mut sender_name = row["sender_name"].as_str().map(str::to_owned);
             if sender_name.is_none()
+                && user["deleted"] != true
                 && let Some(uid) = sender.filter(|id| *id > 0)
             {
                 let known: Option<(Option<String>, Option<String>, Option<String>)> = rows!(
