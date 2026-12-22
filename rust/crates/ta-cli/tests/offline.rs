@@ -481,6 +481,9 @@ fn container_skips_help_auth_and_errors_and_stops_on_failed_migration() {
     assert!(out.is_empty());
     assert!(err.contains("Database error:"));
     assert!(!err.contains("synthetic"));
+                if prefix == "Merge failed:" {
+                    assert!(err.trim_end().ends_with("Nothing was committed to the target database."));
+                }
 }
 
 #[tokio::test]
@@ -1513,6 +1516,13 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
         (&["list-chats"], "List chats failed:"),
         (&["check-media"], "Media check failed:"),
         (&["export", "-o", "backup.json"], "Export failed:"),
+        (&["export-chat", "--chat", "7", "-o", "x.json"], "Export failed:"),
+        (&["import", "-p", "missing"], "Import failed:"),
+        (&["merge", "--source", "missing"], "Merge failed:"),
+        (&["fill-gaps"], "Gap-fill failed:"),
+        (&["backfill-topics", "-c", "7"], "Topic backfill failed:"),
+        (&["reclassify-round-videos"], "Reclassification failed:"),
+        (&["backfill-details"], "Details backfill failed:"),
     ] {
         for (key, value) in [
             ("DATABASE_URL", "invalid://synthetic"),
@@ -1521,6 +1531,9 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
             for migrate in ["0", "1"] {
                 let (out, err) = invoke(
                     f.native()
+                        .env("TELEGRAM_API_ID", "1")
+                        .env("TELEGRAM_API_HASH", "x".repeat(32))
+                        .env("TELEGRAM_PHONE", "+10000000000")
                         .env(key, value)
                         .env("TA_CONTAINER_MIGRATE", migrate)
                         .args(["--data-dir", "."])
@@ -1684,5 +1697,57 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
             err.lines().any(|line| line == "Chat not found."),
             "{command}"
         );
+    }
+}
+
+#[tokio::test]
+async fn round2_status_reports_a_missing_table_once() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::query("DROP TABLE media").execute(&db).await.unwrap();
+    db.close().await;
+    let (_, err) = invoke(f.native().args(["--data-dir", ".", "status", "--json"]), 1);
+    assert_eq!(err.matches("Status failed").count(), 1);
+    assert!(err.contains("Check the archive schema with migrate."));
+}
+
+#[test]
+fn round2_sensitive_commands_report_only_the_error_type() {
+    let f = Fixture::new();
+    let password = "p".repeat(12);
+    let url = format!("postgresql://user:{password}@127.0.0.1:1/x");
+    for (args, prefix) in [
+        (&["export-chat", "--chat", "7", "-o", "x.json"][..], "Export failed:"),
+        (&["check-media"], "Media check failed:"),
+        (&["backfill-details"], "Details backfill failed:"),
+        (&["merge", "--source", "missing"], "Merge failed:"),
+    ] {
+        for (key, value, kind) in [
+            ("CHAT_TYPES", "private,bogus", "ValueError"),
+            ("DATABASE_URL", url.as_str(), "DatabaseError"),
+        ] {
+            if args[0] == "merge" && key == "DATABASE_URL" {
+                // A missing source is a refusal before the target opens.
+                continue;
+            }
+            for migrate in ["0", "1"] {
+                let result = f.native()
+                    .env("TELEGRAM_API_ID", "1")
+                    .env("TELEGRAM_API_HASH", "x".repeat(32))
+                    .env("TELEGRAM_PHONE", "+10000000000")
+                    .env("TA_CONTAINER_MIGRATE", migrate)
+                    .env("DATABASE_TIMEOUT", "1")
+                    .env(key, value)
+                    .args(["--data-dir", "."]).args(args).output().unwrap();
+                assert_eq!(result.status.code(), Some(1));
+                assert!(result.stdout.is_empty());
+                let err = String::from_utf8(result.stderr).unwrap();
+                assert!(!err.contains(&password));
+                assert!(!err.contains("127.0.0.1") && !err.contains("user:"));
+                let suffix = if args[0] == "merge" { ". Nothing was committed to the target database." } else { "" };
+                assert!(err.lines().any(|s| s == format!("{prefix} {kind}{suffix}")), "{} must report only {kind} for {key}", args[0]);
+            }
+        }
     }
 }
