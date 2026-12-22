@@ -1067,3 +1067,66 @@ async fn a_cut_edit_goes_out_whole() {
     assert_eq!(sent[2]["event"], "message_edited");
     assert_eq!(sent[2]["new_text"], "The north lot");
 }
+
+/// Two requests for one person: each ends when the test says so, the second
+/// with this name.
+struct Pair {
+    people: People,
+    ends: [tokio::sync::Notify; 2],
+    first: fn() -> ta_telegram::Result<Option<t::User>>,
+    name: Option<&'static str>,
+}
+
+impl Senders for Pair {
+    async fn sender(&self, _: i64, _: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
+        let turn = {
+            let mut asked = self.people.asked.lock().unwrap();
+            asked.push(id);
+            asked.len() - 1
+        };
+        self.ends[turn].notified().await;
+        if turn == 0 {
+            return (self.first)();
+        }
+        Ok(self.name.map(|name| user(id, name)))
+    }
+}
+
+/// A request without a name leaves the rows to the newer request that is still
+/// open. The last one lets them go, with or without a name.
+#[tokio::test]
+async fn a_failed_request_leaves_the_name_to_the_one_still_open() {
+    type Reply = fn() -> ta_telegram::Result<Option<t::User>>;
+    let failed: Reply = || Err(ta_telegram::Error::Disconnected);
+    let cases = [
+        (failed, Some("Test User")),
+        (|| Ok(None), Some("Test User")),
+        (failed, None),
+    ];
+    for (first, name) in cases {
+        let server = hook(204).await;
+        let cfg = settings(&server, "message_new", &[]);
+        let db = sqlite().await;
+        let mut l = live(&db, &cfg).await;
+        let lookup = l.sender_lookup().unwrap();
+        let pair = Pair {
+            people: People::default(),
+            ends: Default::default(),
+            first,
+            name,
+        };
+        beside(lookup, &pair, async {
+            l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+            pair.people.asked_for(1).await;
+            l.apply(&mut Offline, &bare(2, USER)).await.unwrap();
+            pair.people.asked_for(2).await;
+            pair.ends[0].notify_one();
+            events(&server, 0).await;
+            pair.ends[1].notify_one();
+            let sent = events(&server, 2).await;
+            let name = json!(name.unwrap_or_default());
+            assert!(sent.iter().all(|e| e["sender_name"] == name), "{sent:#?}");
+        })
+        .await;
+    }
+}
