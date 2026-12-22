@@ -50,6 +50,9 @@ pub enum Error {
     ShortDownload,
     #[error("client request failed")]
     Client,
+    /// Telegram asks for a wait that is too long, or asked too often.
+    #[error("a wait of {0} seconds is required")]
+    Flood(u32),
     /// Telegram rejected the session. No file attempt can fix it, so the
     /// caller ends its pass and reports a sign-in problem.
     #[error("{SIGN_IN}")]

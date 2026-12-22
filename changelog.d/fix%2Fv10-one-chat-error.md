@@ -1,0 +1,1 @@
+- An error in one chat no longer ends the backup of the account. As in 9.x, the log names the error, the next chat runs, and the next backup continues that chat after its last saved message. This includes a FloodWait longer than `MAX_FLOOD_WAIT_SECONDS`. A lost database, a stop or a rejected session still ends the run.

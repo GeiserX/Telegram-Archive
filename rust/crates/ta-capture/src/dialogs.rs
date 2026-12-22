@@ -1898,7 +1898,7 @@ mod tests {
             ("CHAT_TYPES", "private,groups,channels"),
         ])
         .unwrap();
-        for flood in [true, false] {
+        for stopped in [true, false] {
             let store = Store {
                 db: db.clone(),
                 account: archive.account_id(),
@@ -1916,7 +1916,7 @@ mod tests {
                 catalog
                     .fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10)
                     .await;
-                if flood {
+                if stopped {
                     assert!(catalog.primary.contains(&target));
                 }
             } else {
@@ -1929,7 +1929,11 @@ mod tests {
                 }
                 catalog.insert(target, dialog);
             }
-            crate::tests::run_filter_sweep(&archive, store, scope, catalog, target, flood).await;
+            let refused = stopped.then_some((|| ta_telegram::Error::Stopped) as fn() -> _);
+            let result =
+                crate::tests::run_filter_sweep(&archive, store, scope, catalog, target, refused)
+                    .await;
+            assert_eq!(result.is_err(), stopped, "{result:?}");
             let row: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chats WHERE id=?)")
                 .bind(target)
                 .fetch_one(pool)
@@ -1937,8 +1941,8 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 row,
-                existing || (!flood && capture),
-                "{key}={value}, interrupted={flood}"
+                existing || (!stopped && capture),
+                "{key}={value}, interrupted={stopped}"
             );
             let messages: Vec<String> =
                 sqlx::query_scalar("SELECT text FROM messages WHERE chat_id=?")
@@ -1946,7 +1950,7 @@ mod tests {
                     .fetch_all(pool)
                     .await
                     .unwrap();
-            if !flood && capture {
+            if !stopped && capture {
                 assert_eq!(messages, ["item 1"], "{key}={value}");
             } else {
                 assert!(messages.is_empty(), "{key}={value}");

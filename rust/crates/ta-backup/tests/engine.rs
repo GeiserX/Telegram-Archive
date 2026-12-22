@@ -35,6 +35,8 @@ struct Transport {
     chats: Vec<i64>,
     /// This database closes before the second message of the first chat.
     lost: Option<Database>,
+    /// Telegram asks for a long wait each time it is asked for this chat.
+    refused: Option<i64>,
     observations: Vec<NaiveDateTime>,
     received: NaiveDateTime,
     offset: usize,
@@ -68,6 +70,7 @@ impl Transport {
             messages,
             chats: vec![44],
             lost: None,
+            refused: None,
             observations: vec![],
             received: time(),
             offset: 0,
@@ -115,8 +118,11 @@ impl Client for Transport {
             self.chats.iter().copied().map(user).collect()
         })
     }
-    async fn history(&mut self, _: i64, after: i64) -> Result<()> {
+    async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
         self.starts.push(after);
+        if self.refused == Some(chat) {
+            return Err(Error::Flood(4000));
+        }
         self.offset = self.messages.partition_point(|m| m.id <= after);
         Ok(())
     }
@@ -892,6 +898,7 @@ async fn postgres_capture() {
     .unwrap();
     assert_eq!(remaining, (0, 0));
     one_chat_fails(&db, &a).await;
+    a_long_wait_costs_one_chat(&db, &a).await;
     a_cut_connection_costs_one_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
@@ -4022,9 +4029,58 @@ async fn one_chat_fails(db: &Database, a: &Archive) {
 async fn an_error_in_one_chat_leaves_the_others() {
     let (db, _, _dir, a) = setup().await;
     one_chat_fails(&db, &a).await;
+    a_long_wait_costs_one_chat(&db, &a).await;
+}
+
+/// The first chat gets a long wait on every run. The others are still saved.
+async fn a_long_wait_costs_one_chat(db: &Database, a: &Archive) {
+    empty(db).await;
+    let mut client = three_chats();
+    client.refused = Some(44);
+    for _ in 0..2 {
+        a.sweep(&mut client, time(), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        let (chats, total, flag) = saved(db).await;
+        assert_eq!(chats[1..], [(45, 5, 5, 5, 5), (46, 5, 5, 5, 5)]);
+        assert_eq!((chats[0].1, total, flag), (0, 10, "0".into()));
+    }
+    assert_eq!(
+        Error::Flood(4000).to_string(),
+        "a wait of 4000 seconds is required"
+    );
+    empty(db).await;
+}
+
+/// Telegram rejects the session: `status` must not call that run finished.
+/// The statistics stay older than its start.
+#[tokio::test]
+async fn a_rejected_session_leaves_the_run_unfinished() {
+    let (db, pool, _dir, a) = setup().await;
+    let two = 2.try_into().unwrap();
+    a.sweep(&mut three_chats(), time(), two).await.unwrap();
+    let mut client = Transport::new(vec![message(1), attachment(2, 71)]);
+    client.chats = vec![47, 48];
+    client.downloads.push_back(Err(Error::Unauthorized));
+    let result = a
+        .sweep(&mut client, time() + TimeDelta::hours(1), two)
+        .await;
+    assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
+    assert_eq!(client.starts, [0], "the next chat did start");
+    let (started, calculated): (String, String) = sqlx::query_as(
+        "SELECT (SELECT value FROM metadata WHERE key='last_backup_time'),
+         (SELECT value FROM metadata WHERE key='stats_calculated_at')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let at = |s: &str| NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%FT%T%.f").unwrap();
+    assert!(at(&calculated) < at(&started), "{calculated} {started}");
+    assert_eq!(flag(&db).await, "0");
 }
 
 /// The server ends the connection once, in the middle of a page.
+#[cfg(unix)]
 async fn a_cut_connection_costs_one_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
     sql(
         db,

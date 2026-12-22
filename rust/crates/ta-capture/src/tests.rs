@@ -136,8 +136,10 @@ struct Fake {
     script: Option<Vec<e::Message>>,
     whole: Vec<e::Message>,
     check_options: bool,
-    /// One message for the target and an earlier, optionally interrupted chat.
+    /// One message for the target and for an earlier chat.
     sweep_target: Option<PeerId>,
+    /// That earlier chat always fails with this error.
+    refused: Option<fn() -> RpcError>,
     /// The people that page carries.
     users: Vec<e::User>,
     flood: bool,
@@ -203,11 +205,10 @@ impl Source for Fake {
 
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
         if let Some(target) = self.sweep_target {
-            if p.id == PeerId::chat(8).unwrap() && self.flood {
-                return Err(RpcError::Flood {
-                    seconds: 4000,
-                    premium: true,
-                });
+            if p.id == PeerId::chat(8).unwrap()
+                && let Some(error) = self.refused
+            {
+                return Err(error());
             }
             let mut row = raw(1);
             row.peer_id = p.id.into();
@@ -475,11 +476,11 @@ pub(super) async fn run_filter_sweep(
     scope: AccountScopedConfig<'_>,
     catalog: Catalog,
     target: i64,
-    flood: bool,
-) {
+    refused: Option<fn() -> RpcError>,
+) -> std::result::Result<Report, CaptureError> {
     let source = Fake {
         sweep_target: PeerId::from_bot_api_dialog_id(target),
-        flood,
+        refused,
         ..Default::default()
     };
     let mut client = TelegramClient::new(
@@ -490,11 +491,53 @@ pub(super) async fn run_filter_sweep(
         catalog,
         NonZeroUsize::new(2).unwrap(),
     );
-    let result = client.run(archive).await;
-    if flood {
-        assert!(matches!(result, Err(CaptureError::Flood { seconds: 4000 })));
-    } else {
-        result.unwrap();
+    client.run(archive).await
+}
+
+// 9.x tries the next chat after any FloodWait in a chat's history. A chat that
+// gets a long wait on every run must not keep the chats after it out.
+#[tokio::test]
+async fn a_long_wait_on_every_run_costs_only_its_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map([("PRIORITY_CHAT_IDS", "-8")]).unwrap();
+    for new in [1, 0] {
+        let mut catalog = Catalog::default();
+        for id in [-8, -7] {
+            let mut dialog = forum_dialog();
+            dialog.peer = PeerRef {
+                id: PeerId::from_bot_api_dialog_id(id).unwrap(),
+                ..dialog.peer
+            };
+            dialog.forum = false;
+            catalog.insert(id, dialog);
+        }
+        let store = Store {
+            db: db.clone(),
+            account: archive.account_id(),
+        };
+        let scope = config.for_account(1).unwrap();
+        let report = run_filter_sweep(
+            &archive,
+            store,
+            scope,
+            catalog,
+            -7,
+            Some(|| RpcError::Flood {
+                seconds: 4000,
+                premium: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.completed, report.unfinished, report.messages),
+            (vec![-7], vec![-8], new)
+        );
     }
 }
 
@@ -523,10 +566,7 @@ async fn checkpoint_survives_flood_resumes_and_keeps_accounts_separate() {
         archive.account_id(),
         &config,
     );
-    assert!(matches!(
-        first.run(&archive).await,
-        Err(CaptureError::Flood { seconds: 4000 })
-    ));
+    failure::unfinished(first.run(&archive).await);
     assert_eq!(*first.source.starts.lock().unwrap(), [0, 1, 6]);
     assert_eq!(failure::record(&db, 1).await, None);
     let before: i32 = sqlx::query_scalar("SELECT is_pinned FROM forum_topics WHERE id=2")
@@ -1000,7 +1040,7 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     // InvalidBufferError or SecurityError, which the refresh lets through.
     // A refresh that finds no message (RefreshFile) is not here: it tries the
     // file again, see a_refresh_that_finds_no_message_tries_the_file_again.
-    // A FloodWait ends the transfer too: it stops the account on every path.
+    // A FloodWait ends the transfer too.
     let passed: [fn() -> RpcError; 7] = [
         || RpcError::Flood {
             seconds: 4000,
@@ -2237,14 +2277,12 @@ async fn a_stop_during_a_download_commits_nothing() {
     assert_eq!(stored, 0);
 }
 
-// A FloodWait from the refresh after a location error stops the account
-// (9x-port-ledger row 16). The sweep must not leave the file pending and go
-// on: the second attachment is never asked for, nothing commits and the
-// caller gets the FloodWait. The control has the same two files and a
-// refresh that only loses its connection: the first file stays pending and
-// the sweep stores the second one.
+// A FloodWait from the refresh after a location error costs only the file, as
+// in 9.x (9x-port-ledger row 16). It stays pending without a second attempt.
+// The control has the same two files and a refresh that only loses its
+// connection, so it uses all three attempts.
 #[tokio::test]
-async fn a_flood_wait_in_a_location_refresh_stops_the_sweep() {
+async fn a_flood_wait_in_a_location_refresh_costs_only_the_file() {
     for flood in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -2296,20 +2334,10 @@ async fn a_flood_wait_in_a_location_refresh_stops_the_sweep() {
                 .fetch_all(pool)
                 .await
                 .unwrap();
-        if flood {
-            assert!(
-                matches!(result, Err(CaptureError::Flood { seconds: 120 })),
-                "{result:?}"
-            );
-            assert_eq!(calls, (1, 1));
-            assert_eq!(stored, 0);
-            assert!(media.is_empty(), "{media:?}");
-        } else {
-            assert!(result.is_ok(), "{result:?}");
-            assert_eq!(calls, (4, 2));
-            assert_eq!(stored, 2);
-            assert_eq!(media, [(4, 0), (5, 1)]);
-        }
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls, if flood { (2, 1) } else { (4, 2) });
+        assert_eq!(stored, 2);
+        assert_eq!(media, [(4, 0), (5, 1)]);
     }
 }
 

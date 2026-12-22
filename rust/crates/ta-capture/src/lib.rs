@@ -277,9 +277,6 @@ struct TelegramClient<'a, S> {
     live_migrations: BTreeMap<i64, i64>,
     has_primary: bool,
     failure: Option<CaptureError>,
-    /// A FloodWait that stopped the sweep. Set right before the client
-    /// returns Error::Interrupted.
-    flood: Option<u32>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
     previews: Previews,
@@ -314,7 +311,6 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             live_migrations: BTreeMap::new(),
             has_primary: false,
             failure: None,
-            flood: None,
             rich_paused: None,
             descriptions_paused: false,
             previews: Previews::history(),
@@ -355,14 +351,8 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         // A swallowed pin, topic or folder failure records an error too.
         // Never let one pass report the previous pass's failure.
         self.failure = None;
-        self.flood = None;
         let batch = self.batch;
         let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
-        if let Err(Error::Interrupted) = result
-            && let Some(seconds) = self.flood.take()
-        {
-            return Err(CaptureError::Flood { seconds });
-        }
         if let Err(Error::Client) = result
             && let Some(error) = self.failure.take()
         {
@@ -417,15 +407,12 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 self.report.inaccessible += 1;
                 return Ok(());
             }
-            // These end the sweep. Any other failure costs only this chat.
+            // These two end the sweep. Any other failure costs only this chat.
             Err(ta_telegram::Error::Stopped) => return Err(Error::Interrupted),
-            Err(ta_telegram::Error::Flood { seconds, .. }) => {
-                self.flood = Some(seconds);
-                return Err(Error::Interrupted);
-            }
             Err(ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
                 return Err(Error::Unauthorized);
             }
+            Err(ta_telegram::Error::Flood { seconds, .. }) => return Err(Error::Flood(seconds)),
             Err(err) => return Err(failed(&mut self.failure, err)),
         };
         if page.next.is_some_and(|id| id <= after) {
@@ -795,7 +782,6 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         {
             return Err(Error::Invalid);
         }
-        let mut stop = false;
         transport::transfer_with_stop(
             &self.source,
             h.peer,
@@ -804,7 +790,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             path,
             &self.config.base.media,
             self.cdn.as_ref(),
-            &mut stop,
+            &mut false,
         )
         .await
         .map_err(|err| match err {
@@ -818,15 +804,8 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
                 Error::Unauthorized
             }
-            // A FloodWait from the message refresh stops the account, as in
-            // the retry pass and VERIFY_MEDIA (9x-port-ledger row 16). It ends
-            // the sweep before the batch commits, like a FloodWait on a
-            // history page, so the file is not left pending and no later
-            // request is made. capture reports the FloodWait.
-            ta_telegram::Error::Flood { seconds, .. } if stop => {
-                self.flood = Some(seconds);
-                Error::Interrupted
-            }
+            // Any other error costs only the file, as in 9.x, a FloodWait from
+            // the message refresh too. The retry pass takes the file up again.
             err => failed(&mut self.failure, err),
         })?;
         // Count completed transfers only. The writer checks again while hashing.
