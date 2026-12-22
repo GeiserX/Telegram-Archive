@@ -13,8 +13,9 @@ fn folder_ref_is_well_formed(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-/// Create an empty archive or upgrade a supported archive. All
-/// DDL, backfills and bookkeeping share a single transaction and lock.
+/// Create an empty archive or upgrade a supported archive.
+/// Required DDL, backfills and bookkeeping share a transaction and lock.
+/// PostgreSQL builds optional indexes concurrently after commit.
 pub async fn migrate(db: &Database) -> Result<()> {
     migrate_report(db).await.map(|_| ())
 }
@@ -135,7 +136,8 @@ pub async fn migrate_report_with_progress(
             skipped
         }
         Database::Postgres(pool) => {
-            let mut tx = pool.begin().await?;
+            let mut conn = pool.acquire().await?;
+            let mut tx = conn.begin().await?;
             // Match the Python Alembic environment's transaction-scoped lock.
             sqlx::query("SELECT pg_advisory_xact_lock(7483920165)")
                 .execute(&mut *tx)
@@ -145,9 +147,11 @@ pub async fn migrate_report_with_progress(
             sqlx::query("SET LOCAL TIME ZONE 'UTC'")
                 .execute(&mut *tx)
                 .await?;
-            let skipped = Session::Postgres(&mut tx).upgrade(true).await?;
+            Session::Postgres(&mut tx).upgrade(true).await?;
             tx.commit().await?;
-            skipped
+            // CONCURRENTLY needs autocommit. Release the Alembic lock and
+            // all schema locks before waiting for any existing writers.
+            Session::Postgres(&mut conn).extend(true, true).await?
         }
     };
     Ok(Migrated { skipped_indexes })
@@ -346,6 +350,51 @@ pub const OPTIONAL_INDEXES: [&str; 4] = [
     CHANGE_INDEXES[3].2,
 ];
 
+/// Optional PostgreSQL change indexes. Check readiness with [Capabilities::has_index].
+pub const POSTGRES_CHANGE_INDEXES: [&str; 1] = ["ix_media_transcripts_event_at"];
+
+async fn build_transcript_index(conn: &mut sqlx::PgConnection, name: &str) -> sqlx::Result<()> {
+    // A concurrent build is itself INVALID until its last phase. Only
+    // one migrator may decide whether an invalid entry is stale. Other
+    // processes can start using the archive while this one builds.
+    let lock = sqlx::postgres::PgAdvisoryLock::new(name);
+    let sqlx::Either::Left(mut guard) = lock.try_acquire(conn).await? else {
+        return Ok(());
+    };
+    let state: Option<bool> = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index
+         WHERE indrelid=to_regclass('media_transcripts') AND indexrelid=to_regclass($1)",
+    )
+    .bind(name)
+    .fetch_optional(guard.as_mut())
+    .await?;
+    match state {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            // IF NOT EXISTS alone would silently keep the failed build.
+            sqlx::query("DROP INDEX CONCURRENTLY IF EXISTS ix_media_transcripts_event_at")
+                .execute(guard.as_mut())
+                .await?;
+        }
+        None => {}
+    }
+    ta_say::err!(
+        "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
+    );
+    let started = std::time::Instant::now();
+    sqlx::query(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at
+         ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
+    )
+    .execute(guard.as_mut())
+    .await?;
+    ta_say::err!(
+        "Built index {name} in {:.1} s.",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 // SQLITE_READONLY and its extended codes: the connection, the file or its
 // folder cannot be written. SQLITE_READONLY_DBMOVED means the file was
 // replaced under the connection, which is not a read-only archive. Any other
@@ -425,7 +474,11 @@ impl Session<'_> {
             }
             // At the head only the optional indexes can be missing, so a
             // read-only archive keeps working without them, as on 9.x.
-            return self.extend(true, true).await;
+            return if sqlite {
+                self.extend(true, true).await
+            } else {
+                Ok(Vec::new())
+            };
         }
         if before.has_table("alembic_version")
             && (stamp.is_none() || before.primary_key("alembic_version") != ["version_num"])
@@ -573,7 +626,9 @@ impl Session<'_> {
         })
         .await?;
         self.add_columns(&before).await?;
-        self.extend(false, !before.empty()).await?;
+        if sqlite {
+            self.extend(false, !before.empty()).await?;
+        }
         self.run(include_str!("../sql/indexes.sql")).await?;
         self.search(&before).await?;
         if let Some(rev) = revision {
@@ -729,7 +784,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// The SQLite indexes v10 adds to a 9.x archive. Python 9.x ignores them,
+    /// The change feed indexes v10 adds to a 9.x archive. Python 9.x ignores them,
     /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
     /// archive. Writes only when an index is missing.
     async fn extend(&mut self, allow_read_only: bool, announce: bool) -> Result<Vec<&'static str>> {
@@ -768,6 +823,23 @@ impl Session<'_> {
                         }
                     }
                     Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        } else if let Self::Postgres(c) = self {
+            for name in POSTGRES_CHANGE_INDEXES {
+                if !schema.has_column("media_transcripts", "completed_at") || schema.has_index(name)
+                {
+                    continue;
+                }
+                match build_transcript_index(c, name).await {
+                    Ok(()) => {}
+                    Err(sqlx::Error::Database(e))
+                        if allow_read_only
+                            && matches!(e.code().as_deref(), Some("42501" | "25006")) =>
+                    {
+                        skipped.push(name);
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }

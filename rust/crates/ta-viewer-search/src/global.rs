@@ -128,10 +128,18 @@ impl Search {
         } else {
             "m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $1)".into()
         };
+        // A grant on chats alone lets PostgreSQL read every text hit before
+        // joining the allowed chats. Give both hit sets the account key too.
+        // Equality on one account also propagates through the owner joins.
+        let account = match (self.pg, self.grants.accounts.as_deref()) {
+            (true, Some([_])) => "m.account_id=($3::bigint[])[1] AND ",
+            (true, Some(_)) => "m.account_id=ANY($3::bigint[]) AND ",
+            _ => "",
+        };
         let mut sql = format!(
             "{}, body_hits AS (
             SELECT m.account_id, m.chat_id, m.id, m.date, 0 AS via
-            FROM messages m {CHAT} WHERE {predicate} AND {FOLD} {tail}
+            FROM messages m {CHAT} WHERE {account}{predicate} AND {FOLD} {tail}
         )",
             access(self.pg)
         );
@@ -149,7 +157,7 @@ impl Search {
                     SELECT account_id, media_id, chat_id, message_id FROM media_versions
                 ) o ON o.account_id=t.account_id AND o.media_id=t.media_id
                 JOIN messages m ON m.account_id=o.account_id AND m.chat_id=o.chat_id AND m.id=o.message_id
-                {CHAT} WHERE {predicate} AND {FOLD} {tail}
+                {CHAT} WHERE {account}{predicate} AND {FOLD} {tail}
             )"));
         }
         sql
@@ -169,12 +177,12 @@ impl Search {
         );
         let (count,) = match db {
             Database::Sqlite(pool) => {
-                scoped_query!((i64,), sql, &self.term, self.grants)
+                scoped_query!(sqlite, (i64,), sql, &self.term, self.grants)
                     .fetch_one(pool)
                     .await?
             }
             Database::Postgres(pool) => {
-                scoped_query!((i64,), sql, &self.term, self.grants)
+                scoped_query!(pg, (i64,), sql, &self.term, self.grants)
                     .fetch_one(pool)
                     .await?
             }
@@ -232,7 +240,7 @@ impl Search {
         let offset = page.offset as i64;
         match db {
             Database::Sqlite(pool) => {
-                scoped_query!(Hit, self.page_sql(false), &self.term, self.grants)
+                scoped_query!(sqlite, Hit, self.page_sql(false), &self.term, self.grants)
                     .bind(limit)
                     .bind(offset)
                     .fetch_all(pool)
@@ -244,11 +252,12 @@ impl Search {
                     sqlx::query("SET LOCAL statement_timeout = 2000")
                         .execute(&mut *tx)
                         .await?;
-                    let result = scoped_query!(Hit, self.page_sql(true), &self.term, self.grants)
-                        .bind(limit)
-                        .bind(offset)
-                        .fetch_all(&mut *tx)
-                        .await;
+                    let result =
+                        scoped_query!(pg, Hit, self.page_sql(true), &self.term, self.grants)
+                            .bind(limit)
+                            .bind(offset)
+                            .fetch_all(&mut *tx)
+                            .await;
                     match result {
                         Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014") => {
                             tx.rollback().await?
@@ -260,7 +269,7 @@ impl Search {
                         }
                     }
                 }
-                scoped_query!(Hit, self.page_sql(false), &self.term, self.grants)
+                scoped_query!(pg, Hit, self.page_sql(false), &self.term, self.grants)
                     .bind(limit)
                     .bind(offset)
                     .fetch_all(pool)
@@ -349,6 +358,36 @@ mod tests {
         assert!(!sql.contains("voice_hits"));
     }
 
+    #[test]
+    fn postgres_restricted_search_bounds_both_hit_sets_by_account() {
+        for (accounts, predicate) in [
+            ("[123456789]", "m.account_id=($3::bigint[])[1]"),
+            ("[123456789,987654321]", "m.account_id=ANY($3::bigint[])"),
+            ("[]", "m.account_id=ANY($3::bigint[])"),
+        ] {
+            let scope = ChatScope::from_columns([], Some(accounts), None, false);
+            let query = Search {
+                pg: true,
+                grants: Grants::from(&scope),
+                term: "hello".into(),
+                transcripts: true,
+                history: true,
+            };
+            for sql in [
+                query.sides("LIMIT 10000"),
+                query.page_sql(true),
+                query.page_sql(false),
+            ] {
+                assert_eq!(
+                    sql.matches(predicate).count(),
+                    2,
+                    "each hit set must constrain messages by account before its limit"
+                );
+                assert!(!sql.contains("123456789"));
+            }
+        }
+    }
+
     // F026: run both PostgreSQL plans, not only their text.
     #[tokio::test]
     #[ignore = "requires a fresh disposable PostgreSQL archive"]
@@ -382,7 +421,20 @@ mod tests {
         .unwrap();
         let everything = ChatScope::from_columns([], None, None, false);
         let room = ChatScope::from_columns([], None, Some(r#"["room"]"#), false);
-        for (scope, total) in [(&everything, 6), (&room, 3)] {
+        let one = ChatScope::from_columns([], Some("[1]"), None, false);
+        let several = ChatScope::from_columns([], Some("[1,2]"), None, false);
+        let restricted = ChatScope::from_columns([], Some("[1]"), Some(r#"["room"]"#), false);
+        let denied = ChatScope::from_columns([], Some("[]"), None, false);
+        let other = ChatScope::from_columns([], Some("[2]"), None, false);
+        for (scope, total) in [
+            (&everything, 6),
+            (&room, 3),
+            (&one, 6),
+            (&several, 6),
+            (&restricted, 3),
+            (&denied, 0),
+            (&other, 0),
+        ] {
             let query = Search {
                 pg: true,
                 term: "lantern".into(),
