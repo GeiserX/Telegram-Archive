@@ -79,28 +79,31 @@ async fn the_limiter_logs_its_block_once_and_each_event_that_it_refuses() {
         )
     };
     let first = refused("4, 5");
-    let at_the_end = [
-        "",
-        "   🚫 Currently blocked chats: 1",
-        "      2 deletions discarded - Rate limit: 2 deletions in 30s (max: 2)",
-    ];
+    let blocked = "   🚫 Currently blocked chats: 1";
+    // The deletion that trips the limiter counts too, as in check_operation.
+    let discarded =
+        |n| format!("      {n} deletions discarded - Rate limit: 3 deletions in 30s (max: 2)");
     let expected = [
         &rule,
         "🛡️ RATE LIMIT TRIGGERED",
         "   Operation type: deletion",
-        "   Operations in 30s: 2 (max: 2)",
+        "   Operations in 30s: 3 (max: 2)",
         "   First 2 were applied, remaining blocked",
         &rule,
         &first,
-        at_the_end[0],
-        at_the_end[1],
-        at_the_end[2],
+        "",
+        blocked,
+        &discarded(2),
     ];
     assert_eq!(lines, warned(&expected));
-    // The same event again keeps its decision. That is in the log.
+    // The same event again: the block is stored with the deletion that started
+    // it, so only the one after it is refused, and logged, a second time.
     feed.fail_ack = false;
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
-    assert_eq!(problems(&log), warned(&at_the_end));
+    assert_eq!(
+        problems(&log),
+        warned(&[&refused("5"), "", blocked, &discarded(3)])
+    );
     // A later event in the block has its own line, and no new block.
     let later = batch(vec![delete(&[6]), delete(&[7])]);
     l.apply(&mut Offline, &later).await.unwrap();
