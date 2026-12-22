@@ -3,7 +3,7 @@
 use crate::{dialogs::Dialog, migrations};
 use ta_backup::Result;
 use ta_config::Ids;
-use ta_db::{Database, SenderProfile, Stamp};
+use ta_db::{Database, SenderProfile, Stamp, fill};
 
 pub(crate) struct Store {
     pub db: Database,
@@ -146,21 +146,28 @@ impl Store {
                     && [&d.last, &d.username, &d.phone]
                         .iter()
                         .all(|v| v.as_deref().is_none_or(str::is_empty))));
-        // A partial user only fills an empty field.
         let partial = private && d.partial && !preserve;
         with_pool!(self.db, p, {
             let mut tx = p.begin().await?;
-            sqlx::query(
+            sqlx::query(concat!(
                 "UPDATE chats SET
-                username=CASE WHEN $3=1 OR ($12=1 AND username<>'') THEN username ELSE $4 END,
-                last_name=CASE WHEN $3=1 OR ($12=1 AND last_name<>'') THEN last_name ELSE $5 END,
-                phone=CASE WHEN $3=1 OR ($12=1 AND phone<>'') THEN phone ELSE $6 END,
-                first_name=CASE WHEN $12=1 AND COALESCE(first_name,'')='' THEN $13 ELSE first_name END,
+                username=CASE WHEN $3=1 THEN username WHEN $12=1 THEN ",
+                fill!("username", "$4"),
+                " ELSE $4 END,
+                last_name=CASE WHEN $3=1 THEN last_name WHEN $12=1 THEN ",
+                fill!("last_name", "$5"),
+                " ELSE $5 END,
+                phone=CASE WHEN $3=1 THEN phone WHEN $12=1 THEN ",
+                fill!("phone", "$6"),
+                " ELSE $6 END,
+                first_name=CASE WHEN $12=1 THEN ",
+                fill!("first_name", "$13"),
+                " ELSE first_name END,
                 account_deleted_at=COALESCE(account_deleted_at,$7),
                 participants_count=COALESCE($8,participants_count),is_archived=$9,
                 description=CASE WHEN $10=1 THEN $11 ELSE description END
-                WHERE account_id=$1 AND id=$2",
-            )
+                WHERE account_id=$1 AND id=$2"
+            ))
             .bind(self.account)
             .bind(chat)
             .bind(i32::from(!private || preserve))
@@ -180,18 +187,15 @@ impl Store {
             // will record the deletion. As in 9.x, the dialog records it on
             // the users row, keeps the archived names, and keeps the phone
             // unless the dialog carries one. Other profiles come from senders.
-            if private && d.deleted {
+            if private && let Some(now) = deleted {
                 let profile = SenderProfile {
-                    first: Some(d.name.clone()).filter(|n| !n.is_empty()),
-                    last: d.last.clone(),
-                    username: d.username.clone(),
                     phone: d.phone.clone(),
                     bot: d.kind.is_bot,
                     deleted: true,
                     partial: d.partial,
+                    ..Default::default()
                 };
-                let now = Stamp(ta_clock::now().naive_utc());
-                profile.save(&mut *tx, chat, now).await?;
+                profile.save(&mut *tx, chat, Stamp(now)).await?;
             }
             tx.commit().await?;
         });

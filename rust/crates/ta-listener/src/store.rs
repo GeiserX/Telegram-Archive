@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::HashSet;
 use ta_backup::{Client, Update, User, archive_json};
-use ta_db::{Database, SenderProfile, Stamp};
+use ta_db::{Database, SenderProfile, Stamp, fill};
 
 pub(super) enum Outcome {
     Missing,
@@ -51,7 +51,7 @@ macro_rules! rows {
     }
 }
 macro_rules! write {
-    ($tx:expr,$sql:literal $(,$arg:expr)* $(,)?)=>{
+    ($tx:expr,$sql:expr $(,$arg:expr)* $(,)?)=>{
         match &mut *$tx {
             Tx::Lite(t)=>{sqlx::query($sql)$(.bind($arg))*.execute(&mut **t).await?;}
             Tx::Pg(t)=>{sqlx::query($sql)$(.bind($arg))*.execute(&mut **t).await?;}
@@ -122,10 +122,8 @@ async fn writer(db: &Database, account: i32) -> Result<Tx> {
 /// partial or older than the row, so it clears and replaces nothing.
 pub(super) async fn fill_user(db: &Database, account: i32, user: &Value) -> Result<()> {
     let mut tx = writer(db, account).await?;
-    let profile = SenderProfile {
-        partial: true,
-        ..profile(user)
-    };
+    let mut profile = profile(user);
+    profile.partial = true;
     tx.profile(user, &profile, ta_clock::now().naive_utc())
         .await?;
     tx.commit().await
@@ -733,14 +731,14 @@ impl Listener<'_> {
                     && ["username", "first_name", "last_name"]
                         .iter()
                         .all(|f| name(&identity, f).is_none()));
-            write!(&mut tx,"INSERT INTO chats(account_id,id,ref,type,title,username,first_name,last_name,is_forum,
+            write!(&mut tx,concat!("INSERT INTO chats(account_id,id,ref,type,title,username,first_name,last_name,is_forum,
                     last_synced_message_id,created_at,updated_at,account_deleted_at)
                 VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,$7,$8,COALESCE($9,0),0,$10,$10,$11)
                 ON CONFLICT(account_id,id) DO UPDATE SET type=COALESCE($4,chats.type),title=COALESCE($5,chats.title),
-                    username=CASE WHEN $12=1 THEN COALESCE(NULLIF(chats.username,''),$6) ELSE $6 END,
-                    first_name=CASE WHEN $12=1 THEN COALESCE(NULLIF(chats.first_name,''),$7) ELSE $7 END,
-                    last_name=CASE WHEN $12=1 THEN COALESCE(NULLIF(chats.last_name,''),$8) ELSE $8 END,is_forum=COALESCE($9,chats.is_forum),
-                    updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)",
+                    username=CASE WHEN $12=1 THEN ",fill!("chats.username","$6")," ELSE $6 END,
+                    first_name=CASE WHEN $12=1 THEN ",fill!("chats.first_name","$7")," ELSE $7 END,
+                    last_name=CASE WHEN $12=1 THEN ",fill!("chats.last_name","$8")," ELSE $8 END,is_forum=COALESCE($9,chats.is_forum),
+                    updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)"),
                 a,c,token,kind,title,name(&identity,"username"),name(&identity,"first_name"),name(&identity,"last_name"),
                 identity["forum"].as_bool().map(i32::from),Stamp(now),deleted.map(Stamp),i32::from(keep));
             if !service && sender.is_some_and(|s| s > 0) && !user.is_null() {

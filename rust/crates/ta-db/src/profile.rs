@@ -2,7 +2,7 @@
 //! The one statement that stores a person, for the backup, gap-fill, the live
 //! listener and the import.
 use crate::Stamp;
-use sqlx::{PgConnection, SqliteConnection};
+use sqlx::{Database, Encode, Executor, IntoArguments, Type};
 
 /// A person as one source shows them.
 #[derive(Clone, Default)]
@@ -18,92 +18,88 @@ pub struct SenderProfile {
     pub partial: bool,
 }
 
-/// The open transaction of either database.
-pub enum Connection<'a> {
-    Sqlite(&'a mut SqliteConnection),
-    Postgres(&'a mut PgConnection),
-}
-
-impl<'a> From<&'a mut SqliteConnection> for Connection<'a> {
-    fn from(c: &'a mut SqliteConnection) -> Self {
-        Self::Sqlite(c)
-    }
-}
-
-impl<'a> From<&'a mut PgConnection> for Connection<'a> {
-    fn from(c: &'a mut PgConnection) -> Self {
-        Self::Postgres(c)
-    }
+/// SQL for a stored name or phone that a partial object may only fill, given the
+/// column and the new value. Blank is what the import calls blank: nothing but
+/// Unicode white space.
+#[macro_export]
+#[rustfmt::skip]
+macro_rules! fill {
+    ($stored:literal, $new:literal) => {
+        concat!("CASE WHEN TRIM(COALESCE(", $stored, ",''),
+            '\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}')='' THEN COALESCE(NULLIF(", $new, ",''),", $stored, ") ELSE ", $stored, " END")
+    };
 }
 
 // $9 says what happens to a stored field: 0 the new value replaces it, 1 it
-// changes only when it is empty, 2 it stays, except for a phone that is sent.
-const SAVE: &str = "INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at,created_at,updated_at)
+// changes only when it is blank, 2 it stays, except for a phone that is sent.
+const SAVE: &str = concat!(
+    "INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at,created_at,updated_at)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8) ON CONFLICT(id) DO UPDATE SET
-     first_name=CASE WHEN $9=0 THEN NULLIF(excluded.first_name,'')
-       WHEN $9=1 AND TRIM(COALESCE(users.first_name,''))='' THEN COALESCE(NULLIF(excluded.first_name,''),users.first_name)
-       ELSE users.first_name END,
-     last_name=CASE WHEN $9=0 THEN NULLIF(excluded.last_name,'')
-       WHEN $9=1 AND TRIM(COALESCE(users.last_name,''))='' THEN COALESCE(NULLIF(excluded.last_name,''),users.last_name)
-       ELSE users.last_name END,
-     username=CASE WHEN $9=0 THEN NULLIF(excluded.username,'')
-       WHEN $9=1 AND TRIM(COALESCE(users.username,''))='' THEN COALESCE(NULLIF(excluded.username,''),users.username)
-       ELSE users.username END,
-     phone=CASE WHEN $9=0 THEN NULLIF(excluded.phone,'')
-       WHEN $9=2 OR TRIM(COALESCE(users.phone,''))='' THEN COALESCE(NULLIF(excluded.phone,''),users.phone)
-       ELSE users.phone END,
+     first_name=CASE $9 WHEN 0 THEN NULLIF($2,'') WHEN 1 THEN ", fill!("users.first_name", "$2"), " ELSE users.first_name END,
+     last_name=CASE $9 WHEN 0 THEN NULLIF($3,'') WHEN 1 THEN ", fill!("users.last_name", "$3"), " ELSE users.last_name END,
+     username=CASE $9 WHEN 0 THEN NULLIF($4,'') WHEN 1 THEN ", fill!("users.username", "$4"), " ELSE users.username END,
+     phone=CASE $9 WHEN 0 THEN NULLIF($5,'') WHEN 1 THEN ", fill!("users.phone", "$5"), " ELSE COALESCE(NULLIF($5,''),users.phone) END,
      is_bot=CASE WHEN $9=1 AND users.is_bot=1 THEN 1 ELSE excluded.is_bot END,
      account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
-     updated_at=excluded.updated_at";
+     updated_at=excluded.updated_at"
+);
 
 impl SenderProfile {
     /// Add the person, or bring the stored row up to date. A full profile
     /// replaces every field, so a name or username that the person removed is
-    /// cleared. A partial one only fills empty fields. As in 9.15.1, a deleted
-    /// or completely unnamed one keeps the archived names, and the phone unless
-    /// it carries one. All accounts share this table and no account lock covers
-    /// it, so one statement decides on the row as it is.
-    pub async fn save<'a>(
+    /// cleared. A partial one only fills blank fields. A deleted account brings no
+    /// name. As in 9.15.1, a deleted or completely unnamed one keeps the archived
+    /// names, and the phone unless it carries one. All accounts share this table
+    /// and no account lock covers it, so one statement decides on the row as it is.
+    pub async fn save<'c, DB: Database>(
         &self,
-        connection: impl Into<Connection<'a>>,
+        connection: impl Executor<'c, Database = DB>,
         id: i64,
         now: Stamp,
-    ) -> sqlx::Result<()> {
-        let names = [&self.first, &self.last, &self.username];
+    ) -> sqlx::Result<()>
+    where
+        DB::Arguments: IntoArguments<DB>,
+        for<'q> i64: Encode<'q, DB> + Type<DB>,
+        for<'q> i32: Encode<'q, DB> + Type<DB>,
+        for<'q> Stamp: Encode<'q, DB> + Type<DB>,
+        for<'q> Option<Stamp>: Encode<'q, DB>,
+        for<'q> Option<String>: Encode<'q, DB>,
+        String: Type<DB>,
+    {
+        let names =
+            [&self.first, &self.last, &self.username].map(|n| n.clone().filter(|_| !self.deleted));
+        let unnamed = names.iter().all(|n| n.as_deref().is_none_or(str::is_empty));
         let mode = if self.partial {
             1
-        } else if self.deleted || names.iter().all(|n| n.as_deref().is_none_or(str::is_empty)) {
-            2
         } else {
-            0
+            2 * i32::from(unnamed)
         };
-        macro_rules! save {
-            ($c:expr) => {
-                sqlx::query(SAVE)
-                    .bind(id)
-                    .bind(&self.first)
-                    .bind(&self.last)
-                    .bind(&self.username)
-                    .bind(&self.phone)
-                    .bind(i32::from(self.bot))
-                    .bind(self.deleted.then_some(now))
-                    .bind(now)
-                    .bind(mode)
-                    .execute($c)
-                    .await
-                    .map(|_| ())
-            };
-        }
-        match connection.into() {
-            Connection::Sqlite(c) => save!(c),
-            Connection::Postgres(c) => save!(c),
-        }
+        let [first, last, username] = names;
+        sqlx::query(SAVE)
+            .bind(id)
+            .bind(first)
+            .bind(last)
+            .bind(username)
+            .bind(self.phone.clone())
+            .bind(i32::from(self.bot))
+            .bind(self.deleted.then_some(now))
+            .bind(now)
+            .bind(mode)
+            .execute(connection)
+            .await?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_means_what_the_import_calls_blank() {
+        let spaces: String = ('\0'..=char::MAX).filter(|c| c.is_whitespace()).collect();
+        assert!(fill!("a", "b").contains(&format!("'{spaces}'")));
+    }
 
     /// A row that an import made says "no bot" because an export cannot know.
     #[tokio::test]
