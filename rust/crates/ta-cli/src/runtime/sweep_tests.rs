@@ -34,6 +34,7 @@ struct Recorder {
     refuses: Option<usize>,
     held: Option<usize>,
     fails: Vec<usize>,
+    unauthorized: bool,
     reports: bool,
 }
 
@@ -76,6 +77,9 @@ impl Sweeps for Recorder {
     ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
         if self.reports {
             ta_say::err!("Account {index}: a media file was skipped.");
+        }
+        if self.unauthorized {
+            return Err(ta_capture::CaptureError::Unauthorized);
         }
         if self.fails.contains(&index) {
             return Err(ta_capture::CaptureError::Telegram);
@@ -377,4 +381,14 @@ async fn replay_reports_zero_new_messages_in_the_summary() {
     assert!(result.is_ok());
     let summary = String::from_utf8(out).unwrap();
     assert!(summary.contains("0 new messages"), "{summary}");
+}
+
+#[tokio::test]
+async fn rejected_one_shot_backup_explains_how_to_replace_the_login() {
+    let sweeps = Recorder { unauthorized:true, ..Default::default() };
+    let mut err=Vec::new();
+    assert!(sweep_with(&sweeps, &[1], None, &mut Vec::new(), &mut err).await.is_err());
+    let err=String::from_utf8(err).unwrap();
+    assert!(err.contains(&signed_out(1)), "rejected sweep omitted login steps: {err}");
+    assert_eq!(sweeps.log(), ["shutdown 1"]);
 }
