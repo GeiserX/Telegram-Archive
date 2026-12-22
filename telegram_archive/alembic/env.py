@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 import telegram_archive.config  # noqa: F401
 
 # Import our models - this registers them with the Base metadata
+from telegram_archive.db.base import checked_database_url
 from telegram_archive.db.models import Base
 
 # This is the Alembic Config object
@@ -93,7 +94,7 @@ def run_migrations_offline() -> None:
     Calls to context.execute() here emit the given string to the
     script output.
     """
-    url = get_database_url()
+    url = checked_database_url(get_database_url())
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -142,7 +143,7 @@ async def run_async_migrations() -> None:
     """
     # Override the sqlalchemy.url in the config
     configuration = config.get_section(config.config_ini_section) or {}
-    url = get_database_url()
+    url = checked_database_url(get_database_url())
     configuration["sqlalchemy.url"] = url
 
     # A fresh install has no data directory yet. DatabaseManager creates it

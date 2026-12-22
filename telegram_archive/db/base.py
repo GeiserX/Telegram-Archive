@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote_plus
 
 from sqlalchemy import Connection, event, inspect, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
@@ -37,6 +38,24 @@ def _busy_timeout_ms() -> int:
     if not math.isfinite(seconds) or seconds <= 0:
         return 60000
     return max(1, int(seconds * 1000))
+
+
+DATABASE_URL_ADVICE = (
+    "Percent-encode special characters in the password of DATABASE_URL, or use the POSTGRES_* settings instead."
+)
+
+
+def checked_database_url(url: str) -> str:
+    """``url``, once SQLAlchemy can read it.
+
+    SQLAlchemy ends the password at the first ``@``. With a raw one inside the
+    password, its error quotes the rest as the port, so that error stops here.
+    """
+    try:
+        make_url(url)
+    except ValueError:
+        raise ValueError(f"The database URL cannot be read. {DATABASE_URL_ADVICE}") from None
+    return url
 
 
 class DatabaseManager:
@@ -133,7 +152,7 @@ class DatabaseManager:
             # hide_parameters: DB errors must never embed bound values (message
             # text, chat ids) in logs — PII rule.
             self.engine = create_async_engine(
-                self.database_url,
+                checked_database_url(self.database_url),
                 echo=os.getenv("DB_ECHO", "false").lower() == "true",
                 poolclass=NullPool,
                 hide_parameters=True,
@@ -145,7 +164,7 @@ class DatabaseManager:
             # hide_parameters: DB errors must never embed bound values (message
             # text, chat ids) in logs — PII rule.
             self.engine = create_async_engine(
-                self.database_url,
+                checked_database_url(self.database_url),
                 echo=os.getenv("DB_ECHO", "false").lower() == "true",
                 hide_parameters=True,
                 poolclass=AsyncAdaptedQueuePool,

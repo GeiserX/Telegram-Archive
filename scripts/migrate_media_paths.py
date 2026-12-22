@@ -191,7 +191,13 @@ async def migrate(db_url: str, media_path: str, dry_run: bool = True):
     logger.info("")
 
     # Create async engine
-    engine = create_async_engine(db_url, echo=False)
+    try:
+        engine = create_async_engine(db_url, echo=False)
+    except ValueError:
+        # Its message quotes the text it could not read, which can be a part of the password.
+        raise ValueError(
+            "The database URL cannot be read. Percent-encode special characters in its password."
+        ) from None
     async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     stats = {"chats_processed": 0, "folders_renamed": 0, "paths_updated": 0, "avatars_renamed": 0, "errors": 0}

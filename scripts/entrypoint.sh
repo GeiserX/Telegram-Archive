@@ -35,11 +35,21 @@ from urllib.parse import unquote, urlparse
 # urlparse does not decode percent-encoding, but RFC 3986 requires reserved
 # characters in credentials to be encoded - psycopg2 needs the decoded values.
 raw_url = os.getenv('DATABASE_URL', '')
+advice = 'Percent-encode special characters in the password of DATABASE_URL, or use the POSTGRES_* settings instead.'
+server = None
 if raw_url:
     normalized = raw_url.replace('postgresql+asyncpg://', 'postgresql://', 1).replace('postgres://', 'postgresql://', 1)
-    parsed = urlparse(normalized)
-    host = unquote(parsed.hostname or 'localhost')
-    port = str(parsed.port or 5432)
+    try:
+        parsed = urlparse(normalized)
+        host = unquote(parsed.hostname or 'localhost')
+        port = str(parsed.port or 5432)
+    except ValueError as e:
+        # Its message quotes the text it could not read, which can be a part of the password.
+        print(f'ERROR: DATABASE_URL cannot be read ({type(e).__name__}). {advice}')
+        sys.exit(1)
+    if any('@' in part for part in parsed[2:]):
+        # A raw /, ? or # in the password ends the server part early, so host and port can be pieces of it.
+        server = 'the server in DATABASE_URL'
     user = unquote(parsed.username or 'telegram')
     password = unquote(parsed.password or '')
     db = unquote((parsed.path or '/telegram_backup').lstrip('/'))
@@ -50,7 +60,8 @@ else:
     password = os.getenv('POSTGRES_PASSWORD', '')
     db = os.getenv('POSTGRES_DB', 'telegram_backup')
 
-print(f'Connecting to PostgreSQL at {host}:{port}...')
+server = server or f'{host}:{port}'
+print(f'Connecting to PostgreSQL at {server}...')
 
 # Retry logic - wait for PostgreSQL to be ready
 max_retries = 30
@@ -67,8 +78,9 @@ for attempt in range(max_retries):
             print(f'PostgreSQL not ready (attempt {attempt + 1}/{max_retries}), waiting {retry_delay}s...')
             time.sleep(retry_delay)
         else:
-            print(f'ERROR: Could not connect to PostgreSQL at {host}:{port} after {max_retries} attempts')
-            print(f'Error: {e}')
+            print(f'ERROR: Could not connect to PostgreSQL at {server} after {max_retries} attempts')
+            # The type only: the driver's message can quote a piece of a password it took for the host.
+            print(f'Error: {type(e).__name__}. Check that the server runs, and its user, password and database. {advice}')
             sys.exit(1)
 
 cur = conn.cursor()
