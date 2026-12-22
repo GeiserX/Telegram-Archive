@@ -18,13 +18,9 @@ impl Target {
         if let Some(url) = value("DATABASE_URL") {
             return Ok(Self::Url(ta_db::literal_sqlite_name(url.into())));
         }
-        if matches!(
-            env.get("DB_TYPE")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "postgres" | "postgresql"
-        ) {
+        let raw_db_type = env.get("DB_TYPE").unwrap_or_default();
+        let db_type = raw_db_type.to_ascii_lowercase();
+        if matches!(db_type.as_str(), "postgres" | "postgresql") {
             let invalid = || Failure::failed("Invalid PostgreSQL settings.");
             let mut url = Url::parse("postgresql://localhost").map_err(|_| invalid())?;
             if let Some(host) = env.get("POSTGRES_HOST") {
@@ -48,6 +44,11 @@ impl Target {
                 .map_err(|_| invalid())?
                 .push(env.get("POSTGRES_DB").unwrap_or("telegram_backup"));
             return Ok(Self::Url(url.into()));
+        }
+        if !matches!(db_type.as_str(), "" | "sqlite") {
+            return Err(Failure::Failed(format!(
+                "Unsupported DB_TYPE '{raw_db_type}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL."
+            )));
         }
         const FILE: &str = "telegram_backup.db";
         let Some(file) = value("DATABASE_PATH")
@@ -100,6 +101,18 @@ impl Target {
         }
     }
 
+    pub fn safe_location(&self) -> String {
+        match self {
+            Self::File(file) => file
+                .display()
+                .to_string()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
+            Self::Url(url) => ta_db::safe_database_location(url),
+        }
+    }
+
     pub fn database_url(self) -> ta_db::Result<String> {
         let url = match self {
             Self::Url(url) => url,
@@ -110,6 +123,17 @@ impl Target {
     async fn open(self, timeout: f64) -> ta_db::Result<Database> {
         Database::connect_with_timeout(&self.database_url()?, timeout).await
     }
+}
+
+fn logs_info(env: &Environment) -> bool {
+    let level = env
+        .get("LOG_LEVEL")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        level.as_str(),
+        "warn" | "warning" | "error" | "critical" | "fatal"
+    )
 }
 
 pub fn db_error(e: ta_db::Error) -> Failure {
@@ -132,10 +156,12 @@ pub async fn with_open_error<T>(
         .get("DATABASE_TIMEOUT")
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(60.0);
-    let db = Target::resolve(env)?
-        .open(timeout)
-        .await
-        .map_err(on_error)?;
+    let target = Target::resolve(env)?;
+    let location = target.safe_location();
+    let db = target.open(timeout).await.map_err(on_error)?;
+    if logs_info(env) {
+        ta_say::err!("Database: {location}");
+    }
     let result = f(&db).await;
     db.close().await;
     result
@@ -292,11 +318,203 @@ mod tests {
         let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
         let opened = Target::resolve(&env).unwrap().open(5.0).await;
         let created = backup.join("telegram_backup.db").is_file();
-        drop(opened);
+        if let Ok(db) = opened {
+            db.close().await;
+        }
         std::fs::remove_dir_all(&root).unwrap();
         assert!(
             created,
             "SQLite did not create BACKUP_PATH/telegram_backup.db"
+        );
+    }
+
+    #[test]
+    fn safe_location_redacts_postgres_password_and_respects_log_level() {
+        let pg = Target::Url(
+            "postgresql://alice:s3cr3t@db.internal:5432/archive?sslmode=require&password=qpass"
+                .into(),
+        );
+        let safe = pg.safe_location();
+        assert!(
+            safe.contains("postgresql://alice:***@db.internal:5432/archive"),
+            "unexpected safe location: {safe}"
+        );
+        assert!(!safe.contains("s3cr3t"), "leaked password: {safe}");
+        assert!(!safe.contains("qpass"), "leaked query password: {safe}");
+
+        let sqlite = Target::File(PathBuf::from("/data/backups/telegram_backup.db"));
+        assert_eq!(sqlite.safe_location(), "/data/backups/telegram_backup.db");
+
+        assert!(logs_info(&Environment::from_map([("", "")])));
+        assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "INFO")])));
+        assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "debug")])));
+        assert!(!logs_info(&Environment::from_map([(
+            "LOG_LEVEL",
+            "WARNING"
+        )])));
+        assert!(!logs_info(&Environment::from_map([("LOG_LEVEL", "ERROR")])));
+    }
+
+    #[test]
+    fn redact_database_url_handles_at_in_password_and_unparseable_strings() {
+        let with_at = Target::Url("postgresql://alice:p@ssword@db.internal:badport/archive".into())
+            .safe_location();
+        assert_eq!(with_at, "<database URL hidden>");
+        assert!(
+            !with_at.contains("ssword"),
+            "leaked password tail: {with_at}"
+        );
+
+        let no_scheme = Target::Url("host=db.internal password=topsecret".into()).safe_location();
+        assert_eq!(no_scheme, "<database URL hidden>");
+
+        let no_at =
+            Target::Url("postgresql://bad[host/archive?password=leak".into()).safe_location();
+        assert_eq!(no_at, "<database URL hidden>");
+    }
+
+    #[test]
+    fn safe_location_never_leaks_derived_passwords_or_query_secrets() {
+        // Numeric triples can also occur in a port or the fixture API id.
+        let tag = "zvxqj";
+        let mut secrets = Vec::new();
+        let make_secret = |label: &str, sep: &str| format!("sec{tag}{label}{sep}tail{tag}");
+        let mut cases = Vec::new();
+        for (label, raw_sep, enc_sep) in [
+            ("sl", "/", "%2F"),
+            ("at", "@", "%40"),
+            ("co", ":", "%3A"),
+            ("qm", "?", "%3F"),
+            ("hs", "#", "%23"),
+            ("pc", "%", "%25"),
+            ("sp", " ", "%20"),
+        ] {
+            let raw_pw = make_secret(label, raw_sep);
+            let enc_pw = format!("sec{tag}{label}{enc_sep}tail{tag}");
+            secrets.push(raw_pw.clone());
+            secrets.push(format!("sec{tag}{label}"));
+            secrets.push(format!("tail{tag}"));
+            cases.push(format!(
+                "postgresql://alice:{raw_pw}@db.invalid:5433/archive"
+            ));
+            cases.push(format!(
+                "postgresql://alice:{enc_pw}@db.invalid:5433/archive"
+            ));
+        }
+        // Specific CodeRabbit repro: numeric prefix + `/` before `@`
+        let tail = format!("abc{tag}");
+        let slash_pw = format!("1234/{tail}");
+        cases.push(format!("postgresql://alice:{slash_pw}@db.invalid/archive"));
+        secrets.push(tail);
+
+        // Query secrets: password, sslpassword, options, passfile
+        for key in ["password", "sslpassword", "options", "passfile"] {
+            let val = format!("q{key}{tag}val");
+            secrets.push(val.clone());
+            cases.push(format!("postgresql://alice@db.invalid/archive?{key}={val}"));
+        }
+
+        // No password, Unix socket, IPv6, unparseable
+        cases.push("postgresql://alice@db.invalid:5432/archive".to_owned());
+        cases.push("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".to_owned());
+        cases.push(format!("postgresql://alice:ipvpw{tag}@[::1]:5433/archive"));
+        secrets.push(format!("ipvpw{tag}"));
+        let bad_pw = format!("unparse{tag}secret");
+        secrets.push(bad_pw.clone());
+        cases.push(format!("host=db.invalid password={bad_pw}"));
+
+        for url in cases {
+            let shown = Target::Url(url.clone()).safe_location();
+            assert!(!shown.contains("?"), "query leaked in {shown} for {url}");
+            for secret in &secrets {
+                let bytes = secret.as_bytes();
+                for start in 0..bytes.len().saturating_sub(2) {
+                    let piece = &secret[start..start + 3];
+                    if piece.chars().all(|c| c.is_ascii_alphanumeric())
+                        && ![
+                            "sec", "tai", "ail", "abc", "val", "opt", "ion", "pas", "ass", "swo",
+                            "wor", "ord", "ssl", "fil", "ile",
+                        ]
+                        .contains(&piece)
+                    {
+                        assert!(
+                            !shown.contains(piece),
+                            "secret fragment {piece:?} from {secret:?} leaked in {shown:?} for {url:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Verify exact normalized shapes
+        assert_eq!(
+            Target::Url(format!("postgresql://alice:{slash_pw}@db.invalid/archive"))
+                .safe_location(),
+            "postgresql://alice:***@db.invalid:5432/archive"
+        );
+        assert_eq!(
+            Target::Url("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".into())
+                .safe_location(),
+            "postgresql://alice:***@/tmp/pg:5432/archive"
+        );
+        assert_eq!(
+            Target::Url(format!("postgresql://alice:ipvpw{tag}@[::1]:5433/archive"))
+                .safe_location(),
+            "postgresql://alice:***@[::1]:5433/archive"
+        );
+        let sq_shown = Target::Url("sqlite:///my_archive.db?mode=rw".into()).safe_location();
+        assert!(
+            sq_shown.ends_with("my_archive.db") && !sq_shown.contains("?"),
+            "unexpected sqlite location: {sq_shown}"
+        );
+        assert_eq!(
+            Target::Url("sqlite:///x.db?mode=memory".into()).safe_location(),
+            ":memory:"
+        );
+        let ctrl_shown =
+            Target::Url("postgresql://al%0Aice:pw@db.invalid/arch%1Bive".into()).safe_location();
+        assert_eq!(
+            ctrl_shown,
+            "postgresql://al ice:***@db.invalid:5432/arch ive"
+        );
+        for bad_at in [
+            format!("postgresql:///alice:sk{tag}a@db.invalid/db"),
+            format!("postgresql://al/ice:sk{tag}b@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}c/rt{tag}@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}d?rt{tag}@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}e?host=rt{tag}@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}f?user=rt{tag}@db.invalid/db"),
+        ] {
+            assert_eq!(
+                Target::Url(bad_at.clone()).safe_location(),
+                "<database URL hidden>",
+                "must refuse {bad_at}"
+            );
+        }
+        // Split POSTGRES_* settings
+        let split_pw = format!("splitpw{tag}xyz");
+        let env = Environment::from_map([
+            ("DB_TYPE", "postgresql"),
+            ("POSTGRES_HOST", "db.invalid"),
+            ("POSTGRES_PORT", "5434"),
+            ("POSTGRES_USER", "bob"),
+            ("POSTGRES_PASSWORD", split_pw.as_str()),
+            ("POSTGRES_DB", "tg"),
+        ]);
+        let split_shown = Target::resolve(&env).unwrap().safe_location();
+        assert_eq!(split_shown, "postgresql://bob:***@db.invalid:5434/tg");
+        assert!(!split_shown.contains(&split_pw));
+    }
+
+    #[test]
+    fn padded_db_type_is_rejected_without_trimming() {
+        let env = Environment::from_map([("DB_TYPE", " postgresql")]);
+        let err = Target::resolve(&env)
+            .err()
+            .expect("padded DB_TYPE must fail");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("Unsupported DB_TYPE ' postgresql'"),
+            "unexpected error: {msg}"
         );
     }
 
@@ -317,5 +535,30 @@ mod tests {
         assert_eq!(url.password(), Some("a%2Fb%3Fc"));
         assert_eq!(url.path(), "/name%2Fpart");
         assert_eq!(url.query_pairs().next().unwrap().1, "/socket");
+    }
+
+    #[test]
+    fn postgres_db_with_at_and_file_control_chars_are_safe() {
+        let env = Environment::from_map([
+            ("DB_TYPE", "postgresql"),
+            ("POSTGRES_HOST", "db.invalid"),
+            ("POSTGRES_USER", "alice"),
+            ("POSTGRES_PASSWORD", "secret"),
+            ("POSTGRES_DB", "d@b"),
+        ]);
+        let target = Target::resolve(&env).unwrap();
+        assert_eq!(target.safe_location(), "<database URL hidden>");
+        let url = target.database_url().unwrap();
+        assert!(
+            ta_db::postgres_options(&url).is_ok(),
+            "POSTGRES_DB=d@b must parse: {url}"
+        );
+
+        let ctrl_file = Target::File(PathBuf::from("/tmp/bad\n\x1barchive.db"));
+        let loc = ctrl_file.safe_location();
+        assert!(
+            !loc.chars().any(char::is_control),
+            "control char in {loc:?}"
+        );
     }
 }

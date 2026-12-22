@@ -22,11 +22,9 @@ ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+ta-db = { path = "../ta-db" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros"] }
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
-
-[dev-dependencies]
-ta-db = { path = "../ta-db" }

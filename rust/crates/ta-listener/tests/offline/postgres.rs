@@ -60,6 +60,13 @@ async fn cluster() -> (Cluster, Database) {
     (cluster, db)
 }
 
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn stored_exclusions_postgres() {
+    let (_cluster, db) = cluster().await;
+    super::excludes::stored_exclusions(db).await;
+}
+
 /// A chat purge locks the chat row before it deletes children. A hard
 /// delete of one message must queue behind that lock before it touches any
 /// child row or the message's observation key.

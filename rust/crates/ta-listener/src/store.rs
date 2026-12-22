@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::HashSet;
 use ta_backup::{Client, Update, User, archive_json};
+use ta_config::{CaptureDecision, ChatKind};
 use ta_db::{Database, SenderProfile, Stamp, fill};
 
 pub(super) enum Outcome {
@@ -219,13 +220,13 @@ impl Listener<'_> {
         writer(&self.db, self.account_id()).await
     }
 
-    /// Publish the two sets together only after both reads succeed.
+    /// Publish the complete scope only after both reads succeed.
     pub async fn reload_scope(&mut self) -> Result<()> {
         let a = self.account_id();
-        let chats: Vec<(i64,)> = read!(
+        let chats: Vec<(i64, String)> = read!(
             self.db,
             fetch_all,
-            "SELECT id FROM chats WHERE account_id=$1",
+            "SELECT id,type FROM chats WHERE account_id=$1",
             a
         );
         let mut followed = Ids::new();
@@ -242,11 +243,30 @@ impl Listener<'_> {
                 followed.extend(list.iter().filter_map(Value::as_i64));
             }
         }
-        self.tracked = chats
-            .into_iter()
-            .map(|c| c.0)
-            .chain(followed.iter().copied())
-            .collect();
+        let mut tracked: Ids = chats.iter().map(|c| c.0).collect();
+        // Correct only the stored scope. First contact must still match the
+        // written include IDs, even if another form is already archived.
+        let mut filters = self.config.account.filters.clone();
+        let mut excluded = Ids::new();
+        if !filters.whitelist_mode() {
+            filters.normalize_filter_ids(&tracked);
+            for (id, kind) in chats {
+                // Both private users and bots use the private exclusion list.
+                if filters.capture_decision(id, ChatKind::archived(&kind, false))
+                    == CaptureDecision::Excluded
+                {
+                    excluded.insert(id);
+                }
+            }
+        }
+        match excluded.len() {
+            0 => {}
+            1 => ta_say::err!("1 stored chat is excluded and gets no live messages"),
+            n => ta_say::err!("{n} stored chats are excluded and get no live messages"),
+        }
+        tracked.extend(&followed);
+        self.tracked = tracked;
+        self.excluded = excluded;
         self.followed = followed;
         Ok(())
     }

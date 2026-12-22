@@ -18,7 +18,7 @@ The archive uses SQLite by default. The database is one file, `/data/backups/tel
 
 ## How the database location is resolved
 
-Run `archive-tg config show` for the backup and `archive-tg viewer config show` for the viewer. Each reports which setting selected the database. If `DATABASE_URL` is empty, an unknown `DB_TYPE` triggers a warning and falls back to SQLite. Check both services before starting them.
+Run `archive-tg config show` for the backup and `archive-tg viewer config show` for the viewer. Each reports which setting selected the database. If `DATABASE_URL` is empty, an unknown `DB_TYPE` is rejected with an error. Check both services before starting them.
 
 The backup, viewer and `migrate` use the same order. The first rule that matches wins.
 

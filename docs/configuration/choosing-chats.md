@@ -90,7 +90,7 @@ Type-based mode applies when [CHAT_IDS] is empty. The backup lists your regular 
 !!! warning "An include list narrows capture"
     Setting `GROUPS_INCLUDE_CHAT_IDS` to one group means that group is the only group captured.
 
-The real-time listener uses the same filter. [Real-time listener](listener.md) covers chats it has never seen.
+These exclusions also stop [live updates](listener.md) and automatic gap filling for stored chats, but `fill-gaps -c <id>` still checks the chat you name and prints a warning.
 
 ## Recipes
 

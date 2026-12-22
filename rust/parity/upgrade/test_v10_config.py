@@ -327,7 +327,6 @@ class CheckExitCodes(Case):
     def test_ignored_names_with_bad_values_do_not_stop_startup(self):
         for role, env in (("backup", self.backup_env()), ("viewer", self.viewer_env())):
             values = {name: "not a valid value" for name in IGNORED}
-            values["PYTHON_DOTENV_DISABLED"] = "maybe"
             result = self.config(["check"], dict(env, **values), role=role)
             self.assertEqual(result.code, 0, f"{role}: {result.text}")
             for name in values:
@@ -428,7 +427,12 @@ class RoleDifferences(Case):
             "missing: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI",
             result.text,
         )
-        (self.root / "data" / "session").mkdir()
+        session = self.root / "data" / "session"
+        session.mkdir()
+        empty = self.config(["check"], self.viewer_env(), role="viewer")
+        self.assertEqual(empty.code, 0, empty.text)
+        self.assertNotIn("The viewer can see a session directory.", empty.out)
+        (session / "telegram_backup.session").write_text("", encoding="utf-8")
         result = self.config(["check"], self.viewer_env(), role="viewer")
         self.assertIn("The viewer can see a session directory.", result.out)
 
@@ -1257,6 +1261,79 @@ class LegacyCommands(Case):
                 self.assertNotIn("198.51.100.7", result.err)
         version = self.entry("start-viewer.sh", ["--version"], self.viewer_env())
         self.assertTrue(version.out.startswith("Archive-TG "), version.text)
+
+    def test_config_globals_match_native_under_python(self):
+        self.write("work/settings", "BATCH_SIZE=8\n")
+        self.write("work/invalid", "DB_TYPE=unknown_backend\n")
+        env = self.backup_env(TA_CONTAINER="1")
+        for options, code in (
+            (["--data-dir", "sample"], 0),
+            (["--data-dir", "sample", "--env-file", "settings"], 0),
+            (["--env-file", "settings", "--data-dir", "sample"], 0),
+            (["--data-dir=sample", "--env-file=settings"], 0),
+            (["--env-file=invalid", "--data-dir=sample"], 1),
+        ):
+            args = [*options, "config", "check"]
+            native = self.run_cli(args, env, container=False)
+            self.assertEqual(native.code, code)
+            for alias in (None, "python", "python3"):
+                with self.subTest(options=options, alias=alias):
+                    argv = ["-m", "telegram_archive", *args]
+                    if not alias:
+                        argv.insert(0, "python")
+                    result = self.entry("start-archive.sh", argv, env, alias=alias, container=False)
+                    self.assertEqual(result.code, native.code, result.err)
+                    self.assertEqual(result.out, native.out)
+                    notice, _, err = result.err.partition("\n")
+                    self.assertTrue(notice.startswith(LEGACY_PYTHON))
+                    self.assertEqual(err, native.err)
+
+    def test_exec_alias_checks_the_command_after_global_options(self):
+        for command, reason in (("unknown-command", "Unsupported Python"), ("auth", "Sign-in does not run")):
+            with self.subTest(command=command):
+                result = self.entry(
+                    "start-archive.sh",
+                    ["-m", "telegram_archive", "--env-file", "config", "--data-dir", "stats", command],
+                    self.base,
+                    alias="python",
+                    container=False,
+                )
+                self.assertEqual(result.code, 2)
+                self.assertIn(reason, result.err)
+                self.assertNotIn(LEGACY_PYTHON, result.err)
+
+
+class ArchiveDiagnostics(Case):
+    def check_bad_backend(self, options, *, binary=None, notice=False):
+        for cmd, prefix in (
+            (["stats"], "Stats failed: DB_TYPE: unsupported value 'unknown_backend'."),
+            (["check-media"], "Media check failed: ValueError"),
+            (["export-chat", "--chat", "7", "-o", "test.json"], "Export failed: ValueError"),
+        ):
+            with self.subTest(options=options, cmd=cmd):
+                result = self.run_cli([*options, *cmd], self.base, container=False, binary=binary)
+                self.assertEqual(result.code, 1)
+                self.assertEqual(result.out, "")
+                self.assertEqual(result.err.count("(beside the venv)"), int(notice))
+                self.assertNotIn("Database:", result.err)
+                failures = lines_starting(result.err, prefix)
+                self.assertEqual(len(failures), 1, result.err)
+                if cmd[0] != "stats":
+                    self.assertEqual(failures[0], prefix)
+                    self.assertNotIn("unknown_backend", result.err)
+
+    def test_bad_backend_preserves_command_diagnostics(self):
+        self.write("work/settings", "DB_TYPE=unknown_backend\n")
+        self.check_bad_backend(["--data-dir", "sample", "--env-file", "settings"])
+        self.check_bad_backend(["--env-file=settings", "--data-dir=sample"])
+
+    @unittest.skipIf(IN_CONTAINER, "container mode is forced here")
+    def test_venv_notice_and_explicit_file_with_command_diagnostics(self):
+        binary = place_binary(_binary, self.root / "project/.venv/bin")
+        self.write("project/.env", "DB_TYPE=unknown_backend\n")
+        self.check_bad_backend(["--data-dir", "sample"], binary=binary, notice=True)
+        self.write("work/settings", "DB_TYPE=unknown_backend\n")
+        self.check_bad_backend(["--data-dir", "sample", "--env-file", "settings"], binary=binary)
 
 
 if __name__ == "__main__":
