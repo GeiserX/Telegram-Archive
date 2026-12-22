@@ -55,3 +55,4 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
+signal-hook = { version = "0.4", default-features = false }

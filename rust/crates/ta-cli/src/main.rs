@@ -218,6 +218,13 @@ fn main() -> ExitCode {
         if role == Role::Viewer {
             return ta_viewer::serve();
         }
+        // These two install their own handlers and shut down cleanly.
+        let service = matches!(command, Some(ta_command::Command::Schedule))
+            || ta_cli::entry_point()
+                .is_some_and(|e| e.ends_with(".scheduler") || e.ends_with(".listener"));
+        if !service {
+            end_on_interrupt();
+        }
         ta_command::Environment::from_map(loaded.effective())
     };
     ta_say::log_archive(env.get("LOG_LEVEL").unwrap_or_default());
@@ -229,6 +236,21 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     runtime.block_on(ta_cli::run(env, args))
+}
+
+/// Linux drops a signal that process 1 does not handle, so without this Ctrl+C
+/// does nothing to a one-shot command in a container. End inside the handler:
+/// the main thread can be busy, and the sign-in prompt raises SIGINT and then
+/// reports a failed login. Any other process keeps the default action.
+fn end_on_interrupt() {
+    #[cfg(unix)]
+    if std::process::id() == 1 {
+        let _ = signal_hook::flag::register_conditional_shutdown(
+            signal_hook::consts::SIGINT,
+            130,
+            std::sync::Arc::new(true.into()),
+        );
+    }
 }
 
 /// --data-dir selects the folders before the settings load, so a
