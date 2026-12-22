@@ -8,7 +8,7 @@ use chrono::Utc;
 use std::io::Write;
 use ta_backup::{Archive, Error, Prepared, Result};
 use ta_command::{Context, Failure, HandlerResult};
-use ta_config::{AccountScopedConfig, ChatKind};
+use ta_config::{AccountScopedConfig, CaptureDecision, ChatKind};
 use ta_db::Database;
 use ta_telegram::{Account, PeerRef};
 
@@ -180,31 +180,47 @@ struct Scan<'a, S> {
 
 impl<S: Source> Scan<'_, S> {
     async fn chats(&self, requested: Option<i64>) -> Result<Vec<i64>> {
-        if let Some(id) = requested {
-            return Ok(vec![id]);
-        }
-        let facts: Vec<(i64, String, i32)> = rows!(
+        // Even an empty chat can prevent a correction to a different peer.
+        let facts: Vec<(i64, String, i32, bool)> = rows!(
             self.db,
             fetch_all,
-            "SELECT c.id,c.type,COALESCE(u.is_bot,0) FROM chats c
-             LEFT JOIN users u ON u.id=c.id
-             WHERE c.account_id=$1 AND EXISTS (
+            "SELECT c.id,c.type,COALESCE(u.is_bot,0),EXISTS (
                SELECT 1 FROM messages m WHERE m.account_id=c.account_id AND m.chat_id=c.id
-             ) ORDER BY c.id",
+             ) FROM chats c LEFT JOIN users u ON u.id=c.id
+             WHERE c.account_id=$1 ORDER BY c.id",
             self.archive.account_id()
         )?;
-        Ok(facts
-            .into_iter()
-            .filter_map(|(id, kind, bot)| {
-                let flags = ChatKind {
-                    is_bot: kind == "private" && bot != 0,
-                    is_user: kind == "private" && bot == 0,
-                    is_group: matches!(kind.as_str(), "group" | "supergroup"),
-                    is_channel: kind == "channel",
-                };
-                self.config.should_backup_chat(id, flags).then_some(id)
-            })
-            .collect())
+        let mut filters = self.config.filters.clone();
+        if !filters.whitelist_mode() {
+            filters.normalize_filter_ids(&facts.iter().map(|row| row.0).collect());
+        }
+        if let Some(id) = requested {
+            if let Some((_, kind, bot, _)) = facts.iter().find(|row| row.0 == id)
+                && filters.capture_decision(id, ChatKind::archived(kind, *bot != 0))
+                    == CaptureDecision::Excluded
+            {
+                ta_say::err!(
+                    "The requested chat is in an exclude list. Filling gaps because you named it explicitly."
+                );
+            }
+            return Ok(vec![id]);
+        }
+        let mut selected = Vec::new();
+        let mut excluded = 0;
+        for (id, kind, bot, has_messages) in facts {
+            if !has_messages {
+                continue;
+            }
+            match filters.capture_decision(id, ChatKind::archived(&kind, bot != 0)) {
+                CaptureDecision::Selected => selected.push(id),
+                CaptureDecision::Excluded => excluded += 1,
+                CaptureDecision::Unselected => {}
+            }
+        }
+        if excluded > 0 {
+            ta_say::err!("Gap-fill skipped {excluded} stored chat(s) in exclude lists.");
+        }
+        Ok(selected)
     }
 
     async fn run(&self, requested: Option<i64>) -> Result<Summary> {

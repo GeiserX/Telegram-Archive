@@ -48,7 +48,7 @@ pub fn parse_backoff_seconds(raw: &str) -> Option<std::time::Duration> {
 pub use env::dotenv_disabled;
 use env::{Env, integer};
 pub use filters::{
-    AccountFilters, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,
+    AccountFilters, CaptureDecision, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,
     normalize_chat_ids,
 };
 pub use listener::{DeletionMode, ListenerConfig};
