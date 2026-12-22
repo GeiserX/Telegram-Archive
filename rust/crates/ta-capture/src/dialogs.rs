@@ -1594,7 +1594,7 @@ mod tests {
             "missing ignored-include count: {err}"
         );
         assert!(
-            !err.contains("still downloaded"),
+            !err.contains("downloaded"),
             "excluded media reported as downloaded: {err}"
         );
         for message in [
@@ -1677,8 +1677,8 @@ mod tests {
         for message in [
             "1 entry in SKIP_MEDIA_CHAT_IDS",
             "1 entry in the exclude lists",
-            "still downloaded",
-            "still eligible for backup",
+            "may still be downloaded",
+            "may still be eligible for backup",
             "auto-corrected 1",
         ] {
             assert_eq!(

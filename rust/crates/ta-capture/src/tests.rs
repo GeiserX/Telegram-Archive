@@ -2785,3 +2785,80 @@ fn capture_reports_only_filter_counts_on_each_run() {
         "missing unresolved count: {err}"
     );
 }
+
+fn check_third_form_warning(
+    test: &str,
+    settings: &[(&str, &str)],
+    archived: (i64, &str),
+    expected: &str,
+) {
+    const CHILD: &str = "TA_TEST_THIRD_FORM_WARNING";
+    if std::env::var_os(CHILD).is_some() {
+        let mut cfg = Config::from_map(settings.iter().copied()).unwrap();
+        cfg.media.download_media = true;
+        let (id, kind) = archived;
+        for _ in 0..2 {
+            let mut scope = cfg.for_account(1).unwrap();
+            normalize_capture(&mut scope, &[(id, kind.to_owned())]);
+            let peer = ta_config::ChatKind {
+                is_channel: kind == "channel",
+                is_group: kind == "group",
+                ..Default::default()
+            };
+            assert!(scope.should_backup_chat(id, peer));
+            assert!(scope.should_download_media_for_chat(id));
+            assert!(!scope.priority_chat_ids.contains(&id));
+        }
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("tests::{test}"), "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.matches(expected).count(),
+        2,
+        "missing third-form warning for {test}: {err}"
+    );
+    assert_eq!(err.matches("WARNING:").count(), 2, "{err}");
+    assert!(
+        !err.contains("not in the archive yet") && !err.contains('7'),
+        "{err}"
+    );
+}
+
+#[test]
+fn third_form_download_warning() {
+    check_third_form_warning(
+        "third_form_download_warning",
+        &[("CHAT_IDS", "7"), ("SKIP_MEDIA_CHAT_IDS", "-7")],
+        (-1_000_000_000_007, "channel"),
+        "1 entry in SKIP_MEDIA_CHAT_IDS",
+    );
+}
+
+#[test]
+fn third_form_priority_warning() {
+    check_third_form_warning(
+        "third_form_priority_warning",
+        &[
+            ("GLOBAL_INCLUDE_CHAT_IDS", "7"),
+            ("PRIORITY_CHAT_IDS", "-7"),
+        ],
+        (-1_000_000_000_007, "channel"),
+        "1 entry in PRIORITY_CHAT_IDS",
+    );
+}
+
+#[test]
+fn third_form_exclusion_warning() {
+    check_third_form_warning(
+        "third_form_exclusion_warning",
+        &[("GROUPS_EXCLUDE_CHAT_IDS", "7,-1000000000007")],
+        (-7, "group"),
+        "2 entries in the exclude lists",
+    );
+}
