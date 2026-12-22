@@ -309,79 +309,73 @@ pub(crate) enum Window {
     Date(NaiveDateTime, bool),
 }
 
-// A raw date index orders distinct instants correctly, but e.g. ".1" and
-// ".100000" sort separately. Seek to the last second needed for this page
-// before ordering by microseconds and id, so ties can cross the page edge
-// without sorting the entire chat. Both scans use the same filters.
-fn sqlite_page(
-    args: &mut Args,
-    predicate: &str,
-    limit: i64,
-    offset: i64,
-    date: Option<NaiveDateTime>,
-    before_id: Option<i64>,
-) -> String {
-    let offset = if date.is_some() { 0 } else { offset };
-    let mut bound = String::new();
-    if let Some(date) = date {
-        let first = args.date(date);
-        bound = if let Some(id) = before_id {
-            // Include every spelling of the cursor's microsecond in the
-            // index range, then break that tie solely by message id.
-            let last = args.text(date.format("%F %T%.6f999").to_string());
-            let id = args.id(id);
-            format!(" AND m.date<={last} AND (m.date<{first} OR m.id<{id})")
-        } else {
-            format!(" AND m.date<{first}")
-        };
-    }
-    let edge = args.id(offset.saturating_add(limit - 1));
-    let limit = args.id(limit);
-    let offset = args.id(offset);
-    // Only ids go through that sort. The caller's row, with its sender and
-    // version lookups, is read for the page alone, not for every row the
-    // offset skips (#880).
-    format!(
-        " AND m.id IN (
-            SELECT m.id FROM messages m WHERE {predicate}{bound} AND m.date >= COALESCE((
-                SELECT substr(m.date,1,19) FROM messages m WHERE {predicate}{bound}
-                ORDER BY m.date DESC LIMIT 1 OFFSET {edge}
-            ), '')
-            ORDER BY {SQLITE_ORDER} LIMIT {limit} OFFSET {offset}
-        ) ORDER BY {SQLITE_ORDER}"
-    )
-}
-
-const SQLITE_ORDER: &str = "substr(m.date,1,19) DESC,
-    substr(substr(m.date,21) || '000000',1,6) DESC, m.id DESC";
-
 // One instant has several spellings ("2024-01-01 05:00:00.1" and
 // "2024-01-01T05:00:00.100000"); both parts read the same for all of them.
 const SECOND: &str = "replace(substr(m.date,1,19),'T',' ')";
 const MICROS: &str = "substr(substr(m.date,21) || '000000',1,6)";
 
-// The page after a date, on the raw date index. 'T' sorts after ' ', so inside
-// a day every T row follows every space row: no newer row, in either spelling,
-// sorts before the cursor's second written with a space.
+// A page before or after a cursor, or the newest one, on the raw date index.
+// 'T' sorts after ' ', so inside a day every T row follows every space row, and
+// each spelling alone sorts by time. So the cursor starts one range per spelling.
 //
 // `head` is the first limit+offset matches in raw order. A full head can still
-// miss rows of its latest second (`edge`) or, in the T spelling, of that day's
-// earlier ones. `tied` and `rest` add those; a short head holds every match.
-fn sqlite_after_page(
+// miss rows of its last second (`edge`) or, in the other spelling, of that day
+// up to it. `tied` and `rest` add those; a short head holds every match.
+//
+// Only ids go through the sort. The caller's row, with its sender and version
+// lookups, is read for the page alone, not for every row the offset skips (#880).
+fn sqlite_page(
     args: &mut Args,
     predicate: &str,
     limit: i64,
     offset: i64,
-    date: NaiveDateTime,
-    after_id: Option<i64>,
+    cursor: Option<(NaiveDateTime, Option<i64>)>,
+    forward: bool,
 ) -> String {
-    let second = args.text(date.format("%F %T").to_string());
-    let micros = args.text(date.format("%6f").to_string());
-    let bound = if let Some(id) = after_id {
-        let id = args.id(id);
-        format!("({SECOND},{MICROS},m.id)>({second},{micros},{id})")
+    let (dir, back, after, most) = if forward {
+        ("ASC", "DESC", ">", "MAX")
     } else {
-        format!("({SECOND},{MICROS})>({second},{micros})")
+        ("DESC", "ASC", "<", "MIN")
+    };
+    let mut bound = String::new();
+    let mut starts = vec![String::new()];
+    if let Some((date, id)) = cursor {
+        let second = args.text(date.format("%F %T").to_string());
+        let micros = args.text(date.format("%6f").to_string());
+        bound = if let Some(id) = id {
+            let id = args.id(id);
+            format!(" AND ({SECOND},{MICROS},m.id){after}({second},{micros},{id})")
+        } else {
+            format!(" AND ({SECOND},{MICROS}){after}({second},{micros})")
+        };
+        let day = args.text(date.format("%FT").to_string());
+        let t = args.text(date.format("%FT%T").to_string());
+        // '~' sorts after every fraction of a second.
+        starts = if forward {
+            vec![
+                format!(" AND m.date>={second} AND m.date<{day}"),
+                format!(" AND m.date>={t}"),
+            ]
+        } else {
+            vec![
+                format!(" AND m.date<={second} || '~'"),
+                format!(" AND m.date>{day} AND m.date<={t} || '~'"),
+            ]
+        };
+    }
+    // What the head can miss, as raw ranges: the space spelling, then T.
+    let (spans, within) = if forward {
+        (
+            "SELECT date,edge || '~' FROM last UNION ALL
+             SELECT MAX(date,substr(edge,1,10) || 'T'),replace(edge,' ','T') || '~' FROM last",
+            "m.date>span.lo AND m.date<span.hi",
+        )
+    } else {
+        (
+            "SELECT edge,MIN(date,substr(edge,1,10) || 'T') FROM last UNION ALL
+             SELECT replace(edge,' ','T'),date FROM last",
+            "m.date>=span.lo AND m.date<span.hi",
+        )
     };
     let count = args.id(offset.saturating_add(limit));
     let last = args.id(offset.saturating_add(limit - 1));
@@ -390,29 +384,30 @@ fn sqlite_after_page(
     let rows = |columns: &str, from: &str| {
         format!(
             "SELECT m.id,{SECOND} AS second,{MICROS} AS micros{columns}
-            FROM {from} WHERE {predicate} AND {bound}"
+            FROM {from} WHERE {predicate}{bound}"
         )
     };
-    let head = rows(",m.date,m.rowid AS r", "messages m");
+    let head = starts
+        .iter()
+        .map(|start| rows(",m.date,m.rowid AS r", "messages m") + start)
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
     let tied = rows("", "last CROSS JOIN messages m");
     let rest = rows("", "span CROSS JOIN messages m");
     format!(
         " AND m.id IN (
             WITH head AS MATERIALIZED (
-                {head} AND m.date>={second} ORDER BY m.date,m.rowid DESC LIMIT {count}
+                {head} ORDER BY date {dir},r {back} LIMIT {count}
             ), last AS (
-                SELECT date,r,(SELECT MAX(second) FROM head) AS edge
-                FROM head ORDER BY date,r DESC LIMIT 1 OFFSET {last}
-            ), span(lo,hi) AS (
-                SELECT date,edge || '~' FROM last UNION ALL
-                SELECT MAX(date,substr(edge,1,10) || 'T'),replace(edge,' ','T') || '~' FROM last
-            )
+                SELECT date,r,(SELECT {most}(second) FROM head) AS edge
+                FROM head ORDER BY date {dir},r {back} LIMIT 1 OFFSET {last}
+            ), span(lo,hi) AS ({spans})
             SELECT id FROM (
                 SELECT id,second,micros FROM head
-                UNION ALL {tied} AND m.date=last.date AND m.rowid<last.r
-                UNION ALL {rest} AND m.date>span.lo AND m.date<span.hi
-            ) ORDER BY second,micros,id LIMIT {limit} OFFSET {offset}
-        ) ORDER BY {SECOND},{MICROS},m.id"
+                UNION ALL {tied} AND m.date=last.date AND last.r{after}m.rowid
+                UNION ALL {rest} AND {within}
+            ) ORDER BY second {dir},micros {dir},id {dir} LIMIT {limit} OFFSET {offset}
+        ) ORDER BY {SECOND} {dir},{MICROS} {dir},m.id {dir}"
     )
 }
 
@@ -442,13 +437,17 @@ impl Window {
                 if matches!(db, Database::Sqlite(_))
                     && let Some(date) = after_date
                 {
-                    return sqlite_after_page(args, predicate, limit, offset, date, after_id);
+                    let cursor = Some((date, after_id));
+                    return sqlite_page(args, predicate, limit, offset, cursor, true);
                 }
                 if matches!(db, Database::Sqlite(_))
                     && after_id.is_none()
                     && (date.is_some() || before_id.is_none())
                 {
-                    return sqlite_page(args, predicate, limit, offset, date, before_id);
+                    // A cursor replaces the offset.
+                    let offset = if date.is_some() { 0 } else { offset };
+                    let cursor = date.map(|date| (date, before_id));
+                    return sqlite_page(args, predicate, limit, offset, cursor, false);
                 }
                 let limit = args.id(limit);
                 if let Some(date) = after_date {
@@ -559,6 +558,9 @@ pub(crate) async fn read(chat: &Chat, filters: &Filters, window: Window) -> Resu
 mod tests {
     use super::*;
 
+    const SQLITE_ORDER: &str = "substr(m.date,1,19) DESC,
+    substr(substr(m.date,21) || '000000',1,6) DESC, m.id DESC";
+
     // The SQLite offset window as it was before #880: the caller's full row,
     // with every correlated lookup, went through the sort.
     fn legacy_sqlite_page(
@@ -631,7 +633,9 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
         let clause = if legacy {
             legacy_sqlite_page(&mut args, &predicate, limit, offset, date, before_id)
         } else {
-            sqlite_page(&mut args, &predicate, limit, offset, date, before_id)
+            let offset = if date.is_some() { 0 } else { offset };
+            let cursor = date.map(|date| (date, before_id));
+            sqlite_page(&mut args, &predicate, limit, offset, cursor, false)
         };
         let sql = format!("SELECT m.id FROM messages m WHERE {predicate}{clause}");
         args.rows(db, sql).await.ok().unwrap()
@@ -665,7 +669,7 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
         let db = tied().await;
         let mut args = Args::default();
         let predicate = format!("m.account_id={} AND m.chat_id={}", args.id(1), args.id(10));
-        let clause = sqlite_page(&mut args, &predicate, 50, 50_000, None, None);
+        let clause = sqlite_page(&mut args, &predicate, 50, 50_000, None, false);
         let sql = format!(
             "EXPLAIN QUERY PLAN SELECT m.id, (SELECT COUNT(*) FROM message_versions v
                 WHERE v.account_id=m.account_id AND v.chat_id=m.chat_id AND v.message_id=m.id)
@@ -689,27 +693,33 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
         );
     }
 
-    // The page after a date as it was: it normalizes and sorts every message
-    // of the chat.
-    fn scanned_after_page(
+    // A page read in full: every message of the chat normalized and sorted.
+    // Forward, this is the query the route ran before.
+    fn scanned_page(
         args: &mut Args,
         predicate: &str,
         limit: i64,
         offset: i64,
-        date: NaiveDateTime,
-        after_id: Option<i64>,
+        cursor: Option<(NaiveDateTime, Option<i64>)>,
+        forward: bool,
     ) -> String {
         let normalized = "substr(replace(m.date,'T',' '),1,19) || '.' || substr(substr(replace(m.date,'T',' '),21) || '000000',1,6)";
-        let cursor = args.text(date.format("%F %T%.6f").to_string());
-        let bound = if let Some(id) = after_id {
-            format!(" AND ({normalized},m.id)>({cursor},{})", args.id(id))
-        } else {
-            format!(" AND {normalized}>{cursor}")
-        };
+        let (dir, after) = if forward { ("ASC", ">") } else { ("DESC", "<") };
+        let mut bound = String::new();
+        if let Some((date, id)) = cursor {
+            let date = args.text(date.format("%F %T%.6f").to_string());
+            bound = if let Some(id) = id {
+                let id = args.id(id);
+                format!(" AND ({normalized},m.id){after}({date},{id})")
+            } else {
+                format!(" AND {normalized}{after}{date}")
+            };
+        }
+        let limit = args.id(limit);
+        let offset = args.id(offset);
         format!(
-            " AND {predicate}{bound} ORDER BY {normalized} ASC,m.id ASC LIMIT {} OFFSET {}",
-            args.id(limit),
-            args.id(offset)
+            " AND {predicate}{bound} ORDER BY {normalized} {dir},m.id {dir}
+              LIMIT {limit} OFFSET {offset}"
         )
     }
 
@@ -866,12 +876,32 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
         ]
     }
 
+    // In four parts, which run side by side.
     #[tokio::test]
-    async fn sqlite_after_page_matches_a_full_scan() {
-        let mut dice = Dice(20_241_222);
+    async fn sqlite_page_matches_a_full_scan_in_both_directions_1() {
+        compare_with_a_full_scan(1).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_page_matches_a_full_scan_in_both_directions_2() {
+        compare_with_a_full_scan(2).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_page_matches_a_full_scan_in_both_directions_3() {
+        compare_with_a_full_scan(3).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_page_matches_a_full_scan_in_both_directions_4() {
+        compare_with_a_full_scan(4).await;
+    }
+
+    async fn compare_with_a_full_scan(seed: u64) {
+        let mut dice = Dice(seed);
         let filters = every_filter();
-        let mut compared = vec![0; filters.len()];
-        for _ in 0..60 {
+        let mut compared = vec![[0; 2]; filters.len()];
+        for _ in 0..15 {
             let (db, dates) = random_chat(&mut dice).await;
             let chat = chat(&db, dice.roll(4) == 0);
             for (filter, compared) in filters.iter().zip(&mut compared) {
@@ -881,31 +911,40 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
                     let id = dice.pick(&[None, Some(0), Some(500), Some(2000)]);
                     let limit = dice.pick(&[1, 2, 7, 50, 500]);
                     let offset = dice.pick(&[0, 0, 1, 5, 60, 300]);
+                    let forward = dice.roll(2) == 1;
+                    // Only a backward page can start without a cursor.
+                    let newest = !forward && dice.roll(4) == 0;
+                    let cursor = (!newest).then_some((date, id));
                     let mut pages = Vec::new();
-                    for page in [scanned_after_page, sqlite_after_page] {
+                    for page in [scanned_page, sqlite_page] {
                         let mut args = Args::scoped(&chat);
                         let (predicate, _) = filter.predicate(&chat, &mut args).await.ok().unwrap();
-                        let clause = page(&mut args, &predicate, limit, offset, date, id);
+                        let clause = page(&mut args, &predicate, limit, offset, cursor, forward);
                         let sql = format!("SELECT m.id FROM messages m WHERE {predicate}{clause}");
                         pages.push(args.rows(&db, sql).await.ok().unwrap());
                     }
-                    assert_eq!(pages[1], pages[0], "{date} {id:?} {limit} {offset}");
-                    *compared += usize::from(!pages[0].is_empty());
+                    assert_eq!(pages[1], pages[0], "{cursor:?} {limit} {offset} {forward}");
+                    compared[usize::from(forward)] += usize::from(!pages[0].is_empty());
                 }
             }
         }
-        // Most cases of every filter must have compared rows, not empty pages.
-        assert!(compared.iter().all(|&n| n > 100), "{compared:?}");
+        // Every filter must have compared rows both ways, not only empty pages.
+        assert!(compared.iter().flatten().all(|&n| n > 5), "{compared:?}");
     }
 
     #[tokio::test]
-    async fn sqlite_after_page_seeks_the_date_index() {
+    async fn sqlite_page_seeks_the_date_index() {
         let db = tied().await;
         let date = NaiveDateTime::parse_from_str("2025-01-01 00:00:07.1", "%F %T%.f").unwrap();
-        for id in [None, Some(955)] {
+        for (cursor, forward) in [
+            (Some((date, None)), true),
+            (Some((date, Some(955))), true),
+            (Some((date, None)), false),
+            (Some((date, Some(955))), false),
+        ] {
             let mut args = Args::default();
             let predicate = format!("m.account_id={} AND m.chat_id={}", args.id(1), args.id(10));
-            let clause = sqlite_after_page(&mut args, &predicate, 50, 0, date, id);
+            let clause = sqlite_page(&mut args, &predicate, 50, 0, cursor, forward);
             let sql =
                 format!("EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE {predicate}{clause}");
             let plan = args.rows(&db, sql).await.ok().unwrap();
@@ -923,6 +962,57 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
                         || line.ends_with("(account_id=? AND chat_id=? AND id=?)")),
                 "{plan:?}"
             );
+        }
+    }
+
+    // The plan names the index, not how far it is read. 5,000 messages on one
+    // day: a page must cost the page, not the rest of the day.
+    #[tokio::test]
+    async fn sqlite_page_reads_no_more_of_a_busy_day_than_the_page() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let noon = NaiveDateTime::parse_from_str("2025-01-01 12:00:00", "%F %T").unwrap();
+        for separator in [' ', 'T'] {
+            let db = tied().await;
+            let Database::Sqlite(pool) = &db else {
+                unreachable!()
+            };
+            let steps = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut one = pool.acquire().await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM message_versions; DELETE FROM messages;
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<4999)
+                 INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+                 SELECT 1,10,i+1,replace(datetime('2025-01-01',(i*17) || ' seconds'),' ','{separator}'),0,0 FROM n"
+            )))
+            .execute(&mut *one)
+            .await
+            .unwrap();
+            let counter = steps.clone();
+            one.lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            drop(one);
+            for forward in [true, false] {
+                let mut args = Args::default();
+                let predicate =
+                    format!("m.account_id={} AND m.chat_id={}", args.id(1), args.id(10));
+                let cursor = Some((noon, Some(0)));
+                let clause = sqlite_page(&mut args, &predicate, 50, 0, cursor, forward);
+                let sql = format!("SELECT m.id FROM messages m WHERE {predicate}{clause}");
+                steps.store(0, Ordering::Relaxed);
+                assert_eq!(args.rows(&db, sql).await.ok().unwrap().len(), 50);
+                let steps = steps.load(Ordering::Relaxed);
+                // About 7,000 here; the rest of the day alone is over 30,000.
+                assert!(
+                    (1_000..15_000).contains(&steps),
+                    "{separator:?} {forward} {steps}"
+                );
+            }
         }
     }
 
