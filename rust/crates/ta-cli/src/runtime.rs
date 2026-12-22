@@ -1007,6 +1007,25 @@ pub async fn import_telethon(
     }
 }
 
+/// Why a login failed, without a path or a phone number. `phone` is the name
+/// of the setting that holds the number (9.x setup_auth.py:299-380).
+fn login_failure(index: usize, phone: &str, error: &ta_telegram::Error) -> String {
+    let failed = format!("Authorization failed for account {index}:");
+    match error {
+        ta_telegram::Error::WrongAccount => format!(
+            "{failed} the account that logged in does not belong to {phone}, so that login was discarded. Run the login again from the app logged in as {phone}, or correct {phone} if the number is written in a different form."
+        ),
+        ta_telegram::Error::File(e) => format!(
+            "{failed} the session folder cannot be used (I/O error ({:?})). Check that it is writable.",
+            e.kind()
+        ),
+        _ => format!(
+            "{failed} {}. Check settings and use a new session directory.",
+            ta_capture::reason(error)
+        ),
+    }
+}
+
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
     for account in &ctx.config.accounts {
         let index = account.index;
@@ -1047,7 +1066,14 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
             ta_telegram::Error::QrExpired => {
                 Failure::failed("QR code expired. Retry auth --qr with just this account and an unused session name.")
             }
-            _ => failed(),
+            _ => {
+                let phone = if ctx.config.indexed_accounts {
+                    format!("TG_ACCOUNT_{index}_PHONE_NUMBER")
+                } else {
+                    "TELEGRAM_PHONE".into()
+                };
+                Failure::Failed(login_failure(index, &phone, &error))
+            }
         })?;
         client
             .shutdown()

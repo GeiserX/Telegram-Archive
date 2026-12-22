@@ -16,17 +16,27 @@ struct Progress {
 }
 
 impl Progress {
-    fn parse(s: &str, days: f64) -> Option<Self> {
-        let data: Value = serde_json::from_str(s).ok()?;
-        let saved = Time::parse_from_str(data["saved_at"].as_str()?, "%FT%T%.f").ok()?;
-        if data["days"].as_f64()? != days || now() - saved > TimeDelta::hours(48) {
-            return None;
+    /// Ok(None) is a cycle of other settings, or an old one.
+    fn parse(s: &str, days: f64) -> std::result::Result<Option<Self>, &'static str> {
+        let data: Value = serde_json::from_str(s).map_err(|_| "it is not valid JSON")?;
+        if data["days"].as_f64() != Some(days) {
+            return Ok(None);
         }
-        Some(Self {
-            done: serde_json::from_value(data["done"].clone()).ok()?,
-            partial: serde_json::from_value(data.get("partial").cloned().unwrap_or(json!({})))
-                .ok()?,
-        })
+        let saved = data["saved_at"]
+            .as_str()
+            .and_then(|s| Time::parse_from_str(s, "%FT%T%.f").ok())
+            .ok_or("it has no valid time")?;
+        if now() - saved > TimeDelta::hours(48) {
+            return Ok(None);
+        }
+        let partial = data.get("partial").cloned().unwrap_or(json!({}));
+        let (Ok(done), Ok(partial)) = (
+            serde_json::from_value(data["done"].clone()),
+            serde_json::from_value(partial),
+        ) else {
+            return Err("its list of chats is not valid");
+        };
+        Ok(Some(Self { done, partial }))
     }
 }
 
@@ -57,12 +67,10 @@ impl<'a> Cycle<'a> {
         let mut progress = Progress::default();
         if cfg.reaction_resweep_days > 0. {
             match store.meta(&key).await {
-                Ok(Some(s)) => {
-                    if serde_json::from_str::<Value>(&s).is_err() {
-                        unread("it is not valid JSON");
-                    }
-                    progress = Progress::parse(&s, cfg.reaction_resweep_days).unwrap_or_default();
-                }
+                Ok(Some(s)) => match Progress::parse(&s, cfg.reaction_resweep_days) {
+                    Ok(saved) => progress = saved.unwrap_or_default(),
+                    Err(reason) => unread(reason),
+                },
                 Ok(None) => {}
                 Err(e) => unread(e),
             }

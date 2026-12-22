@@ -160,17 +160,31 @@ impl Tx {
                     );
                 }
             } else {
-                run!(
-                    self,
-                    "INSERT INTO reactions(account_id,chat_id,message_id,emoji,count,created_at)
-                    VALUES($1,$2,$3,$4,$5,$6)",
-                    a,
-                    c,
-                    i,
-                    &name,
-                    n,
-                    Stamp(time)
-                );
+                let added: sqlx::Result<u64> = async {
+                    Ok(run!(
+                        self,
+                        "INSERT INTO reactions(account_id,chat_id,message_id,emoji,count,created_at)
+                        VALUES($1,$2,$3,$4,$5,$6)",
+                        a,
+                        c,
+                        i,
+                        &name,
+                        n,
+                        Stamp(time)
+                    ))
+                }
+                .await;
+                if let Err(e) = &added
+                    && e.as_database_error()
+                        .is_some_and(|e| e.is_unique_violation())
+                {
+                    ta_say::say!(
+                        Warn,
+                        "db.adapter",
+                        "Reactions sequence out of sync during reconcile; this batch is not stored"
+                    );
+                }
+                added?;
             }
             if previous != Some(n) {
                 self.history(key, &name, n, previous, time, "backup")

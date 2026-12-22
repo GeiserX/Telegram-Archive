@@ -485,3 +485,25 @@ async fn a_reconnect_is_logged_with_its_result() {
     assert!(reconnecting(true, async { Err(JobError) }).await.is_err());
     assert_eq!(log.take(), [lost]);
 }
+
+#[test]
+fn a_failed_login_gives_its_cause_without_a_path_or_a_number() {
+    let said = |error| login_failure(2, "TELEGRAM_PHONE", &error);
+    assert_eq!(
+        said(ta_telegram::Error::WrongAccount),
+        "Authorization failed for account 2: the account that logged in does not belong to TELEGRAM_PHONE, so that login was discarded. Run the login again from the app logged in as TELEGRAM_PHONE, or correct TELEGRAM_PHONE if the number is written in a different form."
+    );
+    assert_eq!(
+        said(ta_telegram::Error::File(
+            std::io::ErrorKind::PermissionDenied.into()
+        )),
+        "Authorization failed for account 2: the session folder cannot be used (I/O error (PermissionDenied)). Check that it is writable."
+    );
+    assert_eq!(
+        said(ta_telegram::Error::SessionCandidate {
+            path: "/data/session/person".into(),
+            source: Box::new(ta_telegram::Error::Store),
+        }),
+        "Authorization failed for account 2: the session file is not usable. Check settings and use a new session directory."
+    );
+}

@@ -4508,6 +4508,7 @@ dependencies = [
  "rustix",
  "sha2 0.11.3",
  "ta-messages",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
 ]

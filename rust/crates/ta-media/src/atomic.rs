@@ -886,4 +886,32 @@ mod tests {
         assert!(!flat.exists());
         assert_eq!(fs::read(&link).unwrap(), b"data");
     }
+
+    #[test]
+    fn a_marker_that_cannot_be_written_is_an_error_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("_shared");
+        fs::create_dir(&shared).unwrap();
+        let log = ta_say::capture();
+        fail_next_sync(&shared);
+        assert_eq!(migrate_shared_media(&root).deferred, 1);
+        let said = log.take();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with(
+            "ERROR - telegram_archive.migrate_shared_media - Failed to write migration marker: I/O error ("
+        ));
+        fail_next_sync(&shared);
+        let report = repair_media_extensions(
+            &root,
+            std::iter::empty::<Result<MediaRow, ()>>(),
+            |_, _| panic!(),
+        );
+        assert_eq!(report.deferred, 1);
+        let said = log.take();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with(
+            "ERROR - telegram_archive.repair_media_extensions - Failed to write repair marker (I/O error ("
+        ));
+    }
 }

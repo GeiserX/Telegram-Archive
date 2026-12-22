@@ -506,7 +506,20 @@ impl Pass<'_> {
                      ON CONFLICT(account_id,media_id) DO NOTHING")
                     .bind(a).bind(c).bind(i).bind(&row.id).bind(stored).bind(since)
                     .bind(&row.file).bind(&row.name).bind(row.attempts).execute(&mut *$tx).await?;
-                if kept.rows_affected() != 1 { return Ok(false); }
+                if kept.rows_affected() != 1 {
+                    // The row changed meanwhile, or its key is already a version.
+                    let taken: Option<(i32,)> = sqlx::query_as(
+                        "SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id=$2")
+                        .bind(a).bind(&row.id).fetch_optional(&mut *$tx).await?;
+                    if taken.is_some() {
+                        ta_say::say!(
+                            Warn,
+                            "db.adapter",
+                            "Could not keep replaced media as a version; the row is unchanged"
+                        );
+                    }
+                    return Ok(false);
+                }
                 let changed = sqlx::query(
                     "UPDATE media SET id=$5,type=$6,telegram_file_id=$7,file_name=NULL,file_path=NULL,
                      file_size=NULL,mime_type=NULL,width=NULL,height=NULL,duration=NULL,content_hash=NULL,
@@ -630,6 +643,10 @@ impl Pass<'_> {
             let result = if policy.download_timeout_seconds > 0 {
                 let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
                 let Ok(result) = tokio::time::timeout(limit, save).await else {
+                    if attempt < tries {
+                        let seconds = policy.download_timeout_seconds;
+                        ta_capture::retry_timeout(seconds, attempt, tries);
+                    }
                     continue;
                 };
                 result
@@ -638,7 +655,11 @@ impl Pass<'_> {
             };
             match result {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
-                Err(Error::Size) => continue,
+                Err(Error::Size) => {
+                    if attempt < tries {
+                        ta_capture::retry_short(attempt, tries);
+                    }
+                }
                 Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
                     // side or finds no message keeps the current reference,

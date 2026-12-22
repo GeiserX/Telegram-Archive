@@ -235,6 +235,8 @@ pub(crate) struct Catalog {
     // even when archived. A regular peer must pass the normal filters.
     direct_admissions: Ids,
     primary: Ids,
+    /// Chats that Telegram lists as regular and as archived. Regular wins.
+    pub in_both_lists: Ids,
 }
 
 impl Catalog {
@@ -763,6 +765,9 @@ impl Catalog {
                     _ => None,
                 })
                 .unwrap_or_default();
+            if entity.archived && self.peers.get(&id).is_some_and(|d| !d.archived) {
+                self.in_both_lists.insert(id);
+            }
             self.insert(id, entity);
         }
         Ok(())
@@ -2772,8 +2777,11 @@ mod tests {
                     &mut budget,
                 )
                 .unwrap();
+            // The regular list alone puts no chat in both.
+            assert_eq!(catalog.in_both_lists.is_empty(), tab == Tab::Main);
         }
         assert_eq!(budget, 0);
+        assert_eq!(catalog.in_both_lists, Ids::from([-1, -2, -3, -4]));
         assert_eq!(
             catalog
                 .list(false, &config)

@@ -3016,3 +3016,54 @@ async fn a_backup_empties_no_field_that_a_partial_user_lacks_on_postgres() {
     let (_cluster, db) = people::postgres().await;
     people_of_a_backup(db).await;
 }
+
+/// Each attempt that is followed by another one says so, the last one not.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
+    let config = Config::from_map([
+        ("DOWNLOAD_MEDIA_TYPES", "document"),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "10"),
+    ])
+    .unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for (source, expected) in [
+        (
+            Fake {
+                short: usize::MAX,
+                ..Default::default()
+            },
+            "Media download stopped early",
+        ),
+        (
+            Fake {
+                truncated: true,
+                ..Default::default()
+            },
+            "Media download stopped early",
+        ),
+        (
+            Fake {
+                slow: usize::MAX,
+                ..Default::default()
+            },
+            "Media download timed out after 10s",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("3"))),
+            ..source
+        };
+        let log = ta_say::capture();
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            log.take(),
+            [1, 2].map(|n| format!(
+                "WARNING - telegram_archive.telegram_backup - {expected} (attempt {n}/3); retrying"
+            ))
+        );
+    }
+}

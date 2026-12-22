@@ -395,10 +395,13 @@ fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
     // Restore the old name without touching any chat's link. Other chats
     // and historical versions may still refer to that exact name.
     if let Some(old) = missing_target(path, shared)? {
-        directory(old.parent().ok_or(Error::Storage)?)?;
-        if fs::hard_link(target, &old).is_err() {
-            copy_new(target, &old)?;
-        }
+        refill(&old, || {
+            directory(old.parent().ok_or(Error::Storage)?)?;
+            if fs::hard_link(target, &old).is_err() {
+                copy_new(target, &old)?;
+            }
+            Ok(())
+        })?;
         if path.canonicalize()? != old {
             return Err(Error::Storage);
         }
@@ -420,6 +423,20 @@ fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
         );
     }
     copy_new(target, path)
+}
+
+/// Write `missing`, the file behind a broken link. One that another writer
+/// put back meanwhile is no failure to report.
+fn refill(missing: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    write().inspect_err(|e| {
+        if !missing.is_file() {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not restore the file behind a broken media link: {e}"
+            );
+        }
+    })
 }
 
 fn copy_new(target: &Path, path: &Path) -> Result<()> {
@@ -668,8 +685,10 @@ impl Destination {
                     // that file back under its old name, as `link` restores it.
                     None => match missing_target(&self.path, &self.shared)? {
                         Some(old) => {
-                            directory(old.parent().ok_or(Error::Storage)?)?;
-                            stage.publish(&old)?;
+                            refill(&old, || {
+                                directory(old.parent().ok_or(Error::Storage)?)?;
+                                stage.publish(&old)
+                            })?;
                             if self.path.canonicalize()? != old {
                                 return Err(Error::Storage);
                             }
@@ -891,6 +910,32 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_that_cannot_be_filled_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("_shared");
+        fs::create_dir_all(dir.path().join("44")).unwrap();
+        fs::create_dir_all(shared.join("02")).unwrap();
+        let target = shared.join("02/a.bin");
+        fs::write(&target, b"abc").unwrap();
+        // A file stands where the folder of the missing file goes.
+        fs::write(shared.join("01"), b"").unwrap();
+        let path = dir.path().join("44/a.bin");
+        std::os::unix::fs::symlink("../_shared/01/a.bin", &path).unwrap();
+        let log = ta_say::capture();
+        assert!(place_link(&path, &shared, &target).is_err());
+        let line = "WARNING - telegram_archive.telegram_backup - Could not restore the file behind a broken media link: media storage operation failed";
+        assert_eq!(log.take(), [line]);
+        fs::remove_file(shared.join("01")).unwrap();
+        place_link(&path, &shared, &target).unwrap();
+        assert!(log.take().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+        // Another writer put the file back first.
+        assert!(refill(&target, || Err(Error::Storage)).is_err());
+        assert!(log.take().is_empty());
+    }
 
     #[test]
     fn a_missing_unproven_file_downloads_only_under_a_visible_root() {

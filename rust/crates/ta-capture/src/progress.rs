@@ -50,18 +50,25 @@ impl Progress {
         }
     }
 
-    /// `chat` is next. False when its turn began before: a forum's topics are
-    /// read again after its history, and only that read is logged.
-    pub(crate) fn start(&mut self, chat: i64, dialog: &Dialog, titles: bool) -> bool {
+    /// `chat` is next, or its turn goes on: a forum's topics are read again
+    /// after its history. `both` is a chat in the regular and archived lists.
+    pub(crate) fn start(&mut self, chat: i64, dialog: &Dialog, titles: bool, both: bool) {
         if !self.started.insert(chat) {
             if !self.silent && !self.topics {
                 self.topics = true;
                 info!("Checking for forum topics...");
             }
-            return false;
+            return;
         }
         if self.silent {
-            return true;
+            return;
+        }
+        if both {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "  Chat appears in both regular and archived dialog lists - treating as NOT archived"
+            );
         }
         let entity = json!({
             "_": if chat > 0 { "User" } else { "Chat" },
@@ -83,7 +90,6 @@ impl Progress {
                 if dialog.archived { " (archived)" } else { "" }
             ),
         }
-        true
     }
 
     fn indent(&self, chat: i64) -> &'static str {

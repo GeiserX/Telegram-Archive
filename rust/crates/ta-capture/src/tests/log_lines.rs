@@ -49,6 +49,7 @@ async fn a_backup_logs_its_progress_in_the_words_of_9x() {
             "INFO - telegram_archive.telegram_backup - Backing up 1 dialogs after filtering",
             "INFO - telegram_archive.telegram_backup - No additional archived dialogs to back up",
             "INFO - telegram_archive.telegram_backup - [1/1] Backing up",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 3 new messages",
             "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
@@ -84,11 +85,12 @@ async fn only_log_chat_titles_puts_a_title_in_the_log() {
     archived.archived = true;
     let (_, said) = sweep(Fake::default(), &[("LOG_CHAT_TITLES", "true")], archived).await;
     assert_eq!(
-        said[..4],
+        said[..5],
         [
             "INFO - telegram_archive.telegram_backup - Backing up 0 dialogs after filtering",
             "INFO - telegram_archive.telegram_backup - Backing up 1 additional archived dialogs...",
             "INFO - telegram_archive.telegram_backup -   [Archived 1/1]: \"Forum\"",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
             "INFO - telegram_archive.telegram_backup -     \u{2192} Backed up 3 new messages",
         ]
     );
@@ -101,10 +103,27 @@ fn a_private_chat_has_no_name_in_the_log() {
     let mut dialog = forum_dialog();
     dialog.name = "Test Person".into();
     let log = ta_say::capture();
-    progress.start(8, &dialog, true);
+    progress.start(8, &dialog, true, false);
     assert_eq!(
         log.take(),
         ["INFO - telegram_archive.telegram_backup - [1/0] Backing up: private chat"]
+    );
+}
+
+/// The warning comes once, although the turn of a forum begins twice.
+#[test]
+fn a_chat_in_both_dialog_lists_is_named_as_not_archived() {
+    let mut progress = progress::Progress::default();
+    let log = ta_say::capture();
+    for _ in 0..2 {
+        progress.start(CHAT, &forum_dialog(), false, true);
+    }
+    assert_eq!(
+        log.take()[..2],
+        [
+            "WARNING - telegram_archive.telegram_backup -   Chat appears in both regular and archived dialog lists - treating as NOT archived",
+            "INFO - telegram_archive.telegram_backup - [1/0] Backing up",
+        ]
     );
 }
 
@@ -154,7 +173,9 @@ async fn a_failed_side_request_is_logged_and_the_backup_goes_on() {
         let (result, said) = sweep(source, &config, forum_dialog()).await;
         assert_eq!(result.unwrap().messages, 3);
         let count = said.iter().filter(|l| *l == expected).count();
-        assert_eq!(count, 1, "{request}: {said:?}");
+        // A forum's topics are read before and after its history.
+        let reads = if request == "icons" { 2 } else { 1 };
+        assert_eq!(count, reads, "{request}: {said:?}");
     }
 }
 

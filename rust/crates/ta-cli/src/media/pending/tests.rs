@@ -446,11 +446,23 @@ async fn repeated_short_transfer_costs_one_attempt_and_success_retires_only_the_
     pending(&db).await;
     let cfg = config(&dir);
     let p = pass(&db, &cfg);
+    let log = ta_say::capture();
     let r = p
         .drain(&Fake(document(41, 3), Action::Fail), 1)
         .await
         .unwrap();
     assert_eq!(r.failed, 1);
+    let said = log.take();
+    let said: Vec<_> = said.iter().filter(|l| l.contains("retrying")).collect();
+    assert_eq!(
+        said,
+        [1, 2]
+            .map(|n| format!(
+                "WARNING - telegram_archive.telegram_backup - Media download stopped early (attempt {n}/3); retrying"
+            ))
+            .iter()
+            .collect::<Vec<_>>()
+    );
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!(work[0].attempts, 1);
     sql(
@@ -572,7 +584,10 @@ async fn hidden_same_second_edit_and_conflicting_version_leave_old_file_alone() 
     sql(&db,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,telegram_file_id,
         type,downloaded,date,captured_at) VALUES(1,7,1,'v','43','document',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await;
     m.edit_hide = false;
+    let log = ta_say::capture();
     p.drain(&Fake(m, Action::Unexpected), 1).await.unwrap();
+    let line = "WARNING - telegram_archive.db.adapter - Could not keep replaced media as a version; the row is unchanged";
+    assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
     let state: (String, i32, i64) = rows!(
         &db,
         fetch_one,
@@ -823,6 +838,49 @@ async fn a_stalled_refresh_in_the_retry_pass_stops_at_media_refresh_timeout_seco
         "{waited:?}"
     );
     assert_eq!(source.saves.load(Ordering::Relaxed), 3);
+}
+
+/// A download that never ends.
+struct Slow;
+impl Source for Slow {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        panic!("a timeout needs no refresh")
+    }
+}
+impl Transfer for Slow {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_download_in_the_retry_pass_logs_each_attempt_but_the_last() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.download_timeout_seconds = 10;
+    let p = pass(&db, &cfg);
+    let row = p.queue(&mut Report::default()).await.unwrap().remove(0);
+    let scope = cfg.for_account(1).unwrap();
+    let live = observe(&scope, &cfg.media, &row, &document(41, 3)).unwrap();
+    // Only the transfer runs on the paused clock. The database is not used.
+    tokio::time::pause();
+    let log = ta_say::capture();
+    let done = p
+        .transfer(&Slow, &scope, &row, &live, &dir.path().join("file"))
+        .await;
+    assert!(matches!(done, Err(Error::Size)), "{done:?}");
+    assert_eq!(
+        log.take(),
+        [1, 2].map(|n| format!(
+            "WARNING - telegram_archive.telegram_backup - Media download timed out after 10s (attempt {n}/3); retrying"
+        ))
+    );
 }
 
 // What every refresh after the pass's first lookup returns.

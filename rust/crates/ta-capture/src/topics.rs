@@ -374,7 +374,8 @@ mod tests {
         let mut sweep = client(&db, &config);
         let log = ta_say::capture();
         let report = sweep.run(&archive).await.unwrap();
-        // Both reads fail; only the one after the history says so.
+        // The read before the history and the one after it both fail, and each
+        // says so, as in 9.16.0.
         let said = log.take();
         let said: Vec<_> = said
             .iter()
@@ -383,6 +384,8 @@ mod tests {
         assert_eq!(
             said,
             [
+                "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
+                "INFO - telegram_archive.telegram_backup -   \u{2192} Inferred 3 forum topics from messages",
                 "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
                 "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
                 "INFO - telegram_archive.telegram_backup -   \u{2192} Inferred 3 forum topics from messages",

@@ -144,6 +144,29 @@ pub fn refreshable(error: &Error) -> bool {
     matches!(error, Error::RefreshFile) || error.is_media_location()
 }
 
+/// A download that stopped early is tried again (telegram_backup.py:5037).
+pub fn retry_short(attempt: impl std::fmt::Display, attempts: impl std::fmt::Display) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Media download stopped early (attempt {attempt}/{attempts}); retrying"
+    );
+}
+
+/// A download that ran out of DOWNLOAD_TIMEOUT_SECONDS is tried again
+/// (telegram_backup.py:5080).
+pub fn retry_timeout(
+    seconds: impl std::fmt::Display,
+    attempt: impl std::fmt::Display,
+    attempts: impl std::fmt::Display,
+) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Media download timed out after {seconds}s (attempt {attempt}/{attempts}); retrying"
+    );
+}
+
 pub(crate) fn inaccessible(error: &Error) -> bool {
     matches!(error,Error::Rpc{name,..} if matches!(name.as_str(),"CHANNEL_PRIVATE"|"CHAT_FORBIDDEN"|"USER_BANNED_IN_CHANNEL"|"CHAT_ADMIN_REQUIRED"))
 }
@@ -392,6 +415,7 @@ pub(crate) async fn transfer_with_stop(
                 if !more {
                     return Err(Error::Short);
                 }
+                retry_short(attempt, policy.max_attempts);
             }
             Some(Ok(FileOutcome::Saved { bytes })) if bytes < size => return Err(Error::Short),
             // A timeout can stop an attempt after it published the file. The
@@ -410,8 +434,15 @@ pub(crate) async fn transfer_with_stop(
             // refresh and no wait (telegram_backup.py:4981-4992 and
             // :5020-5036). Its staging file is already gone, so the next
             // attempt starts clean (:4966-4967).
-            None if more => timed_out = true,
-            Some(Err(Error::Short)) if more => {}
+            None if more => {
+                timed_out = true;
+                retry_timeout(
+                    config.download_timeout_seconds,
+                    attempt,
+                    policy.max_attempts,
+                );
+            }
+            Some(Err(Error::Short)) if more => retry_short(attempt, policy.max_attempts),
             None => return Err(Error::Disconnected),
             Some(Err(error)) if more && refreshable(&error) => {
                 // A refresh that misses its deadline, or fails on Telegram's

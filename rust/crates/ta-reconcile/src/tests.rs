@@ -1139,6 +1139,15 @@ async fn an_unreadable_reaction_cycle_is_logged() {
         ("not json", vec![format!("{line}it is not valid JSON")]),
         ("{}", vec![]),
         (r#"{"days":9,"saved_at":"2026-01-01T00:00:00"}"#, vec![]),
+        (r#"{"days":1,"saved_at":"2026-01-01T00:00:00"}"#, vec![]),
+        (
+            r#"{"days":1,"saved_at":"yesterday"}"#,
+            vec![format!("{line}it has no valid time")],
+        ),
+        (
+            r#"{"days":1,"saved_at":"9999-01-01T00:00:00","done":"all"}"#,
+            vec![format!("{line}its list of chats is not valid")],
+        ),
     ] {
         store.save_meta(key, value.into()).await.unwrap();
         cycle::Cycle::load(&store, &cfg.listener).await;
@@ -1150,4 +1159,43 @@ async fn an_unreadable_reaction_cycle_is_logged() {
         log.take(),
         [format!("{line}{}", ta_backup::Error::Database)]
     );
+}
+
+/// PostgreSQL can hand out a used row id when its sequence is behind.
+#[tokio::test]
+async fn a_reaction_row_that_collides_is_logged() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    // The fixture's reaction to message 1 has the count 2.
+    sqlx::raw_sql("CREATE UNIQUE INDEX used ON reactions(account_id,chat_id,count)")
+        .execute(&p)
+        .await
+        .unwrap();
+    s.updates.borrow_mut().push_back(Ok(t::Updates {
+        updates: vec![
+            t::UpdateMessageReactions {
+                peer: PeerId::user(42).unwrap().into(),
+                msg_id: 2,
+                top_msg_id: None,
+                saved_peer_id: None,
+                reactions: reactions(false, &[2]),
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 0,
+        seq: 0,
+    }
+    .into()));
+    let log = ta_say::capture();
+    let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
+    assert_eq!(r.failed_batches, 1);
+    let line = "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored";
+    assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
 }

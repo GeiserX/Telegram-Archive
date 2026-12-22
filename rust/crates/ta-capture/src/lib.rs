@@ -34,7 +34,9 @@ use ta_db::Database;
 use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 use transport::Source;
-pub use transport::{RefreshPolicy, passing as refresh_failure_passes, refreshable};
+pub use transport::{
+    RefreshPolicy, passing as refresh_failure_passes, refreshable, retry_short, retry_timeout,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -408,10 +410,12 @@ impl<'a, S: Source> TelegramClient<'a, S> {
 
     /// Say that this chat's turn begins, once. LOG_CHAT_TITLES adds its name.
     /// False when it began before.
-    fn start(&mut self, chat: i64) -> Result<bool> {
+    fn start(&mut self, chat: i64) -> Result<()> {
         let dialog = self.catalog.peers.get(&chat).ok_or(Error::Invalid)?;
         let titles = self.config.base.log_chat_titles;
-        Ok(self.progress.start(chat, dialog, titles))
+        let both = self.catalog.in_both_lists.contains(&chat);
+        self.progress.start(chat, dialog, titles, both);
+        Ok(())
     }
 
     // ta-backup commits each full batch before asking for another row, and
@@ -616,7 +620,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn topics(&mut self, chat: i64) -> Result<Vec<ForumTopic>> {
-        let last = !self.start(chat)?;
+        self.start(chat)?;
         let peer = self.dialog(chat)?.peer;
         let mut topics = Vec::new();
         let mut cursor = Some(ta_telegram::TopicCursor::first(peer));
@@ -631,9 +635,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                     } else {
                         0
                     };
-                    if last {
-                        topics::failed(&reason(&e), topics.len(), inferred);
-                    }
+                    topics::failed(&reason(&e), topics.len(), inferred);
                     return Ok(topics);
                 }
             };
@@ -653,14 +655,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             let mut icons = std::collections::HashMap::new();
             if !ids.is_empty() {
                 let docs = self.source.icons(&ids).await.unwrap_or_else(|e| {
-                    if last {
-                        ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "  \u{2192} Could not resolve topic emojis: {}",
-                            reason(&e)
-                        );
-                    }
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "  \u{2192} Could not resolve topic emojis: {}",
+                        reason(&e)
+                    );
                     Vec::new()
                 });
                 for doc in docs {
@@ -709,14 +709,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 }
             }
         }
-        if last {
-            ta_say::say!(
-                Info,
-                "telegram_backup",
-                "  \u{2192} Backed up {} forum topics via API",
-                topics.len()
-            );
-        }
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "  \u{2192} Backed up {} forum topics via API",
+            topics.len()
+        );
         Ok(topics)
     }
 

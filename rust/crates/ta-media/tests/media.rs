@@ -2093,3 +2093,28 @@ fn repair_never_restores_outside_the_media_folder() {
     }
     assert!(!dir.path().join("escape").exists());
 }
+
+// The line gives the kind of the error and no path.
+#[test]
+fn a_failed_restore_is_logged_and_a_good_one_is_not() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let copied = put(root, "-7/doc.bin", b"abcdef");
+    let mut item = row("7/doc.bin");
+    item.file_size = Some(6);
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
+        panic!("not restorable")
+    };
+    fs::rename(&copied, root.join("away")).unwrap();
+    let log = ta_say::capture();
+    restore_from_copy(root, &copy).unwrap_err();
+    assert_eq!(
+        log.take(),
+        [
+            "WARNING - telegram_archive.media_integrity - Could not restore a media file from its copy: I/O error (NotFound)"
+        ]
+    );
+    fs::rename(root.join("away"), &copied).unwrap();
+    restore_from_copy(root, &copy).unwrap();
+    assert!(log.take().is_empty());
+}
