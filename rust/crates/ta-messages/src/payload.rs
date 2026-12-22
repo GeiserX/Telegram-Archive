@@ -56,9 +56,14 @@ pub fn extract_poll_results(results: &Value) -> Option<Value> {
     let mut counts = vec![];
     if !results["results"].is_null() {
         for count in results["results"].as_array()? {
+            // Telegram can leave the count out. The rest is still known.
+            let voters = count.get("voters")?;
+            if !voters.is_null() && !voters.is_u64() {
+                return None;
+            }
             counts.push(json!({
                 "option": option_bytes(&count["option"])?,
-                "voters": count["voters"].as_u64()?,
+                "voters": voters,
                 "correct": count["correct"],
             }));
         }
