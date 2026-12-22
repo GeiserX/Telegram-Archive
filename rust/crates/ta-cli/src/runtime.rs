@@ -945,14 +945,26 @@ pub async fn import_telethon(
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
     for account in &ctx.config.accounts {
         let index = account.index;
-        let failed = || {
+        let (prefix, number) = if ctx.config.indexed_accounts {
+            (format!("TG_ACCOUNT_{index}"), "_NUMBER")
+        } else {
+            ("TELEGRAM".to_owned(), "")
+        };
+        let failed = |reason: &str| {
             Failure::Failed(format!(
-                "Authorization failed for account {index}. Check settings and use a new session directory."
+                "Authorization failed for account {index}: {reason}. Check settings and use a new session directory."
             ))
         };
-        let opts = options(ctx.config, index).map_err(|_| failed())?;
-        let phone = account.phone.as_deref().ok_or_else(failed)?;
-        let hash = account.api_hash.as_deref().ok_or_else(failed)?;
+        let opts = options(ctx.config, index)
+            .map_err(|_| failed(&format!("{prefix}_API_ID or TELEGRAM_PROXY is not usable")))?;
+        let phone = account
+            .phone
+            .as_deref()
+            .ok_or_else(|| failed(&format!("{prefix}_PHONE{number} is not set")))?;
+        let hash = account
+            .api_hash
+            .as_deref()
+            .ok_or_else(|| failed(&format!("{prefix}_API_HASH is not set")))?;
         writeln!(ctx.err, "Authorizing account {index}.")?;
         let prompt = |prompt| async move {
             let label = match prompt {
@@ -982,7 +994,10 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
             ta_telegram::Error::QrExpired => {
                 Failure::failed("QR code expired. Retry auth --qr with just this account and an unused session name.")
             }
-            _ => failed(),
+            ta_telegram::Error::WrongAccount => failed(&format!(
+                "the account that logged in does not belong to {prefix}_PHONE{number}"
+            )),
+            error => failed(&error.describe()),
         })?;
         client
             .shutdown()
