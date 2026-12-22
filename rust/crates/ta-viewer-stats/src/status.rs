@@ -1,4 +1,4 @@
-use crate::{Result, Shared, User, master, parse_date, private};
+use crate::{Result, Shared, User, master, private};
 use axum::{extract::State, http::HeaderMap, response::Response};
 use chrono::Duration;
 use serde::Serialize;
@@ -50,7 +50,9 @@ pub(crate) async fn signals(db: &Database) -> Result<Signals> {
                 meta.get(&key).filter(|s| !s.is_empty()).cloned()
             };
             let active_since = get("listener_active_since");
-            let beat = get("listener_heartbeat").as_deref().and_then(parse_date);
+            let beat = get("listener_heartbeat")
+                .as_deref()
+                .and_then(ta_db::parse_iso);
             Listener {
                 account_id,
                 active: active_since.is_some() && beat.is_some_and(|date| date >= cutoff),

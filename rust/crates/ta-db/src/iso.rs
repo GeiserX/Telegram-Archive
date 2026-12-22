@@ -88,8 +88,8 @@ fn date(text: &[u8]) -> Option<NaiveDate> {
 fn clock(text: &[u8], zone: bool, last_hour: u32) -> Option<TimeDelta> {
     let mut parts = [0; 3];
     let (mut rest, mut micros, mut colons) = (text, 0, false);
-    for i in 0..3 {
-        parts[i] = number(rest.get(..2)?)?;
+    for (i, part) in parts.iter_mut().enumerate() {
+        *part = number(rest.get(..2)?)?;
         rest = &rest[2..];
         colons |= i == 0 && rest.first() == Some(&b':');
         match rest {
