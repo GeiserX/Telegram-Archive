@@ -1099,6 +1099,7 @@ async fn a_failed_request_costs_only_its_own_message_the_name() {
         let cfg = settings(&server, "message_new", &[]);
         let db = sqlite().await;
         let mut l = live(&db, &cfg).await;
+        let mut viewer = l.subscribe();
         let lookup = l.sender_lookup().unwrap();
         let pair = Pair {
             people: People::default(),
@@ -1122,6 +1123,19 @@ async fn a_failed_request_costs_only_its_own_message_the_name() {
             let sent = events(&server, 2).await;
             let named = (&sent[1]["message_id"], &sent[1]["sender_name"]);
             assert_eq!(named, (&json!(id(1 - fails)), &json!("Test User")));
+            // The viewer waits for the same request: one end for each message.
+            let mut told = vec![];
+            while let Ok(event) = viewer.try_recv() {
+                if event["type"] == "edit" {
+                    let data = &event["data"];
+                    told.push((data["message_id"].clone(), data["sender_name"].clone()));
+                }
+            }
+            let ends = [
+                (json!(id(fails)), Value::Null),
+                (json!(id(1 - fails)), json!("Test User")),
+            ];
+            assert_eq!(told, ends, "{fails}");
         })
         .await;
     }

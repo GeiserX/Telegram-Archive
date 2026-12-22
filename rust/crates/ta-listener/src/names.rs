@@ -258,7 +258,13 @@ impl SenderLookup {
         if row.held {
             person.held = true;
         } else {
-            row.request = person.request;
+            // The webhook's row of the same message may still wait for its own.
+            let id = (row.chat, row.message);
+            let own = person
+                .rows
+                .iter()
+                .find(|r| r.held && (r.chat, r.message) == id);
+            row.request = own.map_or(person.request, |r| r.request);
         }
         person.rows.push(row);
     }
