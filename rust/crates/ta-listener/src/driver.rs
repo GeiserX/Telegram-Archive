@@ -170,7 +170,7 @@ impl<'a> Listener<'a> {
                                 () = scope.notified() => {
                                     // A sweep changed the archived chats. Apply
                                     // them between envelopes, keeping the windows.
-                                    reload(self, &scope).await?;
+                                    reload(self, &scope).await;
                                 }
                                 Some(done) = self.files.done.recv() => self.finished(done).await?,
                                 batch = &mut receive => break batch.map(|_| ())?,
@@ -181,7 +181,7 @@ impl<'a> Listener<'a> {
                     // to it: the request leaves a permit.
                     tokio::select! {
                         biased;
-                        () = scope.notified() => reload(self, &scope).await?,
+                        () = scope.notified() => reload(self, &scope).await,
                         () = std::future::ready(()) => {}
                     }
                     // The source repeats the envelope until its checkpoint.
@@ -254,19 +254,21 @@ impl Scope for Listener<'_> {
 }
 
 /// Apply a requested scope reload, and then every request made while it
-/// ran, so the next envelope sees the newest scope. A reload that fails is
-/// requested again, so a retry of the driver on the same listener still
-/// applies it.
-async fn reload(listener: &mut impl Scope, scope: &tokio::sync::Notify) -> Result<()> {
+/// ran, so the next envelope sees the newest scope. As in 9.x, a failed read
+/// leaves the listener on the chats it has, until the next backup asks again.
+async fn reload(listener: &mut impl Scope, scope: &tokio::sync::Notify) {
     loop {
-        if let Err(error) = listener.reload_scope().await {
-            scope.notify_one();
-            return Err(error);
+        if listener.reload_scope().await.is_err() {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Could not refresh tracked chats; keeping the previous set"
+            );
         }
         tokio::select! {
             biased;
             () = scope.notified() => {}
-            () = std::future::ready(()) => return Ok(()),
+            () = std::future::ready(()) => return,
         }
     }
 }
@@ -529,7 +531,7 @@ mod tests {
             scope: &scope,
             reloads: 0,
         };
-        super::reload(&mut sweep, &scope).await.unwrap();
+        super::reload(&mut sweep, &scope).await;
         assert_eq!(sweep.reloads, 2);
     }
 
