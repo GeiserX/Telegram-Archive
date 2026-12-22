@@ -2293,41 +2293,85 @@ async fn channels_pg(pool: &sqlx::PgPool) -> i64 {
 }
 
 #[tokio::test]
-async fn push_delivery_failures_log_status_without_endpoint_or_keys() {
-    let (app, _pool) = fixture().await;
+async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
+    let (app, pool) = fixture().await;
     let first = app.resolve("one").await.unwrap().unwrap();
-    let data = body();
-    let endpoint_url = data["endpoint"].as_str().unwrap().to_owned();
-    let p256dh = data["keys"]["p256dh"].as_str().unwrap().to_owned();
-    let auth = data["keys"]["auth"].as_str().unwrap().to_owned();
-    assert_eq!(
-        request(&app, Some(user("other")), SUB, &data.to_string())
-            .await
-            .0,
-        200
-    );
-    let sub = push::recipients(&app, &first).await.unwrap().pop().unwrap();
+    let sample = body();
+    let p256dh = sample["keys"]["p256dh"].as_str().unwrap().to_owned();
+    let auth = sample["keys"]["auth"].as_str().unwrap().to_owned();
+    for ep in [
+        "https://push.example/201",
+        "https://push.example/403",
+        "https://push.example/404",
+        "https://push.example/410",
+    ] {
+        sqlx::query(
+            "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'other')",
+        )
+        .bind(ep)
+        .bind(&p256dh)
+        .bind(&auth)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let notice = push::Notice::from_event(
+        &first,
+        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
+    )
+    .unwrap();
 
     let lines = crate::log::capture(|| async {
-        sub.prune(&app, 403).await;
-        sub.prune(&app, 404).await;
-        sub.prune(&app, 410).await;
+        push::deliver_with_transport(&app, notice, |ep, _auth, _body| async move {
+            if ep.ends_with("/201") {
+                Some(201)
+            } else if ep.ends_with("/403") {
+                Some(403)
+            } else if ep.ends_with("/404") {
+                Some(404)
+            } else if ep.ends_with("/410") {
+                Some(410)
+            } else {
+                None
+            }
+        })
+        .await;
     })
     .await;
 
-    for status in ["403", "404", "410"] {
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 3 warnings + 1 sent summary, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l == "INFO - Sent 1 push notifications"),
+        "{lines:?}"
+    );
+    for status in [403, 404, 410] {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("WARNING") && l.contains(status)),
-            "expected WARNING log for push status {status}, got: {lines:?}"
+                .any(|l| l == &format!("WARNING - Push notification failed: HTTP {status}")),
+            "expected WARNING for HTTP {status}, got: {lines:?}"
         );
     }
     assert!(
         lines
             .iter()
-            .all(|l| !l.contains(&endpoint_url) && !l.contains(&p256dh) && !l.contains(&auth)),
+            .all(|l| !l.contains("push.example") && !l.contains(&p256dh) && !l.contains(&auth)),
         "endpoint or keys leaked in push logs: {lines:?}"
+    );
+
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining,
+        vec!["https://push.example/201", "https://push.example/403"],
+        "only 404 and 410 should be pruned; 201 and 403 must stay"
     );
 }
 
@@ -2412,79 +2456,5 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
                 && l.contains("INTERNAL_PUSH_SECRET")
                 && l.contains("172.17.0.2")),
         "expected Rejected /internal/push missing secret log, got: {lines_missing:?}"
-    );
-}
-
-#[tokio::test]
-async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
-    let (db, pool) = memory().await;
-    let mut cfg = full();
-    cfg.contact = "mailto:ops@example.com".into();
-    let app = Arc::new(App::new(db.clone(), cfg));
-    let keys = vapid::Keys::generate();
-    let p256dh = keys.public_key_b64();
-    let auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 16]);
-    sqlx::raw_sql(
-        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES (42, 'private', 'Demo', 'c42', 0);",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    for ep in [
-        "https://push.example/201",
-        "https://push.example/403",
-        "https://push.example/404",
-        "https://push.example/410",
-    ] {
-        sqlx::query(
-            "INSERT INTO push_subscriptions(endpoint, p256dh, auth, username) VALUES ($1, $2, $3, 'anonymous')",
-        )
-        .bind(ep)
-        .bind(&p256dh)
-        .bind(&auth)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    let chat = app.resolve("c42").await.unwrap().unwrap();
-    let notice = push::Notice::from_event(
-        &chat,
-        &json!({"type": "new_message", "message": {"id": 1, "text": "hello"}}),
-    )
-    .unwrap();
-
-    let lines = crate::log::capture(|| async {
-        push::deliver_with_transport(&app, notice, |ep, _auth, _body| async move {
-            if ep.ends_with("/201") {
-                Some(201)
-            } else if ep.ends_with("/403") {
-                Some(403)
-            } else if ep.ends_with("/404") {
-                Some(404)
-            } else if ep.ends_with("/410") {
-                Some(410)
-            } else {
-                None
-            }
-        })
-        .await;
-    })
-    .await;
-
-    assert_eq!(lines.len(), 4, "expected 3 warnings + 1 sent summary, got: {lines:?}");
-    assert!(lines.iter().any(|l| l == "INFO - Sent 1 push notifications"), "{lines:?}");
-    assert!(lines.iter().any(|l| l == "WARNING - Push notification failed: HTTP 403"), "{lines:?}");
-    assert!(lines.iter().any(|l| l == "WARNING - Push notification failed: HTTP 404"), "{lines:?}");
-    assert!(lines.iter().any(|l| l == "WARNING - Push notification failed: HTTP 410"), "{lines:?}");
-    assert!(lines.iter().all(|l| !l.contains("push.example")), "{lines:?}");
-
-    let remaining: Vec<String> = sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        remaining,
-        vec!["https://push.example/201", "https://push.example/403"],
-        "only 404 and 410 should be pruned; 201 and 403 must stay"
     );
 }
