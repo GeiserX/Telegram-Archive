@@ -181,7 +181,7 @@ impl Tx {
                     ta_say::say!(
                         Warn,
                         "db.adapter",
-                        "Reactions sequence out of sync during reconcile; this batch is not stored"
+                        "Reactions sequence out of sync during reconcile; this batch is not stored. A restart repairs the counter"
                     );
                 }
                 added?;
