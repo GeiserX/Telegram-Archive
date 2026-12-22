@@ -233,7 +233,7 @@ fn check_background(config: &ViewerConfig) {
 
 /// Say at the start which DISPLAY_CHAT_IDS the archive does not hold as written.
 async fn check_display_ids(db: &ta_db::Database, ids: &[i64]) {
-    let (corrected, missing) = match ta_db::check_display_chat_ids(db, ids).await {
+    let [channels, groups, missing] = match ta_db::check_display_chat_ids(db, ids).await {
         Ok(counts) => counts,
         Err(e) => {
             ta_db::viewer_log::warn(format_args!(
@@ -243,11 +243,18 @@ async fn check_display_ids(db: &ta_db::Database, ids: &[i64]) {
             return;
         }
     };
-    if corrected > 0 {
-        let entries = if corrected == 1 { "entry" } else { "entries" };
-        ta_db::viewer_log::warn(format_args!(
-            "DISPLAY_CHAT_IDS: auto-corrected {corrected} positive {entries} to marked (channel/supergroup) format"
-        ));
+    // 9.x counts a basic group as not found. This viewer finds it, so the line
+    // names the form that the archive has.
+    for (corrected, form) in [
+        (channels, "marked (channel/supergroup)"),
+        (groups, "negative (basic group)"),
+    ] {
+        if corrected > 0 {
+            let entries = if corrected == 1 { "entry" } else { "entries" };
+            ta_db::viewer_log::warn(format_args!(
+                "DISPLAY_CHAT_IDS: auto-corrected {corrected} positive {entries} to {form} format"
+            ));
+        }
     }
     if missing > 0 {
         ta_db::viewer_log::warn(format_args!(
@@ -364,7 +371,7 @@ mod start_tests {
         };
         sqlx::raw_sql(
             "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
-             VALUES(1,7,'one','private',0),(1,-1000000000009,'two','channel',0)",
+             VALUES(1,7,'one','private',0),(1,-1000000000009,'two','channel',0),(1,-912,'three','group',0),(1,-913,'four','group',0)",
         )
         .execute(pool)
         .await
@@ -377,6 +384,20 @@ mod start_tests {
             [
                 "WARNING - DISPLAY_CHAT_IDS: auto-corrected 1 positive entry to marked (channel/supergroup) format",
                 "WARNING - DISPLAY_CHAT_IDS: 2 configured chat(s) not found in the database; verify the DISPLAY_CHAT_IDS setting",
+            ]
+        );
+        // A basic group is no channel, and the viewer does find it.
+        assert_eq!(
+            check(&[912]).await,
+            [
+                "WARNING - DISPLAY_CHAT_IDS: auto-corrected 1 positive entry to negative (basic group) format"
+            ]
+        );
+        assert_eq!(
+            check(&[912, 913, 9]).await,
+            [
+                "WARNING - DISPLAY_CHAT_IDS: auto-corrected 1 positive entry to marked (channel/supergroup) format",
+                "WARNING - DISPLAY_CHAT_IDS: auto-corrected 2 positive entries to negative (basic group) format",
             ]
         );
         db.close().await;
