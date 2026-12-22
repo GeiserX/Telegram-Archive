@@ -21,7 +21,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from .db.base import DATABASE_URL_ADVICE
+from .db.base import database_error_reason
 
 logger = logging.getLogger(__name__)
 
@@ -452,11 +452,7 @@ class RealtimeListener:
                 # cancellation.
                 raise
             except Exception as e:
-                # The type only: asyncpg quotes the part of the URL it cannot read,
-                # which can be a piece of the password.
-                logger.error(
-                    f"PostgreSQL LISTEN error: {type(e).__name__}. Live updates retry every 5 seconds. {DATABASE_URL_ADVICE}"
-                )
+                logger.error(f"PostgreSQL LISTEN error: {database_error_reason(e, url)}")
                 await asyncio.sleep(5)  # Retry after 5 seconds
             finally:
                 # Always tear down the connection, even when CancelledError or

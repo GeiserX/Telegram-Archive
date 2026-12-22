@@ -31,11 +31,12 @@ import time
 import psycopg2
 from urllib.parse import unquote, urlparse
 
+from telegram_archive.db.base import DATABASE_URL_ADVICE, database_error_reason
+
 # Build connection URL from the same DATABASE_URL-preferred contract the app uses.
 # urlparse does not decode percent-encoding, but RFC 3986 requires reserved
 # characters in credentials to be encoded - psycopg2 needs the decoded values.
 raw_url = os.getenv('DATABASE_URL', '')
-advice = 'Percent-encode special characters in the password of DATABASE_URL, or use the POSTGRES_* settings instead.'
 server = None
 if raw_url:
     normalized = raw_url.replace('postgresql+asyncpg://', 'postgresql://', 1).replace('postgres://', 'postgresql://', 1)
@@ -45,7 +46,7 @@ if raw_url:
         port = str(parsed.port or 5432)
     except ValueError as e:
         # Its message quotes the text it could not read, which can be a part of the password.
-        print(f'ERROR: DATABASE_URL cannot be read ({type(e).__name__}). {advice}')
+        print(f'ERROR: DATABASE_URL cannot be read ({type(e).__name__}). {DATABASE_URL_ADVICE}')
         sys.exit(1)
     if any('@' in part for part in parsed[2:]):
         # A raw /, ? or # in the password ends the server part early, so host and port can be pieces of it.
@@ -79,8 +80,9 @@ for attempt in range(max_retries):
             time.sleep(retry_delay)
         else:
             print(f'ERROR: Could not connect to PostgreSQL at {server} after {max_retries} attempts')
-            # The type only: the driver's message can quote a piece of a password it took for the host.
-            print(f'Error: {type(e).__name__}. Check that the server runs, and its user, password and database. {advice}')
+            # libpq starts like this when the server or the network answered, not when it cannot read a setting.
+            answered = str(e).startswith(('connection to server ', 'could not translate host name '))
+            print(f'Error: {database_error_reason(e, raw_url, answered=answered)}')
             sys.exit(1)
 
 cur = conn.cursor()

@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 import telegram_archive.config  # noqa: F401
 
 # Import our models - this registers them with the Base metadata
-from telegram_archive.db.base import checked_database_url
+from telegram_archive.db.base import checked_database_url, hide_uncertain_address
 from telegram_archive.db.models import Base
 
 # This is the Alembic Config object
@@ -161,6 +161,8 @@ async def run_async_migrations() -> None:
         # PII. Same setting as the runtime engines in telegram_archive/db/base.py.
         hide_parameters=True,
     )
+
+    hide_uncertain_address(connectable, url)
 
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)

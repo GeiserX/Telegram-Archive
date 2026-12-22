@@ -39,12 +39,14 @@ import shutil
 import sys
 from pathlib import Path
 
-# Add the package directory to the path for imports
-sys.path.insert(0, str(Path(__file__).parent.parent / "telegram_archive"))
+# Let the script find the package when it runs from a checkout
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
+
+from telegram_archive.db.base import checked_database_url, hide_uncertain_address
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -191,13 +193,8 @@ async def migrate(db_url: str, media_path: str, dry_run: bool = True):
     logger.info("")
 
     # Create async engine
-    try:
-        engine = create_async_engine(db_url, echo=False)
-    except ValueError:
-        # Its message quotes the text it could not read, which can be a part of the password.
-        raise ValueError(
-            "The database URL cannot be read. Percent-encode special characters in its password."
-        ) from None
+    engine = create_async_engine(checked_database_url(db_url), echo=False)
+    hide_uncertain_address(engine, db_url)
     async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     stats = {"chats_processed": 0, "folders_renamed": 0, "paths_updated": 0, "avatars_renamed": 0, "errors": 0}

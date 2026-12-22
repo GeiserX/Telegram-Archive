@@ -9,7 +9,7 @@ import math
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, unquote, urlsplit
 
 from sqlalchemy import Connection, event, inspect, text
 from sqlalchemy.engine import make_url
@@ -43,6 +43,51 @@ def _busy_timeout_ms() -> int:
 DATABASE_URL_ADVICE = (
     "Percent-encode special characters in the password of DATABASE_URL, or use the POSTGRES_* settings instead."
 )
+
+
+def database_address_is_certain(url: str) -> bool:
+    """Whether the only ``@`` in ``url`` is the one that ends the user name and password.
+
+    Any other one says that a character of the password ended a part of the URL
+    early. A piece of the password can then be the host or the database name,
+    which drivers and servers quote in their errors. A SQLite URL has no password.
+    """
+    if url.startswith("sqlite"):
+        return True
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.netloc.count("@") < 2 and not any("@" in unquote(part) for part in parts[2:])
+
+
+def database_error_reason(error: BaseException, url: str, *, answered: bool = True) -> str:
+    """What a log line may say about a failed connection to ``url``.
+
+    The error's own text when the address is certain and the network or the
+    server ``answered``. A ``ValueError`` comes from reading the address, and
+    quotes the part it could not read. Otherwise the type and what to do.
+    """
+    if answered and not isinstance(error, ValueError) and database_address_is_certain(url):
+        return str(error) or type(error).__name__
+    return f"{type(error).__name__}. {DATABASE_URL_ADVICE}"
+
+
+def hide_uncertain_address(engine: AsyncEngine, url: str) -> None:
+    """Give every failed connection of ``engine`` the text of ``database_error_reason``.
+
+    Every command prints its database errors somewhere, so the text is replaced
+    where it enters. An engine with a certain address is left as it is.
+    """
+    if database_address_is_certain(url):
+        return
+
+    @event.listens_for(engine.sync_engine, "do_connect")
+    def connect(dialect, _record, args, options):
+        try:
+            return dialect.connect(*args, **options)
+        except Exception as e:
+            raise ConnectionError(database_error_reason(e, url)) from None
 
 
 def checked_database_url(url: str) -> str:
@@ -172,6 +217,7 @@ class DatabaseManager:
                 max_overflow=10,
                 pool_pre_ping=True,
             )
+            hide_uncertain_address(self.engine, self.database_url)
 
         # Create async session factory
         self.async_session_factory = async_sessionmaker(
