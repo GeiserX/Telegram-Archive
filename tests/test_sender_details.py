@@ -633,7 +633,8 @@ async def test_a_sender_that_is_no_person_gets_no_name(archive, push):
         await session.commit()
     assert set((await push(sender_id=GROUP[2])).values()) == {"hello"}
     assert (await push(sender_id=1))["account"] == "Numberone: hello"
-    assert (await push(sender_id=True))["account"] == "hello"
+    assert await web_main._account_sender_name(1, 2) == "Numberone"
+    assert await web_main._account_sender_name(True, 2) is None
 
 
 async def test_a_reply_quote_without_an_account_filter_stays_with_its_own_account(archive):

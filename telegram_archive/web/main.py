@@ -402,7 +402,7 @@ async def _broadcast_chat_row(chat_id: int, account_id: int | None = None) -> di
 
 async def _account_sender_name(sender_id: Any, account_id: int | None) -> str | None:
     """The sender's name from the private chat ``account_id`` holds with them, or None."""
-    if not isinstance(sender_id, int) or sender_id <= 0 or account_id is None:
+    if not isinstance(sender_id, int) or isinstance(sender_id, bool) or sender_id <= 0 or account_id is None:
         return None
     row = await db.get_chat_by_id(sender_id, account_id=account_id)
     if not row:
@@ -2005,6 +2005,11 @@ class GatedFileResponse(FileResponse):
     file read is cut short. Touching the path here would put a second
     filesystem call on a value the routes derive from the request, which the
     containment checks in the routes already bound.
+
+    An ``etag`` from the caller names the file where one URL can answer with
+    different files. It is then the only validator: a date says nothing about
+    which file a kept copy is, so none is sent and none is accepted, neither
+    for a 304 nor to complete a partial copy (``If-Range``).
     """
 
     def __init__(
@@ -2018,12 +2023,25 @@ class GatedFileResponse(FileResponse):
         if etag is not None:
             headers["ETag"] = etag
         super().__init__(path, media_type=media_type, headers=headers)
+        self._only_etag = etag
+
+    def _without_date_validators(self, scope: Scope) -> Scope:
+        """``scope`` without a condition that a date, or another file's ETag, could satisfy."""
+        dropped = {b"if-modified-since"}
+        if Headers(scope=scope).get("if-range", self._only_etag) != self._only_etag:
+            dropped |= {b"if-range", b"range"}
+        return {**scope, "headers": [(name, value) for name, value in scope["headers"] if name.lower() not in dropped]}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         conditional = scope.get("method", "") in ("GET", "HEAD")
+        if self._only_etag is not None:
+            scope = self._without_date_validators(scope)
         request_headers = Headers(scope=scope)
 
         async def gate(message: Message) -> None:
+            if self._only_etag is not None and message["type"] == "http.response.start":
+                kept = [(name, value) for name, value in message["headers"] if name.lower() != b"last-modified"]
+                message = {**message, "headers": kept}
             if conditional and message["type"] == "http.response.start" and message["status"] == 200:
                 response_headers = Headers(raw=message["headers"])
                 if _is_not_modified(request_headers, response_headers):
@@ -2045,8 +2063,9 @@ def _avatar_file_response(avatar_path: str, *, senders: SenderSource):
     """Serve an avatars/ file with the containment avatars always had.
 
     The default validator is built from the file's time and size. With
-    ``SenderSource.ACCOUNT`` it names the photo itself, because one URL can
-    then mean another photo than the copy a browser already holds.
+    ``SenderSource.ACCOUNT`` it names the photo itself and is the only one,
+    because one URL can then mean another photo than the copy a browser
+    already holds.
     """
     checked = _checked_media_path(avatar_path)
     # Containment twice over: the lexical check first (normpath + prefix, the

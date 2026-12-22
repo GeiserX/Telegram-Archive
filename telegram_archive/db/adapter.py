@@ -7957,6 +7957,7 @@ class DatabaseAdapter:
         messages: list[dict[str, Any]],
         account_id: int | None = None,
         *,
+        row_accounts: Sequence[int],
         senders: SenderSource,
     ) -> None:
         """Resolve the reply targets of a whole page in ONE query (#268).
@@ -7979,6 +7980,9 @@ class DatabaseAdapter:
         The media kind rides along as a correlated scalar subquery (first media
         row per message) rather than a join, which would multiply rows for
         albums, and never as a per-row lookup.
+
+        ``row_accounts`` names the account of each message, in order: without an
+        ``account_id`` two accounts' copies share a chat id and message ids.
         """
         reply_ids_needed = {msg["reply_to_msg_id"] for msg in messages if msg.get("reply_to_msg_id")}
         if not reply_ids_needed:
@@ -7997,6 +8001,7 @@ class DatabaseAdapter:
         )
         reply_stmt = (
             select(
+                Message.account_id,
                 Message.id,
                 Message.text,
                 Message.sender_name,
@@ -8012,10 +8017,10 @@ class DatabaseAdapter:
         if account_id is not None:
             reply_stmt = reply_stmt.where(Message.account_id == account_id)
         reply_result = await session.execute(reply_stmt)
-        reply_rows: dict[int, dict[str, Any]] = {}
+        reply_rows: dict[tuple[int, int], dict[str, Any]] = {}
         for row in reply_result:
             payload_kind, venue_title = _reply_card_kind(row.raw_data)
-            reply_rows[row.id] = {
+            reply_rows[(row.account_id, row.id)] = {
                 "text": row.text,
                 "sender_name": resolve_sender_display_name(
                     row.sender_name, row.first_name, row.last_name, row.username
@@ -8026,10 +8031,10 @@ class DatabaseAdapter:
                 "venue_title": venue_title,
             }
 
-        for msg in messages:
+        for account, msg in zip(row_accounts, messages, strict=True):
             if not msg.get("reply_to_msg_id"):
                 continue
-            reply_row = reply_rows.get(msg["reply_to_msg_id"])
+            reply_row = reply_rows.get((account, msg["reply_to_msg_id"]))
             msg["reply_to_sender_name"] = reply_row["sender_name"] if reply_row else None
             msg["reply_to_media_type"] = reply_row["media_type"] if reply_row else None
             if reply_row and reply_row["venue_title"]:
@@ -9238,7 +9243,9 @@ class DatabaseAdapter:
             for account, msg in zip(row_accounts, messages, strict=True):
                 msg["snapshots"] = self._snapshots_for_row(msg, newest_snapshots.get((account, msg["id"]), {}))
 
-            await self._attach_reply_metadata(session, chat_id, messages, account_id, senders=senders)
+            await self._attach_reply_metadata(
+                session, chat_id, messages, account_id, row_accounts=row_accounts, senders=senders
+            )
 
             for msg in messages:
                 msg["version_count"] = version_counts.get(msg["id"], 0)
@@ -9608,7 +9615,9 @@ class DatabaseAdapter:
             # Reply quote metadata — same helper, same rule as every other read
             # path. It replaces a text-only lookup that resolved less than the
             # message list did for the very same message.
-            await self._attach_reply_metadata(session, chat_id, [msg], account_id, senders=senders)
+            await self._attach_reply_metadata(
+                session, chat_id, [msg], account_id, row_accounts=[row.Message.account_id], senders=senders
+            )
 
             # Get reactions
             reactions = await self.get_reactions(msg["id"], chat_id, account_id=account_id)
@@ -9789,7 +9798,9 @@ class DatabaseAdapter:
                 messages.append(msg)
 
             # One query for the whole pinned list, not one per pinned reply.
-            await self._attach_reply_metadata(session, chat_id, messages, account_id, senders=senders)
+            await self._attach_reply_metadata(
+                session, chat_id, messages, account_id, row_accounts=row_accounts, senders=senders
+            )
 
             # The pinned-only view draws these rows with the chat's renderer, so
             # they carry what the messages page gives a row: the newest kept poll
