@@ -14775,11 +14775,29 @@
                     await link
                 }
 
+                // The page's session is now the one this sign-in's cookie names. The
+                // live-update socket keeps the session it opened with, so a sign-in
+                // over a live session needs a new one; the first sign-in opens it
+                // through the isAuthenticated watch.
+                const startSession = (data, role) => {
+                    const replaced = isAuthenticated.value
+                    isAuthenticated.value = true
+                    userRole.value = data.role || role
+                    currentUsername.value = data.username || ''
+                    noDownload.value = !!data.no_download
+                    if (replaced) initWebSocket()
+                }
+
                 // Auto-login via a share link. It runs on load and again when the
                 // address of an open page changes to #token= (#998), so a link
                 // pasted into an open sign-in page works without a reload. Prefer
                 // #token= so bearer-equivalent share tokens are not sent to
                 // servers/proxies in request logs.
+                // One link is exchanged at a time, so the cookie is the one of the
+                // last exchange. A link pasted meanwhile waits here, and a newer one
+                // takes its place. Resolves true for the one caller that signed in.
+                let waitingLinkToken = null
+                let exchangingLink = false
                 const signInWithLinkToken = async () => {
                     if (!isAuthenticated.value && authRequired.value) {
                         const urlParams = new URLSearchParams(window.location.search)
@@ -14787,45 +14805,58 @@
                             ? new URLSearchParams(window.location.hash.slice(1))
                             : new URLSearchParams()
                         const urlToken = hashParams.get('token') || urlParams.get('token')
-                        if (urlToken) {
+                        if (!urlToken) return false
+                        // Out of the address first, so it never leaks into browser
+                        // history and clearing it cannot drop a newer link.
+                        const cleanUrl = new URL(window.location)
+                        cleanUrl.searchParams.delete('token')
+                        cleanUrl.hash = ''
+                        window.history.replaceState({}, '', cleanUrl)
+                        waitingLinkToken = urlToken
+                        if (exchangingLink) return false
+                        exchangingLink = true
+                        // The session the cookie holds after the last exchange, and
+                        // what the last refused link said.
+                        let session = null
+                        let refusal = ''
+                        while (waitingLinkToken) {
+                            const token = waitingLinkToken
+                            waitingLinkToken = null
+                            refusal = ''
                             try {
                                 const tokenRes = await fetch('/auth/token', {
                                     method: 'POST', credentials: 'include',
                                     headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ token: urlToken }),
+                                    body: JSON.stringify({ token }),
                                 })
                                 if (tokenRes.ok) {
                                     const tokenData = await tokenRes.json()
-                                    if (tokenData.success) {
-                                        isAuthenticated.value = true
-                                        userRole.value = tokenData.role || 'token'
-                                        currentUsername.value = tokenData.username || ''
-                                        noDownload.value = !!tokenData.no_download
-                                    }
+                                    if (tokenData.success) session = tokenData
                                 } else if (tokenRes.status === 403) {
-                                    loginError.value = t('Share login is unavailable in this setup')
+                                    refusal = t('Share login is unavailable in this setup')
                                 } else if (tokenRes.status === 401) {
                                     // The link reached a server that no longer takes it.
-                                    loginError.value = t('This link has expired or was revoked.')
+                                    refusal = t('This link has expired or was revoked.')
                                 } else if (tokenRes.status === 429) {
-                                    loginError.value = t('Too many attempts. Try again later.')
+                                    refusal = t('Too many attempts. Try again later.')
                                 }
                             } catch (e) { console.error('Token auto-login failed:', e) }
-                            // Remove token from URL to prevent leaking in browser history
-                            const cleanUrl = new URL(window.location)
-                            cleanUrl.searchParams.delete('token')
-                            cleanUrl.hash = ''
-                            window.history.replaceState({}, '', cleanUrl)
                         }
+                        exchangingLink = false
+                        if (session) {
+                            startSession(session, 'token')
+                            return true
+                        }
+                        if (refusal) loginError.value = refusal
                     }
+                    return false
                 }
 
                 const onLinkTokenHashChange = async () => {
                     const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : ''
                     if (!new URLSearchParams(hash).get('token') || isAuthenticated.value) return
                     loginError.value = ''
-                    await signInWithLinkToken()
-                    if (isAuthenticated.value) {
+                    if (await signInWithLinkToken()) {
                         await openInitialView()
                         await initNotifications()
                     }
@@ -14861,6 +14892,10 @@
                         // this call a click posted during page load sat queued forever.
                         navigator.serviceWorker.startMessages?.()
                     }
+
+                    // A #token= pasted into this open page signs in like a load does,
+                    // also while the load itself is exchanging a link.
+                    window.addEventListener('hashchange', onLinkTokenHashChange)
 
                     // Taken on every load, shown only on the sign-in page (below).
                     const sessionEnded = takeSessionEndedNotice()
@@ -14924,9 +14959,6 @@
                         checkingSession.value = false
                         loadingAuth.value = false
                     }
-
-                    // A #token= pasted into this open page signs in like a load does.
-                    window.addEventListener('hashchange', onLinkTokenHashChange)
 
                     // Notifications (v5.0). The live-update socket follows the
                     // session through its own watcher, so it is not opened here.
@@ -16676,10 +16708,7 @@
 
                         const data = await res.json()
                         if (data.success) {
-                            isAuthenticated.value = true
-                            userRole.value = data.role || 'master'
-                            currentUsername.value = data.username || ''
-                            noDownload.value = !!data.no_download
+                            startSession(data, 'master')
                             await openInitialView()
                             await initNotifications()
                         } else {
@@ -16815,6 +16844,11 @@
                                 photos: (data.photo || 0) + (data.video || 0) + (data.animation || 0) + (data.video_note || 0),  // must mirror typeMap.photos above
                                 voice: (data.voice || 0) + (data.audio || 0),
                                 files: data.document || 0,
+                            }
+                            // A viewer the tab opened before this answer counted the
+                            // loaded tiles; one opened elsewhere has no total (0).
+                            if (lightboxTotal.value) {
+                                lightboxTotal.value = Math.max(mediaGalleryCounts.value.photos, lightboxList.value.length)
                             }
                         }
                     } catch (e) {
@@ -21314,9 +21348,11 @@
                     }
                 }
 
-                // Past the gallery's last loaded tile, Next loads its next page (#988).
-                // A page that adds nothing is tried again, up to three. A press
-                // while a page is on its way does nothing: the grid may be loading it.
+                // Past the last tile the viewer took from the gallery, Next takes the
+                // ones the grid loaded since, then loads its next page (#988). A page
+                // that adds nothing is followed by another, up to three; one that
+                // fails ends the press, and the next press asks again. A press while
+                // a page is on its way does nothing: the grid may be loading it.
                 const lightboxNext = async () => {
                     const list = lightboxList.value.length > 0 ? lightboxList.value : mediaMessages.value
                     if (lightboxIndex.value < list.length - 1) {
@@ -21325,18 +21361,21 @@
                         resetLightboxZoom()
                         return
                     }
-                    if (!lightboxTotal.value || lightboxTotal.value <= list.length) return
+                    if (!lightboxTotal.value) return
                     const shown = lightboxMedia.value
-                    let longer = list
+                    let longer = galleryLightboxList()
+                    if (longer.length <= list.length && lightboxTotal.value <= list.length) return
                     for (let page = 0; page < 3 && longer.length <= list.length && mediaGalleryHasMore.value; page++) {
                         if (mediaGalleryLoading.value) return
                         await loadMediaGallery(true)
                         if (!lightboxOpen.value || lightboxMedia.value !== shown) return
+                        if (mediaGalleryError.value) return
                         longer = galleryLightboxList()
                     }
                     if (longer.length <= list.length) {
-                        // The counts promised more than the gallery holds: say what is there.
-                        lightboxTotal.value = list.length
+                        // The server said there is no more, and the counts promised
+                        // more than the gallery holds: say what is there.
+                        if (!mediaGalleryHasMore.value) lightboxTotal.value = list.length
                         return
                     }
                     lightboxList.value = longer

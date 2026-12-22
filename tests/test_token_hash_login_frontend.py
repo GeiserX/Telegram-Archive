@@ -64,6 +64,9 @@ const fire = async (type) => { for (const fn of LISTENERS[type] || []) await fn(
 
 def _program(epilogue: str) -> str:
     parts = [PRELUDE]
+    if "const startSession = " in HTML:
+        parts.append(_extract_const_arrow_function(HTML, "startSession", asynchronous=False))
+        parts.append("let waitingLinkToken = null; let exchangingLink = false")
     for name in ("signInWithLinkToken", "onLinkTokenHashChange"):
         if f"const {name} = " in HTML:
             parts.append(_extract_const_arrow_function(HTML, name, asynchronous=True))
@@ -74,7 +77,7 @@ def _program(epilogue: str) -> str:
         + epilogue
         + "\n})().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });\n"
     )
-    return "\n".join(parts)
+    return ";\n".join(parts)
 
 
 def test_a_token_hash_on_an_open_sign_in_page_signs_in() -> None:

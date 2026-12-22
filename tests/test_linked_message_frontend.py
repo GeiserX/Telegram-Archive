@@ -215,6 +215,8 @@ const initNotifications = async () => {}
 let answer
 const fetch = () => new Promise((resolve) => { answer = resolve })
 """
+            + _setup_function(self.html, "const startSession = (data, role) =>")
+            + "\n"
             + _setup_slice(self.html, "const performLogin = async () =>")
             + f"""
 const root = mount({json.dumps(self._gate())}, () => ({{ isAuthenticated, loadingAuth, checkingSession, openingLink }}))
@@ -258,7 +260,8 @@ const seen = {{}}
         out = _run_setup_program(
             self.html,
             ("const performLogin = async () =>",),
-            """
+            _setup_function(self.html, "const startSession = (data, role) =>")
+            + """
 const ref = (value) => ({ value })
 const isAuthenticated = ref(false)
 const loadingAuth = ref(false)

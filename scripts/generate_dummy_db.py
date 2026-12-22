@@ -2083,6 +2083,29 @@ async def seed_access(db, accounts: dict[int, int], now: datetime) -> None:
 DEMO_MARKER = ".telegram-archive-demo"
 
 
+def point_the_app_at(backup: Path) -> None:
+    """Make the app and its migrations open the demo database and no other one."""
+    demo = backup / "telegram_backup.db"
+    # Imported first: it reads .env, which would bring a removed name back.
+    import telegram_archive.config  # noqa: F401
+
+    # These three win over DB_PATH in db/base.py and in alembic/env.py.
+    for name in ("DATABASE_URL", "DATABASE_PATH", "DATABASE_DIR"):
+        os.environ.pop(name, None)
+    os.environ["DB_TYPE"] = "sqlite"
+    os.environ["BACKUP_PATH"] = str(backup)
+    os.environ["DB_PATH"] = str(demo)
+
+    from sqlalchemy.engine import make_url
+
+    from telegram_archive.db.base import DatabaseManager
+
+    # Ask the app itself: whatever it opens gets migrated and filled.
+    opened = make_url(DatabaseManager().database_url).database
+    if opened != str(demo):
+        sys.exit(f"The app would open {opened} and not {demo}; refusing to write to it")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--data-dir", default="demo-data", help="Base data directory (default: demo-data)")
@@ -2100,14 +2123,11 @@ def main() -> None:
             sys.exit(f"{backup / 'telegram_backup.db'} already exists; pass --force to replace it")
         if not (backup / DEMO_MARKER).exists():
             sys.exit(f"{backup} holds an archive this script did not create; refusing to delete it")
+    point_the_app_at(backup)
+    if (backup / "telegram_backup.db").exists():
         shutil.rmtree(backup)
     backup.mkdir(parents=True, exist_ok=True)
     (backup / DEMO_MARKER).write_text("demo archive written by scripts/generate_dummy_db.py\n")
-
-    os.environ.pop("DATABASE_URL", None)
-    os.environ["DB_TYPE"] = "sqlite"
-    os.environ["BACKUP_PATH"] = str(backup)
-    os.environ["DB_PATH"] = str(backup / "telegram_backup.db")
 
     # Alembic runs its own event loop, so the schema is built before ours starts.
     from telegram_archive.db.migrations import upgrade_to_head
