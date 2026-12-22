@@ -177,8 +177,6 @@ impl SenderLookup {
     /// own beside it, as in 9.x: no slow answer delays another message's event.
     pub async fn settle(&mut self, source: &impl Senders) {
         let mut open = FuturesUnordered::new();
-        // The person of each open request.
-        let mut asked = Vec::new();
         loop {
             self.receive();
             let paused = self.paused.filter(|end| *end > Instant::now());
@@ -187,7 +185,6 @@ impl SenderLookup {
                     continue;
                 }
                 person.asked = true;
-                asked.push(user);
                 let (chat, message) = (person.rows[0].chat, person.rows[0].message);
                 open.push(async move {
                     match message.try_into() {
@@ -208,9 +205,6 @@ impl SenderLookup {
                     None => return,
                 },
             };
-            if let Some(i) = asked.iter().position(|id| *id == user) {
-                asked.swap_remove(i);
-            }
             // Another request for this person may have answered already.
             let Some(person) = self.waiting.get_mut(&user) else {
                 continue;
@@ -226,9 +220,6 @@ impl SenderLookup {
                 {
                     continue;
                 }
-            } else if !matches!(&reply, Ok(Some(u)) if u.id == user) && asked.contains(&user) {
-                // The request of a newer row can still bring the name.
-                continue;
             }
             // Rows that arrived during the request share its answer.
             self.receive();
