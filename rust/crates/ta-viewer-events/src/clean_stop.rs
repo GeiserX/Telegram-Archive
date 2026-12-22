@@ -181,8 +181,9 @@ pub async fn settle(db: &Database) -> sqlx::Result<u64> {
     }
 }
 
-/// Run at a clean stop, after the requests have drained and push delivery
-/// has stopped, so nothing this viewer does can follow the digest.
+/// Run at a clean stop, after push delivery has stopped and the requests have
+/// drained or their time is up. A request that is still open and changes these
+/// tables after the digest makes [settle] clear the subscriptions.
 pub async fn record(db: &Database) -> sqlx::Result<()> {
     macro_rules! run {
         ($tx:ident, $value:ident) => {{

@@ -848,7 +848,92 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
          Browsers subscribe again when the app is opened."
     );
     assert_eq!(count(&file).await, 0);
+
+    // A download that is still open when the stop gives up on it does not make
+    // the stop unclean. A change after the record still clears.
+    let media = data.join("media/7");
+    fs::create_dir_all(&media).unwrap();
+    // Far more than the socket buffers hold, and sparse on disk.
+    let big = fs::File::create(media.join("big.bin")).unwrap();
+    big.set_len(256 << 20).unwrap();
+    sql(
+        &file,
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+         INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','synthetic',0,0);
+         INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,downloaded)
+         VALUES (1,7,1,'big','document','7/big.bin','big.bin',1);",
+    )
+    .await;
+    const SUBSCRIBE: &str = "INSERT INTO push_subscriptions (endpoint, p256dh, auth, username)
+         VALUES ('endpoint-2', 'k', 'a', 'reader')";
+    let stop_during_download = |child, lines: &[String]| {
+        let address = lines.last().unwrap().rsplit(' ').next().unwrap();
+        let download = open_download(address, "/media/room/big");
+        let began = std::time::Instant::now();
+        stop(child, "-TERM");
+        // The stop did wait for the download and then went on without it.
+        assert!(began.elapsed() >= Duration::from_secs(3));
+        drop(download);
+    };
+    sql(&file, SUBSCRIBE).await;
+    stop_during_download(child, &lines);
+    assert_eq!(count(&file).await, 11);
+    let (mut child, mut lines) = start();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(count(&file).await, 10);
+    for change in [
+        "UPDATE viewer_accounts SET password_hash = 'y' WHERE username = 'reader'",
+        "UPDATE push_subscriptions SET auth = 'b'",
+    ] {
+        stop_during_download(child, &lines);
+        assert_eq!(count(&file).await, 11);
+        sql(&file, change).await;
+        (child, lines) = start();
+        assert_eq!(lines.len(), 2, "{change}: {lines:?}");
+        assert_eq!(count(&file).await, 0, "{change}");
+        sql(&file, SUBSCRIBE).await;
+    }
     stop(child, "-TERM");
+}
+
+#[cfg(unix)]
+async fn sql(file: &Path, sql: &'static str) {
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+/// Sign in, ask for `path` and read only the start of the answer.
+#[cfg(unix)]
+fn open_download(address: &str, path: &str) -> std::net::TcpStream {
+    use std::io::{Read, Write};
+    let mut head = [0; 4096];
+    let body = r#"{"username":"sample-admin","password":"sample-password-0001"}"#;
+    let mut login = std::net::TcpStream::connect(address).unwrap();
+    write!(
+        login,
+        "POST /api/login HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    login.read_to_string(&mut answer).unwrap();
+    let cookie = answer.split("viewer_auth=").nth(1).expect(&answer);
+    let cookie = cookie.split(';').next().unwrap();
+    let mut download = std::net::TcpStream::connect(address).unwrap();
+    write!(
+        download,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nCookie: viewer_auth={cookie}\r\n\r\n"
+    )
+    .unwrap();
+    let read = download.read(&mut head).unwrap();
+    let head = String::from_utf8_lossy(&head[..read]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    download
 }
 
 // The real binary: a start that fails on a busy address keeps the record of

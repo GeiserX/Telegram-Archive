@@ -55,15 +55,17 @@ async fn run() -> Result<(), String> {
         Ok(result) => result.map_err(|_| "Viewer server failed".to_owned())?,
         Err(_) => {
             eprintln!("Viewer shutdown timed out while draining requests");
-            return Ok(());
         }
     }
+    // A download that is still open does not make the stop unclean. If its
+    // request changes a sign-in or push table after the record, the next start
+    // sees that the digest no longer matches and clears the subscriptions.
     stopping.finish().await;
     Ok(())
 }
 
-/// What a clean stop does once the requests have drained. Anything that
-/// does not finish in time leaves no record, so the next start clears the
+/// What a clean stop does once the requests have drained or their time is up.
+/// Anything here that does not finish in time leaves no record, so the next start clears the
 /// stored push subscriptions.
 struct Stopping {
     db: ta_db::Database,
