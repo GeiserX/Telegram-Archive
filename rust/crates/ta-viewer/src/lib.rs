@@ -5,8 +5,6 @@ mod assets;
 mod docs;
 mod health;
 mod policy;
-#[doc(hidden)]
-pub use policy::capture_logs;
 
 use std::{path::PathBuf, sync::Arc};
 

@@ -11,6 +11,8 @@ mod share;
 mod stamp;
 mod startup;
 mod viewer;
+#[doc(hidden)]
+pub mod viewer_log;
 
 pub use connect::{connect, postgres_options, read_stamp, sqlite_in_memory};
 pub use migrate::{

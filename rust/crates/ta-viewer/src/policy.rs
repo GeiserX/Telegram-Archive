@@ -1,36 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
-
-static LOG_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-static LOG_SINK: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
-
-pub(crate) fn emit_log(line: &str) {
-    if let Some(slot) = LOG_SINK.get()
-        && let Ok(mut guard) = slot.lock()
-        && let Some(lines) = guard.as_mut()
-    {
-        lines.push(line.to_owned());
-    }
-    eprintln!("{line}");
-}
-
-#[doc(hidden)]
-pub async fn capture_logs<F, Fut>(f: F) -> Vec<String>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let _serial = LOG_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-    let slot = LOG_SINK.get_or_init(|| Mutex::new(None));
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-    f().await;
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default()
-}
+use std::sync::{Arc, Mutex};
 
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -177,13 +145,13 @@ pub(super) async fn apply(State(cors): State<Cors>, mut request: Request, next: 
             .as_ref()
             .map_or("unrouted request", MatchedPath::as_str);
         if let Some(cause) = response.extensions().get::<ta_db::ErrorCause>() {
-            emit_log(&format!(
+            ta_db::viewer_log::error(format!(
                 "Viewer HTTP {} on {path}: {}",
                 response.status(),
                 cause.0
             ));
         } else {
-            emit_log(&format!("Viewer HTTP {} on {path}", response.status()));
+            ta_db::viewer_log::error(format!("Viewer HTTP {} on {path}", response.status()));
         }
     }
     let headers = response.headers_mut();
@@ -195,4 +163,108 @@ pub(super) async fn apply(State(cors): State<Cors>, mut request: Request, next: 
     );
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use tower::ServiceExt;
+
+    use crate::{ViewerConfig, router};
+
+    const WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../telegram_archive/web");
+
+    #[tokio::test]
+    async fn unconfigured_login_503_logs_matched_route_not_unrouted() {
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let app = router(
+            ViewerConfig::new(WEB),
+            ta_viewer_access::router_from_vars(db, Router::new(), |_| String::new()),
+        );
+        let lines = ta_db::viewer_log::capture(|| async {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"username":"demo","password":"demo-pass-123"}"#,
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 503);
+        })
+        .await;
+        assert_eq!(lines.len(), 1, "expected 1 log line, got: {lines:?}");
+        assert!(
+            lines[0].starts_with("ERROR - Viewer HTTP 503") && lines[0].contains("on /api/login"),
+            "expected ERROR 503 log naming /api/login, got: {lines:?}"
+        );
+        assert!(!lines[0].contains("unrouted request"));
+    }
+
+    #[tokio::test]
+    async fn http_500_logs_matched_route_template_and_redacted_cause() {
+        async fn boom() -> &'static str {
+            panic!("synthetic-secret-path /data/backups/media/123456/private.jpg")
+        }
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_path = missing_dir.path().join("no-such-web-root-947");
+        let routes = Router::new().route("/api/boom/{item}", get(boom));
+        let app = router(ViewerConfig::new(&missing_path), routes);
+
+        let lines = ta_db::viewer_log::capture(|| async {
+            let resp1 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/boom/999")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp1.status(), 500);
+            let resp2 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), 500);
+        })
+        .await;
+
+        assert_eq!(lines.len(), 2, "expected 2 log lines, got: {lines:?}");
+        assert!(
+            lines[0].starts_with("ERROR - Viewer HTTP 500")
+                && lines[0].contains("/api/boom/{item}")
+                && lines[0].contains("panic"),
+            "unexpected panic log: {:?}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("private.jpg") && !lines[0].contains("123456"),
+            "private path leaked in 500 log: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("ERROR - Viewer HTTP 500")
+                && lines[1].contains("on /:")
+                && lines[1].contains("IoError"),
+            "unexpected index error log: {:?}",
+            lines[1]
+        );
+        assert!(
+            !lines[1].contains("no-such-web-root-947"),
+            "filesystem path leaked in 500 log: {:?}",
+            lines[1]
+        );
+    }
 }

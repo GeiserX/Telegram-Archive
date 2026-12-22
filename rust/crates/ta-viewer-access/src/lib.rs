@@ -569,6 +569,12 @@ pub fn router(db: Database, protected: Router) -> Router {
     build(db, protected, Config::load().unwrap_or_default())
 }
 
+/// Build the access router from an explicit environment lookup instead of the
+/// process environment.
+pub fn router_from_vars(db: Database, protected: Router, get: impl Fn(&str) -> String) -> Router {
+    build(db, protected, Config::from_vars(get).unwrap_or_default())
+}
+
 fn build(db: Database, protected: Router, cfg: Config) -> Router {
     if cfg.unconfigured() && !cfg.anonymous {
         log::error(
