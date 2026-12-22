@@ -203,18 +203,12 @@ impl Retry {
             },
             _ => fallback,
         };
-        let log_from = match get("FLOOD_WAIT_LOG_THRESHOLD").map(|raw| raw.trim().parse::<i64>()) {
-            Some(Ok(seconds)) => seconds.clamp(0, u32::MAX.into()) as u32,
-            Some(Err(_)) => {
-                ta_say::say!(
-                    Warn,
-                    "telegram_backup",
-                    "Invalid FLOOD_WAIT_LOG_THRESHOLD, using default=10"
-                );
-                Backoff::FIXED.log_from
-            }
-            None => Backoff::FIXED.log_from,
-        };
+        let log_from = get("FLOOD_WAIT_LOG_THRESHOLD");
+        let log_from = log_from.map_or(Some(10), |raw| raw.trim().parse::<i64>().ok());
+        if log_from.is_none() {
+            let text = "Invalid FLOOD_WAIT_LOG_THRESHOLD, using default=10";
+            ta_say::say!(Warn, "telegram_backup", "{text}");
+        }
         let limit = Duration::from_secs(integer("MAX_FLOOD_WAIT_SECONDS", 3600));
         Self {
             retries: integer("MAX_FLOOD_RETRIES", 5).min(u64::from(u32::MAX)) as u32,
@@ -224,7 +218,7 @@ impl Retry {
                 cap: seconds("BACKOFF_MAX_SECONDS", Backoff::FIXED.cap),
                 jitter: true,
                 limit,
-                log_from,
+                log_from: log_from.unwrap_or(10).clamp(0, u32::MAX.into()) as u32,
                 ..Backoff::FIXED
             },
         }

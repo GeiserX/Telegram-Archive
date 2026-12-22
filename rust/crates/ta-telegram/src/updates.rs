@@ -1085,18 +1085,13 @@ pub struct Listener<'a> {
     // The identity of `pending`, kept until ack, also across cancellation.
     held: Option<u64>,
     delivered: bool,
-    /// LOG_CHAT_TITLES.
-    titles: bool,
+    /// LOG_CHAT_TITLES: name the channel of a dropped replay.
+    pub titles: bool,
     /// The replay that the library dropped for `pending`.
     dropped: Option<ta_say::Dropped>,
 }
 
 impl Listener<'_> {
-    /// Name the channel in the warning about a dropped replay.
-    pub fn log_titles(&mut self, titles: bool) {
-        self.titles = titles;
-    }
-
     /// The warning of update_state.py:131-152.
     async fn log_dropped(&self, dropped: ta_say::Dropped, chats: &[tl::enums::Chat]) {
         // The last ack stored the state from before the gap.
@@ -1112,10 +1107,9 @@ impl Listener<'_> {
                 });
                 let config = json!({ "log_chat_titles": self.titles });
                 let title = ta_messages::chat_title_for_log(&json!({ "title": title }), &config);
-                let marked = json!(-1_000_000_000_000 - id);
-                let id_text = ta_messages::chat_id_for_log(&marked, &config);
+                let marked = ta_messages::chat_id_for_log(&json!(-1_000_000_000_000 - id), &config);
                 let saved = state.channels.iter().find(|c| c.id == id);
-                let whose = format!("a channel's replay as too long{title}{id_text}");
+                let whose = format!("a channel's replay as too long{title}{marked}");
                 (whose, saved.map(|c| c.pts))
             }
         };
@@ -2497,7 +2491,7 @@ mod tests {
             pts: 400,
         };
         listener.log_dropped(replay(7), &chats).await;
-        listener.log_titles(true);
+        listener.titles = true;
         listener.log_dropped(replay(7), &chats).await;
         listener.log_dropped(replay(8), &chats).await;
         let expected = [

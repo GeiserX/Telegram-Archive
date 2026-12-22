@@ -77,7 +77,7 @@ impl<'a> Listener<'a> {
             source = account.listen(channels) => source?,
         };
         ready()?;
-        source.log_titles(self.config.base.log_chat_titles);
+        source.titles = self.config.base.log_chat_titles;
         self.telegram = Some(account.backup().with_retry(ta_telegram::Retry::ONCE));
         let db = self.db.clone();
         let root = self.config.base.media_path.clone();

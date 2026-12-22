@@ -35,64 +35,48 @@ pub(crate) fn watch(record: &Record<'_>) {
     }
 }
 
-enum Part {
-    Words(&'static str),
-    Number,
-    /// Skip to the end of these words.
-    Until(&'static str),
-}
-use Part::{Number, Until, Words};
-
-const ACCOUNT: &[Part] = &[
-    Words("handling too-long difference (pts = "),
-    Number,
-    Words("); no longer getting diff"),
-];
-const CHANNEL: &[Part] = &[
-    Words("applying channel difference channel_id="),
-    Number,
-    Words(" difference=TooLong("),
-    // The state of the channel comes before its messages.
-    Until(" pts: Some("),
-    Number,
-    Words(")"),
-];
+// `#` is a number, and `*` skips to the words after it. The state of a channel
+// comes before its messages.
+const ACCOUNT: &str = "handling too-long difference (pts = #); no longer getting diff";
+const CHANNEL: &str = "applying channel difference channel_id=# difference=TooLong(* pts: Some(#)";
 
 fn dropped(record: &Record<'_>) -> Option<Dropped> {
-    let parts = match record.level() {
-        Level::Debug => ACCOUNT,
-        Level::Trace => CHANNEL,
+    let mut start = match record.level() {
+        Level::Debug => Start::new(ACCOUNT),
+        Level::Trace => Start::new(CHANNEL),
         _ => return None,
-    };
-    let mut start = Start {
-        parts,
-        at: 0,
-        numbers: vec![],
-        other: false,
     };
     // It stops with an error, because it never reads a record to its end.
     let _ = write!(start, "{}", record.args());
-    match start.numbers[..] {
-        _ if start.other || !start.parts.is_empty() => None,
-        [pts] => Some(Dropped { channel: None, pts }),
-        [id, pts] => Some(Dropped {
-            channel: Some(id),
-            pts,
-        }),
-        _ => None,
-    }
+    let (channel, pts) = match start.numbers[..] {
+        [pts] => (None, pts),
+        [id, pts] => (Some(id), pts),
+        _ => return None,
+    };
+    (start.rest.is_empty() && !start.other).then_some(Dropped { channel, pts })
 }
 
 /// Reads the numbers at the start of a record. The rest of it holds messages
-/// and names, so no other character is kept, and the first one after the last
-/// part ends the read.
+/// and names, so no other character is kept, and the first one after the
+/// known words ends the read.
+#[derive(Default)]
 struct Start {
-    parts: &'static [Part],
-    /// How much of the present words has come.
-    at: usize,
+    rest: &'static str,
+    /// What is left of the words that `*` looks for.
+    seek: &'static str,
+    number: i64,
     numbers: Vec<i64>,
     /// The record has other words. A formatter can write on after an error.
     other: bool,
+}
+
+impl Start {
+    fn new(rest: &'static str) -> Self {
+        Self {
+            rest,
+            ..Self::default()
+        }
+    }
 }
 
 impl Write for Start {
@@ -104,32 +88,25 @@ impl Write for Start {
         if self.other {
             return Err(fmt::Error);
         }
-        if let [Number, rest @ ..] = self.parts {
+        if let Some(rest) = self.rest.strip_prefix('#') {
             if let Some(digit) = c.to_digit(10) {
-                if self.at == 0 {
-                    self.numbers.push(0);
-                }
-                self.at = 1;
-                let number = self.numbers.last_mut().ok_or(fmt::Error)?;
-                *number = number.saturating_mul(10).saturating_add(digit.into());
+                self.number = self.number.saturating_mul(10).saturating_add(digit.into());
                 return Ok(());
             }
-            (self.parts, self.at) = (rest, 0);
+            self.rest = rest;
+            self.numbers.push(std::mem::take(&mut self.number));
         }
-        let [Words(words) | Until(words), rest @ ..] = self.parts else {
-            return Err(fmt::Error);
-        };
-        if words[self.at..].starts_with(c) {
-            self.at += c.len_utf8();
-        } else if matches!(self.parts[0], Until(_)) {
-            self.at = usize::from(words.starts_with(c));
-        } else {
-            self.other = true;
-            return Err(fmt::Error);
+        if let Some(words) = self.rest.strip_prefix('*') {
+            let next = self.seek.strip_prefix(c).or(words.strip_prefix(c));
+            self.seek = next.unwrap_or(words);
+            if self.seek.starts_with('#') {
+                self.rest = self.seek;
+            }
+            return Ok(());
         }
-        if self.at == words.len() {
-            (self.parts, self.at) = (rest, 0);
-        }
+        let rest = self.rest.strip_prefix(c);
+        self.other = rest.is_none() && !self.rest.is_empty();
+        self.rest = rest.ok_or(fmt::Error)?;
         Ok(())
     }
 }
@@ -219,12 +196,7 @@ mod tests {
 
     #[test]
     fn a_later_field_never_completes_the_words() {
-        let mut start = Start {
-            parts: &[Words("ab")],
-            at: 0,
-            numbers: vec![],
-            other: false,
-        };
+        let mut start = Start::new("ab");
         assert!(start.write_str("ax").is_err());
         assert!(start.write_str("b").is_err());
         assert!(start.other);
