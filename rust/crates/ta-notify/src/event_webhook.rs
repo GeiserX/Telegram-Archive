@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -14,7 +14,10 @@ use reqwest::{
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use tokio::task::{JoinError, JoinSet};
+use tokio::{
+    sync::Semaphore,
+    task::{JoinError, JoinSet},
+};
 
 use crate::{ConfigError, http::Endpoint};
 
@@ -160,6 +163,8 @@ pub struct EventWebhookSender {
     auto: Filter,
     /// Each task returns how many of its events arrived, and how many it had.
     tasks: JoinSet<(u64, u64)>,
+    /// One place for each delivery that runs.
+    places: Arc<Semaphore>,
     stats: WebhookStats,
 }
 
@@ -202,6 +207,7 @@ impl EventWebhookSender {
             },
             auto,
             tasks: JoinSet::new(),
+            places: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             stats: WebhookStats::default(),
         })
     }
@@ -215,12 +221,14 @@ impl EventWebhookSender {
     /// Enqueue without waiting for network I/O. A missing Tokio runtime counts
     /// as a delivery failure, leaving the archive operation unaffected.
     pub fn fire(&mut self, event: &WebhookEvent<'_>) {
-        self.fire_in_order(std::slice::from_ref(event));
+        self.fire_in_order(std::slice::from_ref(event), false);
     }
 
     /// Enqueue the events of one message as one delivery. Each event waits
-    /// until the one before it has arrived or failed for good.
-    pub fn fire_in_order(&mut self, events: &[WebhookEvent<'_>]) {
+    /// until the one before it has arrived or failed for good. Events that
+    /// `waited` for a name can come all at once. Then they take turns, and none
+    /// is dropped.
+    pub fn fire_in_order(&mut self, events: &[WebhookEvent<'_>], waited: bool) {
         let wanted = |e: &&WebhookEvent<'_>| self.wants(e.event, e.chat_id);
         let events: Vec<_> = events.iter().filter(wanted).collect();
         if events.is_empty() {
@@ -228,8 +236,10 @@ impl EventWebhookSender {
         }
         let count = events.len() as u64;
         self.reap();
-        if self.tasks.len() >= MAX_IN_FLIGHT {
+        if !waited && self.tasks.len() >= MAX_IN_FLIGHT {
             self.stats.webhook_dropped += count;
+            let flying = self.tasks.len();
+            log::debug!("Event webhook dropped: {flying} deliveries already in flight");
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -241,13 +251,17 @@ impl EventWebhookSender {
         };
         let render = |event| {
             let context = serde_json::to_value(event).expect("only primitive event fields");
-            render_template(&self.template, &context, self.auto)
+            let body = render_template(&self.template, &context, self.auto);
+            let kind = context["event"].as_str().unwrap_or_default();
+            (kind.to_owned(), body)
         };
         let bodies: Vec<_> = events.into_iter().map(render).collect();
+        let places = self.places.clone();
         let delivery = async move {
+            let _place = places.acquire().await;
             let mut sent = 0;
-            for body in &bodies {
-                sent += u64::from(deliver(&endpoint, body).await);
+            for (event, body) in &bodies {
+                sent += u64::from(deliver(&endpoint, event, body).await);
             }
             (sent, count)
         };
@@ -261,7 +275,10 @@ impl EventWebhookSender {
                 self.stats.webhook_failed += count - sent;
             }
             Err(e) if e.is_cancelled() => (),
-            _ => self.stats.webhook_failed += 1,
+            Err(_) => {
+                self.stats.webhook_failed += 1;
+                log::warn!("Event webhook delivery task failed: panic");
+            }
         }
     }
 
@@ -290,20 +307,26 @@ impl EventWebhookSender {
     }
 }
 
-async fn deliver(endpoint: &Endpoint, body: &str) -> bool {
+async fn deliver(endpoint: &Endpoint, event: &str, body: &str) -> bool {
+    let mut reason = String::new();
     for delay in [0, 1, 4] {
         if delay != 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        if let Ok(status) = endpoint.send_headers(body).await {
-            if status.is_success() {
+        match endpoint.send_headers(body).await {
+            Ok(status) if status.is_success() => {
+                log::debug!("Event webhook delivered ({event})");
                 return true;
             }
-            if status != StatusCode::TOO_MANY_REQUESTS && status.as_u16() < 500 {
-                break;
+            Ok(status) => {
+                reason = format!("HTTP {}", status.as_u16());
+                if status != StatusCode::TOO_MANY_REQUESTS && status.as_u16() < 500 {
+                    break;
+                }
             }
+            Err(kind) => reason = kind.to_owned(),
         }
     }
-    log::warn!("Event webhook delivery failed");
+    log::warn!("Event webhook delivery failed ({event}: {reason})");
     false
 }

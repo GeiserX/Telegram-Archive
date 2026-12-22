@@ -21,7 +21,7 @@ use tokio::{
 };
 
 /// The rows that may wait for a name at once.
-const LIMIT: usize = 4096;
+pub(crate) const LIMIT: usize = 4096;
 /// The rows named in one transaction. It holds the account's write lock.
 const BATCH: usize = 100;
 
@@ -252,7 +252,7 @@ impl SenderLookup {
         let name = name.and_then(|user| ta_messages::sender_display_name(&user));
         for row in rows.extract_if(.., |r| r.held) {
             let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
-            outlet.release((row.chat, row.message), name.as_deref());
+            outlet.release((row.chat, row.message), name.as_deref(), true);
         }
         for batch in rows.chunks(BATCH) {
             let filled = match &named {

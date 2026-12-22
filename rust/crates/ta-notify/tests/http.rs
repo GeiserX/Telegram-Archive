@@ -141,6 +141,7 @@ async fn events_in_order_wait_for_the_retry_of_the_one_before() {
             Event::MessageDeleted,
         ]
         .map(kind),
+        true,
     );
     let mut bodies = vec![];
     for status in [500, 204, 400] {
@@ -824,4 +825,123 @@ async fn sqlite_push_times_out_when_viewer_stalls_response_body() {
     .expect("HTTP push hung on a stalled response body");
     assert!(!sent);
     peer.abort();
+}
+
+/// What the archive prints about webhooks. The test runs itself again as a
+/// child process, because the program's logger belongs to one process.
+mod lines {
+    use std::{
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    use ta_notify::event_webhook::*;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    const NAME: &str = "lines::the_program_prints_each_webhook_outcome";
+    const LEVEL: &str = "TA_TEST_LINES_LEVEL";
+
+    async fn child(level: &str) {
+        ta_say::log_archive(level);
+        log::warn!(target: "hyper::client", "a library line with http://fixture.invalid/");
+        log::error!(target: "ta_db", "a fixture line of a part that is not printed");
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut webhook = EventWebhookSender::new(WebhookConfig {
+            url: format!("http://{addr}/fixture-path"),
+            enabled: true,
+            headers: [("Authorization".into(), "fixture-header".into())].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        tokio::spawn(async move {
+            let mut refusals = 3;
+            loop {
+                let (mut peer, _) = server.accept().await.unwrap();
+                let status = if refusals > 0 { 500 } else { 204 };
+                refusals -= i32::from(refusals > 0);
+                tokio::spawn(async move {
+                    let head = format!("HTTP/1.1 {status} x\r\nConnection: close\r\n\r\n");
+                    // Read first: a close with unread bytes sends a reset.
+                    peer.readable().await.unwrap();
+                    let _ = peer.try_read(&mut [0; 4096]);
+                    let _ = peer.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                });
+            }
+        });
+        let event = WebhookEvent {
+            event: Event::MessageDeleted,
+            account_id: 1,
+            chat_id: -987654,
+            message_id: 2,
+            chat_title: Some("fixture-title"),
+            sender_id: None,
+            sender_name: Some("fixture-name"),
+            date: None,
+            text: Some("fixture-text"),
+            old_text: None,
+            new_text: None,
+            media_type: None,
+            is_outgoing: false,
+        };
+        // The first is refused three times, the second arrives.
+        for _ in 0..2 {
+            webhook.fire(&event);
+            webhook.drain().await;
+        }
+        for _ in 0..=MAX_IN_FLIGHT {
+            webhook.fire(&event);
+        }
+        webhook.close().await;
+        let unreachable = WebhookConfig {
+            url: "http://127.0.0.1:1/fixture-path".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut webhook = EventWebhookSender::new(unreachable).unwrap();
+        webhook.fire(&event);
+        webhook.drain().await;
+    }
+
+    #[tokio::test]
+    async fn the_program_prints_each_webhook_outcome() {
+        if let Ok(level) = std::env::var(LEVEL) {
+            return child(&level).await;
+        }
+        let start = |level| {
+            let mut again = Command::new(std::env::current_exe().unwrap());
+            again.args(["--exact", NAME, "--nocapture"]);
+            let again = again.env(LEVEL, level).stderr(Stdio::piped());
+            again.stdout(Stdio::null()).spawn().unwrap()
+        };
+        let children = ["", "DEBUG", "ERROR"].map(start);
+        let failed = [
+            "WARNING - Event webhook delivery failed (message_deleted: HTTP 500)",
+            "WARNING - Event webhook delivery failed (message_deleted: ConnectError)",
+        ];
+        let dropped = "DEBUG - Event webhook dropped: 100 deliveries already in flight";
+        let expected = [failed.to_vec(), vec![failed[0], dropped, failed[1]], vec![]];
+        for (child, expected) in children.into_iter().zip(expected) {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stderr).unwrap();
+            for private in ["fixture", "127.0.0.1", "-987654", "hyper"] {
+                assert!(!text.contains(private), "{text}");
+            }
+            let name = " - telegram_archive.event_webhook - ";
+            let lines: Vec<_> = text.lines().filter_map(|l| l.split_once(name)).collect();
+            assert_eq!(lines.len(), text.lines().count(), "{text}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| l.0.len() == "2026-01-01 00:00:00".len())
+            );
+            let lines: Vec<_> = lines.iter().map(|l| l.1).collect();
+            let delivered = "DEBUG - Event webhook delivered (message_deleted)";
+            let arrived = lines.contains(&delivered);
+            assert_eq!(arrived, expected.contains(&dropped), "{text}");
+            let rest: Vec<_> = lines.into_iter().filter(|l| *l != delivered).collect();
+            assert_eq!(rest, expected, "{text}");
+        }
+    }
 }

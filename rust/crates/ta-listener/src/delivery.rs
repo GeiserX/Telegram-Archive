@@ -9,7 +9,7 @@ use ta_jobs::{
     transcription::{DrainSettings, ProviderOptions, TranscriptionClient, is_transcribable},
 };
 use ta_notify::{
-    event_webhook::{EventWebhookSender, MAX_IN_FLIGHT, WebhookConfig, WebhookEvent, WebhookStats},
+    event_webhook::{EventWebhookSender, WebhookConfig, WebhookEvent, WebhookStats},
     realtime::RealtimeNotifier,
 };
 use tokio::{sync::Mutex, task::JoinSet, time::timeout};
@@ -43,8 +43,8 @@ impl Outlet {
     }
 
     /// Send the events of this message that wait, in order. The name goes into
-    /// those that have none.
-    pub fn release(&mut self, key: (i64, i64), name: Option<&str>) {
+    /// those that have none. `waited` is false for an event that did not wait.
+    pub fn release(&mut self, key: (i64, i64), name: Option<&str>, waited: bool) {
         let waiting: Vec<_> = self.held.extract_if(.., |(k, _)| *k == key).collect();
         let Some(hooks) = &mut self.hooks else { return };
         let mut events = Vec::new();
@@ -67,7 +67,7 @@ impl Outlet {
                 is_outgoing: notice.message.outgoing,
             });
         }
-        hooks.fire_in_order(&events);
+        hooks.fire_in_order(&events, waited);
     }
 }
 
@@ -297,10 +297,10 @@ impl Listener<'_> {
         };
         let mut outlet = self.outlet();
         let waits = (notice.message.unnamed || outlet.held.iter().any(|(k, _)| *k == key))
-            && outlet.held.len() < MAX_IN_FLIGHT;
+            && outlet.held.len() < crate::names::LIMIT;
         outlet.held.push((key, notice));
         if !waits {
-            outlet.release(key, None);
+            outlet.release(key, None, false);
         }
         waits
     }
@@ -316,7 +316,7 @@ impl Listener<'_> {
         let hooks = {
             let mut outlet = self.outlet();
             while let Some(&(key, _)) = outlet.held.first() {
-                outlet.release(key, None);
+                outlet.release(key, None, true);
             }
             outlet.hooks.take()
         };

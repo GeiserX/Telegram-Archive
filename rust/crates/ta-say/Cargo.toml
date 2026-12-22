@@ -6,3 +6,5 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+chrono = "0.4"
+log = "0.4"

@@ -61,10 +61,11 @@ scenarios! {
     a_lookup_that_ends_at_its_limit_releases_them_too
     a_waiting_edit_follows_even_the_retry_of_its_new_message
     message_new_alone_keeps_waiting_through_an_edit
-    waiting_edits_count_for_the_bound
+    an_edit_behind_one_hundred_waiting_events_keeps_order_and_name
     a_lookup_that_hangs_delays_only_its_own_event
     a_long_download_delays_no_event
-    waiting_events_have_a_bound_and_none_is_lost
+    event_101_waits_and_arrives_with_its_name
+    a_stop_sends_every_waiting_event
 }
 
 async fn hook(status: u16) -> MockServer {
@@ -732,27 +733,25 @@ async fn message_new_alone_keeps_waiting_through_an_edit(db: Database) {
     );
 }
 
-async fn waiting_edits_count_for_the_bound(db: Database) {
+/// 9.x has no limit of its own for these lookups.
+async fn an_edit_behind_one_hundred_waiting_events_keeps_order_and_name(db: Database) {
     let server = hook(204).await;
     let cfg = settings(&server, ALL, &[]);
     let mut l = live(&db, &cfg).await;
-    let updates = (1..100).map(|id| new(hello(id, USER))).collect();
+    let updates = (1..=101).map(|id| new(hello(id, USER))).collect();
     l.apply(&mut Offline, &envelope(updates, vec![]))
         .await
         .unwrap();
-    l.apply(&mut Offline, &changed(1, USER)).await.unwrap();
+    l.apply(&mut Offline, &changed(101, USER)).await.unwrap();
     events(&server, 0).await;
-    // One hundred wait. The next edit goes out at once, its new message first.
-    l.apply(&mut Offline, &changed(2, USER)).await.unwrap();
-    let sent = events(&server, 2).await;
-    let kinds = [&sent[0], &sent[1]].map(|e| (e["event"].as_str(), e["message_id"].as_i64()));
-    let expected = ["message_new", "message_edited"].map(|kind| (Some(kind), Some(2)));
-    assert_eq!(kinds, expected);
+    // One answer releases all of them at once. None is dropped.
     let mut lookup = l.sender_lookup().unwrap();
     lookup.settle(&People::default()).await;
-    let sent = events(&server, 101).await;
-    let unique: HashSet<_> = ids(&sent).into_iter().collect();
-    assert_eq!(unique.len(), 101);
+    let sent = events(&server, 102).await;
+    assert!(sent.iter().all(|e| e["sender_name"] == "Test User0"));
+    let mine = sent.iter().filter(|e| e["message_id"] == 101);
+    let kinds: Vec<_> = mine.map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["message_new", "message_edited"]);
     assert_eq!(l.webhook_stats().webhook_dropped, 0);
 }
 
@@ -844,26 +843,32 @@ async fn a_long_download_delays_no_event(db: Database) {
     events(&server, 1).await;
 }
 
-async fn waiting_events_have_a_bound_and_none_is_lost(db: Database) {
+async fn event_101_waits_and_arrives_with_its_name(db: Database) {
     let server = hook(204).await;
     let cfg = settings(&server, "message_new", &[]);
     let mut l = live(&db, &cfg).await;
-    let lookup = l.sender_lookup().unwrap();
-    let people = People {
-        hang: (0..200).map(|i| USER + i).collect(),
-        ..People::default()
-    };
-    beside(lookup, &people, async {
-        for i in 0..101 {
-            let update = bare(1 + i, USER + i64::from(i));
-            l.apply(&mut Offline, &update).await.unwrap();
-        }
-        // One hundred wait. The next one goes out at once, without the name.
-        let sent = events(&server, 1).await;
-        let sender = json!({"sender_id":(USER + 100).to_string()});
-        assert_eq!(sent, [body(101, "", sender)]);
-    })
-    .await;
+    let mut lookup = l.sender_lookup().unwrap();
+    for i in 0..101 {
+        let update = bare(1 + i, USER + i64::from(i));
+        l.apply(&mut Offline, &update).await.unwrap();
+    }
+    events(&server, 0).await;
+    lookup.settle(&People::default()).await;
+    let sent = events(&server, 101).await;
+    let last = sent.iter().find(|e| e["message_id"] == 101).unwrap();
+    let sender = json!({"sender_id":(USER + 100).to_string()});
+    assert_eq!(last, &body(101, "Test User100", sender));
+    assert_eq!(l.webhook_stats().webhook_dropped, 0);
+}
+
+async fn a_stop_sends_every_waiting_event(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    let updates = (1..=101).map(|id| new(hello(id, USER))).collect();
+    l.apply(&mut Offline, &envelope(updates, vec![]))
+        .await
+        .unwrap();
     l.close_delivery().await;
     let sent = events(&server, 101).await;
     let unique: HashSet<_> = ids(&sent).into_iter().collect();

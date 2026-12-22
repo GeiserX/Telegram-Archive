@@ -26,5 +26,6 @@ tempfile = "3"
 
 [dev-dependencies]
 ta-export = { path = "../ta-export" }
+ta-say = { path = "../ta-say" }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "sync"] }

@@ -33,6 +33,11 @@ fn sanitize(message: &str) -> String {
         .collect()
 }
 
+/// Print the log lines of this process in the form of the viewer.
+pub fn install() {
+    ta_say::log_viewer();
+}
+
 fn emit(level: &str, message: &str) {
     let clean = sanitize(message);
     let line = format!("{level} - {clean}");

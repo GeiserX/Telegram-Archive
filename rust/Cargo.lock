@@ -4579,6 +4579,7 @@ dependencies = [
  "ta-db",
  "ta-export",
  "ta-http",
+ "ta-say",
  "tempfile",
  "tokio",
 ]
@@ -4605,6 +4606,10 @@ dependencies = [
 [[package]]
 name = "ta-say"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+]
 
 [[package]]
 name = "ta-schedule"
