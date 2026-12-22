@@ -275,10 +275,22 @@ async fn follow_up(
     report: &mut ta_capture::Report,
 ) -> Result<(), ta_capture::CaptureError> {
     let (media, index, root) = (&cfg.media, input.index, &cfg.media_path);
-    let skip = skipped(db, report.account_id, input)
-        .await
-        .map_err(ta_backup::Error::from)?;
-    cleanup(db, cfg, report, input, &skip).await;
+    // Never go on with IDs that are not corrected: a skipped chat would get
+    // its media (ledger row 122).
+    let skip = match skipped(db, report.account_id, input).await {
+        Ok(skip) => Some(skip),
+        Err(_) => {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not check SKIP_MEDIA_CHAT_IDS. This run leaves out the media clean-up, the retry of pending media and VERIFY_MEDIA."
+            );
+            None
+        }
+    };
+    if let Some(skip) = &skip {
+        cleanup(db, cfg, report, input, skip).await;
+    }
     if let Some(running) = &report.running {
         running
             .statistics(|| chrono::Utc::now().naive_utc())
@@ -290,11 +302,17 @@ async fn follow_up(
         ..Retry::from_env()
     });
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
-    if retry_pending(db, &reader, cfg, index, report, &skip).await? {
+    let emoji = match &skip {
+        Some(skip) => retry_pending(db, &reader, cfg, index, report, skip).await?,
+        None => report.dialogs > 0,
+    };
+    if emoji {
         let _ = ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
             .await;
     }
-    if cfg.verify_media {
+    if cfg.verify_media
+        && let Some(skip) = skip
+    {
         let r = verify::run(db, &reader, cfg, report.account_id, skip).await?;
         if r.media_root_not_visible {
             ta_say::say!(
