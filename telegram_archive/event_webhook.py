@@ -1,7 +1,8 @@
-"""Outbound event webhook for listener-applied message edits and deletions (#336).
+"""Outbound event webhook for listener-applied new messages, edits and deletions (#336).
 
-Fires a user-templated HTTP request when the real-time listener commits a
-message edit or deletion to the archive. Opt-in via EVENT_WEBHOOK_ENABLED;
+Fires a user-templated HTTP request when the real-time listener commits a new
+message, an edit or a deletion to the archive. Opt-in via EVENT_WEBHOOK_ENABLED,
+and ``message_new`` also has to be named in EVENT_WEBHOOK_EVENTS;
 the sweep (SYNC_DELETIONS_EDITS) deliberately does not fire it — bulk
 discovery has no event time and would flood stale pings.
 
@@ -35,6 +36,8 @@ from datetime import datetime
 
 import httpx
 
+from .config import DEFAULT_EVENTS
+
 logger = logging.getLogger(__name__)
 
 # Always-present ids are unquoted (real JSON numbers); nullable fields are
@@ -44,10 +47,8 @@ DEFAULT_BODY_TEMPLATE = (
     '"chat_title":"{chat_title}","message_id":{message_id},'
     '"sender_id":"{sender_id}","sender_name":"{sender_name}","date":"{date}",'
     '"text":"{text}","old_text":"{old_text}","new_text":"{new_text}",'
-    '"media_type":"{media_type}"}'
+    '"media_type":"{media_type}","is_outgoing":{is_outgoing}}'
 )
-
-VALID_EVENTS = frozenset({"message_edited", "message_deleted"})
 
 _TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?:\|([A-Za-z_][A-Za-z0-9_]*))?\}")
 
@@ -115,7 +116,7 @@ class EventWebhookSender:
         headers = getattr(config, "event_webhook_headers", None)
         self._headers = dict(headers) if isinstance(headers, dict) else {}
         events = getattr(config, "event_webhook_events", None)
-        self._events = set(events) if isinstance(events, (set, frozenset)) else set(VALID_EVENTS)
+        self._events = set(events) if isinstance(events, (set, frozenset)) else set(DEFAULT_EVENTS)
         chat_ids = getattr(config, "event_webhook_chat_ids", None)
         self._chat_ids = set(chat_ids) if isinstance(chat_ids, (set, frozenset)) else set()
         template = getattr(config, "event_webhook_body_template", None)

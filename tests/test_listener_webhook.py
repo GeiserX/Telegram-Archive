@@ -1,6 +1,6 @@
 """Listener wiring tests for the outbound event webhook (#336).
 
-Verifies the fire points — edit applied, soft delete, hard delete — build the
+Verifies the fire points — new message, edit applied, soft delete, hard delete — build the
 right context from the adapter's prior-state snapshots, that non-events
 (noop edits, never-archived deletions, tombstone re-marks, filtered chats)
 never fire, and that a webhook failure can never take down a handler.
@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 from telethon import events
+from telethon.tl.types import Channel, Message, MessageMediaPhoto, PeerChannel, PeerUser, User
 
 from telegram_archive.event_webhook import DEFAULT_BODY_TEMPLATE, render_template
 from telegram_archive.listener import TelegramListener
@@ -127,7 +128,28 @@ def _edit_event(text="Updated text"):
     msg.edit_date = datetime(2026, 8, 22, 10, 0, tzinfo=UTC)
     msg.media = None
     msg.sender_id = 777
+    msg.out = False
     event.message = msg
+    return event
+
+
+def _new_event(message_id=42, text="Hello", *, out=False, media=None, edit_date=None, grouped_id=None):
+    event = MagicMock()
+    event.chat_id = CHAT_ID
+    event.get_chat = AsyncMock(return_value=Channel(id=1234567890, title="Test Group", photo=None, date=None))
+    event.get_sender = AsyncMock(return_value=None)
+    event.message = Message(
+        id=message_id,
+        peer_id=PeerChannel(1234567890),
+        from_id=PeerUser(777),
+        date=datetime(2026, 8, 22, 10, 0, tzinfo=UTC),
+        message=text,
+        out=out,
+        media=media,
+        edit_date=edit_date,
+        grouped_id=grouped_id,
+    )
+    event.message._sender = User(id=777, first_name="Ana", last_name="Example")
     return event
 
 
@@ -137,15 +159,176 @@ DELETION_SNAPSHOT = {
     "sender_name": "Ana",
     "date": datetime(2026, 8, 20, 9, 0),
     "is_deleted": 0,
+    "is_outgoing": 1,
     "media_type": "photo",
 }
+
+
+class TestNewMessageFirePoint:
+    """message_new (opt-in): once per message the listener adds to the archive."""
+
+    NEW = {"event_webhook_events": {"message_new"}}
+
+    def test_new_message_fires_once_with_its_context(self):
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+        order = []
+        db.insert_message = AsyncMock(side_effect=lambda *a, **k: order.append("insert") or True)
+        listener._event_webhook.fire = MagicMock(side_effect=lambda *a: order.append("fire"))
+
+        asyncio.run(handlers[events.NewMessage](_new_event(text='say "hi"')))
+
+        assert order == ["insert", "fire"]
+        event_name, context = listener._event_webhook.fire.call_args[0]
+        assert event_name == "message_new"
+        assert context == {
+            "event": "message_new",
+            "chat_id": CHAT_ID,
+            "account_id": 1,
+            "chat_title": "Test Group",
+            "message_id": 42,
+            "sender_id": 777,
+            "sender_name": "Ana Example",
+            "date": datetime(2026, 8, 22, 10, 0, tzinfo=UTC),
+            "text": 'say "hi"',
+            "media_type": None,
+            "is_outgoing": 0,
+        }
+        body = json.loads(render_template(DEFAULT_BODY_TEMPLATE, context))
+        assert body["text"] == 'say "hi"'
+        assert body["date"] == "2026-08-22T10:00:00+00:00"
+        assert body["old_text"] == body["new_text"] == ""
+        assert body["is_outgoing"] == 0
+        assert not listener._new_messages_in_flight
+
+    def test_default_events_do_not_fire_for_a_new_message(self):
+        listener, handlers, db = _make_listener_with_handlers()
+
+        asyncio.run(handlers[events.NewMessage](_new_event()))
+
+        db.insert_message.assert_awaited_once()
+        listener._event_webhook.fire.assert_not_called()
+
+    def test_outgoing_message_says_so(self):
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+
+        asyncio.run(handlers[events.NewMessage](_new_event(out=True)))
+
+        assert listener._event_webhook.fire.call_args[0][1]["is_outgoing"] == 1
+
+    def test_chat_filter(self):
+        for chat_ids, fires in (({-999}, 0), ({CHAT_ID}, 1)):
+            listener, handlers, db = _make_listener_with_handlers(**self.NEW, event_webhook_chat_ids=chat_ids)
+            asyncio.run(handlers[events.NewMessage](_new_event()))
+            db.insert_message.assert_awaited_once()
+            assert listener._event_webhook.fire.call_count == fires
+
+    def test_failed_insert_does_not_fire(self):
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+        db.insert_message = AsyncMock(side_effect=RuntimeError("db down"))
+
+        asyncio.run(handlers[events.NewMessage](_new_event()))
+
+        assert listener.stats["errors"] == 1
+        listener._event_webhook.fire.assert_not_called()
+        assert not listener._new_messages_in_flight
+
+    def test_message_already_archived_does_not_fire(self):
+        """Telegram replays updates after a restart; the row exists by then."""
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+        db.insert_message = AsyncMock(side_effect=[True, False])
+
+        asyncio.run(handlers[events.NewMessage](_new_event()))
+        asyncio.run(handlers[events.NewMessage](_new_event()))
+
+        assert db.insert_message.await_count == 2
+        listener._event_webhook.fire.assert_called_once()
+
+    def test_each_album_item_fires(self):
+        """An album is one message per item, each with its own id and row."""
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+        for message_id in (42, 43):
+            event = _new_event(message_id, "", media=MessageMediaPhoto(), grouped_id=9)
+            asyncio.run(handlers[events.NewMessage](event))
+
+        contexts = [call[0][1] for call in listener._event_webhook.fire.call_args_list]
+        assert [c["message_id"] for c in contexts] == [42, 43]
+        assert {c["media_type"] for c in contexts} == {"photo"}
+
+    def test_old_message_stored_from_an_edit_does_not_fire(self):
+        listener, handlers, db = _make_listener_with_handlers(event_webhook_events={"message_new", "message_edited"})
+        db.update_message_text = AsyncMock(return_value=("not_found", None))
+
+        asyncio.run(handlers[events.MessageEdited](_new_event(edit_date=datetime(2026, 8, 23, tzinfo=UTC))))
+
+        assert listener.stats["edits_stored_as_new"] == 1
+        listener._event_webhook.fire.assert_not_called()
+
+    def test_edit_that_overtakes_its_new_message_fires_once(self):
+        """The edit stores the row while the message's own handler still runs."""
+        listener, handlers, db = _make_listener_with_handlers(event_webhook_events={"message_new", "message_edited"})
+        db.update_message_text = AsyncMock(return_value=("not_found", None))
+        db.insert_message = AsyncMock(side_effect=[True, False])
+
+        async def scenario():
+            edit_stored = asyncio.Event()
+            first = _new_event()
+            chat = first.get_chat.return_value
+
+            async def slow_get_chat():
+                await edit_stored.wait()
+                return chat
+
+            first.get_chat = slow_get_chat
+            task = asyncio.create_task(handlers[events.NewMessage](first))
+            await asyncio.sleep(0)
+            edited = _new_event(text="Hello, edited", edit_date=datetime(2026, 8, 22, 10, 1, tzinfo=UTC))
+            await handlers[events.MessageEdited](edited)
+            edit_stored.set()
+            await task
+
+        asyncio.run(scenario())
+
+        assert db.insert_message.await_count == 2
+        listener._event_webhook.fire.assert_called_once()
+        event_name, context = listener._event_webhook.fire.call_args[0]
+        assert (event_name, context["text"]) == ("message_new", "Hello, edited")
+        assert not listener._new_messages_in_flight
+
+    def test_service_message_does_not_fire(self):
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+        event = MagicMock()
+        event.chat_id = CHAT_ID
+        event.new_photo = False
+        event.new_title = None
+        event.user_id = None
+        event.action_message.reply_to = None
+        event.action_message.sender = None
+        event.action_message.get_sender = None
+
+        asyncio.run(handlers[events.ChatAction](event))
+
+        db.insert_message.assert_awaited_once()
+        listener._event_webhook.fire.assert_not_called()
+
+    def test_fire_exception_never_reaches_the_handler_or_the_log(self, caplog):
+        listener, handlers, db = _make_listener_with_handlers(**self.NEW)
+        listener._event_webhook.fire = MagicMock(side_effect=RuntimeError(f"leaks {CHAT_ID}"))
+
+        with caplog.at_level(logging.DEBUG, logger="telegram_archive.listener"):
+            asyncio.run(handlers[events.NewMessage](_new_event(text="secret text")))
+
+        assert listener.stats["new_messages_saved"] == 1
+        assert listener.stats["errors"] == 0
+        assert "Event webhook fire skipped: RuntimeError" in caplog.text
+        assert str(CHAT_ID) not in caplog.text
+        assert "secret text" not in caplog.text
 
 
 class TestEditFirePoint:
     def test_applied_edit_fires_with_prior_snapshot(self):
         listener, handlers, db = _make_listener_with_handlers()
         db.update_message_text = AsyncMock(
-            return_value=("applied", {"text": "old text", "sender_id": 555, "sender_name": "Ana"})
+            return_value=("applied", {"text": "old text", "sender_id": 555, "sender_name": "Ana", "is_outgoing": 1})
         )
 
         asyncio.run(handlers[events.MessageEdited](_edit_event()))
@@ -168,6 +351,7 @@ class TestEditFirePoint:
         body = json.loads(render_template(DEFAULT_BODY_TEMPLATE, context))
         assert body["old_text"] == "old text"
         assert body["chat_id"] == CHAT_ID
+        assert body["is_outgoing"] == 1  # the archived row's flag
 
     def test_noop_edit_does_not_fire(self):
         listener, handlers, db = _make_listener_with_handlers()
@@ -238,6 +422,7 @@ class TestDeletionFirePoint:
         body = json.loads(render_template(DEFAULT_BODY_TEMPLATE, context))
         assert body["old_text"] == ""
         assert body["text"] == "deleted content"
+        assert body["is_outgoing"] == 1
 
     def test_soft_delete_fires_with_snapshot_and_event_time(self):
         listener, db = _make_listener(deletion_mode="soft")

@@ -2579,6 +2579,11 @@ class TestEventWebhookConfig(unittest.TestCase):
         config = self._config(EVENT_WEBHOOK_EVENTS=" Message_Deleted ")
         self.assertEqual(config.event_webhook_events, {"message_deleted"})
 
+    def test_message_new_is_opt_in(self):
+        config = self._config(EVENT_WEBHOOK_EVENTS="message_new, Message_Edited")
+        self.assertTrue(config.event_webhook_enabled)
+        self.assertEqual(config.event_webhook_events, {"message_new", "message_edited"})
+
     def test_unknown_event_disables(self):
         with self.assertLogs("telegram_archive.config", level="WARNING") as logs:
             config = self._config(EVENT_WEBHOOK_EVENTS="message_deleted,message_pinned")
@@ -2610,6 +2615,18 @@ class TestEventWebhookConfig(unittest.TestCase):
             self._config(ENABLE_LISTENER="true", LISTEN_DELETIONS="true", LISTEN_EDITS="false").log_listener_summary()
         joined = "\n".join(logs.output)
         self.assertIn("message_edited webhooks will never fire", joined)
+        self.assertNotIn("message_new", joined)
+
+        with self.assertLogs("telegram_archive.config", level="INFO") as logs:
+            self._config(EVENT_WEBHOOK_EVENTS="message_new", LISTEN_NEW_MESSAGES="false").log_listener_summary()
+        self.assertIn(
+            "message_new webhooks will never fire: LISTEN_NEW_MESSAGES=false",
+            "\n".join(line for line in logs.output if line.startswith("WARNING")),
+        )
+
+        with self.assertLogs("telegram_archive.config", level="INFO") as logs:
+            self._config(EVENT_WEBHOOK_EVENTS="message_new", LISTEN_NEW_MESSAGES="true").log_listener_summary()
+        self.assertNotIn("never fire", "\n".join(logs.output))
 
     def test_startup_log_never_contains_url(self):
         with self.assertLogs("telegram_archive.config", level="INFO") as logs:

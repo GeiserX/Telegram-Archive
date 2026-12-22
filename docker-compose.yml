@@ -147,7 +147,9 @@ services:
       # MASS_OPERATION_WINDOW_SECONDS: ${MASS_OPERATION_WINDOW_SECONDS:-30}
       # MASS_OPERATION_BUFFER_DELAY: ${MASS_OPERATION_BUFFER_DELAY:-2.0}
 
-      # Outbound event webhook (#336) — requires ENABLE_LISTENER=true
+      # Outbound event webhook (#336) — requires ENABLE_LISTENER=true.
+      # Best effort (3 attempts, no redelivery). Add message_new to EVENT_WEBHOOK_EVENTS
+      # to fire on new messages too; those only the scheduled backup caught do not fire.
       EVENT_WEBHOOK_ENABLED: ${EVENT_WEBHOOK_ENABLED:-false}
       # EVENT_WEBHOOK_URL: ${EVENT_WEBHOOK_URL:-}
       # EVENT_WEBHOOK_METHOD: ${EVENT_WEBHOOK_METHOD:-POST}

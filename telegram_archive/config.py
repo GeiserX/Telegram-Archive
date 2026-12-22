@@ -26,6 +26,13 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+# Event names of the outbound webhook. They live here and not in event_webhook.py
+# because the viewer image ships this module without that one.
+# message_new is opt-in: a deployment that names no events must not start
+# sending every message it receives.
+DEFAULT_EVENTS = frozenset({"message_edited", "message_deleted"})
+VALID_EVENTS = DEFAULT_EVENTS | {"message_new"}
+
 # Automatic transcription (docs/TRANSCRIPTION.md). TRANSCRIPTION_TYPES is what
 # the drain transcribes ahead of time: voice messages by default, like the
 # official apps. Any media with sound can be named, and any of it can still be
@@ -1110,7 +1117,8 @@ class Config:
         # OUTBOUND EVENT WEBHOOK (issue #336)
         # =====================================================================
         # Fires an HTTP request when the real-time listener applies a message
-        # edit or deletion. Validation rule: the webhook is a side-channel, so
+        # edit or deletion, or (opt-in) archives a new one.
+        # Validation rule: the webhook is a side-channel, so
         # a misconfigured EVENT_WEBHOOK_* value logs ONE warning naming the
         # variable and the expected format (never echoing the value — the URL
         # is a capability secret) and force-disables the webhook; the archiver
@@ -1120,7 +1128,7 @@ class Config:
         self.event_webhook_url = os.getenv("EVENT_WEBHOOK_URL", "").strip()
         self.event_webhook_method = os.getenv("EVENT_WEBHOOK_METHOD", "POST").strip().upper()
         self.event_webhook_headers: dict[str, str] = {}
-        self.event_webhook_events: set[str] = {"message_edited", "message_deleted"}
+        self.event_webhook_events: set[str] = set(DEFAULT_EVENTS)
         self.event_webhook_chat_ids: set[int] = set()
         self.event_webhook_body_template = os.getenv("EVENT_WEBHOOK_BODY_TEMPLATE", "")
         if self.event_webhook_enabled:
@@ -1473,6 +1481,8 @@ class Config:
                     logger.warning("  message_deleted webhooks will never fire: LISTEN_DELETIONS=false")
                 if "message_edited" in self.event_webhook_events and not self.listen_edits:
                     logger.warning("  message_edited webhooks will never fire: LISTEN_EDITS=false")
+                if "message_new" in self.event_webhook_events and not self.listen_new_messages:
+                    logger.warning("  message_new webhooks will never fire: LISTEN_NEW_MESSAGES=false")
 
     def _parse_part_size_kb(self, value: str | None) -> int:
         """Parse PARALLEL_DOWNLOAD_PART_SIZE_KB, clamping to a valid getFile size.
@@ -1559,8 +1569,8 @@ class Config:
         events_raw = os.getenv("EVENT_WEBHOOK_EVENTS", "").strip()
         if events_raw:
             requested = {part.strip().lower() for part in events_raw.split(",") if part.strip()}
-            if not requested or not requested <= {"message_edited", "message_deleted"}:
-                _disable("EVENT_WEBHOOK_EVENTS entries must be message_edited and/or message_deleted")
+            if not requested or not requested <= VALID_EVENTS:
+                _disable("EVENT_WEBHOOK_EVENTS entries must be message_new, message_edited or message_deleted")
                 return
             self.event_webhook_events = requested
         chat_ids_raw = os.getenv("EVENT_WEBHOOK_CHAT_IDS", "")

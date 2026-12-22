@@ -1895,8 +1895,10 @@ class DatabaseAdapter:
             .values(**update_values)
         )
 
-    async def _insert_or_update_message(self, session, message_data: dict[str, Any], *, account_id: int) -> set[int]:
-        """Insert or update one message; returns the custom emoji ids of its entities.
+    async def _insert_or_update_message(
+        self, session, message_data: dict[str, Any], *, account_id: int
+    ) -> tuple[set[int], bool]:
+        """Insert or update one message; returns its custom emoji ids and whether the row is new.
 
         The caller notes those ids once, last, just before its commit
         (``_note_custom_emoji``), so every transaction takes its pending
@@ -1904,9 +1906,10 @@ class DatabaseAdapter:
         """
         values = self._message_values(message_data, account_id)
         result = await session.execute(self._insert_message_stmt(values))
-        if not result.rowcount:
+        created = bool(result.rowcount)
+        if not created:
             await self._apply_existing_message_update(session, message_data, values)
-        return _text_custom_emoji_ids(values.get("raw_data"))
+        return _text_custom_emoji_ids(values.get("raw_data")), created
 
     # ========== Metadata Operations ==========
 
@@ -2752,15 +2755,16 @@ class DatabaseAdapter:
     # ========== Message Operations ==========
 
     @retry_on_locked()
-    async def insert_message(self, message_data: dict[str, Any], *, account_id: int) -> None:
-        """Insert a message record.
+    async def insert_message(self, message_data: dict[str, Any], *, account_id: int) -> bool:
+        """Insert a message record; True when the archive did not hold it before.
 
         v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
         """
         async with self.db_manager.async_session_factory() as session:
-            emoji_ids = await self._insert_or_update_message(session, message_data, account_id=account_id)
+            emoji_ids, created = await self._insert_or_update_message(session, message_data, account_id=account_id)
             await self._note_custom_emoji(session, emoji_ids)
             await session.commit()
+            return created
 
     @retry_on_locked()
     async def insert_messages_batch(self, messages_data: list[dict[str, Any]], *, account_id: int) -> None:
@@ -2774,7 +2778,8 @@ class DatabaseAdapter:
         async with self.db_manager.async_session_factory() as session:
             emoji_ids: set[int] = set()
             for m in messages_data:
-                emoji_ids |= await self._insert_or_update_message(session, m, account_id=account_id)
+                ids, _ = await self._insert_or_update_message(session, m, account_id=account_id)
+                emoji_ids |= ids
             # Once for the whole batch, sorted: two writers that meet the same
             # new ids then take them in the same order and never deadlock.
             await self._note_custom_emoji(session, emoji_ids)
@@ -3255,6 +3260,7 @@ class DatabaseAdapter:
             "sender_name": message.sender_name,
             "date": message.date,
             "is_deleted": message.is_deleted,
+            "is_outgoing": message.is_outgoing,
             "media_type": media_row[0] if media_row else None,
         }
 
@@ -3502,7 +3508,7 @@ class DatabaseAdapter:
         only broadcast edits that actually changed the archive. ``outcome`` is
         ``"applied"`` | ``"noop"`` (already current / older evidence) |
         ``"not_found"`` (message not archived). ``prior`` is a snapshot of the
-        superseded row ({text, sender_id, sender_name}) on "applied", captured
+        superseded row ({text, sender_id, sender_name, is_outgoing}) on "applied", captured
         in the same transaction so the event webhook gets race-free old text;
         None otherwise.
 
@@ -3573,7 +3579,12 @@ class DatabaseAdapter:
                     logger.debug("Edit no-op: message already current")
                 return "noop", None
 
-            prior = {"text": message.text, "sender_id": message.sender_id, "sender_name": message.sender_name}
+            prior = {
+                "text": message.text,
+                "sender_id": message.sender_id,
+                "sender_name": message.sender_name,
+                "is_outgoing": message.is_outgoing,
+            }
             await self._record_message_version(
                 session=session,
                 account_id=account_id,
