@@ -1,15 +1,23 @@
 """The rollback scripts must run on the oldest Python they can meet.
 
 rollback-viewer.sh runs its inline Python with the host's python3, which we do
-not control. Its floor is Python 3.6, the python3 of RHEL 8. The parser only
-checks syntax down to 3.7, so a scan also refuses the 3.7+ features a parser
-cannot see, such as ``capture_output=``. prepare_viewer_rollback.py runs in
-the restored 9.x environment and keeps to Python 3.8 syntax. pyproject.toml
-pins that floor for ruff, so a format run cannot bring back newer syntax.
+not control. Its floor is Python 3.6, the python3 of RHEL 8. No parser goes
+that low or sees a missing API, so the block runs here on a real Python 3.6:
+a python3.6 on PATH, or the pinned image. Without either the tests skip, and
+with TG_ARCHIVE_REQUIRE_PYTHON36=1 (set in CI) they fail instead.
+
+prepare_viewer_rollback.py runs in the restored 9.x environment and keeps to
+Python 3.8 syntax. pyproject.toml pins that floor for ruff, so a format run
+cannot bring back newer syntax.
 """
 
 import ast
+import functools
+import json
+import os
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -19,15 +27,50 @@ ROOT = Path(__file__).resolve().parents[1]
 HELPER = "scripts/prepare_viewer_rollback.py"
 WRAPPER = "scripts/rollback-viewer.sh"
 HELPER_FLOOR = (3, 8)
-# The host block's real floor is 3.6. ast.parse goes down to 3.7 only; the
-# scan below covers what 3.6 lacks.
-HOST_PARSER_FLOOR = (3, 7)
+PYTHON36_IMAGE = "python:3.6.15-slim"
+VIEWER_IMAGE = "drumsergio/telegram-archive-viewer:9.15.1"
 
-# Features newer than Python 3.6 that parse at feature_version (3, 7).
-NEWER_KEYWORDS = {"capture_output", "text"}  # subprocess, 3.7
-NEWER_ATTRIBUTES = {"removeprefix", "removesuffix", "isascii", "nullcontext", "cached_property", "isqrt", "prod"}
-NEWER_NAMES = {"breakpoint"}
-NEWER_MODULES = {"dataclasses", "contextvars", "importlib.resources", "zoneinfo", "graphlib", "tomllib"}
+# Runs on Python 3.6: executes the block from stdin as the script does, with a
+# stub docker, and reports the lines of the block that did not run.
+DRIVER = """
+import contextlib, dis, io, json, os, sys, tempfile
+
+source = sys.stdin.read()
+folder = tempfile.mkdtemp()
+stub = os.path.join(folder, "docker")
+with open(stub, "w") as f:
+    f.write("#!/bin/sh\\n"
+            "test \\"$*\\" = \\"compose config --format json telegram-viewer\\" || exit 9\\n"
+            "printf '%s' '" + sys.argv[1] + "'\\n")
+os.chmod(stub, 0o755)
+os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+sys.argv = ["-", "telegram-viewer"]
+code = compile(source, "<block>", "exec")
+
+def lines(code):
+    found = {line for _, line in dis.findlinestarts(code)}
+    for const in code.co_consts:
+        if hasattr(const, "co_code"):
+            found |= lines(const)
+    return found
+
+ran = set()
+def trace(frame, event, arg):
+    if frame.f_code.co_filename != "<block>":
+        return None
+    if event == "line":
+        ran.add(frame.f_lineno)
+    return trace
+
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    sys.settrace(trace)
+    try:
+        exec(code, {"__name__": "__main__"})
+    finally:
+        sys.settrace(None)
+print(json.dumps({"python": list(sys.version_info[:2]), "output": out.getvalue(), "missed": sorted(lines(code) - ran)}))
+"""
 
 
 def _host_block():
@@ -37,31 +80,77 @@ def _host_block():
     return inline[0]
 
 
-def newer_than_36(source):
-    """Every feature in ``source`` that Python 3.6 does not have."""
-    found = []
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.NamedExpr):
-            found.append("walrus")
-        elif isinstance(node, ast.arguments) and node.posonlyargs:
-            found.append("positional-only parameters")
-        elif isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(node.op, ast.BitOr):
-            found.append("| operator (dict union)")
-        elif isinstance(node, ast.JoinedStr) and re.search(r"=\s*[!:}]", ast.get_source_segment(source, node) or ""):
-            found.append("f-string =")
-        elif isinstance(node, ast.keyword) and node.arg in NEWER_KEYWORDS:
-            found.append(f"{node.arg}=")
-        elif isinstance(node, ast.Attribute) and node.attr in NEWER_ATTRIBUTES:
-            found.append(f".{node.attr}")
-        elif isinstance(node, ast.Name) and node.id in NEWER_NAMES:
-            found.append(node.id)
-        elif isinstance(node, ast.ImportFrom) and node.module == "__future__":
-            found += [f"from __future__ import {alias.name}" for alias in node.names if alias.name == "annotations"]
-        if isinstance(node, ast.Import):
-            found += [alias.name for alias in node.names if alias.name in NEWER_MODULES]
-        elif isinstance(node, ast.ImportFrom) and node.module in NEWER_MODULES:
-            found.append(node.module)
-    return found
+@functools.cache
+def _python36():
+    """The command that starts a real Python 3.6, or the reason there is none."""
+    if binary := shutil.which("python3.6"):
+        return [binary], None
+    if not shutil.which("docker"):
+        return None, "neither python3.6 nor docker is installed"
+    command = ["docker", "run", "--rm", "-i", "--network", "none", PYTHON36_IMAGE, "python3"]
+    try:
+        probe = subprocess.run([*command, "--version"], capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return None, f"docker did not start {PYTHON36_IMAGE} in time"
+    if probe.returncode:
+        return None, f"docker cannot run {PYTHON36_IMAGE}: {probe.stderr.strip()[-200:]}"
+    return command, None
+
+
+def _run_on_36(block):
+    command, missing = _python36()
+    if missing:
+        reason = f"no Python 3.6 for the host block of {WRAPPER}: {missing}"
+        if os.environ.get("TG_ARCHIVE_REQUIRE_PYTHON36") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+    services = {"postgres": {"image": "postgres:18"}, "telegram-viewer": {"image": VIEWER_IMAGE}}
+    return subprocess.run(
+        [*command, "-I", "-c", DRIVER, json.dumps({"services": services})],
+        input=block,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_every_line_of_the_host_block_runs_on_python_36():
+    result = _run_on_36(_host_block())
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"python": [3, 6], "output": VIEWER_IMAGE + "\n", "missed": []}
+
+
+@pytest.mark.parametrize(
+    ("newer", "error"),
+    [
+        ("subprocess.run(['true'], capture_output=True)", "TypeError"),
+        ("from functools import cached_property", "ImportError"),
+        ("from importlib import resources", "ImportError"),
+        ("import pathlib; pathlib.Path('absent').unlink(missing_ok=True)", "TypeError"),
+        ("print(x := 1)", "SyntaxError"),
+    ],
+)
+def test_the_python_36_run_rejects_newer_code(newer, error):
+    result = _run_on_36(f"{_host_block()}{newer}\n")
+    assert result.returncode == 1
+    assert error in result.stderr
+
+
+def test_the_python_36_run_reports_a_line_that_did_not_run():
+    block = _host_block()
+    result = _run_on_36(f"{block}if not viewer:\n    print('unreached')\n")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["missed"] == [block.count("\n") + 2]
+
+
+def test_a_missing_python_36_fails_when_it_is_required(monkeypatch):
+    monkeypatch.setitem(globals(), "_python36", lambda: (None, "synthetic"))
+    monkeypatch.setenv("TG_ARCHIVE_REQUIRE_PYTHON36", "1")
+    with pytest.raises(pytest.fail.Exception, match="synthetic"):
+        _run_on_36("")
+    monkeypatch.delenv("TG_ARCHIVE_REQUIRE_PYTHON36")
+    with pytest.raises(pytest.skip.Exception, match="synthetic"):
+        _run_on_36("")
 
 
 def test_helper_parses_on_its_floor():
@@ -69,49 +158,10 @@ def test_helper_parses_on_its_floor():
     ast.parse(source, filename=HELPER, feature_version=HELPER_FLOOR)
 
 
-def test_host_block_parses_on_the_parser_floor():
-    ast.parse(_host_block(), filename=WRAPPER, feature_version=HOST_PARSER_FLOOR)
-
-
-def test_host_block_uses_nothing_newer_than_python_36():
-    assert newer_than_36(_host_block()) == []
-
-
-@pytest.mark.parametrize("floor", [HELPER_FLOOR, HOST_PARSER_FLOOR])
-def test_the_parser_floor_rejects_newer_syntax(floor):
+def test_the_helper_floor_rejects_newer_syntax():
     # PEP 758 (3.14): unparenthesized except tuples. The check must refuse it.
     with pytest.raises(SyntaxError):
-        ast.parse("try:\n    pass\nexcept ImportError, ValueError:\n    pass\n", feature_version=floor)
-
-
-@pytest.mark.parametrize(
-    ("source", "feature"),
-    [
-        ("subprocess.run(['x'], capture_output=True)", "capture_output="),
-        ("subprocess.run(['x'], text=True)", "text="),
-        ("print(x := 1)", "walrus"),
-        ("def f(a, /):\n    pass", "positional-only parameters"),
-        ("print(f'{x=}')", "f-string ="),
-        ("print(f'{x = !r:>4}')", "f-string ="),
-        ("from __future__ import annotations", "from __future__ import annotations"),
-        ("merged = a | b", "| operator (dict union)"),
-        ("a |= b", "| operator (dict union)"),
-        ("s.removeprefix('v')", ".removeprefix"),
-        ("import dataclasses", "dataclasses"),
-        ("from importlib.resources import files", "importlib.resources"),
-        ("breakpoint()", "breakpoint"),
-        ("from importlib import resources", "importlib.resources"),
-        ("from functools import cached_property", "functools.cached_property"),
-        ("Path('x').unlink(missing_ok=True)", "missing_ok="),
-    ],
-)
-def test_the_36_scan_finds_newer_features(source, feature):
-    assert feature in newer_than_36(source)
-
-
-def test_the_36_scan_leaves_36_code_alone():
-    assert newer_than_36("import json\nprint(f'{a}={b!r}', json.loads(b'{}'), x == y, a != b)\n") == []
-    assert newer_than_36("import sys\nflags = sys.version_info.major | 0\n") == []
+        ast.parse("try:\n    pass\nexcept ImportError, ValueError:\n    pass\n", feature_version=HELPER_FLOOR)
 
 
 def test_ruff_targets_the_helper_floor():
