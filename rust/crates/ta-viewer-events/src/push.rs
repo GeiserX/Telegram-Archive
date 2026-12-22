@@ -488,7 +488,7 @@ pub(crate) struct Queue {
     pub(super) rx: Mutex<Option<mpsc::Receiver<Notice>>>,
     // Set once at a clean stop: the task takes no more notices.
     pub(super) stop: watch::Sender<bool>,
-    // At most QUEUE, like the queue itself.
+    // At most QUEUE per account, so that no account uses up another's.
     waiting: Arc<Waiting>,
 }
 
@@ -513,7 +513,7 @@ impl Queue {
         let (found, name) = oneshot::channel();
         {
             let mut waiting = lock(&self.waiting);
-            let room = waiting.len() < QUEUE;
+            let room = waiting.keys().filter(|k| k.0 == key.0).count() < QUEUE;
             match waiting.entry(key) {
                 Entry::Occupied(mut held) => {
                     if notice.sender.is_some()
