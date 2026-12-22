@@ -2767,7 +2767,7 @@ async fn people_of_a_gap(db: Database) {
         .unwrap();
     let mut wrong = Vec::new();
     for case in &people::CASES {
-        people::seed(&db, CHAT, case.stored).await;
+        people::seed(&db, CHAT, case.stored, case.gone).await;
         if case.stored.is_none() {
             let chat = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
                  VALUES(1,17,'r','private',0)";

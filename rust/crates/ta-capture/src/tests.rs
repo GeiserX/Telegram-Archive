@@ -2940,8 +2940,18 @@ async fn people_of_a_backup(db: Database) {
         .await
         .unwrap();
     let mut wrong = Vec::new();
-    for case in &people::CASES {
-        people::seed(&db, 8, case.stored).await;
+    // A deleted dialog can also have no new message, so only the dialog tells.
+    let silent = people::CASES
+        .iter()
+        .filter(|c| c.deleted && c.stored.is_some());
+    let all = people::CASES.iter().map(|c| (c, true));
+    for (case, talks) in all.chain(silent.map(|c| (c, false))) {
+        people::seed(&db, 8, case.stored, case.gone).await;
+        if !talks {
+            let read = "INSERT INTO sync_status(account_id,chat_id,last_message_id,message_count)
+                 VALUES(1,8,1,1)";
+            people::run(&db, read.into()).await;
+        }
         let mut bytes = vec![0; 8];
         bytes.extend(8_i64.to_bytes());
         let mut user = t::User::from_bytes(&bytes).unwrap();
@@ -2970,6 +2980,8 @@ async fn people_of_a_backup(db: Database) {
         .run(&archive)
         .await
         .unwrap();
+        let messages = people::count(&db, "SELECT count(*) FROM messages").await;
+        assert_eq!(messages, i64::from(talks), "{}", case.name);
         people::check(&db, 8, case, &["users", "chats"], &mut wrong).await;
     }
     assert_eq!(wrong, Vec::<String>::new());

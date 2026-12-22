@@ -8,9 +8,12 @@ use ta_db::Database;
 /// First name, last name, username and phone.
 pub type Person = [Option<&'static str>; 4];
 
+#[derive(Clone, Copy)]
 pub struct Case {
     pub name: &'static str,
     pub stored: Option<Person>,
+    /// The stored row already says since 2001 that the account is deleted.
+    pub gone: bool,
     pub sent: Person,
     pub min: bool,
     pub deleted: bool,
@@ -18,65 +21,116 @@ pub struct Case {
 }
 
 const PHONE: Option<&str> = Some("+10000000000");
+const OTHER: Person = [
+    Some("Short"),
+    Some("Other"),
+    Some("other"),
+    Some("+10000000009"),
+];
 const FULL: Person = [Some("First"), Some("Last"), Some("handle"), PHONE];
 const NOBODY: Person = [None; 4];
+/// Not empty, but blank for the importer and for 9.15.1.
+const SPACE: Option<&str> = Some("\u{a0}");
+/// A full object without any name, for a row that has everything.
+const UNNAMED: Case = Case {
+    name: "a full user without any name keeps the last one",
+    stored: Some(FULL),
+    gone: false,
+    sent: NOBODY,
+    min: false,
+    deleted: false,
+    kept: FULL,
+};
+const PARTIAL: Case = Case {
+    min: true,
+    ..UNNAMED
+};
+const DELETED: Case = Case {
+    deleted: true,
+    ..UNNAMED
+};
 
-pub const CASES: [Case; 7] = [
+pub const CASES: [Case; 14] = [
+    UNNAMED,
     Case {
-        name: "a partial user empties and replaces nothing",
-        stored: Some(FULL),
-        sent: [Some("Short"), None, None, None],
-        min: true,
-        deleted: false,
-        kept: FULL,
+        name: "a full user clears a removed username",
+        sent: [Some("New"), Some("Last"), None, PHONE],
+        kept: [Some("New"), Some("Last"), None, PHONE],
+        ..UNNAMED
     },
     Case {
-        name: "a partial user fills an empty field",
+        name: "a partial user empties nothing",
+        sent: [Some("Short"), None, None, None],
+        ..PARTIAL
+    },
+    Case {
+        name: "a partial user replaces nothing",
+        sent: OTHER,
+        ..PARTIAL
+    },
+    Case {
+        name: "a partial user fills an empty username",
         stored: Some([Some("First"), None, Some(""), None]),
         sent: [Some("Short"), None, Some("handle"), None],
-        min: true,
-        deleted: false,
         kept: [Some("First"), None, Some("handle"), None],
+        ..PARTIAL
+    },
+    Case {
+        name: "a partial user fills an empty last name and phone",
+        stored: Some([Some("First"), None, None, None]),
+        sent: [None, Some("Last"), None, PHONE],
+        kept: [Some("First"), Some("Last"), None, PHONE],
+        ..PARTIAL
+    },
+    Case {
+        name: "a partial user fills a blank field",
+        stored: Some([SPACE; 4]),
+        sent: FULL,
+        ..PARTIAL
     },
     Case {
         name: "a partial user adds a missing row",
         stored: None,
         sent: [Some("Short"), None, None, None],
-        min: true,
-        deleted: false,
         kept: [Some("Short"), None, None, None],
-    },
-    Case {
-        name: "a full user clears a removed username",
-        stored: Some(FULL),
-        sent: [Some("New"), Some("Last"), None, PHONE],
-        min: false,
-        deleted: false,
-        kept: [Some("New"), Some("Last"), None, PHONE],
-    },
-    Case {
-        name: "a full user without any name keeps the last one",
-        stored: Some(FULL),
-        sent: NOBODY,
-        min: false,
-        deleted: false,
-        kept: FULL,
+        ..PARTIAL
     },
     Case {
         name: "a deleted account keeps its identity",
-        stored: Some(FULL),
-        sent: NOBODY,
-        min: false,
-        deleted: true,
-        kept: FULL,
+        ..DELETED
     },
     Case {
-        name: "a partial deleted account keeps its identity",
-        stored: Some(FULL),
-        sent: NOBODY,
+        name: "a second deletion keeps the first time",
+        gone: true,
+        ..DELETED
+    },
+    Case {
+        name: "a deleted account brings no name",
+        stored: Some([Some("First"), None, None, None]),
+        sent: [Some("Short"), Some("Other"), Some("other"), None],
+        kept: [Some("First"), None, None, None],
+        ..DELETED
+    },
+    Case {
+        name: "a deleted account adds a row without a name",
+        stored: None,
+        sent: [Some("Short"), Some("Other"), Some("other"), None],
+        kept: NOBODY,
+        ..DELETED
+    },
+    Case {
+        name: "a partial deleted account brings no name",
+        stored: Some([Some("First"), None, None, None]),
+        sent: [Some("Short"), Some("Other"), Some("other"), None],
+        kept: [Some("First"), None, None, None],
         min: true,
-        deleted: true,
-        kept: FULL,
+        ..DELETED
+    },
+    Case {
+        name: "a partial deleted account replaces nothing",
+        sent: OTHER,
+        min: true,
+        ..DELETED
     },
 ];
 
@@ -89,21 +143,25 @@ pub async fn run(db: &Database, sql: String) {
     .unwrap();
 }
 
+const GONE: &str = "'2001-01-01 00:00:00'";
+
 /// Leave exactly this person, with an old clock, and their private chat.
-pub async fn seed(db: &Database, id: i64, stored: Option<Person>) {
+pub async fn seed(db: &Database, id: i64, stored: Option<Person>, gone: bool) {
     for table in ["media", "messages", "sync_status", "chats", "users"] {
         run(db, format!("DELETE FROM {table}")).await;
     }
     let Some(person) = stored else { return };
     let fields = person.map(|f| f.map_or("NULL".into(), |f| format!("'{f}'")));
     let fields = fields.join(",");
+    let gone = if gone { GONE } else { "NULL" };
     run(
         db,
         format!(
-            "INSERT INTO users(id,first_name,last_name,username,phone,is_bot,updated_at)
-             VALUES({id},{fields},0,'2001-01-01 00:00:00');
+            "INSERT INTO users(id,first_name,last_name,username,phone,is_bot,updated_at,
+             account_deleted_at) VALUES({id},{fields},0,{GONE},{gone});
              INSERT INTO chats(account_id,id,ref,type,last_synced_message_id,
-             first_name,last_name,username,phone) VALUES(1,{id},'r','private',0,{fields})"
+             first_name,last_name,username,phone,account_deleted_at)
+             VALUES(1,{id},'r','private',0,{fields},{gone})"
         ),
     )
     .await;
@@ -124,22 +182,36 @@ pub async fn read(db: &Database, table: &str, id: i64) -> ([Option<String>; 4], 
     ([row.0, row.1, row.2, row.3], row.4 == 1)
 }
 
-/// The writer saw the person, so the row is as `case` says and its clock moved.
-pub async fn check(db: &Database, id: i64, case: &Case, tables: &[&str], wrong: &mut Vec<String>) {
-    let kept = (case.kept.map(|f| f.map(str::to_owned)), case.deleted);
-    for table in tables {
-        let row = read(db, table, id).await;
-        if row != kept {
-            wrong.push(format!("{} ({table}): {row:?}", case.name));
-        }
-    }
-    let sql = "SELECT count(*) FROM users WHERE updated_at='2001-01-01 00:00:00'";
-    let old: i64 = match db {
+pub async fn count(db: &Database, sql: &str) -> i64 {
+    let sql = sqlx::AssertSqlSafe(sql.to_owned());
+    match db {
         Database::Sqlite(p) => sqlx::query_scalar(sql).fetch_one(p).await,
         Database::Postgres(p) => sqlx::query_scalar(sql).fetch_one(p).await,
     }
-    .unwrap();
-    assert_eq!(old, 0, "{}: updated_at", case.name);
+    .unwrap()
+}
+
+/// The writer saw the person, so the row is as `case` says and its clock moved.
+/// The live listener writes no phone to `chats`: name that table "chats, names".
+pub async fn check(db: &Database, id: i64, case: &Case, tables: &[&str], wrong: &mut Vec<String>) {
+    for wanted in tables {
+        let table = wanted.trim_end_matches(", names");
+        let mut kept = case.kept;
+        if table != *wanted {
+            kept[3] = case.stored.and_then(|p| p[3]);
+        }
+        let (row, deleted) = read(db, table, id).await;
+        let row = row.map(|f| f.filter(|f| !f.is_empty()));
+        if (row.clone(), deleted) != (kept.map(|f| f.map(str::to_owned)), case.deleted) {
+            wrong.push(format!("{} ({table}): {row:?} {deleted}", case.name));
+        }
+        let first = format!("SELECT count(*) FROM {table} WHERE account_deleted_at={GONE}");
+        if (count(db, &first).await == 1) != case.gone {
+            wrong.push(format!("{} ({table}): the deletion time moved", case.name));
+        }
+    }
+    let old = format!("SELECT count(*) FROM users WHERE updated_at={GONE}");
+    assert_eq!(count(db, &old).await, 0, "{}: updated_at", case.name);
 }
 
 pub async fn sqlite() -> Database {

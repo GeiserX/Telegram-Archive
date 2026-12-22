@@ -842,9 +842,13 @@ async fn people_of_an_export(db: Database) {
             Some([Some(" "), None, Some("handle"), None]),
             [Some("Export"), None, Some("handle"), None],
         ),
+        (
+            Some([Some("\u{a0}"), None, Some("handle"), None]),
+            [Some("Export"), None, Some("handle"), None],
+        ),
         (None, [Some("Export"), None, None, None]),
     ] {
-        people::seed(&db, 8, stored).await;
+        people::seed(&db, 8, stored, false).await;
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("result.json"),

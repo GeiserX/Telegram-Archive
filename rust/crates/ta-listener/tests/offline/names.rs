@@ -1641,7 +1641,7 @@ async fn people_of_an_update(db: Database) {
         .unwrap();
     let mut wrong = Vec::new();
     for (id, case) in (1..).zip(&people::CASES) {
-        people::seed(&db, USER, case.stored).await;
+        people::seed(&db, USER, case.stored, case.gone).await;
         let mut sent = user(USER, "");
         [sent.first_name, sent.last_name, sent.username, sent.phone] =
             case.sent.map(|f| f.map(str::to_owned));
@@ -1649,7 +1649,7 @@ async fn people_of_an_update(db: Database) {
         let mut update = batch(vec![new(msg(USER, id, "private"))]);
         update.1.push(sent.into());
         l.apply(&mut Offline, &update).await.unwrap();
-        people::check(&db, USER, case, &["users", "chats"], &mut wrong).await;
+        people::check(&db, USER, case, &["users", "chats, names"], &mut wrong).await;
     }
     assert_eq!(wrong, Vec::<String>::new());
 }
