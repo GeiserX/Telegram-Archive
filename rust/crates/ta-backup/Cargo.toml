@@ -27,3 +27,4 @@ tokio = { version = "1", features = ["macros", "rt", "fs", "sync"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }

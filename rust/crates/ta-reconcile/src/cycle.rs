@@ -30,6 +30,15 @@ impl Progress {
     }
 }
 
+/// The cycle starts again from its first chat.
+fn unread(reason: impl std::fmt::Display) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Could not load reaction resweep cycle state: {reason}"
+    );
+}
+
 pub(crate) struct Cycle<'a> {
     cfg: &'a ListenerConfig,
     key: String,
@@ -46,10 +55,17 @@ impl<'a> Cycle<'a> {
             key.push_str(&format!("_account_{}", store.account));
         }
         let mut progress = Progress::default();
-        if cfg.reaction_resweep_days > 0.
-            && let Ok(Some(s)) = store.meta(&key).await
-        {
-            progress = Progress::parse(&s, cfg.reaction_resweep_days).unwrap_or_default();
+        if cfg.reaction_resweep_days > 0. {
+            match store.meta(&key).await {
+                Ok(Some(s)) => {
+                    if serde_json::from_str::<Value>(&s).is_err() {
+                        unread("it is not valid JSON");
+                    }
+                    progress = Progress::parse(&s, cfg.reaction_resweep_days).unwrap_or_default();
+                }
+                Ok(None) => {}
+                Err(e) => unread(e),
+            }
         }
         Self {
             cfg,

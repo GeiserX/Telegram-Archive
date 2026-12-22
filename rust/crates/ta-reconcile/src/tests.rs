@@ -1123,3 +1123,31 @@ async fn a_flood_after_a_failed_batch_resumes_at_the_failed_batch() {
     .unwrap();
     assert_eq!(data["partial"], serde_json::json!({"42": 0}));
 }
+
+/// An unreadable cycle starts again from its first chat and says so. The end
+/// of a cycle and a cycle of other settings are no failure.
+#[tokio::test]
+async fn an_unreadable_reaction_cycle_is_logged() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 2, 20).await.unwrap();
+    let mut cfg = config();
+    cfg.listener.reaction_resweep_days = 1.;
+    let key = "reaction_resweep_cycle_done_account_2";
+    let log = ta_say::capture();
+    let line = "WARNING - telegram_archive.telegram_backup - Could not load reaction resweep cycle state: ";
+    for (value, expected) in [
+        ("not json", vec![format!("{line}it is not valid JSON")]),
+        ("{}", vec![]),
+        (r#"{"days":9,"saved_at":"2026-01-01T00:00:00"}"#, vec![]),
+    ] {
+        store.save_meta(key, value.into()).await.unwrap();
+        cycle::Cycle::load(&store, &cfg.listener).await;
+        assert_eq!(log.take(), expected, "{value}");
+    }
+    p.close().await;
+    cycle::Cycle::load(&store, &cfg.listener).await;
+    assert_eq!(
+        log.take(),
+        [format!("{line}{}", ta_backup::Error::Database)]
+    );
+}

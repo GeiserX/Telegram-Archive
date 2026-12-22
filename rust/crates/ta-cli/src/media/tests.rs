@@ -225,7 +225,12 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
     fs::create_dir(root.join("7")).unwrap();
     fs::write(root.join("7/example.jpg.21.4567"), b"photo").unwrap();
     fs::write(root.join("_shared/blob"), b"blob").unwrap();
-    for _ in 0..2 {
+    for expected in [
+        // The first pass repairs one name and says so. The second one finds
+        // the marker and is silent.
+        "Media extension repair (#175): 1 repaired, 0 deferred for retry\n",
+        "",
+    ] {
         maintenance(Context {
             config: &config,
             env: &env,
@@ -234,8 +239,11 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
         })
         .await
         .unwrap();
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut err)).unwrap(),
+            expected
+        );
     }
-    assert!(err.is_empty());
     assert!(root.join("_shared/.sharded").is_file());
     assert!(root.join("_shared/.repaired-175-v2").is_file());
     assert!(!root.join("_shared/blob").exists());

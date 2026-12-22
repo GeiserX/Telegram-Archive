@@ -348,6 +348,11 @@ fn complete(old: &Path, verified: &Path) -> Result<()> {
         return Err(Error::Storage);
     }
     ta_media::atomic::replace_prefix(old, verified, size)?;
+    ta_say::say!(
+        Info,
+        "telegram_backup",
+        "Replaced a media file whose earlier download had stopped early"
+    );
     Ok(())
 }
 
@@ -400,12 +405,19 @@ fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
         return Ok(());
     }
     #[cfg(unix)]
-    if std::os::unix::fs::symlink(&relative, path).is_ok() {
-        return Ok(());
-    }
+    let linked = std::os::unix::fs::symlink(&relative, path);
     #[cfg(windows)]
-    if std::os::windows::fs::symlink_file(&relative, path).is_ok() {
+    let linked = std::os::windows::fs::symlink_file(&relative, path);
+    let Err(e) = linked else {
         return Ok(());
+    };
+    if e.kind() != std::io::ErrorKind::AlreadyExists {
+        ta_say::say!(
+            Warn,
+            "message_utils",
+            "Symlink not supported, using direct path: {:?}",
+            e.kind()
+        );
     }
     copy_new(target, path)
 }
@@ -911,8 +923,11 @@ mod tests {
             fs::write(&dest.path, before).unwrap();
             let blob = dest.shared.join("12.bin");
             fs::write(&blob, b"abc").unwrap();
+            let log = ta_say::capture();
             let result = dest.existing(3);
             assert_eq!(result.is_ok(), repair, "{before:?}");
+            let line = "INFO - telegram_archive.telegram_backup - Replaced a media file whose earlier download had stopped early";
+            assert_eq!(log.take(), vec![line; usize::from(repair)], "{before:?}");
             if repair {
                 let saved = result.unwrap().unwrap();
                 assert_eq!(saved.size, 3);

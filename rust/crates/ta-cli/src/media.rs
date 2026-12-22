@@ -105,13 +105,22 @@ pub(crate) async fn maintain(
             migration.deferred
         )?;
     }
-    if extensions.deferred != 0 {
+    if extensions.repaired + extensions.deferred != 0 {
         ta_say::say_to!(
             err,
             Warn,
             "repair_media_extensions",
-            "Media extension repair deferred {} item(s).",
+            "Media extension repair (#175): {} repaired, {} deferred for retry",
+            extensions.repaired,
             extensions.deferred
+        )?;
+    } else if extensions.marker_written {
+        // As in 9.16.0: without a line the repair looks like it never ran.
+        ta_say::say_to!(
+            err,
+            Warn,
+            "repair_media_extensions",
+            "Media extension repair (#175): nothing to repair"
         )?;
     }
     Ok(())
