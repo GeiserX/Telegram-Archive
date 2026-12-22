@@ -176,8 +176,8 @@ impl Storage for HtmlStore {
     fn set_metadata(&mut self, _: &str, _: &str) -> Result<()> {
         panic!("HTML wrote JSON progress")
     }
-    fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
-        self.db().has_messages(key)
+    fn message_count(&mut self, key: ChatKey) -> Result<i64> {
+        self.db().message_count(key)
     }
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>> {
         let names = self.db().chat_names(key)?;
@@ -316,7 +316,7 @@ fn interrupted_html_requires_merge_and_preserves_captured_identity() {
     for _ in 0..2 {
         assert!(matches!(
             import(&mut store, root, root, &opts),
-            Err(Error::AlreadyImported)
+            Err(Error::AlreadyImported { .. })
         ));
     }
     opts.merge = true;

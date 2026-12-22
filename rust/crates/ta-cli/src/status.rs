@@ -120,7 +120,7 @@ pub async fn status(ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
         db.initialize_viewer().await.map_err(db_error)?;
         status::collect_status(&Archive(db), cfg.media.max_media_download_attempts, now)
             .await
-            .map_err(|_| Failure::failed("Status failed. Check the archive schema with migrate."))
+            .map_err(|_| Failure::failed("Check the archive schema with migrate."))
     })
     .await?;
     let listeners = if cfg.listener.enable_listener {
@@ -128,20 +128,23 @@ pub async fn status(ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
     } else {
         0
     };
-    let problems = status::health_problems(
-        &snapshot,
-        &cfg.listener.schedule,
-        now,
-        zone(ctx.env)?,
-        listeners,
-    )
-    .map_err(|e| Failure::Failed(format!("Status failed: {e}")))?;
+    let local = zone(ctx.env)?;
+    let problems =
+        status::health_problems(&snapshot, &cfg.listener.schedule, now, local, listeners)
+            .map_err(|e| Failure::Failed(format!("Status failed: {e}")))?;
     if json {
-        serde_json::to_writer_pretty(&mut *ctx.out, &status::Report::new(&snapshot, &problems))
-            .map_err(|e| match e.io_error_kind() {
+        let mut report = serde_json::to_value(status::Report::new(&snapshot, &problems))
+            .map_err(|_| Failure::failed("Cannot serialize status."))?;
+        let outcome = ta_viewer_shape::route_in("GET", "/api/status", &mut report, &local);
+        if let Some(problem) = outcome.problems.first() {
+            writeln!(ctx.err, "warning: status value sent unchanged at {problem}")?;
+        }
+        serde_json::to_writer_pretty(&mut *ctx.out, &report).map_err(|e| {
+            match e.io_error_kind() {
                 Some(kind) if ta_say::closed(&kind.into()) => Failure::Closed,
                 _ => Failure::failed("Cannot write status."),
-            })?;
+            }
+        })?;
         writeln!(ctx.out)?;
     } else {
         writeln!(ctx.out, "{}", status::format_status(&snapshot, &problems))?;
@@ -175,6 +178,7 @@ pub async fn stats(mut ctx: Context<'_>) -> HandlerResult {
 
 pub async fn chats(mut ctx: Context<'_>) -> HandlerResult {
     type Chat = (
+        i32,
         i64,
         String,
         Option<String>,
@@ -187,7 +191,7 @@ pub async fn chats(mut ctx: Context<'_>) -> HandlerResult {
         rows!(
             db,
             fetch_all,
-            "SELECT id,type,title,first_name,last_name,CAST(updated_at AS TEXT)
+            "SELECT account_id,id,type,title,first_name,last_name,CAST(updated_at AS TEXT)
          FROM chats c ORDER BY (
             SELECT MAX(m.date) FROM messages m
             WHERE m.account_id=c.account_id AND m.chat_id=c.id
@@ -198,9 +202,9 @@ pub async fn chats(mut ctx: Context<'_>) -> HandlerResult {
     .await?;
     let data = chats
         .into_iter()
-        .map(|(id, kind, title, first, last, updated)| {
+        .map(|(account, id, kind, title, first, last, updated)| {
             json!({
-                "id": id, "type": kind, "title": title,
+                "account_id": account, "id": id, "type": kind, "title": title,
                 "first_name": first.as_deref().unwrap_or("None"),
                 "last_name": last.as_deref().unwrap_or("None"),
                 "updated_at": updated.replacen(' ', "T", 1)

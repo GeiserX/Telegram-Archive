@@ -212,6 +212,19 @@ impl Storage for ImportStore {
         })
     }
 
+    fn message_count(&mut self, key: ChatKey) -> Result<i64> {
+        self.read(async |tx| {
+            let (count,) = rows!(
+                tx,
+                fetch_one,
+                "SELECT COUNT(*) FROM messages WHERE account_id=$1 AND chat_id=$2",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id
+            );
+            Ok(count)
+        })
+    }
+
     fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
         self.read(async |tx| {
             let (found,): (bool,) = rows!(
@@ -241,8 +254,8 @@ impl Storage for ImportStore {
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()> {
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
         self.write(async |tx| {
-            execute!(tx, "INSERT INTO chats(account_id,id,ref,type,first_name,title,last_synced_message_id,updated_at)
-                VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,0,$7)
+            execute!(tx, "INSERT INTO chats(account_id,id,ref,type,first_name,title,last_synced_message_id,created_at,updated_at)
+                VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,0,$7,$7)
                 ON CONFLICT(account_id,id) DO UPDATE SET type=COALESCE($4,chats.type),
                 first_name=COALESCE(excluded.first_name,chats.first_name),
                 title=COALESCE(excluded.title,chats.title),updated_at=excluded.updated_at",
@@ -287,7 +300,7 @@ impl Storage for ImportStore {
 
     fn set_first_name(&mut self, id: i64, name: &str) -> Result<()> {
         self.write(async |tx| {
-            execute!(tx, "INSERT INTO users(id,first_name,is_bot,updated_at) VALUES($1,$2,0,$3)
+            execute!(tx, "INSERT INTO users(id,first_name,is_bot,created_at,updated_at) VALUES($1,$2,0,$3,$3)
                 ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,updated_at=excluded.updated_at",
                 id, name, now());
             Ok(())

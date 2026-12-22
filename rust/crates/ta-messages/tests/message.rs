@@ -146,6 +146,11 @@ fn snapshot_includes_marked_origins_and_a_short_quote() {
 }
 
 #[test]
+fn bare_peer_id_handles_the_smallest_integer() {
+    assert_eq!(bare_peer_id(i64::MIN), i64::MAX - 999_999_999_999);
+}
+
+#[test]
 fn aggregate_reactions_and_invalid_snapshot_sentinel() {
     let mut mr = json!({"results":[{"reaction":{"emoticon":"👍"},"count":3},
         {"reaction":{"document_id":5},"count":1},{"reaction":{"_":"ReactionPaid"},"count":"7"},

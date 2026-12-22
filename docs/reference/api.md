@@ -8,7 +8,7 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - Chats are addressed by an opaque `ref`, never by the Telegram chat id. Get refs from `GET /api/chats`.
 - Request bodies are JSON. Send `Content-Type: application/json`.
 - The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
-- Flags are JSON booleans. `edit_hide` can also be `null`. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
+- Flags are JSON booleans. `edit_hide` can also be `null`. A 64-bit Telegram id, such as a chat's `avatar_photo_id`, is a string of digits, because a JSON number above 2^53 is rounded in a browser. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
 The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. `info.version` comes from `pyproject.toml` at build time (or `TA_APP_VERSION` if set, falling back to `CARGO_PKG_VERSION` when built without the manifest). The `/docs` and `/redoc` pages also exist, but they render blank, because the viewer's content security policy allows no scripts from other hosts. The document lists paths and query parameters, but it has no request bodies, no response shapes and no permission rules. Use this page for those.
 
@@ -153,7 +153,7 @@ Logins with `no_download` set get 403 `Downloads disabled for this account` on m
 | Daily figures | `chats`, `messages`, `media_files`, `total_size_mb`, `stats_calculated_at`, `last_backup_time` |
 | Settings and flags | `timezone`, `stats_calculation_hour`, `show_stats`, `listener_active`, `listener_active_since`, `backup_in_progress`, `push_notifications`, `push_enabled`, `enable_notifications` |
 
-For a restricted login the counts cover only its chats. `POST /api/stats/refresh` recounts the whole archive, which takes a while on a large one. Do not call it on a schedule.
+For a restricted login the counts cover only its chats: `chats` is counted at the time of the request, and the other figures are the stored daily ones. `POST /api/stats/refresh` recounts the whole archive, which takes a while on a large one. Do not call it on a schedule.
 
 `GET /api/status` holds counts and timestamps only, never chat names or content. It is sent with `Cache-Control: private, no-store`.
 
@@ -337,7 +337,7 @@ All of these need any login. Results cover only chats the caller can see.
 | `GET /api/tags/{tag}` | `scope` is `chat`, `mine` or `all`, default `all`. `chat_ref`, required with `scope=chat`. `limit` default 50, up to 200. `offset`. | `{tag, results, has_more, truncated}` |
 | `GET /api/changes` | `since` ISO, inclusive. `cursor` from `next_cursor`, to page older. `before` ISO, exclusive (older date-only bound). `limit` default 50, up to 200. `chat_ref` for one chat. `reactions=true` adds reactions taken back. | `{changes, next_cursor, next_before}` |
 
-`/api/search/messages` is a word-prefix full-text search across chats, newest first. Each result has `id`, `date`, `text`, `sender_name`, `sender_account_id`, `is_deleted`, `topic_title`, `matched_in` and a `chat` object with `ref`, `title`, `first_name`, `last_name`, `username`, `type`, `is_forum`, `account_deleted_at` and `avatar_url`.
+`/api/search/messages` is a word-prefix full-text search across chats, newest first. Each result has `id`, `date`, `text`, `sender_name`, `sender_account_id`, `is_deleted`, `topic_title`, `matched_in` and a `chat` object with `ref`, `title`, `first_name`, `last_name`, `username`, `type`, `is_forum`, `account_deleted_at`, `avatar_url` and `account_id`, the archived account the chat belongs to (the same number `GET /api/chats` gives as `account_id`). 9.x sent no `account_id` in a hit.
 
 `/api/tags/{tag}` takes a `#hashtag` or a `$CASHTAG` and answers 400 for anything else. Encode `#` as `%23` in the URL:
 
@@ -654,7 +654,7 @@ curl -s -b jar.txt -H 'Content-Type: application/json' \
 | `PUT /api/admin/tokens/{id}` | Change `label`, `allowed_chat_refs`, `is_revoked` or `no_download` |
 | `DELETE /api/admin/tokens/{id}` | Delete a token and end its sessions |
 
-The create body takes `label`, `allowed_chat_refs`, `no_download` and `expires_at` as ISO 8601. `allowed_chat_refs` is required and must be a non-empty list: a share token always has a scope.
+The create body takes `label`, `allowed_chat_refs`, `no_download` and `expires_at` as ISO 8601. `allowed_chat_refs` is required and must be a non-empty list: a share token always has a scope. An `expires_at` that has already passed is refused with 400 `expires_at must be in the future`; 9.x created a link that could never sign in.
 
 ```bash
 curl -s -b jar.txt -H 'Content-Type: application/json' \

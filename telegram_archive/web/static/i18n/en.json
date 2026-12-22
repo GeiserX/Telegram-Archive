@@ -818,5 +818,16 @@
   "Hide service messages": "Hide service messages",
   "On": "On",
   "Some messages are hidden by your viewer settings.": "Some messages are hidden by your viewer settings.",
+  "This link has expired or was revoked.": "This link has expired or was revoked.",
+  "Your session ended. Sign in again.": "Your session ended. Sign in again.",
+  "Match system, now {theme}": "Match system, now {theme}",
+  "Save signs this viewer out on every device.": "Save signs this viewer out on every device.",
+  "Sign in to Telegram on the backup service to start the first backup.": "Sign in to Telegram on the backup service to start the first backup.",
+  "First backup guide": "First backup guide",
+  "Install app": "Install app",
+  "In the browser, tap Share or the menu, then Add to Home Screen.": "In the browser, tap Share or the menu, then Add to Home Screen.",
+  "Copy chat link": "Copy chat link",
+  "Pick an expiry time in the future.": "Pick an expiry time in the future.",
+  "Enter both the date and the time, or clear the field.": "Enter both the date and the time, or clear the field.",
   "Viewer authentication is not configured": "Viewer authentication is not configured"
 }

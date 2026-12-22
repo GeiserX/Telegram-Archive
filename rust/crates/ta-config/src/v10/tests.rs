@@ -1092,3 +1092,166 @@ fn viewer_auth_check_trims_whitespace_password_and_proxy_header() {
         );
     }
 }
+
+#[test]
+fn unknown_db_type_is_an_error() {
+    let loaded = read(Role::Backup, &[("DB_TYPE", "postgressql")]);
+    assert!(
+        loaded.report.errors.iter().any(|e| e.contains("DB_TYPE")),
+        "expected DB_TYPE error, got errors={:?} warnings={:?}",
+        loaded.report.errors,
+        loaded.report.warnings
+    );
+}
+
+#[test]
+fn pip_venv_finds_dotenv_next_to_venv() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join(".venv/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let env_file = root.join(".env");
+    fs::write(&env_file, "BACKUP_PATH=/tmp/archive\n").unwrap();
+    assert_eq!(
+        legacy_dotenv(std::iter::once(bin), Path::new(".env")),
+        Some(env_file)
+    );
+}
+
+#[test]
+fn invalid_retry_variables_warn_and_show_default() {
+    for (key, default) in [
+        ("MAX_FLOOD_RETRIES", "5"),
+        ("MAX_FLOOD_WAIT_SECONDS", "3600"),
+        ("BACKOFF_MIN_SECONDS", "2.0"),
+        ("BACKOFF_MAX_SECONDS", "300.0"),
+    ] {
+        let loaded = read(Role::Backup, &[(key, "abc")]);
+        assert!(
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains(key) && w.contains(default)),
+            "{key}: expected warning naming {key} and {default}, got {:?}",
+            loaded.report.warnings
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = super::commands::run(
+            &["show".into(), "--all".into()],
+            &loaded.report,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "{key}: {}", String::from_utf8_lossy(&err));
+        let shown = String::from_utf8(out).unwrap();
+        let row = shown
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key} in\n{shown}"));
+        assert!(
+            !row.contains("abc") && row.contains(default),
+            "{key}: config show reported invalid value: {row}"
+        );
+    }
+}
+
+#[test]
+fn viewer_ignores_empty_session_dir_and_warns_on_non_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = dir.path().join("backups");
+    let session = dir.path().join("session");
+    fs::create_dir(&backups).unwrap();
+    fs::create_dir(&session).unwrap();
+    let empty = read(Role::Viewer, &[("BACKUP_PATH", backups.to_str().unwrap())]);
+    assert!(
+        !empty
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("can see a session directory")),
+        "empty session dir should not warn: {:?}",
+        empty.report.warnings
+    );
+    fs::write(session.join("telegram_backup.session"), "").unwrap();
+    let populated = read(Role::Viewer, &[("BACKUP_PATH", backups.to_str().unwrap())]);
+    assert!(
+        populated
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("can see a session directory")),
+        "non-empty session dir should still warn: {:?}",
+        populated.report.warnings
+    );
+}
+
+#[test]
+fn padded_db_type_is_rejected_without_trimming() {
+    let loaded = read(Role::Backup, &[("DB_TYPE", " postgresql")]);
+    assert!(
+        loaded
+            .report
+            .errors
+            .iter()
+            .any(|e| e.contains("DB_TYPE: unsupported value ' postgresql'")),
+        "expected unsupported DB_TYPE error, got {:?}",
+        loaded.report.errors
+    );
+}
+
+#[test]
+fn backoff_overflow_seconds_warn_and_fall_back() {
+    for (key, default) in [
+        ("BACKOFF_MIN_SECONDS", "2.0"),
+        ("BACKOFF_MAX_SECONDS", "300.0"),
+    ] {
+        let loaded = read(Role::Backup, &[(key, "1e300")]);
+        assert!(
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains(key) && w.contains(default)),
+            "{key}=1e300 must warn and fall back to {default}, got {:?}",
+            loaded.report.warnings
+        );
+        assert_eq!(
+            loaded.report.values.get(key).map(String::as_str),
+            Some(default),
+            "{key}=1e300 must resolve to {default}"
+        );
+    }
+}
+
+#[test]
+fn python_dotenv_disabled_is_active_not_ignored_and_rejects_on() {
+    for truthy in ["1", "true", "TRUE", "t", "T", "yes", "y", "Y"] {
+        assert!(
+            crate::env::dotenv_disabled(truthy),
+            "{truthy} should disable dotenv"
+        );
+    }
+    for falsy in ["", "0", "false", "no", "on", "ON"] {
+        assert!(
+            !crate::env::dotenv_disabled(falsy),
+            "{falsy} must not disable dotenv"
+        );
+    }
+    let row = super::registry::lookup("PYTHON_DOTENV_DISABLED").unwrap();
+    assert!(
+        !row.ignored,
+        "PYTHON_DOTENV_DISABLED must not be marked ignored/unused"
+    );
+    let loaded = read(Role::Backup, &[("PYTHON_DOTENV_DISABLED", "1")]);
+    assert!(
+        !loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("PYTHON_DOTENV_DISABLED is ignored")),
+        "PYTHON_DOTENV_DISABLED should not emit ignored warning: {:?}",
+        loaded.report.warnings
+    );
+}

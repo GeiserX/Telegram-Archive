@@ -34,4 +34,4 @@ The 87 probes cover empty archives, initial directory creation, typed cached sta
 Parser checks include fullwidth decimal digits, malformed API IDs, required flags, ambiguous prefixes, error ordering and help precedence. Use `--case NAME` to reproduce individual differences.
 
 
-The v10 comparison expects a notice for each legacy database name in four path cases. It also pins the original invalid API ID error before expecting the new grouped diagnostic. Every other stderr byte, exit code, output byte and path must match. Missing notices and additional warnings fail the comparison.
+The v10 comparison expects a notice for each legacy database name in four path cases. It also pins the original invalid API ID error before expecting the v10 diagnostic with the same `Stats failed:` prefix. The root, auth and migrate help describe the native commands, and the unknown-command list adds config and viewer. Stats labels identify account and download scope, and the list table includes the account IDs from the fixture. Every other stderr byte, exit code, output byte and path must match. Missing notices and additional warnings fail the comparison.

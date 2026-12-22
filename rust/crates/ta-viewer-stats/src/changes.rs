@@ -213,7 +213,7 @@ fn source(db: &Database, kind: Kind, lower: bool) -> String {
         Kind::Deleted => format!(
             "SELECT account_id, chat_id, id AS message_id, deleted_at AS observed,
             {} AS event_at,
-            account_id AS k0, chat_id AS k1, id AS k2, NULL AS detail,
+            account_id AS k0, chat_id AS k1, id AS k2, text AS detail, sender_name,
             NULL AS language, NULL AS emoji, NULL AS previous_count, NULL AS count
             FROM messages WHERE is_deleted=1 AND deleted_at IS NOT NULL",
             at!("deleted_at")
@@ -259,6 +259,21 @@ fn source(db: &Database, kind: Kind, lower: bool) -> String {
                         "FROM media o JOIN media_transcripts t"
                     },
                 );
+            }
+            if !sqlite {
+                // Keep one ordered scan of done transcripts. Joining the full
+                // stream twice before UNION ALL builds parallel hash tables
+                // of owners and sorts every hit before applying the limit.
+                return "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
+                    t.completed_at AS event_at, t.id AS k0, o.chat_id AS k1, o.message_id AS k2,
+                    t.text AS detail, t.language, NULL AS emoji, NULL AS previous_count, NULL AS count
+                    FROM media_transcripts t CROSS JOIN LATERAL (
+                        SELECT chat_id, message_id FROM media
+                        WHERE account_id=t.account_id AND id=t.media_id
+                        UNION ALL
+                        SELECT chat_id, message_id FROM media_versions
+                        WHERE account_id=t.account_id AND media_id=t.media_id
+                    ) o WHERE t.status='done' AND t.completed_at IS NOT NULL".into();
             }
             format!(
                 "{} UNION ALL {}",
@@ -307,18 +322,45 @@ fn identity(db: &Database, kind: Kind) -> &'static str {
 pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
     let bound = if after { "AND e.event_at <= $8" } else { "" };
     let (body, old_text) = match kind {
-        Kind::Transcript => ("e.detail", "NULL"),
+        Kind::Transcript | Kind::Deleted => ("e.detail", "NULL"),
         Kind::Edited => ("m.text", "e.detail"),
         _ => ("m.text", "NULL"),
     };
-    // The duplicate check reads `lower_copies` with the same chat, filter and
-    // window rules as `eligible`, from rows it can look up by message.
-    let eligible = |name: &str, rows: &str| {
+    // Keep the event index on the outside of the PostgreSQL page walk.
+    // OFFSET 0 prevents flattening these point lookups back into a join
+    // that can sort the entire archive. The duplicate probe stays free to
+    // start from the message key, including on deep cursor pages.
+    let pg = matches!(db, Database::Postgres(_));
+    let (message, sender) = if kind == Kind::Deleted {
+        // The event is already the message, as in the 9.x deleted stream.
+        ("", "e.sender_name")
+    } else if pg {
+        (
+            "CROSS JOIN LATERAL (
+            SELECT sender_name, text FROM messages
+            WHERE account_id=e.account_id AND chat_id=e.chat_id AND id=e.message_id OFFSET 0
+        ) m",
+            "m.sender_name",
+        )
+    } else {
+        (
+            "JOIN messages m ON m.account_id=e.account_id AND m.chat_id=e.chat_id AND m.id=e.message_id",
+            "m.sender_name",
+        )
+    };
+    let eligible = |name: &str, rows: &str, page: bool| {
+        let chat = if pg && page {
+            "CROSS JOIN LATERAL (
+                SELECT * FROM visible WHERE account_id=s.account_id AND id=s.chat_id OFFSET 0
+            ) c"
+        } else {
+            "JOIN visible c ON c.account_id=s.account_id AND c.id=s.chat_id"
+        };
         format!(
             "{name} AS NOT MATERIALIZED (
             SELECT s.*, c.ref AS chat_ref, c.type AS chat_type,
                    c.title, c.first_name, c.last_name, c.username
-            FROM ({rows}) s JOIN visible c ON c.account_id=s.account_id AND c.id=s.chat_id
+            FROM ({rows}) s {chat}
             WHERE (CAST($4 AS BIGINT) IS NULL OR
                 (s.chat_id=$4 AND ((CAST($5 AS BIGINT) IS NULL AND c.type<>'private') OR s.account_id=$5)))
               AND ($6 IS NULL OR s.event_at >= $6)
@@ -326,8 +368,8 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
         )"
         )
     };
-    let events = eligible("eligible", "SELECT * FROM events");
-    let lower = eligible("lower_copies", &source(db, kind, true));
+    let events = eligible("eligible", "SELECT * FROM events", true);
+    let lower = eligible("lower_copies", &source(db, kind, true), false);
     format!("WITH visible AS NOT MATERIALIZED ({}),
         events AS NOT MATERIALIZED (
             SELECT src.* FROM ({}) src
@@ -335,12 +377,11 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
         {events},
         {lower}
         SELECT e.event_at AS at, CAST(e.k0 AS BIGINT) AS k0, CAST(e.k1 AS BIGINT) AS k1,
-               CAST(e.k2 AS BIGINT) AS k2, e.message_id, m.sender_name, e.chat_ref, e.chat_type,
+               CAST(e.k2 AS BIGINT) AS k2, e.message_id, {sender}, e.chat_ref, e.chat_type,
                e.title, e.first_name, e.last_name, e.username, {body} AS body,
                {old_text} AS old_text, e.language, e.emoji,
                CAST(e.previous_count AS BIGINT) AS count_before, CAST(e.count AS BIGINT) AS count_after
-        FROM eligible e JOIN messages m
-          ON m.account_id=e.account_id AND m.chat_id=e.chat_id AND m.id=e.message_id
+        FROM eligible e {message}
         WHERE (e.chat_type='private' OR NOT EXISTS (
             SELECT 1 FROM lower_copies lo
             WHERE lo.chat_type<>'private' AND lo.account_id<e.account_id

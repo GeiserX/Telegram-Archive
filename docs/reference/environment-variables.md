@@ -118,6 +118,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `PRIVATE_INCLUDE_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="private_include_chat_ids"></span>Allow-list for private chats and bots. |
 | `PRIVATE_INCLUDE_FOLDER_IDS` | empty | backup | list, `_FILE` | <span id="private_include_folder_ids"></span>Folder-based allow-list for private chats and bots. |
 | `PUSH_NOTIFICATIONS` | `basic` | viewer |  | <span id="push_notifications"></span>Web push content: off, basic or full. |
+| `PYTHON_DOTENV_DISABLED` | unset | backup, viewer |  | <span id="python_dotenv_disabled"></span>Skips the venv .env fallback on native installs. v10 still reads ./.env. |
 | `REACTION_DEBOUNCE_SECONDS` | `1.5` | backup |  | <span id="reaction_debounce_seconds"></span>How often buffered reaction changes are written. |
 | `REACTION_RESWEEP_BATCH_DELAY_SECONDS` | `2.0` | backup |  | <span id="reaction_resweep_batch_delay_seconds"></span>Least gap between reaction re-check requests. |
 | `REACTION_RESWEEP_DAYS` | `0` | backup |  | <span id="reaction_resweep_days"></span>Each scheduled backup re-checks reactions on messages from the last N days. 0 turns it off. |
@@ -179,7 +180,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `VIEWER_HOST` | unset | backup, viewer |  | <span id="viewer_host"></span>Backup: viewer host for live updates, unset means localhost. Viewer: listen address, unset means 127.0.0.1; the viewer image sets 0.0.0.0. |
 | `VIEWER_PASSWORD` | empty | viewer | secret, `_FILE` | <span id="viewer_password"></span>Master login password. |
 | `VIEWER_PORT` | unset | backup, viewer |  | <span id="viewer_port"></span>Backup: viewer port for live updates, unset means 8080. Viewer: listen port, unset means 8000. |
-| `VIEWER_TIMEZONE` | `Europe/Madrid` | viewer |  | <span id="viewer_timezone"></span>Time zone for displayed times and the daily statistics run. |
+| `VIEWER_TIMEZONE` | `Europe/Madrid` | backup, viewer |  | <span id="viewer_timezone"></span>Time zone for HTML exports, displayed times and the daily statistics run. |
 | `VIEWER_USERNAME` | empty | viewer |  | <span id="viewer_username"></span>Master login name. Password login needs it and VIEWER_PASSWORD. |
 | `WHITELIST_RESOLVE_DIALOG_LIMIT` | `1000` | backup |  | <span id="whitelist_resolve_dialog_limit"></span>Chats scanned once to find a CHAT_IDS entry the backup cannot find. 0 turns the scan off. |
 | `YOUTUBE_VIDEOS_DELETE_EXISTING` | `false` | backup |  | <span id="youtube_videos_delete_existing"></span>Delete YouTube preview videos already downloaded. Ignored while DOWNLOAD_YOUTUBE_VIDEOS is true. |
@@ -224,4 +225,3 @@ These names are accepted and reported at startup, then ignored. Delete them.
 | `HASH_ALGORITHM` | — | — |  | <span id="hash_algorithm"></span>Never implemented. |
 | `LISTEN_ALBUMS` | — | — |  | <span id="listen_albums"></span>Removed in 9.x. Albums are always grouped. |
 | `MASS_OPERATION_BUFFER_DELAY` | — | — |  | <span id="mass_operation_buffer_delay"></span>Parsed by 9.x and never used. |
-| `PYTHON_DOTENV_DISABLED` | — | — |  | <span id="python_dotenv_disabled"></span>Python only. v10 reads ./.env only for native installs. |

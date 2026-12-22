@@ -213,7 +213,7 @@ def snapshot(root, case, step, result, start, end, generated, exports, *, recoun
 # docs/operations/maintenance.md:65). 9.14.2 records the refused chat in its
 # checkpoint, resumes it on the next run and succeeds on the third rerun.
 REFUSALS = ("refuse", "retry-first", "retry-second")
-REFUSED = (b"chat already has messages", b"--merge")
+REFUSED = (b"chat 101 already has 1 message.", b"--merge")
 MARKER = re.compile(r"(metadata \{'key': 'import_progress', 'value': )'.+'\}$")
 
 

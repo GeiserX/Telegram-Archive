@@ -527,7 +527,7 @@ pub(super) async fn run(
 ) -> HandlerResult {
     let cfg = scope.base;
     let root = visible_media_root(&cfg.media_path);
-    let skip = super::skipped(db, account, scope.filters.skip_media_chat_ids)
+    let skip = super::skipped(db, account, scope.account)
         .await
         .map_err(database_error)?;
     let source = source.with_retry(Retry {

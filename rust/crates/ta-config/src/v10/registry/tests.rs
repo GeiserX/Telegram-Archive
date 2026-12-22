@@ -363,7 +363,6 @@ fn ignored_names_are_reported_only() {
         "HASH_ALGORITHM",
         "LISTEN_ALBUMS",
         "MASS_OPERATION_BUFFER_DELAY",
-        "PYTHON_DOTENV_DISABLED",
     ]
     .into_iter()
     .collect();

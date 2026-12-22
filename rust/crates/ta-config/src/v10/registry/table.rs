@@ -656,9 +656,8 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "PYTHON_DOTENV_DISABLED",
         None,
-        "Python only. v10 reads ./.env only for native installs.",
-    )
-    .unused(),
+        "Skips the venv .env fallback on native installs. v10 still reads ./.env.",
+    ),
     row(
         "REACTION_DEBOUNCE_SECONDS",
         Some("1.5"),
@@ -1033,9 +1032,8 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "VIEWER_TIMEZONE",
         Some("Europe/Madrid"),
-        "Time zone for displayed times and the daily statistics run.",
-    )
-    .viewer(),
+        "Time zone for HTML exports, displayed times and the daily statistics run.",
+    ),
     row(
         "VIEWER_USERNAME",
         Some(""),

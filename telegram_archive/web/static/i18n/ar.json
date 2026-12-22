@@ -818,5 +818,16 @@
   "Hide service messages": "إخفاء رسائل الخدمة",
   "On": "مفعّل",
   "Some messages are hidden by your viewer settings.": "بعض الرسائل مخفية بسبب إعدادات العارض لديك.",
+  "This link has expired or was revoked.": "انتهت صلاحية هذا الرابط أو أُلغي.",
+  "Your session ended. Sign in again.": "انتهت جلستك. سجّل الدخول مرة أخرى.",
+  "Match system, now {theme}": "مطابقة النظام، الآن {theme}",
+  "Save signs this viewer out on every device.": "يؤدي الحفظ إلى تسجيل خروج هذا المشاهد من كل الأجهزة.",
+  "Sign in to Telegram on the backup service to start the first backup.": "سجّل الدخول إلى تيليجرام في خدمة النسخ الاحتياطي لبدء أول نسخة احتياطية.",
+  "First backup guide": "دليل أول نسخة احتياطية",
+  "Install app": "تثبيت التطبيق",
+  "In the browser, tap Share or the menu, then Add to Home Screen.": "في المتصفح، اضغط على مشاركة أو القائمة، ثم إضافة إلى الشاشة الرئيسية.",
+  "Copy chat link": "نسخ رابط الدردشة",
+  "Pick an expiry time in the future.": "اختر وقت انتهاء في المستقبل.",
+  "Enter both the date and the time, or clear the field.": "أدخل التاريخ والوقت معًا، أو امسح الحقل.",
   "Viewer authentication is not configured": "مصادقة العارض غير مُعدّة"
 }

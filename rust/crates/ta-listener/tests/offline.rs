@@ -657,18 +657,7 @@ fn label(s: &str) -> e::TextWithEntities {
     }
     .into()
 }
-#[tokio::test]
-async fn poll_miss_then_local_insert_results_only_and_duplicate() {
-    let cfg = config(&[]);
-    let (mut l, p) = setup(&cfg).await;
-    let progress = e::Update::MessagePoll(t::UpdateMessagePoll {
-        peer: None,
-        msg_id: None,
-        top_msg_id: None,
-        poll_id: 101,
-        poll: None,
-        results: tally(3),
-    });
+fn poll_message() -> t::Message {
     let poll = t::Poll {
         id: 101,
         closed: false,
@@ -706,6 +695,22 @@ async fn poll_miss_then_local_insert_results_only_and_duplicate() {
         }
         .into(),
     );
+    m
+}
+
+#[tokio::test]
+async fn poll_miss_then_local_insert_results_only_and_duplicate() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let progress = e::Update::MessagePoll(t::UpdateMessagePoll {
+        peer: None,
+        msg_id: None,
+        top_msg_id: None,
+        poll_id: 101,
+        poll: None,
+        results: tally(3),
+    });
+    let m = poll_message();
     l.apply(
         &mut Offline,
         &batch(vec![progress.clone(), new(m), progress.clone(), progress]),
@@ -864,6 +869,10 @@ async fn private_writer_uses_envelope_identity_and_preserves_tombstone_on_replay
     ] {
         bytes.extend(field);
     }
+    sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(7,'Old name',0)")
+        .execute(&p)
+        .await
+        .unwrap();
     let mut first = batch(vec![new(msg(7, 2, "first"))]);
     first.1.push(t::User::from_bytes(&bytes).unwrap().into());
     l.apply(&mut Offline, &first).await.unwrap();
@@ -3029,6 +3038,28 @@ async fn an_anonymous_admin_is_stored_as_the_group_with_its_signature() {
 }
 
 #[tokio::test]
+async fn private_message_without_an_entity_uses_the_known_sender() {
+    let cfg = config(&[]);
+    let (mut listener, pool) = setup(&cfg).await;
+    sqlx::query(
+        "INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+                VALUES($1,123456789,'test','private','Testa',0)",
+    )
+    .bind(listener.account_id())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
+    listener.apply(&mut Offline, &update).await.unwrap();
+    let row: (i64, Option<String>) =
+        sqlx::query_as("SELECT sender_id,sender_name FROM messages WHERE id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (123456789, Some("Testa".into())));
+}
+
+#[tokio::test]
 async fn listener_logs_one_private_info_line_per_save() {
     const CHILD: &str = "TA_TEST_LISTENER_LOG";
     if let Ok(level) = std::env::var(CHILD) {
@@ -3098,4 +3129,134 @@ async fn listener_logs_one_private_info_line_per_save() {
             assert!(lines.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn saved_counts_survive_retries_and_snapshot_errors() {
+    let cfg = config(&[]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let incoming = batch(vec![new(msg(7, 123456789, "Test User"))]);
+    listener.apply(&mut Offline, &incoming).await.unwrap();
+    listener.apply(&mut Offline, &incoming).await.unwrap();
+    assert_eq!(
+        listener.stats().new_messages_saved,
+        1,
+        "retry counted a second save"
+    );
+    sqlx::query("DROP TABLE message_snapshots")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        listener
+            .apply(&mut Offline, &batch(vec![edit(poll_message(), 50)]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM messages WHERE id=2").await,
+        1
+    );
+    assert_eq!(listener.stats().edits_stored_as_new, 1);
+    let mut poll = poll_message();
+    poll.id = 123456790;
+    let retry = batch(vec![new(poll)]);
+    assert!(listener.apply(&mut Offline, &retry).await.is_err());
+    assert!(listener.apply(&mut Offline, &retry).await.is_err());
+    assert_eq!(listener.stats().new_messages_saved, 2);
+}
+
+#[tokio::test]
+async fn saved_lines_follow_commits_even_if_a_snapshot_fails() {
+    const CHILD: &str = "TA_LISTENER_TEST_SNAPSHOT_ERROR";
+    if std::env::var_os(CHILD).is_some() {
+        let cfg = config(&[("LOG_LEVEL", "INFO")]);
+        let (mut listener, pool) = setup(&cfg).await;
+        let incoming = batch(vec![new(msg(7, 123456789, "Test User"))]);
+        listener.apply(&mut Offline, &incoming).await.unwrap();
+        listener.apply(&mut Offline, &incoming).await.unwrap();
+        sqlx::query("DROP TABLE message_snapshots")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            listener
+                .apply(&mut Offline, &batch(vec![edit(poll_message(), 50)]))
+                .await
+                .is_err()
+        );
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "saved_lines_follow_commits_even_if_a_snapshot_fails",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let lines: Vec<_> = err.lines().filter(|s| s.contains("📩")).collect();
+    assert_eq!(
+        lines,
+        [
+            "📩 New message saved",
+            "📩 Message stored from an edit [poll]"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn listener_stores_the_sender_name_the_receiving_account_saw() {
+    let cfg = config(&[
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "test-one"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+        ("TG_ACCOUNT_2_API_ID", "2"),
+        ("TG_ACCOUNT_2_API_HASH", "test-two"),
+        ("TG_ACCOUNT_2_PHONE_NUMBER", "+10000000002"),
+    ]);
+    let mut results = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let (first, pool) = setup(&cfg).await;
+        let second = Listener::open(
+            Database::Sqlite(pool.clone()),
+            cfg.for_account(2).unwrap(),
+            101,
+        )
+        .await
+        .unwrap();
+        let mut listeners = [first, second];
+        sqlx::query(
+            "INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+            VALUES($1,123456789,'test','private','Testa',0)",
+        )
+        .bind(listeners[0].account_id())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(123456789,'Testa',0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in order {
+            let update = batch(vec![new(msg(123456789, 1, "synthetic probe word"))]);
+            listeners[i].apply(&mut Offline, &update).await.unwrap();
+        }
+        for listener in &listeners {
+            let name: Option<String> =
+                sqlx::query_scalar("SELECT sender_name FROM messages WHERE account_id=$1 AND id=1")
+                    .bind(listener.account_id())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            results.push(name);
+        }
+    }
+    assert_eq!(
+        results,
+        [Some("Testa".into()), None, Some("Testa".into()), None]
+    );
 }

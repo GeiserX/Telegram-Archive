@@ -818,5 +818,16 @@
   "Hide service messages": "隐藏服务消息",
   "On": "开",
   "Some messages are hidden by your viewer settings.": "部分消息因当前视图设置而隐藏。",
+  "This link has expired or was revoked.": "此链接已过期或已被撤销。",
+  "Your session ended. Sign in again.": "你的会话已结束。请重新登录。",
+  "Match system, now {theme}": "跟随系统，现在为 {theme}",
+  "Save signs this viewer out on every device.": "保存后，此查看者将在所有设备上退出登录。",
+  "Sign in to Telegram on the backup service to start the first backup.": "在备份服务中登录 Telegram，即可开始第一次备份。",
+  "First backup guide": "首次备份指南",
+  "Install app": "安装应用",
+  "In the browser, tap Share or the menu, then Add to Home Screen.": "在浏览器中，轻点“分享”或菜单，然后选择“添加到主屏幕”。",
+  "Copy chat link": "复制聊天链接",
+  "Pick an expiry time in the future.": "请选择未来的过期时间。",
+  "Enter both the date and the time, or clear the field.": "请同时输入日期和时间，或清空该字段。",
   "Viewer authentication is not configured": "未配置查看器身份验证"
 }

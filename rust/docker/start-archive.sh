@@ -21,22 +21,22 @@ refuse() {
 viewer_refusal="This image runs the backup. Run the viewer and its config commands from the archive-tg-viewer image."
 
 unsupported_python() {
-    refuse "Unsupported Python command. This image has no Python. Use archive-tg <command>, or python -m telegram_archive <command>."
+    refuse "Unsupported Python command. This image has no Python. Use archive-tg <command>."
 }
 
 no_sign_in() {
     refuse "Sign-in does not run under this command name. Follow the sign-in steps in the upgrade guide."
 }
 
-# Print the command word after the global --data-dir option, in any spelling
-# the 9.x parser accepted.
+# Skip root options in either order for the exec allowlist. The native
+# parser still receives the original arguments and validates their values.
 command_word() {
     while [ $# -gt 0 ]; do
         case $1 in
-            --d|--da|--dat|--data|--data-|--data-d|--data-di|--data-dir)
+            --d|--da|--dat|--data|--data-|--data-d|--data-di|--data-dir|--env-file)
                 [ $# -ge 2 ] || return 0
                 shift 2 ;;
-            --d=*|--da=*|--dat=*|--data=*|--data-=*|--data-d=*|--data-di=*|--data-dir=*) shift ;;
+            --d=*|--da=*|--dat=*|--data=*|--data-=*|--data-d=*|--data-di=*|--data-dir=*|--env-file=*) shift ;;
             *) printf '%s\n' "$1"; return 0 ;;
         esac
     done
@@ -64,12 +64,11 @@ case "${1:-}" in
         shift 3
         case $module in
             telegram_archive|src)
-                # Exec runs stock 9.x commands only. Anything else exits 2 here,
-                # so a mistyped command never reaches the scheduler.
+                # Refuse unknown exec commands before they can reach the scheduler.
                 if [ -n "$exec_alias" ]; then
                     case $(command_word "$@") in
                         auth) no_sign_in ;;
-                        ""|-h|--help|backup|schedule|export|export-chat|stats|status|check-media|list-chats|import|fill-gaps|backfill-topics|migrate|merge|reclassify-round-videos|backfill-details) ;;
+                        ""|-h|--help|--version|config|backup|schedule|export|export-chat|stats|status|check-media|list-chats|import|fill-gaps|backfill-topics|migrate|merge|reclassify-round-videos|backfill-details) ;;
                         *) unsupported_python ;;
                     esac
                 fi ;;
@@ -111,7 +110,14 @@ case "${1:-}" in
             set -- migrate
         elif [ $# -eq 2 ] && [ "$2" = current ]; then
             echo "Use archive-tg migrate --status instead of alembic current." >&2
-            set -- migrate --status
+            # Alembic prints no revision when the archive has no stamp.
+            revision=$("$archive" migrate --status)
+            if [ "$revision" = unstamped ]; then
+                printf '%s\n' "$revision" >&2
+            else
+                printf '%s\n' "$revision"
+            fi
+            exit 0
         else
             refuse "Unsupported Alembic command. Use archive-tg migrate to upgrade the database schema."
         fi ;;

@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# API timestamps and booleans in v10
+# API timestamps, booleans and ids in v10
 
-v10 sends every timestamp in the viewer's JSON API in one form, in UTC, and every boolean as a JSON `true` or `false`. In 9.14.2 most timestamps had no offset, a few had `Z` or `+00:00`, one was in the backup's local time, and about twenty flags were `0` or `1`. A client had to guess which was which.
+v10 sends every timestamp in the viewer's JSON API in one form, in UTC, and every boolean as a JSON `true` or `false`. In 9.14.2 most timestamps had no offset, a few had `Z` or `+00:00`, one was in the backup's local time, and about twenty flags were `0` or `1`. A client had to guess which was which. 9.14.2 also sent the chat's `avatar_photo_id`, a 64-bit Telegram id, as a JSON number, which a browser rounds. v10 sends it as a string of digits.
 
 This is the only intended difference between the 9.14.2 and v10 API payloads. The parity harness names it `v10-api-types` and checks it field by field with `rust/parity/viewer/v10_shapes.py`. Every field the table below does not list keeps its 9.14.2 type and value.
 
-## The two rules
+## The rules
 
 **Timestamps.** Every timestamp has the form `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`:
 
@@ -26,6 +26,8 @@ This is the only intended difference between the 9.14.2 and v10 API payloads. Th
 We use `Z` and not `+00:00` so a timestamp can go back into a query string as it is. A raw `+` in a URL reads as a space, which already broke `changed_since` in 9.x. The cursor parameters `before_date` (messages) and `before` (changes) take the `date` and `next_before` values a client received.
 
 **Booleans.** Every field the table marks `boolean` is `true` or `false`. A field that was `0` or `1` becomes `false` or `true`. A field that was already a boolean is listed too, so the harness checks it stays one.
+
+**Ids.** A field the table marks `id-string` is a 64-bit Telegram id. v10 sends it as a string of decimal digits, with a leading `-` for a negative id: `5123456789012345678` becomes `"5123456789012345678"`. Above 2^53, JavaScript's `JSON.parse` rounds a number, so a client read the wrong id. A custom emoji's `document_id` has been a string since 9.3.0 for the same reason.
 
 **Nulls and missing fields.** A null stays null, and a field that 9.14.2 left out stays out. On message routes, `edit_hide` stays an integer (`0`, `1`, or null) to keep compatibility with iOS v0.2.6.
 
@@ -75,6 +77,7 @@ The fourth column is the field's kind in v10. The last column is what 9.14.2 sen
 | `GET` | `/api/chats` | `chats[].last_message_date` | utc-time | no offset |
 | `GET` | `/api/chats` | `chats[].is_forum` | boolean | `0` or `1` |
 | `GET` | `/api/chats` | `chats[].is_archived` | boolean | `0` or `1` |
+| `GET` | `/api/chats` | `chats[].avatar_photo_id` | id-string | JSON number |
 | `GET` | `/api/chats` | `chats[].preview.date` | utc-time | no offset |
 | `GET` | `/api/chats` | `chats[].preview.outgoing` | boolean | boolean |
 | `GET` | `/api/chats` | `has_more` | boolean | boolean |
@@ -84,6 +87,7 @@ The fourth column is the field's kind in v10. The last column is what 9.14.2 sen
 | `GET` | `/api/chats/{chat_ref}` | `last_message_date` | utc-time | not sent |
 | `GET` | `/api/chats/{chat_ref}` | `is_forum` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}` | `is_archived` | boolean | `0` or `1` |
+| `GET` | `/api/chats/{chat_ref}` | `avatar_photo_id` | id-string | JSON number |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].date` | utc-time | no offset |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].edit_date` | utc-time | no offset |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].created_at` | utc-time | no offset |
@@ -284,5 +288,6 @@ These apply to the viewer's own page and to any other client of the API, such as
 4. **Send cursors back as you got them, URL-encoded.** Pass a message's `date` as `before_date` and `next_before` as `before`. Encoding them stays correct for any value.
 5. **Accept both forms during the move.** A rollback to 9.14.2 is supported, so a client that talks to both versions should accept a value with or without an offset and a flag as `0`/`1` or a boolean. It can stop accepting the 9.x forms after v11.
 6. **Compare instants, not strings.** Text order is not time order, even within v10: because zero microseconds are omitted (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`), `2026-01-02T03:04:05.500000Z` sorts before `2026-01-02T03:04:05Z` as text although it is later. Parse timestamps to instants before comparing or sorting them.
+7. **Read `avatar_photo_id` as a string.** It is a string of digits on v10 and a JSON number on 9.x. In JavaScript, keep it a string; `Number(...)` rounds it. A client that talks to both versions should accept both forms.
 
 Request bodies need no change. The routes accept the same input as before.

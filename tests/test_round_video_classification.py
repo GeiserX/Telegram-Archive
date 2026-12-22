@@ -195,19 +195,22 @@ class TestViewerRendersRoundVideos:
 
     def test_a_round_video_is_not_a_dead_gallery_tile(self, html):
         """openMediaItem had no branch for it, so the tile was a silent no-op.
-        It jumps to the message, like the voice tab's tiles do."""
+        Since #988 it opens the media viewer like any clip: the Photos & Videos
+        tab counts it, so the viewer's "of N" must be able to reach it."""
         block = html[html.index("const openMediaItem = (item) =>") :][:900]
         assert "item.type === 'video_note'" in block
-        assert "jumpToMessage(item)" in block
+        assert "jumpToMessage(item)" not in block
+        gallery = html[html.index("const galleryLightboxList = () =>") :][:600]
+        assert "m.type === 'video_note'" in gallery
 
-    def test_a_round_video_never_reaches_the_lightbox(self, html):
+    def test_a_round_video_reaches_the_lightbox_only_from_the_gallery(self, html):
         """The overlay is `<img v-if>` / `<video v-else-if>` with NO `v-else`, so
-        routing a type it cannot render into it produces a black modal with
-        chrome and no media. Round videos have no fullscreen form in any official
-        client, so both the predicate and the navigation list exclude them —
-        and the gallery entry point above sends them elsewhere entirely."""
+        a type routed into it without an arm in the predicate produces a black
+        modal with chrome and no media. The gallery routes round videos in
+        (#988), so the predicate plays them. The chat's own navigation list
+        still leaves them out: in the message list they play in place."""
         predicate = html[html.index("const isLightboxVideo = (msg) => {") :][:300]
-        assert "video_note" not in predicate
+        assert "msg.media?.type === 'video_note'" in predicate
         nav = html[html.index("const mediaMessages = computed(") :][:500]
         assert "video_note" not in nav
 

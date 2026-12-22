@@ -20,9 +20,22 @@ createdb --owner=viewer_test access_test
 createdb messages_test
 createdb chats_test
 createdb search_test
+createdb stats_test
+createdb index_test
+export TA_VIEWER_INDEX_TEST_POSTGRES="postgresql+asyncpg:///index_test?host=$socket&user=fixture"
+export TA_VIEWER_STATS_TEST_POSTGRES="postgresql+asyncpg:///stats_test?host=$socket&user=fixture"
 createdb exports_test
 createdb merge_first
 createdb merge_second
+for suite in skip_media exclude_chat; do
+    for kind in private group channel; do
+        createdb "${suite}_${kind}"
+    done
+done
+createdb skip_include_group
+createdb skip_include_channel
+touch "$socket/delete-fixture"
+export TA_DELETE_TEST_SOCKET="$socket"
 createdb media_test
 touch "$socket/media-fixture"
 export TA_MEDIA_TEST_SOCKET="$socket"
@@ -44,6 +57,7 @@ export TA_MESSAGES_TEST_SOCKET="$socket" TA_ACCESS_TEST_SOCKET="$socket"
 export TA_VIEWER_CHATS_TEST_POSTGRES="postgresql+asyncpg:///chats_test?host=$socket&user=fixture"
 export TA_VIEWER_SEARCH_TEST_POSTGRES="postgresql+asyncpg:///search_test?host=$socket&user=fixture"
 export TA_CLI_EXPORT_TEST_POSTGRES="postgresql://fixture@localhost/exports_test?host=$socket"
+createdb index_conflict
 createdb identity_test
 export TA_CLI_IDENTITY_TEST_SOCKET="$socket"
 touch "$socket/import-store-fixture"

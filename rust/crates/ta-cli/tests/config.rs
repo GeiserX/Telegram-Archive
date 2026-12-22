@@ -237,7 +237,7 @@ fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
     let root = dir.path();
     fs::write(
         root.join(".env"),
-        "DATABASE_PATH=${BACKUP_PATH}/custom.db\n",
+        "DATABASE_PATH=${BACKUP_PATH}/custom.db\nTELEGRAM_API_ID=123456\nTELEGRAM_API_HASH=0123456789abcdef0123456789abcdef\nTELEGRAM_PHONE=+10000000000\n",
     )
     .unwrap();
     let run = |args: &[&str], backup: Option<&std::path::Path>| {
@@ -436,5 +436,27 @@ fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
         stderr_buf.contains("ERROR - Viewer authentication is not configured"),
         "expected ERROR line at viewer startup, got:
 {stderr_buf}"
+    );
+}
+
+#[test]
+fn missing_env_file_reports_file_does_not_exist() {
+    let dir = tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    cmd.current_dir(dir.path()).env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let output = cmd
+        .args(["--env-file", "missing.env", "check-health"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("does not exist") && !err.contains("entity not found"),
+        "missing --env-file message was not plain: {err}"
     );
 }

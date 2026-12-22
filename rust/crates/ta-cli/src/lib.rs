@@ -29,8 +29,17 @@ struct Commands;
 impl Handlers for Commands {
     async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
         let url = Target::resolve(env)?.database_url().map_err(db_error)?;
-        let stamp = ta_db::read_stamp(&url).await.map_err(db_error)?;
-        Ok(match stamp {
+        let status = ta_db::read_migration_status(&url).await.map_err(db_error)?;
+        let pending = status.pending_indexes;
+        if !pending.is_empty() {
+            let noun = if pending.len() == 1 {
+                "index"
+            } else {
+                "indexes"
+            };
+            ta_say::err!("{} {noun} pending: {}", pending.len(), pending.join(", "));
+        }
+        Ok(match status.revision {
             Some(current) if current == ta_db::HEAD => format!("{current} (head)"),
             Some(current) => current,
             None => "unstamped".to_owned(),
@@ -45,10 +54,15 @@ impl Handlers for Commands {
             .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
         // The container launcher migrates before the scheduler writes its
         // heartbeat, and the image's health check reads only that file. Keep
-        // it fresh while SQLite works, so a long first-start migrate is not
-        // reported unhealthy. A migrate that stops working lets it go stale.
-        let beat = (env.get("TA_CONTAINER_MIGRATE") == Some("1"))
-            .then(|| migrate_heartbeat(heartbeat(env).to_owned()));
+        // it fresh while SQLite works or PostgreSQL builds its concurrent
+        // index, so a long first-start migration stays healthy.
+        let target = Target::resolve(env)?;
+        let container_migrate = env.get("TA_CONTAINER_MIGRATE") == Some("1");
+        let existed = match &target {
+            Target::File(path) => path.is_file(),
+            Target::Url(_) => true,
+        };
+        let beat = container_migrate.then(|| migrate_heartbeat(heartbeat(env).to_owned()));
         with_db(env, async |db| {
             let migrated = match beat {
                 Some(beat) => db.migrate_report_with_progress(beat).await,
@@ -60,6 +74,12 @@ impl Handlers for Commands {
             let _ = std::fs::create_dir_all(&root);
             if db.record_migrated_database(&root).await.is_err() {
                 ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
+            }
+            if container_migrate
+                && !existed
+                && let Target::File(path) = &target
+            {
+                ta_say::err!("Created a new, empty archive at {}.", path.display());
             }
             Ok(migrated.warning().into_iter().collect())
         })
@@ -176,10 +196,22 @@ impl Handlers for Commands {
                 ta_merge::MergeError::Refused(reason) => {
                     Failure::Failed(format!("Merge refused: {reason}"))
                 }
-                _ => Failure::Failed(format!("Merge failed: {e}.")),
+                ta_merge::MergeError::CommitUnconfirmed => {
+                    Failure::Failed(format!("Merge failed: {e}."))
+                }
+                _ => Failure::Failed(format!(
+                    "Merge failed: {e}. Nothing was committed to the target database."
+                )),
             })?;
         for line in ta_merge::format_report(&report) {
-            writeln!(ctx.out, "{line}")?;
+            // The merge is over here, committed unless it was a dry run, so a
+            // failed write says nothing about the target.
+            writeln!(ctx.out, "{line}").map_err(|e| match Failure::from(e) {
+                Failure::Failed(reason) => {
+                    Failure::Failed(format!("Merge report failed: {reason}"))
+                }
+                closed => closed,
+            })?;
         }
         Ok(())
     }
@@ -203,7 +235,7 @@ impl Handlers for Commands {
                 .await
                 .map_err(|e| match e {
                     ta_import::Error::Io(_) | ta_import::Error::Storage(_) => {
-                        Failure::failed("Import failed while reading or storing the export.")
+                        Failure::failed("Cannot read or store the export.")
                     }
                     _ => Failure::Failed(format!("Import failed: {e}")),
                 })
@@ -335,4 +367,85 @@ pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
     )
     .await;
     code.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
+    use std::{io::Write, path::Path};
+
+    /// A stdout whose disk is full, not a reader that went away.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn sql(file: &Path, sql: &'static str) -> i64 {
+        let mut db = SqliteConnectOptions::new()
+            .filename(file)
+            .connect()
+            .await
+            .unwrap();
+        let count = sqlx::query_scalar(sql)
+            .fetch_optional(&mut db)
+            .await
+            .unwrap();
+        sqlx::Connection::close(db).await.unwrap();
+        count.unwrap_or_default()
+    }
+
+    async fn archive(root: &Path, user: &'static str) -> std::path::PathBuf {
+        std::fs::create_dir_all(root).unwrap();
+        let file = root.join("telegram_backup.db");
+        let url = Target::File(file.clone()).database_url().unwrap();
+        let db = ta_db::Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        db.close().await;
+        sql(&file, user).await;
+        file
+    }
+
+    #[tokio::test]
+    async fn a_merge_whose_report_cannot_be_written_does_not_deny_its_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let source = archive(
+            &root.path().join("source"),
+            "UPDATE accounts SET telegram_user_id=99 WHERE id=1",
+        )
+        .await;
+        let target = archive(
+            &root.path().join("backups"),
+            "UPDATE accounts SET telegram_user_id=88 WHERE id=1",
+        )
+        .await;
+        let mut env = Environment::from_map([
+            ("BACKUP_PATH", root.path().join("backups").to_str().unwrap()),
+            ("SESSION_DIR", root.path().join("session").to_str().unwrap()),
+        ]);
+        let mut err = Vec::new();
+        let code = ta_command::run(
+            "telegram-archive",
+            ["merge", "--source", source.to_str().unwrap()],
+            &mut env,
+            &mut Commands,
+            &mut Full,
+            &mut err,
+        )
+        .await;
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1, "{err}");
+        // The merge itself is in the target.
+        assert_eq!(sql(&target, "SELECT count(*) FROM accounts").await, 2);
+        assert_eq!(
+            err.lines().last(),
+            Some("Merge report failed: I/O error (no storage space)"),
+        );
+    }
 }

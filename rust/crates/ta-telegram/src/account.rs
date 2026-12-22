@@ -443,7 +443,10 @@ impl Account {
         if let Some(staged) = crate::telethon::stage_if_missing(dir, stop.as_mut()).await? {
             // The trial client never outlives this block. It runs on the
             // staged store, which cannot move while open.
-            let mut trial = Self::start(&staged.path(), &options, false).await?;
+            let session =
+                crate::store::open_at(&staged.path(), false, &crate::telethon::store_dir(dir))
+                    .await?;
+            let mut trial = Self::start_prepared(session, &options).await?;
             let checked = tokio::select! {
                 biased;
                 checked = trial.verify(phone) => checked,
@@ -500,7 +503,11 @@ impl Account {
         let dir = &crate::telethon::store_dir(dir);
         // Refuse an unsupported proxy before any store is created.
         options.validate_proxy()?;
-        let session = Arc::new(crate::store::open(dir, fresh).await?);
+        Self::start_prepared(crate::store::open(dir, fresh).await?, options).await
+    }
+
+    async fn start_prepared(session: Store, options: &Options) -> Result<Self> {
+        let session = Arc::new(session);
         match Self::start_on(session.clone(), options).await {
             Ok(account) => Ok(account),
             Err(e) => {
