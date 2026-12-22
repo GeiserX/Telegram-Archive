@@ -70,7 +70,13 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
         }
         _ => match rest[..end].rfind('@') {
             Some(at) => (&rest[..at], None, &rest[at + 1..]),
-            None => return Ok(rest.to_owned()),
+            None => {
+                let before_query = rest.split_once('?').map_or(rest, |(h, _)| h);
+                if before_query.contains('@') {
+                    return Err(Error::AmbiguousUrl);
+                }
+                return Ok(rest.to_owned());
+            }
         },
     };
     // `db.invalid?sslmode=require&application_name=a@other.example` reads
@@ -79,10 +85,19 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
     if user.contains('?') {
         return Err(Error::AmbiguousUrl);
     }
-    // `make_url` would read a later raw `@` as part of the host name, which
-    // no server has, so 9.x could not connect with such a URL either.
-    if host[..host.find(['/', '?']).unwrap_or(host.len())].contains('@') {
-        return Err(Error::InvalidUrl);
+    // Refuse any raw `@` remaining before `?` (host or database path), and
+    // refuse `password@X?...@...` when there is no `/` before `?` so a raw `@`
+    // in a password cannot shift into the host, database name, or query.
+    let (before_query, after_query) = match host.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (host, None),
+    };
+    if before_query.contains('@')
+        || (password.is_some()
+            && !before_query.contains('/')
+            && after_query.is_some_and(|q| q.contains('@')))
+    {
+        return Err(Error::AmbiguousUrl);
     }
     let encode = |raw: &str| {
         let decoded = percent_decode_str(raw).decode_utf8_lossy();
@@ -388,7 +403,7 @@ fn a_database_path_before_the_query_keeps_host_and_tls_mode() {
 fn a_login_with_a_port_and_a_query_keeps_host_and_tls_mode() {
     use sqlx::postgres::PgSslMode;
     let opts = postgres_options(
-        "postgresql://user:pw@db.invalid:5432?sslmode=require&application_name=a@b",
+        "postgresql://user:pw@db.invalid:5432/db?sslmode=require&application_name=a@b",
     )
     .unwrap();
     assert_eq!(
@@ -410,6 +425,39 @@ fn a_password_holding_a_query_keeps_the_9x_split() {
     // A port-like password with no `?` reads as no query, so it splits as 9.x did.
     let opts = postgres_options("postgresql://user:1234/abc@db.invalid/db").unwrap();
     assert!(format!("{opts:?}").contains(r#"password: Some("1234/abc")"#));
+}
+
+#[test]
+fn valid_forms_keep_connecting_and_db_name_at_is_refused() {
+    // User with raw `@`
+    let u = postgres_options("postgresql://us@er:pw@db.invalid/archive").unwrap();
+    assert_eq!(
+        (u.get_username(), u.get_host(), u.get_database()),
+        ("us@er", "db.invalid", Some("archive"))
+    );
+    // Password with raw `/`, `?`, or `#` and no second `@`
+    for url in [
+        "postgresql://user:p/w@db.invalid/archive",
+        "postgresql://user:p?w@db.invalid/archive",
+        "postgresql://user:p#w@db.invalid/archive",
+        "postgresql://user:p%40ss@db.invalid/archive",
+        "postgresql://user:pw@db.invalid/d%40b",
+        "postgresql+asyncpg://user@/archive?host=%2Ftmp%2Fpg",
+        "postgresql://user:pw@db.invalid/archive?application_name=a@b",
+    ] {
+        assert!(postgres_options(url).is_ok(), "must keep connecting: {url}");
+    }
+    // Raw `@` in password (host shift) and raw `@` in database name are both refused
+    for refused in [
+        "postgresql://user:p@ss@db.invalid/archive",
+        "postgresql://user:pw@db.invalid/d@b",
+    ] {
+        assert_eq!(
+            postgres_options(refused).unwrap_err(),
+            Error::AmbiguousUrl,
+            "{refused}"
+        );
+    }
 }
 
 #[test]
@@ -713,18 +761,62 @@ fn sqlx_cause(error: &sqlx::Error) -> String {
     }
 }
 
+fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Name a server without its password or query string.
 fn postgres_target(opts: &PgConnectOptions) -> String {
     let host = match opts.get_socket() {
-        Some(socket) => socket.display().to_string(),
-        None => opts.get_host().to_owned(),
+        Some(socket) => sanitize_display(&socket.display().to_string()),
+        None => sanitize_display(opts.get_host()),
     };
     format!(
         "{}@{host}:{}/{}",
-        opts.get_username(),
+        sanitize_display(opts.get_username()),
         opts.get_port(),
-        opts.get_database().unwrap_or_default()
+        sanitize_display(opts.get_database().unwrap_or_default())
     )
+}
+
+/// Format a database URL strictly from its parsed connection options, with no
+/// password, no query string, and control characters replaced by spaces.
+pub fn safe_database_location(url: &str) -> String {
+    if let Ok(opts) = postgres_options(url) {
+        let host = match opts.get_socket() {
+            Some(socket) => sanitize_display(&socket.display().to_string()),
+            None => {
+                let h = sanitize_display(opts.get_host());
+                if h.contains(':') && !h.starts_with('[') {
+                    format!("[{h}]")
+                } else {
+                    h
+                }
+            }
+        };
+        return format!(
+            "postgresql://{}:***@{host}:{}/{}",
+            sanitize_display(opts.get_username()),
+            opts.get_port(),
+            sanitize_display(opts.get_database().unwrap_or_default())
+        );
+    }
+    if let Some(("sqlite" | "sqlite+aiosqlite", rest)) = url.split_once(':') {
+        let target = sqlite_target(rest);
+        let path = target.split_once('?').map_or(target, |(p, _)| p);
+        if !path.is_empty()
+            && let Ok(opts) = SqliteConnectOptions::from_str(target)
+        {
+            return match sqlite_file(&opts) {
+                Ok(Some(file)) => sanitize_display(&file.display().to_string()),
+                Ok(None) => ":memory:".to_owned(),
+                Err(_) => "<database URL hidden>".to_owned(),
+            };
+        }
+    }
+    "<database URL hidden>".to_owned()
 }
 
 pub(crate) fn sqlite_target(rest: &str) -> &str {

@@ -43,6 +43,7 @@ pub fn parse_backoff_seconds(raw: &str) -> Option<std::time::Duration> {
         .filter(|v| v.is_finite())
         .and_then(|v| std::time::Duration::try_from_secs_f64(v.max(0.0)).ok())
 }
+pub use env::dotenv_disabled;
 use env::{Env, integer};
 pub use filters::{
     AccountFilters, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,

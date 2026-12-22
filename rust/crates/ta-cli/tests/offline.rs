@@ -161,15 +161,20 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     let root = tempfile::tempdir().unwrap();
     let backups = root.path().to_str().unwrap();
     let f = Fixture::new();
-    let out = invoke(
+    let (out, err) = invoke(
         f.base_command()
             .env("DATABASE_URL", &url)
             .env("BACKUP_PATH", backups)
             .arg("migrate"),
         0,
-    )
-    .0;
+    );
     assert!(out.contains("up to date"), "{out}");
+    assert!(
+        err.contains(&format!(
+            "Database: postgresql://fixture:***@{socket}:5432/identity_test"
+        )),
+        "migrate stderr did not log PostgreSQL database location: {err}"
+    );
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
     // The offline check cannot read the schema without connecting, so it
     // never confirms a PostgreSQL marker.
@@ -2137,6 +2142,17 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
     ));
     let bad_pw = format!("bd{tag}pw");
     url_cases.push((format!("host=127.0.0.1 password={bad_pw}"), vec![bad_pw]));
+    for (suffix, template) in [
+        ("a", "postgresql:///alice:{}@127.0.0.1:1/archive"),
+        ("b", "postgresql://al/ice:{}@127.0.0.1:1/archive"),
+        ("c", "postgresql://alice:p@{}/rt@127.0.0.1:1/archive"),
+        ("d", "postgresql://alice:p@{}?rt@127.0.0.1:1/archive"),
+        ("e", "postgresql://alice:p@{}?host=rt@127.0.0.1:1/archive"),
+        ("f", "postgresql://alice:p@{}?user=rt@127.0.0.1:1/archive"),
+    ] {
+        let tok = format!("ra{tag}{suffix}z");
+        url_cases.push((template.replace("{}", &tok), vec![tok]));
+    }
 
     let check_no_leak = |out: &std::process::Output, secrets: &[String], ctx: &str| {
         let combined = format!(
@@ -2190,23 +2206,42 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         }
     }
 
-    // Failing connection path via `stats` (exercises driver connect error)
-    for idx in [0usize, 14, 15, 19, 20] {
+    // Failing connection path via `stats`, `backup`, and `viewer` (exercises driver connect error)
+    let len = url_cases.len();
+    for idx in [
+        0usize,
+        14,
+        15,
+        19,
+        20,
+        len - 6,
+        len - 5,
+        len - 4,
+        len - 3,
+        len - 2,
+        len - 1,
+    ] {
         let (url, secrets) = &url_cases[idx];
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
-        cmd.current_dir(f.0.path()).env_clear();
-        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
+        for args in [&["stats"][..], &["backup"][..], &["viewer"][..]] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+            cmd.current_dir(f.0.path()).env_clear();
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
             }
+            cmd.env("TZ", "UTC")
+                .env("TA_CONTAINER", "1")
+                .env("DATABASE_TIMEOUT", "1")
+                .env("DATABASE_URL", url)
+                .env("ALLOW_ANONYMOUS_VIEWER", "true")
+                .args(args);
+            let out = cmd.output().unwrap();
+            assert!(
+                !out.status.success(),
+                "unreachable/invalid DB should fail: {args:?} {url}"
+            );
+            check_no_leak(&out, secrets, &format!("{args:?} url={url}"));
         }
-        cmd.env("TZ", "UTC")
-            .env("TA_CONTAINER", "1")
-            .env("DATABASE_TIMEOUT", "1")
-            .env("DATABASE_URL", url)
-            .args(["stats"]);
-        let out = cmd.output().unwrap();
-        assert!(!out.status.success(), "unreachable DB should fail: {url}");
-        check_no_leak(&out, secrets, &format!("stats url={url}"));
     }
 }

@@ -321,9 +321,12 @@ async fn regenerating_after_deleting_db_and_media_refreshes_identity_marker() ->
         .output()?;
     assert!(second.status.success(), "{second:?}");
 
-    let config = ta_config::Config::from_map([("BACKUP_PATH", backups.to_str().unwrap())])?;
+    let url = ta_db::sqlite_url(&backups.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    let matched = db.backup_database_matches(&backups).await?;
+    db.close().await;
     assert_eq!(
-        ta_db::Database::configured_backup_matches(&config)?,
+        matched,
         Some(true),
         "regenerated demo must refresh .telegram-archive-database.json for the new file id"
     );

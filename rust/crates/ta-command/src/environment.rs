@@ -91,13 +91,7 @@ impl Environment {
     }
 
     fn discover(&mut self, start: PathBuf, err: &mut dyn io::Write) -> io::Result<()> {
-        if matches!(
-            self.get("PYTHON_DOTENV_DISABLED")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "t" | "yes" | "y"
-        ) {
+        if ta_config::dotenv_disabled(self.get("PYTHON_DOTENV_DISABLED").unwrap_or_default()) {
             return Ok(());
         }
         for dir in fs::canonicalize(start)?.ancestors() {

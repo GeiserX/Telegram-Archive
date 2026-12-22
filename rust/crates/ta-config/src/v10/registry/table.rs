@@ -126,7 +126,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "DATABASE_URL",
         None,
-        "Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings.",
+        "Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings. Percent-encode `@` in a database name as `%40`.",
     )
     .hidden(),
     row(

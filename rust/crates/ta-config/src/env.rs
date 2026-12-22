@@ -302,7 +302,7 @@ ROOT
     assert_eq!(env.get("ROOT"), None);
 }
 
-pub(crate) fn dotenv_disabled(value: &str) -> bool {
+pub fn dotenv_disabled(value: &str) -> bool {
     matches!(
         value.to_lowercase().as_str(),
         "1" | "true" | "t" | "yes" | "y"

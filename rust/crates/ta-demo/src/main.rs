@@ -130,6 +130,27 @@ fn publish_dir(src: &Path, dest: &Path, replace: bool) -> Result<()> {
     Ok(())
 }
 
+fn is_same_sqlite_identity(marker_path: &Path, expected_db: &Path) -> bool {
+    let Ok(bytes) = fs::read(marker_path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if value["kind"].as_str() != Some("sqlite") {
+        return false;
+    }
+    let Some(saved_file) = value["file"].as_str() else {
+        return false;
+    };
+    let expected = expected_db
+        .parent()
+        .and_then(|d| fs::canonicalize(d).ok())
+        .and_then(|d| expected_db.file_name().map(|n| d.join(n)))
+        .unwrap_or_else(|| expected_db.to_path_buf());
+    expected.to_str() == Some(saved_file)
+}
+
 impl Stage {
     fn publish(self) -> Result<()> {
         let src = self.dir.path();
@@ -161,9 +182,13 @@ impl Stage {
             dirs.push((src.join("media"), media));
         }
 
+        let has_demo_sig = entry(&dest.join(MARKER))?
+            .is_some_and(|m| m.is_file() && m.len() == SIGNATURE.len() as u64)
+            && fs::read(dest.join(MARKER)).is_ok_and(|b| b == SIGNATURE);
         let mut moved = Vec::new();
         let mut marked = false;
         let mut identified = false;
+        let mut saved_identity: Option<Vec<u8>> = None;
         let result = (|| -> Result<()> {
             for (from, to) in &dirs {
                 publish_dir(from, to, false)?;
@@ -173,17 +198,26 @@ impl Stage {
                 fs::hard_link(src.join(MARKER), dest.join(MARKER))?;
                 marked = true;
             }
-            if entry(&dest.join(DB_IDENTITY))?.is_none() && entry(&src.join(DB_IDENTITY))?.is_some()
-            {
-                fs::hard_link(src.join(DB_IDENTITY), dest.join(DB_IDENTITY))?;
-                identified = true;
+            if entry(&src.join(DB_IDENTITY))?.is_some() {
+                let dest_id = dest.join(DB_IDENTITY);
+                if entry(&dest_id)?.is_none() {
+                    fs::hard_link(src.join(DB_IDENTITY), &dest_id)?;
+                    identified = true;
+                } else if has_demo_sig && is_same_sqlite_identity(&dest_id, &dest.join(DB)) {
+                    saved_identity = Some(fs::read(&dest_id)?);
+                    fs::remove_file(&dest_id)?;
+                    fs::hard_link(src.join(DB_IDENTITY), &dest_id)?;
+                    identified = true;
+                }
             }
             // Make the closed database visible last, without replacing a winner.
             fs::hard_link(src.join(DB), dest.join(DB))?;
             Ok(())
         })();
         if result.is_err() {
-            if identified {
+            if let Some(old_bytes) = saved_identity {
+                let _ = fs::write(dest.join(DB_IDENTITY), old_bytes);
+            } else if identified {
                 let _ = fs::remove_file(dest.join(DB_IDENTITY));
             }
             if marked {
@@ -422,6 +456,35 @@ mod tests {
         assert!(stage.publish().is_err());
         assert!(!backup.join(DB_IDENTITY).exists());
         assert!(!backup.join(MARKER).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publication_restores_previous_demo_identity_marker() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let backup = temp.path().join("backups");
+        fs::create_dir_all(&backup)?;
+        fs::write(backup.join(MARKER), SIGNATURE)?;
+        let expected_db = backup.canonicalize()?.join(DB);
+        let old_marker = serde_json::json!({
+            "kind": "sqlite",
+            "file": expected_db.to_str().unwrap(),
+            "revision": ta_db::HEAD,
+            "identity": {"device": 1, "inode": 1}
+        })
+        .to_string();
+        fs::write(backup.join(DB_IDENTITY), &old_marker)?;
+        let stage = prepare(Args {
+            data_dir: temp.path().to_owned(),
+            force: false,
+        })?;
+        fs::create_dir_all(stage.dir.path().join("media/7"))?;
+        fs::write(
+            stage.dir.path().join(DB_IDENTITY),
+            r#"{"kind":"sqlite","new":true}"#,
+        )?;
+        assert!(stage.publish().is_err());
+        assert_eq!(fs::read_to_string(backup.join(DB_IDENTITY))?, old_marker);
         Ok(())
     }
 }

@@ -104,40 +104,7 @@ impl Target {
     pub fn safe_location(&self) -> String {
         match self {
             Self::File(file) => file.display().to_string(),
-            Self::Url(url) => {
-                if let Ok(opts) = ta_db::postgres_options(url) {
-                    let host = match opts.get_socket() {
-                        Some(socket) => socket.display().to_string(),
-                        None => {
-                            let h = opts.get_host();
-                            if h.contains(':') && !h.starts_with('[') {
-                                format!("[{h}]")
-                            } else {
-                                h.to_owned()
-                            }
-                        }
-                    };
-                    return format!(
-                        "postgresql://{}:***@{host}:{}/{}",
-                        opts.get_username(),
-                        opts.get_port(),
-                        opts.get_database().unwrap_or_default()
-                    );
-                }
-                if let Some(("sqlite" | "sqlite+aiosqlite", rest)) = url.split_once(':') {
-                    let target = rest
-                        .strip_prefix("///")
-                        .or_else(|| rest.strip_prefix("//"))
-                        .unwrap_or(rest);
-                    let path = target.split_once('?').map_or(target, |(p, _)| p);
-                    if !path.is_empty()
-                        && let Ok(opts) = path.parse::<sqlx::sqlite::SqliteConnectOptions>()
-                    {
-                        return opts.get_filename().display().to_string();
-                    }
-                }
-                "<database URL hidden>".to_owned()
-            }
+            Self::Url(url) => ta_db::safe_database_location(url),
         }
     }
 
@@ -397,9 +364,10 @@ mod tests {
                 .safe_location(),
             "postgresql://alice:***@[::1]:5433/archive"
         );
-        assert_eq!(
-            Target::Url("sqlite:///my_archive.db?mode=rw".into()).safe_location(),
-            "my_archive.db"
+        let sq_shown = Target::Url("sqlite:///my_archive.db?mode=rw".into()).safe_location();
+        assert!(
+            sq_shown.ends_with("my_archive.db") && !sq_shown.contains("?"),
+            "unexpected sqlite location: {sq_shown}"
         );
         assert_eq!(
             Target::Url("sqlite:///x.db?mode=memory".into()).safe_location(),

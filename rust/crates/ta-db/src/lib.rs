@@ -12,6 +12,7 @@ mod stamp;
 mod startup;
 mod viewer;
 
+pub use connect::safe_database_location;
 pub use connect::{
     MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
 };
@@ -84,7 +85,7 @@ pub enum Error {
     #[error("unsupported DB_TYPE '{0}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL.")]
     InvalidDbType(String),
     #[error(
-        "ambiguous archive database URL: it reads both as a host with a query and as a login on another host. Percent-encode the user name and password: ? as %3F and @ as %40"
+        "ambiguous archive database URL: it reads both as a host with a query and as a login on another host. Percent-encode the user name, password and database name: ? as %3F and @ as %40"
     )]
     AmbiguousUrl,
     #[error(
