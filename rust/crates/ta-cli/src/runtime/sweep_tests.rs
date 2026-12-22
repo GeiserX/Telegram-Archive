@@ -385,10 +385,20 @@ async fn replay_reports_zero_new_messages_in_the_summary() {
 
 #[tokio::test]
 async fn rejected_one_shot_backup_explains_how_to_replace_the_login() {
-    let sweeps = Recorder { unauthorized:true, ..Default::default() };
-    let mut err=Vec::new();
-    assert!(sweep_with(&sweeps, &[1], None, &mut Vec::new(), &mut err).await.is_err());
-    let err=String::from_utf8(err).unwrap();
-    assert!(err.contains(&signed_out(1)), "rejected sweep omitted login steps: {err}");
+    let sweeps = Recorder {
+        unauthorized: true,
+        ..Default::default()
+    };
+    let mut err = Vec::new();
+    assert!(
+        sweep_with(&sweeps, &[1], None, &mut Vec::new(), &mut err)
+            .await
+            .is_err()
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.contains(&signed_out(1)),
+        "rejected sweep omitted login steps: {err}"
+    );
     assert_eq!(sweeps.log(), ["shutdown 1"]);
 }

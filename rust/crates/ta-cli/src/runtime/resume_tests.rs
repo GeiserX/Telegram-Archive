@@ -154,21 +154,39 @@ fn a_logged_out_session_reports_the_9x_sign_in_message() {
 
 #[tokio::test]
 async fn missing_second_store_explains_single_account_auth() {
-    const CHILD:&str="TA_TEST_SECOND_MISSING_STORE";
+    const CHILD: &str = "TA_TEST_SECOND_MISSING_STORE";
     if std::env::var_os(CHILD).is_some() {
-        let dir=tempfile::tempdir().unwrap();
-        let cfg=Config::from_map([
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::from_map([
             ("SESSION_DIR", dir.path().to_str().unwrap()),
-            ("TG_ACCOUNT_1_API_ID","1"),("TG_ACCOUNT_1_API_HASH","example"),("TG_ACCOUNT_1_PHONE_NUMBER","+10000000001"),
-            ("TG_ACCOUNT_2_API_ID","2"),("TG_ACCOUNT_2_API_HASH","example"),("TG_ACCOUNT_2_PHONE_NUMBER","+10000000002"),
-        ]).unwrap();
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "example"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+            ("TG_ACCOUNT_2_API_ID", "2"),
+            ("TG_ACCOUNT_2_API_HASH", "example"),
+            ("TG_ACCOUNT_2_PHONE_NUMBER", "+10000000002"),
+        ])
+        .unwrap();
         std::fs::create_dir_all(&cfg.account(1).unwrap().session_path).unwrap();
-        assert!(resume(&cfg,2).await.is_err());
+        assert!(resume(&cfg, 2).await.is_err());
         return;
     }
-    let out=std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact","runtime::resume_tests::missing_second_store_explains_single_account_auth","--nocapture"])
-        .env(CHILD,"1").output().unwrap();
-    let err=String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && err.contains("Account 2:") && err.contains("Configure only this account") && err.contains(AUTH_COMMAND) && !err.contains("unused session name"),"other accounts block auth: {err}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::resume_tests::missing_second_store_explains_single_account_auth",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success()
+            && err.contains("Account 2:")
+            && err.contains("Configure only this account")
+            && err.contains(AUTH_COMMAND)
+            && !err.contains("unused session name"),
+        "other accounts block auth: {err}"
+    );
 }
