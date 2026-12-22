@@ -3,7 +3,7 @@
 use crate::{dialogs::Dialog, migrations};
 use ta_backup::Result;
 use ta_config::Ids;
-use ta_db::{Database, SenderProfile, Stamp, fill};
+use ta_db::{Database, SenderProfile, Stamp, fill, update};
 
 pub(crate) struct Store {
     pub db: Database,
@@ -140,29 +140,37 @@ impl Store {
         let known = details.is_some();
         let (description, count) = details.unwrap_or_default();
         let deleted = d.deleted.then(|| ta_clock::now().naive_utc());
-        let preserve = private
-            && (d.deleted
-                || (d.name.is_empty()
-                    && [&d.last, &d.username, &d.phone]
-                        .iter()
-                        .all(|v| v.as_deref().is_none_or(str::is_empty))));
-        let partial = private && d.partial && !preserve;
+        // Any other chat has no person, and its row keeps these fields.
+        let person = if private {
+            SenderProfile {
+                first: Some(d.name.clone()),
+                last: d.last.clone(),
+                username: d.username.clone(),
+                phone: d.phone.clone(),
+                bot: d.kind.is_bot,
+                deleted: d.deleted,
+                partial: d.partial,
+            }
+        } else {
+            SenderProfile::default()
+        };
+        let ([first, last, username], mode) = person.stored();
         with_pool!(self.db, p, {
             let mut tx = p.begin().await?;
             sqlx::query(concat!(
                 "UPDATE chats SET
-                username=CASE WHEN $3=1 THEN username WHEN $12=1 THEN ",
-                fill!("username", "$4"),
-                " ELSE $4 END,
-                last_name=CASE WHEN $3=1 THEN last_name WHEN $12=1 THEN ",
-                fill!("last_name", "$5"),
-                " ELSE $5 END,
-                phone=CASE WHEN $3=1 THEN phone WHEN $12=1 THEN ",
-                fill!("phone", "$6"),
-                " ELSE $6 END,
-                first_name=CASE WHEN $12=1 THEN ",
-                fill!("first_name", "$13"),
-                " ELSE first_name END,
+                first_name=",
+                update!("first_name", "$12", "$3", "first_name"),
+                ",
+                last_name=",
+                update!("last_name", "$5", "$3", "last_name"),
+                ",
+                username=",
+                update!("username", "$4", "$3", "username"),
+                ",
+                phone=",
+                update!("phone", "$6", "$3", "COALESCE(NULLIF($6,''),phone)"),
+                ",
                 account_deleted_at=COALESCE(account_deleted_at,$7),
                 participants_count=COALESCE($8,participants_count),is_archived=$9,
                 description=CASE WHEN $10=1 THEN $11 ELSE description END
@@ -170,17 +178,16 @@ impl Store {
             ))
             .bind(self.account)
             .bind(chat)
-            .bind(i32::from(!private || preserve))
-            .bind(&d.username)
-            .bind(&d.last)
-            .bind(&d.phone)
+            .bind(mode)
+            .bind(username)
+            .bind(last)
+            .bind(&person.phone)
             .bind(deleted.map(Stamp))
             .bind(count)
             .bind(i32::from(d.archived))
             .bind(i32::from(known))
             .bind(&description)
-            .bind(i32::from(partial))
-            .bind(&d.name)
+            .bind(first)
             .execute(&mut *tx)
             .await?;
             // A deleted account sends no more messages, so no sender write
@@ -188,14 +195,7 @@ impl Store {
             // the users row, keeps the archived names, and keeps the phone
             // unless the dialog carries one. Other profiles come from senders.
             if private && let Some(now) = deleted {
-                let profile = SenderProfile {
-                    phone: d.phone.clone(),
-                    bot: d.kind.is_bot,
-                    deleted: true,
-                    partial: d.partial,
-                    ..Default::default()
-                };
-                profile.save(&mut *tx, chat, Stamp(now)).await?;
+                person.save(&mut *tx, chat, Stamp(now)).await?;
             }
             tx.commit().await?;
         });

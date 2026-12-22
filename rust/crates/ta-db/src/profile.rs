@@ -30,27 +30,49 @@ macro_rules! fill {
     };
 }
 
-// $9 says what happens to a stored field: 0 the new value replaces it, 1 it
-// changes only when it is blank, 2 it stays, except for a phone that is sent.
+/// SQL for a stored field, given the column, the new value, the parameter with the
+/// mode from [`SenderProfile::stored`] and what mode 2 leaves. Import [`fill`] too.
+#[macro_export]
+#[rustfmt::skip]
+macro_rules! update {
+    ($stored:literal, $new:literal, $mode:literal, $kept:expr) => {
+        concat!("CASE ", $mode, " WHEN 0 THEN NULLIF(", $new, ",'') WHEN 1 THEN ", fill!($stored, $new), " ELSE ", $kept, " END")
+    };
+}
+
 const SAVE: &str = concat!(
     "INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at,created_at,updated_at)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8) ON CONFLICT(id) DO UPDATE SET
-     first_name=CASE $9 WHEN 0 THEN NULLIF($2,'') WHEN 1 THEN ", fill!("users.first_name", "$2"), " ELSE users.first_name END,
-     last_name=CASE $9 WHEN 0 THEN NULLIF($3,'') WHEN 1 THEN ", fill!("users.last_name", "$3"), " ELSE users.last_name END,
-     username=CASE $9 WHEN 0 THEN NULLIF($4,'') WHEN 1 THEN ", fill!("users.username", "$4"), " ELSE users.username END,
-     phone=CASE $9 WHEN 0 THEN NULLIF($5,'') WHEN 1 THEN ", fill!("users.phone", "$5"), " ELSE COALESCE(NULLIF($5,''),users.phone) END,
+     first_name=", update!("users.first_name", "$2", "$9", "users.first_name"), ",
+     last_name=", update!("users.last_name", "$3", "$9", "users.last_name"), ",
+     username=", update!("users.username", "$4", "$9", "users.username"), ",
+     phone=", update!("users.phone", "$5", "$9", "COALESCE(NULLIF($5,''),users.phone)"), ",
      is_bot=CASE WHEN $9=1 AND users.is_bot=1 THEN 1 ELSE excluded.is_bot END,
      account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
      updated_at=excluded.updated_at"
 );
 
 impl SenderProfile {
-    /// Add the person, or bring the stored row up to date. A full profile
-    /// replaces every field, so a name or username that the person removed is
-    /// cleared. A partial one only fills blank fields. A deleted account brings no
-    /// name. As in 9.15.1, a deleted or completely unnamed one keeps the archived
-    /// names, and the phone unless it carries one. All accounts share this table
-    /// and no account lock covers it, so one statement decides on the row as it is.
+    /// The first name, last name and username to store, and what happens to a stored
+    /// field. 0: the new value replaces it, so a name or username that the person
+    /// removed is cleared. 1, for a partial profile: it changes only when it is
+    /// blank. 2, as in 9.15.1 for a deleted or completely unnamed one: it stays,
+    /// except for a phone that is sent. A deleted account brings no name.
+    pub fn stored(&self) -> ([Option<String>; 3], i32) {
+        let names =
+            [&self.first, &self.last, &self.username].map(|n| n.clone().filter(|_| !self.deleted));
+        let unnamed = names.iter().all(|n| n.as_deref().is_none_or(str::is_empty));
+        let mode = if self.partial {
+            1
+        } else {
+            2 * i32::from(unnamed)
+        };
+        (names, mode)
+    }
+
+    /// Add the person, or bring the stored row up to date. All accounts share this
+    /// table and no account lock covers it, so one statement decides on the row as
+    /// it is.
     pub async fn save<'c, DB: Database>(
         &self,
         connection: impl Executor<'c, Database = DB>,
@@ -66,15 +88,7 @@ impl SenderProfile {
         for<'q> Option<String>: Encode<'q, DB>,
         String: Type<DB>,
     {
-        let names =
-            [&self.first, &self.last, &self.username].map(|n| n.clone().filter(|_| !self.deleted));
-        let unnamed = names.iter().all(|n| n.as_deref().is_none_or(str::is_empty));
-        let mode = if self.partial {
-            1
-        } else {
-            2 * i32::from(unnamed)
-        };
-        let [first, last, username] = names;
+        let ([first, last, username], mode) = self.stored();
         sqlx::query(SAVE)
             .bind(id)
             .bind(first)
