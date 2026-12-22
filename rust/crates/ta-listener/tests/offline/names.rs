@@ -539,6 +539,27 @@ async fn a_deleted_sender_gives_no_name() {
     assert_eq!(scalar(&p, q).await, 1);
 }
 
+/// The update itself can carry the deleted sender. The name from this account's
+/// private chat with them is no name for that message either.
+#[tokio::test]
+async fn a_deleted_sender_in_the_update_gives_no_name() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut private = batch(vec![new(msg(USER, 9, "private"))]);
+    private.1.push(user(USER, "Before").into());
+    l.apply(&mut Offline, &private).await.unwrap();
+    let mut gone = user(USER, "");
+    gone.first_name = None;
+    gone.deleted = true;
+    let mut group = bare(1);
+    group.1.push(gone.into());
+    l.apply(&mut Offline, &group).await.unwrap();
+    let client = Client::default();
+    l.sender_lookup().unwrap().settle(&client).await;
+    assert!(client.users().is_empty());
+    assert_eq!(names(&p).await, [(1, None), named(9, "Before")]);
+}
+
 /// The account's own group, so that service messages are followed from the start.
 const ACTIONS: &[(&str, &str)] = &[("LISTEN_CHAT_ACTIONS", "true"), ("INCLUDE_CHAT_IDS", "-9")];
 
