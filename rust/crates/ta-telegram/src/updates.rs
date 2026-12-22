@@ -2462,18 +2462,31 @@ mod tests {
                 "WARNING - telegram_archive.update_state - Telegram dropped {text}; new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost"
             )
         };
+        let update = || {
+            // No sequence number: the library must not look for a gap.
+            UpdatesLike::Updates(Updates::Updates(types::Updates {
+                updates: vec![],
+                users: vec![],
+                chats: vec![],
+                date: 123,
+                seq: 0,
+            }))
+        };
+        let limit = Duration::from_secs(20);
         let log = ta_say::capture();
         let long = types::updates::DifferenceTooLong { pts: 900 };
         let _ = MessageBoxes::load(state).apply_difference(long.into());
-        tx.try_send(envelope(vec![])).unwrap();
+        tx.try_send(update()).unwrap();
         for _ in 0..2 {
-            listener.batch().await.unwrap();
+            let batch = tokio::time::timeout(limit, listener.batch());
+            batch.await.unwrap().unwrap();
         }
         let account = line("the account replay as too long (pts 42→900)");
         assert_eq!(log.take(), [account]);
         listener.ack().await.unwrap();
-        tx.try_send(envelope(vec![])).unwrap();
-        listener.batch().await.unwrap();
+        tx.try_send(update()).unwrap();
+        let batch = tokio::time::timeout(limit, listener.batch());
+        batch.await.unwrap().unwrap();
         assert_eq!(log.take(), Vec::<String>::new());
 
         let chats = [types::ChannelForbidden {
