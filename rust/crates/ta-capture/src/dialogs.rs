@@ -324,7 +324,9 @@ impl Catalog {
                 let d = &self.peers[&id];
                 User {
                     id,
-                    first_name: if d.category() == "private" && !d.deleted {
+                    // Without a name the writer keeps the stored one, and
+                    // `describe` fills a missing one from a partial user.
+                    first_name: if d.category() == "private" && !d.deleted && !d.partial {
                         d.name.clone()
                     } else {
                         String::new()

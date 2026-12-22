@@ -10,7 +10,7 @@ mod messages;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use db::{Sql, Tx, checked, execute, now, rows, storage_error, transaction};
 use std::path::Path;
-use ta_db::Database;
+use ta_db::{Database, SenderProfile};
 use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, media::Media};
 pub use ta_import::{Options, Summary};
 use tokio::runtime::Handle;
@@ -300,9 +300,16 @@ impl Storage for ImportStore {
 
     fn set_first_name(&mut self, id: i64, name: &str) -> Result<()> {
         self.write(async |tx| {
-            execute!(tx, "INSERT INTO users(id,first_name,is_bot,created_at,updated_at) VALUES($1,$2,0,$3,$3)
-                ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,updated_at=excluded.updated_at",
-                id, name, now());
+            // An export knows no more than one display name.
+            let profile = SenderProfile {
+                first: Some(name.into()),
+                partial: true,
+                ..Default::default()
+            };
+            match tx {
+                Tx::Lite(t) => profile.save(&mut **t, id, now()).await?,
+                Tx::Pg(t) => profile.save(&mut **t, id, now()).await?,
+            }
             Ok(())
         })
     }

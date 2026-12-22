@@ -3,8 +3,7 @@
 use crate::{dialogs::Dialog, migrations};
 use ta_backup::Result;
 use ta_config::Ids;
-use ta_db::Database;
-use ta_db::Stamp;
+use ta_db::{Database, SenderProfile, Stamp};
 
 pub(crate) struct Store {
     pub db: Database,
@@ -147,13 +146,16 @@ impl Store {
                     && [&d.last, &d.username, &d.phone]
                         .iter()
                         .all(|v| v.as_deref().is_none_or(str::is_empty))));
+        // A partial user only fills an empty field.
+        let partial = private && d.partial && !preserve;
         with_pool!(self.db, p, {
             let mut tx = p.begin().await?;
             sqlx::query(
                 "UPDATE chats SET
-                username=CASE WHEN $3=1 THEN username ELSE $4 END,
-                last_name=CASE WHEN $3=1 THEN last_name ELSE $5 END,
-                phone=CASE WHEN $3=1 THEN phone ELSE $6 END,
+                username=CASE WHEN $3=1 OR ($12=1 AND username<>'') THEN username ELSE $4 END,
+                last_name=CASE WHEN $3=1 OR ($12=1 AND last_name<>'') THEN last_name ELSE $5 END,
+                phone=CASE WHEN $3=1 OR ($12=1 AND phone<>'') THEN phone ELSE $6 END,
+                first_name=CASE WHEN $12=1 AND COALESCE(first_name,'')='' THEN $13 ELSE first_name END,
                 account_deleted_at=COALESCE(account_deleted_at,$7),
                 participants_count=COALESCE($8,participants_count),is_archived=$9,
                 description=CASE WHEN $10=1 THEN $11 ELSE description END
@@ -170,6 +172,8 @@ impl Store {
             .bind(i32::from(d.archived))
             .bind(i32::from(known))
             .bind(&description)
+            .bind(i32::from(partial))
+            .bind(&d.name)
             .execute(&mut *tx)
             .await?;
             // A deleted account sends no more messages, so no sender write
@@ -177,14 +181,17 @@ impl Store {
             // the users row, keeps the archived names, and keeps the phone
             // unless the dialog carries one. Other profiles come from senders.
             if private && d.deleted {
-                sqlx::query("INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at)
-                    VALUES($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7)
-                    ON CONFLICT(id) DO UPDATE SET
-                    phone=COALESCE(NULLIF(excluded.phone,''),users.phone),
-                    is_bot=excluded.is_bot,account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
-                    updated_at=CURRENT_TIMESTAMP")
-                    .bind(chat).bind(&d.name).bind(&d.last).bind(&d.username).bind(&d.phone)
-                    .bind(i32::from(d.kind.is_bot)).bind(deleted.map(Stamp)).execute(&mut *tx).await?;
+                let profile = SenderProfile {
+                    first: Some(d.name.clone()).filter(|n| !n.is_empty()),
+                    last: d.last.clone(),
+                    username: d.username.clone(),
+                    phone: d.phone.clone(),
+                    bot: d.kind.is_bot,
+                    deleted: true,
+                    partial: d.partial,
+                };
+                let now = Stamp(ta_clock::now().naive_utc());
+                profile.save(&mut *tx, chat, now).await?;
             }
             tx.commit().await?;
         });

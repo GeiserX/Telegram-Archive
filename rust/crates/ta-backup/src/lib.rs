@@ -146,17 +146,7 @@ pub struct HistoryMetadata {
     pub media: Option<MediaMetadata>,
 }
 
-#[derive(Clone, Default)]
-pub struct SenderProfile {
-    pub first: Option<String>,
-    pub last: Option<String>,
-    pub username: Option<String>,
-    pub phone: Option<String>,
-    pub bot: bool,
-    pub deleted: bool,
-    /// Telegram marked the object as partial (`min`): a missing field says nothing.
-    pub partial: bool,
-}
+pub use ta_db::SenderProfile;
 
 /// Independent of download admission. Filtered edits can still replace media.
 /// With a document, file_id must be None or equal to the document ID.

@@ -77,8 +77,10 @@ for up to five seconds. A lookup that brings no name ends that wait with an
 `edit` event that carries only `name_pending: false`. A later backup fills a
 missing sender name, not a line.
 
-A partial user in an update (`min`) only fills empty name fields. A full one
-replaces the stored fields. 9.x lets a partial user clear them too.
+A partial user in an update (`min`) only fills empty fields. A full one
+replaces the stored fields. 9.x lets a partial user clear them too. The backup,
+gap-fill and the import store a person with the same statement
+(`ta_db::SenderProfile`).
 
 `subscribe` provides best-effort account-tagged viewer events. A subscriber
 must enforce its own visibility rules, tolerate replays and reload on lag.

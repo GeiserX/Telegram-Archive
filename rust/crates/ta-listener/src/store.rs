@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::HashSet;
 use ta_backup::{Client, Update, User, archive_json};
-use ta_db::{Database, Stamp};
+use ta_db::{Database, SenderProfile, Stamp};
 
 pub(super) enum Outcome {
     Missing,
@@ -86,6 +86,14 @@ impl Tx {
         }
         Ok(())
     }
+    async fn profile(&mut self, user: &Value, profile: &SenderProfile, now: Time) -> Result<()> {
+        let id = user["id"].as_i64().unwrap_or_default();
+        match self {
+            Self::Lite(t) => profile.save(&mut **t, id, Stamp(now)).await?,
+            Self::Pg(t) => profile.save(&mut **t, id, Stamp(now)).await?,
+        }
+        Ok(())
+    }
     async fn emoji(&mut self, id: i64) -> Result<()> {
         write!(
             self,
@@ -111,27 +119,29 @@ async fn writer(db: &Database, account: i32) -> Result<Tx> {
 }
 
 /// Add the user of a reply, or fill the fields the row lacks. A reply can be
-/// partial or older than the row, so it clears and replaces nothing. As in 9.x
-/// it moves `updated_at`. All accounts share this table and the account lock
-/// does not cover it, so one statement decides on the row as it is.
+/// partial or older than the row, so it clears and replaces nothing.
 pub(super) async fn fill_user(db: &Database, account: i32, user: &Value) -> Result<()> {
     let mut tx = writer(db, account).await?;
-    fill(&mut tx, user, ta_clock::now().naive_utc()).await?;
+    let profile = SenderProfile {
+        partial: true,
+        ..profile(user)
+    };
+    tx.profile(user, &profile, ta_clock::now().naive_utc())
+        .await?;
     tx.commit().await
 }
 
-async fn fill(tx: &mut Tx, user: &Value, now: Time) -> Result<()> {
-    let now = Stamp(now);
-    write!(tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET
-        username=COALESCE(NULLIF(users.username,''),$2),
-        first_name=COALESCE(NULLIF(users.first_name,''),$3),
-        last_name=COALESCE(NULLIF(users.last_name,''),$4),
-        phone=COALESCE(NULLIF(users.phone,''),$5),
-        updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
-        user["id"].as_i64(),name(user,"username"),name(user,"first_name"),name(user,"last_name"),name(user,"phone"),
-        i32::from(user["bot"]==true),now,(user["deleted"]==true).then_some(now));
-    Ok(())
+fn profile(user: &Value) -> SenderProfile {
+    let field = |f| name(user, f).map(str::to_owned);
+    SenderProfile {
+        first: field("first_name"),
+        last: field("last_name"),
+        username: field("username"),
+        phone: user["phone"].as_str().map(str::to_owned),
+        bot: user["bot"] == true,
+        deleted: user["deleted"] == true,
+        partial: user["min"] == true,
+    }
 }
 
 /// Put the name of `user` into these rows, and return which ones took it. One
@@ -733,29 +743,8 @@ impl Listener<'_> {
                     updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)",
                 a,c,token,kind,title,name(&identity,"username"),name(&identity,"first_name"),name(&identity,"last_name"),
                 identity["forum"].as_bool().map(i32::from),Stamp(now),deleted.map(Stamp),i32::from(keep));
-            if !service && sender.is_some_and(|s| s > 0) && user["min"] == true {
-                // 9.x clears what a partial user leaves out. That loses data.
-                fill(&mut tx, &user, now).await?;
-            } else if !service
-                && let Some(uid) = sender.filter(|s| *s > 0)
-                && !user.is_null()
-            {
-                // As 9.x does, the sender replaces the stored identity, and a
-                // removed field is cleared. Only a deleted or fully unnamed
-                // sender keeps the archived names, and keeps the phone unless
-                // it carries one.
-                let keep = ["username", "first_name", "last_name"]
-                    .iter()
-                    .all(|f| name(&user, f).is_none());
-                write!(&mut tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
-                    VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET
-                    username=CASE WHEN $9=1 THEN users.username ELSE $2 END,
-                    first_name=CASE WHEN $9=1 THEN users.first_name ELSE $3 END,
-                    last_name=CASE WHEN $9=1 THEN users.last_name ELSE $4 END,
-                    phone=CASE WHEN $9=1 THEN COALESCE($5,users.phone) ELSE $5 END,
-                    is_bot=$6,updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
-                    uid,name(&user,"username"),name(&user,"first_name"),name(&user,"last_name"),name(&user,"phone"),
-                    i32::from(user["bot"]==true),Stamp(now),(user["deleted"]==true).then_some(Stamp(now)),i32::from(keep));
+            if !service && sender.is_some_and(|s| s > 0) && !user.is_null() {
+                tx.profile(&user, &profile(&user), now).await?;
             }
         }
         let (storage, replaced) = if let Some((file, replacing)) = file {
