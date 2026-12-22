@@ -1035,9 +1035,10 @@ mod tests {
             Box::pin(async move {
                 let sent = self.sent.fetch_add(1, Ordering::AcqRel);
                 if sent < self.times.load(Ordering::Acquire) {
-                    let mut dc = self.store.dc_option(dc)?.unwrap();
+                    let mut dc = self.store.dc_option(dc).unwrap().unwrap();
                     dc.auth_key = Some([100 + sent as u8; 256]);
-                    self.store.set_dc_option(&dc).await?;
+                    let saved = self.store.set_dc_option(&dc).await;
+                    saved.map_err(|e| grammers_client::InvocationError::Session(e.into()))?;
                     panic!("a new key replaced the login");
                 }
                 Ok(crate::tl::Serializable::to_bytes(&Vec::<

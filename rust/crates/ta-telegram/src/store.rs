@@ -121,12 +121,19 @@ async fn unusable(db: &Path) -> bool {
         Ok(m) if !m.is_file() => return false,
         Ok(_) => {}
     }
+    // Not read-only: SQLite must be able to finish an interrupted write first.
+    let options = SqliteConnectOptions::new().filename(db);
     let read = async {
-        let mut db = read_only(db).await?;
-        let read: sqlx::Result<String> =
-            sqlx::query_scalar("SELECT quick_check FROM ta_session, pragma_quick_check(1)")
+        let mut db = options.disable_statement_logging().connect().await?;
+        let read = async {
+            sqlx::query("SELECT version FROM ta_session")
+                .fetch_optional(&mut db)
+                .await?;
+            sqlx::query_scalar::<_, String>("PRAGMA quick_check(1)")
                 .fetch_one(&mut db)
-                .await;
+                .await
+        }
+        .await;
         let _ = db.close().await;
         read
     };
@@ -136,7 +143,7 @@ async fn unusable(db: &Path) -> bool {
     };
     let code = e.code().and_then(|c| c.parse::<i32>().ok()).unwrap_or(0) & 0xff;
     // SQLITE_CORRUPT, SQLITE_NOTADB, or an emptied file.
-    matches!(code, 11 | 26) || code == 1 && e.message().starts_with("no such table")
+    matches!(code, 11 | 26) || code == 1 && e.message() == "no such table: ta_session"
 }
 
 #[cfg(unix)]

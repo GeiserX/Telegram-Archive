@@ -508,7 +508,9 @@ async fn a_restore_killed_at_any_step_is_finished_by_the_next_start() {
             fs::read(name("", true)).unwrap(),
             b"not a database, but long enough"
         );
-        assert_eq!(fs::read(name("-journal", true)).unwrap(), b"old");
+        // SQLite removes a journal that it cannot use when it opens the file.
+        let journal = fs::read(name("-journal", true)).ok();
+        assert_eq!(journal.as_deref(), (step >= 1).then_some(&b"old"[..]));
         assert!(dir.join(COPY).is_file());
         let store = resume(&dir, PHONE).await.unwrap();
         store.close().await.unwrap();
