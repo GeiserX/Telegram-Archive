@@ -120,7 +120,7 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
         .with_state(Arc::new(config))
         .merge(routes)
         .route_layer(middleware::from_fn(policy::record_matched_path))
-        .fallback(not_found)
+        .fallback(slash_redirect)
         .method_not_allowed_fallback(method_not_allowed);
     // Preflight must run before method dispatch so Axum does not add an Allow header.
     // The v10 shape layer and CatchPanicLayer sit inside CORS so caught panics still
@@ -130,6 +130,29 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
             ViewerError::internal("panic").into_response()
         }))
         .layer(middleware::from_fn_with_state(cors, policy::apply))
+}
+
+/// As in 9.x, a documented path with slashes at its end leads to the path
+/// without them, for every method and before the login check. Any other path
+/// stays 404: `//other.host/` must never become a Location.
+async fn slash_redirect(uri: Uri) -> Response {
+    let path = uri.path().trim_end_matches('/');
+    let known = docs::paths().iter().any(|known| {
+        known.split('/').count() == path.split('/').count()
+            && known
+                .split('/')
+                .zip(path.split('/'))
+                .all(|(known, part)| known == part || known.starts_with('{') && !part.is_empty())
+    });
+    if path == uri.path() || !known {
+        return not_found().await;
+    }
+    let query = uri.query().map_or(String::new(), |q| format!("?{q}"));
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, format!("{path}{query}"))],
+    )
+        .into_response()
 }
 
 async fn redirect(uri: Uri) -> Response {
