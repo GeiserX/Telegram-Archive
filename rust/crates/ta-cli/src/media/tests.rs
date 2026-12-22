@@ -472,7 +472,7 @@ async fn exact_skip_deletes(postgres: bool) {
         let db = fixture(postgres,"skip_media",root,id).await;
         let exact = id.to_string();
         let both = format!("{other},{id}");
-        for (extra, skip) in [(("CHAT_IDS",other),true),(("CHAT_IDS",both.as_str()),false),
+        for (extra, skip) in [(("CHAT_IDS",other),true),(("CHAT_IDS",both.as_str()),false),(("CHAT_IDS",exact.as_str()),false),
             (("PRIORITY_CHAT_IDS",exact.as_str()),false),(("GROUPS_INCLUDE_CHAT_IDS",exact.as_str()),false)] {
             let mut cfg = config(root,"SKIP_MEDIA_CHAT_IDS",id,other,extra);
             for enabled in [false, true, true] {

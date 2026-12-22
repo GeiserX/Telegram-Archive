@@ -1311,6 +1311,98 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fallback_respects_excluded_alternates_and_exact_requests() {
+        for id in [-7,-1_000_000_000_007] {
+            let archived=Ids::from([id]);
+            for key in ["EXCLUDE_CHAT_IDS","PRIVATE_EXCLUDE_CHAT_IDS","GROUPS_EXCLUDE_CHAT_IDS","CHANNELS_EXCLUDE_CHAT_IDS","SKIP_MEDIA_CHAT_IDS","PRIORITY_CHAT_IDS"] {
+                let store=store().await;
+                let source=Script::default();
+                let excluded=key.contains("EXCLUDE");
+                let cfg=Config::from_map([("CHAT_IDS","7"),(key,&id.to_string())]).unwrap();
+                for second in [false,true] {
+                    let mut scope=cfg.for_account(1).unwrap();
+                    scope.normalize_filter_ids(&archived);
+                    if !second || !excluded {
+                        source.pages.borrow_mut().push_back(Ok(if id == -7 {page(&[7],false)} else {channel_page(7,false)}));
+                    }
+                    let mut catalog=Catalog::default();
+                    catalog.resolve(&scope);
+                    catalog.fallback(&source,&store,&scope.chat_ids,&Ids::new(),10).await;
+                    let seen:Ids=catalog.list(false,&scope).iter().map(|d|d.id).collect();
+                    assert_eq!(seen,if excluded {Ids::new()} else {archived.clone()},"alternate admitted through {key}");
+                    if key=="SKIP_MEDIA_CHAT_IDS" {
+                        assert!(!scope.should_download_media_for_chat(id));
+                    }
+                    assert_eq!(Proof::load(&store).await.ids.contains(&7),excluded);
+                    assert!(source.pages.borrow().is_empty());
+                }
+                assert_eq!(source.retries.borrow().len(),2);
+                let mut both=Catalog::default();
+                let scope=cfg.for_account(1).unwrap();
+                both.resolve(&scope);
+                both.insert(7,test_peer(7));
+                both.insert(id,test_peer(id));
+                both.complete_whitelist(&scope.chat_ids);
+                assert_eq!(both.list(false,&scope).iter().map(|d|d.id).collect::<Ids>(),Ids::from([7]));
+            }
+            let cfg=Config::from_map([("CHAT_IDS",id.to_string()), ("EXCLUDE_CHAT_IDS",id.to_string())]).unwrap();
+            let scope=cfg.for_account(1).unwrap();
+            let mut exact=Catalog::default();
+            exact.resolve(&scope);
+            exact.insert(id,test_peer(id));
+            exact.complete_whitelist(&scope.chat_ids);
+            assert_eq!(exact.list(false,&scope)[0].id,id);
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_filters_warn_on_each_run_without_identifiers() {
+        const CHILD:&str = "TA_TEST_CROSS_LIST_WARNINGS";
+        if std::env::var_os(CHILD).is_some() {
+            let store=store().await;
+            let source=Script::default();
+            for id in [-7,-1_000_000_000_007] {
+                let cfg=Config::from_map([("CHAT_IDS","7"),("EXCLUDE_CHAT_IDS",&id.to_string())]).unwrap();
+                let scope=cfg.for_account(1).unwrap();
+                let db=crate::dialogs::tests::store().await;
+                source.pages.borrow_mut().push_back(Ok(if id == -7 {page(&[7],false)} else {channel_page(7,false)}));
+                for _ in 0..2 {
+                    let mut catalog=Catalog::default();
+                    catalog.resolve(&scope);
+                    catalog.fallback(&source,&db,&scope.chat_ids,&Ids::new(),10).await;
+                }
+            }
+            for enabled in ["false","true"] {
+                let cfg=Config::from_map([("SKIP_MEDIA_CHAT_IDS","7"),("CHAT_IDS","-7"),("SKIP_MEDIA_DELETE_EXISTING",enabled),("DOWNLOAD_MEDIA","true")]).unwrap();
+                let mut scope=cfg.for_account(1).unwrap();
+                crate::normalize_capture(&mut scope,&Ids::from([-7]));
+                assert!(scope.should_download_media_for_chat(-7));
+                let cfg=Config::from_map([("EXCLUDE_CHAT_IDS","7"),("GLOBAL_INCLUDE_CHAT_IDS","-7"),("EXCLUDE_DELETE_EXISTING",enabled)]).unwrap();
+                let mut scope=cfg.for_account(1).unwrap();
+                crate::normalize_capture(&mut scope,&Ids::from([-7]));
+                assert!(scope.should_backup_chat(-7,group(7).kind));
+                let cfg=Config::from_map([("CHAT_IDS","7"),("SKIP_MEDIA_CHAT_IDS","-7")]).unwrap();
+                let scope=cfg.for_account(1).unwrap();
+                let mut catalog=Catalog::default();
+                catalog.resolve(&scope);
+                source.pages.borrow_mut().push_back(Ok(page(&[7],false)));
+                catalog.fallback(&source,&store,&scope.chat_ids,&Ids::new(),10).await;
+            }
+            return;
+        }
+        let out=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","dialogs::tests::conflicting_filters_warn_on_each_run_without_identifiers","--nocapture"])
+            .env(CHILD,"1").output().unwrap();
+        let err=String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(),"{err}");
+        for message in ["1 entry in SKIP_MEDIA_CHAT_IDS","1 entry in the exclude lists","still downloaded","still eligible for backup","auto-corrected 1"] {
+            assert_eq!(err.matches(message).count(),2,"missing notice {message}: {err}");
+        }
+        assert_eq!(err.matches("1 configured chat(s) remain unresolvable").count(),4,"{err}");
+        assert!(!err.contains('7') && !err.contains("DELETE_EXISTING"),"{err}");
+    }
+
     async fn store() -> Store {
         let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
