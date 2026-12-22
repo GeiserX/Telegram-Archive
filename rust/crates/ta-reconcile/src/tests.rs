@@ -690,6 +690,9 @@ async fn a_channel_deletion_is_recorded_whatever_the_count_says() {
         )
         .into()));
         s.access.borrow_mut().push_back(Ok(true));
+        s.lookups
+            .borrow_mut()
+            .push_back(Ok(channel_page(count, vec![empty(2)]).into()));
         let r = run(&store, &s, &config(), vec![CHANNEL], false)
             .await
             .unwrap();
@@ -1378,6 +1381,9 @@ async fn a_message_with_a_restriction_label_is_present_and_blocks_nothing() {
     )
     .into()));
     s.access.borrow_mut().push_back(Ok(true));
+    s.lookups
+        .borrow_mut()
+        .push_back(Ok(channel_page(1, vec![empty(2)]).into()));
     let r = run(&store, &s, &config(), vec![CHANNEL], false)
         .await
         .unwrap();

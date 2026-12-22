@@ -58,6 +58,26 @@ impl Source for Backup<'_> {
     }
 }
 
+/// The missing ids of `batch` that are deleted. An error confirms none.
+pub(crate) async fn confirmed(
+    source: &impl Source,
+    peer: PeerRef,
+    batch: &wire::Batch<'_>,
+) -> Result<Vec<i32>> {
+    let Some(limit) = source.confirm(peer, batch).await? else {
+        return Ok(vec![]);
+    };
+    let ids: Vec<i32> = batch.deleted.iter().copied().filter(|&id| id > limit).collect();
+    if ids.is_empty() || !matches!(e::Peer::from(peer.id), e::Peer::Channel(_)) {
+        return Ok(ids);
+    }
+    // An admin can open the history after the first lookup and before the
+    // access check. An id must then still be missing in a second lookup, which
+    // passes the same checks as the first.
+    let again = source.lookup(peer, &ids, false).await?;
+    Ok(wire::batch(peer, &ids, &again).deleted)
+}
+
 /// The chat is open to this account and still returns its last message.
 pub(crate) fn readable(
     peer: PeerRef,
@@ -109,13 +129,14 @@ pub(crate) fn accessible(peer: PeerRef, users: &[e::User], chats: &[e::Chat]) ->
                     !c.left && !c.deactivated && c.migrated_to.is_none()
                 }
                 (e::Peer::Channel(_), Some(e::Chat::Channel(c))) => {
-                    // Anyone can read a channel with a public name.
+                    // Anyone can read a channel with a public name. A channel's
+                    // direct messages (monoforum) are private.
                     let public = c.username.as_deref().is_some_and(|name| !name.is_empty())
                         || c.usernames
                             .iter()
                             .flatten()
                             .any(|e::Username::Username(name)| name.active);
-                    (!c.left || public)
+                    (!c.left || (public && !c.monoforum))
                         && !c.min
                         && !c.restricted
                         && !matches!(&c.banned_rights, Some(e::ChatBannedRights::Rights(r)) if r.view_messages)

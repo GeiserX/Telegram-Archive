@@ -86,7 +86,15 @@ struct Case {
     reply: Messages,
     dialogs: e::messages::PeerDialogs,
     full: Option<e::messages::ChatFull>,
+    /// The second lookup. None: it must not be asked for.
+    again: Option<ReadResult<Messages>>,
     deleted: &'static [i64],
+}
+
+/// The second lookup returns none of `ids` either.
+fn still_missing(ids: &[i64]) -> Option<ReadResult<Messages>> {
+    let rows: Vec<_> = ids.iter().rev().map(|&id| empty(id as i32)).collect();
+    (!ids.is_empty()).then(|| Ok(channel_page(500, rows).into()))
 }
 
 /// `at` puts `chat` into one of the three replies that carry it, and an open
@@ -108,6 +116,7 @@ fn channel_case(
         reply: reply.into(),
         dialogs: dialogs(CHANNEL, Some(posted(9, "last").into()), vec![], vec![pick(1).clone()]),
         full: Some(full(hidden, min, pick(2))),
+        again: still_missing(deleted),
         deleted,
     }
 }
@@ -124,6 +133,7 @@ fn user_case(name: &'static str, change: impl Fn(&mut t::User), at: Option<usize
         reply: reply.into(),
         dialogs: dialogs(USER, Some(message(9, "last").into()), vec![pick(1)], vec![]),
         full: None,
+        again: None,
         deleted,
     }
 }
@@ -154,6 +164,28 @@ fn cases() -> Vec<Case> {
         user_case("open private chat", |_| {}, None, ALL),
         user_case("deleted account", |u| u.deleted = true, None, ALL),
     ];
+    // An admin opened the history after the first lookup: the messages return.
+    let live = |id| e::Message::from(posted(id, "kept"));
+    for (name, again, deleted) in [
+        ("history opened", Ok(vec![live(3), live(2), live(1)]), NONE),
+        ("history opened, 2 deleted", Ok(vec![live(3), empty(2), live(1)]), &[2]),
+        ("second lookup fails", Err(ReadError::Disconnected), NONE),
+        ("second lookup lacks a row", Ok(vec![empty(3), empty(2)]), NONE),
+        ("second lookup in another order", Ok(vec![empty(3), empty(1), empty(2)]), NONE),
+    ] {
+        let mut case = channel_case(name, &joined, None, open, deleted);
+        case.again = Some(again.map(|rows| channel_page(3, rows).into()));
+        cases.push(case);
+    }
+    let mut inexact = channel_page(3, vec![empty(3), empty(2), empty(1)]);
+    inexact.inexact = true;
+    let mut case = channel_case("second lookup inexact", &joined, None, open, NONE);
+    case.again = Some(Ok(inexact.into()));
+    cases.push(case);
+    // A returned lower message proves nothing without a limit.
+    let mut case = channel_case("hidden history, lower message", &joined, None, (true, None), NONE);
+    case.reply = channel_page(3, vec![empty(3), empty(2), live(1)]).into();
+    cases.push(case);
     let left = |c: &mut t::Channel| (c.left, c.username) = (true, Some("synthetic".into()));
     for at in 0..3 {
         for (name, chat) in [
@@ -163,6 +195,7 @@ fn cases() -> Vec<Case> {
             ("restricted channel", channel(|c| c.restricted = true)),
             ("restricted public channel", channel(|c| { left(c); c.restricted = true })),
             ("partial public channel", channel(|c| { left(c); c.min = true })),
+            ("direct messages of a channel", channel(|c| { left(c); c.monoforum = true })),
             ("banned from a public channel", channel(|c| {
                 left(c);
                 let mut raw = 1_i32.to_bytes();
@@ -235,13 +268,22 @@ pub(super) async fn every_case(db: &Database) {
                 pages: Some((case.dialogs, case.full)),
                 ..Synthetic::default()
             };
+            let missing = wire::batch(
+                PeerId::from_bot_api_dialog_id(case.chat).unwrap().to_ambient_ref(),
+                &[3, 2, 1],
+                &case.reply,
+            );
+            let unknown = 3 - missing.present.len() - case.deleted.len();
+            drop(missing);
             s.lookups.borrow_mut().push_back(Ok(case.reply));
+            s.lookups.borrow_mut().extend(case.again);
             let mut cfg = config();
             cfg.listener.deletion_mode = mode;
             let r = run(&store, &s, &cfg, vec![case.chat], false).await.unwrap();
             let at = format!("{} {mode:?}", case.name);
             assert_eq!(r.deleted, case.deleted.len(), "{at}");
-            assert_eq!(r.unknown, 3 - case.deleted.len(), "{at}");
+            assert_eq!(r.unknown, unknown, "{at}");
+            assert!(s.lookups.borrow().is_empty(), "{at}");
             let rows: Vec<(i64, i64, i32)> = on!(db, pool, {
                 sqlx::query_as("SELECT chat_id,id,is_deleted FROM messages ORDER BY chat_id,id")
                     .fetch_all(pool)

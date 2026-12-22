@@ -29,8 +29,9 @@ pass reapplies topic exclusions to stored messages.
 
 Only an explicit empty constructor in an exact, peer-checked, ordered reply
 can be a deletion. A separate peer-dialog read must show an accessible
-entity and a live top message. Channels also require full channel details
-without hidden or unavailable history covering the candidates. This can
+entity and a live top message. In a channel or supergroup, only an ID above
+`available_min_id` can be deleted, and a second lookup must miss it too. A
+group that hides its history without that limit confirms nothing. This can
 defer genuine deletions, especially in empty dialogs. A partial reply can
 still update unique, matching live messages. Missing IDs, service messages,
 failed reads and minimal reaction snapshots never authorize deletion.

@@ -165,7 +165,10 @@ A missing message also counts as deleted only when the account can read that par
 - Telegram gives the id of the last message a group or channel hides from the account. Only missing messages above it are deletions.
 - In a group that hides its history from new members and gives no such id, the sync records no deletions, because it cannot tell them from messages the account may not read.
 - In a public channel that the account has not joined, deletions are recorded. In a private channel that it left, they are not.
-- In a chat whose history was cleared and has no messages left, and in a chat that Telegram restricts for the account, no deletions are recorded.
+- In a chat that Telegram restricts for the account, no deletions are recorded.
+
+!!! warning "Clear history looks like a deletion"
+    In a private chat or a basic group, Telegram does not tell "Clear history" from a deletion. When a new message arrives after you clear such a chat, the next sync marks all its cleared messages as deleted, or removes them with `DELETION_MODE=hard`. 9.x does the same.
 
 This sync fires no [event webhook](event-webhook.md).
 
@@ -220,7 +223,7 @@ When a request failed, the line adds `N skipped after errors, re-checked next pa
 
 **How to size it.** Telegram takes about 100 seconds per 1000 messages, so 20,000 messages add about 35 minutes to a run for each account. Size it per account: to re-check an account's history once per period, divide its messages older than the window by the number of runs in that period, and use the largest result. `Total messages` at the end of a run counts every account together, so split it first. For example, an account with 1,500,000 older messages and one run a day re-checks every message once a month with about 50,000 per run, which adds about 85 minutes. With a run every 6 hours, 12,500 per run is enough, about 20 minutes each. Each account adds its own time, so two accounts that each use the whole budget take twice as long. An account with fewer older messages than the budget gets a full check on every run. Because a request counts as 100 (step 2), an archive with many small chats takes more runs per cycle than this division gives. The window's messages come on top of this.
 
-Deletions follow `DELETION_MODE`, the same as on a run with `SYNC_DELETIONS_EDITS_DAYS=0`. With `hard`, a message Telegram no longer returns is removed from the archive, and the rotation now reaches older messages on routine runs. Messages that the account can no longer read are not deletions: the archive keeps them, also with `hard`. See [what counts as a deletion](#sync_deletions_edits).
+Deletions follow `DELETION_MODE`, the same as on a run with `SYNC_DELETIONS_EDITS_DAYS=0`. With `hard`, a message Telegram no longer returns is removed from the archive, and the rotation now reaches older messages on routine runs. In a group or channel, messages that the account can no longer read are not deletions: the archive keeps them, also with `hard`. See [what counts as a deletion](#sync_deletions_edits).
 
 Turning it off (`0`) stops the rotation and keeps the saved progress; turning it on again continues from there. With `SYNC_DELETIONS_EDITS_DAYS=0` every run already checks every message, so the rotation does not run.
 
