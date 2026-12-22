@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Scoped stderr logging shared by viewer crates.
+//! Log lines shared by viewer crates, under the names 9.x gives them.
 //!
 //! Uses a `tokio::task_local!` sink (compiled only for tests) so tests can
 //! capture log lines for their own async task without process-global state,
@@ -7,6 +7,7 @@
 //! strips control characters and Unicode line/paragraph separators so
 //! untrusted input can never inject a second log line.
 
+use log::{Level, Metadata};
 use std::fmt;
 #[cfg(any(test, feature = "test-log"))]
 use std::{
@@ -38,28 +39,60 @@ pub fn install() {
     ta_say::log_viewer();
 }
 
-fn emit(level: &str, message: &str) {
+/// The name of a line. The functions of this module use [`MAIN`].
+#[derive(Clone, Copy)]
+pub struct Name(&'static str);
+
+const MAIN: Name = Name("telegram_archive.web.main");
+pub const PUSH: Name = Name("telegram_archive.web.push");
+pub const REALTIME: Name = Name("telegram_archive.realtime");
+
+impl Name {
+    pub fn info(self, message: impl fmt::Display) {
+        emit(Level::Info, self, &message.to_string());
+    }
+
+    pub fn warn(self, message: impl fmt::Display) {
+        emit(Level::Warn, self, &message.to_string());
+    }
+
+    pub fn error(self, message: impl fmt::Display) {
+        emit(Level::Error, self, &message.to_string());
+    }
+}
+
+fn emit(level: Level, Name(name): Name, message: &str) {
     let clean = sanitize(message);
-    let line = format!("{level} - {clean}");
+    let label = match level {
+        Level::Warn => "WARNING",
+        level => level.as_str(),
+    };
+    let line = format!("{label} - {clean}");
     #[cfg(any(test, feature = "test-log"))]
     let _ = SINK.try_with(|sink| {
         if let Ok(mut guard) = sink.lock() {
             guard.push(line.clone());
         }
     });
-    ta_say::err!("{line}");
+    let metadata = Metadata::builder().level(level).target(name).build();
+    if log::logger().enabled(&metadata) {
+        log::log!(target: name, level, "{clean}");
+    } else {
+        // A program that installs no logger still shows the line.
+        ta_say::err!("{line}");
+    }
 }
 
 pub fn info(message: impl fmt::Display) {
-    emit("INFO", &message.to_string());
+    MAIN.info(message);
 }
 
 pub fn warn(message: impl fmt::Display) {
-    emit("WARNING", &message.to_string());
+    MAIN.warn(message);
 }
 
 pub fn error(message: impl fmt::Display) {
-    emit("ERROR", &message.to_string());
+    MAIN.error(message);
 }
 
 /// Capture every viewer log line emitted within `f` on the current async task.
@@ -79,6 +112,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The test runs itself again as a child process, because a logger belongs
+    /// to one process.
+    #[test]
+    fn lines_have_the_form_of_9x_and_none_is_lost_without_a_logger() {
+        const LOGGER: &str = "TA_TEST_VIEWER_LOGGER";
+        if let Ok(logger) = std::env::var(LOGGER) {
+            if logger == "viewer" {
+                install();
+            }
+            error("first\nforged");
+            PUSH.warn("second");
+            REALTIME.info("third");
+            return;
+        }
+        let run = |logger| {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            let name =
+                "viewer_log::tests::lines_have_the_form_of_9x_and_none_is_lost_without_a_logger";
+            again.args(["--exact", name, "--nocapture"]);
+            let output = again.env(LOGGER, logger).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stderr).unwrap()
+        };
+        let text = run("viewer");
+        let time = "2026-01-01 00:00:00,000".len();
+        let lines: Vec<_> = text.lines().map(|line| line.split_at(time)).collect();
+        assert!(lines.iter().all(|l| l.0.as_bytes()[19] == b','), "{text}");
+        let lines: Vec<_> = lines.iter().map(|l| l.1).collect();
+        let expected = [
+            " - telegram_archive.web.main - ERROR - first forged",
+            " - telegram_archive.web.push - WARNING - second",
+            " - telegram_archive.realtime - INFO - third",
+        ];
+        assert_eq!(lines, expected);
+        let expected = ["ERROR - first forged", "WARNING - second", "INFO - third"];
+        assert_eq!(run("none").lines().collect::<Vec<_>>(), expected);
+    }
 
     #[tokio::test]
     async fn capture_isolates_parallel_tasks() {

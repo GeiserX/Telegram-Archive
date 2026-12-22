@@ -3,7 +3,8 @@
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// The parts of the program whose lines are printed. No library is one.
-const PRINTED: [&str; 2] = ["ta_notify", "ta_thumbnails"];
+/// `telegram_archive.*` is a target that already has its name of 9.x.
+const PRINTED: [&str; 3] = ["ta_notify", "ta_thumbnails", "telegram_archive"];
 
 struct Lines {
     /// The viewer's times carry milliseconds, as in 9.x.
@@ -38,7 +39,7 @@ impl Log for Lines {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata
             .target()
-            .split("::")
+            .split([':', '.'])
             .next()
             .is_some_and(|part| PRINTED.contains(&part))
     }
@@ -47,7 +48,9 @@ impl Log for Lines {
         if self.enabled(record.metadata()) {
             let time = chrono::Local::now().format(self.time);
             let name = record.target().replace("::", ".");
-            let name = name.trim_start_matches("ta_").trim_start_matches("notify.");
+            let name = ["telegram_archive.", "ta_", "notify."]
+                .iter()
+                .fold(&*name, |name, part| name.trim_start_matches(part));
             let level = match record.level() {
                 Level::Warn => "WARNING",
                 level => level.as_str(),

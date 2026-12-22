@@ -225,6 +225,16 @@ async fn unconfigured_viewer_logs_missing_authentication_before_listening() {
         output.contains("Viewer authentication is not configured"),
         "expected unconfigured auth log before listening, got:\n{output}"
     );
+    // The form of 9.x, with milliseconds.
+    let name = " - telegram_archive.web.main - ERROR - Viewer authentication is not configured";
+    let time = output
+        .lines()
+        .find_map(|line| Some(line.split_once(name)?.0));
+    assert_eq!(
+        time.map(str::len),
+        Some("2026-01-01 00:00:00,000".len()),
+        "{output}"
+    );
 }
 
 #[cfg(windows)]

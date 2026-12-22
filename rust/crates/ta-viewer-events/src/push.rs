@@ -19,7 +19,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use ta_db::{Claimant, Collision, Database, PushOwner};
+use ta_db::{
+    Claimant, Collision, Database, PushOwner,
+    viewer_log::{PUSH, REALTIME},
+};
 use ta_scope::{ChatScope, Principal};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -101,7 +104,7 @@ fn public(ip: IpAddr) -> bool {
 
 pub(crate) fn client(host: &str, addresses: &[SocketAddr]) -> Option<reqwest::ClientBuilder> {
     let Some(tls) = ta_http::tls_config(None) else {
-        crate::log::warn("Push notification error: TLS configuration unavailable");
+        PUSH.warn("Push notification error: TLS configuration unavailable");
         return None;
     };
     let client = reqwest::Client::builder()
@@ -441,7 +444,7 @@ impl Subscription {
     // deleting on it would silently drop every device of that service.
     pub async fn prune(&self, app: &App, status: u16) {
         if !(200..300).contains(&status) {
-            crate::log::warn(format!("Push notification failed: HTTP {status}"));
+            PUSH.warn(format!("Push notification failed: HTTP {status}"));
         }
         if matches!(status, 404 | 410) {
             let _ = query!(&app.db,fetch_optional,(i32,),
@@ -466,14 +469,14 @@ impl Subscription {
         Fut: std::future::Future<Output = Option<u16>> + Send,
     {
         let Some(body) = vapid::encrypt(&self.p256dh, &self.auth, payload) else {
-            crate::log::warn("Push notification error: encryption failed");
+            PUSH.warn("Push notification error: encryption failed");
             return false;
         };
         // Resolve DNS and build the pinned HTTP client BEFORE checking `current()`
         // so a logout or grant revocation during the lookup (up to 5 s) cancels
         // delivery before any POST is sent.
         let Some((url, addresses)) = resolve(self.endpoint.clone()).await else {
-            crate::log::warn("Push notification error: invalid endpoint");
+            PUSH.warn("Push notification error: invalid endpoint");
             return false;
         };
         let Some(client) = build_client(&url, &addresses) else {
@@ -752,11 +755,11 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
 
 fn build_client(url: &Url, addresses: &[SocketAddr]) -> Option<reqwest::Client> {
     let Some(host) = url.host_str() else {
-        crate::log::warn("Push notification error: invalid endpoint host");
+        PUSH.warn("Push notification error: invalid endpoint host");
         return None;
     };
     let Ok(client) = client(host, addresses)?.build() else {
-        crate::log::warn("Push notification error: HTTP client unavailable");
+        PUSH.warn("Push notification error: HTTP client unavailable");
         return None;
     };
     Some(client)
@@ -778,7 +781,7 @@ async fn real_http_transport(
         .send()
         .await
     else {
-        crate::log::warn("Push notification error: request failed");
+        PUSH.warn("Push notification error: request failed");
         return None;
     };
     Some(result.status().as_u16())
@@ -813,7 +816,7 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
     let subs = match recipients(app, &notice.chat).await {
         Ok(subs) => subs,
         Err(err) => {
-            crate::log::error(format!(
+            PUSH.error(format!(
                 "Failed to get push subscriptions: {}",
                 ta_db::describe_sqlx_error(&err)
             ));
@@ -826,7 +829,7 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
     let payload = match notice.render(app).await {
         Ok(payload) => payload,
         Err(err) => {
-            crate::log::warn(format!(
+            REALTIME.warn(format!(
                 "Realtime callback failed: {}",
                 ta_db::describe_sqlx_error(&err)
             ));
@@ -854,7 +857,7 @@ pub(crate) async fn deliver_with<R, RFut, F, Fut>(
         .await;
     let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
     if sent > 0 {
-        crate::log::info(format!("Sent {sent} push notifications"));
+        PUSH.info(format!("Sent {sent} push notifications"));
     }
 }
 
