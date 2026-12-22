@@ -55,7 +55,7 @@ const PROGRESS_STEPS: i32 = 10_000;
 
 /// [migrate_report] with a progress callback. SQLite file migrations call it
 /// only while executing, so a lock wait produces no heartbeat. PostgreSQL
-/// calls it while CREATE INDEX CONCURRENTLY is in flight, including the
+/// calls it during concurrent index removal and creation, including the
 /// wait for pre-existing writers. In-memory archives never call it.
 pub async fn migrate_report_with_progress(
     db: &Database,
@@ -365,10 +365,16 @@ pub const OPTIONAL_INDEXES: [&str; CHANGE_INDEXES.len()] = {
 /// Optional PostgreSQL change indexes. Check readiness with [Capabilities::has_index].
 pub const POSTGRES_CHANGE_INDEXES: [&str; 1] = ["ix_media_transcripts_event_at"];
 
+fn index_name_conflict(name: &str, table: &str, owner: &str) {
+    ta_say::err!(
+        "Could not build index {name} on {table}. The name is already used on {owner}. Review that table, then rename or drop its index and run migrate again."
+    );
+}
+
 async fn build_transcript_index(
     conn: &mut sqlx::PgConnection,
     name: &str,
-    progress: Option<&mut Progress>,
+    mut progress: Option<&mut Progress>,
 ) -> sqlx::Result<()> {
     // A concurrent build is itself INVALID until its last phase. Only
     // one migrator may decide whether an invalid entry is stale. Other
@@ -379,25 +385,40 @@ async fn build_transcript_index(
     };
     // Resolving the index by name could find a namesake earlier on search_path.
     // Let PostgreSQL quote both identifiers for the standalone DROP statement.
-    let state: Option<(bool, String)> = sqlx::query_as(
-        "SELECT x.indisvalid, pg_catalog.format('%I.%I', n.nspname, i.relname)
-         FROM pg_catalog.pg_index x
-         JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
-         JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace
-         WHERE x.indrelid = to_regclass('media_transcripts') AND i.relname::text = $1",
+    // Index names are unique within a schema. A namesake on another table
+    // in the target schema blocks CREATE even when that index is invalid.
+    // Non-index relations share this namespace but have no pg_index row.
+    let state: Option<(Option<String>, bool, String)> = sqlx::query_as(
+        "SELECT t.relname::text, COALESCE(x.indisvalid, false), pg_catalog.format('%I.%I', n.nspname, i.relname)
+         FROM pg_catalog.pg_class target
+         JOIN pg_catalog.pg_namespace n ON n.oid = target.relnamespace
+         JOIN pg_catalog.pg_class i ON i.relnamespace = n.oid AND i.relname::text = $1
+         LEFT JOIN pg_catalog.pg_index x ON x.indexrelid = i.oid
+         LEFT JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+         WHERE target.oid = to_regclass('media_transcripts')",
     )
     .bind(name)
     .fetch_optional(guard.as_mut())
     .await?;
     match state {
-        Some((true, _)) => return Ok(()),
-        Some((false, qualified)) => {
+        Some((None, _, qualified)) => {
+            ta_say::err!(
+                "Could not build index {name} on media_transcripts. A database object already uses the name {qualified}. Review that object, then rename or drop it and run migrate again."
+            );
+            return Ok(());
+        }
+        Some((Some(owner), _, _)) if owner != "media_transcripts" => {
+            index_name_conflict(name, "media_transcripts", &owner);
+            return Ok(());
+        }
+        Some((_, true, _)) => return Ok(()),
+        Some((_, false, qualified)) => {
             // IF NOT EXISTS alone would silently keep the failed build.
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            let drop_index = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP INDEX CONCURRENTLY IF EXISTS {qualified}"
             )))
-            .execute(guard.as_mut())
-            .await?;
+            .execute(guard.as_mut());
+            with_index_heartbeat(drop_index, progress.as_deref_mut()).await?;
         }
         None => {}
     }
@@ -411,24 +432,32 @@ async fn build_transcript_index(
          ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
     )
     .execute(guard.as_mut());
+    with_index_heartbeat(build, progress).await?;
+    ta_say::err!(
+        "Built index {name} in {:.1} s.",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+async fn with_index_heartbeat(
+    statement: impl std::future::Future<Output = sqlx::Result<sqlx::postgres::PgQueryResult>>,
+    progress: Option<&mut Progress>,
+) -> sqlx::Result<()> {
     if let Some(beat) = progress {
         // Only the borrow times out. Keep polling the original statement
         // under the same advisory lock until PostgreSQL finishes.
-        let mut build = std::pin::pin!(build);
+        let mut statement = std::pin::pin!(statement);
         let interval = std::time::Duration::from_secs(10);
         loop {
-            match tokio::time::timeout(interval, build.as_mut()).await {
+            match tokio::time::timeout(interval, statement.as_mut()).await {
                 Ok(result) => break result?,
                 Err(_) => beat(),
             }
         }
     } else {
-        build.await?
+        statement.await?
     };
-    ta_say::err!(
-        "Built index {name} in {:.1} s.",
-        started.elapsed().as_secs_f64()
-    );
     Ok(())
 }
 
@@ -843,6 +872,17 @@ impl Session<'_> {
                 if !skipped.is_empty() {
                     // One read-only failure answers for the rest.
                     skipped.push(*name);
+                    continue;
+                }
+                // SQLite's IF NOT EXISTS also succeeds when the name belongs
+                // to another table. Never alter that table or claim a build.
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT tbl_name FROM main.sqlite_schema WHERE type='index' AND name=? COLLATE NOCASE"
+                ).bind(*name).fetch_optional(&mut **c).await?;
+                if let Some(owner) = owner
+                    && !owner.eq_ignore_ascii_case(table)
+                {
+                    index_name_conflict(name, table, &owner);
                     continue;
                 }
                 // On a large archive one index takes minutes, and the step

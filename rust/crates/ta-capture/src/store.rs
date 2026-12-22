@@ -96,16 +96,25 @@ impl Store {
             .collect())
     }
 
-    pub async fn chat_ids(&self) -> Result<Ids> {
-        let ids: Vec<i64> = with_pool!(
+    pub async fn chat_kinds(&self) -> Result<Vec<(i64, String)>> {
+        Ok(with_pool!(
             self.db,
             p,
-            sqlx::query_scalar("SELECT id FROM chats WHERE account_id=$1")
+            sqlx::query_as("SELECT id, type FROM chats WHERE account_id=$1")
                 .bind(self.account)
                 .fetch_all(p)
                 .await?
-        );
-        Ok(ids.into_iter().collect())
+        ))
+    }
+
+    #[cfg(test)]
+    pub async fn chat_ids(&self) -> Result<Ids> {
+        Ok(self
+            .chat_kinds()
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
     }
 
     pub async fn chats(&self) -> Result<Vec<(i64, String, i32, i32)>> {

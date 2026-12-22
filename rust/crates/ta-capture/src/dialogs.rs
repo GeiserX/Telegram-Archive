@@ -222,6 +222,11 @@ pub(crate) struct Catalog {
     pub unresolved: usize,
     pub followed: Ids,
     excluded: Ids,
+    // Excludes do not override exact CHAT_IDS entries. They only prevent
+    // an unrequested peer from entering as an alternative spelling.
+    excluded_alternates: Ids,
+    included_alternates: Ids,
+    exact_exclusions: std::collections::BTreeSet<ta_config::ExactExclusion>,
     // Direct whitelist entries and explicit synthetic additions are primary
     // even when archived. A regular peer must pass the normal filters.
     direct_admissions: Ids,
@@ -262,8 +267,13 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn resolve(&self, config: &AccountScopedConfig<'_>) {
-        if self.folder_lookup_failed || config.whitelist_mode() {
+    fn resolve(&mut self, config: &AccountScopedConfig<'_>) {
+        if config.whitelist_mode() {
+            self.excluded_alternates = config.account.filters.exclude_ids();
+            self.included_alternates = config.account.filters.include_ids();
+            return;
+        }
+        if self.folder_lookup_failed {
             return;
         }
         let union = |set: &Ids| {
@@ -421,7 +431,11 @@ impl Catalog {
         // excluded follow lookup must not let a third peer satisfy CHAT_IDS.
         (matches.next().is_none()
             && !peer_forms(id).any(|other| {
-                other != id && (wanted.contains(&other) || self.followed.contains(&other))
+                other != id
+                    && (wanted.contains(&other)
+                        || self.followed.contains(&other)
+                        || self.included_alternates.contains(&other)
+                        || self.excluded_alternates.contains(&other))
             }))
         .then_some(candidate)
     }
@@ -434,8 +448,17 @@ impl Catalog {
                 .any(|other| wanted.contains(&other) && self.peers.contains_key(&other))
     }
 
+    fn count_unresolved(&mut self) {
+        self.unresolved = self
+            .primary
+            .iter()
+            .filter(|id| !self.peers.contains_key(id))
+            .count();
+    }
+
     fn complete_whitelist(&mut self, wanted: &Ids) {
         self.primary = wanted.clone();
+        let mut corrected = 0;
         for &id in wanted {
             if self.duplicate_form(id, wanted) {
                 self.primary.remove(&id);
@@ -445,7 +468,13 @@ impl Catalog {
                 self.primary.remove(&id);
                 self.primary.insert(found);
                 self.direct_admissions.insert(found);
+                corrected += 1;
             }
+        }
+        if corrected > 0 {
+            eprintln!(
+                "Whitelist: auto-corrected {corrected} configured ID(s) during dialog discovery."
+            );
         }
     }
 
@@ -461,13 +490,29 @@ impl Catalog {
                 "configured chats were not found, but each shares a number with another configured chat"
             };
             eprintln!(
-                "Whitelist: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS."
+                "Whitelist: WARNING: {duplicates} {detail}. If two entries mean the same chat, remove the wrong one from CHAT_IDS{advice}. Missing chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
-        let unresolved = pending.intersection(&self.primary).count();
+        let remaining = pending.intersection(&self.primary);
+        let excluded = remaining
+            .clone()
+            .filter(|&&id| {
+                peer_forms(id).any(|other| {
+                    other != id
+                        && self.peers.contains_key(&other)
+                        && self.excluded_alternates.contains(&other)
+                })
+            })
+            .count();
+        if excluded > 0 {
+            eprintln!(
+                "Whitelist: WARNING: {excluded} configured chat(s) are not backed up. The matching alternate ID is in an exclude list. To back up that chat, write its full ID in CHAT_IDS (-100... for a channel or supergroup, -... for a basic group)."
+            );
+        }
+        let unresolved = remaining.count() - excluded;
         if unresolved > 0 {
             eprintln!(
-                "Whitelist: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}."
+                "Whitelist: WARNING: {unresolved} configured chat(s) remain unresolvable and were skipped this run. Check CHAT_IDS{advice}. These chats are not backed up. Write the full ID (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
     }
@@ -586,11 +631,7 @@ impl Catalog {
             pending.retain(|id| !self.peers.contains_key(id));
         }
         self.complete_whitelist(wanted);
-        let advice = if completed == Some(ScanEnd::Limited) {
-            " or raise WHITELIST_RESOLVE_DIALOG_LIMIT"
-        } else {
-            ""
-        };
+        let advice = " or raise WHITELIST_RESOLVE_DIALOG_LIMIT";
         self.report_missing(&pending, wanted, advice);
         // An admitted alternate spelling may not have a chats row yet.
         // A restart must be able to discover it again before normalization.
@@ -916,6 +957,7 @@ pub(crate) async fn discover(
         catalog
             .fallback(&source, store, &config.chat_ids, &additions, limit)
             .await;
+        catalog.count_unresolved();
         // The normal admission step retries missing followed peers separately.
     } else {
         let mut budget = usize::MAX;
@@ -935,40 +977,63 @@ pub(crate) async fn discover(
                 )?;
             }
         }
-        let includes: Ids = [
-            &config.global,
-            &config.private,
-            &config.groups,
-            &config.channels,
-        ]
-        .into_iter()
-        .flat_map(|s| s.include_ids.iter().copied())
-        .collect();
-        let missing = includes
-            .iter()
-            .filter(|id| !catalog.peers.contains_key(id))
-            .copied()
-            .collect();
-        direct(&source, &mut catalog, &missing).await?;
-        catalog.primary = includes;
-        // A directly resolved include, absent from both lists, is synthetic.
-        catalog.direct_admissions = missing
-            .iter()
-            .filter(|id| {
-                catalog
-                    .peers
-                    .get(id)
-                    .is_some_and(|d| !config.explicitly_excluded(**id, d.kind))
-            })
-            .copied()
-            .collect();
+        admit_includes(&source, &mut catalog, config).await?;
     }
-    catalog.unresolved = catalog
-        .primary
+    Ok(catalog)
+}
+
+async fn admit_includes(
+    source: &impl DirectSource,
+    catalog: &mut Catalog,
+    config: &AccountScopedConfig<'_>,
+) -> std::result::Result<(), CaptureError> {
+    // As for regular dialogs, global includes override per-type includes.
+    // Only explicit IDs can cause a lookup outside the dialog lists.
+    let mut includes = config.global.include_ids.clone();
+    if includes.is_empty() && config.global.include_folder_ids.is_empty() {
+        for scope in [&config.private, &config.groups, &config.channels] {
+            includes.extend(&scope.include_ids);
+        }
+    } else {
+        let folders = config.folder_snapshot();
+        let inactive = config
+            .include_ids()
+            .difference(&includes)
+            .filter(|id| !folders.global_ids.contains(id))
+            .count();
+        if inactive > 0 {
+            eprintln!(
+                "WARNING: {inactive} per-type include ID(s) ignored because a global include list is set. Add these chats to the global list to back them up."
+            );
+        }
+    }
+    let missing = includes
         .iter()
         .filter(|id| !catalog.peers.contains_key(id))
-        .count();
-    Ok(catalog)
+        .copied()
+        .collect();
+    direct(source, catalog, &missing).await?;
+    catalog.primary = includes;
+    catalog.count_unresolved();
+    if catalog.unresolved > 0 {
+        let count = catalog.unresolved;
+        let noun = if count == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {count} unmatched {noun} in the include lists. These chats are not backed up. Write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+        );
+    }
+    // A directly resolved include, absent from both lists, is synthetic.
+    catalog.direct_admissions = missing
+        .iter()
+        .filter(|id| {
+            catalog
+                .peers
+                .get(id)
+                .is_some_and(|d| !config.explicitly_excluded(**id, d.kind))
+        })
+        .copied()
+        .collect();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -985,7 +1050,7 @@ mod tests {
             global_ids: Ids::from([-91]),
             ..Default::default()
         });
-        let catalog =
+        let mut catalog =
             Catalog::with_folders(Err(ta_telegram::Error::Disconnected), 1, Ids::from([-92]))
                 .unwrap();
         catalog.resolve(&scope);
@@ -995,7 +1060,7 @@ mod tests {
             catalog.folders(&store().await).await,
             Err(ta_backup::Error::Client)
         ));
-        let empty = Catalog::default();
+        let mut empty = Catalog::default();
         empty.resolve(&scope);
         assert!(scope.folder_snapshot().global_ids.is_empty());
         assert!(matches!(
@@ -1234,7 +1299,7 @@ mod tests {
         t::User::from_bytes(&raw).unwrap().into()
     }
 
-    fn test_peer(id: i64) -> Dialog {
+    pub(super) fn test_peer(id: i64) -> Dialog {
         let peer = PeerId::from_bot_api_dialog_id(id).unwrap();
         if id > 0 {
             return Dialog::entity(&peer.into(), &[user(id)], &[]).unwrap();
@@ -1278,6 +1343,363 @@ mod tests {
             }),
             next: more.then(DialogCursor::all),
         }
+    }
+
+    #[tokio::test]
+    async fn missing_active_includes_warn_after_direct_lookup_on_every_run() {
+        const CHILD: &str = "TA_TEST_MISSING_INCLUDES";
+        if std::env::var_os(CHILD).is_some() {
+            for key in ["GLOBAL_INCLUDE_CHAT_IDS", "GROUPS_INCLUDE_CHAT_IDS"] {
+                let cfg = Config::from_map([
+                    (key, "-7,-8,-9"),
+                    (
+                        "PRIVATE_INCLUDE_CHAT_IDS",
+                        if key.starts_with("GLOBAL") { "-10" } else { "" },
+                    ),
+                ])
+                .unwrap();
+                for _ in 0..2 {
+                    let scope = cfg.for_account(1).unwrap();
+                    let source = Direct {
+                        bad: HashMap::from([
+                            (-7, (400, "PEER_ID_INVALID")),
+                            (-8, (400, "PEER_ID_INVALID")),
+                        ]),
+                        ..Default::default()
+                    };
+                    let mut catalog = Catalog::default();
+                    admit_includes(&source, &mut catalog, &scope).await.unwrap();
+                    assert!(
+                        catalog.peers.contains_key(&-9),
+                        "direct lookup should resolve the third entry"
+                    );
+                }
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dialogs::tests::missing_active_includes_warn_after_direct_lookup_on_every_run",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        // Only the two global sweeps suppress a per-type entry. All four
+        // sweeps still have two unmatched entries after direct lookup.
+        assert_eq!(
+            err.matches("WARNING: 1 per-type include").count(),
+            2,
+            "{err}"
+        );
+        assert_eq!(err.matches("WARNING:").count(), 6, "{err}");
+        let warnings: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains("WARNING: 2 unmatched"))
+            .collect();
+        assert_eq!(warnings.len(), 4, "missing per-run include warning: {err}");
+        for line in warnings {
+            assert!(
+                line.contains("2 ")
+                    && line.contains("not backed up")
+                    && line.contains("full ID")
+                    && line.contains("-100...")
+                    && line.contains("basic group")
+                    && !line.contains('7')
+                    && !line.contains('8')
+                    && !line.contains('9'),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn global_includes_override_per_type_in_all_dialog_locations() {
+        for global in ["GLOBAL_INCLUDE_CHAT_IDS", "GLOBAL_INCLUDE_FOLDER_IDS"] {
+            for location in ["regular", "archived", "absent"] {
+                for excluded in [false, true] {
+                    let cfg = Config::from_map([
+                        (global, "7"),
+                        ("GROUPS_INCLUDE_CHAT_IDS", "-7"),
+                        ("GROUPS_INCLUDE_FOLDER_IDS", "3"),
+                        ("EXCLUDE_CHAT_IDS", if excluded { "7" } else { "" }),
+                    ])
+                    .unwrap();
+                    let scope = cfg.for_account(1).unwrap();
+                    scope.update_folder_resolved_chat_ids(FolderIncludeSnapshot {
+                        global_ids: Ids::from([7]),
+                        group_ids: Ids::from([-7]),
+                        ..Default::default()
+                    });
+                    let mut catalog = Catalog::default();
+                    catalog.insert(7, test_peer(7));
+                    if location != "absent" {
+                        let mut peer = group(7);
+                        peer.archived = location == "archived";
+                        catalog.insert(-7, peer);
+                    }
+                    let source = Direct::default();
+                    admit_includes(&source, &mut catalog, &scope).await.unwrap();
+                    let selected: Ids = [false, true]
+                        .into_iter()
+                        .flat_map(|tab| catalog.list(tab, &scope))
+                        .map(|d| d.id)
+                        .collect();
+                    assert_eq!(
+                        selected,
+                        if excluded { Ids::new() } else { Ids::from([7]) },
+                        "per-type include escaped {global} in {location}"
+                    );
+                    assert!(
+                        source.batches.borrow().is_empty(),
+                        "ignored include fetched directly"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_respects_excluded_alternates_and_exact_requests() {
+        for id in [-7_i64, -1_000_000_000_007] {
+            let archived = Ids::from([id]);
+            for key in [
+                "EXCLUDE_CHAT_IDS",
+                "PRIVATE_EXCLUDE_CHAT_IDS",
+                "GROUPS_EXCLUDE_CHAT_IDS",
+                "CHANNELS_EXCLUDE_CHAT_IDS",
+                "GLOBAL_INCLUDE_CHAT_IDS",
+                "GROUPS_INCLUDE_CHAT_IDS",
+                "SKIP_MEDIA_CHAT_IDS",
+                "PRIORITY_CHAT_IDS",
+            ] {
+                let store = store().await;
+                let source = Script::default();
+                let excluded = key.contains("EXCLUDE") || key.contains("INCLUDE");
+                let cfg = Config::from_map([("CHAT_IDS", "7"), (key, &id.to_string())]).unwrap();
+                for second in [false, true] {
+                    let mut scope = cfg.for_account(1).unwrap();
+                    scope.normalize_filter_ids(&archived);
+                    if !second || !excluded {
+                        source.pages.borrow_mut().push_back(Ok(if id == -7 {
+                            page(&[7], false)
+                        } else {
+                            channel_page(7, false)
+                        }));
+                    }
+                    let mut catalog = Catalog::default();
+                    catalog.resolve(&scope);
+                    catalog
+                        .fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10)
+                        .await;
+                    let seen: Ids = catalog.list(false, &scope).iter().map(|d| d.id).collect();
+                    assert_eq!(
+                        seen,
+                        if excluded {
+                            Ids::new()
+                        } else {
+                            archived.clone()
+                        },
+                        "alternate admitted through {key}"
+                    );
+                    assert!(catalog.list(true, &scope).is_empty());
+                    if key == "SKIP_MEDIA_CHAT_IDS" {
+                        assert!(!scope.should_download_media_for_chat(id));
+                    }
+                    assert_eq!(Proof::load(&store).await.ids.contains(&7), excluded);
+                    assert!(source.pages.borrow().is_empty());
+                }
+                // The corrected CHAT_IDS entry was found on the page.
+                assert_eq!(source.retries.borrow().len(), if excluded { 2 } else { 0 });
+                let mut both = Catalog::default();
+                let scope = cfg.for_account(1).unwrap();
+                both.resolve(&scope);
+                both.insert(7, test_peer(7));
+                both.insert(id, test_peer(id));
+                both.complete_whitelist(&scope.chat_ids);
+                assert_eq!(
+                    both.list(false, &scope)
+                        .iter()
+                        .map(|d| d.id)
+                        .collect::<Ids>(),
+                    Ids::from([7])
+                );
+            }
+            let cfg = Config::from_map([
+                ("CHAT_IDS", id.to_string()),
+                ("EXCLUDE_CHAT_IDS", id.to_string()),
+            ])
+            .unwrap();
+            let scope = cfg.for_account(1).unwrap();
+            let mut exact = Catalog::default();
+            exact.resolve(&scope);
+            exact.insert(id, test_peer(id));
+            exact.complete_whitelist(&scope.chat_ids);
+            assert_eq!(exact.list(false, &scope)[0].id, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn active_conflicts_suppress_false_downloads_and_report_ignored_includes() {
+        const CHILD: &str = "TA_TEST_ACTIVE_WARNINGS";
+        if std::env::var_os(CHILD).is_some() {
+            for _ in 0..2 {
+                for key in ["GLOBAL_EXCLUDE_CHAT_IDS", "GROUPS_EXCLUDE_CHAT_IDS"] {
+                    let cfg = Config::from_map([
+                        ("SKIP_MEDIA_CHAT_IDS", "7"),
+                        (key, "-7"),
+                        ("DOWNLOAD_MEDIA", "true"),
+                    ])
+                    .unwrap();
+                    let mut scope = cfg.for_account(1).unwrap();
+                    crate::normalize_capture(&mut scope, &[(-7, "group".into())]);
+                }
+                let cfg = Config::from_map([
+                    ("GROUPS_EXCLUDE_CHAT_IDS", "7"),
+                    ("GLOBAL_INCLUDE_CHAT_IDS", "-7"),
+                    ("PRIORITY_CHAT_IDS", "7"),
+                ])
+                .unwrap();
+                let mut scope = cfg.for_account(1).unwrap();
+                crate::normalize_capture(&mut scope, &[(-7, "group".into())]);
+                let cfg = Config::from_map([
+                    ("GLOBAL_INCLUDE_CHAT_IDS", "8"),
+                    ("GROUPS_INCLUDE_CHAT_IDS", "-7,8"),
+                ])
+                .unwrap();
+                let scope = cfg.for_account(1).unwrap();
+                let mut catalog = Catalog::default();
+                let mut peer = group(7);
+                peer.archived = true;
+                catalog.insert(-7, peer);
+                catalog.insert(8, test_peer(8));
+                admit_includes(&Direct::default(), &mut catalog, &scope)
+                    .await
+                    .unwrap();
+                assert!(catalog.list(true, &scope).is_empty());
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","dialogs::tests::active_conflicts_suppress_false_downloads_and_report_ignored_includes","--nocapture"])
+            .env(CHILD,"1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(
+            err.matches("1 per-type include").count(),
+            2,
+            "missing ignored-include count: {err}"
+        );
+        assert!(
+            !err.contains("downloaded"),
+            "excluded media reported as downloaded: {err}"
+        );
+        for message in [
+            "1 entry in the exclude lists",
+            "1 entry in PRIORITY_CHAT_IDS",
+        ] {
+            assert_eq!(err.matches(message).count(), 2, "missing {message}: {err}");
+        }
+        assert!(!err.contains('7') && !err.contains('8'), "{err}");
+    }
+
+    #[tokio::test]
+    async fn conflicting_filters_warn_on_each_run_without_identifiers() {
+        const CHILD: &str = "TA_TEST_CROSS_LIST_WARNINGS";
+        if std::env::var_os(CHILD).is_some() {
+            let store = store().await;
+            let source = Script::default();
+            for id in [-7_i64, -1_000_000_000_007] {
+                let cfg =
+                    Config::from_map([("CHAT_IDS", "7"), ("EXCLUDE_CHAT_IDS", &id.to_string())])
+                        .unwrap();
+                let scope = cfg.for_account(1).unwrap();
+                let db = crate::dialogs::tests::store().await;
+                source.pages.borrow_mut().push_back(Ok(if id == -7 {
+                    page(&[7], false)
+                } else {
+                    channel_page(7, false)
+                }));
+                for _ in 0..2 {
+                    let mut catalog = Catalog::default();
+                    catalog.resolve(&scope);
+                    catalog
+                        .fallback(&source, &db, &scope.chat_ids, &Ids::new(), 10)
+                        .await;
+                }
+            }
+            for enabled in ["false", "true"] {
+                let cfg = Config::from_map([
+                    ("SKIP_MEDIA_CHAT_IDS", "7"),
+                    ("CHAT_IDS", "-7"),
+                    ("SKIP_MEDIA_DELETE_EXISTING", enabled),
+                    ("DOWNLOAD_MEDIA", "true"),
+                ])
+                .unwrap();
+                let mut scope = cfg.for_account(1).unwrap();
+                crate::normalize_capture(&mut scope, &[(-7, "group".into())]);
+                assert!(scope.should_download_media_for_chat(-7));
+                let cfg = Config::from_map([
+                    ("EXCLUDE_CHAT_IDS", "7"),
+                    ("GLOBAL_INCLUDE_CHAT_IDS", "-7"),
+                    ("EXCLUDE_DELETE_EXISTING", enabled),
+                ])
+                .unwrap();
+                let mut scope = cfg.for_account(1).unwrap();
+                crate::normalize_capture(&mut scope, &[(-7, "group".into())]);
+                assert!(scope.should_backup_chat(-7, group(7).kind));
+                let cfg =
+                    Config::from_map([("CHAT_IDS", "7"), ("SKIP_MEDIA_CHAT_IDS", "-7")]).unwrap();
+                let scope = cfg.for_account(1).unwrap();
+                let mut catalog = Catalog::default();
+                catalog.resolve(&scope);
+                source.pages.borrow_mut().push_back(Ok(page(&[7], false)));
+                catalog
+                    .fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10)
+                    .await;
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dialogs::tests::conflicting_filters_warn_on_each_run_without_identifiers",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        for message in [
+            "1 entry in SKIP_MEDIA_CHAT_IDS",
+            "1 entry in the exclude lists",
+            "may still be downloaded",
+            "may still be eligible for backup",
+            "auto-corrected 1",
+        ] {
+            assert_eq!(
+                err.matches(message).count(),
+                2,
+                "missing notice {message}: {err}"
+            );
+        }
+        // Only the first sweep actually saw the excluded group or channel.
+        // A dormant user on the next sweep still deserves the scan advice.
+        assert_eq!(
+            err.matches("raise WHITELIST_RESOLVE_DIALOG_LIMIT").count(),
+            2,
+            "an unobserved exclusion suppressed scan advice: {err}"
+        );
+        assert_eq!(err.matches("in an exclude list").count(), 2, "{err}");
+        assert_eq!(err.matches("full ID in CHAT_IDS").count(), 2, "{err}");
+        assert!(
+            !err.contains('7') && !err.contains("DELETE_EXISTING"),
+            "{err}"
+        );
     }
 
     async fn store() -> Store {
@@ -1907,6 +2329,19 @@ mod tests {
             .collect();
         assert_eq!(admitted, Ids::from([-7]));
         assert!(catalog.list(true, &scope).is_empty());
+
+        let mut scope = cfg.for_account(1).unwrap();
+        scope.normalize_filter_ids(&Ids::from([channel]));
+        let mut only_channel = Catalog::default();
+        only_channel.insert(channel, test_peer(channel));
+        source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+        only_channel
+            .fallback(&source, &store().await, &scope.chat_ids, &Ids::new(), 10)
+            .await;
+        assert!(
+            only_channel.list(false, &scope).is_empty(),
+            "a third peer replaced both configured ids"
+        );
     }
 
     #[tokio::test]
@@ -1960,6 +2395,16 @@ mod tests {
                 "one count per reason per sweep: {err}"
             );
             for sweep in reports.chunks(each) {
+                for line in sweep {
+                    assert!(
+                        line.contains(if mode == "disabled" {
+                            "dialog scan disabled"
+                        } else {
+                            "raise WHITELIST_RESOLVE_DIALOG_LIMIT"
+                        }),
+                        "missing scan advice: {line}"
+                    );
+                }
                 assert!(
                     sweep.iter().all(|line| !line.contains('7')
                         && !line.contains("123456789")
@@ -2036,7 +2481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whitelist_limit_advice_requires_a_truncated_scan() {
+    async fn whitelist_limit_advice_also_covers_a_finished_scan() {
         const CHILD: &str = "TA_TEST_SCAN_MORE";
         if let Ok(more) = std::env::var(CHILD) {
             let source = Script::default();
@@ -2053,7 +2498,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "dialogs::tests::whitelist_limit_advice_requires_a_truncated_scan",
+                    "dialogs::tests::whitelist_limit_advice_also_covers_a_finished_scan",
                     "--nocapture",
                 ])
                 .env(CHILD, more)
@@ -2064,9 +2509,9 @@ mod tests {
                 output.status.success() && err.contains("Check CHAT_IDS"),
                 "{err}"
             );
-            assert_eq!(
+            assert!(
                 err.contains("raise WHITELIST_RESOLVE_DIALOG_LIMIT"),
-                more == "yes"
+                "{err}"
             );
         }
     }

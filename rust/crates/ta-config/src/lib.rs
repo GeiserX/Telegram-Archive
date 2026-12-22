@@ -31,7 +31,9 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-pub use accounts::{AccountConfig, AccountScopedConfig, TelegramProxy};
+pub use accounts::{
+    AccountConfig, AccountScopedConfig, ExactExclusion, ExactMediaSkips, TelegramProxy,
+};
 
 /// Parse a `BACKOFF_*_SECONDS` setting into a finite, non-overflowing duration.
 /// Shared by v10 config validation and the Telegram retry loop so `config check`

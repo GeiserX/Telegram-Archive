@@ -619,11 +619,248 @@ fn filter_normalization_preserves_separately_configured_peers() {
                     "an archived peer replaced a configured peer"
                 );
                 assert_eq!(view.global.exclude_ids, Ids::from([7, marked]));
-                assert_eq!(counts, (0, 2));
+                // Only the whitelist lookup must retry the missing spelling.
+                assert_eq!(counts, (0, 1));
             }
         }
         let mut lone = Ids::from([7]);
         assert_eq!(normalize_chat_ids(&mut lone, &Ids::from([marked])), (1, 0));
         assert_eq!(lone, Ids::from([marked]));
+    }
+}
+
+#[test]
+fn account_wide_corrections_never_merge_distinct_configured_peers() {
+    let channel = -1_000_000_000_007;
+    let mut pair = Ids::from([-7, 7]);
+    normalize_chat_ids(&mut pair, &Ids::from([channel]));
+    assert_eq!(
+        pair,
+        Ids::from([-7, 7]),
+        "two configured peers became an unrelated channel"
+    );
+    for key in [
+        "CHAT_IDS",
+        "PRIORITY_CHAT_IDS",
+        "SKIP_MEDIA_CHAT_IDS",
+        "INCLUDE_CHAT_IDS",
+        "EXCLUDE_CHAT_IDS",
+        "PRIVATE_INCLUDE_CHAT_IDS",
+        "GROUPS_INCLUDE_CHAT_IDS",
+        "CHANNELS_INCLUDE_CHAT_IDS",
+        "PRIVATE_EXCLUDE_CHAT_IDS",
+        "GROUPS_EXCLUDE_CHAT_IDS",
+        "CHANNELS_EXCLUDE_CHAT_IDS",
+    ] {
+        // Both auxiliary lists still respect every configured spelling.
+        let anchor = if key == "PRIORITY_CHAT_IDS" {
+            "SKIP_MEDIA_CHAT_IDS"
+        } else {
+            "PRIORITY_CHAT_IDS"
+        };
+        for (value, expected) in [("7", channel), ("-7", 7), ("-1000000000007", 7)] {
+            let cfg = Config::from_map([(anchor, "7"), (key, value)]).unwrap();
+            let mut scope = cfg.for_account(1).unwrap();
+            scope.normalize_filter_ids(&Ids::from([channel]));
+            assert_eq!(
+                if anchor == "SKIP_MEDIA_CHAT_IDS" {
+                    &scope.skip_media_chat_ids
+                } else {
+                    &scope.priority_chat_ids
+                },
+                &Ids::from([expected]),
+                "{key}={value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn type_filters_do_not_report_a_separately_configured_spelling_as_unresolved() {
+    let cfg = Config::from_map([("INCLUDE_CHAT_IDS", "7,-7,9")]).unwrap();
+    let mut scope = cfg.for_account(1).unwrap();
+    assert_eq!(
+        scope.normalize_filter_ids(&Ids::from([-7])),
+        (0, 1),
+        "only 9 is missing"
+    );
+}
+
+#[test]
+fn row_one_include_correction_respects_selection_lists_but_not_priority_or_media() {
+    for (id, kind) in [
+        (-7_i64, "GROUPS_INCLUDE_CHAT_IDS"),
+        (-1_000_000_000_007, "CHANNELS_INCLUDE_CHAT_IDS"),
+    ] {
+        let spelling = id.to_string();
+        for include in ["GLOBAL_INCLUDE_CHAT_IDS", kind, "CHAT_IDS"] {
+            for other in [
+                "SKIP_MEDIA_CHAT_IDS",
+                "PRIORITY_CHAT_IDS",
+                "CHAT_IDS",
+                "PRIVATE_INCLUDE_CHAT_IDS",
+                "GLOBAL_EXCLUDE_CHAT_IDS",
+                "GROUPS_EXCLUDE_CHAT_IDS",
+            ] {
+                if include == other {
+                    continue;
+                }
+                let cfg = Config::from_map([(include, "7"), (other, spelling.as_str())]).unwrap();
+                for _ in 0..2 {
+                    let mut scope = cfg.for_account(1).unwrap();
+                    scope.normalize_filter_ids(&Ids::from([id]));
+                    let selected = match include {
+                        "CHAT_IDS" => &scope.chat_ids,
+                        "GLOBAL_INCLUDE_CHAT_IDS" => &scope.global.include_ids,
+                        "GROUPS_INCLUDE_CHAT_IDS" => &scope.groups.include_ids,
+                        _ => &scope.channels.include_ids,
+                    };
+                    let accept = matches!(other, "SKIP_MEDIA_CHAT_IDS" | "PRIORITY_CHAT_IDS");
+                    assert_eq!(
+                        *selected,
+                        Ids::from([if accept { id } else { 7 }]),
+                        "{include} lost its selection with {other}={id}"
+                    );
+                    if accept {
+                        let peer = ChatKind {
+                            is_group: id == -7,
+                            is_channel: id != -7,
+                            ..Default::default()
+                        };
+                        assert!(scope.should_backup_chat(id, peer));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn row_two_exclusions_only_reserve_chat_ids_and_includes() {
+    for key in ["GROUPS_EXCLUDE_CHAT_IDS", "GLOBAL_EXCLUDE_CHAT_IDS"] {
+        for other in [
+            "PRIVATE_EXCLUDE_CHAT_IDS",
+            "SKIP_MEDIA_CHAT_IDS",
+            "PRIORITY_CHAT_IDS",
+            "CHAT_IDS",
+            "GLOBAL_INCLUDE_CHAT_IDS",
+            "GROUPS_INCLUDE_CHAT_IDS",
+        ] {
+            let cfg = Config::from_map([(key, "7"), (other, "-7")]).unwrap();
+            let mut view = cfg.for_account(1).unwrap();
+            view.normalize_filter_ids(&Ids::from([-7]));
+            assert_eq!(
+                view.explicitly_excluded(-7, GROUP),
+                !matches!(
+                    other,
+                    "CHAT_IDS" | "GLOBAL_INCLUDE_CHAT_IDS" | "GROUPS_INCLUDE_CHAT_IDS"
+                ),
+                "wrong exclusion for {key} with {other}"
+            );
+            assert!(view.account.exact_exclusion(-7, GROUP).is_none());
+        }
+    }
+}
+
+#[test]
+fn row_three_skip_and_priority_conflicts_do_not_inflate_whitelist_counts() {
+    for key in ["PRIORITY_CHAT_IDS", "SKIP_MEDIA_CHAT_IDS"] {
+        for (value, expected) in [("-7", 7), ("7", -7)] {
+            let cfg = Config::from_map([("CHAT_IDS", value), (key, "7")]).unwrap();
+            let mut view = cfg.for_account(1).unwrap();
+            let counts = view.normalize_filter_ids(&Ids::from([-7]));
+            let set = if key == "PRIORITY_CHAT_IDS" {
+                &view.priority_chat_ids
+            } else {
+                &view.skip_media_chat_ids
+            };
+            assert_eq!(*set, Ids::from([expected]));
+            assert_eq!(counts.1, 0, "duplicate unresolved warning for {key}");
+        }
+    }
+}
+
+#[test]
+fn row_four_only_exact_entries_authorize_deletion() {
+    for spelling in ["7", "-7"] {
+        let cfg = Config::from_map([
+            ("GROUPS_EXCLUDE_CHAT_IDS", spelling),
+            ("SKIP_MEDIA_CHAT_IDS", spelling),
+        ])
+        .unwrap();
+        let mut view = cfg.for_account(1).unwrap();
+        view.normalize_filter_ids(&Ids::from([-7]));
+        assert!(view.explicitly_excluded(-7, GROUP) && view.skip_media_chat_ids.contains(&-7));
+        assert_eq!(
+            view.account.exact_exclusion(-7, GROUP).is_some(),
+            spelling == "-7"
+        );
+        assert_eq!(
+            view.account.exact_media_skips(&[-7]).contains(-7),
+            spelling == "-7"
+        );
+    }
+}
+
+#[test]
+fn row_two_same_exclusion_list_preserves_each_spelling_and_rejects_a_third() {
+    let channel = -1_000_000_000_007_i64;
+    for key in ["GLOBAL_EXCLUDE_CHAT_IDS", "GROUPS_EXCLUDE_CHAT_IDS"] {
+        let cfg = Config::from_map([(key, "7,-7")]).unwrap();
+        for present in [-7, channel] {
+            let mut view = cfg.for_account(1).unwrap();
+            view.normalize_filter_ids(&Ids::from([present]));
+            let scope = if key.starts_with("GLOBAL") {
+                &view.global
+            } else {
+                &view.groups
+            };
+            assert_eq!(
+                scope.exclude_ids,
+                Ids::from([-7, 7]),
+                "same-list exclusions collapsed for {present}"
+            );
+            if key.starts_with("GLOBAL") {
+                assert!(!view.should_backup_chat(7, USER));
+                assert!(!view.should_backup_chat(-7, GROUP));
+                assert!(view.should_backup_chat(
+                    channel,
+                    ChatKind {
+                        is_channel: true,
+                        ..Default::default()
+                    }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn row_two_exclusion_correction_adds_the_match_and_retains_the_original() {
+    for (raw, other, first) in [("7", "-7", -7), ("-7", "7", 7)] {
+        let cfg = Config::from_map([
+            ("GLOBAL_EXCLUDE_CHAT_IDS", raw),
+            ("PRIVATE_EXCLUDE_CHAT_IDS", other),
+        ])
+        .unwrap();
+        for archive in [Ids::from([first]), Ids::from([7, -7])] {
+            let mut view = cfg.for_account(1).unwrap();
+            view.normalize_filter_ids(&archive);
+            let original = raw.parse::<i64>().unwrap();
+            assert!(
+                view.global.exclude_ids.contains(&original),
+                "correction dropped the original exclusion {raw}"
+            );
+            if archive.len() == 1 {
+                assert!(view.global.exclude_ids.contains(&first));
+                assert_eq!(view.private.exclude_ids, Ids::from([first]));
+            } else {
+                assert_eq!(view.global.exclude_ids, Ids::from([original]));
+            }
+            assert_eq!(
+                view.account.filters.global.exclude_ids,
+                Ids::from([original])
+            );
+        }
     }
 }
