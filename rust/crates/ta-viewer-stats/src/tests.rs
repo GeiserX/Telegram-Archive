@@ -1035,6 +1035,7 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
         result
     };
     let without = page().await;
+    let missing = ta_db::read_migration_status(&url).await.unwrap();
     let options = ta_db::postgres_options(&url)
         .unwrap()
         .options([("default_transaction_read_only", "on")]);
@@ -1067,6 +1068,12 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     drop(builder);
     let [index] = ta_db::POSTGRES_CHANGE_INDEXES;
     assert!(!db.capabilities().await.unwrap().has_index(index));
+    let invalid = ta_db::read_migration_status(&url).await.unwrap();
+    assert_eq!(
+        (missing.pending_indexes, invalid.pending_indexes),
+        (ta_db::POSTGRES_CHANGE_INDEXES.to_vec(), ta_db::POSTGRES_CHANGE_INDEXES.to_vec()),
+        "status must list both missing and invalid PostgreSQL indexes"
+    );
     assert_eq!(page().await, without);
     db.migrate().await.unwrap();
     let ready: bool = sqlx::query_scalar(
@@ -1076,6 +1083,7 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     .await
     .unwrap();
     assert!(ready, "migrate must rebuild an invalid transcript index");
+    assert!(ta_db::read_migration_status(&url).await.unwrap().pending_indexes.is_empty());
     assert!(db.capabilities().await.unwrap().has_index(index));
     assert_eq!(page().await, without);
 }
