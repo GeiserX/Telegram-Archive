@@ -4526,6 +4526,7 @@ dependencies = [
  "futures-util",
  "serde_json",
  "sqlx",
+ "ta-config",
  "ta-db",
  "ta-media",
  "tempfile",

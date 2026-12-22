@@ -109,7 +109,7 @@ pub async fn sweep(
         db,
         account: archive.account_id(),
     };
-    config.normalize_filter_ids(&store.chat_ids().await?);
+    normalize_capture(&mut config, &store.chat_kinds().await?);
     let source = account.backup();
     let followed = store
         .followed(config.base.follow_chat_migrations)
@@ -121,6 +121,53 @@ pub async fn sweep(
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
     client.run(&archive).await
+}
+
+fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String)]) {
+    let archived = chats.iter().map(|(id, _)| *id).collect();
+    let (corrected, unresolved) = config.normalize_filter_ids(&archived);
+    let mut excluded = ta_config::Ids::new();
+    if !config.whitelist_mode() {
+        for (id, kind) in chats {
+            let kind = ta_config::ChatKind {
+                is_user: kind == "private",
+                is_bot: kind == "bot",
+                is_group: matches!(kind.as_str(), "group" | "supergroup"),
+                is_channel: kind == "channel",
+            };
+            if config.explicitly_excluded(*id, kind) {
+                excluded.insert(*id);
+            }
+        }
+    }
+    let (skips, excludes, priorities) = config
+        .account
+        .filters
+        .conflicting_entries(&archived, &excluded);
+    if skips > 0 && config.base.media.download_media {
+        let noun = if skips == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {skips} {noun} in SKIP_MEDIA_CHAT_IDS could not be corrected because another entry uses the same number. Media for the matching archived chat may still be downloaded. To skip it, write its full ID as shown in the archive."
+        );
+    }
+    if excludes > 0 && !config.whitelist_mode() {
+        let noun = if excludes == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {excludes} {noun} in the exclude lists could not be corrected because another entry uses the same number. The matching archived chat may still be eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
+        );
+    }
+    if priorities > 0 {
+        let noun = if priorities == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "WARNING: {priorities} {noun} in PRIORITY_CHAT_IDS could not be corrected because another entry uses the same number. To give the matching archived chat priority, write its full ID as shown in the archive."
+        );
+    }
+    if corrected > 0 {
+        eprintln!("Capture filters: auto-corrected {corrected} configured ID(s).");
+    }
+    if unresolved > 0 {
+        eprintln!("Capture filters: {unresolved} configured ID(s) not in the archive yet.");
+    }
 }
 
 /// Transfer a gap attachment with reference checks and the media parallel policy.
