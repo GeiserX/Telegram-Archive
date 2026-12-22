@@ -6,7 +6,13 @@
 //! The message and its pending media row are stored first, in one transaction.
 //! The row is what counts: a full queue, a failure, a stop or a crash leaves it
 //! pending, and the retry pass of the next backup fetches the file.
-use crate::media::Attachment;
+//!
+//! Map pictures and the refresh of a chat's title and photo take the same
+//! queue, one of each at a time. The next backup makes up for lost ones too.
+//!
+//! So does the rest of a long rich message that arrived cut. No backup fills in
+//! a cut text, so a journal row in the archive keeps it for the next start.
+use crate::{driver::Cut, media::Attachment};
 use futures_util::{
     future::{AbortHandle, AbortRegistration, Abortable},
     stream::{StreamExt, poll_fn},
@@ -17,15 +23,22 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+use ta_assets::{
+    avatar::Capture,
+    map::{self, Location, Previews},
+};
 use ta_backup::{Client, Document};
-use ta_config::Config;
+use ta_config::AccountScopedConfig;
 use ta_db::Database;
-use ta_telegram::{Backup, Download, FileOutcome};
-use tokio::sync::{Mutex as Gate, OwnedMutexGuard, mpsc};
+use ta_telegram::{
+    Backup, Download, FileOutcome,
+    tl::types::{self, MessageService},
+};
+use tokio::sync::{Mutex as Gate, OwnedMutexGuard, Semaphore, mpsc};
 
 /// The files that download at once.
 const SLOTS: usize = 3;
-/// The files that download or wait. More stay pending in the database only.
+/// The work that runs or waits. More files stay pending in the database only.
 pub(crate) const LIMIT: usize = 512;
 
 /// Reads the files of one message through the receiving account's own client.
@@ -45,6 +58,21 @@ pub trait Files {
         thumb: &Download,
         document: Option<&Document>,
     ) -> impl Future<Output = Option<Vec<u8>>>;
+    /// The message as Telegram has it now.
+    fn whole(
+        &self,
+        _: (i64, i64),
+    ) -> impl Future<Output = ta_telegram::Result<Option<types::Message>>> {
+        std::future::ready(Err(ta_telegram::Error::Disconnected))
+    }
+    /// Telegram's map pictures.
+    fn maps(&self) -> Option<&impl map::Source> {
+        None::<&Backup<'static>>
+    }
+    /// Read a chat's title and photo again after this service message.
+    fn chat(&self, _: &Capture<'_>, _: &MessageService) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
 }
 
 impl Files for Backup<'_> {
@@ -58,6 +86,15 @@ impl Files for Backup<'_> {
         _: Option<&Document>,
     ) -> Option<Vec<u8>> {
         self.read_small(thumb).await
+    }
+    async fn whole(&self, message: (i64, i64)) -> ta_telegram::Result<Option<types::Message>> {
+        crate::driver::fetch(self, message).await
+    }
+    fn maps(&self) -> Option<&impl map::Source> {
+        Some(self)
+    }
+    async fn chat(&self, capture: &Capture<'_>, event: &MessageService) {
+        capture.chat_action(*self, event).await;
     }
 }
 
@@ -89,22 +126,36 @@ impl<C: Client> Files for Inline<'_, C> {
 }
 
 /// Where an account's files and their rows go.
-#[derive(Clone)]
 pub(crate) struct Place<'a> {
-    pub base: &'a Config,
+    pub config: AccountScopedConfig<'a>,
+    pub owner: i64,
     pub db: Database,
     pub account: i32,
 }
 
+pub(crate) enum Work {
+    File(Box<Attachment>),
+    Map(Location),
+    Chat(Box<MessageService>),
+    Rich(Cut),
+}
+
+/// What the loop writes when work ends.
+pub(crate) enum Done {
+    File(String, Value),
+    Rich((i64, i64), Cut, Option<Box<types::Message>>),
+}
+
 struct Job {
     message: (i64, i64),
-    storage: String,
-    file: Attachment,
+    /// The media id of a file. Any other work has its own name here.
+    key: String,
+    work: Work,
     gate: Arc<Gate<()>>,
     stop: AbortRegistration,
 }
 
-/// A file that downloads or waits. Its gate is closed while the finished file
+/// Work that runs or waits. A file's gate is closed while the finished file
 /// takes its place and its row.
 struct Active {
     message: (i64, i64),
@@ -121,7 +172,7 @@ fn lock(active: &Running) -> MutexGuard<'_, HashMap<String, Active>> {
 pub(crate) struct Queue<'a> {
     jobs: mpsc::UnboundedSender<Job>,
     active: Running,
-    pub done: mpsc::UnboundedReceiver<(String, Value)>,
+    pub done: mpsc::UnboundedReceiver<Done>,
     /// None once somebody runs the downloads.
     pub worker: Option<FileDownloads<'a>>,
 }
@@ -131,7 +182,7 @@ pub struct FileDownloads<'a> {
     place: Place<'a>,
     jobs: mpsc::UnboundedReceiver<Job>,
     active: Running,
-    done: mpsc::UnboundedSender<(String, Value)>,
+    done: mpsc::UnboundedSender<Done>,
 }
 
 pub(crate) fn queue(place: Place<'_>) -> Queue<'_> {
@@ -153,13 +204,16 @@ pub(crate) fn queue(place: Place<'_>) -> Queue<'_> {
 }
 
 impl Queue<'_> {
-    /// Queue the file of a pending row, once. With no place left, the row waits
-    /// for the retry pass.
-    pub fn push(&self, message: (i64, i64), storage: String, file: Attachment) {
+    /// Queue this work, once, if somebody runs the queue. With no place left, it is the backup's: a file's
+    /// row waits for the retry pass. A hard deletion of `message` ends the work.
+    pub fn push(&self, message: (i64, i64), key: String, work: Work) {
+        if self.worker.is_some() {
+            return;
+        }
         let (abort, stop) = AbortHandle::new_pair();
         let gate = Arc::<Gate<()>>::default();
         let mut active = lock(&self.active);
-        if active.len() >= LIMIT || active.contains_key(&storage) {
+        if active.len() >= LIMIT || active.contains_key(&key) {
             return;
         }
         let entry = Active {
@@ -167,11 +221,11 @@ impl Queue<'_> {
             gate: gate.clone(),
             abort,
         };
-        active.insert(storage.clone(), entry);
+        active.insert(key.clone(), entry);
         let _ = self.jobs.send(Job {
             message,
-            storage,
-            file,
+            key,
+            work,
             gate,
             stop,
         });
@@ -213,22 +267,60 @@ impl<'a> FileDownloads<'a> {
             done,
         } = self;
         let (place, active, done) = (&place, &active, &done);
+        let (slots, texts, maps, chats) = (
+            &Semaphore::new(SLOTS),
+            &Semaphore::new(SLOTS),
+            &Gate::new(Previews::listener()),
+            // In turn, so that the newest title is written last.
+            &Gate::new(()),
+        );
+        // `LIMIT` bounds the queue, and each kind of work has its own places.
         poll_fn(move |cx| jobs.poll_recv(cx))
-            .for_each_concurrent(SLOTS, |job| async move {
-                let (message, file, storage) = (job.message, &job.file, &job.storage);
+            .for_each_concurrent(None, |job| async move {
+                let (message, key) = (job.message, &job.key);
                 let work = async {
-                    let own = Some((storage.as_str(), job.gate));
-                    let (saved, held) = file.fetch(place, files, message, own).await?;
-                    let row = place.record(message, file, storage, &saved).await;
-                    drop(held);
-                    if let Some(row) = row.ok()? {
-                        let _ = done.send((storage.clone(), row));
+                    match &job.work {
+                        Work::File(file) => {
+                            let _slot = slots.acquire().await.ok()?;
+                            let own = Some((key.as_str(), job.gate));
+                            let (saved, held) = file.fetch(place, files, message, own).await?;
+                            let row = place.record(message, file, key, &saved).await;
+                            drop(held);
+                            if let Some(row) = row.ok()? {
+                                let _ = done.send(Done::File(key.clone(), row));
+                            }
+                            file.still(place, files, message, &saved).await;
+                        }
+                        Work::Map(point) => {
+                            let mut maps = maps.lock().await;
+                            let (db, config) = (&place.db, &place.config);
+                            // It writes only to a message that still shows this place.
+                            let _ = maps
+                                .capture(db, place.account, config, files.maps(), point.clone())
+                                .await;
+                        }
+                        Work::Chat(event) => {
+                            let _turn = chats.lock().await;
+                            let capture = Capture {
+                                db: &place.db,
+                                account: place.account,
+                                owner: place.owner,
+                                scope: &place.config,
+                            };
+                            files.chat(&capture, event).await;
+                        }
+                        Work::Rich(cut) => {
+                            let _slot = texts.acquire().await.ok()?;
+                            // After a failure the journal row stays.
+                            let full = files.whole(message).await.ok()?;
+                            let full = full.filter(|m| cut.completes(m, message)).map(Box::new);
+                            let _ = done.send(Done::Rich(message, cut.clone(), full));
+                        }
                     }
-                    file.still(place, files, message, &saved).await;
                     Some(())
                 };
                 let _ = Abortable::new(work, job.stop).await;
-                lock(active).remove(storage);
+                lock(active).remove(key);
             })
             .await;
         std::future::pending().await

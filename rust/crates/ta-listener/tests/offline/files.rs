@@ -143,12 +143,14 @@ async fn reaches(pool: &SqlitePool, query: &'static str, wanted: i64) -> bool {
 struct Slow {
     started: std::sync::Mutex<Vec<i64>>,
     permits: tokio::sync::Semaphore,
+    texts: Vec<t::Message>,
 }
 impl Slow {
     fn new(permits: usize) -> Self {
         Self {
             started: Default::default(),
             permits: tokio::sync::Semaphore::new(permits),
+            texts: vec![],
         }
     }
     fn started(&self) -> usize {
@@ -175,6 +177,33 @@ impl Files for Slow {
     }
     async fn still(&self, _: (i64, i64), _: &Download, _: Option<&Document>) -> Option<Vec<u8>> {
         None
+    }
+    async fn whole(&self, (_, id): (i64, i64)) -> ta_telegram::Result<Option<t::Message>> {
+        self.started.lock().unwrap().push(id);
+        self.permits.acquire().await.unwrap().forget();
+        Ok(self.texts.iter().find(|m| i64::from(m.id) == id).cloned())
+    }
+    fn maps(&self) -> Option<&impl ta_assets::map::Source> {
+        Some(self)
+    }
+    async fn chat(&self, _: &ta_assets::avatar::Capture<'_>, event: &t::MessageService) {
+        self.started.lock().unwrap().push(event.id.into());
+        self.permits.acquire().await.unwrap().forget();
+    }
+}
+impl ta_assets::map::Source for Slow {
+    async fn dc(&self) -> ta_telegram::Result<i32> {
+        Ok(4)
+    }
+    async fn chunk(
+        &self,
+        _: i32,
+        _: &t::InputWebFileGeoPointLocation,
+        _: i32,
+    ) -> ta_telegram::Result<(i32, Vec<u8>)> {
+        self.started.lock().unwrap().push(0);
+        self.permits.acquire().await.unwrap().forget();
+        Ok((4, b"\xff\xd8\xff\0".to_vec()))
     }
 }
 
@@ -405,4 +434,177 @@ async fn a_file_of_a_deleted_message_leaves_no_file_and_no_row() {
     .await;
     assert_eq!(scalar(&p, "SELECT count(*) FROM media").await, 1);
     assert_eq!(stored(&cfg.media_path), 1);
+}
+
+fn place(id: i32, lat: f64) -> e::Update {
+    let mut m = plain(id, "");
+    let geo = t::GeoPoint {
+        long: 2.0,
+        lat,
+        access_hash: 0,
+        accuracy_radius: None,
+    };
+    m.media = Some(t::MessageMediaGeo { geo: geo.into() }.into());
+    new(m)
+}
+
+// The picture of a deleted message must not bring its row back.
+#[tokio::test]
+async fn a_map_picture_holds_back_no_update_and_skips_a_deleted_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", temp.path().to_str().unwrap()),
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let feed = [
+        vec![place(2, 1.0)],
+        vec![place(3, 1.5)],
+        vec![delete(&[2])],
+        vec![new(plain(4, "later"))],
+    ];
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=4", 1).await);
+        files.permits.add_permits(9);
+        assert!(reaches(&p, DONE, 1).await);
+    })
+    .await;
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT message_id,type FROM media")
+        .fetch_all(&p)
+        .await
+        .unwrap();
+    assert_eq!(rows, [(3, "geo".to_owned())]);
+}
+
+// One refresh at a time, in the order of the events.
+#[tokio::test]
+async fn a_chat_refresh_holds_back_no_update_and_keeps_its_turn() {
+    let cfg = config(&[("INCLUDE_CHAT_IDS", "-11")]);
+    let (mut l, p) = setup(&cfg).await;
+    let files = Slow::new(0);
+    let mut again = rename_and_pin();
+    let mut first = again.0[0].0.clone();
+    if let e::Update::NewMessage(u) = &mut first
+        && let e::Message::Service(m) = &mut u.message
+    {
+        m.id = 87;
+    }
+    again.0.truncate(1);
+    let feed = [
+        vec![first],
+        again.0.into_iter().map(|(update, _)| update).collect(),
+        vec![new(plain(4, "later"))],
+    ];
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=4", 1).await);
+        files.starts(1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*files.started.lock().unwrap(), [87]);
+        files.permits.add_permits(2);
+        files.starts(2).await;
+    })
+    .await;
+    assert_eq!(*files.started.lock().unwrap(), [87, 88]);
+}
+
+fn rich(id: i32, text: &str, part: bool, edited: Option<i32>) -> t::Message {
+    let mut m = plain(id, "");
+    m.edit_date = edited;
+    let text = t::TextPlain { text: text.into() }.into();
+    m.rich_message = Some(
+        t::RichMessage {
+            rtl: false,
+            part,
+            photos: vec![],
+            documents: vec![],
+            blocks: vec![t::PageBlockParagraph { text }.into()],
+        }
+        .into(),
+    );
+    m
+}
+
+const CUTS: &str = "SELECT count(*) FROM metadata WHERE key LIKE 'listener_rich:%'";
+
+async fn texts(pool: &SqlitePool) -> Vec<(i64, String, i64)> {
+    let query = "SELECT id,text,(SELECT count(*) FROM message_versions v WHERE v.message_id=m.id)
+                 FROM messages m ORDER BY id";
+    sqlx::query_as(query).fetch_all(pool).await.unwrap()
+}
+
+// Every update of the feed is stored before any whole text comes. The late
+// texts then change neither a deleted message nor one with a later edit.
+#[tokio::test]
+async fn the_rest_of_a_long_text_comes_late_and_never_wins_over_newer_updates() {
+    let cfg = config(&[("LISTEN_DELETIONS", "true"), ("DELETION_MODE", "hard")]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut files = Slow::new(0);
+    files.texts = vec![
+        rich(2, "The north lot", false, None),
+        rich(3, "The south lot", false, Some(60)),
+        rich(4, "The west lot", false, None),
+        rich(5, "Old words and more", false, Some(60)),
+        rich(6, "Another text", false, Some(60)),
+    ];
+    let feed = [
+        vec![
+            new(plain(3, "old")),
+            new(plain(5, "Old words")),
+            new(plain(6, "old")),
+        ],
+        vec![new(rich(2, "The north", true, None))],
+        vec![edit(rich(3, "The south", true, None), 60)],
+        vec![edit(plain(3, "newest"), 70)],
+        vec![new(rich(4, "The west", true, None))],
+        vec![delete(&[4])],
+        vec![edit(rich(5, "Old", true, None), 60)],
+        vec![edit(rich(6, "Another", true, None), 60)],
+        vec![new(plain(9, "later"))],
+    ];
+    beside(&mut l, &files, feed, async {
+        assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=9", 1).await);
+        assert_eq!(scalar(&p, CUTS).await, 5);
+        files.permits.add_permits(9);
+        // The deletion ended the request for its message. Its row in the
+        // journal goes at the next start.
+        assert!(reaches(&p, CUTS, 1).await);
+    })
+    .await;
+    let row = |id, text: &str, versions| (id, text.to_owned(), versions);
+    assert_eq!(
+        texts(&p).await,
+        [
+            row(2, "The north lot", 0),
+            row(3, "newest", 2),
+            row(5, "Old words and more", 1),
+            row(6, "Another text", 1),
+            row(9, "later", 0),
+        ]
+    );
+}
+
+// No backup fills in the text of a message that nobody edited.
+#[tokio::test]
+async fn a_restart_completes_a_text_that_a_stop_left_cut() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut files = Slow::new(0);
+    files.texts = vec![rich(2, "The north lot", false, None)];
+    let feed = [vec![new(rich(2, "The north", true, None))]];
+    beside(&mut l, &files, feed, files.starts(1)).await;
+    drop(l);
+    assert_eq!(texts(&p).await, [(2, "The north".to_owned(), 0)]);
+    assert_eq!(scalar(&p, CUTS).await, 1);
+    files.permits.add_permits(1);
+    let db = ta_db::Database::Sqlite(p.clone());
+    let mut l = Listener::open(db, cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    beside(&mut l, &files, [], async {
+        assert!(reaches(&p, CUTS, 0).await);
+    })
+    .await;
+    assert_eq!(texts(&p).await, [(2, "The north lot".to_owned(), 0)]);
 }

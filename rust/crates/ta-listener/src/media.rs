@@ -155,7 +155,7 @@ impl Attachment {
     ) -> Option<(File, Option<OwnedMutexGuard<()>>)> {
         let chat = message.0;
         let expected = self.download.expected_bytes?;
-        let dir = place.base.media_path.join(chat.to_string());
+        let dir = place.config.base.media_path.join(chat.to_string());
         fs::create_dir_all(&dir).await.ok()?;
         // The chat folder may be a link to another disk, as 9.x allows.
         if !fs::metadata(&dir).await.ok()?.is_dir() {
@@ -180,10 +180,10 @@ impl Attachment {
             }
             // Download to a private sibling. The shared publisher checks
             // for concurrent writers and only links complete files.
-            let root = place.base.media_path.clone();
+            let root = place.config.base.media_path.clone();
             let account_id = i64::from(place.account);
             let name = self.name.clone();
-            let deduplicate = place.base.deduplicate_media;
+            let deduplicate = place.config.base.deduplicate_media;
             // Reuse a shared file with the same bytes that this account
             // already archived. The publisher asks from a blocking thread.
             let db = place.db.clone();
@@ -281,8 +281,8 @@ impl Attachment {
             files.still(message, thumb, self.document.as_ref()).await
         };
         ta_thumbnails::still::pregenerate(
-            &place.base.media_path,
-            place.base.thumbnail_cache.as_deref(),
+            &place.config.base.media_path,
+            place.config.base.thumbnail_cache.as_deref(),
             Path::new(&file.path),
             telegram,
         )

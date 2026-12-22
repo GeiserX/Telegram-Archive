@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Error, Listener, Result, Stats};
+use crate::{Error, Listener, Result, Stats, downloads::Work};
 use chrono::{SecondsFormat, Utc};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -77,7 +78,6 @@ impl<'a> Listener<'a> {
             source = account.listen(channels) => source?,
         };
         ready()?;
-        self.telegram = Some(account.backup().with_retry(ta_telegram::Retry::ONCE));
         let db = self.db.clone();
         let root = self.config.base.media_path.clone();
         let enabled = self.config.base.listener.enable_listener;
@@ -90,7 +90,7 @@ impl<'a> Listener<'a> {
             }
         };
         let downloads = self.file_downloads();
-        // The account's own retry limits hold here, not the ONCE above.
+        // The account's own retry limits hold here.
         let short = self.config.base.media.media_flood_sleep_threshold;
         let reader = account.backup().with_short_floods(short);
         let files = async {
@@ -105,7 +105,6 @@ impl<'a> Listener<'a> {
             () = names => unreachable!(),
             () = files => unreachable!(),
         };
-        self.telegram = None;
         result
     }
 
@@ -136,6 +135,9 @@ impl<'a> Listener<'a> {
             // Finish any previously checkpointed work before taking new input,
             // even if the operator has since disabled new observations.
             self.drain_reactions(client, &mut window).await?;
+            for (message, cut) in self.restore_cuts().await? {
+                self.files.push(message, cut.name(message), Work::Rich(cut));
+            }
             let cfg = &self.config.base.listener;
             let timed = S::TIMED_REACTIONS && cfg.listen_reactions;
             let period =
@@ -164,11 +166,7 @@ impl<'a> Listener<'a> {
                                     // them between envelopes, keeping the windows.
                                     reload(self, &scope).await?;
                                 }
-                                Some((storage, media)) = self.files.done.recv() => {
-                                    if let Some(delivery) = &mut self.delivery {
-                                        delivery.download(storage, &media);
-                                    }
-                                }
+                                Some(done) = self.files.done.recv() => self.finished(done).await?,
                                 batch = &mut receive => break batch.map(|_| ())?,
                             }
                         }
@@ -332,30 +330,6 @@ use ta_telegram::{
 };
 
 impl Listener<'_> {
-    pub(super) async fn complete(&self, msg: Message<'_>) -> Option<types::Message> {
-        let tg = self.telegram?;
-        let peer = tg
-            .peer(PeerId::from_bot_api_dialog_id(msg.chat())?)
-            .await
-            .ok()??;
-        let result = tg
-            .rich_message(peer, msg.id().try_into().ok()?)
-            .await
-            .ok()?;
-        let messages = match result {
-            Messages::Messages(v) => v.messages,
-            Messages::Slice(v) => v.messages,
-            Messages::ChannelMessages(v) => v.messages,
-            _ => return None,
-        };
-        messages.into_iter().find_map(|m| {
-            let enums::Message::Message(m) = m else {
-                return None;
-            };
-            whole(&m, msg).then_some(m)
-        })
-    }
-
     /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
     /// tombstone from the transport is deletion evidence. Missing peers,
     /// incomplete results and unrelated messages cannot remove archive rows.
@@ -424,18 +398,84 @@ impl Listener<'_> {
     }
 }
 
-/// The complete tree of the same message at the same edit, whose text starts
-/// with the text that arrived, as 9.x requires (telegram_backup.py:816-826).
-/// A later edit's text must not take this event's edit date.
-fn whole(m: &types::Message, event: Message<'_>) -> bool {
-    let Message::Regular(arrived) = event else {
-        return false;
+pub(crate) async fn fetch(
+    source: &ta_telegram::Backup<'_>,
+    (chat, id): (i64, i64),
+) -> ta_telegram::Result<Option<types::Message>> {
+    let Some(peer) = PeerId::from_bot_api_dialog_id(chat) else {
+        return Ok(None);
     };
-    i64::from(m.id) == event.id()
-        && marked(&m.peer_id) == event.chat()
-        && Message::Regular(m).edit_date() == event.edit_date()
-        && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
-        && plain(m).starts_with(&plain(arrived))
+    let peer = source.peer(peer).await?;
+    let peer = peer.ok_or(ta_telegram::Error::Invalid("unresolved chat"))?;
+    let messages = match source.rich_message(peer, id as i32).await? {
+        Messages::Messages(v) => v.messages,
+        Messages::Slice(v) => v.messages,
+        Messages::ChannelMessages(v) => v.messages,
+        Messages::NotModified(_) => return Ok(None),
+    };
+    Ok(messages.into_iter().find_map(|m| match m {
+        enums::Message::Message(m) if i64::from(m.id) == id => Some(m),
+        _ => None,
+    }))
+}
+
+/// A rich message that arrived cut: which edit of it, and a digest of the text
+/// that came. The journal keeps it without the text.
+#[derive(Clone)]
+pub(crate) struct Cut {
+    /// It came as an edit.
+    pub edit: bool,
+    at: Option<i32>,
+    len: usize,
+    digest: String,
+}
+
+impl Cut {
+    pub fn new(m: &types::Message, edit: bool) -> Self {
+        let text = plain(m);
+        Self {
+            edit,
+            at: m.edit_date,
+            len: text.len(),
+            digest: hex::encode(Sha256::digest(&text)),
+        }
+    }
+
+    /// The name of one edit of one message. A later edit has its own.
+    pub fn name(&self, (chat, id): (i64, i64)) -> String {
+        format!("{chat}:{id}:{}", self.at.unwrap_or_default())
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}:{}:{}", u8::from(self.edit), self.len, self.digest)
+    }
+
+    pub fn decode(name: &str, value: &str) -> Option<((i64, i64), Self)> {
+        let mut name = name.split(':');
+        let message = (name.next()?.parse().ok()?, name.next()?.parse().ok()?);
+        let at: i32 = name.next()?.parse().ok()?;
+        let mut value = value.split(':');
+        let cut = Self {
+            edit: value.next()? == "1",
+            at: (at != 0).then_some(at),
+            len: value.next()?.parse().ok()?,
+            digest: value.next()?.to_owned(),
+        };
+        Some((message, cut))
+    }
+
+    /// The complete tree of the same message at the same edit, whose text starts
+    /// with the text that arrived, as 9.x requires (telegram_backup.py:816-826).
+    /// A later edit's text must not take this event's edit date.
+    pub fn completes(&self, m: &types::Message, (chat, id): (i64, i64)) -> bool {
+        i64::from(m.id) == id
+            && marked(&m.peer_id) == chat
+            && m.edit_date == self.at
+            && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+            && plain(m)
+                .get(..self.len)
+                .is_some_and(|start| hex::encode(Sha256::digest(start)) == self.digest)
+    }
 }
 
 /// The wire text, or the rendered tree when that is empty, as 9.x's
@@ -528,10 +568,10 @@ mod tests {
     #[test]
     fn partial_edit_expands_only_from_the_same_edit() {
         let queued = message(50, true);
-        let event = Message::Regular(&queued);
-        assert!(whole(&message(50, false), event));
-        assert!(!whole(&message(51, false), event));
-        assert!(!whole(&message(50, true), event));
+        let cut = Cut::new(&queued, true);
+        assert!(cut.completes(&message(50, false), (7, 10)));
+        assert!(!cut.completes(&message(51, false), (7, 10)));
+        assert!(!cut.completes(&message(50, true), (7, 10)));
     }
 
     // 9.x takes the fetched copy only when its plain text starts with the text
@@ -541,19 +581,16 @@ mod tests {
     #[test]
     fn a_completed_rich_message_must_start_with_the_text_that_arrived() {
         let queued = text_message(50, true, "", "The north");
-        let event = Message::Regular(&queued);
-        assert!(whole(&text_message(50, false, "", "The north lot."), event));
-        assert!(!whole(
-            &text_message(50, false, "", "The south lot."),
-            event
-        ));
+        let cut = Cut::new(&queued, true);
+        assert!(cut.completes(&text_message(50, false, "", "The north lot."), (7, 10)));
+        assert!(!cut.completes(&text_message(50, false, "", "The south lot."), (7, 10)));
     }
 
     #[test]
     fn a_completed_message_with_wire_text_must_start_with_that_text() {
         let queued = text_message(50, true, "The north", "");
-        let event = Message::Regular(&queued);
-        assert!(whole(&text_message(50, false, "The north lot.", ""), event));
-        assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
+        let cut = Cut::new(&queued, true);
+        assert!(cut.completes(&text_message(50, false, "The north lot.", ""), (7, 10)));
+        assert!(!cut.completes(&text_message(50, false, "A north lot.", ""), (7, 10)));
     }
 }

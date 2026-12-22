@@ -5,7 +5,7 @@ use crate::{
     Ids, Listener, Result, Target,
     delivery::Before,
     downloads::Place,
-    driver::key,
+    driver::{Cut, key},
     guard::{Verdict, Window},
     media::{Attachment, File},
     names::Unnamed,
@@ -28,6 +28,8 @@ pub(super) enum Outcome {
         preserved: Option<String>,
         prior: Before,
     },
+    /// The rest of a cut text came. That is no new version.
+    Completed,
     Unchanged,
 }
 
@@ -96,6 +98,17 @@ impl Tx {
         }
         Ok(())
     }
+    async fn prior(&mut self, account: i32, (chat, id): (i64, i64)) -> Result<Option<Prior>> {
+        Ok(rows!(
+            self,
+            fetch_optional,
+            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at,is_outgoing FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            account,
+            chat,
+            id
+        ))
+    }
+
     async fn emoji(&mut self, id: i64) -> Result<()> {
         write!(
             self,
@@ -618,7 +631,7 @@ impl Listener<'_> {
         msg: &Message<'_>,
         peers: &Peers<'_>,
         row: &Value,
-        edit: bool,
+        (edit, cut): (bool, Option<&Cut>),
         file: Option<(&Attachment, &HashSet<String>)>,
     ) -> Result<(Outcome, Option<String>, Option<Stored>)> {
         let a = self.account_id();
@@ -626,14 +639,7 @@ impl Listener<'_> {
         let id = msg.id();
         let now = ta_clock::now().naive_utc();
         let mut tx = self.writer().await?;
-        let prior: Option<Prior> = rows!(
-            &mut tx,
-            fetch_optional,
-            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at,is_outgoing FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
-            a,
-            c,
-            id
-        );
+        let prior = tx.prior(a, (c, id)).await?;
         if edit && prior.is_none() && !self.config.base.listener.listen_new_messages {
             return Ok((Outcome::Missing, None, None));
         }
@@ -849,8 +855,65 @@ impl Listener<'_> {
         for doc in ta_messages::custom_emoji_ids_from_entities(&incoming["entities"]) {
             tx.emoji(doc).await?
         }
+        if let Some(cut) = cut {
+            write!(
+                &mut tx,
+                "INSERT INTO metadata(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                self.cut_prefix() + &cut.name((c, id)),
+                cut.encode()
+            );
+        }
         tx.commit().await?;
         Ok((outcome, storage, stored))
+    }
+
+    fn cut_prefix(&self) -> String {
+        key("listener_rich", self.account_id()) + ":"
+    }
+
+    /// The cut texts that an earlier run left.
+    pub(super) async fn restore_cuts(&self) -> Result<Vec<((i64, i64), Cut)>> {
+        let prefix = self.cut_prefix();
+        let rows: Vec<(String, String)> = read!(
+            self.db,
+            fetch_all,
+            "SELECT key,value FROM metadata WHERE key LIKE $1 ORDER BY key LIMIT $2",
+            format!("{prefix}%"),
+            crate::downloads::LIMIT as i64
+        );
+        let cut = |(key, value): &(String, String)| Cut::decode(key.strip_prefix(&prefix)?, value);
+        Ok(rows.iter().filter_map(cut).collect())
+    }
+
+    /// Put the whole text in place of the cut one, or of the text before that
+    /// edit, and forget the journal row. A message that is gone or that has a
+    /// later edit stays as it is.
+    pub(super) async fn fill_text(
+        &self,
+        (c, id): (i64, i64),
+        cut: &Cut,
+        full: Option<Message<'_>>,
+        row: &Value,
+    ) -> Result<Outcome> {
+        let a = self.account_id();
+        let mut tx = self.writer().await?;
+        let mut outcome = Outcome::Missing;
+        if let Some(msg) = full
+            && let Some(prior) = tx.prior(a, (c, id)).await?
+        {
+            let update = self.update_text(&mut tx, &msg, row, prior, cut.edit, false);
+            outcome = update.await?.unwrap_or(Outcome::Unchanged);
+            for doc in ta_messages::custom_emoji_ids_from_entities(&row["raw_data"]["entities"]) {
+                tx.emoji(doc).await?
+            }
+        }
+        write!(
+            &mut tx,
+            "DELETE FROM metadata WHERE key=$1",
+            self.cut_prefix() + &cut.name((c, id))
+        );
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// None when a service message meets a row that is not about the same
@@ -896,7 +959,12 @@ impl Listener<'_> {
         let stamp = msg.edit_date();
         let partial = row["text_may_be_truncated"] == true && old_text.starts_with(text);
         let text = if partial { old_text } else { text };
-        let apply = (replaced && stamp > edited && text == old_text)
+        let completed = previous["rich_message"]["part"] == true
+            && incoming["rich_message"]["part"] == false
+            && stamp == edited
+            && text.starts_with(old_text);
+        let apply = completed
+            || (replaced && stamp > edited && text == old_text)
             || !partial
                 && if text != old_text {
                     (!edit && old_text.is_empty()) || (stamp >= edited && (edit || stamp.is_some()))
@@ -940,6 +1008,14 @@ impl Listener<'_> {
         }
         if !apply {
             return Ok(Some(Outcome::Unchanged));
+        }
+        if completed {
+            write!(
+                tx,
+                "UPDATE messages SET text=$4 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                a, c, id, text
+            );
+            return Ok(Some(Outcome::Completed));
         }
         let since = if hidden == Some(1) {
             date

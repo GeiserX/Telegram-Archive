@@ -31,6 +31,7 @@ use tokio::time::{Duration, Instant};
 use wire::{Message, Peers, marked};
 
 pub use delivery::DisabledDelivery;
+use downloads::{Done, Work};
 pub use downloads::{FileDownloads, Files};
 pub use driver::Source;
 pub use names::{SenderLookup, Senders};
@@ -103,8 +104,6 @@ struct PollTargets {
 pub struct Listener<'a> {
     config: AccountScopedConfig<'a>,
     archive: Archive,
-    telegram: Option<ta_telegram::Backup<'a>>,
-    previews: ta_assets::map::Previews,
     db: Database,
     owner: i64,
     tracked: Ids,
@@ -163,7 +162,11 @@ impl<'a> Listener<'a> {
         let (names, lookup) =
             names::queue(db.clone(), archive.account_id(), owner, Arc::clone(&outlet));
         let files = downloads::queue(downloads::Place {
-            base: config.base,
+            config: AccountScopedConfig {
+                filters: config.filters.clone(),
+                ..config
+            },
+            owner,
             db: db.clone(),
             account: archive.account_id(),
         });
@@ -171,8 +174,6 @@ impl<'a> Listener<'a> {
             config,
             files,
             archive,
-            telegram: None,
-            previews: ta_assets::map::Previews::listener(),
             db,
             owner,
             tracked: Ids::new(),
@@ -451,17 +452,15 @@ impl<'a> Listener<'a> {
                 pending.entry((chat, id)).or_insert(snapshot);
             }
         }
-        if row["text_may_be_truncated"] == true
-            && let Some(full) = self.complete(msg).await
-        {
-            // Keep the original event's timestamp, peer, topic and flags.
-            let completed = Message::Regular(&full).snapshot(peers, self.owner);
-            row["text"] = completed["text"].clone();
-            row["text_may_be_truncated"] = completed["text_may_be_truncated"].clone();
-            for key in ["entities", "rich_message"] {
-                row["raw_data"][key] = completed["raw_data"][key].clone();
+        // The rest of a long rich message comes later, beside the updates.
+        let cut = match msg {
+            Message::Regular(m)
+                if row["text_may_be_truncated"] == true && self.files.worker.is_none() =>
+            {
+                Some(driver::Cut::new(m, edit))
             }
-        }
+            _ => None,
+        };
         let file = media::Attachment::from_message(
             msg,
             self.config.base.media.max_filename_bytes.max(1) as usize,
@@ -474,7 +473,7 @@ impl<'a> Listener<'a> {
                 &msg,
                 peers,
                 &row,
-                edit,
+                (edit, cut.as_ref()),
                 file.as_ref().map(|f| (f, replacing)),
             )
             .await?;
@@ -534,7 +533,8 @@ impl<'a> Listener<'a> {
             && file.wanted(&self.config, chat)
         {
             if self.files.worker.is_none() {
-                self.files.push((chat, id), storage.clone(), file);
+                self.files
+                    .push((chat, id), storage.clone(), Work::File(Box::new(file)));
                 shown = Some(storage);
             } else {
                 match self.capture(client, (chat, id), &file, &storage).await {
@@ -556,6 +556,10 @@ impl<'a> Listener<'a> {
             self.stats.edits_skipped += 1;
             return failure.map_or(Ok(()), Err);
         }
+        if let Some(cut) = cut {
+            self.files
+                .push((chat, id), cut.name((chat, id)), Work::Rich(cut));
+        }
         // A file not fetched now: the frame shows the row the archive holds,
         // so subscribers drop the attachment that an edit replaced, as in 9.x.
         if let Some(storage) = &shown
@@ -567,18 +571,11 @@ impl<'a> Listener<'a> {
         if (!edit || matches!(outcome, store::Outcome::Inserted))
             && let Message::Regular(m) = msg
             && let Some(loc) = ta_assets::map::Location::from_message(chat, m)
-            && let Some(media) = self
-                .previews
-                .capture(
-                    &self.db,
-                    self.archive.account_id(),
-                    &self.config,
-                    self.telegram.as_ref(),
-                    loc,
-                )
-                .await?
         {
-            row["media"] = media;
+            // The viewer reads its newest messages again every few seconds,
+            // so the picture needs no event of its own.
+            self.files
+                .push((chat, id), format!("map:{chat}:{id}"), Work::Map(loc));
         }
         if let Some(poll) = row["raw_data"]["poll"]["id"].as_i64() {
             self.remember_poll(poll, (chat, id, topic));
@@ -589,16 +586,11 @@ impl<'a> Listener<'a> {
         }
         match outcome {
             _ if service => {
-                if let (Message::Service(event), Some(source)) = (msg, self.telegram) {
-                    let capture = ta_assets::avatar::Capture {
-                        db: &self.db,
-                        account: self.account_id(),
-                        owner: self.owner,
-                        scope: &self.config,
-                    };
-                    capture
-                        .chat_action(source.with_retry(ta_telegram::Retry::default()), event)
-                        .await;
+                if let Message::Service(event) = msg {
+                    // For the chat, not the message: a deletion leaves it alone.
+                    let work = Work::Chat(Box::new(event.clone()));
+                    self.files
+                        .push((chat, 0), format!("chat:{chat}:{id}"), work);
                 }
             }
             store::Outcome::Inserted if edit => {}
@@ -623,31 +615,10 @@ impl<'a> Listener<'a> {
                 }
                 self.emit(NotificationType::NewMessage, chat, data);
             }
-            store::Outcome::Applied {
-                preserved,
-                mut prior,
-            } => {
-                self.stats.edits_applied += 1;
-                let media = row.get_mut("media").map(Value::take).unwrap_or_default();
-                let entities = &row["raw_data"]["entities"];
-                let new_text = preserved.as_deref().or_else(|| row["text"].as_str());
-                let mut data = json!({"chat_id":chat,"message_id":id,"new_text":new_text,
-                    "edit_date":row["edit_date"],"edit_hide":row["edit_hide"],
-                    "entities":entities.as_array().filter(|a|!a.is_empty())});
-                if preserved.is_some() {
-                    data.as_object_mut().unwrap().remove("entities");
-                }
-                if !media.is_null() {
-                    data["media"] = media;
-                }
-                self.emit(NotificationType::Edit, chat, data);
-                if self.wants(Hook::MessageEdited, chat) {
-                    prior.media_type = kind.or_else(|| msg.metadata_kind()).map(str::to_owned);
-                    // 9.x sends Telegram's edit time with its UTC offset.
-                    prior.date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
-                    self.webhook(Hook::MessageEdited, (chat, id), prior, new_text)
-                        .await;
-                }
+            store::Outcome::Applied { preserved, prior } => {
+                let kind = kind.or_else(|| msg.metadata_kind());
+                self.edited(msg, &mut row, kind, preserved, Some(prior))
+                    .await;
             }
             _ => self.stats.edits_skipped += 1,
         }
@@ -656,6 +627,70 @@ impl<'a> Listener<'a> {
             self.names.push(row);
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Tell the viewer and the webhook about an applied edit.
+    async fn edited(
+        &mut self,
+        msg: Message<'_>,
+        row: &mut Value,
+        kind: Option<&str>,
+        preserved: Option<String>,
+        prior: Option<delivery::Before>,
+    ) {
+        let (chat, id) = (msg.chat(), msg.id());
+        let media = row.get_mut("media").map(Value::take).unwrap_or_default();
+        let entities = &row["raw_data"]["entities"];
+        let new_text = preserved.as_deref().or_else(|| row["text"].as_str());
+        let mut data = json!({"chat_id":chat,"message_id":id,"new_text":new_text,
+            "edit_date":row["edit_date"],"edit_hide":row["edit_hide"],
+            "entities":entities.as_array().filter(|a|!a.is_empty())});
+        if preserved.is_some() {
+            data.as_object_mut().unwrap().remove("entities");
+        }
+        if !media.is_null() {
+            data["media"] = media;
+        }
+        self.emit(NotificationType::Edit, chat, data);
+        let Some(mut prior) = prior else { return };
+        self.stats.edits_applied += 1;
+        if self.wants(Hook::MessageEdited, chat) {
+            prior.media_type = kind.map(str::to_owned);
+            // 9.x sends Telegram's edit time with its UTC offset.
+            prior.date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
+            self.webhook(Hook::MessageEdited, (chat, id), prior, new_text)
+                .await;
+        }
+    }
+
+    /// Take over what ended beside the updates.
+    async fn finished(&mut self, done: Done) -> Result<()> {
+        let (message, cut, full) = match done {
+            Done::File(storage, media) => {
+                if let Some(delivery) = &mut self.delivery {
+                    delivery.download(storage, &media);
+                }
+                return Ok(());
+            }
+            Done::Rich(message, cut, full) => (message, cut, full),
+        };
+        let full = full.filter(|_| !self.excluded.contains(&message.0));
+        let msg = full.as_deref().map(Message::Regular);
+        let mut row = msg.map_or(Value::Null, |m| {
+            m.snapshot(&Peers::new(&[], &[]), self.owner)
+        });
+        let outcome = self.fill_text(message, &cut, msg, &row).await?;
+        let Some(msg) = msg else { return Ok(()) };
+        let (preserved, prior) = match outcome {
+            store::Outcome::Applied { preserved, prior } => (preserved, Some(prior)),
+            // The event of this edit had the cut text. That of a new message
+            // needs none: the viewer reads its newest messages again.
+            store::Outcome::Completed if cut.edit => (None, None),
+            _ => return Ok(()),
+        };
+        self.edited(msg, &mut row, msg.metadata_kind(), preserved, prior)
+            .await;
+        Ok(())
     }
 
     /// Download the file in turn, for a caller that runs no downloads.
