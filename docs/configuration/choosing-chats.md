@@ -180,7 +180,7 @@ The backup first looks for a unique archived match for each missing id. For exam
 | Where you wrote the id | When the backup corrects it | What happens if it cannot |
 | --- | --- | --- |
 | `CHAT_IDS` or any include list | No different form of the number appears in `CHAT_IDS` or any include or exclude list. | Each run warns how many requested chats it could not find. They are not backed up. Enter their full ids. |
-| Any exclude list | No different form appears in `CHAT_IDS` or any include list. Other exclusions, media skips and priority settings do not block it. | A warning counts conflicts that can leave chats eligible for backup. |
+| Any exclude list | No different form appears in `CHAT_IDS`, any include list or this same exclude list. Other exclude lists, media skips and priority settings do not block it. The id as written stays excluded too. | A warning counts conflicts that can leave chats eligible for backup. |
 | `SKIP_MEDIA_CHAT_IDS` or `PRIORITY_CHAT_IDS` | No different form appears in any of the account’s chat id lists. | A warning counts conflicting entries. The matching chat may still download media or miss priority. |
 | Deleting stored data | Never. Only the exact id in the applicable exclude or media skip list can authorize deletion. | A warning counts the chats whose data was kept when deletion was enabled. |
 
@@ -250,7 +250,7 @@ A chat that becomes excluded keeps what the archive already holds. To delete it,
 EXCLUDE_DELETE_EXISTING=true
 ```
 
-Only an exact chat id in this account's global or matching per-type exclude list can delete data. If the backup corrected an exclude entry, it still skips the chat, keeps the data and warns once per run. Unlike 9.15.1, an unmatched exclude entry stays separate from a different form of the same number in [CHAT_IDS] or any include list. The other chat can still be backed up. A warning gives the count, even when deletion is off. To delete it, enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group).
+Only an exact chat id in this account's global or matching per-type exclude list can delete data. A corrected exclusion covers both the id you wrote and its archived match. The backup skips the match, keeps its data and warns once per run. Unlike 9.15.1, an unmatched exclude entry stays separate from a different form of the same number in [CHAT_IDS] or any include list. The other chat can still be backed up. A warning gives the count, even when deletion is off. To delete it, enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group).
 
 If an exactly excluded chat appears in that run's dialog lists, the backup deletes:
 

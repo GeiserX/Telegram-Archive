@@ -296,7 +296,11 @@ impl AccountFilters {
             &mut self.channels,
         ] {
             normalize(&mut scope.include_ids, &selection);
-            normalize(&mut scope.exclude_ids, &requested);
+            // An exclusion still protects the peer as written if it appears
+            // in today's dialogs before it has a row in the archive.
+            let mut aliases = scope.exclude_ids.clone();
+            normalize(&mut aliases, &requested);
+            scope.exclude_ids.extend(aliases);
         }
         normalize(&mut self.priority_chat_ids, &all);
         normalize(&mut self.skip_media_chat_ids, &all);
@@ -309,8 +313,7 @@ const MARK: i64 = 1_000_000_000_000;
 /// Only correct a unique alternative that is not separately configured.
 /// A user, group and channel can share the same bare number.
 pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
-    let configured = set.clone();
-    normalize_list(set, existing, &configured, false)
+    normalize_list(set, existing, &Ids::new(), false)
 }
 
 fn forms(id: i64) -> impl Iterator<Item = i64> {
@@ -336,7 +339,7 @@ fn normalize_list(
                 return id;
             }
             let mut others = forms(id)
-                .filter(|&x| x != id && configured.contains(&x))
+                .filter(|&x| x != id && (set.contains(&x) || configured.contains(&x)))
                 .peekable();
             if others.peek().is_some() {
                 // Whitelist discovery still looks for each exact peer.

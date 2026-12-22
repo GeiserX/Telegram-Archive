@@ -497,7 +497,11 @@ impl Catalog {
         let excluded = remaining
             .clone()
             .filter(|&&id| {
-                peer_forms(id).any(|other| other != id && self.excluded_alternates.contains(&other))
+                peer_forms(id).any(|other| {
+                    other != id
+                        && self.peers.contains_key(&other)
+                        && self.excluded_alternates.contains(&other)
+                })
             })
             .count();
         if excluded > 0 {

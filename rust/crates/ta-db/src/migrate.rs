@@ -385,20 +385,27 @@ async fn build_transcript_index(
     // Let PostgreSQL quote both identifiers for the standalone DROP statement.
     // Index names are unique within a schema. A namesake on another table
     // in the target schema blocks CREATE even when that index is invalid.
-    let state: Option<(String, bool, String)> = sqlx::query_as(
-        "SELECT t.relname::text, x.indisvalid, pg_catalog.format('%I.%I', n.nspname, i.relname)
+    // Non-index relations share this namespace but have no pg_index row.
+    let state: Option<(Option<String>, bool, String)> = sqlx::query_as(
+        "SELECT t.relname::text, COALESCE(x.indisvalid, false), pg_catalog.format('%I.%I', n.nspname, i.relname)
          FROM pg_catalog.pg_class target
          JOIN pg_catalog.pg_namespace n ON n.oid = target.relnamespace
          JOIN pg_catalog.pg_class i ON i.relnamespace = n.oid AND i.relname::text = $1
-         JOIN pg_catalog.pg_index x ON x.indexrelid = i.oid
-         JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+         LEFT JOIN pg_catalog.pg_index x ON x.indexrelid = i.oid
+         LEFT JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
          WHERE target.oid = to_regclass('media_transcripts')",
     )
     .bind(name)
     .fetch_optional(guard.as_mut())
     .await?;
     match state {
-        Some((owner, _, _)) if owner != "media_transcripts" => {
+        Some((None, _, qualified)) => {
+            ta_say::err!(
+                "Could not build index {name} on media_transcripts. A database object already uses the name {qualified}. Review that object, then rename or drop it and run migrate again."
+            );
+            return Ok(());
+        }
+        Some((Some(owner), _, _)) if owner != "media_transcripts" => {
             index_name_conflict(name, "media_transcripts", &owner);
             return Ok(());
         }
