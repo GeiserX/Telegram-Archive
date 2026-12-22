@@ -18117,7 +18117,11 @@
                         const newMessages = data.messages || data
                         newerLoadError.value = ''
                         upsertMessages(newMessages)
-                        const newest = newMessages.reduce((latest, msg) => {
+                        // A page by date comes newest first, so its first row is the next
+                        // position: an import can give a later message a lower id. A page
+                        // by id goes on from the highest id.
+                        const next = cursor && messageCursor(newMessages[0])
+                        const newest = next || newMessages.reduce((latest, msg) => {
                             const id = Number(msg?.id)
                             if (!Number.isFinite(id)) return latest
                             return latest === null || id > latest.id ? { id } : latest

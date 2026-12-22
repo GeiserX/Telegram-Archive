@@ -1,2 +1,3 @@
 - On SQLite, a jump to a message or a day no longer reads every message of the chat to find the messages after it. In a chat of 200,000 messages it now reads about 50.
 - On SQLite, a message whose date is stored with a T between the day and the time no longer disappears from the older half after a jump to it, or while you scroll back.
+- After a jump by date, scrolling forward no longer asks for the same messages again when an import gave later messages lower ids.
