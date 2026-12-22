@@ -2964,6 +2964,69 @@ async fn rejected_internal_push_logs_reason_and_caller_without_secret() {
     );
 }
 
+/// One push from this machine, with an optional extra header.
+async fn local_push(
+    app: &Arc<App>,
+    secret: Option<&str>,
+    header: Option<(&'static str, &str)>,
+) -> u16 {
+    use axum::extract::ConnectInfo;
+    let mut request = Request::post("/internal/push").header("content-type", "application/json");
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    let mut request = request.body(Body::from("{}")).unwrap();
+    let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let routes = bridge::routes_with_secret(app.clone(), secret.map(str::to_owned));
+    routes.oneshot(request).await.unwrap().status().as_u16()
+}
+
+/// The route never reads this database, so no server is needed.
+fn unused_postgres() -> Arc<App> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+        .unwrap();
+    App::new(Database::Postgres(pool), settings())
+}
+
+#[tokio::test]
+async fn postgres_without_a_secret_refuses_a_local_push() {
+    assert_eq!(local_push(&unused_postgres(), None, None).await, 403);
+}
+
+#[tokio::test]
+async fn postgres_with_a_secret_takes_a_push_that_carries_it() {
+    let app = unused_postgres();
+    let right = Some(("authorization", "Bearer sample-secret"));
+    assert_eq!(local_push(&app, Some("sample-secret"), right).await, 200);
+    assert_eq!(local_push(&app, Some("sample-secret"), None).await, 403);
+}
+
+#[tokio::test]
+async fn sqlite_without_a_secret_takes_a_direct_local_push() {
+    let (app, _pool) = fixture().await;
+    assert_eq!(local_push(&app, None, None).await, 200);
+}
+
+#[tokio::test]
+async fn sqlite_without_a_secret_refuses_a_local_push_from_a_proxy() {
+    let (app, _pool) = fixture().await;
+    for name in [
+        "X-Forwarded-For",
+        "X-Real-IP",
+        "Forwarded",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Host",
+        "Via",
+    ] {
+        for value in ["127.0.0.1", ""] {
+            let status = local_push(&app, None, Some((name, value))).await;
+            assert_eq!(status, 403, "{name}: {value:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn deliver_with_transport_rejects_private_endpoint_before_post() {
     let (app, pool) = fixture().await;
