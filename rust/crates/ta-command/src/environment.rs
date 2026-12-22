@@ -12,6 +12,7 @@ use std::{
 pub struct Environment {
     values: BTreeMap<String, String>,
     discover_from: Option<PathBuf>,
+    warnings_reported: bool,
 }
 
 impl Environment {
@@ -35,12 +36,23 @@ impl Environment {
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
             discover_from: None,
+            warnings_reported: false,
         }
     }
 
     pub fn with_dotenv_from(mut self, directory: impl Into<PathBuf>) -> Self {
         self.discover_from = Some(directory.into());
         self
+    }
+
+    /// Mark that the caller already reported configuration warnings for this run.
+    pub fn with_warnings_reported(mut self) -> Self {
+        self.warnings_reported = true;
+        self
+    }
+
+    pub(crate) fn warnings_reported(&self) -> bool {
+        self.warnings_reported
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -73,6 +85,7 @@ impl Environment {
         Self {
             values,
             discover_from: None,
+            warnings_reported: self.warnings_reported,
         }
     }
 

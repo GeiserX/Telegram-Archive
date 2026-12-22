@@ -168,7 +168,7 @@ fn main() -> ExitCode {
         if role == Role::Viewer {
             return ta_viewer::serve();
         }
-        ta_command::Environment::from_map(loaded.effective())
+        ta_command::Environment::from_map(loaded.effective()).with_warnings_reported()
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
