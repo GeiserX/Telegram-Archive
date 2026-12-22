@@ -2476,6 +2476,7 @@ class TestGetMessagesPaginated:
 
         # Third execute call: batched reply-text lookup returns (id, text) rows.
         reply_row = MagicMock()
+        reply_row.account_id = row.Message.account_id
         reply_row.id = 39
         reply_row.text = "Original message text"
         reply_result = MagicMock()
