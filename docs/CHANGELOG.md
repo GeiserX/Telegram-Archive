@@ -6,7 +6,7 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
-## [9.16.1] - RELEASE-DATE
+## [9.16.1] - 2026-12-22
 
 ### Security
 
