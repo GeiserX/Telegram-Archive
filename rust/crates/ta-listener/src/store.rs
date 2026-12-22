@@ -774,14 +774,15 @@ impl Listener<'_> {
             Some(p) => p.7.filter(|_| !edit).map(|created| Stored {
                 created,
                 sender_name: p.6.clone().filter(|n| !n.is_empty()),
-                own_text: !text.is_empty()
-                    && p.0.as_deref() == Some(text)
-                    && same_action(p.4.as_deref(), incoming),
+                own_text: !text.is_empty() && p.0.as_deref() == Some(text),
             }),
         };
         let outcome = if let Some(prior) = prior {
-            self.update_text(&mut tx, msg, row, prior, edit, replaced)
-                .await?
+            let update = self.update_text(&mut tx, msg, row, prior, edit, replaced);
+            let Some(outcome) = update.await? else {
+                return Ok((Outcome::Unchanged, None, None));
+            };
+            outcome
         } else {
             // Store the sender name the receiving account saw. As in 9.x, a
             // sender that the update reports as deleted has none.
@@ -820,6 +821,8 @@ impl Listener<'_> {
         Ok((outcome, storage, stored))
     }
 
+    /// None when a service message meets a row that is not about the same
+    /// action. Then nothing of it is stored.
     async fn update_text(
         &self,
         tx: &mut Tx,
@@ -828,7 +831,7 @@ impl Listener<'_> {
         prior: Prior,
         edit: bool,
         replaced: bool,
-    ) -> Result<Outcome> {
+    ) -> Result<Option<Outcome>> {
         let (old, date, edited, hidden, raw, sender_id, sender_name, _) = prior;
         let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
         let text = row["text"].as_str().unwrap_or_default();
@@ -841,6 +844,10 @@ impl Listener<'_> {
                 .filter(Value::is_object),
         };
         let previous = archived.clone().unwrap_or_default();
+        let same = |key| previous[key] == incoming[key];
+        if msg.service().is_some() && !(same("service_type") && same("action_type")) {
+            return Ok(None);
+        }
         let entities_changed =
             previous.get("entities").is_some() && previous["entities"] != incoming["entities"];
         let rich_changed = previous.get("rich_message").is_some()
@@ -891,7 +898,7 @@ impl Listener<'_> {
             }
         }
         if !apply {
-            return Ok(Outcome::Unchanged);
+            return Ok(Some(Outcome::Unchanged));
         }
         let since = if hidden == Some(1) {
             date
@@ -934,7 +941,7 @@ impl Listener<'_> {
             stamp.or(edited).map(Stamp),
             i32::from(row["edit_hide"] == 1)
         );
-        Ok(Outcome::Applied {
+        Ok(Some(Outcome::Applied {
             preserved: partial.then(|| old_text.to_owned()),
             prior: Before {
                 sender_id: sender_id
@@ -944,18 +951,8 @@ impl Listener<'_> {
                 text: old,
                 media_type: None,
             },
-        })
+        }))
     }
-}
-
-/// The stored row is about the same kind of action as this service message.
-fn same_action(stored: Option<&str>, incoming: &Value) -> bool {
-    let stored: Value = stored
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-    ["service_type", "action_type"]
-        .iter()
-        .all(|key| stored[key] == incoming[key])
 }
 
 fn name<'a>(user: &'a Value, field: &str) -> Option<&'a str> {
