@@ -654,8 +654,7 @@ pub(super) static SETTINGS: &[Setting] = &[
         "PYTHON_DOTENV_DISABLED",
         None,
         "Skips the venv .env fallback on native installs. v10 still reads ./.env.",
-    )
-    .unused(),
+    ),
     row(
         "REACTION_DEBOUNCE_SECONDS",
         Some("1.5"),

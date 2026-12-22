@@ -118,6 +118,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `PRIVATE_INCLUDE_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="private_include_chat_ids"></span>Allow-list for private chats and bots. |
 | `PRIVATE_INCLUDE_FOLDER_IDS` | empty | backup | list, `_FILE` | <span id="private_include_folder_ids"></span>Folder-based allow-list for private chats and bots. |
 | `PUSH_NOTIFICATIONS` | `basic` | viewer |  | <span id="push_notifications"></span>Web push content: off, basic or full. |
+| `PYTHON_DOTENV_DISABLED` | unset | backup, viewer |  | <span id="python_dotenv_disabled"></span>Skips the venv .env fallback on native installs. v10 still reads ./.env. |
 | `REACTION_DEBOUNCE_SECONDS` | `1.5` | backup |  | <span id="reaction_debounce_seconds"></span>How often buffered reaction changes are written. |
 | `REACTION_RESWEEP_BATCH_DELAY_SECONDS` | `2.0` | backup |  | <span id="reaction_resweep_batch_delay_seconds"></span>Least gap between reaction re-check requests. |
 | `REACTION_RESWEEP_DAYS` | `0` | backup |  | <span id="reaction_resweep_days"></span>Each scheduled backup re-checks reactions on messages from the last N days. 0 turns it off. |
@@ -224,4 +225,3 @@ These names are accepted and reported at startup, then ignored. Delete them.
 | `HASH_ALGORITHM` | — | — |  | <span id="hash_algorithm"></span>Never implemented. |
 | `LISTEN_ALBUMS` | — | — |  | <span id="listen_albums"></span>Removed in 9.x. Albums are always grouped. |
 | `MASS_OPERATION_BUFFER_DELAY` | — | — |  | <span id="mass_operation_buffer_delay"></span>Parsed by 9.x and never used. |
-| `PYTHON_DOTENV_DISABLED` | — | — |  | <span id="python_dotenv_disabled"></span>Skips the venv .env fallback on native installs. v10 still reads ./.env. |

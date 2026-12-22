@@ -1175,6 +1175,18 @@ fn backoff_overflow_seconds_warn_and_fall_back() {
 
 #[test]
 fn python_dotenv_disabled_is_active_not_ignored_and_rejects_on() {
+    for truthy in ["1", "true", "TRUE", "t", "T", "yes", "y", "Y"] {
+        assert!(
+            crate::env::dotenv_disabled(truthy),
+            "{truthy} should disable dotenv"
+        );
+    }
+    for falsy in ["", "0", "false", "no", "on", "ON"] {
+        assert!(
+            !crate::env::dotenv_disabled(falsy),
+            "{falsy} must not disable dotenv"
+        );
+    }
     let row = super::registry::lookup("PYTHON_DOTENV_DISABLED").unwrap();
     assert!(
         !row.ignored,

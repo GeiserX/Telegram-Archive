@@ -327,7 +327,6 @@ class CheckExitCodes(Case):
     def test_ignored_names_with_bad_values_do_not_stop_startup(self):
         for role, env in (("backup", self.backup_env()), ("viewer", self.viewer_env())):
             values = {name: "not a valid value" for name in IGNORED}
-            values["PYTHON_DOTENV_DISABLED"] = "maybe"
             result = self.config(["check"], dict(env, **values), role=role)
             self.assertEqual(result.code, 0, f"{role}: {result.text}")
             for name in values:
@@ -431,6 +430,7 @@ class RoleDifferences(Case):
         session = self.root / "data" / "session"
         session.mkdir()
         empty = self.config(["check"], self.viewer_env(), role="viewer")
+        self.assertEqual(empty.code, 0, empty.text)
         self.assertNotIn("The viewer can see a session directory.", empty.out)
         (session / "telegram_backup.session").write_text("", encoding="utf-8")
         result = self.config(["check"], self.viewer_env(), role="viewer")
