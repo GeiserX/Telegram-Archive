@@ -1161,7 +1161,7 @@ impl Archive {
     /// Clear the flag only while the sweep that wrote `stamp` owns it. A
     /// newer sweep writes its own stamp with its flag.
     pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
-        let mut t = Self::lock(db, account, true).await?;
+        let mut t = Self::lock(db, account, false).await?;
         run!(
             &mut t,
             "UPDATE metadata SET value='0' WHERE key='backup_in_progress'
