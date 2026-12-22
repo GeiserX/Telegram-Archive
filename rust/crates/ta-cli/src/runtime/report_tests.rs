@@ -454,3 +454,19 @@ fn a_stop_signal_is_logged_by_its_number() {
         ["INFO scheduler: Received signal 15, shutting down gracefully..."]
     );
 }
+
+#[tokio::test]
+async fn a_reconnect_is_logged_with_its_result() {
+    let lost = "WARN connection: Connection lost, reconnecting...";
+    let back = "INFO connection: Reconnected";
+    lines::start();
+    reconnecting(true, async { Ok(()) }).await.unwrap();
+    assert_eq!(lines::take(), [lost, back]);
+    reconnecting(false, async { Ok(()) }).await.unwrap();
+    assert_eq!(lines::take(), [back]);
+    // The reason of a failed one is in the line of the job that needed it.
+    assert!(
+        reconnecting(true, async { Err(JobError) }).await.is_err()
+    );
+    assert_eq!(lines::take(), [lost]);
+}

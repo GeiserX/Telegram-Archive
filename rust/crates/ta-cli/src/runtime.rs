@@ -551,6 +551,17 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
     .await
 }
 
+/// Say that a lost connection comes back. An account without a client had no
+/// connection to lose.
+async fn reconnecting(lost: bool, reopen: impl Future<Output = JobResult>) -> JobResult {
+    if lost {
+        ta_say::say!(Warn, "connection", "Connection lost, reconnecting...");
+    }
+    reopen.await?;
+    ta_say::say!(Info, "connection", "Reconnected");
+    Ok(())
+}
+
 /// As 9.16.0 names the signal: by its number.
 fn signalled(signal: i32) {
     ta_say::say!(
@@ -700,7 +711,8 @@ impl BackupJobs for Jobs<'_> {
             Some(c) => stopped(slot, c).await,
         };
         if dead {
-            self.reopen(i, &mut client).await?;
+            let lost = client.is_some();
+            reconnecting(lost, self.reopen(i, &mut client)).await?;
         }
         // A flood the probe met: no sweep or restart until the wait ends.
         if let Some(until) = slot.retry_at() {
@@ -752,7 +764,7 @@ impl BackupJobs for Jobs<'_> {
                     if !stopped(slot, client.as_deref().ok_or(JobError)?).await {
                         return Err(self.backup_failed(i, e));
                     }
-                    self.reopen(i, &mut client).await?;
+                    reconnecting(true, self.reopen(i, &mut client)).await?;
                     healed = true;
                 }
                 Err(e) => return Err(self.backup_failed(i, e)),

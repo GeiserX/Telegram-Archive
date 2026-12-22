@@ -699,3 +699,37 @@ async fn a_finished_backup_logs_its_duration_and_totals() {
         .concat()
     );
 }
+
+/// 9.16.0 counts the custom emoji of a run, says a flood wait and why a pass
+/// failed, and is silent when no emoji waited.
+#[test]
+fn the_custom_emoji_pass_logs_its_counts() {
+    use ta_assets::emoji::Counts;
+    crate::lines::start();
+    emoji_done(Ok(Counts::default()));
+    assert!(crate::lines::take().is_empty());
+    emoji_done(Ok(Counts {
+        asked: 9,
+        saved: 1,
+        present: 2,
+        unavailable: 1,
+        unsupported: 1,
+        oversize: 1,
+        failed: 3,
+        deferred: 4,
+        flood: Some(30),
+    }));
+    emoji_done(Err(sqlx::Error::PoolClosed));
+    let failed = format!(
+        "WARN telegram_backup: Custom emoji fetch failed: {}",
+        ta_backup::Error::from(sqlx::Error::PoolClosed)
+    );
+    assert_eq!(
+        crate::lines::take(),
+        [
+            "INFO telegram_backup: Custom emoji: 1 saved, 2 already there, 1 unavailable, 2 skipped, 3 failed, 4 deferred",
+            "WARN telegram_backup: Custom emoji paused for 30s after a FloodWait; next run",
+            &failed,
+        ]
+    );
+}

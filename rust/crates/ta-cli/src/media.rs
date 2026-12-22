@@ -253,8 +253,10 @@ pub async fn sweep(
     });
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     if retry_pending(&db, &reader, cfg, index, &mut report, &skip).await? {
-        let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
-            .await;
+        emoji_done(
+            ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
+                .await,
+        );
     }
     if cfg.verify_media {
         let r = verify::run(&db, &reader, cfg, report.account_id, skip).await?;
@@ -279,6 +281,42 @@ pub async fn sweep(
         }
     }
     Ok(report)
+}
+
+/// What the custom emoji pass of a backup did. A pass without work is silent.
+fn emoji_done(result: Result<ta_assets::emoji::Counts, sqlx::Error>) {
+    let counts = match result {
+        Ok(counts) => counts,
+        Err(e) => {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Custom emoji fetch failed: {}",
+                ta_backup::Error::from(e)
+            );
+            return;
+        }
+    };
+    if counts.asked > 0 {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Custom emoji: {} saved, {} already there, {} unavailable, {} skipped, {} failed, {} deferred",
+            counts.saved,
+            counts.present,
+            counts.unavailable,
+            counts.unsupported + counts.oversize,
+            counts.failed,
+            counts.deferred
+        );
+    }
+    if let Some(seconds) = counts.flood {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Custom emoji paused for {seconds}s after a FloodWait; next run"
+        );
+    }
 }
 
 /// The result of a backup and the totals its last step stored.
