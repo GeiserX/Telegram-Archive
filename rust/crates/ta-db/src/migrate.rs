@@ -375,18 +375,23 @@ async fn build_transcript_index(
     let sqlx::Either::Left(mut guard) = lock.try_acquire(conn).await? else {
         return Ok(());
     };
-    let state: Option<bool> = sqlx::query_scalar(
-        "SELECT indisvalid FROM pg_index
-         WHERE indrelid=to_regclass('media_transcripts') AND indexrelid=to_regclass($1)",
+    // Resolving the index by name could find a namesake earlier on search_path.
+    // Let PostgreSQL quote both identifiers for the standalone DROP statement.
+    let state: Option<(bool, String)> = sqlx::query_as(
+        "SELECT x.indisvalid, pg_catalog.format('%I.%I', n.nspname, i.relname)
+         FROM pg_catalog.pg_index x
+         JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace
+         WHERE x.indrelid = to_regclass('media_transcripts') AND i.relname::text = $1",
     )
     .bind(name)
     .fetch_optional(guard.as_mut())
     .await?;
     match state {
-        Some(true) => return Ok(()),
-        Some(false) => {
+        Some((true, _)) => return Ok(()),
+        Some((false, qualified)) => {
             // IF NOT EXISTS alone would silently keep the failed build.
-            sqlx::query("DROP INDEX CONCURRENTLY IF EXISTS ix_media_transcripts_event_at")
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX CONCURRENTLY IF EXISTS {qualified}")))
                 .execute(guard.as_mut())
                 .await?;
         }
@@ -396,6 +401,7 @@ async fn build_transcript_index(
         "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
     );
     let started = std::time::Instant::now();
+    // PostgreSQL creates the index in the resolved table's schema.
     let build = sqlx::query(
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at
          ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
