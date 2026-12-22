@@ -92,13 +92,8 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-#[derive(Clone, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Failure(u16, &'static str, Option<String>);
-impl PartialEq for Failure {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.1 == other.1
-    }
-}
 impl Failure {
     const DENIED: Self = Self(401, "Unauthorized", None);
     const INVALID: Self = Self(401, "Invalid credentials", None);
@@ -110,6 +105,9 @@ impl Failure {
     const NO_SHARE: Self = Self(403, "Share links need password authentication", None);
     const fn fixed(status: u16, detail: &'static str) -> Self {
         Self(status, detail, None)
+    }
+    fn is_db(&self) -> bool {
+        self.0 == Self::DB.0 && self.1 == Self::DB.1
     }
 }
 
@@ -266,17 +264,17 @@ impl Auth {
         #[cfg(test)]
         after_lookup().await;
         let mut retries = 0;
-        while matches!(result, Err(Failure::DB))
+        while matches!(result, Err(ref e) if e.is_db())
             && retries < COLD_RETRIES
             && matches!(self.reader, Database::Sqlite(_))
-            && matches!(self.cached_session(key, now()), Err(Failure::DB))
+            && matches!(self.cached_session(key, now()), Err(ref e) if e.is_db())
         {
             retries += 1;
             tokio::time::sleep(Duration::from_millis(50)).await;
             result = self.lookup(key).await;
         }
         if temporary.is_some() {
-            if matches!(result, Err(Failure::DB)) {
+            if matches!(result, Err(ref e) if e.is_db()) {
                 return self.offline_master(key, now());
             }
             self.temporary.lock().unwrap().remove(key);
@@ -295,7 +293,7 @@ impl Auth {
                 }
                 Ok(user)
             }
-            Err(Failure::DB) => self.cached_session(key, now()),
+            Err(ref e) if e.is_db() => self.cached_session(key, now()),
             Err(err) => {
                 self.deny_session(key);
                 Err(err)
@@ -548,7 +546,7 @@ async fn enforce(
         return Ok(next.run(request).await);
     }
     let user = match auth.resolve(&meta, true).await {
-        Err(Failure::DB) => return Err(Failure::DB),
+        Err(e) if e.is_db() => return Err(e),
         Err(_) if request.uri().path() == "/ws/updates" => {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }

@@ -103,7 +103,7 @@ pub(super) async fn check(
                 body["proxy_auth"] = json!(true)
             }
         }
-        Err(Failure::DB) => return Err(Failure::DB),
+        Err(e) if e.is_db() => return Err(e),
         Err(Failure::SETUP) => body["setup_required"] = json!(true),
         Err(_) if meta.proxy.is_none() && auth.cfg.passwords() => {
             body["oidc_enabled"] = json!(auth.cfg.oidc.is_some())
@@ -245,7 +245,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
         }
         match auth.issue(&key, Login::Master(username)).await {
             Ok(user) => user,
-            Err(Failure::DB) => {
+            Err(ref e) if e.is_db() => {
                 auth.remember_master(key.clone());
                 Identity::new(username, "master")
             }
