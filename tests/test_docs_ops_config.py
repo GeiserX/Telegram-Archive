@@ -105,13 +105,19 @@ def test_troubleshooting_splits_db_type_and_database_url_errors():
 def _assert_index_message(up_text: str, migrate: str) -> None:
     """The guide quotes the one line that every index build prints, in full."""
     (quoted,) = set(re.findall(r"`(Building index [^`]*)`", up_text))
+    # No build prints any other line.
+    printed = {
+        re.sub(r" on (\{table\}|media_transcripts)\.", " on <table>.", message).replace("{name}", "<name>")
+        for message in re.findall(r'"(Building index [^"]*)"', migrate)
+    }
+    assert printed == {quoted}
     tables = ["{table}"]
     # PostgreSQL builds its one index on its own, so it has its own line.
     if "CREATE INDEX CONCURRENTLY" in migrate:
         tables.append("media_transcripts")
     for table in tables:
-        printed = quoted.replace("<name>", "{name}").replace("<table>", table)
-        assert f'"{printed}"' in migrate, f"no index build prints {printed!r}"
+        line = quoted.replace("<name>", "{name}").replace("<table>", table)
+        assert f'"{line}"' in migrate, f"no index build prints {line!r}"
 
 
 def test_upgrading_quotes_the_whole_index_message():

@@ -51,7 +51,7 @@ pub struct Loaded {
     // report drops sources without a value, so keep them for migrate.
     transport_files: Values,
     // For database_warnings: what the settings file search reported, and the
-    // database settings under the names they were given.
+    // database settings as loaded, with the content of each NAME_FILE input.
     discovery: Vec<String>,
     database: Values,
 }
@@ -303,13 +303,14 @@ impl Loaded {
                 }
             }
         }
-        let mut database = input.clone();
-        database.retain(|name, _| {
+        let is_database = |name: &str| {
             name == "BACKUP_PATH"
                 || name.starts_with("DB_")
                 || name.starts_with("DATABASE_")
                 || name.starts_with("POSTGRES_")
-        });
+        };
+        let mut database = input.clone();
+        database.retain(|name, _| is_database(name));
         if database_only {
             input = database.clone();
         }
@@ -339,6 +340,15 @@ impl Loaded {
             migration.insert("CHAT_TYPES".into(), "none".into());
         }
         report.resolve(input);
+        // Keep what was read, never the path: a file can change or go away.
+        database.retain(|key, _| setting(key).is_some() || !key.ends_with("_FILE"));
+        for name in &report.from_file {
+            if is_database(name)
+                && let Some(value) = report.values.get(name)
+            {
+                database.insert(name.clone(), value.clone());
+            }
+        }
         report.translate();
         let config = report.validate();
         Self {
