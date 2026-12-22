@@ -1968,6 +1968,9 @@ mod tests {
                 "one count per reason per sweep: {err}"
             );
             for sweep in reports.chunks(each) {
+                for line in sweep {
+                    assert!(line.contains(if mode=="disabled" {"dialog scan disabled"} else {"raise WHITELIST_RESOLVE_DIALOG_LIMIT"}), "missing scan advice: {line}");
+                }
                 assert!(
                     sweep.iter().all(|line| !line.contains('7')
                         && !line.contains("123456789")
