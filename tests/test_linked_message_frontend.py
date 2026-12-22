@@ -715,6 +715,7 @@ const checkingSession = ref(true)
 const window = { location: new URL('https://archive.example/?chat=target&msg=42'), addEventListener() {} }
 const history = { replaceState() {} }
 const signInWithLinkToken = async () => {}
+const takeSessionEndedNotice = () => false
 const onLinkTokenHashChange = async () => {}
 const SEEN = []
 let VIEW = async () => {}
@@ -829,6 +830,9 @@ const history = { state: null, replaceState(state, _, url) { location = new URL(
             + """
 const ref = (value) => ({ value })
 const isAuthenticated = ref(true)
+const loginError = ref('')
+let signingOut = false
+const SESSION_ENDED_NOTICE_KEY = 'session_ended_notice'
 const userRole = ref('master')
 const currentUsername = ref('a')
 const showAdminPanel = ref(false)

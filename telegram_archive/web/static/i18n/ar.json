@@ -827,5 +827,6 @@
   "Install app": "تثبيت التطبيق",
   "In the browser, tap Share or the menu, then Add to Home Screen.": "في المتصفح، اضغط على مشاركة أو القائمة، ثم إضافة إلى الشاشة الرئيسية.",
   "Copy chat link": "نسخ رابط الدردشة",
-  "Pick an expiry time in the future.": "اختر وقت انتهاء في المستقبل."
+  "Pick an expiry time in the future.": "اختر وقت انتهاء في المستقبل.",
+  "Enter both the date and the time, or clear the field.": "أدخل التاريخ والوقت معًا، أو امسح الحقل."
 }

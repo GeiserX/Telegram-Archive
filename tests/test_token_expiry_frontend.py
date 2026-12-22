@@ -14,6 +14,7 @@ from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function,
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 PAST = "Pick an expiry time in the future."
+PARTIAL = "Enter both the date and the time, or clear the field."
 I18N = INDEX_HTML.parent.parent / "static" / "i18n"
 
 PRELUDE = """
@@ -62,6 +63,41 @@ def test_a_past_expiry_sends_nothing_and_says_why_in_the_users_language() -> Non
         )
 
 
+def test_the_form_leaves_the_checks_to_the_page() -> None:
+    # With min set, Chromium stops a past time on its own, in its own bubble,
+    # and the submit handler never runs.
+    match = re.search(r'<form\b[^>]*@submit\.prevent="createToken"[^>]*>', HTML)
+    assert match, "the share-link form is gone"
+    assert re.search(r"\snovalidate[\s>]", match.group(0)), match.group(0)
+
+
+def test_a_half_typed_expiry_is_not_sent_as_no_expiry() -> None:
+    # A day without a time reads as an empty value; only validity.badInput
+    # tells it from a field left empty. Sent as is, the link never expires.
+    _run(
+        f"""
+        const field = {{ validity: {{ badInput: true }} }};
+        await createToken({{ target: {{ querySelector: () => field }} }});
+        assert.equal(POSTS.length, 0, 'a half-typed expiry was posted as no expiry');
+        assert.equal(adminTokenError.value, {json.dumps("T:" + PARTIAL)});
+        field.validity.badInput = false;
+        await createToken({{ target: {{ querySelector: () => field }} }});
+        assert.equal(POSTS.length, 1, 'an empty expiry never reached the server');
+        """
+    )
+
+
+def test_an_expiry_the_browser_cannot_read_is_reported() -> None:
+    _run(
+        f"""
+        adminTokenForm.value.expires_at = '12026-01-01T10:00';
+        await createToken();
+        assert.equal(POSTS.length, 0);
+        assert.equal(adminTokenError.value, {json.dumps("T:" + PAST)});
+        """
+    )
+
+
 def test_a_future_or_empty_expiry_still_reaches_the_server() -> None:
     for value in ("local(new Date(Date.now() + 2 * 24 * 60 * 60 * 1000))", "''"):
         _run(
@@ -87,6 +123,7 @@ def test_the_picker_offers_no_past_time() -> None:
     )
 
 
-def test_the_past_expiry_message_is_in_every_dictionary() -> None:
+def test_the_expiry_messages_are_in_every_dictionary() -> None:
     for code in ("en", "es", "ar", "zh-hans", "zh-hant"):
-        assert PAST in json.loads((I18N / f"{code}.json").read_text(encoding="utf-8")), code
+        entries = json.loads((I18N / f"{code}.json").read_text(encoding="utf-8"))
+        assert PAST in entries and PARTIAL in entries, code

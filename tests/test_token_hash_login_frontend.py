@@ -46,6 +46,7 @@ const initNotifications = async () => {};
 const initWebSocket = () => {};
 const flushPendingNotificationClick = async () => {};
 const finishInitialization = () => {};
+const takeSessionEndedNotice = () => false;
 const POSTS = [];
 const fetch = async (url, options = {}) => {
     if (url === '/api/auth/check') return { ok: true, json: async () => ({ authenticated: false, auth_required: true }) };

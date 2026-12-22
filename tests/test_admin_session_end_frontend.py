@@ -43,7 +43,8 @@ const adminAuditCapped = ref(false);
 const adminAuditFilter = ref('all');
 let STATUS = 401;
 let DETAIL = 'Unauthorized';
-const fetch = async () => ({ ok: STATUS < 300, status: STATUS, json: async () => ({ detail: DETAIL }) });
+let FETCH = async () => ({ ok: STATUS < 300, status: STATUS, json: async () => ({ detail: DETAIL }) });
+const fetch = (url) => FETCH(url);
 """
 
 HANDLERS = ("saveViewer", "createToken", "deleteViewer", "revokeToken", "deleteToken")
@@ -148,4 +149,44 @@ def test_a_list_that_loads_keeps_the_session(name: str) -> None:
         assert.equal(adminError.value, '');
         """,
         extra=_loader(name),
+    )
+
+
+@pytest.mark.parametrize("other", ["200", "500", "rejected"])
+@pytest.mark.parametrize("ended_first", [True, False])
+def test_a_401_beside_another_answer_still_says_the_session_ended(other: str, ended_first: bool) -> None:
+    # The Sign-ins filter sends two requests; either may answer first.
+    _run(
+        f"""
+        adminAuditFilter.value = 'signin';
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        FETCH = async (url) => {{
+            if (url.includes('token_auth_success')) {{
+                await wait({1 if ended_first else 15});
+                return {{ ok: false, status: 401, json: async () => ({{ detail: 'Unauthorized' }}) }};
+            }}
+            await wait({15 if ended_first else 1});
+            if ({json.dumps(other)} === 'rejected') throw new TypeError('offline');
+            return {{ ok: {json.dumps(other == "200")}, status: {200 if other == "200" else 500}, json: async () => ({{ logs: [{{ id: 1, created_at: '2026-01-01' }}] }}) }};
+        }};
+        await real_loadAdminAudit();
+        await wait(30);
+        assert.equal(isAuthenticated.value, false);
+        assert.equal(adminError.value, {json.dumps(ENDED)}, 'the other answer hid the ended session');
+        assert.deepEqual(adminAuditLogs.value, ['old']);
+        """,
+        extra=_loader("loadAdminAudit"),
+    )
+
+
+def test_a_failed_activity_request_keeps_the_rows_and_the_session() -> None:
+    _run(
+        """
+        STATUS = 500;
+        await real_loadAdminAudit();
+        assert.equal(isAuthenticated.value, true);
+        assert.equal(adminError.value, '');
+        assert.deepEqual(adminAuditLogs.value, ['old']);
+        """,
+        extra=_loader("loadAdminAudit"),
     )

@@ -154,9 +154,15 @@ class TestBubbleMarkup(unittest.TestCase):
         overlay = _between(block, "<button v-if=", "</button>")
         self.assertIn('class="transcript-btn transcript-btn--overlay hit-40"', overlay)
         self.assertIn(":class=\"isOwnMessage(msg) ? 'left-1' : 'right-1'\"", overlay)
-        # Inside the player that opens the lightbox, so the press must not open it too.
-        self.assertLess(block.index('@click="msg.mediaLoadFailed || openMedia(msg)"'), block.index("<button v-if="))
-        self.assertLess(block.index("</button>"), block.index(':id="transcriptRegionId(msg)"'))
+        # Beside the button that opens the lightbox, never inside it, and no
+        # ancestor opens it either, so the press must not open it too.
+        opener = block.index('<button type="button" class="video-open')
+        opener_end = block.index("</button>", opener)
+        toggle = block.index("<button v-if=")
+        self.assertIn('@click="openMedia(msg)"', block[opener:opener_end])
+        self.assertEqual(block.count("openMedia(msg)"), 1)
+        self.assertLess(opener_end, toggle)
+        self.assertLess(block.index("</button>", toggle), block.index(':id="transcriptRegionId(msg)"'))
 
     def test_a_file_carries_the_button_beside_its_name_and_the_text_under_it(self):
         block = _file(_html())

@@ -827,5 +827,6 @@
   "Install app": "Instalar la aplicación",
   "In the browser, tap Share or the menu, then Add to Home Screen.": "En el navegador, toca Compartir o el menú y luego Añadir a pantalla de inicio.",
   "Copy chat link": "Copiar enlace del chat",
-  "Pick an expiry time in the future.": "Elige una fecha de caducidad futura."
+  "Pick an expiry time in the future.": "Elige una fecha de caducidad futura.",
+  "Enter both the date and the time, or clear the field.": "Introduce la fecha y la hora, o deja el campo vacío."
 }
