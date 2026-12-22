@@ -434,53 +434,33 @@ impl Subscription {
         }
     }
 
-    async fn send(&self, app: &App, chat: &Chat, keys: &vapid::Keys, payload: &[u8]) -> bool {
+    async fn send_with<F, Fut>(
+        &self,
+        app: &App,
+        chat: &Chat,
+        keys: &vapid::Keys,
+        payload: &[u8],
+        transport: &F,
+    ) -> bool
+    where
+        F: Fn(String, String, Vec<u8>) -> Fut + Sync,
+        Fut: std::future::Future<Output = Option<u16>> + Send,
+    {
         let Some(body) = vapid::encrypt(&self.p256dh, &self.auth, payload) else {
             crate::log::warn("Push notification error: encryption failed");
             return false;
         };
-        let Some((url, addresses)) = endpoint(&self.endpoint).await else {
+        let Ok(url) = reqwest::Url::parse(&self.endpoint) else {
             crate::log::warn("Push notification error: invalid endpoint");
-            return false;
-        };
-        let Some(tls) = ta_http::tls_config(None) else {
-            crate::log::warn("Push notification error: TLS configuration unavailable");
-            return false;
-        };
-        let Some(host) = url.host_str() else {
-            crate::log::warn("Push notification error: invalid endpoint host");
-            return false;
-        };
-        let Ok(client) = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .resolve_to_addrs(host, &addresses)
-            .build()
-        else {
-            crate::log::warn("Push notification error: HTTP client unavailable");
             return false;
         };
         let auth = keys.authorization(&url.origin().ascii_serialization(), &app.settings.contact);
         if !matches!(self.current(app, chat).await, Ok(true)) {
             return false;
         }
-        let Ok(result) = client
-            .post(url)
-            .header("Authorization", auth)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "0")
-            .body(body)
-            .send()
-            .await
-        else {
-            crate::log::warn("Push notification error: request failed");
+        let Some(status) = transport(self.endpoint.clone(), auth, body).await else {
             return false;
         };
-        let status = result.status().as_u16();
         self.prune(app, status).await;
         (200..300).contains(&status)
     }
@@ -658,7 +638,57 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
     }
 }
 
+
+async fn real_http_transport(raw_endpoint: String, auth: String, body: Vec<u8>) -> Option<u16> {
+    let Some((url, addresses)) = endpoint(&raw_endpoint).await else {
+        crate::log::warn("Push notification error: invalid endpoint");
+        return None;
+    };
+    let Some(tls) = ta_http::tls_config(None) else {
+        crate::log::warn("Push notification error: TLS configuration unavailable");
+        return None;
+    };
+    let Some(host) = url.host_str() else {
+        crate::log::warn("Push notification error: invalid endpoint host");
+        return None;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve_to_addrs(host, &addresses)
+        .build()
+    else {
+        crate::log::warn("Push notification error: HTTP client unavailable");
+        return None;
+    };
+    let Ok(result) = client
+        .post(url)
+        .header("Authorization", auth)
+        .header("Content-Encoding", "aes128gcm")
+        .header("Content-Type", "application/octet-stream")
+        .header("TTL", "0")
+        .body(body)
+        .send()
+        .await
+    else {
+        crate::log::warn("Push notification error: request failed");
+        return None;
+    };
+    Some(result.status().as_u16())
+}
+
 async fn deliver(app: &App, notice: Notice) {
+    deliver_with_transport(app, notice, real_http_transport).await;
+}
+
+pub(crate) async fn deliver_with_transport<F, Fut>(app: &App, notice: Notice, transport: F)
+where
+    F: Fn(String, String, Vec<u8>) -> Fut + Sync,
+    Fut: std::future::Future<Output = Option<u16>> + Send,
+{
     let Some(keys) = app.keys().await else {
         return;
     };
@@ -677,11 +707,12 @@ async fn deliver(app: &App, notice: Notice) {
     let sent = std::sync::atomic::AtomicUsize::new(0);
     let chat = &notice.chat;
     let body_bytes = body.as_bytes();
+            let transport = &transport;
     stream::iter(&subs)
         .for_each_concurrent(SENDS, |sub| {
             let sent = &sent;
             async move {
-                if sub.send(app, chat, keys, body_bytes).await {
+                if sub.send_with(app, chat, keys, body_bytes, transport).await {
                     sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
