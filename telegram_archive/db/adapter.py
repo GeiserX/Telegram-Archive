@@ -412,6 +412,15 @@ class SenderSource(enum.Enum):
     ACCOUNT = "account"
 
 
+async def archive_has_one_account(db: Any) -> bool:
+    """Whether the archive holds exactly one account; False when that cannot be read."""
+    try:
+        return len(await db.get_account_ids()) == 1
+    except Exception as e:
+        logger.warning(f"Account count not readable ({type(e).__name__}); using per-account names")
+        return False
+
+
 async def sender_source_for(db: Any, accounts: Collection[int] | None, refs: Collection[str] | None) -> SenderSource:
     """The sender source of one grant: the ONE place this is decided.
 
@@ -424,12 +433,7 @@ async def sender_source_for(db: Any, accounts: Collection[int] | None, refs: Col
     """
     if accounts is None and refs is None:
         return SenderSource.ARCHIVE
-    try:
-        single_account = len(await db.get_account_ids()) == 1
-    except Exception as e:
-        logger.warning(f"Account count not readable ({type(e).__name__}); using per-account sender details")
-        return SenderSource.ACCOUNT
-    return SenderSource.ARCHIVE if single_account else SenderSource.ACCOUNT
+    return SenderSource.ARCHIVE if await archive_has_one_account(db) else SenderSource.ACCOUNT
 
 
 # The private chat the message's own account holds with the sender. Its id is
@@ -3552,6 +3556,15 @@ class DatabaseAdapter:
             if len(chat_ids) > 1:
                 logger.warning(f"Message {message_id} found in {len(chat_ids)} chats, skipping ambiguous deletion")
             return None
+
+    async def get_forward_from_name(self, chat_id: int, message_id: int, *, account_id: int) -> str | None:
+        """The forward name ``account_id``'s copy of a message already stores, or None."""
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(Message.raw_data).where(
+                Message.account_id == account_id, Message.chat_id == chat_id, Message.id == message_id
+            )
+            name = (_raw_data_dict(await session.scalar(stmt)) or {}).get("forward_from_name")
+            return name if _is_nonblank_text(name) else None
 
     async def get_message_sender_id(
         self, chat_id: int, message_id: int, *, account_id: int | None = None

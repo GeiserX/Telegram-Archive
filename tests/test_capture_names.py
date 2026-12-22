@@ -267,3 +267,11 @@ async def test_the_stored_name_of_another_account_is_never_read_back(archive):
         )
         await session.commit()
     assert await archive.stored(2, "forward") is None
+
+
+async def test_another_persons_name_is_never_used(archive):
+    await archive.seed()
+    backup = archive.backup(2)
+    for carried in (User(id=PERSON + 1, first_name="Otherfirst"), None, "Otherfirst"):
+        assert backup._carried_person_name(PERSON, carried, with_username=True) is None
+    assert backup._carried_person_name(PERSON, person("Messagefirst"), with_username=True) == "Messagefirst"

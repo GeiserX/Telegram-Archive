@@ -53,6 +53,7 @@ from .avatar_utils import avatar_photo_id, get_avatar_paths
 from .config import AccountConfig, Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .custom_emoji import CUSTOM_EMOJI_MAX_ATTEMPTS, CUSTOM_EMOJI_MAX_PER_RUN, fetch_custom_emoji
 from .db import DatabaseAdapter, create_adapter
+from .db.adapter import archive_has_one_account
 from .db.models import account_metadata_key
 from .folder_utils import (
     FolderChat,
@@ -4315,8 +4316,47 @@ class TelegramBackup:
 
     _FORWARD_NAME_CACHE_LIMIT = 10_000
 
-    async def _resolve_forward_source_name(self, peer) -> str | None:
+    @staticmethod
+    def _person_name(first_name: object, last_name: object, username: object = None) -> str | None:
+        """``first last``, else the username, else None."""
+        full = " ".join(part.strip() for part in (first_name, last_name) if isinstance(part, str) and part.strip())
+        return full or (username.strip() if isinstance(username, str) else "") or None
+
+    def _session_person_name(self, user_id: int, *, with_username: bool) -> str | None:
+        """The name this account's Telethon session file keeps for a user, or None. Never a request."""
+        try:
+            row = self.client.session._execute("select name, username from entities where id = ?", user_id)
+        except Exception:
+            return None
+        if not isinstance(row, tuple):
+            return None
+        return self._person_name(row[0], None, row[1] if with_username else None)
+
+    def _carried_person_name(self, user_id: int, carried: object, *, with_username: bool) -> str | None:
+        """The name of the user Telegram sent along with a message, when it is ``user_id``."""
+        if not isinstance(carried, User) or carried.id != user_id:
+            return None
+        return self._person_name(carried.first_name, carried.last_name, carried.username if with_username else None)
+
+    async def _own_person_name(self, user_id: int, *, with_username: bool) -> str | None:
+        """What this account stored for a user: its private chat with them, then its session. Never a request."""
+        try:
+            row = await self.db.get_chat_by_id(user_id, account_id=self.account_id)
+        except Exception:
+            row = None
+        if row:
+            username = row.get("username") if with_username else None
+            if name := self._person_name(row.get("first_name"), row.get("last_name"), username):
+                return name
+        return self._session_person_name(user_id, with_username=with_username)
+
+    async def _resolve_forward_source_name(self, peer, carried: object = None) -> str | None:
         """Resolve a forward source's display name: run cache, local DB, then API.
+
+        A person's name in an archive with several accounts is the one this
+        account knows: the user sent with the message (``carried``), then
+        ``_own_person_name``. The ``users`` row, which every account writes, then only
+        says whether a request would have been made for the person before.
 
         The sweep path deliberately avoids per-message entity resolution — one
         API request per message is the dominant flood risk on forward-heavy
@@ -4333,12 +4373,24 @@ class TelegramBackup:
         cache = getattr(self, "_forward_name_cache", None)
         if cache is None:
             cache = self._forward_name_cache = {}
+        if own_names := marked_id > 0 and not await archive_has_one_account(self.db):
+            # A miss is cached too, but a later message can still carry the name.
+            if name := self._carried_person_name(marked_id, carried, with_username=True):
+                self._cache_forward_name(cache, marked_id, name)
+                return name
         if marked_id in cache:
             return cache[marked_id]
 
         name: str | None = None
+        if own_names:
+            name = await self._own_person_name(marked_id, with_username=True)
+            if name or await self._person_is_stored(marked_id, with_username=True):
+                self._cache_forward_name(cache, marked_id, name)
+                return name
         try:
-            if marked_id > 0:
+            if own_names:
+                pass
+            elif marked_id > 0:
                 row = await self.db.get_user_by_id(marked_id)
                 if row:
                     name = (
@@ -4367,6 +4419,10 @@ class TelegramBackup:
                 # Can't resolve - will fall back to ID in viewer
                 name = None
 
+        self._cache_forward_name(cache, marked_id, name)
+        return name
+
+    def _cache_forward_name(self, cache: dict[int, str | None], marked_id: int, name: str | None) -> None:
         if len(cache) >= self._FORWARD_NAME_CACHE_LIMIT and marked_id not in cache:
             # FIFO eviction at the cap (dicts preserve insertion order): a run
             # with >10k distinct forward sources keeps best-effort caching
@@ -4374,7 +4430,6 @@ class TelegramBackup:
             # pattern — the FloodWait risk this cache exists to prevent.
             cache.pop(next(iter(cache)))
         cache[marked_id] = name
-        return name
 
     def _extract_forward_from_id(self, message: Message) -> int | None:
         """
@@ -4401,17 +4456,36 @@ class TelegramBackup:
         except TypeError:
             return None
 
-    async def _resolve_display_name(self, user_id: int) -> str | None:
+    async def _person_is_stored(self, user_id: int, *, with_username: bool) -> bool:
+        """Whether the ``users`` row names the user, so that no request was ever made for them."""
+        try:
+            row = await self.db.get_user_by_id(user_id)
+        except Exception:
+            return False
+        username = row.get("username") if row and with_username else None
+        return bool(row and self._person_name(row.get("first_name"), row.get("last_name"), username))
+
+    async def _resolve_display_name(self, user_id: int, carried: object = None) -> str | None:
         """Display name for a user id: local users table first, then the API.
+
+        In an archive with several accounts, what this account knows the user as
+        takes the place of the table (``carried``, then ``_own_person_name``).
 
         Used to name the AFFECTED user in add/kick service texts (#222 review).
         Returns None when the user is unknown everywhere; the caller then renders
         "Someone ..." rather than attributing the action to the wrong person.
         """
-        try:
-            row = await self.db.get_user_by_id(user_id)
-        except Exception:
+        if not await archive_has_one_account(self.db):
+            name = self._carried_person_name(user_id, carried, with_username=False)
+            name = name or await self._own_person_name(user_id, with_username=False)
+            if name or await self._person_is_stored(user_id, with_username=False):
+                return name
             row = None
+        else:
+            try:
+                row = await self.db.get_user_by_id(user_id)
+            except Exception:
+                row = None
         if row:
             name = (row.get("first_name") or "").strip()
             if row.get("last_name"):
@@ -4545,7 +4619,9 @@ class TelegramBackup:
                         subject_id = affected_id
 
                 if subject_id is not None:
-                    actor_name = await self._resolve_display_name(subject_id)
+                    # Telegram's own user objects, in the order of the action's users.
+                    carried = (getattr(message, "action_entities", None) or [None])[0]
+                    actor_name = await self._resolve_display_name(subject_id, carried)
                 else:
                     actor_name = None
                     if sender is not None:
@@ -4574,7 +4650,11 @@ class TelegramBackup:
             if fwd.from_name:
                 message_data["raw_data"]["forward_from_name"] = fwd.from_name
             elif fwd.from_id:
-                forward_name = await self._resolve_forward_source_name(fwd.from_id)
+                carried = getattr(getattr(message, "forward", None), "sender", None)
+                forward_name = await self._resolve_forward_source_name(fwd.from_id, carried)
+                if not forward_name and not await archive_has_one_account(self.db):
+                    # A later read that finds no name keeps the one this row stores.
+                    forward_name = await self.db.get_forward_from_name(chat_id, message.id, account_id=self.account_id)
                 if forward_name:
                     message_data["raw_data"]["forward_from_name"] = forward_name
             # Origin pointer (channel_post / saved_from): what makes the
