@@ -88,6 +88,13 @@ pub(super) async fn multiple_failures(db: &Database, a: &Archive, cfg: &Config) 
     }
 }
 
+/// The sweep went on, and its only chat is not on the list of completed ones,
+/// although its final page did arrive.
+pub(super) fn unfinished(result: std::result::Result<Report, CaptureError>) {
+    let report = result.unwrap();
+    assert_eq!((report.completed, report.unfinished), (vec![], vec![CHAT]));
+}
+
 async fn setup(root: &Path) -> (Database, Archive, Config) {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.migrate().await.unwrap();
@@ -197,10 +204,7 @@ async fn no_skip_without_a_durable_record_and_no_double_count_after_rollback() {
     .await
     .unwrap();
     let mut c = client(scripted(vec![broken(2), message(5)]), &db, 1, &cfg);
-    assert!(matches!(
-        c.run(&a).await,
-        Err(CaptureError::Archive(Error::Database))
-    ));
+    unfinished(c.run(&a).await);
     assert_eq!(cursor(&db, 1).await, 1);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE id=5")
@@ -233,10 +237,7 @@ async fn untrusted_pages_never_spend_a_retry() {
         vec![broken(2), message(1)],
     ] {
         let mut c = client(scripted(rows), &db, 1, &cfg);
-        assert!(matches!(
-            c.run(&a).await,
-            Err(CaptureError::Archive(Error::Invalid))
-        ));
+        unfinished(c.run(&a).await);
         assert_eq!(cursor(&db, 1).await, 0);
         assert_eq!(record(&db, 1).await, None);
     }
@@ -270,10 +271,7 @@ async fn buffered_failure_never_advances_a_batch_over_an_unwritten_row() {
         1,
         &cfg,
     );
-    assert!(matches!(
-        c.run(&a).await,
-        Err(CaptureError::Archive(Error::Database))
-    ));
+    unfinished(c.run(&a).await);
     assert_eq!(cursor(&db, 1).await, 2);
     assert_eq!(record(&db, 1).await.unwrap()["frozen_id"], 5);
 }
@@ -294,10 +292,7 @@ async fn checkpoint_interval_commits_batches_before_advancing_and_flushes_the_ta
     .await
     .unwrap();
     let mut c = client(scripted((1..=7).map(message).collect()), &db, 1, &cfg);
-    assert!(matches!(
-        c.run(&a).await,
-        Err(CaptureError::Archive(Error::Database))
-    ));
+    unfinished(c.run(&a).await);
     assert_eq!(cursor(&db, 1).await, 4);
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
         .fetch_one(pool)

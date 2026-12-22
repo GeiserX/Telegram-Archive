@@ -65,8 +65,11 @@ impl From<ta_telegram::Error> for CaptureError {
 pub struct Report {
     pub account_id: i32,
     pub dialogs: usize,
-    /// Marked peers whose final history page was accessible in this sweep.
+    /// Marked peers whose final history page was accessible and stored in this
+    /// sweep.
     pub completed: Vec<i64>,
+    /// Marked peers whose chat row is saved but whose history failed.
+    pub unfinished: Vec<i64>,
     /// New rows committed by the history writer.
     pub messages: usize,
     /// Rows processed, including already-known rows encountered on replay.
@@ -248,6 +251,8 @@ struct History {
     peer: PeerRef,
     chat: i64,
     after: Option<i32>,
+    /// The final page arrived.
+    complete: bool,
     earliest: Option<Instant>,
     received: Option<chrono::NaiveDateTime>,
     ready: VecDeque<(Mapped, HistoryMetadata, Option<Location>)>,
@@ -272,8 +277,8 @@ struct TelegramClient<'a, S> {
     live_migrations: BTreeMap<i64, i64>,
     has_primary: bool,
     failure: Option<CaptureError>,
-    /// A FloodWait that stopped the sweep inside a file transfer. Only
-    /// `download_to` sets it, right before it returns Error::Interrupted.
+    /// A FloodWait that stopped the sweep. Set right before the client
+    /// returns Error::Interrupted.
     flood: Option<u32>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
@@ -412,6 +417,15 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 self.report.inaccessible += 1;
                 return Ok(());
             }
+            // These end the sweep. Any other failure costs only this chat.
+            Err(ta_telegram::Error::Stopped) => return Err(Error::Interrupted),
+            Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                self.flood = Some(seconds);
+                return Err(Error::Interrupted);
+            }
+            Err(ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
+                return Err(Error::Unauthorized);
+            }
             Err(err) => return Err(failed(&mut self.failure, err)),
         };
         if page.next.is_some_and(|id| id <= after) {
@@ -432,9 +446,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         debug_assert!(h.ready.is_empty());
         h.received = Some(page.received);
         h.after = page.next;
-        if h.after.is_none() {
-            self.report.completed.push(h.chat);
-        }
+        h.complete = h.after.is_none();
         for mut raw in page.messages {
             let id = i64::from(raw.id());
             if matches!(raw, e::Message::Empty(_)) {
@@ -635,6 +647,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
+        self.report.unfinished.push(chat);
         let after = i32::try_from(after).map_err(|_| Error::Invalid)?;
         if after < 0 {
             return Err(Error::Invalid);
@@ -686,6 +699,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             peer,
             chat,
             after: (after < i32::MAX).then_some(after),
+            complete: false,
             earliest: None,
             received: None,
             ready: VecDeque::new(),
@@ -867,6 +881,11 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             return Err(Error::Invalid);
         }
         h.progress.finish(&self.store, chat).await;
+        // Every page is stored now, or the chat was inaccessible.
+        self.report.unfinished.retain(|&id| id != chat);
+        if h.complete {
+            self.report.completed.push(chat);
+        }
         match self.source.pins(h.peer).await {
             Ok(mut ids) => {
                 ids.truncate(limit);

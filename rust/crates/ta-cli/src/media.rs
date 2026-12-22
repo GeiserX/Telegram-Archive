@@ -145,9 +145,12 @@ async fn cleanup(
     if !cfg.media.skip_media_delete_existing || skip.is_empty() {
         return Ok(());
     }
+    // 9.x deletes before it reads the messages, so also in a chat that failed
+    // after its row was saved.
+    let saved = [&report.completed[..], &report.unfinished].concat();
     let mut kept = 0;
     for &chat in skip.difference(&input.filters.skip_media_chat_ids) {
-        if !report.completed.contains(&chat) {
+        if !saved.contains(&chat) {
             continue;
         }
         let (has_media,): (bool,) = rows!(
@@ -171,7 +174,7 @@ async fn cleanup(
     // Capture already applied the account's filters. Defer inaccessible
     // dialogs until a sweep can actually read them.
     let policy = CleanupPolicy {
-        skip_media_chat_ids: input.exact_media_skips(&report.completed),
+        skip_media_chat_ids: input.exact_media_skips(&saved),
         skip_media_delete_existing: true,
         ..Default::default()
     };

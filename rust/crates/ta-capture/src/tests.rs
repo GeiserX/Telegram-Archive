@@ -1575,10 +1575,7 @@ async fn history_scenario(db: Database, root: &Path) {
     // reaction have all been written. No part of the batch can survive.
     execute!("CREATE UNIQUE INDEX reject_second_media ON media(account_id)");
     let mut interrupted = client(initial(), &db, account, &cfg);
-    assert!(matches!(
-        interrupted.run(&a).await,
-        Err(CaptureError::Archive(Error::Database))
-    ));
+    failure::unfinished(interrupted.run(&a).await);
     assert_eq!(*interrupted.source.saves.lock().unwrap(), 1);
     let state: (i64, i64, i64, i64, i64) = query!(
         "SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM users),(SELECT COUNT(*) FROM reactions),(SELECT COUNT(*) FROM media),(SELECT COUNT(*) FROM sync_status)"

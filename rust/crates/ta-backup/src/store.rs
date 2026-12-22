@@ -1148,6 +1148,15 @@ impl Archive {
         *stamp = Some(started);
         t.commit().await
     }
+    /// One read, to tell a lost database from an error in one chat.
+    pub(super) async fn reachable(&self) -> Result<()> {
+        const READ: &str = "SELECT id FROM accounts LIMIT 1";
+        match &self.db {
+            Database::Sqlite(pool) => sqlx::query(READ).execute(pool).await.map(|_| ())?,
+            Database::Postgres(pool) => sqlx::query(READ).execute(pool).await.map(|_| ())?,
+        }
+        Ok(())
+    }
     pub(super) async fn finish(&self) -> Result<()> {
         Self::clear(&self.db, self.account).await
     }

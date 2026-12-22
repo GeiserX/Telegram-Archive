@@ -118,62 +118,79 @@ async fn run(
             changes.skipped_chats += 1;
             continue;
         }
-        if cfg.sync_deletions_edits {
-            let since = cutoff(days);
-            let mut below = None;
-            loop {
-                let ids = store.ids(chat, since, None, below, 100, false).await?;
-                if ids.is_empty() {
-                    break;
-                }
-                below = ids.last().copied();
-                // A failed write rolls back its own batch only. As in 9.x the
-                // scan goes on, and the next read stops it if the database is
-                // gone, so a failed last batch still gets that read.
-                let failed =
-                    match sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await
-                    {
-                        Ok(BatchStatus::Continue) => false,
-                        Ok(BatchStatus::Flood) => {
-                            changes.failed_batches += 1;
-                            false
-                        }
-                        Err(_) => {
-                            changes.failed_batches += 1;
-                            true
-                        }
-                    };
-                if ids.len() < 100 && !failed {
-                    break;
-                }
-            }
-        }
-        if pins {
-            match source
-                .pins(peer)
-                .await
-                .ok()
-                .and_then(|r| wire::pins(peer, &r))
-            {
-                // A rejected replacement leaves this chat's pins and goes on.
-                Some(ids) => {
-                    if store.pins(chat, ids).await.is_err() {
-                        changes.failed_batches += 1;
+        let failed = changes.failed_batches;
+        let checked: Result<()> = async {
+            if cfg.sync_deletions_edits {
+                let since = cutoff(days);
+                let mut below = None;
+                loop {
+                    let ids = store.ids(chat, since, None, below, 100, false).await?;
+                    if ids.is_empty() {
+                        break;
+                    }
+                    below = ids.last().copied();
+                    // A failed write rolls back its own batch only. As in 9.x the
+                    // scan goes on, and the next read ends it if the database is
+                    // gone, so a failed last batch still gets that read.
+                    let failed =
+                        match sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich)
+                            .await
+                        {
+                            Ok(BatchStatus::Continue) => false,
+                            Ok(BatchStatus::Flood) => {
+                                changes.failed_batches += 1;
+                                false
+                            }
+                            Err(_) => {
+                                changes.failed_batches += 1;
+                                true
+                            }
+                        };
+                    if ids.len() < 100 && !failed {
+                        break;
                     }
                 }
-                None => changes.failed_batches += 1,
             }
+            if pins {
+                match source
+                    .pins(peer)
+                    .await
+                    .ok()
+                    .and_then(|r| wire::pins(peer, &r))
+                {
+                    // A rejected replacement leaves this chat's pins and goes on.
+                    Some(ids) => {
+                        if store.pins(chat, ids).await.is_err() {
+                            changes.failed_batches += 1;
+                        }
+                    }
+                    None => changes.failed_batches += 1,
+                }
+            }
+            if cfg.listener.reaction_resweep_days > 0. {
+                cycle.refresh(store, source, peer, &mut changes).await?;
+            }
+            if cfg.sync_deletions_edits_older_budget() > 0 {
+                let (cursor, completed) = store.rotation(chat).await?;
+                rotation.push((
+                    (completed.is_some(), cursor.is_none(), completed, chat),
+                    peer,
+                    cursor,
+                ));
+            }
+            Ok(())
         }
-        if cfg.listener.reaction_resweep_days > 0. {
-            cycle.refresh(store, source, peer, &mut changes).await?;
+        .await;
+        // As in 9.x, an error costs this chat its other checks, never the
+        // next chat.
+        if let Err(e) = checked {
+            changes.failed_batches += 1;
+            ta_say::say!(Error, "telegram_backup", "Error checking chat {chat}: {e}.");
         }
-        if cfg.sync_deletions_edits_older_budget() > 0 {
-            let (cursor, completed) = store.rotation(chat).await?;
-            rotation.push((
-                (completed.is_some(), cursor.is_none(), completed, chat),
-                peer,
-                cursor,
-            ));
+        // One read tells a lost database, which ends the run, from an error in
+        // one chat.
+        if changes.failed_batches > failed {
+            store.meta("backup_in_progress").await?;
         }
     }
     if !seen.is_empty() {
@@ -182,7 +199,7 @@ async fn run(
     let mut remaining = cfg.sync_deletions_edits_older_budget();
     rotation.sort_by_key(|entry| entry.0);
     if let Some(before) = cutoff(days) {
-        for (_, peer, cursor) in rotation {
+        for ((.., chat), peer, cursor) in rotation {
             if remaining <= 0 || changes.rotation_flood {
                 break;
             }
@@ -192,8 +209,14 @@ async fn run(
                 changes: &mut changes,
                 rich: &mut rich,
             };
-            if pass.visit(store, source, peer, cursor, cfg).await.is_err() {
+            if let Err(e) = pass.visit(store, source, peer, cursor, cfg).await {
                 changes.failed_batches += 1;
+                ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Error checking older messages of chat {chat}: {e}."
+                );
+                store.meta("backup_in_progress").await?;
             }
         }
     }

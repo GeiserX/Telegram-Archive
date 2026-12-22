@@ -588,12 +588,19 @@ async fn exact_skip_deletes(postgres: bool) {
         // Discovery may admit this exact skip via a differently written
         // CHAT_IDS. Only the skip list authorizes media deletion.
         let mut cfg = config(root, "SKIP_MEDIA_CHAT_IDS", id, other, ("CHAT_IDS", other));
-        let report = ta_capture::Report {
-            account_id: 1,
-            completed: vec![id],
-            ..Default::default()
-        };
-        for enabled in [false, true] {
+        // As in 9.x, a chat that failed after its row was saved loses its media
+        // too, but never one whose row could not be saved.
+        for (completed, unfinished, enabled, left) in [
+            (vec![id], vec![], false, 2),
+            (vec![], vec![], true, 2),
+            (vec![], vec![id], true, 1),
+        ] {
+            let report = ta_capture::Report {
+                account_id: 1,
+                completed,
+                unfinished,
+                ..Default::default()
+            };
             cfg.media.skip_media_delete_existing = enabled;
             let mut scope = cfg.for_account(1).unwrap();
             scope.normalize_filter_ids(&Ids::from([id]));
@@ -604,7 +611,7 @@ async fn exact_skip_deletes(postgres: bool) {
             cleanup(&db, &cfg, &report, scope.account, &resolved)
                 .await
                 .unwrap();
-            check(&db, root, id, if enabled { 1 } else { 2 }, 2).await;
+            check(&db, root, id, left, 2).await;
         }
     }
 }

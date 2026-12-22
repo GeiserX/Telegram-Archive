@@ -475,107 +475,35 @@ impl Archive {
             if !seen.insert(chat) {
                 continue;
             }
-            let shared = client.shared_dialog(chat);
-            let forum = shared.is_some_and(|d| d.forum);
-            let mut tx = self.writer().await?;
-            tx.chat(self.account, &peer, shared, Some(archived), now)
-                .await?;
-            let mut cursor = tx.cursor(self.account, chat).await?;
-            tx.commit().await?;
-            let avatars = if shared.is_some() {
-                "avatars/chats"
-            } else {
-                "avatars/users"
-            };
-            // 9.x makes the avatar folder for every chat. A folder that
-            // cannot be made costs only the avatars, never the history.
-            if let Err(e) = tokio::fs::create_dir_all(self.media.join(avatars)).await {
-                ta_say::say!(
-                    Warn,
-                    "telegram_backup",
-                    "Could not create the avatar folder: {e}"
-                );
-            }
-            if forum {
-                self.refresh_topics(client, chat, now).await?;
-            }
-            client.history(chat, cursor).await?;
-            let mut batch = Vec::new();
-            let mut batches = 0;
-            let mut pending = 0_i32;
-            while let Some(message) = client.next_message().await? {
-                if message.id <= cursor {
-                    return Err(Error::Invalid);
-                }
-                cursor = message.id;
-                let observed_at = client.history_observed_at();
-                let mut item = Prepared::observe(self.account, chat, client, message, observed_at)?;
-                let message = &item.message;
-                // Preserve the legacy client's eager sender behavior.
-                if item.metadata.is_none()
-                    && message.sender.id > 0
-                    && senders.get(&message.sender.id) != Some(&message.sender)
-                {
-                    let mut tx = self.writer().await?;
-                    tx.sender(&message.sender, now).await?;
-                    tx.commit().await?;
-                    senders.insert(message.sender.id, message.sender.clone());
-                }
-                let tries = client.download_tries();
-                item.download = self.document(client, chat, &item, tries).await?;
-                batch.push(item);
-                pending = pending.checked_add(1).ok_or(Error::Invalid)?;
-                if batch.len() == batch_size {
-                    batches += 1;
-                    if batches >= client.checkpoint_interval() {
-                        let inserted = self
-                            .checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
-                            .await?;
-                        client.messages_inserted(inserted);
-                        batches = 0;
-                        pending = 0;
-                    } else {
-                        let (tx, inserted) = self.write_batch(chat, &batch, now, false).await?;
-                        tx.commit().await?;
-                        client.messages_inserted(inserted);
-                    }
-                    batch.clear();
-                }
-            }
-            if !batch.is_empty() {
-                let inserted = self
-                    .checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
-                    .await?;
-                client.messages_inserted(inserted);
-                pending = 0;
-            }
-            // Only after all preceding rows are durable. Never use a page offset
-            // here, since it may include placeholders or unread rows.
-            let last = client.filtered_through().unwrap_or(cursor).max(cursor);
-            let last = last.min(client.history_cursor_limit().unwrap_or(last));
-            if pending > 0 || last > cursor {
-                let mut tx = self.writer().await?;
-                tx.advance(self.account, chat, last, pending, now).await?;
-                tx.commit().await?;
-            }
-            match client.pinned(chat, 100).await {
-                Ok(pins) => self.pins(chat, &pins).await?,
-                Err(Error::Client) => {
+            // As 9.x (telegram_backup.py:1846), an error costs only its chat,
+            // whose cursor stays at its last stored page. A stop and a
+            // rejected session still end the sweep.
+            match self
+                .chat(client, &peer, archived, &mut senders, now, batch_size)
+                .await
+            {
+                Err(e) if !matches!(e, Error::Interrupted | Error::Unauthorized) => {
                     ta_say::say!(
-                        Debug,
+                        Error,
                         "telegram_backup",
-                        "Could not refresh pinned messages. Keeping the previous list."
-                    )
+                        "Error backing up chat {chat}: {e}."
+                    );
+                    // A lost database fails every other chat too, each after
+                    // the full wait for a connection.
+                    if matches!(e, Error::Database) {
+                        self.reachable().await?;
+                    }
                 }
-                Err(err) => return Err(err),
-            }
-            if forum {
-                self.refresh_topics(client, chat, now).await?;
+                result => result?,
             }
         }
-        match client.folders().await {
-            Ok(folders) => self.folders(&folders, now).await?,
-            Err(Error::Client) => {
+        let folders = match client.folders().await {
+            Ok(folders) => self.folders(&folders, now).await,
+            Err(error) => Err(error),
+        };
+        match folders {
+            Ok(()) => {}
+            Err(Error::Client | Error::Database) => {
                 ta_say::say!(
                     Warn,
                     "telegram_backup",
@@ -587,24 +515,145 @@ impl Archive {
         self.statistics(clock).await
     }
 
+    async fn chat(
+        &self,
+        client: &mut impl Client,
+        peer: &User,
+        archived: bool,
+        senders: &mut HashMap<i64, User>,
+        now: NaiveDateTime,
+        batch_size: usize,
+    ) -> Result<()> {
+        let chat = peer.id;
+        let shared = client.shared_dialog(chat);
+        let forum = shared.is_some_and(|d| d.forum);
+        let mut tx = self.writer().await?;
+        tx.chat(self.account, peer, shared, Some(archived), now)
+            .await?;
+        let mut cursor = tx.cursor(self.account, chat).await?;
+        tx.commit().await?;
+        let avatars = if shared.is_some() {
+            "avatars/chats"
+        } else {
+            "avatars/users"
+        };
+        // 9.x makes the avatar folder for every chat. A folder that
+        // cannot be made costs only the avatars, never the history.
+        if let Err(e) = tokio::fs::create_dir_all(self.media.join(avatars)).await {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not create the avatar folder: {e}"
+            );
+        }
+        if forum {
+            self.refresh_topics(client, chat, now).await?;
+        }
+        client.history(chat, cursor).await?;
+        let mut batch = Vec::new();
+        let mut batches = 0;
+        let mut pending = 0_i32;
+        while let Some(message) = client.next_message().await? {
+            if message.id <= cursor {
+                return Err(Error::Invalid);
+            }
+            cursor = message.id;
+            let observed_at = client.history_observed_at();
+            let mut item = Prepared::observe(self.account, chat, client, message, observed_at)?;
+            let message = &item.message;
+            // Preserve the legacy client's eager sender behavior.
+            if item.metadata.is_none()
+                && message.sender.id > 0
+                && senders.get(&message.sender.id) != Some(&message.sender)
+            {
+                let mut tx = self.writer().await?;
+                tx.sender(&message.sender, now).await?;
+                tx.commit().await?;
+                senders.insert(message.sender.id, message.sender.clone());
+            }
+            let tries = client.download_tries();
+            item.download = self.document(client, chat, &item, tries).await?;
+            batch.push(item);
+            pending = pending.checked_add(1).ok_or(Error::Invalid)?;
+            if batch.len() == batch_size {
+                batches += 1;
+                if batches >= client.checkpoint_interval() {
+                    let inserted = self
+                        .checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
+                        .await?;
+                    client.messages_inserted(inserted);
+                    batches = 0;
+                    pending = 0;
+                } else {
+                    let (tx, inserted) = self.write_batch(chat, &batch, now, false).await?;
+                    tx.commit().await?;
+                    client.messages_inserted(inserted);
+                }
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            let inserted = self
+                .checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
+                .await?;
+            client.messages_inserted(inserted);
+            pending = 0;
+        }
+        // Only after all preceding rows are durable. Never use a page offset
+        // here, since it may include placeholders or unread rows.
+        let last = client.filtered_through().unwrap_or(cursor).max(cursor);
+        let last = last.min(client.history_cursor_limit().unwrap_or(last));
+        if pending > 0 || last > cursor {
+            let mut tx = self.writer().await?;
+            tx.advance(self.account, chat, last, pending, now).await?;
+            tx.commit().await?;
+        }
+        let pins = match client.pinned(chat, 100).await {
+            Ok(pins) => self.pins(chat, &pins).await,
+            Err(err) => Err(err),
+        };
+        // 9.x never fails a chat for its pins, its topics or the folders.
+        match pins {
+            Ok(()) => {}
+            Err(Error::Client | Error::Database) => {
+                ta_say::say!(
+                    Debug,
+                    "telegram_backup",
+                    "Could not refresh pinned messages. Keeping the previous list."
+                )
+            }
+            Err(err) => return Err(err),
+        }
+        if forum {
+            self.refresh_topics(client, chat, now).await?;
+        }
+        Ok(())
+    }
+
     async fn refresh_topics(
         &self,
         client: &mut impl Client,
         chat: i64,
         now: NaiveDateTime,
     ) -> Result<()> {
-        let topics = match client.topics(chat).await {
-            Ok(topics) => topics,
-            Err(Error::Client) => {
+        let saved = match client.topics(chat).await {
+            Ok(topics) => self.topics(chat, topics, now).await,
+            Err(err) => Err(err),
+        };
+        match saved {
+            Err(Error::Client | Error::Database) => {
                 ta_say::say!(
                     Warn,
                     "telegram_backup",
                     "Could not refresh forum topics. Continuing history capture."
                 );
-                return Ok(());
+                Ok(())
             }
-            Err(err) => return Err(err),
-        };
+            result => result,
+        }
+    }
+
+    async fn topics(&self, chat: i64, topics: Vec<ForumTopic>, now: NaiveDateTime) -> Result<()> {
         if topics.is_empty() {
             return Ok(());
         }
