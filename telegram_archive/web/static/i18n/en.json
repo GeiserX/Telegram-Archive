@@ -817,5 +817,6 @@
   "Hide messages with pending media": "Hide messages with pending media",
   "Hide service messages": "Hide service messages",
   "On": "On",
-  "Some messages are hidden by your viewer settings.": "Some messages are hidden by your viewer settings."
+  "Some messages are hidden by your viewer settings.": "Some messages are hidden by your viewer settings.",
+  "Viewer authentication is not configured": "Viewer authentication is not configured"
 }
