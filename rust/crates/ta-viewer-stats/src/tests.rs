@@ -1090,14 +1090,26 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
         "status must list both missing and invalid PostgreSQL indexes"
     );
     assert_eq!(page().await, without);
-    db.migrate().await.unwrap();
+    // The unrelated index wins a bare name lookup on this search path.
+    let shadowed = Database::connect(&url.replace("public%2Caux", "aux%2Cpublic"))
+        .await
+        .unwrap();
+    shadowed.migrate().await.unwrap();
+    shadowed.close().await;
+    let unrelated: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid='aux.ix_media_transcripts_event_at'::regclass",
+    )
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    assert!(unrelated, "recovery must preserve the index on aux.notes");
     let ready: bool = sqlx::query_scalar(
         "SELECT indisvalid FROM pg_index WHERE indexrelid='ix_media_transcripts_event_at'::regclass",
     )
     .fetch_one(pg)
     .await
     .unwrap();
-    assert!(ready, "migrate must rebuild an invalid transcript index");
+    assert!(ready, "migrate must rebuild the invalid transcript index behind a namesake");
     assert!(
         ta_db::read_migration_status(&url)
             .await
