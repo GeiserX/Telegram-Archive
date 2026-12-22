@@ -355,7 +355,7 @@ fn normalize_list(
             if reserved_form(id, set, configured) {
                 // A blocked entry with an archived match has its own warning.
                 // Whitelist discovery still looks for each exact peer.
-                if whitelist || !forms(id).any(|other| existing.contains(&other)) {
+                if whitelist || unique_match(id, existing).is_none() {
                     counts.1 += 1;
                 }
                 return id;
