@@ -146,6 +146,7 @@ pub async fn migrate_report_with_progress(
                 .await?;
             Session::Postgres(&mut tx).upgrade(true).await?;
             tx.commit().await?;
+            crate::counters::advance_id_counters(&mut conn).await;
             // CONCURRENTLY needs autocommit. Release the Alembic lock and
             // all schema locks before waiting for any existing writers.
             Session::Postgres(&mut conn)
