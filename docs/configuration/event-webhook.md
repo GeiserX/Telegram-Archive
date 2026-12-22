@@ -205,7 +205,13 @@ EVENT_WEBHOOK_CHAT_IDS=-1001234567890
 EVENT_WEBHOOK_BODY_TEMPLATE='{"event":"{event}","account_id":{account_id},"chat_id":{chat_id},"message_id":{message_id},"is_outgoing":{is_outgoing}}'
 ```
 
-If the automation replies in the same chat, ignore requests where `is_outgoing` is `1`. Otherwise its own replies trigger it again.
+If the automation replies in the same chat, its own replies can trigger it again. How to stop that depends on who sends the reply:
+
+- **The archived account:** ignore requests where `is_outgoing` is `1`.
+- **Another bot or account:** its replies arrive with `is_outgoing` `0`. Add `"sender_id":"{sender_id}"` to the template and ignore that sender.
+- **Several archived accounts in the same chat:** each one sends its own request, and a reply that is outgoing for one is incoming for the others. Act on a single `account_id`, or ignore the sender as above.
+
+A new message fires once because the archive already holds it when Telegram delivers it again. With `DELETION_MODE=hard` a deleted message is gone, so a repeat delivery after a restart can fire a second time. If a second run would do harm, ignore repeats of the same `account_id`, `chat_id` and `message_id`.
 
 ## Delivery
 

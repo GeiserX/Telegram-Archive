@@ -36,6 +36,8 @@ from datetime import datetime
 
 import httpx
 
+from .config import DEFAULT_EVENTS
+
 logger = logging.getLogger(__name__)
 
 # Always-present ids are unquoted (real JSON numbers); nullable fields are
@@ -47,11 +49,6 @@ DEFAULT_BODY_TEMPLATE = (
     '"text":"{text}","old_text":"{old_text}","new_text":"{new_text}",'
     '"media_type":"{media_type}","is_outgoing":{is_outgoing}}'
 )
-
-# message_new is opt-in: a deployment that names no events must not start
-# sending every message it receives.
-DEFAULT_EVENTS = frozenset({"message_edited", "message_deleted"})
-VALID_EVENTS = DEFAULT_EVENTS | {"message_new"}
 
 _TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?:\|([A-Za-z_][A-Za-z0-9_]*))?\}")
 

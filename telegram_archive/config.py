@@ -19,13 +19,19 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dotenv import load_dotenv
 
 from . import __version__
-from .event_webhook import DEFAULT_EVENTS, VALID_EVENTS
 from .transcription_contract import TRANSCRIBABLE_TYPES
 
 # Load environment variables from .env file if it exists
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+# Event names of the outbound webhook. They live here and not in event_webhook.py
+# because the viewer image ships this module without that one.
+# message_new is opt-in: a deployment that names no events must not start
+# sending every message it receives.
+DEFAULT_EVENTS = frozenset({"message_edited", "message_deleted"})
+VALID_EVENTS = DEFAULT_EVENTS | {"message_new"}
 
 # Automatic transcription (docs/TRANSCRIPTION.md). TRANSCRIPTION_TYPES is what
 # the drain transcribes ahead of time: voice messages by default, like the
