@@ -951,11 +951,14 @@ async fn first_backup_refuses_a_hot_telethon_journal_without_publishing_a_store(
 }
 
 /// A version 7 Telethon session with an authorization key, as 9.x leaves it.
-#[cfg(unix)]
 async fn telethon_file(path: &Path) {
-    use sqlx::Connection;
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    use sqlx::{ConnectOptions, Connection};
+    let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "CREATE TABLE version (version integer primary key);
         INSERT INTO version VALUES (7);
@@ -1205,10 +1208,16 @@ async fn migrate_announces_each_index_it_builds_and_only_then() {
     let f = Fixture::new();
     f.migrate();
     let db = f.db().await;
-    sqlx::query("DROP INDEX ix_messages_deleted_event_at")
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+         SELECT 1,7,i,'2024-01-01 00:00:00',0,0 FROM n;
+         DROP INDEX ix_messages_deleted_event_at",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     db.close().await;
     let (out, err) = invoke(f.command().arg("migrate"), 0);
     assert!(out.contains("up to date"), "{out}");
@@ -1428,4 +1437,336 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     db.close().await;
     child.wait().unwrap();
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
+}
+
+fn session_command(f: &Fixture, command: &str) -> Command {
+    let mut cmd = f.command();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("TELEGRAM_API_ID", "1")
+        .env("TELEGRAM_API_HASH", "test-value")
+        .env("TELEGRAM_PHONE", "00001")
+        .arg(command);
+    cmd
+}
+
+#[test]
+fn missing_session_points_to_login() {
+    let f = Fixture::new();
+    f.migrate();
+    for command in ["schedule", "backup"] {
+        let (_, err) = invoke(&mut session_command(&f, command), 1);
+        assert!(
+            err.contains("Session not authorized")
+                && err.contains("archive-tg auth")
+                && err.contains("/getting-started/telegram-login/")
+                && err.contains("docker compose run --rm telegram-backup auth")
+                && !err.contains("unused session name")
+                && !err.contains("ConnectFailed"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn schedule_names_the_refused_session_and_wal() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    telethon_file(&folder.join("telegram_backup.session")).await;
+    fs::write(folder.join("telegram_backup.session-wal"), []).unwrap();
+    let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+    assert!(
+        err.contains("session/telegram_backup.session")
+            && err.contains("-wal")
+            && !err.contains("ConnectFailed"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_store_modes_are_tightened_before_resume() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.migrate();
+    drop(hold_default_store(f.0.path()));
+    let dir = f.0.path().join("session/telegram_backup");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, err) = invoke(&mut session_command(&f, "backup"), 1);
+    // This empty synthetic store has no login. Opening it still repairs its mode.
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        err.matches("INFO: Tightened session store").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("session/telegram_backup") && err.contains("from 0755 to 0700"),
+        "{err}"
+    );
+}
+
+#[test]
+fn explicit_import_rejects_damaged_file_by_name() {
+    let f = Fixture::new();
+    let source = f.0.path().join("broken.session");
+    fs::write(&source, vec![0xa5; 3000]).unwrap();
+    let (_, err) = invoke(
+        session_command(&f, "auth")
+            .args(["import-telethon", "--from"])
+            .arg(&source),
+        1,
+    );
+    assert!(
+        err.contains("broken.session") && err.contains("damaged") && err.contains("Telethon"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_import_names_an_unwritable_session_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let source = f.0.path().join("test.session");
+    telethon_file(&source).await;
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::File::create(folder.join("probe")).is_ok() {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let (_, err) = invoke(
+        session_command(&f, "auth")
+            .args(["import-telethon", "--from"])
+            .arg(source),
+        1,
+    );
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        err.contains("session/") && err.contains("Permission denied") && err.contains("UID"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_import_explains_the_wait_once_before_unlock() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let f = Fixture::new();
+    let source = f.0.path().join("test.session");
+    telethon_file(&source).await;
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let lock = fs::File::create(folder.join(".tg-archive.import.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut child = session_command(&f, "auth")
+        .args(["import-telethon", "--from"])
+        .arg(source)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut count = 0;
+        for line in BufReader::new(stderr).lines() {
+            if line.unwrap().contains(".tg-archive.import.lock") {
+                count += 1;
+                let _ = send.send(());
+            }
+        }
+        count
+    });
+    let announced = receive.recv_timeout(Duration::from_secs(2));
+    lock.unlock().unwrap();
+    assert!(child.wait().unwrap().success());
+    let count = reader.join().unwrap();
+    announced.expect("no import lock notice while queued");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
+    let f = Fixture::new();
+    f.migrate();
+    drop_event_index(&f).await;
+    let (status, notice) = invoke(f.command().args(["migrate", "--status"]), 0);
+    assert_eq!(status, "044 (head)\n");
+    assert!(
+        notice
+            .lines()
+            .any(|line| line == "1 index pending: ix_message_versions_event_at"),
+        "{notice}"
+    );
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(!err.contains("several minutes"), "{err}");
+    assert!(
+        err.contains("Built index ix_message_versions_event_at"),
+        "{err}"
+    );
+}
+
+#[test]
+fn empty_archive_skips_large_index_warnings() {
+    let f = Fixture::new();
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(!err.contains("several minutes"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_index_keeps_alembic_current_stdout_stable() {
+    let f = Fixture::new();
+    f.migrate();
+    drop_event_index(&f).await;
+    let (status, notice) = alembic_current(&f);
+    assert_eq!(status, "044 (head)\n");
+    assert!(
+        notice.contains("1 index pending: ix_message_versions_event_at\n"),
+        "{notice}"
+    );
+}
+
+#[cfg(unix)]
+fn alembic_current(f: &Fixture) -> (String, String) {
+    let bin = Path::new(env!("CARGO_BIN_EXE_telegram-archive"))
+        .parent()
+        .unwrap();
+    invoke(
+        Command::new("/bin/sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docker/start-archive.sh"
+            ))
+            .args(["alembic", "current"])
+            .current_dir(f.0.path())
+            .env("PATH", bin)
+            .env("PYTHON_DOTENV_DISABLED", "1")
+            .env("DATABASE_URL", "sqlite:///backups/telegram_backup.db"),
+        0,
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unstamped_archive_keeps_alembic_current_stdout_empty() {
+    let f = Fixture::new();
+    f.migrate();
+    let pool = f.db().await;
+    sqlx::query("DROP TABLE alembic_version")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(f.run(&["migrate", "--status"], 0), "unstamped\n");
+    let (stdout, stderr) = alembic_current(&f);
+    assert_eq!(stdout, "");
+    assert!(stderr.lines().any(|line| line == "unstamped"), "{stderr}");
+}
+
+#[test]
+fn damaged_authenticated_backup_names_the_candidate() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let name = "telegram_backup.session.authenticated";
+    fs::write(folder.join(name), vec![0xa5; 3000]).unwrap();
+    let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+    assert!(err.contains(name) && err.contains("damaged"), "{err}");
+}
+
+#[test]
+fn authenticated_backup_with_sidecars_names_the_busy_candidate() {
+    for suffix in ["-wal", "-journal"] {
+        let f = Fixture::new();
+        f.migrate();
+        let folder = f.0.path().join("session");
+        fs::create_dir_all(&folder).unwrap();
+        let name = "telegram_backup.session.authenticated";
+        fs::write(folder.join(name), b"busy").unwrap();
+        fs::write(folder.join(format!("{name}{suffix}")), b"pending").unwrap();
+        fs::write(folder.join("telegram_backup.session.bak"), b"older").unwrap();
+        let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+        assert!(err.contains(name) && err.contains(suffix), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_authenticated_backup_names_the_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let name = "telegram_backup.session.authenticated";
+    let backup = folder.join(name);
+    fs::write(&backup, b"unreadable").unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&backup).is_ok() {
+        return;
+    }
+    let (_, err) = invoke(&mut session_command(&f, "schedule"), 1);
+    assert!(
+        err.contains(name) && err.contains("Permission denied"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_import_names_the_live_session_with_sidecars() {
+    for suffix in ["-journal", "-wal"] {
+        let f = Fixture::new();
+        let source = f.0.path().join("good.session");
+        telethon_file(&source).await;
+        let folder = f.0.path().join("session");
+        fs::create_dir_all(&folder).unwrap();
+        let name = "telegram_backup.session";
+        fs::write(folder.join(name), b"busy").unwrap();
+        fs::write(folder.join(format!("{name}{suffix}")), b"pending").unwrap();
+        let (_, err) = invoke(
+            session_command(&f, "auth")
+                .args(["import-telethon", "--from"])
+                .arg(source),
+            1,
+        );
+        assert!(
+            err.contains(name) && err.contains(suffix) && !err.contains("good.session"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_import_names_the_dangling_live_link() {
+    let f = Fixture::new();
+    let source = f.0.path().join("good.session");
+    telethon_file(&source).await;
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let name = "telegram_backup.session";
+    std::os::unix::fs::symlink("missing", folder.join(name)).unwrap();
+    let (_, err) = invoke(
+        session_command(&f, "auth")
+            .args(["import-telethon", "--from"])
+            .arg(source),
+        1,
+    );
+    assert!(
+        err.contains(name) && err.contains("symbolic link") && !err.contains("good.session"),
+        "{err}"
+    );
 }

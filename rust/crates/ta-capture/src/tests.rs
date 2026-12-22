@@ -136,6 +136,8 @@ struct Fake {
     script: Option<Vec<e::Message>>,
     whole: Vec<e::Message>,
     check_options: bool,
+    /// One message for the target and an earlier, optionally interrupted chat.
+    sweep_target: Option<PeerId>,
     flood: bool,
     refresh: Option<i64>,
     /// This many first saves fail with an expired reference.
@@ -198,6 +200,28 @@ impl Source for Fake {
     }
 
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
+        if let Some(target) = self.sweep_target {
+            if p.id == PeerId::chat(8).unwrap() && self.flood {
+                return Err(RpcError::Flood {
+                    seconds: 4000,
+                    premium: true,
+                });
+            }
+            let mut row = raw(1);
+            row.peer_id = p.id.into();
+            return Ok(HistoryPage {
+                received: chrono::DateTime::from_timestamp(1735689600, 0)
+                    .unwrap()
+                    .naive_utc(),
+                messages: (p.id == target && after == 0)
+                    .then(|| row.into())
+                    .into_iter()
+                    .collect(),
+                names: Names::new(),
+                profiles: Default::default(),
+                next: None,
+            });
+        }
         if let e::Peer::Chat(_) = e::Peer::from(p.id) {
             return Ok(HistoryPage {
                 received: chrono::DateTime::from_timestamp(1735689600, 0)
@@ -440,6 +464,35 @@ fn client<'a>(
         catalog,
         NonZeroUsize::new(2).unwrap(),
     )
+}
+
+pub(super) async fn run_filter_sweep(
+    archive: &Archive,
+    store: Store,
+    scope: AccountScopedConfig<'_>,
+    catalog: Catalog,
+    target: i64,
+    flood: bool,
+) {
+    let source = Fake {
+        sweep_target: PeerId::from_bot_api_dialog_id(target),
+        flood,
+        ..Default::default()
+    };
+    let mut client = TelegramClient::new(
+        source,
+        store,
+        scope,
+        OWNER,
+        catalog,
+        NonZeroUsize::new(2).unwrap(),
+    );
+    let result = client.run(archive).await;
+    if flood {
+        assert!(matches!(result, Err(CaptureError::Flood { seconds: 4000 })));
+    } else {
+        result.unwrap();
+    }
 }
 
 #[tokio::test]

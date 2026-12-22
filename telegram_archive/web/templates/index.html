@@ -13189,7 +13189,9 @@
                 // page of them, "99+" past that.
                 const changesUnseenCount = ref(0)
                 const changesBadgeError = ref('')
+                let changesBadgeGeneration = 0
                 const checkNewChanges = async () => {
+                    const generation = ++changesBadgeGeneration
                     try {
                         let seen = null
                         try { seen = localStorage.getItem(changesSeenKey()) } catch (e) { /* private mode */ }
@@ -13199,6 +13201,7 @@
                         const resp = await fetch(`/api/changes?${params}`, { credentials: 'same-origin' })
                         if (!resp.ok) throw new Error(String(resp.status))
                         const data = await resp.json()
+                        if (generation !== changesBadgeGeneration) return
                         const rows = data.changes || []
                         const latest = rows[0]?.date || null
                         changesLatestDate.value = laterIso(changesLatestDate.value, latest)
@@ -13213,6 +13216,7 @@
                         changesUnseenCount.value = entries.size
                         changesUnseen.value = entries.size > 0
                     } catch (e) {
+                        if (generation !== changesBadgeGeneration) return
                         changesBadgeError.value = t('Could not load the changes.')
                         changesUnseen.value = false
                         changesUnseenCount.value = 0
@@ -13222,6 +13226,7 @@
                 // the date read at sign-in, whichever is later. A change that arrived
                 // while the page was open and was read in the feed stays read.
                 const markChangesSeen = () => {
+                    ++changesBadgeGeneration
                     changesBadgeError.value = ''
                     changesUnseen.value = false
                     changesUnseenCount.value = 0

@@ -65,8 +65,8 @@ pub enum Error {
     MissingId,
     #[error("chat id is out of range")]
     InvalidId,
-    #[error("chat already has messages. Use --merge to import into it")]
-    AlreadyImported,
+    #[error("chat {chat_id} already has {count} {noun}. Use --merge to import into it", noun = if *count == 1 { "message" } else { "messages" })]
+    AlreadyImported { chat_id: i64, count: i64 },
     #[error("expected a regular result.json or messages.html inside the export directory")]
     MissingExport,
 }

@@ -23,13 +23,114 @@ const DATABASE: &str = "session.sqlite";
 const MARKER: &str = "ta-telegram-sqlx-v1";
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
+    open_at(dir, fresh, dir).await
+}
+
+/// During import the login is tried in a temporary directory. Report the
+/// permanent path so the operator can act on a single warning for that store.
+pub(crate) async fn open_at(dir: &Path, fresh: bool, _destination: &Path) -> crate::Result<Store> {
     let dir = dir.to_owned();
-    let (path, lock) = tokio::task::spawn_blocking(move || prepare(&dir, fresh))
-        .await
-        .map_err(|_| Error::Store)??;
+    #[cfg(unix)]
+    let destination = _destination.to_owned();
+    let (path, lock) = tokio::task::spawn_blocking(move || {
+        let prepared = prepare(&dir, fresh)?;
+        #[cfg(unix)]
+        protect(&dir, &destination);
+        Ok::<_, Error>(prepared)
+    })
+    .await
+    .map_err(|_| Error::Store)??;
     Store::connect(&path, lock, fresh)
         .await
         .map_err(|_| Error::Store)
+}
+
+#[cfg(unix)]
+fn protect(dir: &Path, destination: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    fn set_mode(file: &File, mode: fs::Permissions) -> std::io::Result<()> {
+        #[cfg(test)]
+        if std::env::var_os("TA_TEST_IGNORE_STORE_CHMOD").is_some() {
+            return Ok(());
+        }
+        file.set_permissions(mode)
+    }
+
+    // Check ownership and change mode on the same handle. Never follow a
+    // replacement symlink or chmod a file linked outside the store.
+    fn tighten(path: &Path, target: u32) -> std::io::Result<Option<u32>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        let expected = if target == 0o700 {
+            metadata.is_dir()
+        } else {
+            metadata.is_file() && metadata.nlink() == 1
+        };
+        if !expected || metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let old = metadata.mode() & 0o7777;
+        if old & 0o077 == 0 {
+            return Ok(None);
+        }
+        set_mode(&file, fs::Permissions::from_mode(target))?;
+        // Some mounts accept chmod but retain the mount-wide mode.
+        if file.metadata()?.mode() & 0o777 != target {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Some(old))
+    }
+
+    let mut changed = Vec::new();
+    let mut warn = false;
+    // SQLite creates these alongside the database and can remove them
+    // between opens. Missing sidecars are normal. Check every existing
+    // entry on its own handle, including when another entry failed.
+    for (name, target, optional) in [
+        ("", 0o700, false),
+        (MARKER, 0o600, false),
+        (DATABASE, 0o600, false),
+        ("session.sqlite-wal", 0o600, true),
+        ("session.sqlite-shm", 0o600, true),
+        ("session.sqlite-journal", 0o600, true),
+    ] {
+        let entry = |root: &Path| {
+            if name.is_empty() {
+                root.to_owned()
+            } else {
+                root.join(name)
+            }
+        };
+        match tighten(&entry(dir), target) {
+            Ok(Some(old)) => changed.push(format!(
+                "{} from {old:04o} to {target:04o}",
+                entry(destination).display()
+            )),
+            Ok(None) => {}
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => warn = true,
+        }
+    }
+    if !changed.is_empty() {
+        ta_say::err!("INFO: Tightened session store {}.", changed.join(", "));
+    }
+    if warn {
+        static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !seen.iter().any(|path| path == destination) {
+            seen.push(destination.to_owned());
+            let path = destination.display();
+            ta_say::err!(
+                "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+            );
+        }
+    }
 }
 
 fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
@@ -45,16 +146,14 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         }
         builder.create(dir)?;
     } else {
-        let directory = dir.symlink_metadata()?;
+        // Only a missing directory means no login. A missing file inside
+        // an existing store must still be reported as a file error.
+        let directory = match dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::MissingStore),
+            result => result?,
+        };
         if !directory.is_dir() {
             return Err(Error::Store);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if directory.mode() & 0o077 != 0 {
-                return Err(Error::Store);
-            }
         }
         for file in [&marker, &db] {
             let metadata = file.symlink_metadata()?;
@@ -64,7 +163,7 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+                if metadata.nlink() != 1 {
                     return Err(Error::Store);
                 }
             }
