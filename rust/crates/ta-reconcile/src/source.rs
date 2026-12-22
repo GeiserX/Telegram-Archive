@@ -67,7 +67,12 @@ pub(crate) async fn confirmed(
     let Some(limit) = source.confirm(peer, batch).await? else {
         return Ok(vec![]);
     };
-    let ids: Vec<i32> = batch.deleted.iter().copied().filter(|&id| id > limit).collect();
+    let ids: Vec<i32> = batch
+        .deleted
+        .iter()
+        .copied()
+        .filter(|&id| id > limit)
+        .collect();
     if ids.is_empty() || !matches!(e::Peer::from(peer.id), e::Peer::Channel(_)) {
         return Ok(ids);
     }

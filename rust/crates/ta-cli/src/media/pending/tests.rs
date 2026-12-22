@@ -1503,12 +1503,8 @@ async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
     assert_eq!(left, [(7, 0), (8, 1)]);
     // The next run repairs it.
     sql(&db, "DROP TRIGGER held;").await;
-    for error in [
-        || Error::Unauthorized,
-        || Error::Stopped,
-        || Error::Store,
-    ] as [fn() -> Error; 3]
-    {
+    let ends: [fn() -> Error; 3] = [|| Error::Unauthorized, || Error::Stopped, || Error::Store];
+    for error in ends {
         assert!(p.drain(&Chats(Some(error)), 1).await.is_err());
     }
     let r = p.drain(&Chats(None), 1).await.unwrap();

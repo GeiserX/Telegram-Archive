@@ -2,4 +2,4 @@
 - Messages with a restriction label get their edits and reactions, and no longer hold back the deletions of other messages.
 - The retry of pending media, `VERIFY_MEDIA` and `backfill-details` follow `MAX_FLOOD_RETRIES` and `MAX_FLOOD_WAIT_SECONDS`, as in 9.x. A long wait costs a file no attempt.
 - A download that ends early is tried again at once in the retry of pending media and in `VERIFY_MEDIA`.
-- A database error in the retry of pending media or in `VERIFY_MEDIA` costs one chat or one file, not the rest of the run. An old message version that cannot be stored no longer holds back an edit there.
+- A database error in the retry of pending media or in `VERIFY_MEDIA` costs one chat or one file, not the rest of the run. An old message version that cannot be stored no longer holds back an edit there or in `SYNC_DELETIONS_EDITS`.

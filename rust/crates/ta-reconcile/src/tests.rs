@@ -48,9 +48,7 @@ impl Source for Synthetic {
             return Ok(limit.filter(|_| source::readable(peer, &batch.deleted, dialogs)));
         }
         let access = self.access.borrow_mut().pop_front();
-        Ok(access
-            .expect("unexpected deletion candidate")?
-            .then_some(0))
+        Ok(access.expect("unexpected deletion candidate")?.then_some(0))
     }
     async fn lookup(&self, _: PeerRef, ids: &[i32], _: bool) -> ReadResult<Messages> {
         self.requests.borrow_mut().push(ids.to_vec());
@@ -728,7 +726,12 @@ async fn an_incomplete_channel_reply_records_no_deletion() {
 #[test]
 fn a_pin_search_still_needs_its_whole_count() {
     let peer = PeerId::channel(8).unwrap().to_ambient_ref();
-    let pins = |count| wire::pins(peer, &channel_page(count, vec![posted(1, "").into()]).into());
+    let pins = |count| {
+        wire::pins(
+            peer,
+            &channel_page(count, vec![posted(1, "").into()]).into(),
+        )
+    };
     assert_eq!(pins(1), Some(BTreeSet::from([1])));
     assert_eq!(pins(2), None);
 }

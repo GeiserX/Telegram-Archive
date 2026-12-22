@@ -62,7 +62,12 @@ fn full(hidden: bool, min: Option<i32>, chat: &e::Chat) -> e::messages::ChatFull
     .into()
 }
 
-fn dialogs(chat: i64, top: Option<e::Message>, users: Vec<e::User>, chats: Vec<e::Chat>) -> e::messages::PeerDialogs {
+fn dialogs(
+    chat: i64,
+    top: Option<e::Message>,
+    users: Vec<e::User>,
+    chats: Vec<e::Chat>,
+) -> e::messages::PeerDialogs {
     let mut raw = vec![0; 4];
     raw.extend(e::Peer::from(PeerId::from_bot_api_dialog_id(chat).unwrap()).to_bytes());
     raw.extend(top.as_ref().map_or(0, |m| m.id()).to_bytes());
@@ -107,22 +112,44 @@ fn channel_case(
     deleted: &'static [i64],
 ) -> Case {
     let open = channel(|_| {});
-    let pick = |i| if at.is_none_or(|at| at == i) { chat } else { &open };
+    let pick = |i| {
+        if at.is_none_or(|at| at == i) {
+            chat
+        } else {
+            &open
+        }
+    };
     let mut reply = channel_page(0, vec![empty(3), empty(2), empty(1)]);
     reply.chats = vec![pick(0).clone()];
     Case {
         name,
         chat: CHANNEL,
         reply: reply.into(),
-        dialogs: dialogs(CHANNEL, Some(posted(9, "last").into()), vec![], vec![pick(1).clone()]),
+        dialogs: dialogs(
+            CHANNEL,
+            Some(posted(9, "last").into()),
+            vec![],
+            vec![pick(1).clone()],
+        ),
         full: Some(full(hidden, min, pick(2))),
         again: still_missing(deleted),
         deleted,
     }
 }
 
-fn user_case(name: &'static str, change: impl Fn(&mut t::User), at: Option<usize>, deleted: &'static [i64]) -> Case {
-    let pick = |i| if at.is_none_or(|at| at == i) { user(&change) } else { user(|_| {}) };
+fn user_case(
+    name: &'static str,
+    change: impl Fn(&mut t::User),
+    at: Option<usize>,
+    deleted: &'static [i64],
+) -> Case {
+    let pick = |i| {
+        if at.is_none_or(|at| at == i) {
+            user(&change)
+        } else {
+            user(|_| {})
+        }
+    };
     let Messages::Messages(mut reply) = page(vec![empty(3), empty(2), empty(1)]) else {
         unreachable!()
     };
@@ -148,12 +175,36 @@ fn cases() -> Vec<Case> {
         channel_case("joined channel", &joined, None, open, ALL),
         // Id 2 is the last one the account may not read.
         channel_case("limit", &joined, None, (false, Some(2)), &[3]),
-        channel_case("hidden history with a limit", &joined, None, (true, Some(2)), &[3]),
+        channel_case(
+            "hidden history with a limit",
+            &joined,
+            None,
+            (true, Some(2)),
+            &[3],
+        ),
         channel_case("limit above all", &joined, None, (true, Some(3)), NONE),
-        channel_case("hidden history without a limit", &joined, None, (true, None), NONE),
-        channel_case("hidden history with limit 0", &joined, None, (true, Some(0)), NONE),
+        channel_case(
+            "hidden history without a limit",
+            &joined,
+            None,
+            (true, None),
+            NONE,
+        ),
+        channel_case(
+            "hidden history with limit 0",
+            &joined,
+            None,
+            (true, Some(0)),
+            NONE,
+        ),
         channel_case("public channel, not joined", &public, None, open, ALL),
-        channel_case("public channel with a limit", &public, None, (false, Some(2)), &[3]),
+        channel_case(
+            "public channel with a limit",
+            &public,
+            None,
+            (false, Some(2)),
+            &[3],
+        ),
         channel_case(
             "public by a second name",
             &channel(|c| (c.left, c.usernames) = (true, Some(name(true)))),
@@ -168,10 +219,22 @@ fn cases() -> Vec<Case> {
     let live = |id| e::Message::from(posted(id, "kept"));
     for (name, again, deleted) in [
         ("history opened", Ok(vec![live(3), live(2), live(1)]), NONE),
-        ("history opened, 2 deleted", Ok(vec![live(3), empty(2), live(1)]), &[2]),
+        (
+            "history opened, 2 deleted",
+            Ok(vec![live(3), empty(2), live(1)]),
+            &[2],
+        ),
         ("second lookup fails", Err(ReadError::Disconnected), NONE),
-        ("second lookup lacks a row", Ok(vec![empty(3), empty(2)]), NONE),
-        ("second lookup in another order", Ok(vec![empty(3), empty(1), empty(2)]), NONE),
+        (
+            "second lookup lacks a row",
+            Ok(vec![empty(3), empty(2)]),
+            NONE,
+        ),
+        (
+            "second lookup in another order",
+            Ok(vec![empty(3), empty(1), empty(2)]),
+            NONE,
+        ),
     ] {
         let mut case = channel_case(name, &joined, None, open, deleted);
         case.again = Some(again.map(|rows| channel_page(3, rows).into()));
@@ -183,39 +246,94 @@ fn cases() -> Vec<Case> {
     case.again = Some(Ok(inexact.into()));
     cases.push(case);
     // A returned lower message proves nothing without a limit.
-    let mut case = channel_case("hidden history, lower message", &joined, None, (true, None), NONE);
+    let mut case = channel_case(
+        "hidden history, lower message",
+        &joined,
+        None,
+        (true, None),
+        NONE,
+    );
     case.reply = channel_page(3, vec![empty(3), empty(2), live(1)]).into();
     cases.push(case);
     let left = |c: &mut t::Channel| (c.left, c.username) = (true, Some("synthetic".into()));
     for at in 0..3 {
         for (name, chat) in [
             ("left private channel", channel(|c| c.left = true)),
-            ("name not active", channel(|c| (c.left, c.usernames) = (true, Some(name(false))))),
-            ("empty name", channel(|c| (c.left, c.username) = (true, Some(String::new())))),
+            (
+                "name not active",
+                channel(|c| (c.left, c.usernames) = (true, Some(name(false)))),
+            ),
+            (
+                "empty name",
+                channel(|c| (c.left, c.username) = (true, Some(String::new()))),
+            ),
             ("restricted channel", channel(|c| c.restricted = true)),
-            ("restricted public channel", channel(|c| { left(c); c.restricted = true })),
-            ("partial public channel", channel(|c| { left(c); c.min = true })),
-            ("direct messages of a channel", channel(|c| { left(c); c.monoforum = true })),
-            ("banned from a public channel", channel(|c| {
-                left(c);
-                let mut raw = 1_i32.to_bytes();
-                raw.extend(0_i32.to_bytes());
-                c.banned_rights = Some(t::ChatBannedRights::from_bytes(&raw).unwrap().into());
-            })),
-            ("forbidden channel", t::ChannelForbidden {
-                broadcast: true, megagroup: false, monoforum: false, id: 8, access_hash: 0,
-                title: String::new(), until_date: None,
-            }.into()),
+            (
+                "restricted public channel",
+                channel(|c| {
+                    left(c);
+                    c.restricted = true
+                }),
+            ),
+            (
+                "partial public channel",
+                channel(|c| {
+                    left(c);
+                    c.min = true
+                }),
+            ),
+            (
+                "direct messages of a channel",
+                channel(|c| {
+                    left(c);
+                    c.monoforum = true
+                }),
+            ),
+            (
+                "banned from a public channel",
+                channel(|c| {
+                    left(c);
+                    let mut raw = 1_i32.to_bytes();
+                    raw.extend(0_i32.to_bytes());
+                    c.banned_rights = Some(t::ChatBannedRights::from_bytes(&raw).unwrap().into());
+                }),
+            ),
+            (
+                "forbidden channel",
+                t::ChannelForbidden {
+                    broadcast: true,
+                    megagroup: false,
+                    monoforum: false,
+                    id: 8,
+                    access_hash: 0,
+                    title: String::new(),
+                    until_date: None,
+                }
+                .into(),
+            ),
         ] {
             cases.push(channel_case(name, &chat, Some(at), open, NONE));
         }
     }
     for at in 0..2 {
-        cases.push(user_case("partial deleted account", |u| (u.min, u.deleted) = (true, true), Some(at), NONE));
-        cases.push(user_case("restricted account", |u| u.restricted = true, Some(at), NONE));
+        cases.push(user_case(
+            "partial deleted account",
+            |u| (u.min, u.deleted) = (true, true),
+            Some(at),
+            NONE,
+        ));
+        cases.push(user_case(
+            "restricted account",
+            |u| u.restricted = true,
+            Some(at),
+            NONE,
+        ));
     }
     // The last message is not really returned, or the history is cleared.
-    for (name, top) in [("last message missing", Some(empty(9))), ("cleared chat", None)] {
+    for (name, top) in [
+        ("last message missing", Some(empty(9))),
+        ("cleared chat", None),
+    ] {
         let mut case = channel_case(name, &public, None, open, NONE);
         case.dialogs = dialogs(CHANNEL, top.clone(), vec![], vec![public.clone()]);
         cases.push(case);
@@ -225,7 +343,12 @@ fn cases() -> Vec<Case> {
     }
     // A last message with a restriction label is still there.
     let mut case = channel_case("labelled last message", &joined, None, open, ALL);
-    case.dialogs = dialogs(CHANNEL, Some(labelled(9, "last").into()), vec![], vec![joined.clone()]);
+    case.dialogs = dialogs(
+        CHANNEL,
+        Some(labelled(9, "last").into()),
+        vec![],
+        vec![joined.clone()],
+    );
     cases.push(case);
     cases
 }
@@ -269,7 +392,9 @@ pub(super) async fn every_case(db: &Database) {
                 ..Synthetic::default()
             };
             let missing = wire::batch(
-                PeerId::from_bot_api_dialog_id(case.chat).unwrap().to_ambient_ref(),
+                PeerId::from_bot_api_dialog_id(case.chat)
+                    .unwrap()
+                    .to_ambient_ref(),
                 &[3, 2, 1],
                 &case.reply,
             );
@@ -295,9 +420,17 @@ pub(super) async fn every_case(db: &Database) {
                 .filter(|&id| !rows.contains(&(case.chat, id, 0)))
                 .collect();
             assert_eq!(gone, case.deleted, "{at}");
-            let removed = if mode == DeletionMode::Hard { gone.len() } else { 0 };
+            let removed = if mode == DeletionMode::Hard {
+                gone.len()
+            } else {
+                0
+            };
             assert_eq!(rows.len(), 6 - removed, "{at}");
-            assert_eq!(rows.iter().filter(|r| r.2 == 0).count(), 6 - gone.len(), "{at}");
+            assert_eq!(
+                rows.iter().filter(|r| r.2 == 0).count(),
+                6 - gone.len(),
+                "{at}"
+            );
         }
     }
 }
