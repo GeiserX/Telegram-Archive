@@ -10,7 +10,7 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
 - Flags are JSON booleans. `edit_hide` can also be `null`. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
-The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. The `/docs` and `/redoc` pages also exist, but they render blank, because the viewer's content security policy allows no scripts from other hosts. The document lists paths and query parameters, but it has no request bodies, no response shapes and no permission rules. Use this page for those.
+The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. `info.version` comes from `pyproject.toml` at build time (or `TA_APP_VERSION` if set, falling back to `CARGO_PKG_VERSION` when built without the manifest). The `/docs` and `/redoc` pages also exist, but they render blank, because the viewer's content security policy allows no scripts from other hosts. The document lists paths and query parameters, but it has no request bodies, no response shapes and no permission rules. Use this page for those.
 
 ## Authentication
 

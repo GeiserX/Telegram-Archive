@@ -1,5 +1,5 @@
 //! Public presentation routes and common HTTP policy for Archive-TG.
-pub const APP_VERSION: &str = env!("TA_APP_VERSION");
+pub use ta_viewer_export::APP_VERSION;
 
 mod assets;
 mod docs;

@@ -39,9 +39,6 @@ ta-viewer-events = { path = "../ta-viewer-events" }
 ta-viewer-transcripts = { path = "../ta-viewer-transcripts" }
 ta-viewer-stats = { path = "../ta-viewer-stats" }
 ta-viewer-shape = { path = "../ta-viewer-shape" }
-[build-dependencies]
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-
 [dev-dependencies]
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 tokio = { version = "1", features = ["test-util", "process", "io-util"] }

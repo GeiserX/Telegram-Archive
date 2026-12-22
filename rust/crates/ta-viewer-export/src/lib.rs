@@ -24,6 +24,7 @@ use std::{
     sync::Arc,
 };
 use ta_db::Database;
+pub use ta_export::APP_VERSION;
 use ta_export::{
     export_filename, export_names, html::HtmlExport, parse_export_options, parse_export_window,
     write_chat_json,
