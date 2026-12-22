@@ -502,12 +502,15 @@ fn a_bad_postgres_port_fails_only_when_the_options_choose_the_database() {
         loaded.report.errors,
         ["POSTGRES_PORT must be an integer from 1 to 65535."]
     );
-    // The connection parses the value as it is, so a space is refused too.
+    // Every reader gets the value without the blanks that 9.x accepts.
     let spaced = read(
         Role::Backup,
-        &[("DB_TYPE", "postgres"), ("POSTGRES_PORT", " 5432")],
+        &[("DB_TYPE", "postgres"), ("POSTGRES_PORT", " 5432 ")],
     );
-    assert!(spaced.config().is_none());
+    assert!(spaced.config().is_some());
+    assert_eq!(spaced.get("POSTGRES_PORT").unwrap(), "5432");
+    let empty = read(Role::Backup, &[pg[0], ("POSTGRES_PORT", " ")]);
+    assert!(empty.config().is_none());
     let mut url = pg.to_vec();
     url.push(("DATABASE_URL", "postgresql://archive@db.invalid/telegram"));
     assert!(read(Role::Backup, &url).config().is_some());
@@ -1254,4 +1257,23 @@ fn python_dotenv_disabled_is_active_not_ignored_and_rejects_on() {
         "PYTHON_DOTENV_DISABLED should not emit ignored warning: {:?}",
         loaded.report.warnings
     );
+}
+
+#[test]
+fn an_empty_viewer_port_is_not_set_and_blanks_do_not_count() {
+    for role in [Role::Backup, Role::Viewer] {
+        for port in ["", " "] {
+            let loaded = read(role, &[("VIEWER_PORT", port)]);
+            assert!(
+                loaded.report.errors.is_empty(),
+                "{:?}",
+                loaded.report.errors
+            );
+            assert_eq!(loaded.get("VIEWER_PORT"), None);
+        }
+        let loaded = read(role, &[("VIEWER_PORT", " 9000 ")]);
+        assert_eq!(loaded.get("VIEWER_PORT").unwrap(), "9000");
+        let loaded = read(role, &[("VIEWER_PORT", "x")]);
+        assert_eq!(loaded.report.errors.len(), 1);
+    }
 }

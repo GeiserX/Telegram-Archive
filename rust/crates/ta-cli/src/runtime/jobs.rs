@@ -142,6 +142,7 @@ mod tests {
     use crate::runtime::Jobs;
     use serde_json::{Value, json};
     use std::{fs, time::Duration};
+    use ta_config::v10::{Loaded, Role};
     use ta_jobs::transcription::{Preset, Provider};
     use ta_schedule::runtime::{Account, BackupJobs, DrainOutcome};
     use tokio::sync::{Mutex, Notify};
@@ -187,16 +188,20 @@ mod tests {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let server = MockServer::start().await;
-            let env = Environment::from_map([
+            let set = [
                 ("BACKUP_PATH", dir.path().to_str().unwrap().to_owned()),
                 ("DOWNLOAD_MEDIA", "false".into()),
                 ("TRANSCRIPTION_URL", server.uri()),
                 ("TRANSCRIPTION_API_KEY", "synthetic-provider".into()),
                 ("TRANSCRIPTION_PROVIDER", "openai".into()),
                 ("VIEWER_HOST", "127.0.0.1".into()),
-                ("VIEWER_PORT", server.address().port().to_string()),
+                ("VIEWER_PORT", format!(" {} ", server.address().port())),
                 ("INTERNAL_PUSH_SECRET", "synthetic-push".into()),
-            ]);
+            ];
+            // As the program starts: 9.x sends to a port with blanks too.
+            let set = set.map(|(name, value)| (name.to_owned(), value)).into();
+            let loaded = Loaded::read(Role::Backup, set, None, true);
+            let env = Environment::from_map(loaded.effective());
             let cfg = Config::from_map(env.values()).unwrap();
             let db = Database::connect(&ta_db::sqlite_url(&cfg.database_path).unwrap())
                 .await
