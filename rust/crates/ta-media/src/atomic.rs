@@ -329,6 +329,16 @@ pub fn replace_committed<E>(
     expected: &Metadata,
     commit: impl FnOnce() -> Result<(), E>,
 ) -> io::Result<Replaced<E>> {
+    replace_by(dest, staged, expected, |a, b| fs::hard_link(a, b), commit)
+}
+
+fn replace_by<E>(
+    dest: &Path,
+    staged: NamedTempFile,
+    expected: &Metadata,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> io::Result<Replaced<E>> {
     let dir = parent(dest)?;
     // The new bytes are durable before any name points at them.
     sync_file(staged.as_file(), staged.path())?;
@@ -341,15 +351,13 @@ pub fn replace_committed<E>(
         // Known limit: a real attachment named `<x>.verify-bak` that is a
         // hard link to `<x>` is taken for such a leftover. 9.x uses the
         // same backup name.
-        // Where the disk has no hard links it is a copy with the same bytes,
-        // or the empty file of a copy that was killed.
+        // Where the disk has no hard links it is a copy with the same bytes.
         Some(old)
             if identity(&old).is_some() && same_file(&old, &current)?
                 || old.is_file()
-                    && (old.len() == 0
-                        || current.is_file()
-                            && old.len() == current.len()
-                            && compute_file_hash(&backup)? == compute_file_hash(dest)?) =>
+                    && current.is_file()
+                    && old.len() == current.len()
+                    && compute_file_hash(&backup)? == compute_file_hash(dest)? =>
         {
             fs::remove_file(&backup)?;
             sync_dir(dir)?;
@@ -359,7 +367,7 @@ pub fn replace_committed<E>(
     if !same_file(&current, expected)? {
         return Ok(Replaced::Changed);
     }
-    match fs::hard_link(dest, &backup) {
+    match link(dest, &backup) {
         // Copy, not rename: the original stays at dest until it is replaced.
         Err(e) if ta_files::refused(&e) => copy_new(dest, &backup).inspect_err(|e| {
             if e.kind() != io::ErrorKind::AlreadyExists {
@@ -616,16 +624,32 @@ mod tests {
     }
 
     #[test]
-    fn replacement_recovers_the_backup_copy_of_a_disk_without_links() {
+    fn replacement_keeps_a_backup_copy_on_a_disk_without_links() {
         let root = tempfile::tempdir().unwrap();
-        // Killed after the copy, or while the copy was taking its name.
-        for left in [b"old".as_slice(), b""] {
-            let (dest, expected, staged) = replacement(root.path(), b"old", b"new");
-            fs::write(replace_backup(&dest), left).unwrap();
-            let outcome = replace_committed(&dest, staged, &expected, || Ok::<_, ()>(())).unwrap();
-            assert!(matches!(outcome, Replaced::Committed));
-            assert_eq!(fs::read(&dest).unwrap(), b"new");
-            assert!(!replace_backup(&dest).exists());
+        // The second round finds the copy of a run that was killed.
+        for left in [None, Some(b"old")] {
+            for fails in [false, true] {
+                let (dest, expected, staged) = replacement(root.path(), b"old", b"new");
+                let backup = replace_backup(&dest);
+                if let Some(left) = left {
+                    fs::write(&backup, left).unwrap();
+                }
+                let no_link = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
+                let outcome = replace_by(&dest, staged, &expected, no_link, || {
+                    assert_eq!(fs::read(&dest).unwrap(), b"new");
+                    assert_eq!(fs::read(&backup).unwrap(), b"old");
+                    if fails { Err(()) } else { Ok(()) }
+                })
+                .unwrap();
+                assert_eq!(matches!(outcome, Replaced::Committed), !fails);
+                // Without a file identity nothing is restored over dest.
+                if !fails || matches!(outcome, Replaced::RolledBack(())) {
+                    let kept = if fails { b"old" } else { b"new" };
+                    assert_eq!(fs::read(&dest).unwrap(), kept);
+                    assert!(!backup.exists());
+                }
+                let _ = fs::remove_file(&backup);
+            }
         }
     }
 

@@ -507,32 +507,47 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
     }
     tmp.as_file().sync_all()?;
     #[cfg(unix)]
-    let result: io::Result<()> = {
+    let folder = open_child(&File::open(root)?, dir.file_name().unwrap())?;
+    #[cfg(unix)]
+    let linked: io::Result<()> = {
         use rustix::fs::{AtFlags, CWD, linkat};
-        let folder = open_child(&File::open(root)?, dir.file_name().unwrap())?;
-        linkat(CWD, tmp.path(), &folder, &row.file_name, AtFlags::empty())
-            .map_err(io::Error::from)
-            .or_else(|e| match ta_files::refused(&e) {
-                true => ta_files::claim_at(CWD, tmp.path(), &folder, row.file_name.as_ref()),
-                false => Err(e),
-            })
+        linkat(CWD, tmp.path(), &folder, &row.file_name, AtFlags::empty()).map_err(Into::into)
     };
     #[cfg(not(unix))]
-    let result = {
-        let to = dir.join(&row.file_name);
-        fs::hard_link(tmp.path(), &to).or_else(|e| match ta_files::refused(&e) {
-            true => ta_files::claim(tmp.path(), &to),
-            false => Err(e),
-        })
-    };
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = open_export(root, &row.file_path)?;
-            tmp.rewind()?;
-            verify_media(tmp.as_file_mut(), existing, row.file_size).map(|()| None)
+    let to = dir.join(&row.file_name);
+    #[cfg(not(unix))]
+    let linked = fs::hard_link(tmp.path(), &to);
+    match linked {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if ta_files::refused(&e) => {
+            // Windows and some network shares do not rename an open file. Its
+            // lock ends here too: a collector leaves a file of today alone.
+            let staged = tmp.into_temp_path();
+            #[cfg(unix)]
+            let moved = ta_files::rename_new_at(
+                rustix::fs::CWD,
+                &staged,
+                &folder,
+                row.file_name.as_ref(),
+            );
+            #[cfg(not(unix))]
+            let moved = ta_files::rename_new(&staged, &to);
+            return match moved {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = open_export(root, &row.file_path)?;
+                    verify_media(File::open(&staged)?, existing, row.file_size).map(|()| None)
+                }
+                moved => {
+                    moved?;
+                    open_export(root, &row.file_path).map(Some)
+                }
+            };
         }
-        result => result.map(|()| Some(tmp.into_file())),
+        linked => return linked.map(|()| Some(tmp.into_file())),
     }
+    let existing = open_export(root, &row.file_path)?;
+    tmp.rewind()?;
+    verify_media(tmp.as_file_mut(), existing, row.file_size).map(|()| None)
 }
 
 #[cfg(unix)]

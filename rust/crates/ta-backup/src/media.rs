@@ -692,7 +692,7 @@ impl Destination {
             // Never replace an unrelated blob in a conflicting archive.
             if stage.publish(&target).is_err()
                 && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
-                // An empty file is what a kill leaves on a disk without links.
+                // 9.x fills an empty shared file, for example after a power cut.
                 && complete(&target, &stage.path()).is_err()
             {
                 return Err(Error::Storage);

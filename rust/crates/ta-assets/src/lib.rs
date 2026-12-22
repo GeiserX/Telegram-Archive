@@ -49,6 +49,7 @@ async fn receive<F: Future<Output = Rpc<FileOutcome>>>(
     request: Download,
     path: &Path,
     minimum: u64,
+    retry_empty: bool,
     save: impl Fn(Download, PathBuf) -> F,
 ) -> Rpc<FileOutcome> {
     let dir = path
@@ -69,9 +70,10 @@ async fn receive<F: Future<Output = Rpc<FileOutcome>>>(
     {
         return Err(ta_telegram::Error::Size);
     }
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() == 0)
+    if retry_empty
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == 0)
     {
         // Serialize repairs of an empty placeholder. Recheck after locking,
         // with no network await between inspection and replacing the entry.

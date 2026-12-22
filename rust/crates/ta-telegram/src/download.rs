@@ -485,7 +485,7 @@ type Directory = std::fs::File;
 #[cfg(not(unix))]
 struct Directory;
 
-use publication::{claim_new, link_new, rename_new, unlink_temp};
+use publication::{link_new, rename_new, rename_vacant, unlink_temp};
 
 #[cfg(unix)]
 fn publication_parent(destination: &Path) -> &Path {
@@ -516,13 +516,13 @@ async fn publish(
     // Keep publication and cleanup synchronous so dropping the download
     // cannot leave a worker about to rename a cancelled transfer.
     // A no-replace rename also works on filesystems without hard links (e.g. VFAT).
-    // Some FUSE mounts have neither: claim the name, then rename over the claim.
+    // Some FUSE mounts have neither: look, then rename.
     let mut result = rename(&dir, &temp, destination);
     let mut renamed = result.is_ok();
     if matches!(&result, Err(e) if e.kind() == ErrorKind::Unsupported) {
         result = link(&dir, &temp, destination);
         if matches!(&result, Err(e) if ta_files::refused(e)) {
-            result = claim_new(&dir, &temp, destination);
+            result = rename_vacant(&dir, &temp, destination);
             renamed = result.is_ok();
         }
     }
@@ -592,17 +592,19 @@ mod publication {
             #[cfg(target_vendor = "apple")]
             Err(Errno::NOTSUP) => Err(ErrorKind::Unsupported.into()),
             // The kernel may lack the syscall or the filesystem may reject the flag.
-            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+            // EPERM is also the answer of some FUSE mounts and container
+            // profiles. A missing permission fails the later ways as well.
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP | Errno::PERM) => {
                 Err(ErrorKind::Unsupported.into())
             }
             result => result.map_err(Into::into),
         }
     }
 
-    #[cfg(all(test, target_vendor = "apple"))]
+    #[cfg(test)]
     #[test]
-    fn both_darwin_unsupported_codes_allow_fallback_but_collisions_do_not() {
-        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP] {
+    fn unsupported_codes_allow_fallback_but_collisions_do_not() {
+        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::PERM] {
             assert_eq!(
                 rename_result(Err(errno)).unwrap_err().kind(),
                 ErrorKind::Unsupported
@@ -614,8 +616,8 @@ mod publication {
         );
     }
 
-    pub(super) fn claim_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
-        ta_files::claim_at(dir, name(src)?.as_ref(), dir, name(dst)?.as_ref())
+    pub(super) fn rename_vacant(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        ta_files::rename_new_at(dir, name(src)?.as_ref(), dir, name(dst)?.as_ref())
     }
 
     pub(super) fn link_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -658,8 +660,8 @@ mod publication {
         Err(ErrorKind::Unsupported.into())
     }
 
-    pub(super) fn claim_new(_: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
-        ta_files::claim(src, dst)
+    pub(super) fn rename_vacant(_: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        ta_files::rename_new(src, dst)
     }
 
     pub(super) fn link_new(_dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -744,7 +746,7 @@ async fn windows_publication_preserves_the_winner_beyond_max_path() {
 
 #[tokio::test]
 async fn publication_saves_once_and_preserves_the_winner() {
-    for (force_link, force_claim) in [(false, false), (true, false), (true, true)] {
+    for (force_link, force_last) in [(false, false), (true, false), (true, true)] {
         let parent = tempfile::tempdir().unwrap();
         let dest = parent.path().join("finished");
         for (data, expected) in [
@@ -770,7 +772,7 @@ async fn publication_saves_once_and_preserves_the_winner() {
                     }
                 },
                 |dir, source, destination| {
-                    if force_claim {
+                    if force_last {
                         Err(ErrorKind::Unsupported.into())
                     } else {
                         link_new(dir, source, destination)
@@ -942,25 +944,4 @@ async fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
         assert!(!staging.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"first");
     }
-}
-
-#[tokio::test]
-async fn a_full_disk_never_reaches_the_claim_and_leaves_nothing() {
-    let parent = tempfile::tempdir().unwrap();
-    let temp = NamedTempFile::new_in(parent.path())
-        .unwrap()
-        .into_temp_path();
-    std::fs::write(&temp, b"first").unwrap();
-    let result = publish(
-        temp,
-        &parent.path().join("finished"),
-        5,
-        |_, _, _| Err(ErrorKind::Unsupported.into()),
-        |_, _, _| Err(ErrorKind::StorageFull.into()),
-        unlink_temp,
-        sync_directory,
-    )
-    .await;
-    assert!(result.is_err());
-    assert_eq!(parent.path().read_dir().unwrap().count(), 0);
 }
