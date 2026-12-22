@@ -1489,6 +1489,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_conflicts_suppress_false_downloads_and_report_ignored_includes() {
+        const CHILD: &str = "TA_TEST_ACTIVE_WARNINGS";
+        if std::env::var_os(CHILD).is_some() {
+            for _ in 0..2 {
+                for key in ["GLOBAL_EXCLUDE_CHAT_IDS", "GROUPS_EXCLUDE_CHAT_IDS"] {
+                    let cfg = Config::from_map([
+                        ("SKIP_MEDIA_CHAT_IDS", "7"),
+                        (key, "-7"),
+                        ("DOWNLOAD_MEDIA", "true"),
+                    ])
+                    .unwrap();
+                    let mut scope = cfg.for_account(1).unwrap();
+                    crate::normalize_capture(&mut scope, &Ids::from([-7]));
+                }
+                let cfg = Config::from_map([
+                    ("GROUPS_EXCLUDE_CHAT_IDS", "7"),
+                    ("GLOBAL_INCLUDE_CHAT_IDS", "-7"),
+                    ("PRIORITY_CHAT_IDS", "7"),
+                ])
+                .unwrap();
+                let mut scope = cfg.for_account(1).unwrap();
+                crate::normalize_capture(&mut scope, &Ids::from([-7]));
+                let cfg = Config::from_map([
+                    ("GLOBAL_INCLUDE_CHAT_IDS", "8"),
+                    ("GROUPS_INCLUDE_CHAT_IDS", "-7,8"),
+                ])
+                .unwrap();
+                let scope = cfg.for_account(1).unwrap();
+                let mut catalog = Catalog::default();
+                let mut peer = group(7);
+                peer.archived = true;
+                catalog.insert(-7, peer);
+                catalog.insert(8, test_peer(8));
+                admit_includes(&Direct::default(), &mut catalog, &scope)
+                    .await
+                    .unwrap();
+                assert!(catalog.list(true, &scope).is_empty());
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","dialogs::tests::active_conflicts_suppress_false_downloads_and_report_ignored_includes","--nocapture"])
+            .env(CHILD,"1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(
+            !err.contains("still downloaded"),
+            "excluded media reported as downloaded: {err}"
+        );
+        for message in [
+            "1 entry in the exclude lists",
+            "1 entry in PRIORITY_CHAT_IDS",
+            "1 per-type include",
+        ] {
+            assert_eq!(err.matches(message).count(), 2, "missing {message}: {err}");
+        }
+        assert!(!err.contains('7') && !err.contains('8'), "{err}");
+    }
+
+    #[tokio::test]
     async fn conflicting_filters_warn_on_each_run_without_identifiers() {
         const CHILD: &str = "TA_TEST_CROSS_LIST_WARNINGS";
         if std::env::var_os(CHILD).is_some() {
@@ -1570,9 +1630,13 @@ mod tests {
             );
         }
         assert_eq!(
-            err.matches("1 configured chat(s) remain unresolvable")
-                .count(),
+            err.matches("in an exclude list").count(),
             4,
+            "missing excluded alternative advice: {err}"
+        );
+        assert_eq!(err.matches("full ID in CHAT_IDS").count(), 4, "{err}");
+        assert!(
+            !err.contains("raise WHITELIST_RESOLVE_DIALOG_LIMIT"),
             "{err}"
         );
         assert!(

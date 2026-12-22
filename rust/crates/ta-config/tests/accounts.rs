@@ -685,7 +685,7 @@ fn type_filters_do_not_report_a_separately_configured_spelling_as_unresolved() {
 }
 
 #[test]
-fn include_correction_respects_selection_lists_but_not_priority_or_media() {
+fn row_one_include_correction_respects_selection_lists_but_not_priority_or_media() {
     for (id, kind) in [
         (-7_i64, "GROUPS_INCLUDE_CHAT_IDS"),
         (-1_000_000_000_007, "CHANNELS_INCLUDE_CHAT_IDS"),
@@ -730,5 +730,72 @@ fn include_correction_respects_selection_lists_but_not_priority_or_media() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn row_two_exclusions_only_reserve_chat_ids_and_includes() {
+    for key in ["GROUPS_EXCLUDE_CHAT_IDS", "GLOBAL_EXCLUDE_CHAT_IDS"] {
+        for other in [
+            "PRIVATE_EXCLUDE_CHAT_IDS",
+            "SKIP_MEDIA_CHAT_IDS",
+            "PRIORITY_CHAT_IDS",
+            "CHAT_IDS",
+            "GLOBAL_INCLUDE_CHAT_IDS",
+            "GROUPS_INCLUDE_CHAT_IDS",
+        ] {
+            let cfg = Config::from_map([(key, "7"), (other, "-7")]).unwrap();
+            let mut view = cfg.for_account(1).unwrap();
+            view.normalize_filter_ids(&Ids::from([-7]));
+            assert_eq!(
+                view.explicitly_excluded(-7, GROUP),
+                !matches!(
+                    other,
+                    "CHAT_IDS" | "GLOBAL_INCLUDE_CHAT_IDS" | "GROUPS_INCLUDE_CHAT_IDS"
+                ),
+                "wrong exclusion for {key} with {other}"
+            );
+            assert!(view.account.exact_exclusion(-7, GROUP).is_none());
+        }
+    }
+}
+
+#[test]
+fn row_three_skip_and_priority_conflicts_do_not_inflate_whitelist_counts() {
+    for key in ["PRIORITY_CHAT_IDS", "SKIP_MEDIA_CHAT_IDS"] {
+        for (value, expected) in [("-7", 7), ("7", -7)] {
+            let cfg = Config::from_map([("CHAT_IDS", value), (key, "7")]).unwrap();
+            let mut view = cfg.for_account(1).unwrap();
+            let counts = view.normalize_filter_ids(&Ids::from([-7]));
+            let set = if key == "PRIORITY_CHAT_IDS" {
+                &view.priority_chat_ids
+            } else {
+                &view.skip_media_chat_ids
+            };
+            assert_eq!(*set, Ids::from([expected]));
+            assert_eq!(counts.1, 0, "duplicate unresolved warning for {key}");
+        }
+    }
+}
+
+#[test]
+fn row_four_only_exact_entries_authorize_deletion() {
+    for spelling in ["7", "-7"] {
+        let cfg = Config::from_map([
+            ("GROUPS_EXCLUDE_CHAT_IDS", spelling),
+            ("SKIP_MEDIA_CHAT_IDS", spelling),
+        ])
+        .unwrap();
+        let mut view = cfg.for_account(1).unwrap();
+        view.normalize_filter_ids(&Ids::from([-7]));
+        assert!(view.explicitly_excluded(-7, GROUP) && view.skip_media_chat_ids.contains(&-7));
+        assert_eq!(
+            view.account.exact_exclusion(-7, GROUP).is_some(),
+            spelling == "-7"
+        );
+        assert_eq!(
+            view.account.exact_media_skips(&[-7]).contains(&-7),
+            spelling == "-7"
+        );
     }
 }

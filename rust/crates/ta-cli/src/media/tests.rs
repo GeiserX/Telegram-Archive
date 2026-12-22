@@ -624,3 +624,43 @@ async fn sqlite_exact_skip_deletes() {
 async fn postgres_exact_skip_deletes() {
     exact_skip_deletes(true).await;
 }
+
+#[tokio::test]
+async fn protection_warning_counts_only_completed_chats_with_media() {
+    const CHILD: &str = "TA_TEST_SKIPPED_MEDIA_COUNT";
+    if std::env::var_os(CHILD).is_some() {
+        let (root, db) = fixture().await;
+        let mut cfg = Config::from_map([
+            ("SKIP_MEDIA_CHAT_IDS", "-7,-8,-9"),
+            ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+        ])
+        .unwrap();
+        cfg.media_path = root.path().to_owned();
+        let scope = cfg.for_account(1).unwrap();
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed: vec![7, 9],
+            ..Default::default()
+        };
+        cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8, 9]))
+            .await
+            .unwrap();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "media::tests::protection_warning_counts_only_completed_chats_with_media",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.matches("kept media for 1 ").count(),
+        1,
+        "overstated protected media: {err}"
+    );
+}
