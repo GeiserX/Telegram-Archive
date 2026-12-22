@@ -93,7 +93,7 @@ Every row: date 2026-12-21. 9.x is 9.15.1. 10.0 is commit `09c39599`.
 | w11 self-hoster | roll back / is it really back | docs, containers | not in this report's inputs | | not in this report's inputs | |
 | w12 advanced | install the command / settings and status / export and media / bad input | CLI | not in this report's inputs | | not in this report's inputs | |
 
-"Not in this report's inputs" means the scorer's result for that walk did not reach this report. It does not mean the walk passed or failed. The lead fills these rows from the scorer output before this page lands. Several filed issues below came from these walks (for example #952, #970, #975, #979, #992, #1009).
+"Not in this report's inputs" marks a limit of the original 2026-12-21 run summary: the scorer output for those walks was not included in the report inputs, so those rows record neither a pass nor a fail. Several filed issues below came from those walks (for example #952, #970, #975, #979, #992, #1009).
 
 Notes on the times:
 
@@ -102,7 +102,7 @@ Notes on the times:
 
 ## Findings
 
-Nothing was fixed in this run. Every finding below is open with status `NEEDS-FIX`. Each has its issue, which holds the evidence, a synthetic repro and a test that fails first.
+Nothing was fixed during this run. Statuses below record each finding at commit `09c39599` (2026-12-21), when every finding was filed as `NEEDS-FIX`; see the GitHub issue tracker for current status. Each issue holds the evidence, a synthetic repro and a test that fails first.
 
 "Kind" says whether 9.15.1 behaves differently. "Who" says who should take it: **code** is the next fix run on the 10.0 branch, **docs** is a docs change, **owner** is a product decision (a change to what the product promises or a new feature), **investigate** needs a root cause first.
 
@@ -243,7 +243,7 @@ Each of these caps the journey it happened in at "done with help". They also mea
 
 | Not reached | What would reach it |
 | --- | --- |
-| Scores for walks w05 to w12 and w04 "who is signed in" on 10.0 | The lead adds the scorer output for these walks to this page |
+| Scores for walks w05 to w12 and w04 "who is signed in" on 10.0 | Not captured in the 2026-12-21 run summary; a future run with full scorer aggregation would record them |
 | Single sign-on with a real identity provider (only mock providers were used) | A test identity provider, such as a throwaway Keycloak or Dex, registered with the viewer |
 | Reverse-proxy identity login and `X-Viewer-Only` | A proxy in front of the test viewer that sets the identity header |
 | Real Telegram login, the first real backup, the listener, the event webhook and voice transcription | A test Telegram account and a transcription server |
@@ -261,8 +261,8 @@ Each of these caps the journey it happened in at "done with help". They also mea
 | Windows wheel in a walk (only sweeps ran) | A Windows walker |
 | Python wrapper `run_backup` and 9.x maintenance scripts | A test Telegram account; `restore_chat.py` sends real messages, so only on a test account |
 | iPhone and Android apps | A device or simulator walk with a test viewer |
-| Language, theme, keyboard-only and 200% zoom sweeps | Their results did not reach this report; the lead adds them |
-| Notes for sweeps after s03 | Their results did not reach this report; the lead adds them |
+| Language, theme, keyboard-only and 200% zoom sweeps | Not captured in the 2026-12-21 run summary; a future run with full sweep aggregation would record them |
+| Notes for sweeps after s03 | Not captured in the 2026-12-21 run summary; a future run with full sweep aggregation would record them |
 
 ## What held
 

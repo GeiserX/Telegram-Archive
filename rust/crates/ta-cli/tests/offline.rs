@@ -1433,17 +1433,57 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
 #[test]
 fn event_webhook_warning_is_printed_once() {
     let f = Fixture::new();
+    let webhook = "EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled";
+    let transcription = "TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled";
     let out = f
         .command()
         .env("EVENT_WEBHOOK_ENABLED", "true")
         .env("EVENT_WEBHOOK_URL", "notaurl")
+        .env("TRANSCRIPTION_ENABLED", "true")
+        .env("TRANSCRIPTION_URL", "notaurl")
         .arg("stats")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let count = stderr.matches("requires an HTTP(S) hostname").count();
     assert_eq!(
-        count, 1,
-        "expected webhook warning once on stderr, got {count}:\n{stderr}"
+        stderr.matches(webhook).count(),
+        1,
+        "expected webhook warning once on binary stderr:\n{stderr}"
     );
+    assert_eq!(
+        stderr.matches(transcription).count(),
+        1,
+        "expected transcription warning once on binary stderr:\n{stderr}"
+    );
+
+    for sub in [
+        ["config", "check"],
+        ["config", "show"],
+        ["config", "migrate"],
+    ] {
+        let out = f
+            .command()
+            .env("EVENT_WEBHOOK_ENABLED", "true")
+            .env("EVENT_WEBHOOK_URL", "notaurl")
+            .env("TRANSCRIPTION_ENABLED", "true")
+            .env("TRANSCRIPTION_URL", "notaurl")
+            .args(sub)
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            combined.matches(webhook).count(),
+            1,
+            "expected webhook warning once for {sub:?}:\n{combined}"
+        );
+        assert_eq!(
+            combined.matches(transcription).count(),
+            1,
+            "expected transcription warning once for {sub:?}:\n{combined}"
+        );
+    }
 }

@@ -1324,3 +1324,28 @@ fn migrate_status_reports_the_stamp_without_migrating() {
     f.expect(BIN, &["migrate"], 0);
     assert_eq!(f.handler.calls, ["migrate default"]);
 }
+
+#[test]
+fn direct_run_prints_webhook_and_transcription_warnings_once() {
+    let mut f = Fixture::new(&[
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_URL", "notaurl"),
+        ("TRANSCRIPTION_ENABLED", "true"),
+        ("TRANSCRIPTION_URL", "notaurl"),
+    ]);
+    let (_, stderr) = f.expect(BIN, &["stats"], 0);
+    assert_eq!(
+        stderr
+            .matches("EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled")
+            .count(),
+        1,
+        "expected webhook warning once on direct run:\n{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled")
+            .count(),
+        1,
+        "expected transcription warning once on direct run:\n{stderr}"
+    );
+}

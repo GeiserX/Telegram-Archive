@@ -10,7 +10,7 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
 - Flags are JSON booleans, except `edit_hide` on message routes, which stays `0`, `1` or `null` (`edit_hide` is a JSON boolean only in the `/ws/updates` `edit` frame). See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
-The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. The `/docs` and `/redoc` pages serve a working API browser using local assets under `/docs/assets/*`, also without a login (block them at the proxy if you do not want them public). The document lists paths and query parameters, but it has no request bodies, no response shapes and no permission rules. Use this page for those.
+The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. The `/docs` and `/redoc` pages serve a working API browser using local assets under `/docs/assets/*`, also without a login (block them at the proxy if you do not want them public). The document lists paths, query parameters, request schemas for routes with JSON bodies, and validation-error schemas (`HTTPValidationError`). Use this page for success response shapes and permission rules.
 
 ## Authentication
 
@@ -123,7 +123,7 @@ The master can end other people's sessions through the admin routes. See [End se
 
 | Level | Who passes | Routes |
 |-------|-----------|--------|
-| Public | Anyone | `GET /`, `GET /sw.js`, `/static/*`, `GET /api/health`, `GET /api/auth/check`, `GET /api/push/config`, `GET /api/notifications/settings`, `POST /api/login`, `POST /api/logout`, `POST /auth/token`, `/docs`, `/docs/assets/*`, `/redoc`, `/openapi.json` |
+| Public | Anyone | `GET /`, `GET /sw.js`, `/static/*`, `GET /api/health`, `GET /api/auth/check`, `GET /api/push/config`, `GET /api/notifications/settings`, `POST /api/login`, `POST /api/logout`, `POST /auth/token`, `GET /api/oidc/login` and `GET /api/oidc/callback` (when OIDC is configured), `/docs`, `/docs/assets/*`, `/redoc`, `/openapi.json` |
 | Any login | master, viewer, share token, anonymous | Accounts, chat list, folders, stats, search, tags, change feed, transcription status, push subscriptions |
 | Chat entitlement | Any login that can see the chat | Every route with `{chat_ref}` in the path |
 | Master only | The master login or a proxy admin | `/api/status`, `/api/stats/refresh`, `/api/admin/*`, `/media/open/*`, `/media/open-path/*` |
@@ -244,7 +244,7 @@ All of these need a login that can see the chat.
 
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
-| `GET /api/chats/{chat_ref}/messages` | `limit` default 50, 1 to 500. `offset`. `search`. `topic_id`. `deleted_only` and `edited_only`, default false. Cursor: `before_date` plus `before_id`, `before_id` alone, or `after_id`. See [Paging through messages](#paging-through-messages). | A JSON array of messages, newest first |
+| `GET /api/chats/{chat_ref}/messages` | `limit` default 50, 1 to 500. `offset`. `search`. `topic_id`. `deleted_only` and `edited_only`, default false. Cursor: `before_date` plus `before_id`, `after_date` (paired with `after_id` for later pages), `before_id` alone, or `after_id` alone. See [Paging through messages](#paging-through-messages). | A JSON array of messages, newest first |
 | `GET /api/chats/{chat_ref}/messages/{message_id}/versions` | `limit` default 100, up to 500 | Earlier versions of an edited message, newest first: `[{chat_id, message_id, text, date, captured_at, source, entities, rich_message}]`, with `media` on a version whose photo or file an edit replaced. See [Message versions](#message-versions) |
 | `GET /api/chats/{chat_ref}/pinned` | None | Pinned messages, newest first, each with the `snapshots`, `reactions`, `removed_reactions`, `reaction_history` and `reaction_history_omitted` the messages route gives it |
 | `GET /api/chats/{chat_ref}/messages/by-date` | `date` as `YYYY-MM-DD`. `timezone` as an IANA name, optional; defaults to the viewer's configured timezone. `topic_id`. | The first message on or after local midnight of that day; if none, the last message before that day. Answers 404 only when the chat (or topic) has no messages |
@@ -262,7 +262,7 @@ curl -s -b jar.txt \
   'http://localhost:8000/api/chats/<ref>/messages?limit=200&before_date=2026-09-01T10:15:00&before_id=48213'
 ```
 
-A lone `before_id=N` returns messages with ids below N. `after_id=N` returns messages with ids above N.
+To page forward from a timestamp `T`, pass `after_date=T` for the first window, then pass the newest message's `date` and `id` as `after_date` and `after_id` for later pages so imported messages whose ids and dates are out of order are not skipped (forward pages are returned newest first). A lone `before_id=N` returns messages with ids below N, and a lone `after_id=N` returns messages with ids above N.
 
 `deleted_only=true` keeps only the messages deleted in Telegram that the archive kept, the rows with `is_deleted` set to `true`, newest first. It works with or without `search`: without it you get every kept deletion of the chat, with it the deletions that match. It combines with `topic_id` and the cursors like the other filters. It is a read and stays inside the chat the ref names, so a viewer restricted to some chats or accounts, or a share link, gets the same 404 for another chat as without it.
 
@@ -345,7 +345,7 @@ All of these need any login. Results cover only chats the caller can see.
 curl -s -b jar.txt 'http://localhost:8000/api/tags/%23holiday?scope=all&limit=50'
 ```
 
-`/api/changes` lists deletions, edits and new transcripts, newest first, and with `reactions=true` the reactions taken back. It does not list new messages: to poll for new messages since `T`, page `GET /api/chats` (ordered newest `last_message_date` first) until `last_message_date` is older than `T`, then read each newer chat with `GET /api/chats/{chat_ref}/messages` and `after_id`. Each change has `kind`, `date`, `cursor`, `chat` with `ref`, `title` and `type`, `message_id` and `sender_name`, plus:
+`/api/changes` lists deletions, edits and new transcripts, newest first, and with `reactions=true` the reactions taken back. It does not list new messages: to poll for new messages since `T`, page `GET /api/chats` (ordered newest `last_message_date` first) until `last_message_date` is older than `T`, then read each newer chat with `GET /api/chats/{chat_ref}/messages?after_date=T` for the first window and the `after_date` + `after_id` cursor for later pages (forward pages are returned newest first). Each change has `kind`, `date`, `cursor`, `chat` with `ref`, `title` and `type`, `message_id` and `sender_name`, plus:
 
 | `kind` | Extra fields |
 |--------|-------------|

@@ -164,7 +164,17 @@ fn config_message(error: &ConfigError) -> String {
     error.to_string()
 }
 
-fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
+fn diagnostics(
+    config: &Config,
+    cmd: &Command,
+    warnings_reported: bool,
+    err: &mut dyn Write,
+) -> io::Result<()> {
+    if !warnings_reported {
+        for warning in &config.warnings {
+            writeln!(err, "{warning}")?;
+        }
+    }
     if !matches!(
         config.log_level,
         LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
@@ -273,7 +283,7 @@ async fn dispatch(
             .validate_credentials()
             .map_err(|e| config_failure(&cmd, e))?;
     }
-    diagnostics(&config, &cmd, err)?;
+    diagnostics(&config, &cmd, env.warnings_reported(), err)?;
     // backfill-topics runs this inside its handler, once every store is held
     // and the chat is known, so a refused run leaves the media untouched.
     if matches!(cmd, Command::Backup | Command::Schedule) {

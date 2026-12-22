@@ -63,8 +63,10 @@ def test_api_documents_total_capped_and_oidc_enabled():
     text = API.read_text(encoding="utf-8")
     search_row = [line for line in text.splitlines() if line.startswith("| `GET /api/search/messages` |")]
     tags_row = [line for line in text.splitlines() if line.startswith("| `GET /api/tags/{tag}` |")]
-    assert search_row and "total_capped" in search_row[0] and "total" in search_row[0]
-    assert tags_row and "total_capped" in tags_row[0] and "total" in tags_row[0]
+    for row in (search_row[0], tags_row[0]):
+        assert re.search(r"\btotal\b", row)
+        assert re.search(r"\btotal_capped\b", row)
+        assert "offset=0" in row and "`null`" in row
     m = re.search(r"### Check the session(.*?)### ", text, re.S)
     assert m and "oidc_enabled" in m.group(1)
 

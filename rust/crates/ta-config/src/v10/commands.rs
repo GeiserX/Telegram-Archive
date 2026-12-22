@@ -33,7 +33,7 @@ commands:
 
 check exits 0 when valid (warnings included), 1 on errors, 2 on a usage mistake.
 --strict turns warnings into errors. --for 9 also lists settings that 9.14.2
-would not read, so a rollback would lose them.
+and later 9.x would not read, so a rollback would lose them.
 ";
 
 /// The registry functions the commands use. Tests swap in a synthetic table.
@@ -178,7 +178,7 @@ fn for_version(version: &str) -> Result<bool, String> {
         Ok(true)
     } else {
         Err(format!(
-            "config check: --for accepts only 9 (rollback to 9.14.2), not {version:?}"
+            "config check: --for accepts only 9 (rollback to 9.14.2 or later 9.x, including 9.15.x), not {version:?}"
         ))
     }
 }
@@ -985,6 +985,24 @@ mod tests {
         assert_eq!(parse(&args(&["docs"])), Ok(Command::Docs));
         assert_eq!(parse(&args(&["show", "--help"])), Ok(Command::Help));
         assert_eq!(parse(&args(&["help"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn help_and_for_error_name_later_9x_releases() {
+        let (_, help_out, _) = call(&backup(), &["--help"]);
+        assert!(
+            help_out.contains(
+                "9.14.2
+and later 9.x"
+            ),
+            "help should name 9.14.2 and later 9.x:\n{help_out}"
+        );
+        let (code, _, err) = call(&backup(), &["check", "--for", "8"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert!(
+            err.contains("9.14.2 or later 9.x, including 9.15.x"),
+            "--for error should name 9.14.2 or later 9.x, including 9.15.x:\n{err}"
+        );
     }
 
     #[test]

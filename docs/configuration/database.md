@@ -129,7 +129,7 @@ If the SQLite build has no FTS5, the migration skips the index. Message search t
 
 ## Move an existing SQLite archive to PostgreSQL
 
-Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup image ships the mover script. The image entrypoint migrates the empty PostgreSQL database to the newest revision first. The script then copies every table except `avatar_history` and checks the counts.
+Complete this move on the 9.x release you ran before (9.14.2 or later; 9.15.1 is the latest) before upgrading to 10.0. Only the Python backup image ships the mover script. The image entrypoint migrates the empty PostgreSQL database to the newest revision first. The script then copies every table except `avatar_history` and checks the counts.
 
 1. Stop both containers:
 
@@ -151,14 +151,14 @@ Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup im
     docker network ls
     ```
 
-6. Run the mover from the 9.14.2 image. Supply your network name and password.
+6. Run the mover from your 9.x image (9.14.2 or later; `9.15.1` in the example below). Supply your network name and password.
 
     ```bash
     docker run --rm -it \
       --network telegram-archive_telegram-network \
       -v ./data/backups/telegram_backup.db:/sqlite.db:ro \
       -e DATABASE_URL=postgresql://telegram:change-me@postgres:5432/telegram_backup \
-      drumsergio/telegram-archive:9.14.2 \
+      drumsergio/telegram-archive:9.15.1 \
       python scripts/migrate-sqlite-to-postgres.py --sqlite /sqlite.db
     ```
 
