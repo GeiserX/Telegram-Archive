@@ -481,9 +481,6 @@ fn container_skips_help_auth_and_errors_and_stops_on_failed_migration() {
     assert!(out.is_empty());
     assert!(err.contains("Database error:"));
     assert!(!err.contains("synthetic"));
-                if prefix == "Merge failed:" {
-                    assert!(err.trim_end().ends_with("Nothing was committed to the target database."));
-                }
 }
 
 #[tokio::test]
@@ -1546,6 +1543,9 @@ fn command_failure_prefixes_survive_startup_and_database_errors() {
                     "missing {prefix} for {key}"
                 );
                 assert!(!err.contains("synthetic"));
+                if prefix == "Merge failed:" {
+                    assert!(err.trim_end().ends_with("Nothing was committed to the target database."));
+                }
                 assert!(!err.contains(&format!("{prefix} {prefix}")));
             }
         }
