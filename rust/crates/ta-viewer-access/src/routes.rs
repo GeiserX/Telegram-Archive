@@ -121,7 +121,7 @@ impl Auth {
         if let Some(times) = attempts.get_mut(ip) {
             times.retain(|t| t.elapsed().as_secs() < 300);
             if times.len() >= 15 {
-                return Err(Failure(
+                return Err(Failure::fixed(
                     429,
                     if is_share {
                         "Too many attempts. Try again later."
@@ -252,7 +252,7 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
             Err(e) => return Err(e),
         }
     } else if unavailable {
-        return Err(Failure(
+        return Err(Failure::fixed(
             503,
             "Database temporarily unavailable, please try again later",
         ));

@@ -172,6 +172,7 @@ pub async fn subscribe(
             StatusCode::NOT_FOUND,
             Json(json!({"detail":"Chat not found"})),
         )
+            .into_response()
     };
     let topic = match &data["chat_ref"] {
         Value::Null => None,

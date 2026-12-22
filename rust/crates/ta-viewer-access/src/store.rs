@@ -66,7 +66,7 @@ pub(super) async fn proxy(db: &Database, username: &str, all: bool) -> Result<Id
     }
     let (_, _, active, accounts, refs, legacy, no_download) = row.ok_or(Failure::DB)?;
     if active != 1 {
-        return Err(Failure(403, "Account disabled", _));
+        return Err(Failure::fixed(403, "Account disabled"));
     }
     Ok(Identity::viewer(
         username,
@@ -141,7 +141,7 @@ pub(super) async fn issue(
                         FROM viewer_accounts WHERE username=$1 AND ($2 OR (created_by='oidc' AND password_hash=''))", $row_lock))
                         .bind(username).bind(mapped).fetch_optional(&mut *$tx).await?.ok_or(Failure::DENIED)?;
                     let (active, accounts, refs, legacy, no_download) = row;
-                    if active != 1 { return Err(Failure(403, "Account disabled", _)); }
+                    if active != 1 { return Err(Failure::fixed(403, "Account disabled")); }
                     (Identity::viewer(username, (accounts, refs, legacy, no_download)), None)
                 }
                 Login::Share((id, salt, hash)) => {
