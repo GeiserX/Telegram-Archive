@@ -212,6 +212,8 @@ impl Backup<'_> {
         let mut failures = 0;
         loop {
             let sent = self.wire.send(dc, request.to_bytes());
+            #[cfg(test)]
+            let sent = not_found(self.session, dc, sent);
             let failure = match tokio::time::timeout(Duration::from_secs(60), sent).await {
                 Ok(Ok(bytes)) => return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol),
                 // Only an unregistered foreign key permits a media authorization exchange.
@@ -249,6 +251,32 @@ async fn cache(
         .chain(chats.iter().map(PeerInfo::from))
         .collect();
     session.cache_peers(peers).await.map_err(|_| Error::Store)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys that the next reads of this thread get after error 404.
+    pub(crate) static NEW_KEYS: std::cell::RefCell<Vec<[u8; 256]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Does what grammers does after the transport error 404: it stores a new key
+/// before it uses the connection (`create_connection` in its sender pool).
+#[cfg(test)]
+fn not_found<'a>(
+    session: &'a ErasedSession,
+    dc: i32,
+    sent: BoxFuture<'a, grammers_client::Result<Vec<u8>>>,
+) -> BoxFuture<'a, grammers_client::Result<Vec<u8>>> {
+    Box::pin(async move {
+        if let Some(key) = NEW_KEYS.with_borrow_mut(Vec::pop) {
+            let mut option = session.dc_option(dc).unwrap().unwrap();
+            option.auth_key = Some(key);
+            let saved = session.set_dc_option(&option).await;
+            saved.map_err(InvocationError::Session)?;
+        }
+        sent.await
+    })
 }
 
 /// How long a socket test may wait before it counts as hung. It only stops

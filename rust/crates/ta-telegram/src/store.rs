@@ -402,6 +402,9 @@ impl Drop for Lease {
 pub(crate) struct Store {
     db: Mutex<SqliteConnection>,
     defer_login: AtomicBool,
+    /// Opened, not created: its key may be the only one of a login, also when
+    /// no start has checked it yet, as after an import.
+    existing: bool,
     /// This store refused to replace the key of its login.
     pub(crate) key_refused: AtomicBool,
     // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
@@ -545,6 +548,7 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             defer_login: AtomicBool::new(false),
+            existing: !fresh,
             key_refused: AtomicBool::new(false),
             routing: RwLock::new(data),
             _lock: Lease(lock),
@@ -803,17 +807,19 @@ impl Session for Store {
             let mut db = self.db.lock().await;
             // After a transport error 404 grammers makes a new key, which is
             // not logged in. Keep the key of the login: this connection ends
-            // and the next one tries that key again.
+            // and the next one tries that key again. A new login always
+            // starts in a new store, so it can still replace its key.
             let replaced = {
                 let data = self.routing.read().map_err(|_| StoreError)?;
                 let saved = data.dc_options.get(&dc.id).and_then(|dc| dc.auth_key);
                 data.home_dc == dc.id && saved.is_some() && saved != dc.auth_key
             };
             if replaced
-                && sqlx::query("SELECT 1 FROM peer WHERE is_self = 1")
-                    .fetch_optional(&mut *db)
-                    .await?
-                    .is_some()
+                && (self.existing
+                    || sqlx::query("SELECT 1 FROM peer WHERE is_self = 1")
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .is_some())
             {
                 if !self.key_refused.swap(true, Ordering::AcqRel) {
                     ta_say::say!(

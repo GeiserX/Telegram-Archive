@@ -1102,7 +1102,7 @@ use crate::tl;
 /// A loopback data center that knows only the imported key. It decrypts each
 /// MTProto 2.0 packet with that key and answers the calls a resume makes, so
 /// the test proves the client reuses the key instead of logging in again.
-mod mock {
+pub(crate) mod mock {
     use super::*;
     use crate::tl::{Identifiable, Serializable};
     use grammers_mtproto::{
@@ -1122,7 +1122,7 @@ mod mock {
     const INVOKE_WITH_LAYER: u32 = 0xda9b0d0d;
 
     #[derive(Default)]
-    pub(super) struct Seen {
+    pub(crate) struct Seen {
         /// TCP connections accepted, counted before any byte is read.
         pub connections: usize,
         pub key_ids: Vec<u64>,
@@ -1132,7 +1132,7 @@ mod mock {
     }
 
     #[derive(Clone)]
-    pub(super) enum Reply {
+    pub(crate) enum Reply {
         Authorized {
             phone: &'static str,
         },
@@ -1149,7 +1149,7 @@ mod mock {
     }
 
     /// A `HoldFirst` reply, with its `held` and `release` signals.
-    pub(super) fn hold_first(
+    pub(crate) fn hold_first(
         phone: &'static str,
     ) -> (Reply, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
         let held = Arc::new(tokio::sync::Notify::new());
@@ -1163,7 +1163,7 @@ mod mock {
         (reply, held, release)
     }
 
-    pub(super) async fn start(key: [u8; 256], reply: Reply) -> (u16, Arc<Mutex<Seen>>) {
+    pub(crate) async fn start(key: [u8; 256], reply: Reply) -> (u16, Arc<Mutex<Seen>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -1555,6 +1555,62 @@ async fn an_imported_session_resumes_against_a_data_center_that_knows_only_its_k
         Err(Error::Unauthorized)
     ));
     assert_eq!(seen.lock().unwrap().plain, 0);
+}
+
+fn resumes(retries: u32) -> crate::Options {
+    let mut options = crate::Options::new(1);
+    options.retry = crate::Retry::quick(retries, std::time::Duration::from_millis(10));
+    options
+}
+
+/// `import-session` checks no login, so the first start does. An "unknown key"
+/// answer there must not cost the imported key.
+#[tokio::test]
+async fn an_unknown_key_answer_at_the_first_start_keeps_the_imported_login() {
+    const PHONE: &str = "15550100";
+    let root = tempfile::tempdir().unwrap();
+    for (name, answers) in [("once", 1), ("always", 3)] {
+        let key = random_key();
+        let (port, seen) = mock::start(key, mock::Reply::Authorized { phone: PHONE }).await;
+        let dir = mock_session(root.path(), name, port, &key, None).await;
+        import(&telethon_files(&dir)[0], &dir).await.unwrap();
+        crate::NEW_KEYS.set(vec![[9; 256]; answers]);
+        let first = crate::Account::resume(&dir, resumes(2), PHONE).await;
+        assert!(crate::NEW_KEYS.take().is_empty(), "{name}");
+        match first {
+            Ok(account) => {
+                assert_eq!(answers, 1);
+                account.shutdown_and_close().await.unwrap();
+            }
+            Err(e) => assert!(
+                answers == 3 && matches!(e, Error::Disconnected),
+                "{name}: {e:?}"
+            ),
+        }
+        let (home, dcs, _, store) = native(&store_dir(&dir)).await;
+        assert!(dcs[&home].auth_key == Some(key), "{name}");
+        store.close().await.unwrap();
+        let next = crate::Account::resume(&dir, resumes(0), PHONE).await;
+        next.unwrap().shutdown_and_close().await.unwrap();
+        assert_eq!(seen.lock().unwrap().plain, 0);
+    }
+}
+
+/// The automatic import tries the login before it publishes the store. One
+/// "unknown key" answer in that trial is retried, not reported as logged out.
+#[tokio::test]
+async fn an_unknown_key_answer_in_the_trial_of_an_import_is_tried_again() {
+    const PHONE: &str = "15550100";
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, _) = mock::start(key, mock::Reply::Authorized { phone: PHONE }).await;
+    let dir = mock_session(root.path(), "trial", port, &key, None).await;
+    crate::NEW_KEYS.set(vec![[9; 256]]);
+    let account = crate::Account::resume(&dir, resumes(1), PHONE).await;
+    assert!(crate::NEW_KEYS.take().is_empty());
+    account.unwrap().shutdown_and_close().await.unwrap();
+    let (home, dcs, ..) = native(&store_dir(&dir)).await;
+    assert!(dcs[&home].auth_key == Some(key));
 }
 
 // ---- firststart81: first start against a WAL-only 9.x writer, a wrong
