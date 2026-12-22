@@ -414,7 +414,7 @@ fn copy_new(target: &Path, path: &Path) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::Storage)?)?;
     std::io::copy(&mut fs::File::open(target)?, &mut tmp)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(path).map_err(|_| Error::Storage)?;
+    ta_files::publish(tmp.into_temp_path(), path)?;
     Ok(())
 }
 
@@ -424,7 +424,7 @@ pub(super) async fn save_bytes(path: &Path, bytes: Vec<u8>) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::Storage)?)?;
         tmp.write_all(&bytes)?;
-        tmp.persist_noclobber(path).map_err(|_| Error::Storage)?;
+        ta_files::publish(tmp.into_temp_path(), &path)?;
         Ok(())
     })
     .await
@@ -692,6 +692,8 @@ impl Destination {
             // Never replace an unrelated blob in a conflicting archive.
             if stage.publish(&target).is_err()
                 && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
+                // An empty file is what a kill leaves on a disk without links.
+                && complete(&target, &stage.path()).is_err()
             {
                 return Err(Error::Storage);
             }

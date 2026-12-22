@@ -507,10 +507,21 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
     let result: io::Result<()> = {
         use rustix::fs::{AtFlags, CWD, linkat};
         let folder = open_child(&File::open(root)?, dir.file_name().unwrap())?;
-        linkat(CWD, tmp.path(), &folder, &row.file_name, AtFlags::empty()).map_err(Into::into)
+        linkat(CWD, tmp.path(), &folder, &row.file_name, AtFlags::empty())
+            .map_err(io::Error::from)
+            .or_else(|e| match ta_files::refused(&e) {
+                true => ta_files::claim_at(CWD, tmp.path(), &folder, row.file_name.as_ref()),
+                false => Err(e),
+            })
     };
     #[cfg(not(unix))]
-    let result = fs::hard_link(tmp.path(), dir.join(&row.file_name));
+    let result = {
+        let to = dir.join(&row.file_name);
+        fs::hard_link(tmp.path(), &to).or_else(|e| match ta_files::refused(&e) {
+            true => ta_files::claim(tmp.path(), &to),
+            false => Err(e),
+        })
+    };
     match result {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let existing = open_export(root, &row.file_path)?;

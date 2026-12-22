@@ -611,6 +611,40 @@ async fn retries_short_writes_and_reuses_shared_content() {
     );
 }
 
+#[tokio::test]
+async fn an_empty_shared_file_of_a_killed_run_is_filled() {
+    let mut shared = None;
+    // The first archive tells the shared name, the second starts with it.
+    for _ in 0..2 {
+        let (_, pool, dir, a) = setup().await;
+        if let Some(shared) = &shared {
+            let left = dir.path().join(shared);
+            std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+            std::fs::write(left, b"").unwrap();
+        }
+        let mut client = Transport::new(vec![Message {
+            document: Some(Document {
+                id: 7,
+                name: "one.bin".into(),
+                size: 3,
+                mime_type: "text/plain".into(),
+            }),
+            ..message(7)
+        }]);
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let path: String = sqlx::query_scalar("SELECT file_path FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
+        let root = dir.path().canonicalize().unwrap();
+        let real = std::fs::canonicalize(&path).unwrap();
+        shared = Some(real.strip_prefix(root).unwrap().to_owned());
+    }
+}
+
 /// Exercise the same write path on an isolated, socket-only PostgreSQL
 /// cluster. Never read a connection URL or reuse a server.
 #[cfg(unix)]

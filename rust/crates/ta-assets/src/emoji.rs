@@ -262,7 +262,7 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
         request.expected_bytes = (minimum == MAX_BYTES).then_some(MAX_BYTES);
         match timeout(
             Duration::from_secs(60),
-            receive(request, &path, minimum, false, save),
+            receive(request, &path, minimum, save),
         )
         .await
         {

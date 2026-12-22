@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-files = { path = "../ta-files" }
 hex = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 regex = "1"

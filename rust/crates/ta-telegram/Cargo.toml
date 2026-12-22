@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-files = { path = "../ta-files" }
 ta-say = { path = "../ta-say" }
 aes = "0.9"
 ctr = "0.10"

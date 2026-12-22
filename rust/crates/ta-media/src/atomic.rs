@@ -166,7 +166,7 @@ pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -
 /// vacant name. The directory entry is durable when this returns Ok.
 pub fn publish_new(staged: NamedTempFile, dest: &Path) -> io::Result<()> {
     sync_file(staged.as_file(), staged.path())?;
-    staged.persist_noclobber(dest).map_err(|e| e.error)?;
+    ta_files::publish(staged.into_temp_path(), dest)?;
     sync_dir(parent(dest)?)
 }
 
@@ -321,8 +321,8 @@ pub fn replace_backup(dest: &Path) -> PathBuf {
 /// caller inspected; the replacement happens only while `dest` still is that
 /// file. The new entry is durable before `commit` runs. If `commit` fails,
 /// the original is restored only while `dest` is still the file this call
-/// published. The backup is a hard link, so a crash at any point leaves the
-/// original bytes under `dest` or under [`replace_backup`].
+/// published. The backup is a hard link, or a copy where the disk has none,
+/// so a crash at any point leaves the original bytes under `dest` or under [`replace_backup`].
 pub fn replace_committed<E>(
     dest: &Path,
     staged: NamedTempFile,
@@ -341,7 +341,16 @@ pub fn replace_committed<E>(
         // Known limit: a real attachment named `<x>.verify-bak` that is a
         // hard link to `<x>` is taken for such a leftover. 9.x uses the
         // same backup name.
-        Some(old) if identity(&old).is_some() && same_file(&old, &current)? => {
+        // Where the disk has no hard links it is a copy with the same bytes,
+        // or the empty file of a copy that was killed.
+        Some(old)
+            if identity(&old).is_some() && same_file(&old, &current)?
+                || old.is_file()
+                    && (old.len() == 0
+                        || current.is_file()
+                            && old.len() == current.len()
+                            && compute_file_hash(&backup)? == compute_file_hash(dest)?) =>
+        {
             fs::remove_file(&backup)?;
             sync_dir(dir)?;
         }
@@ -350,7 +359,15 @@ pub fn replace_committed<E>(
     if !same_file(&current, expected)? {
         return Ok(Replaced::Changed);
     }
-    fs::hard_link(dest, &backup)?;
+    match fs::hard_link(dest, &backup) {
+        // Copy, not rename: the original stays at dest until it is replaced.
+        Err(e) if ta_files::refused(&e) => copy_new(dest, &backup).inspect_err(|e| {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&backup);
+            }
+        })?,
+        linked => linked?,
+    }
     let ours = match staged.persist(dest) {
         Ok(file) => identity(&file.metadata()?),
         Err(e) => {
@@ -392,17 +409,10 @@ pub fn replace_committed<E>(
 }
 
 pub(crate) fn rename_new(source: &Path, dest: &Path) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE)?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-    {
-        fs::hard_link(source, dest)?;
-        fs::remove_file(source)
-    }
+    let mut source = tempfile::TempPath::try_from_path(source)?;
+    // It is an archived file: keep it when it cannot get the new name.
+    source.disable_cleanup(true);
+    ta_files::publish(source, dest)
 }
 
 pub(crate) fn marker(path: &Path, text: &[u8]) -> io::Result<()> {
@@ -603,6 +613,20 @@ mod tests {
         assert!(matches!(outcome, Replaced::BackupKept));
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         assert_eq!(fs::read(replace_backup(&dest)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn replacement_recovers_the_backup_copy_of_a_disk_without_links() {
+        let root = tempfile::tempdir().unwrap();
+        // Killed after the copy, or while the copy was taking its name.
+        for left in [b"old".as_slice(), b""] {
+            let (dest, expected, staged) = replacement(root.path(), b"old", b"new");
+            fs::write(replace_backup(&dest), left).unwrap();
+            let outcome = replace_committed(&dest, staged, &expected, || Ok::<_, ()>(())).unwrap();
+            assert!(matches!(outcome, Replaced::Committed));
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+            assert!(!replace_backup(&dest).exists());
+        }
     }
 
     #[test]
