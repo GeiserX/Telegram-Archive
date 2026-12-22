@@ -193,7 +193,12 @@ impl Handlers for Commands {
                 )),
             })?;
         for line in ta_merge::format_report(&report) {
-            writeln!(ctx.out, "{line}")?;
+            // The merge is over here, committed unless it was a dry run, so a
+            // failed write says nothing about the target.
+            writeln!(ctx.out, "{line}").map_err(|e| match Failure::from(e) {
+                Failure::Failed(reason) => Failure::Failed(format!("Merge report failed: {reason}")),
+                closed => closed,
+            })?;
         }
         Ok(())
     }

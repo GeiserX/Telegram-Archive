@@ -153,7 +153,7 @@ Logins with `no_download` set get 403 `Downloads disabled for this account` on m
 | Daily figures | `chats`, `messages`, `media_files`, `total_size_mb`, `stats_calculated_at`, `last_backup_time` |
 | Settings and flags | `timezone`, `stats_calculation_hour`, `show_stats`, `listener_active`, `listener_active_since`, `backup_in_progress`, `push_notifications`, `push_enabled`, `enable_notifications` |
 
-For a restricted login the counts cover only its chats. `POST /api/stats/refresh` recounts the whole archive, which takes a while on a large one. Do not call it on a schedule.
+For a restricted login the counts cover only its chats: `chats` is counted at the time of the request, and the other figures are the stored daily ones. `POST /api/stats/refresh` recounts the whole archive, which takes a while on a large one. Do not call it on a schedule.
 
 `GET /api/status` holds counts and timestamps only, never chat names or content. It is sent with `Cache-Control: private, no-store`.
 

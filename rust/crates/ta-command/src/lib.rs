@@ -160,11 +160,14 @@ impl Diagnostic {
 
     fn operation(self, message: String) -> String {
         // Explicit refusals, typed failures and command summaries already
-        // have their final text. A lost commit acknowledgement is one of them.
+        // have their final text. A lost commit acknowledgement is one of them,
+        // and so is a merge that is done but could not write its report.
         let complete = match self {
             Self::Detail(prefix) | Self::TypeOnly(prefix) => message.starts_with(prefix),
             Self::Merge => {
-                message.starts_with("Merge refused:") || message.starts_with("Merge failed:")
+                ["Merge refused:", "Merge failed:", "Merge report failed:"]
+                    .iter()
+                    .any(|prefix| message.starts_with(prefix))
             }
         };
         if complete
