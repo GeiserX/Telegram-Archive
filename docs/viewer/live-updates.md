@@ -70,7 +70,7 @@ When the two processes run on different hosts or do not share that directory, se
 INTERNAL_PUSH_SECRET=<a long random string>
 ```
 
-When the viewer refuses a push, its log shows a line that starts with `Rejected /internal/push`. The rest of the line says whether the address or the secret was wrong.
+When the viewer refuses a push, its log shows a line that starts with `Rejected /internal/push`. The rest of the line says whether the address or the secret was wrong. Behind a proxy, the logged address is the socket peer address (the address the internal-network guard checks), not a forwarded header.
 
 !!! warning "Block `/internal/push` at your reverse proxy"
     A reverse proxy on the same Docker network has a private address, so the viewer treats everything it forwards as internal. [Exposing the viewer safely](exposing.md) shows how to block `/internal/push` at the proxy.
