@@ -33,7 +33,7 @@ commands:
 
 check exits 0 when valid (warnings included), 1 on errors, 2 on a usage mistake.
 --strict turns warnings into errors. --for 9 also lists settings that 9.14.2
-would not read, so a rollback would lose them.
+and later 9.x would not read, so a rollback would lose them.
 ";
 
 /// The registry functions the commands use. Tests swap in a synthetic table.
@@ -178,7 +178,7 @@ fn for_version(version: &str) -> Result<bool, String> {
         Ok(true)
     } else {
         Err(format!(
-            "config check: --for accepts only 9 (rollback to 9.14.2), not {version:?}"
+            "config check: --for accepts only 9 (rollback to 9.14.2 or later 9.x, including 9.15.x), not {version:?}"
         ))
     }
 }
