@@ -146,3 +146,27 @@ async fn hard_delete_waits_for_the_chat_lock_on_postgres() {
     assert_eq!(ids, [2]);
     db.close().await;
 }
+
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_damaged_row_does_not_undo_its_batch_on_postgres() {
+    let (_cluster, db) = cluster().await;
+    let refuse = "UPDATE accounts SET telegram_user_id=10 WHERE id=1;
+        INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
+          VALUES (1,2,42,CURRENT_TIMESTAMP,'second',0,0);
+        CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+        WHEN (NEW.message_id=6) EXECUTE FUNCTION no_version()";
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (1,42,'first','private',0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    damaged_rows_cost_only_themselves(&db, refuse).await;
+    db.close().await;
+}
