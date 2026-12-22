@@ -95,7 +95,7 @@ async def _page_row(main_mod, chat, user) -> dict:
 
 
 async def _pinned_row(main_mod, chat, user) -> dict:
-    rows = await main_mod.get_pinned_messages(chat=chat, user=user, senders=SenderSource.ARCHIVE)
+    rows = await main_mod.get_pinned_messages(chat=chat, user=user)
     return next(row for row in rows if row["id"] == POLL_ID)
 
 
