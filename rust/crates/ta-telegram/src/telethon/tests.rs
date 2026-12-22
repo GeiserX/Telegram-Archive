@@ -3694,3 +3694,92 @@ async fn a_changing_authenticated_backup_stops_before_the_older_backup() {
         assert!(!dir.exists());
     }
 }
+
+/// A staging folder as a killed import leaves it: with a key, without a lock.
+fn leftover(parent: &Path, name: &str) -> PathBuf {
+    let folder = parent.join(format!("{STAGING}{name}"));
+    fs::create_dir_all(folder.join("store")).unwrap();
+    fs::write(folder.join("telethon.sqlite"), b"synthetic key").unwrap();
+    folder
+}
+
+async fn plain_session(dir: &Path) {
+    let [source, ..] = telethon_files(dir);
+    let key = random_key();
+    let fixture = Fixture {
+        version: 8,
+        dc: 2,
+        address: "149.154.167.51",
+        port: 443,
+        key: &key,
+    };
+    telethon(&source, fixture).await.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_import_and_a_later_start_delete_what_a_killed_import_left() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("acct");
+    plain_session(&dir).await;
+    let other = root.path().join("unrelated");
+    fs::create_dir(&other).unwrap();
+    fs::write(root.path().join(format!("{STAGING}file")), b"kept").unwrap();
+    #[cfg(unix)]
+    let target = {
+        let outside = tempfile::tempdir().unwrap();
+        let target = leftover(outside.path(), "target");
+        std::os::unix::fs::symlink(&target, root.path().join(format!("{STAGING}link"))).unwrap();
+        (outside, target)
+    };
+    let left = leftover(root.path(), "before");
+    import_if_missing(&dir).await.unwrap().unwrap();
+    assert!(!left.exists());
+    // Killed between the publish and the removal: the store is complete.
+    let left = leftover(root.path(), "after");
+    assert!(import_if_missing(&dir).await.unwrap().is_none());
+    assert!(!left.exists());
+    assert!(other.exists() && root.path().join(format!("{STAGING}file")).exists());
+    #[cfg(unix)]
+    assert!(target.1.join("telethon.sqlite").exists());
+}
+
+/// The import locks follow the real Telethon file, so an account whose file is
+/// a link elsewhere does not queue with the others that share its parent.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_running_import_of_another_account_keeps_its_staging_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    plain_session(&elsewhere.path().join("one")).await;
+    let one = root.path().join("one");
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("one.session"),
+        root.path().join("one.session"),
+    )
+    .unwrap();
+    let two = root.path().join("two");
+    plain_session(&two).await;
+    let running = stage_if_missing(&one, std::future::pending()).await;
+    let running = running.unwrap().unwrap();
+    // While it imports, and at a start with a complete store.
+    import_if_missing(&two).await.unwrap().unwrap();
+    assert!(import_if_missing(&two).await.unwrap().is_none());
+    assert!(running.path().join("session.sqlite").exists());
+    running.publish().unwrap();
+    assert!(one.join("session.sqlite").exists());
+    assert!(fs81_staging_left(root.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_leftover_that_cannot_be_deleted_does_not_stop_the_import() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("acct");
+    plain_session(&dir).await;
+    let left = leftover(root.path(), "stuck");
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o500)).unwrap();
+    let imported = import_if_missing(&dir).await;
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(imported.unwrap().is_some());
+}

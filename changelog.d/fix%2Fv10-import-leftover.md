@@ -1,0 +1,1 @@
+- An import that was killed no longer leaves a copy of the 9.x login key in the session folder. The next start deletes it.

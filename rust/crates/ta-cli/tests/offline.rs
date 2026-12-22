@@ -1949,6 +1949,52 @@ async fn queued_import_explains_the_wait_once_before_unlock() {
     assert_eq!(count, 1);
 }
 
+/// A real kill during the login check of an import leaves its staging folder,
+/// which holds a copy of the login key. The next import deletes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_import_deletes_the_key_copy_of_a_killed_one() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("synthetic.session");
+    telethon_file(&source).await;
+    let left = || {
+        fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("/.ta-telethon-import-"))
+            .collect::<Vec<_>>()
+    };
+    // A silent local proxy holds the check. Nothing reaches Telegram.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = session_command(&f, "backup")
+        .env("SESSION_NAME", "synthetic")
+        .env("TELEGRAM_PROXY_TYPE", "socks5")
+        .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+        .env(
+            "TELEGRAM_PROXY_PORT",
+            proxy.local_addr().unwrap().port().to_string(),
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _connection = proxy.accept().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(left().len(), 1);
+    assert!(left()[0].join("telethon.sqlite").exists());
+    let mut import = session_command(&f, "auth");
+    import
+        .env("SESSION_NAME", "synthetic")
+        .args(["import-telethon", "--from"]);
+    invoke(import.arg(&source), 0);
+    assert_eq!(left(), Vec::<PathBuf>::new());
+    assert!(folder.join("synthetic/session.sqlite").exists());
+}
+
 #[tokio::test]
 async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
     let f = Fixture::new();

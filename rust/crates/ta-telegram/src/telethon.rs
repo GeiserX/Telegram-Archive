@@ -126,6 +126,8 @@ pub(crate) async fn stage_if_missing(
 ) -> Result<Option<Staged>> {
     let store_dir = &store_dir(session_path);
     if exists(store_dir)? {
+        // A kill right after the publish leaves the staging folder behind.
+        clean_staging(&parent_of(store_dir));
         return Ok(None);
     }
     let files = telethon_files(session_path);
@@ -458,6 +460,8 @@ async fn import_watching(source: &Path, store_dir: &Path, live: &Live) -> Result
 
 /// A store built in private staging, not yet at its path.
 struct Stage {
+    /// Tells [`clean_staging`] that `holder` is in use. Released first.
+    _in_use: Option<Lock>,
     holder: tempfile::TempDir,
     parent: PathBuf,
     /// For the test hook before the publish.
@@ -495,13 +499,14 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
     if exists(store_dir)? {
         return Err(already_exists());
     }
-    let parent = match store_dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
-        _ => PathBuf::from("."),
-    };
+    let parent = parent_of(store_dir);
+    clean_staging(&parent);
     // Private staging on the same file system, so the final rename is atomic
     // and the copied key never lands in a shared temporary directory.
     let holder = staging(&parent)?;
+    // Before any key is copied, so a folder with a key and no lock is a leftover.
+    let in_use = lock_file(holder.path(), STAGING_LOCK)?;
+    let in_use = wait_lock(in_use, std::future::pending()).await?;
     let source = real_path(source);
     let watched = Watched::new(&source, &live.real);
     let (session, copied) = read(&source, &watched, holder.path()).await?;
@@ -513,6 +518,7 @@ async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<
     }
     let imported = write(&session, &holder.path().join("store"), store_dir).await?;
     Ok(Stage {
+        _in_use: in_use,
         holder,
         parent,
         #[cfg(test)]
@@ -547,9 +553,50 @@ impl Stage {
     }
 }
 
+fn parent_of(store_dir: &Path) -> PathBuf {
+    match store_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
+        _ => PathBuf::from("."),
+    }
+}
+
+const STAGING: &str = ".ta-telethon-import-";
+const STAGING_LOCK: &str = "in-use.lock";
+
+/// Delete the staging folders that killed imports left in `parent`: each can
+/// hold a copy of a login key. The import locks do not cover them all, because
+/// they belong to the folder of the Telethon file, which can be a link. So an
+/// import locks its own staging folder, and only an unlocked one goes. Where
+/// files cannot be locked, nothing is deleted.
+fn clean_staging(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let folder = entry.path();
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(STAGING.as_bytes())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !folder.join("telethon.sqlite").exists()
+        {
+            continue;
+        }
+        let removed = match lock_file(&folder, STAGING_LOCK) {
+            Ok(lock) if lock.try_lock().is_ok() => fs::remove_dir_all(&folder),
+            Err(Error::File(e)) => Err(e),
+            _ => continue,
+        };
+        if let Err(e) = removed
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            ta_say::err!(
+                "WARNING: Could not delete {}, left by an interrupted import: {e}. It can hold a copy of the login key. Delete it by hand.",
+                folder.display()
+            );
+        }
+    }
+}
+
 fn staging(parent: &Path) -> Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".ta-telethon-import-");
+    builder.prefix(STAGING);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
