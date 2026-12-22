@@ -12,9 +12,11 @@ mod stamp;
 mod startup;
 mod viewer;
 
+pub use connect::safe_database_location;
 pub use connect::{
     MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
 };
+pub use identity::record_staged_sqlite;
 pub use migrate::{
     HEAD, Migrated, OPTIONAL_INDEXES, POSTGRES_CHANGE_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
@@ -80,6 +82,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
+    #[error("unsupported DB_TYPE '{0}'. Set DB_TYPE to sqlite or postgresql, or set DATABASE_URL.")]
+    InvalidDbType(String),
     #[error(
         "ambiguous archive database URL: it reads both as a host with a query and as a login on another host. Percent-encode the user name and password: ? as %3F and @ as %40"
     )]

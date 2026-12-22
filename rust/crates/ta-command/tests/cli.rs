@@ -1331,6 +1331,25 @@ fn migrate_status_reports_the_stamp_without_migrating() {
 }
 
 #[test]
+fn uncreatable_data_dir_names_option_and_path() {
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, "not a directory").unwrap();
+    let target = blocker.join("nested");
+    let mut f = Fixture::new(&[]);
+    let (_, err) = f.expect(
+        BIN,
+        &["--data-dir", target.to_str().unwrap(), "list-chats"],
+        1,
+    );
+    let expected = Path::new("blocker").join("nested");
+    assert!(
+        err.contains("--data-dir") && err.contains(&expected.display().to_string()),
+        "uncreatable --data-dir error dropped option or path: {err}"
+    );
+}
+
+#[test]
 fn legacy_config_preserves_the_self_check_summary() {
     let (_, err) = Fixture::new(LOGIN).expect("telegram_archive.config", &[], 0);
     assert!(err.contains("API ID: 42"));

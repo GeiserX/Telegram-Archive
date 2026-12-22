@@ -151,7 +151,9 @@ pub async fn migrate_report_with_progress(
             tx.commit().await?;
             // CONCURRENTLY needs autocommit. Release the Alembic lock and
             // all schema locks before waiting for any existing writers.
-            Session::Postgres(&mut conn).extend(true, progress).await?
+            Session::Postgres(&mut conn)
+                .extend(true, true, progress)
+                .await?
         }
     };
     Ok(Migrated { skipped_indexes })
@@ -539,7 +541,7 @@ impl Session<'_> {
             // At the head only the optional indexes can be missing, so a
             // read-only archive keeps working without them, as on 9.x.
             return if sqlite {
-                self.extend(true, None).await
+                self.extend(true, true, None).await
             } else {
                 Ok(Vec::new())
             };
@@ -691,7 +693,7 @@ impl Session<'_> {
         .await?;
         self.add_columns(&before).await?;
         if sqlite {
-            self.extend(false, None).await?;
+            self.extend(false, !before.empty(), None).await?;
         }
         self.run(include_str!("../sql/indexes.sql")).await?;
         self.search(&before).await?;
@@ -854,6 +856,7 @@ impl Session<'_> {
     async fn extend(
         &mut self,
         allow_read_only: bool,
+        announce: bool,
         mut progress: Option<Progress>,
     ) -> Result<Vec<&'static str>> {
         let schema = self.inspect().await?;
@@ -886,24 +889,30 @@ impl Session<'_> {
                 // prints nothing else. Say what runs, so nobody stops it as
                 // a hang. Stopping it is safe: the migration's transaction
                 // rolls back and the next start builds the index again.
-                // Bound this check to 10,000 rows even on a large archive.
-                // Table names come only from the static CHANGE_INDEXES list.
-                let large: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT EXISTS(SELECT 1 FROM main.{table} LIMIT 1 OFFSET 9999)"
-                )))
-                .fetch_one(&mut **c)
-                .await?;
-                if large {
-                    ta_say::err!(
-                        "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
-                    );
+                if announce {
+                    // Bound this check to 10,000 rows even on a large archive.
+                    // Table names come only from the static CHANGE_INDEXES list.
+                    let large: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT EXISTS(SELECT 1 FROM main.{table} LIMIT 1 OFFSET 9999)"
+                    )))
+                    .fetch_one(&mut **c)
+                    .await?;
+                    if large {
+                        ta_say::err!(
+                            "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
+                        );
+                    }
                 }
                 let started = std::time::Instant::now();
                 match sqlx::raw_sql(*sql).execute(&mut **c).await {
-                    Ok(_) => ta_say::err!(
-                        "Built index {name} in {:.1} s.",
-                        started.elapsed().as_secs_f64()
-                    ),
+                    Ok(_) => {
+                        if announce {
+                            ta_say::err!(
+                                "Built index {name} in {:.1} s.",
+                                started.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
                     Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
                     Err(error) => return Err(error.into()),
                 }

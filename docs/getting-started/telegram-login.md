@@ -239,7 +239,7 @@ If the login cannot write the session file, the data directory usually does not 
 
 ## SOCKS5 or MTProxy transport
 
-Both implementations support SOCKS5 and MTProxy. Rust requires SOCKS5 credentials that work without URL escaping. Proxy failures stop the connection. Setting any of `TELEGRAM_PROXY_TYPE`, `TELEGRAM_PROXY_ADDR`, `TELEGRAM_PROXY_PORT`, `TELEGRAM_PROXY_USERNAME`, `TELEGRAM_PROXY_PASSWORD` or `TELEGRAM_PROXY_SECRET` turns the proxy on. From then on these rules apply, and startup stops if one is broken:
+Both implementations support SOCKS5 and MTProxy, including SOCKS5 credentials with special characters. Proxy failures stop the connection. Setting any of `TELEGRAM_PROXY_TYPE`, `TELEGRAM_PROXY_ADDR`, `TELEGRAM_PROXY_PORT`, `TELEGRAM_PROXY_USERNAME`, `TELEGRAM_PROXY_PASSWORD` or `TELEGRAM_PROXY_SECRET` turns the proxy on. From then on these rules apply, and startup stops if one is broken:
 
 - `TELEGRAM_PROXY_TYPE`, `TELEGRAM_PROXY_ADDR` and `TELEGRAM_PROXY_PORT` are required.
 - `TELEGRAM_PROXY_TYPE` must be `socks5` or `mtproxy`, in any letter case.

@@ -33,11 +33,14 @@ pub struct Report {
     pub role: Role,
     pub values: Values,
     pub sources: Values,
+    pub notices: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub rollback: Vec<String>,
     /// Settings whose value came from a NAME_FILE input, after renames.
     pub(crate) from_file: std::collections::BTreeSet<String>,
+    /// True when loaded inside a container image (TA_CONTAINER / TA_CONTAINER_MIGRATE).
+    pub(crate) container: bool,
 }
 
 pub struct Loaded {
@@ -74,10 +77,12 @@ impl Loaded {
             role: Role::Viewer,
             values: Values::new(),
             sources: Values::new(),
+            notices: vec![],
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
             from_file: Default::default(),
+            container: self.report.container,
         };
         // Transport settings from the settings file are not part of the
         // report. Name them so the operator copies them; never print them.
@@ -235,10 +240,12 @@ impl Loaded {
             role,
             values: Values::new(),
             sources: Values::new(),
+            notices: vec![],
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
             from_file: Default::default(),
+            container,
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         // Private launcher controls come only from the process, never dotenv.
@@ -351,10 +358,12 @@ impl Loaded {
             role: Role::Backup,
             values: Values::new(),
             sources: Values::new(),
+            notices: vec![],
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
             from_file: Default::default(),
+            container,
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         if let Some(error) = report.errors.into_iter().next() {
@@ -367,22 +376,46 @@ impl Loaded {
     fn inputs(vars: Values, file: Option<&Path>, container: bool, report: &mut Report) -> Values {
         let env = Env(vars);
         let mut input = Values::new();
+        let mut implicit_env: Option<std::path::PathBuf> = None;
         if !container && file.is_none() {
-            let dirs = std::env::current_dir().into_iter().chain(
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_owned)),
-            );
-            if let Some(skipped) = legacy_dotenv(dirs, Path::new(".env")) {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_owned));
+            let dirs = std::env::current_dir().into_iter().chain(exe_dir.clone());
+            let dotenv_disabled = env
+                .0
+                .get("PYTHON_DOTENV_DISABLED")
+                .is_some_and(|v| crate::env::dotenv_disabled(v));
+            if !dotenv_disabled
+                && !Path::new(".env").exists()
+                && let Some(venv_env) = venv_dotenv(exe_dir, Path::new(".env"))
+            {
+                // Match 9.15.1 (telegram_archive/config.py:25): an in-place pip install
+                // in a venv reads the .env next to the venv when ./.env is absent.
+                implicit_env = Some(venv_env);
+            } else if let Some(skipped) = checkout_dotenv(dirs, Path::new(".env")) {
                 report.warnings.push(format!("Skipped a 9.x checkout file at {}. Use --env-file PATH before the command to select it.",skipped.display()));
             } else if !Path::new(".env").exists() && upgrade_hint(&env.0) {
-                report.warnings.push("No local .env found. For a native 9.x upgrade, select the checkout file with --env-file PATH.".to_owned());
+                let checked = std::env::current_dir()
+                    .map(|p| p.join(".env").display().to_string())
+                    .unwrap_or_else(|_| ".env".to_owned());
+                report.warnings.push(format!(
+                    "No local .env found at {checked}. Use --env-file PATH before the command to select an existing settings file."
+                ));
             }
         }
         if file.is_some() || !container {
-            let path = file.unwrap_or(Path::new(".env"));
+            let path = file
+                .or(implicit_env.as_deref())
+                .unwrap_or(Path::new(".env"));
             match fs::read_to_string(path) {
                 Ok(contents) => {
+                    if let Some(venv_path) = &implicit_env {
+                        report.notices.push(format!(
+                            "Loaded settings from {} (beside the venv).",
+                            venv_path.display()
+                        ));
+                    }
                     let (defaults, warnings) = env.dotenv(&contents);
                     input = defaults.0;
                     report
@@ -390,16 +423,29 @@ impl Loaded {
                         .extend(warnings.into_iter().map(str::to_owned));
                 }
                 Err(e) if file.is_none() && e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => report.errors.push(format!(
-                    "Cannot read settings from {} ({})",
-                    path.display(),
-                    e.kind()
-                )),
+                Err(e) => {
+                    let reason = match e.kind() {
+                        std::io::ErrorKind::NotFound => "file does not exist".to_owned(),
+                        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+                        std::io::ErrorKind::IsADirectory => "is a directory".to_owned(),
+                        kind => kind.to_string(),
+                    };
+                    report.errors.push(format!(
+                        "Cannot read settings from {}: {reason}",
+                        path.display(),
+                    ));
+                }
             }
         }
-        let source = if file.is_some() { "--env-file" } else { ".env" };
+        let source = if file.is_some() {
+            "--env-file"
+        } else if implicit_env.is_some() {
+            ".env (beside the venv)"
+        } else {
+            ".env"
+        };
         for key in input.keys() {
-            report.sources.insert(key.clone(), source.to_owned());
+            report.sources.insert(key.clone(), source.into());
         }
         for (key, value) in env.0 {
             report.sources.insert(key.clone(), "environment".into());
@@ -417,9 +463,9 @@ fn upgrade_hint(vars: &Values) -> bool {
         || !names().any(|k| registry::lookup(k).is_some_and(|s| !s.ignored))
 }
 
-// Look for the old checkout, never read a second file implicitly.
-fn legacy_dotenv(
-    dirs: impl Iterator<Item = std::path::PathBuf>,
+// Look for a 9.x source checkout .env without reading it implicitly.
+fn checkout_dotenv(
+    dirs: impl IntoIterator<Item = std::path::PathBuf>,
     chosen: &Path,
 ) -> Option<std::path::PathBuf> {
     let selected = chosen.canonicalize().ok();
@@ -437,6 +483,43 @@ fn legacy_dotenv(
         }
     }
     None
+}
+
+// Look for a .env beside a Python virtual environment (9.15.1 load_dotenv parity).
+fn venv_dotenv(
+    dirs: impl IntoIterator<Item = std::path::PathBuf>,
+    chosen: &Path,
+) -> Option<std::path::PathBuf> {
+    let selected = chosen.canonicalize().ok();
+    for dir in dirs {
+        for root in dir.ancestors() {
+            let is_venv = root.join("pyvenv.cfg").is_file()
+                || matches!(
+                    root.file_name().and_then(|n| n.to_str()),
+                    Some(".venv" | "venv")
+                );
+            if is_venv {
+                if let Some(parent) = root.parent() {
+                    let candidate = parent.join(".env");
+                    if candidate.is_file() && candidate.canonicalize().ok() != selected {
+                        return Some(candidate);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+// Look for a 9.x checkout or pip venv .env.
+#[cfg(test)]
+fn legacy_dotenv(
+    dirs: impl Iterator<Item = std::path::PathBuf>,
+    chosen: &Path,
+) -> Option<std::path::PathBuf> {
+    let dirs: Vec<_> = dirs.collect();
+    checkout_dotenv(dirs.clone(), chosen).or_else(|| venv_dotenv(dirs, chosen))
 }
 
 fn file_input(path: &Path, list: bool) -> Result<String, String> {

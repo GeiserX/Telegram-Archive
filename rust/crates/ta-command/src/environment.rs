@@ -51,14 +51,15 @@ impl Environment {
         &self.values
     }
 
-    pub(crate) fn data_dir(&mut self, path: &str) -> io::Result<()> {
-        let (backup, session) = data_dir_paths(path)?;
+    pub(crate) fn data_dir(&mut self, path: &str) -> Result<(), (PathBuf, io::Error)> {
+        let (backup, session) =
+            data_dir_paths(path).map_err(|error| (PathBuf::from(path), error))?;
         self.values
             .insert("BACKUP_PATH".into(), backup.to_string_lossy().into_owned());
         self.values
             .insert("SESSION_DIR".into(), session.to_string_lossy().into_owned());
-        fs::create_dir_all(backup)?;
-        fs::create_dir_all(session)
+        fs::create_dir_all(&backup).map_err(|error| (backup, error))?;
+        fs::create_dir_all(&session).map_err(|error| (session, error))
     }
 
     /// An invocation-local copy for backfill-topics. Both the cursor reset
@@ -90,13 +91,7 @@ impl Environment {
     }
 
     fn discover(&mut self, start: PathBuf, err: &mut dyn io::Write) -> io::Result<()> {
-        if matches!(
-            self.get("PYTHON_DOTENV_DISABLED")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "t" | "yes" | "y"
-        ) {
+        if ta_config::dotenv_disabled(self.get("PYTHON_DOTENV_DISABLED").unwrap_or_default()) {
             return Ok(());
         }
         for dir in fs::canonicalize(start)?.ancestors() {

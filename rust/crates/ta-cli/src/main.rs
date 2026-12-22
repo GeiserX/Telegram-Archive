@@ -82,20 +82,23 @@ fn main() -> ExitCode {
         } else {
             Loaded::from_arguments(role, file.as_deref(), folders(data_dir), false)
         };
+        let validates = options
+            .first()
+            .is_some_and(|v| matches!(v.as_str(), "check" | "show"));
         if role == Role::Backup
-            && options.first().is_some_and(|v| v == "check")
+            && validates
             && let Some(error) = loaded.schedule_error()
         {
             loaded.report.errors.push(error);
         }
-        if options.first().is_some_and(|v| v == "check")
+        if validates
             && let Some(config) = loaded.config()
             && let Err(error) = ta_db::Database::check_config(config)
         {
             loaded.report.errors.push(format!("DATABASE_URL: {error}"));
         }
         if role == Role::Viewer
-            && options.first().is_some_and(|v| v == "check")
+            && validates
             && let Some(config) = loaded.config()
         {
             let warning = match ta_db::Database::configured_backup_matches(config) {
@@ -112,7 +115,7 @@ fn main() -> ExitCode {
             }
         }
         if role == Role::Backup
-            && options.first().is_some_and(|v| v == "check")
+            && validates
             && let Some(config) = loaded.config()
             && let Err(error) = config.validate_credentials()
         {
@@ -189,6 +192,9 @@ fn main() -> ExitCode {
             folders(parsed.as_ref().and_then(|parsed| parsed.data_dir.clone())),
             migrate,
         );
+        for notice in &loaded.report.notices {
+            ta_say::err!("notice: {notice}");
+        }
         for warning in &loaded.report.warnings {
             ta_say::err!("warning: {warning}");
         }

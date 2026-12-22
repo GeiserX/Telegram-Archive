@@ -115,7 +115,13 @@ fn startup(
                 Err(e) => return Err(Failure::Refused(e.message)),
             };
             if let Some(path) = parsed.data_dir.filter(|p| !p.is_empty()) {
-                env.data_dir(&path)?;
+                env.data_dir(&path).map_err(|(dir, error)| {
+                    Failure::Failed(format!(
+                        "Cannot create --data-dir {}: {}. Choose a writable directory.",
+                        dir.display(),
+                        error.kind()
+                    ))
+                })?;
             }
             let Some(cmd) = parsed.command else {
                 write!(out, "{}", args::parser(export_only).render_help())?;

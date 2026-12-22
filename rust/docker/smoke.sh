@@ -192,20 +192,33 @@ exec_alias() {
     shift 2
     run --entrypoint "$name" "$image" "$@"
 }
+# A missing file reaches the native parser. Only the alias notice may differ.
+missing=$(expect_exit 1 exec_alias "$BACKUP" telegram-archive --env-file /data/absent.env backup 2>&1)
+[[ $missing == *'Cannot read settings from '* && $missing == *'file does not exist'* ]]
 for name in python python3; do
+    for option in "--env-file /data/absent.env" "--env-file=/data/absent.env"; do
+        read -r -a args <<<"$option"
+        notice=$(expect_exit 1 exec_alias "$BACKUP" "$name" -m telegram_archive "${args[@]}" backup 2>&1)
+        [[ $notice == 'Running the legacy Python command as archive-tg.'*$'\n'"$missing" ]]
+    done
     notice=$(exec_alias "$BACKUP" "$name" -m src --data-dir /data/alias list-chats --help 2>&1 >/dev/null)
     [[ $notice == 'Running the legacy Python command as archive-tg.'* ]]
     exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'archive-tg'
+    exec_alias "$BACKUP" "$name" -m telegram_archive config --help | grep -F 'usage: archive-tg config'
+    exec_alias "$BACKUP" "$name" -m telegram_archive --version | grep -F 'Archive-TG'
     exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'archive-tg stats'
     for command in "-m telegram_archive auth" "-m src --data-dir /data/alias auth --qr" \
             "-m telegram_archive --data=/data/alias auth" "-m telegram_archive.setup_auth" \
+            "-m telegram_archive --env-file /secret/value auth" "-m telegram_archive --env-file=/secret/value auth" \
             "-m src.setup_auth"; do
         # shellcheck disable=SC2086 # Split each command into its arguments.
         notice=$(expect_exit 2 exec_alias "$BACKUP" "$name" $command 2>&1)
-        [[ $notice == 'Sign-in does not run under this command name.'* ]]
+        [[ $notice == 'Sign-in does not run under this command name.'* && $notice != *secret* && $notice != *--env-file* ]]
     done
     for command in "" "-V" "-c secret-value" "-m" "-m telegram_archive secret-value" \
-            "-m telegram_archive -- backup" "-m telegram_archive --env-file /secret/value backup" \
+            "-m telegram_archive --env-file /secret/value secret-command" \
+            "-m telegram_archive --env-file=/secret/value secret-command" \
+            "-m telegram_archive -- backup" \
             "-m telegram_archive check-health" "-m telegram_archive.telegram_backup secret-value" \
             "-m telegram_archive.scheduler secret-value" "-m telegram_archive.listener secret-value" \
             "-m telegram_archive.config secret-value" "-m telegram_archive.export_backup backup" "scripts/auth_noninteractive.py send" \
@@ -213,7 +226,7 @@ for name in python python3; do
             "/app/scripts/healthcheck_backup.py secret-value"; do
         # shellcheck disable=SC2086 # Split each command into its arguments.
         notice=$(expect_exit 2 exec_alias "$BACKUP" "$name" $command 2>&1)
-        [[ $notice == 'Unsupported Python command.'* && $notice != *secret* ]]
+        [[ $notice == 'Unsupported Python command.'* && $notice != *secret* && $notice != *--env-file* && $notice != *'python -m telegram_archive'* ]]
     done
     notice=$(expect_exit 2 exec_alias "$BACKUP" "$name" /app/scripts/healthcheck_viewer.py 2>&1)
     [[ $notice == 'This image runs the backup.'* ]]
@@ -307,6 +320,22 @@ done
 hash=0123456789abcdef0123456789abcdef
 telegram=(-e TELEGRAM_API_ID=12345 -e "TELEGRAM_API_HASH=$hash" -e TELEGRAM_PHONE=+15555550100)
 viewer_env=(-e ALLOW_ANONYMOUS_VIEWER=true)
+# Both exec aliases must pass root options through to the native command.
+run --entrypoint sh "$BACKUP" -ec 'echo BATCH_SIZE=17 > /data/alias.env'
+for name in python python3; do
+    for options in "--env-file /data/alias.env" "--env-file=/data/alias.env" \
+            "--env-file /data/alias.env --data-dir /data/alias" "--data-dir /data/alias --env-file /data/alias.env" \
+            "--env-file=/data/alias.env --data-dir=/data/alias" "--data-dir=/data/alias --env-file=/data/alias.env"; do
+        read -r -a args <<<"$options"
+        exec_alias "$BACKUP" "$name" -m telegram_archive "${args[@]}" config --help | grep -F 'usage: archive-tg config'
+        exec_alias "$BACKUP" "$name" -m telegram_archive "${args[@]}" backup --help | grep -F 'archive-tg backup'
+        report=$(run "${telegram[@]}" --entrypoint "$name" "$BACKUP" -m telegram_archive "${args[@]}" config show)
+        grep -Eq '^BATCH_SIZE[[:space:]]+17[[:space:]]+--env-file$' <<<"$report"
+        if [[ $options == *--data-dir* ]]; then
+            grep -Eq '^BACKUP_PATH[[:space:]]+/data/alias/backups[[:space:]]' <<<"$report"
+        fi
+    done
+done
 for prefix in "" archive-tg telegram-archive; do
     # shellcheck disable=SC2086 # An empty prefix adds no argument.
     {

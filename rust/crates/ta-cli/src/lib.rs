@@ -56,8 +56,13 @@ impl Handlers for Commands {
         // heartbeat, and the image's health check reads only that file. Keep
         // it fresh while SQLite works or PostgreSQL builds its concurrent
         // index, so a long first-start migration stays healthy.
-        let beat = (env.get("TA_CONTAINER_MIGRATE") == Some("1"))
-            .then(|| migrate_heartbeat(heartbeat(env).to_owned()));
+        let target = Target::resolve(env)?;
+        let container_migrate = env.get("TA_CONTAINER_MIGRATE") == Some("1");
+        let existed = match &target {
+            Target::File(path) => path.is_file(),
+            Target::Url(_) => true,
+        };
+        let beat = container_migrate.then(|| migrate_heartbeat(heartbeat(env).to_owned()));
         with_db(env, async |db| {
             let migrated = match beat {
                 Some(beat) => db.migrate_report_with_progress(beat).await,
@@ -69,6 +74,12 @@ impl Handlers for Commands {
             let _ = std::fs::create_dir_all(&root);
             if db.record_migrated_database(&root).await.is_err() {
                 ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
+            }
+            if container_migrate
+                && !existed
+                && let Target::File(path) = &target
+            {
+                ta_say::err!("Created a new, empty archive at {}.", path.display());
             }
             Ok(migrated.warning().into_iter().collect())
         })
