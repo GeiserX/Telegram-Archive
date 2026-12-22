@@ -2,3 +2,4 @@
 - A Telegram Desktop import now warns how many media files it could not store, and why. It ended without a word about them before.
 - New media files follow the umask again, so a viewer that runs as another user can open them. Before this, only the user of the backup could. An imported file keeps the date of its source file.
 - A Telegram Desktop import keeps its working copy of `result.json` in the media folder, not in `/tmp`. In Docker, `/tmp` is often memory, and a large export did not fit.
+- `VERIFY_MEDIA` follows the download settings again: `DOWNLOAD_MEDIA_TYPES`, `DOWNLOAD_DOCUMENT_MIME_TYPES`, `DOWNLOAD_YOUTUBE_VIDEOS`, `DEDUPLICATE_MEDIA` and `PARALLEL_DOWNLOAD_*`.

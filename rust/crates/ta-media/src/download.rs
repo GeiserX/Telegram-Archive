@@ -1,7 +1,10 @@
 //! Reuse, stage and publish a download. No database or network client is required.
 use crate::{
     MediaRow,
-    atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix, sync_parents},
+    atomic::{
+        Staged, compute_file_hash, link_relative, place_copy, replace_prefix, staged_link,
+        swap_file, sync_parents,
+    },
     layout::{
         SHARED, basename, entry, find_shared_blob, get_shared_file_path, parent,
         read_shared_target, require_inside,
@@ -103,7 +106,11 @@ pub fn deduplicate_shared_file(
     if row.key.account_id != account_id || !row.downloaded || row.hash()? != digest {
         return None;
     }
-    let blob = find_shared_blob(shared, row.file_name.as_deref()?, digest)?;
+    shared_blob(shared, row.file_name.as_deref()?, digest)
+}
+
+fn shared_blob(shared: &Path, name: &str, digest: &str) -> Option<PathBuf> {
+    let blob = find_shared_blob(shared, name, digest)?;
     // A link inside the shared store gives its regular file, so a chat
     // entry never links to a link.
     let real = blob.canonicalize().ok()?;
@@ -145,6 +152,39 @@ fn accept_identical(result: io::Result<()>, dest: &Path, hash: Option<&str>) -> 
         }
         other => other,
     }
+}
+
+/// Move the complete file of a chat folder to the shared store and leave a
+/// link, as a new download with deduplication does. `names` gives the names
+/// that an equal shared file can have. On an error the file stays as it is,
+/// for example on a disk without links.
+pub fn share(
+    root: &Path,
+    path: &Path,
+    names: impl FnOnce(&str) -> Vec<String>,
+) -> Result<(), DownloadError> {
+    let seen = path.symlink_metadata()?;
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if !seen.is_file() {
+        return Ok(());
+    }
+    let shared = std::path::absolute(root)?.join(SHARED);
+    let hash = compute_file_hash(path)?;
+    let known = names(&hash)
+        .iter()
+        .find_map(|name| shared_blob(&shared, name, &hash));
+    let target = match known {
+        Some(target) => target,
+        None => get_shared_file_path(&shared, name, Some(&hash))
+            .ok_or(DownloadError::Io(io::ErrorKind::InvalidInput))?,
+    };
+    require_inside(&shared, parent(&target)?)?;
+    let link = staged_link(&target, parent(path)?)?;
+    accept_identical(place_copy(path, &target), &target, Some(&hash))?;
+    // If this fails, the shared copy stays: another file can link to it by now.
+    Ok(swap_file(path, &seen, link)?)
 }
 
 fn attach(

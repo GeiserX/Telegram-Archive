@@ -170,6 +170,21 @@ pub async fn verify_media(
     .await
 }
 
+/// Give a repaired file its shared copy, as DEDUPLICATE_MEDIA does for every
+/// other download. On an error the file stays as it is.
+pub async fn share_repaired(db: &Database, root: &Path, row: &MediaRow) -> Result<()> {
+    let row = row.clone();
+    worker(db, root, move |db, root| {
+        let Some(path) = resolve_stored_media_path(root, Path::new(stored_path(&row)?)) else {
+            return Ok(());
+        };
+        let account = row.key.account_id;
+        ta_media::download::share(root, &path, |hash| rows::names(db, account, hash))
+            .map_err(|_| Error::Storage)
+    })
+    .await
+}
+
 async fn mark_missing(db: &Database, row: &MediaRow, keep: bool) -> Result<bool> {
     let path = stored_path(row)?;
     Ok(with_pool!(

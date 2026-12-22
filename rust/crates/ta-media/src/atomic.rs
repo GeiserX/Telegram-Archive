@@ -230,6 +230,25 @@ pub(crate) fn swap_link(link: &Path, expected: &Path, target: &Path) -> io::Resu
     Ok(())
 }
 
+/// A relative link to `target`, still under a temporary name in `dir`.
+pub(crate) fn staged_link(target: &Path, dir: &Path) -> io::Result<NamedTempFile<()>> {
+    let target = relative_to(target, dir)?;
+    Builder::new()
+        .suffix(".relink")
+        .make_in(dir, |path| symlink(&target, path))
+}
+
+/// Put `link` in the place of `path` while that still is the file `seen`.
+pub(crate) fn swap_file(path: &Path, seen: &Metadata, link: NamedTempFile<()>) -> io::Result<()> {
+    let dir = parent(path)?;
+    let _lock = publish_lock(dir)?;
+    if !same_file(&path.symlink_metadata()?, seen)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    link.into_temp_path().persist(path).map_err(|e| e.error)?;
+    sync_dir(dir)
+}
+
 /// Atomically replace a short regular file only if all its bytes match the
 /// beginning of a verified file. Recheck the prefix under the directory lock.
 pub fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<()> {

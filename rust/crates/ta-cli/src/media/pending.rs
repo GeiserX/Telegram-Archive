@@ -108,7 +108,12 @@ type Fields = (
     Option<i64>,
 );
 
-fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
+pub(super) fn filtered(
+    cfg: &MediaConfig,
+    kind: &str,
+    mime: Option<&str>,
+    name: Option<&str>,
+) -> bool {
     !cfg.should_download_media_type(Some(kind))
         || (kind == "document" && !document_kept(cfg, mime, name))
 }
@@ -313,7 +318,7 @@ struct Live {
     reason: Option<&'static str>,
 }
 
-fn youtube(media: &e::MessageMedia) -> bool {
+pub(super) fn youtube(media: &e::MessageMedia) -> bool {
     matches!(media, e::MessageMedia::WebPage(w) if matches!(&w.webpage, e::WebPage::Page(p)
         if p.document.is_some() && ta_messages::is_youtube_url(&p.url)))
 }
@@ -603,6 +608,14 @@ fn cdn(scope: &AccountScopedConfig<'_>) -> Option<Options> {
     Some(opts)
 }
 
+pub(super) fn parallel(cfg: &MediaConfig) -> Option<Parallel> {
+    cfg.parallel_download_enabled.then(|| Parallel {
+        min_bytes: cfg.get_parallel_download_min_size_bytes() as u64,
+        requests: cfg.parallel_download_connections as usize,
+        part_bytes: cfg.get_parallel_download_part_size_bytes() as i32,
+    })
+}
+
 impl Pass<'_> {
     async fn transfer(
         &self,
@@ -616,11 +629,7 @@ impl Pass<'_> {
         let cdn = cdn(scope);
         let options = DownloadOptions {
             cdn: cdn.as_ref(),
-            parallel: policy.parallel_download_enabled.then(|| Parallel {
-                min_bytes: policy.get_parallel_download_min_size_bytes() as u64,
-                requests: policy.parallel_download_connections as usize,
-                part_bytes: policy.get_parallel_download_part_size_bytes() as i32,
-            }),
+            parallel: parallel(policy),
         };
         let mut fresh;
         let mut request = &live.file.download;
