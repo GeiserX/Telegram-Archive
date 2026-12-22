@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The lines of a backup, with 9.16.0's words. They name no chat.
 use super::*;
-use crate::lines;
 
 const NONE: [(&str, &str); 0] = [];
 
@@ -20,9 +19,9 @@ async fn sweep(
     let config = Config::from_map(config.iter().copied()).unwrap();
     let mut client = client(source, &db, archive.account_id(), &config);
     client.catalog.insert(CHAT, dialog);
-    lines::start();
+    let log = ta_say::capture();
     let result = client.run(&archive).await;
-    (result, lines::take())
+    (result, log.take())
 }
 
 fn denied() -> RpcError {
@@ -47,13 +46,13 @@ async fn a_backup_logs_its_progress_in_the_words_of_9x() {
     assert_eq!(
         said,
         [
-            "INFO telegram_backup: Backing up 1 dialogs after filtering",
-            "INFO telegram_backup: No additional archived dialogs to back up",
-            "INFO telegram_backup: [1/1] Backing up",
-            "INFO telegram_backup:   \u{2192} Backed up 3 new messages",
-            "INFO telegram_backup: Checking for forum topics...",
-            "INFO telegram_backup:   \u{2192} Backed up 2 forum topics via API",
-            "INFO telegram_backup: Backing up chat folders...",
+            "INFO - telegram_archive.telegram_backup - Backing up 1 dialogs after filtering",
+            "INFO - telegram_archive.telegram_backup - No additional archived dialogs to back up",
+            "INFO - telegram_archive.telegram_backup - [1/1] Backing up",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 3 new messages",
+            "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
+            "INFO - telegram_archive.telegram_backup - Backing up chat folders...",
         ]
     );
 }
@@ -75,19 +74,22 @@ async fn only_log_chat_titles_puts_a_title_in_the_log() {
     .await;
     assert_eq!(
         said[1],
-        "INFO telegram_backup: \u{1f4cc} 1 priority chat(s) will be processed first"
+        "INFO - telegram_archive.telegram_backup - \u{1f4cc} 1 priority chat(s) will be processed first"
     );
-    assert_eq!(said[3], "INFO telegram_backup: [1/1] Backing up: \"Forum\"");
+    assert_eq!(
+        said[3],
+        "INFO - telegram_archive.telegram_backup - [1/1] Backing up: \"Forum\""
+    );
     let mut archived = forum_dialog();
     archived.archived = true;
     let (_, said) = sweep(Fake::default(), &[("LOG_CHAT_TITLES", "true")], archived).await;
     assert_eq!(
         said[..4],
         [
-            "INFO telegram_backup: Backing up 0 dialogs after filtering",
-            "INFO telegram_backup: Backing up 1 additional archived dialogs...",
-            "INFO telegram_backup:   [Archived 1/1]: \"Forum\"",
-            "INFO telegram_backup:     \u{2192} Backed up 3 new messages",
+            "INFO - telegram_archive.telegram_backup - Backing up 0 dialogs after filtering",
+            "INFO - telegram_archive.telegram_backup - Backing up 1 additional archived dialogs...",
+            "INFO - telegram_archive.telegram_backup -   [Archived 1/1]: \"Forum\"",
+            "INFO - telegram_archive.telegram_backup -     \u{2192} Backed up 3 new messages",
         ]
     );
 }
@@ -98,11 +100,11 @@ fn a_private_chat_has_no_name_in_the_log() {
     let mut progress = progress::Progress::default();
     let mut dialog = forum_dialog();
     dialog.name = "Test Person".into();
-    lines::start();
+    let log = ta_say::capture();
     progress.start(8, &dialog, true);
     assert_eq!(
-        lines::take(),
-        ["INFO telegram_backup: [1/0] Backing up: private chat"]
+        log.take(),
+        ["INFO - telegram_archive.telegram_backup - [1/0] Backing up: private chat"]
     );
 }
 
@@ -116,7 +118,7 @@ async fn a_chat_without_access_is_skipped_with_the_code() {
     assert_eq!(result.unwrap().inaccessible, 1);
     assert!(
         said.contains(
-            &"WARN telegram_backup:   \u{2192} Skipped (no access): Telegram RPC 400: CHANNEL_PRIVATE"
+            &"WARNING - telegram_archive.telegram_backup -   \u{2192} Skipped (no access): Telegram RPC 400: CHANNEL_PRIVATE"
                 .into()
         ),
         "{said:?}"
@@ -131,17 +133,17 @@ async fn a_failed_side_request_is_logged_and_the_backup_goes_on() {
         (
             "description",
             denied as fn() -> RpcError,
-            "WARN telegram_backup: Could not fetch a chat description: Telegram RPC 400: CHANNEL_PRIVATE",
+            "WARNING - telegram_archive.telegram_backup - Could not fetch a chat description: Telegram RPC 400: CHANNEL_PRIVATE",
         ),
         (
             "description",
             wait,
-            "WARN telegram_backup: Chat descriptions are skipped for the rest of this run after a FloodWait of 40s",
+            "WARNING - telegram_archive.telegram_backup - Chat descriptions are skipped for the rest of this run after a FloodWait of 40s",
         ),
         (
             "icons",
             denied,
-            "WARN telegram_backup:   \u{2192} Could not resolve topic emojis: Telegram RPC 400: CHANNEL_PRIVATE",
+            "WARNING - telegram_archive.telegram_backup -   \u{2192} Could not resolve topic emojis: Telegram RPC 400: CHANNEL_PRIVATE",
         ),
     ] {
         let source = Fake {
@@ -168,12 +170,12 @@ async fn a_partial_rich_message_logs_its_cause_once_per_wait() {
     for (error, expected, count) in [
         (
             denied as fn() -> RpcError,
-            "WARN telegram_backup: Could not fetch the rest of a partial rich message: Telegram RPC 400: CHANNEL_PRIVATE",
+            "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: Telegram RPC 400: CHANNEL_PRIVATE",
             2,
         ),
         (
             wait,
-            "WARN telegram_backup: Partial rich messages stay partial for 40s after a FloodWait",
+            "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for 40s after a FloodWait",
             1,
         ),
     ] {
@@ -192,18 +194,19 @@ async fn a_partial_rich_message_logs_its_cause_once_per_wait() {
 #[test]
 fn a_reason_gives_no_path() {
     let file = std::io::Error::other("/home/someone/session");
-    assert_eq!(reason(&file.into()), "file I/O failed");
+    assert_eq!(reason(&file.into()), "I/O error (Other)");
 }
 
 #[test]
 fn broken_shared_links_are_one_warning_with_a_count() {
-    lines::start();
+    let log = ta_say::capture();
     broken_links(2);
-    let said = lines::take();
+    let said = log.take();
     assert_eq!(said.len(), 1);
     assert!(
-        said[0].starts_with("WARN telegram_backup: This run met 2 downloaded media file(s)")
-            && said[0].contains("archive-tg check-media"),
+        said[0].starts_with(
+            "WARNING - telegram_archive.telegram_backup - This run met 2 downloaded media file(s)"
+        ) && said[0].contains("archive-tg check-media"),
         "{said:?}"
     );
 }

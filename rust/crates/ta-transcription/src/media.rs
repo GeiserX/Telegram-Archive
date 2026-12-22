@@ -172,24 +172,23 @@ async fn run_extract(path: &Path) -> io::Result<Option<TempPath>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lines;
 
     /// Without ffprobe or ffmpeg every file of a drain would say so.
     #[test]
     fn a_missing_tool_is_one_warning_and_then_a_debug_line() {
         let warned = AtomicBool::new(false);
         let missing = failure(&io::ErrorKind::NotFound.into());
-        lines::start();
+        let log = ta_say::capture();
         for _ in 0..3 {
             warn_once(&warned, format_args!("ffprobe {missing}; sending the file"));
         }
-        let text = "transcription: Transcription: ffprobe not installed; sending the file";
+        let text = "Transcription: ffprobe not installed; sending the file";
         assert_eq!(
-            lines::take(),
+            log.take(),
             [
-                format!("WARN {text}"),
-                format!("DEBUG {text}"),
-                format!("DEBUG {text}")
+                format!("WARNING - telegram_archive.transcription - {text}"),
+                format!("DEBUG - telegram_archive.transcription - {text}"),
+                format!("DEBUG - telegram_archive.transcription - {text}")
             ]
         );
     }
@@ -202,10 +201,10 @@ mod tests {
             .prefix("private-name")
             .tempfile()
             .unwrap();
-        lines::start();
+        let log = ta_say::capture();
         assert!(probe_audio(file.path()).await.is_none());
         assert!(extract_audio(file.path()).await.is_none());
-        let said = lines::take();
+        let said = log.take();
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("sending the file without the audio check"));
         assert!(said[1].contains("sending the stored file instead of its audio track"));

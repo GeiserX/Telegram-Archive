@@ -1333,23 +1333,23 @@ mod tests {
             ]),
             ..Default::default()
         };
-        crate::lines::start();
+        let log = ta_say::capture();
         direct(&source, &mut Catalog::default(), &Ids::from([-1, -2, -3]))
             .await
             .unwrap();
-        let mut said = crate::lines::take();
+        let mut said = log.take();
         said.sort();
         assert_eq!(
             said,
             [
-                "WARN telegram_backup:   \u{2192} Could not fetch included chat: Telegram RPC 400: PEER_ID_INVALID",
-                "WARN telegram_backup:   \u{2192} Could not fetch included chat: Telegram RPC 406: CHANNEL_PRIVATE",
+                "WARNING - telegram_archive.telegram_backup -   \u{2192} Could not fetch included chat: Telegram RPC 400: PEER_ID_INVALID",
+                "WARNING - telegram_archive.telegram_backup -   \u{2192} Could not fetch included chat: Telegram RPC 406: CHANNEL_PRIVATE",
             ]
         );
         direct(&source, &mut Catalog::default(), &Ids::from([-2]))
             .await
             .unwrap();
-        assert_eq!(crate::lines::take().len(), 1, "a chunk of one");
+        assert_eq!(log.take().len(), 1, "a chunk of one");
     }
 
     #[test]
@@ -1360,24 +1360,24 @@ mod tests {
         ])
         .unwrap();
         let mut catalog = Catalog::default();
-        crate::lines::start();
+        let log = ta_say::capture();
         catalog.resolve(&cfg.for_account(1).unwrap());
         catalog.add_contacts(Err(ta_telegram::Error::Disconnected));
         let failed = format!(
-            "WARN telegram_backup: Could not fetch contacts for folder resolution: {}",
+            "WARNING - telegram_archive.telegram_backup - Could not fetch contacts for folder resolution: {}",
             ta_telegram::Error::Disconnected
         );
         assert_eq!(
-            crate::lines::take(),
+            log.take(),
             [
-                "WARN telegram_backup: 2 configured include folder id(s) are not among this account's Telegram folders; no chats are admitted through them",
+                "WARNING - telegram_archive.telegram_backup - 2 configured include folder id(s) are not among this account's Telegram folders; no chats are admitted through them",
                 &failed,
             ]
         );
         // Without a folder setting nothing is missing.
         let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
         Catalog::default().resolve(&cfg.for_account(1).unwrap());
-        assert!(crate::lines::take().is_empty());
+        assert!(log.take().is_empty());
     }
 
     #[tokio::test]

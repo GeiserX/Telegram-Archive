@@ -140,7 +140,7 @@ mod tests {
         let file = std::io::Error::other("/home/someone/session");
         assert_eq!(
             stopped_listening(ta_listener::Error::Telegram(file.into())).to_string(),
-            "file I/O failed"
+            "I/O error (Other)"
         );
     }
 }

@@ -372,10 +372,10 @@ mod tests {
         ])
         .unwrap();
         let mut sweep = client(&db, &config);
-        crate::lines::start();
+        let log = ta_say::capture();
         let report = sweep.run(&archive).await.unwrap();
         // Both reads fail; only the one after the history says so.
-        let said = crate::lines::take();
+        let said = log.take();
         let said: Vec<_> = said
             .iter()
             .filter(|l| l.contains("orum topics") || l.contains("ForumTopics"))
@@ -383,9 +383,9 @@ mod tests {
         assert_eq!(
             said,
             [
-                "INFO telegram_backup: Checking for forum topics...",
-                "WARN telegram_backup: GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
-                "INFO telegram_backup:   \u{2192} Inferred 3 forum topics from messages",
+                "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
+                "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
+                "INFO - telegram_archive.telegram_backup -   \u{2192} Inferred 3 forum topics from messages",
             ]
         );
         assert_eq!(report.completed, [CHAT]);
@@ -495,13 +495,13 @@ mod tests {
             Err(Error::Disconnected),
         ]);
         assert!(sweep.topics(CHAT).await.unwrap().is_empty());
-        crate::lines::start();
+        let log = ta_say::capture();
         let partial = sweep.topics(CHAT).await.unwrap();
         assert_eq!(
-            crate::lines::take(),
+            log.take(),
             [
-                "INFO telegram_backup: Checking for forum topics...",
-                "WARN telegram_backup: GetForumTopicsRequest failed mid-pagination (rate limited for 1 seconds (premium: false)); keeping 1 topics fetched so far",
+                "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
+                "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed mid-pagination (FloodWait of 1s); keeping 1 topics fetched so far",
             ]
         );
         assert_eq!(partial.len(), 1);

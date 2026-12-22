@@ -19,9 +19,6 @@
 mod client;
 mod contract;
 mod languages;
-#[cfg(test)]
-#[path = "../../ta-say/tests/common/lines.rs"]
-mod lines;
 mod media;
 mod options;
 mod providers;

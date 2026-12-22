@@ -3,9 +3,6 @@
 #![forbid(unsafe_code)]
 
 mod dialogs;
-#[cfg(test)]
-#[path = "../../ta-say/tests/common/lines.rs"]
-mod lines;
 mod mapping;
 mod migrations;
 mod progress;
@@ -65,14 +62,11 @@ impl From<ta_telegram::Error> for CaptureError {
     }
 }
 
-/// The cause of a Telegram failure in words fit for the log. The variants
-/// that can hold a path, and so a name, give only their kind.
+/// The cause of a Telegram failure in words fit for the log.
 pub fn reason(error: &ta_telegram::Error) -> String {
     match error {
         ta_telegram::Error::SessionCandidate { .. } => "the session file is not usable".into(),
-        ta_telegram::Error::StoreHeld(_) => "the session file is in use".into(),
-        ta_telegram::Error::File(_) => "file I/O failed".into(),
-        error => error.to_string(),
+        error => error.describe(),
     }
 }
 

@@ -1,6 +1,4 @@
 mod common;
-#[path = "../../ta-say/tests/common/lines.rs"]
-mod lines;
 use async_trait::async_trait;
 use common::*;
 use serde_json::json;
@@ -660,10 +658,10 @@ async fn signed_callback_fills_only_rows_holding_its_job() {
     assert!(s.received_requests().await.unwrap().is_empty());
 }
 
-/// The lines since [`lines::start`], without those of ffprobe and ffmpeg,
+/// The lines since the last call, without those of ffprobe and ffmpeg,
 /// which come once per process.
-fn said() -> Vec<String> {
-    let mut said = lines::take();
+fn said(log: &ta_say::Captured) -> Vec<String> {
+    let mut said = log.take();
     said.retain(|l| !l.contains("Transcription: ff"));
     said
 }
@@ -674,7 +672,7 @@ fn said() -> Vec<String> {
 async fn a_drain_logs_what_the_server_did() {
     let summary = |counts: &str| {
         format!(
-            "INFO transcription: Transcription drain: {counts}; 0 filled from the event feed, 0 from the poll"
+            "INFO - telegram_archive.transcription - Transcription drain: {counts}; 0 filled from the event feed, 0 from the poll"
         )
     };
     // Nothing answers: one line, and no summary of a run that never began.
@@ -684,13 +682,15 @@ async fn a_drain_logs_what_the_server_did() {
     for _ in 0..3 {
         reply(&s, "GET", "/v1/server", 503, json!({})).await;
     }
-    lines::start();
+    let log = ta_say::capture();
     drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
         .await
         .unwrap();
     assert_eq!(
-        said(),
-        ["WARN transcription: Transcription server unreachable (http_503); skipping this run"]
+        said(&log),
+        [
+            "WARNING - telegram_archive.transcription - Transcription server unreachable (http_503); skipping this run"
+        ]
     );
     // The configured provider is not the server that answers.
     let s = MockServer::start().await;
@@ -700,9 +700,9 @@ async fn a_drain_logs_what_the_server_did() {
         .await
         .unwrap();
     assert_eq!(
-        said(),
+        said(&log),
         [
-            "WARN transcription: Transcription: TRANSCRIPTION_PROVIDER=akou but the server did not answer as akou with jobs; nothing sent, the media stays queued"
+            "WARNING - telegram_archive.transcription - Transcription: TRANSCRIPTION_PROVIDER=akou but the server did not answer as akou with jobs; nothing sent, the media stays queued"
         ]
     );
     // Two refused files end the run and name the settings to check.
@@ -716,11 +716,11 @@ async fn a_drain_logs_what_the_server_did() {
         .await
         .unwrap();
     assert_eq!(
-        said(),
+        said(&log),
         [
-            "WARN transcription: Transcription failed (http_422)",
-            "WARN transcription: Transcription failed (http_422)",
-            "WARN transcription: Transcription server refused 2 files and answered none this run; ending the run. Check TRANSCRIPTION_MODEL and TRANSCRIPTION_LANGUAGE",
+            "WARNING - telegram_archive.transcription - Transcription failed (http_422)",
+            "WARNING - telegram_archive.transcription - Transcription failed (http_422)",
+            "WARNING - telegram_archive.transcription - Transcription server refused 2 files and answered none this run; ending the run. Check TRANSCRIPTION_MODEL and TRANSCRIPTION_LANGUAGE",
             &summary(
                 "0 done, 0 copied, 2 failed, 0 skipped, 0 submitted, 0 refused, 0 unreachable, 0 sent back to download of 5 media"
             ),
@@ -735,9 +735,9 @@ async fn a_drain_logs_what_the_server_did() {
         .await
         .unwrap();
     assert_eq!(
-        said(),
+        said(&log),
         [
-            "WARN transcription: Transcription server refused the request (http_401); the media stays queued",
+            "WARNING - telegram_archive.transcription - Transcription server refused the request (http_401); the media stays queued",
             &summary(
                 "0 done, 0 copied, 0 failed, 0 skipped, 0 submitted, 1 refused, 0 unreachable, 0 sent back to download of 5 media"
             ),
@@ -752,13 +752,15 @@ async fn an_idle_drain_logs_only_a_debug_line() {
     let s = MockServer::start().await;
     let mut c = client(&s, json!({}));
     detect(&s).await;
-    lines::start();
+    let log = ta_say::capture();
     drain_transcriptions(&Memory::default(), 1, &mut c, &DrainSettings::default())
         .await
         .unwrap();
-    let said = said();
+    let said = said(&log);
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].starts_with("DEBUG transcription: Transcription drain: 0 done"));
+    assert!(
+        said[0].starts_with("DEBUG - telegram_archive.transcription - Transcription drain: 0 done")
+    );
 }
 
 /// 9.16.0 names the callback setting when akou does not accept its host, and
@@ -773,15 +775,15 @@ async fn a_refused_callback_and_a_wrong_answer_are_logged() {
     reply(&s, "POST", "/v1/jobs", 200, done).await;
     let refusal = json!({"error":{"code":"callback_not_allowed"}});
     reply(&s, "POST", "/v1/jobs", 403, refusal).await;
-    lines::start();
+    let log = ta_say::capture();
     drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
         .await
         .unwrap();
     assert_eq!(
-        said()[..2],
+        said(&log)[..2],
         [
-            "WARN transcription: Transcription job answered with other options than asked; stored as failed",
-            "WARN transcription: Transcription: akou refused TRANSCRIPTION_CALLBACK_URL (callback_not_allowed); add its host to the key's callback-host allowlist or unset it. Ending this run",
+            "WARNING - telegram_archive.transcription - Transcription job answered with other options than asked; stored as failed",
+            "WARNING - telegram_archive.transcription - Transcription: akou refused TRANSCRIPTION_CALLBACK_URL (callback_not_allowed); add its host to the key's callback-host allowlist or unset it. Ending this run",
         ]
     );
 }
@@ -797,14 +799,14 @@ async fn a_file_too_large_for_the_server_names_the_setting() {
         max_upload_mb: Some(25),
         ..Default::default()
     };
-    lines::start();
+    let log = ta_say::capture();
     drain_transcriptions(&q, 1, &mut c, &settings)
         .await
         .unwrap();
-    let said = said();
+    let said = said(&log);
     assert!(
         said[0].starts_with(
-            "WARN transcription: Transcription server refused a file as too large (HTTP 413)"
+            "WARNING - telegram_archive.transcription - Transcription server refused a file as too large (HTTP 413)"
         ) && said[0].contains("TRANSCRIPTION_MAX_UPLOAD_MB (25 MB)"),
         "{said:?}"
     );

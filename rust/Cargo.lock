@@ -4236,7 +4236,6 @@ name = "ta-capture"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "log",
  "serde_json",
  "sqlx",
  "ta-assets",
@@ -4262,7 +4261,6 @@ dependencies = [
  "futures-util",
  "hex",
  "jiff 1.1.1",
- "log",
  "qrcode",
  "rpassword",
  "rustix",
@@ -4414,7 +4412,6 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "jiff 1.1.1",
- "log",
  "regex",
  "rustix",
  "scraper",
@@ -4704,7 +4701,6 @@ dependencies = [
  "bytes",
  "hex",
  "hmac 0.13.0",
- "log",
  "mime_guess",
  "reqwest",
  "serde",

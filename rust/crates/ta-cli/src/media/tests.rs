@@ -705,9 +705,9 @@ async fn a_finished_backup_logs_its_duration_and_totals() {
 #[test]
 fn the_custom_emoji_pass_logs_its_counts() {
     use ta_assets::emoji::Counts;
-    crate::lines::start();
+    let log = ta_say::capture();
     emoji_done(Ok(Counts::default()));
-    assert!(crate::lines::take().is_empty());
+    assert!(log.take().is_empty());
     emoji_done(Ok(Counts {
         asked: 9,
         saved: 1,
@@ -721,14 +721,14 @@ fn the_custom_emoji_pass_logs_its_counts() {
     }));
     emoji_done(Err(sqlx::Error::PoolClosed));
     let failed = format!(
-        "WARN telegram_backup: Custom emoji fetch failed: {}",
+        "WARNING - telegram_archive.telegram_backup - Custom emoji fetch failed: {}",
         ta_backup::Error::from(sqlx::Error::PoolClosed)
     );
     assert_eq!(
-        crate::lines::take(),
+        log.take(),
         [
-            "INFO telegram_backup: Custom emoji: 1 saved, 2 already there, 1 unavailable, 2 skipped, 3 failed, 4 deferred",
-            "WARN telegram_backup: Custom emoji paused for 30s after a FloodWait; next run",
+            "INFO - telegram_archive.telegram_backup - Custom emoji: 1 saved, 2 already there, 1 unavailable, 2 skipped, 3 failed, 4 deferred",
+            "WARNING - telegram_archive.telegram_backup - Custom emoji paused for 30s after a FloodWait; next run",
             &failed,
         ]
     );

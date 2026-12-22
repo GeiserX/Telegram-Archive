@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::lines;
 use std::{sync::Mutex, time::Duration};
 use ta_schedule::runtime::Tick;
 
@@ -34,9 +33,9 @@ fn two_accounts() -> Config {
 
 /// The lines of one call.
 fn said(call: impl FnOnce()) -> Vec<String> {
-    lines::start();
+    let log = ta_say::capture();
     call();
-    lines::take()
+    log.take()
 }
 
 /// The scheduler's teardown as the jobs see it. Disconnecting account 1
@@ -177,66 +176,68 @@ fn the_scheduler_logs_the_steps_of_a_run() {
     for (step, expected) in [
         (
             Step::Connecting(1),
-            &["INFO scheduler: Establishing shared Telegram connection..."][..],
+            &["INFO - telegram_archive.scheduler - Establishing shared Telegram connection..."][..],
         ),
         (
             Step::Connected(1),
-            &["INFO scheduler: Shared connection established"],
+            &["INFO - telegram_archive.scheduler - Shared connection established"],
         ),
         (
             Step::Started,
             &[
-                "INFO scheduler: Backup scheduled with cron: 0 */6 * * *",
-                "INFO scheduler: Scheduler started successfully",
+                "INFO - telegram_archive.scheduler - Backup scheduled with cron: 0 */6 * * *",
+                "INFO - telegram_archive.scheduler - Scheduler started successfully",
             ],
         ),
         (
             Step::DrainEvery(Duration::from_secs(900)),
             &[
-                "INFO scheduler: Transcription drain every 15 minutes (TRANSCRIPTION_DRAIN_INTERVAL_MINUTES)",
+                "INFO - telegram_archive.scheduler - Transcription drain every 15 minutes (TRANSCRIPTION_DRAIN_INTERVAL_MINUTES)",
             ],
         ),
         (
             Step::DrainDelayed(Duration::from_secs(1800)),
             &[
-                "INFO scheduler: Transcription timer: the drain ended on the server's side; next timer drain in 30 minutes",
+                "INFO - telegram_archive.scheduler - Transcription timer: the drain ended on the server's side; next timer drain in 30 minutes",
             ],
         ),
         (
             Step::InitialBackup,
-            &["INFO scheduler: Running initial backup on startup..."],
+            &["INFO - telegram_archive.scheduler - Running initial backup on startup..."],
         ),
         (
             Step::InitialBackupDone(1),
-            &["INFO scheduler: Initial backup completed"],
+            &["INFO - telegram_archive.scheduler - Initial backup completed"],
         ),
         (
             Step::GapFill {
                 index: 1,
                 initial: true,
             },
-            &["INFO scheduler: Running initial gap-fill..."],
+            &["INFO - telegram_archive.scheduler - Running initial gap-fill..."],
         ),
         (
             Step::GapFill {
                 index: 1,
                 initial: false,
             },
-            &["INFO scheduler: Running post-backup gap-fill..."],
+            &["INFO - telegram_archive.scheduler - Running post-backup gap-fill..."],
         ),
         (
             Step::BackupDone {
                 failed: 0,
                 gap_errors: false,
             },
-            &["INFO scheduler: Scheduled backup completed successfully"],
+            &["INFO - telegram_archive.scheduler - Scheduled backup completed successfully"],
         ),
         (
             Step::BackupDone {
                 failed: 0,
                 gap_errors: true,
             },
-            &["WARN scheduler: Scheduled backup completed, but gap-fill had errors"],
+            &[
+                "WARNING - telegram_archive.scheduler - Scheduled backup completed, but gap-fill had errors",
+            ],
         ),
         // `Scheduled backup failed` is the line of this case.
         (
@@ -248,30 +249,32 @@ fn the_scheduler_logs_the_steps_of_a_run() {
         ),
         (
             Step::ListenerRetry(1),
-            &["WARN scheduler: Listener task not running, attempting restart..."],
+            &[
+                "WARNING - telegram_archive.scheduler - Listener task not running, attempting restart...",
+            ],
         ),
         (
             Step::ListenerStarting(1),
-            &["INFO scheduler: Starting real-time listener..."],
+            &["INFO - telegram_archive.scheduler - Starting real-time listener..."],
         ),
         (
             Step::ListenerStarted(1),
-            &["INFO scheduler: Real-time listener started successfully"],
+            &["INFO - telegram_archive.scheduler - Real-time listener started successfully"],
         ),
         (
             Step::ListenerStopping(1),
-            &["INFO scheduler: Stopping real-time listener..."],
+            &["INFO - telegram_archive.scheduler - Stopping real-time listener..."],
         ),
         (
             Step::ListenerStopped(1),
-            &["INFO scheduler: Real-time listener stopped"],
+            &["INFO - telegram_archive.scheduler - Real-time listener stopped"],
         ),
         (
             Step::Shutdown,
             &[
-                "INFO scheduler: Stopping scheduler...",
-                "INFO scheduler: Scheduler stopped",
-                "INFO scheduler: Shutdown requested; tearing down gracefully...",
+                "INFO - telegram_archive.scheduler - Stopping scheduler...",
+                "INFO - telegram_archive.scheduler - Scheduler stopped",
+                "INFO - telegram_archive.scheduler - Shutdown requested; tearing down gracefully...",
             ],
         ),
     ] {
@@ -280,14 +283,18 @@ fn the_scheduler_logs_the_steps_of_a_run() {
     let report = report::Report::new(&two_accounts());
     assert_eq!(
         said(|| report.step(Step::Connecting(2))),
-        ["INFO scheduler: [account 2] Establishing shared Telegram connection..."]
+        [
+            "INFO - telegram_archive.scheduler - [account 2] Establishing shared Telegram connection..."
+        ]
     );
     assert_eq!(
         said(|| report.step(Step::BackupDone {
             failed: 1,
             gap_errors: true
         })),
-        ["WARN scheduler: Scheduled backup completed, but 1 account(s) failed"]
+        [
+            "WARNING - telegram_archive.scheduler - Scheduled backup completed, but 1 account(s) failed"
+        ]
     );
 }
 
@@ -302,38 +309,44 @@ fn the_scheduler_logs_the_reason_of_a_failure() {
     };
     assert_eq!(
         because(Event::Tick(Tick::Run(due)), ""),
-        ["INFO scheduler: Scheduled backup starting..."]
+        ["INFO - telegram_archive.scheduler - Scheduled backup starting..."]
     );
     assert_eq!(
         because(Event::Tick(Tick::Busy(due)), ""),
-        ["WARN scheduler: Skipping scheduled backup because another backup is already running"]
+        [
+            "WARNING - telegram_archive.scheduler - Skipping scheduled backup because another backup is already running"
+        ]
     );
     assert_eq!(
         because(Event::Tick(Tick::Misfire(due)), ""),
         [
-            "WARN scheduler: Scheduled backup of 2026-01-02 03:00:00 UTC was missed and is not run now"
+            "WARNING - telegram_archive.scheduler - Scheduled backup of 2026-01-02 03:00:00 UTC was missed and is not run now"
         ]
     );
     assert!(because(Event::Tick(Tick::Waiting), "").is_empty());
     assert_eq!(
         because(Event::SweepFailed(1), "archive operation failed"),
-        ["ERROR scheduler: Scheduled backup failed: archive operation failed"]
+        ["ERROR - telegram_archive.scheduler - Scheduled backup failed: archive operation failed"]
     );
     assert_eq!(
         because(Event::SweepFailed(1), ""),
-        ["ERROR scheduler: Scheduled backup failed: not connected to Telegram"]
+        ["ERROR - telegram_archive.scheduler - Scheduled backup failed: not connected to Telegram"]
     );
     assert_eq!(
         because(Event::ListenerFailed(1), "rate limited for 30 seconds"),
-        ["ERROR scheduler: Failed to start listener: rate limited for 30 seconds"]
+        [
+            "ERROR - telegram_archive.scheduler - Failed to start listener: rate limited for 30 seconds"
+        ]
     );
     assert_eq!(
         because(Event::ListenerFailed(1), ""),
-        ["ERROR scheduler: Cannot start listener: not connected to Telegram"]
+        ["ERROR - telegram_archive.scheduler - Cannot start listener: not connected to Telegram"]
     );
     assert_eq!(
         because(Event::CloseListenerFailed(1), "it ended without an error"),
-        ["ERROR scheduler: Listener task died with error: it ended without an error"]
+        [
+            "ERROR - telegram_archive.scheduler - Listener task died with error: it ended without an error"
+        ]
     );
     // `ListenerFailed` gave the cause already.
     assert!(because(Event::CloseListenerFailed(1), "").is_empty());
@@ -342,22 +355,24 @@ fn the_scheduler_logs_the_reason_of_a_failure() {
             Event::ResolutionFailed(1),
             "archive database operation failed"
         ),
-        ["WARN scheduler: Could not resolve account rows yet: archive database operation failed"]
+        [
+            "WARNING - telegram_archive.scheduler - Could not resolve account rows yet: archive database operation failed"
+        ]
     );
     assert_eq!(
         because(Event::HeartbeatFailed, ""),
-        ["WARN scheduler: Could not write heartbeat"]
+        ["WARNING - telegram_archive.scheduler - Could not write heartbeat"]
     );
     // The failure of the startup backup says so, until a tick runs one.
     said(|| report.step(Step::InitialBackup));
     assert_eq!(
         because(Event::SweepFailed(1), "archive operation failed"),
-        ["ERROR scheduler: Initial backup failed: archive operation failed"]
+        ["ERROR - telegram_archive.scheduler - Initial backup failed: archive operation failed"]
     );
     because(Event::Tick(Tick::Run(due)), "");
     assert_eq!(
         because(Event::SweepFailed(1), "archive operation failed"),
-        ["ERROR scheduler: Scheduled backup failed: archive operation failed"]
+        ["ERROR - telegram_archive.scheduler - Scheduled backup failed: archive operation failed"]
     );
     let report = report::Report::new(&two_accounts());
     assert_eq!(
@@ -365,7 +380,7 @@ fn the_scheduler_logs_the_reason_of_a_failure() {
             &Event::SweepFailed(2),
             Some("archive operation failed".into())
         )),
-        ["ERROR scheduler: account 2 failed: archive operation failed"]
+        ["ERROR - telegram_archive.scheduler - account 2 failed: archive operation failed"]
     );
 }
 
@@ -378,14 +393,14 @@ fn the_listen_command_logs_why_an_account_ended() {
     };
     assert_eq!(
         said(Event::ListenerFailed(1), Some("not connected to Telegram")),
-        ["ERROR listener: account 1 failed: not connected to Telegram"]
+        ["ERROR - telegram_archive.listener - account 1 failed: not connected to Telegram"]
     );
     assert_eq!(
         said(
             Event::CloseListenerFailed(1),
             Some("archive operation failed")
         ),
-        ["ERROR listener: account 1: Listener error: archive operation failed"]
+        ["ERROR - telegram_archive.listener - account 1: Listener error: archive operation failed"]
     );
     assert!(said(Event::ListenerFailed(1), None).is_empty());
 }
@@ -397,20 +412,22 @@ fn a_gap_fill_with_errors_gives_the_count_or_the_cause() {
     assert!(said(|| report.gaps(1, &Ok((0, 5)))).is_empty());
     assert_eq!(
         said(|| report.gaps(1, &Ok((2, 5)))),
-        ["WARN scheduler: Gap-fill completed with 2 error(s) (5 messages recovered)"]
+        [
+            "WARNING - telegram_archive.scheduler - Gap-fill completed with 2 error(s) (5 messages recovered)"
+        ]
     );
     assert_eq!(
         said(|| report.gaps(1, &failed)),
-        ["ERROR scheduler: Gap-fill failed: archive operation failed"]
+        ["ERROR - telegram_archive.scheduler - Gap-fill failed: archive operation failed"]
     );
     said(|| report.step(Step::InitialBackup));
     assert_eq!(
         said(|| report.gaps(1, &Ok((2, 5)))),
-        ["WARN scheduler: Initial gap-fill completed with 2 error(s)"]
+        ["WARNING - telegram_archive.scheduler - Initial gap-fill completed with 2 error(s)"]
     );
     assert_eq!(
         said(|| report.gaps(1, &failed)),
-        ["ERROR scheduler: Initial gap-fill failed: archive operation failed"]
+        ["ERROR - telegram_archive.scheduler - Initial gap-fill failed: archive operation failed"]
     );
 }
 
@@ -451,22 +468,20 @@ fn the_scheduler_logs_its_settings_at_start() {
 fn a_stop_signal_is_logged_by_its_number() {
     assert_eq!(
         said(|| signalled(15)),
-        ["INFO scheduler: Received signal 15, shutting down gracefully..."]
+        ["INFO - telegram_archive.scheduler - Received signal 15, shutting down gracefully..."]
     );
 }
 
 #[tokio::test]
 async fn a_reconnect_is_logged_with_its_result() {
-    let lost = "WARN connection: Connection lost, reconnecting...";
-    let back = "INFO connection: Reconnected";
-    lines::start();
+    let lost = "WARNING - telegram_archive.connection - Connection lost, reconnecting...";
+    let back = "INFO - telegram_archive.connection - Reconnected";
+    let log = ta_say::capture();
     reconnecting(true, async { Ok(()) }).await.unwrap();
-    assert_eq!(lines::take(), [lost, back]);
+    assert_eq!(log.take(), [lost, back]);
     reconnecting(false, async { Ok(()) }).await.unwrap();
-    assert_eq!(lines::take(), [back]);
+    assert_eq!(log.take(), [back]);
     // The reason of a failed one is in the line of the job that needed it.
-    assert!(
-        reconnecting(true, async { Err(JobError) }).await.is_err()
-    );
-    assert_eq!(lines::take(), [lost]);
+    assert!(reconnecting(true, async { Err(JobError) }).await.is_err());
+    assert_eq!(log.take(), [lost]);
 }

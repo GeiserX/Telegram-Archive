@@ -6,23 +6,20 @@ use std::{fs, path::Path};
 use ta_import::*;
 use tempfile::tempdir;
 
-#[path = "../../ta-say/tests/common/lines.rs"]
-mod lines;
-
 fn message(id: i64) -> Value {
     json!({"id":id,"date_unixtime":0,"from":"Private Person","from_id":"user3","text":"private text"})
 }
 
 fn run(root: &Path, export: &str, options: &Options) -> Vec<String> {
     fs::write(root.join("result.json"), export).unwrap();
-    lines::start();
+    let log = ta_say::capture();
     let done = import(
         &mut MemoryStore::default(),
         root,
         &root.join("media"),
         options,
     );
-    let said = lines::take();
+    let said = log.take();
     done.unwrap();
     assert!(
         !said.iter().any(|l| l.to_lowercase().contains("private p")
@@ -53,11 +50,11 @@ fn an_import_logs_its_chats_progress_and_totals() {
     assert_eq!(
         run(dir.path(), &export, &options()),
         [
-            "INFO telegram_import: Reading result.json...",
-            "WARN telegram_import: Skipping a chat entry with no ID",
-            "INFO telegram_import: Importing chat (type: personal_chat)",
-            "INFO telegram_import:   Progress: 2 messages",
-            "INFO telegram_import: Imported 3 messages and 0 media files",
+            "INFO - telegram_archive.telegram_import - Reading result.json...",
+            "WARNING - telegram_archive.telegram_import - Skipping a chat entry with no ID",
+            "INFO - telegram_archive.telegram_import - Importing chat (type: personal_chat)",
+            "INFO - telegram_archive.telegram_import -   Progress: 2 messages",
+            "INFO - telegram_archive.telegram_import - Imported 3 messages and 0 media files",
         ]
     );
     let dry = Options {
@@ -67,7 +64,7 @@ fn an_import_logs_its_chats_progress_and_totals() {
     let said = run(dir.path(), &export, &dry);
     assert_eq!(
         said.last().unwrap(),
-        "INFO telegram_import: Would import 3 messages and 0 media files"
+        "INFO - telegram_archive.telegram_import - Would import 3 messages and 0 media files"
     );
 }
 
@@ -87,15 +84,15 @@ fn an_import_logs_what_it_leaves_out() {
     assert_eq!(
         run(dir.path(), &export, &options()),
         [
-            "INFO telegram_import: Reading result.json...",
-            "WARN telegram_import: personal_information not seen before chats \u{2014} messages will carry no is_outgoing flag",
-            "INFO telegram_import: Importing chat (type: unknown)",
-            "WARN telegram_import: Skipping message 9: no valid date",
-            "WARN telegram_import: Skipping a message without a valid ID",
-            "WARN telegram_import: Skipping imported media outside the export root or missing from the export",
-            "INFO telegram_import:   Progress: 2 messages",
-            "WARN telegram_import: Export starts at message id 8, not the chat head - sweep cursor left unchanged so the next backup run can still fetch the older history",
-            "INFO telegram_import: Imported 2 messages and 0 media files",
+            "INFO - telegram_archive.telegram_import - Reading result.json...",
+            "WARNING - telegram_archive.telegram_import - personal_information not seen before chats \u{2014} messages will carry no is_outgoing flag",
+            "INFO - telegram_archive.telegram_import - Importing chat (type: unknown)",
+            "WARNING - telegram_archive.telegram_import - Skipping message 9: no valid date",
+            "WARNING - telegram_archive.telegram_import - Skipping a message without a valid ID",
+            "WARNING - telegram_archive.telegram_import - Skipping imported media outside the export root or missing from the export",
+            "INFO - telegram_archive.telegram_import -   Progress: 2 messages",
+            "WARNING - telegram_archive.telegram_import - Export starts at message id 8, not the chat head - sweep cursor left unchanged so the next backup run can still fetch the older history",
+            "INFO - telegram_archive.telegram_import - Imported 2 messages and 0 media files",
         ]
     );
 }
@@ -108,7 +105,7 @@ fn an_html_import_logs_the_number_of_files() {
         r#"<div class="page_header"><div class="text bold">Private Person</div></div><div class="history"></div>"#,
     )
     .unwrap();
-    lines::start();
+    let log = ta_say::capture();
     let options = Options {
         chat_id_override: Some(4),
         ..options()
@@ -120,8 +117,8 @@ fn an_html_import_logs_the_number_of_files() {
         &options,
     );
     assert_eq!(
-        lines::take()[0],
-        "INFO telegram_import: Detected HTML export format (1 file(s))"
+        log.take()[0],
+        "INFO - telegram_archive.telegram_import - Detected HTML export format (1 file(s))"
     );
 }
 
@@ -138,11 +135,11 @@ fn a_resumed_import_logs_the_finished_chats() {
     let mut db = MemoryStore::default();
     let media = dir.path().join("media");
     assert!(import(&mut Interrupted(&mut db), dir.path(), &media, &options()).is_err());
-    lines::start();
+    let log = ta_say::capture();
     import(&mut db, dir.path(), &media, &options()).unwrap();
     assert_eq!(
-        lines::take()[1],
-        "INFO telegram_import: Resuming interrupted import: 1 chat(s) already complete"
+        log.take()[1],
+        "INFO - telegram_archive.telegram_import - Resuming interrupted import: 1 chat(s) already complete"
     );
 }
 

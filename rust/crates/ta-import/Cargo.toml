@@ -22,4 +22,4 @@ thiserror = "2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-log = "0.4"
+ta-say = { path = "../ta-say", features = ["test-log"] }
