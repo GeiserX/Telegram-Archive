@@ -330,3 +330,48 @@ async fn replay_reports_zero_new_messages() {
     assert_eq!(report.messages_read, 3);
     assert_eq!(report.messages, 0, "replayed rows counted as new");
 }
+
+// The second try of a chat reads the same messages again. That is one run, so
+// a message that fails twice there keeps its place, and the chat counts once.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_second_try_in_the_same_run_gives_up_no_message_on_postgres() {
+    let root = tempfile::tempdir().unwrap();
+    let (_cluster, db) = people::postgres().await;
+    let a = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "CREATE SEQUENCE cuts;
+        CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+            IF nextval(''cuts'')=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+            RETURN NEW; END';
+        CREATE TRIGGER cut BEFORE INSERT ON messages FOR EACH ROW
+            WHEN (NEW.id=5) EXECUTE FUNCTION cut()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let rows = vec![message(1), broken(2), message(3), message(4), message(5)];
+    let mut c = client(scripted(rows), &db, a.account_id(), &cfg);
+    let report = c.run(&a).await.unwrap();
+    assert_eq!(c.source.starts.lock().unwrap().len(), 2);
+    assert_eq!(
+        (report.dialogs, report.completed, report.unfinished),
+        (1, vec![CHAT], vec![])
+    );
+    assert_eq!(cursor(&db, a.account_id()).await, 1);
+    let kept = record(&db, a.account_id()).await.unwrap();
+    assert_eq!((&kept["frozen_id"], &kept["runs"]), (&json!(2), &json!(1)));
+    assert_eq!(kept["given_up_ids"], json!([]));
+    let stored: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, [1, 3, 4, 5]);
+}

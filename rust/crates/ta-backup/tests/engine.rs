@@ -918,7 +918,7 @@ async fn postgres_capture() {
     a_long_wait_costs_one_chat(&db, &a).await;
     the_flag_outlives_the_messages(&db, &a).await;
     a_version_that_fails_costs_only_itself(&db, &a).await;
-    a_cut_connection_costs_one_chat(pool, &db, &a).await;
+    a_cut_connection_costs_no_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
     db.close().await;
@@ -4044,6 +4044,7 @@ async fn one_chat_fails(db: &Database, a: &Archive) {
         }
         let mut client = three_chats();
         a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(client.starts, [0, 0, 0], "refused rows are not tried again");
         let expected: Vec<_> = [44_i64, 45, 46]
             .map(|chat| {
                 let from = broken.iter().find(|b| b.0 == chat).map_or(6, |b| b.1);
@@ -4296,36 +4297,82 @@ async fn a_rejected_session_leaves_the_run_unfinished() {
     assert_eq!(flag(&db).await, "0");
 }
 
-/// The server ends the connection once, in the middle of a page.
+/// The server ends the connection at the third message of the first chat. As in
+/// 9.x, one cut costs no chat: it is tried once more after the others.
 #[cfg(unix)]
-async fn a_cut_connection_costs_one_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
-    sql(
-        db,
-        "CREATE SEQUENCE cuts;
-        CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
-            IF nextval(''cuts'')=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
-            RETURN NEW; END';
-        CREATE TRIGGER cut BEFORE INSERT ON messages FOR EACH ROW
-            WHEN (NEW.chat_id=44 AND NEW.id=3) EXECUTE FUNCTION cut()"
-            .into(),
-    )
-    .await;
-    let mut client = three_chats();
+async fn a_cut_connection_costs_no_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
     let two = 2.try_into().unwrap();
-    a.sweep(&mut client, time(), two).await.unwrap();
-    let cuts: i64 = sqlx::query_scalar("SELECT last_value FROM cuts")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let (chats, ..) = saved(db).await;
-    assert_eq!(
-        (cuts, &chats[1..]),
-        (1, &[(45, 5, 5, 5, 5), (46, 5, 5, 5, 5)][..])
-    );
-    a.sweep(&mut client, time(), two).await.unwrap();
-    let full = [44, 45, 46].map(|chat| (chat, 5, 5, 5, 5)).to_vec();
-    assert_eq!(saved(db).await, (full, 15, "0".into()));
-    sql(db, "DROP TRIGGER cut ON messages".into()).await;
+    let full = |chat| (chat, 5, 5, 5, 5);
+    let first_row = "BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=3)";
+    // The moment, how often the server cuts, and what the first chat keeps.
+    for (moment, cuts, kept) in [
+        (first_row, 1, 5),
+        (
+            "BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=4)",
+            1,
+            5,
+        ),
+        (
+            "BEFORE INSERT OR UPDATE ON sync_status FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.last_message_id=4)",
+            1,
+            5,
+        ),
+        (
+            "AFTER INSERT ON messages DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=4)",
+            1,
+            5,
+        ),
+        // A second failure is final until the next backup.
+        (first_row, 2, 2),
+    ] {
+        empty(db).await;
+        let constraint = if moment.contains("DEFERRED") {
+            "CONSTRAINT"
+        } else {
+            ""
+        };
+        sql(
+            db,
+            format!(
+                "CREATE SEQUENCE cuts;
+                CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+                    IF nextval(''cuts'')<={cuts} THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+                    RETURN NEW; END';
+                CREATE {constraint} TRIGGER cut {moment} EXECUTE FUNCTION cut()"
+            ),
+        )
+        .await;
+        let mut client = three_chats();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        let reached: i64 = sqlx::query_scalar("SELECT last_value FROM cuts")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(reached >= cuts, "{moment}");
+        // One more try, from the last stored page.
+        assert_eq!(client.starts, [0, 0, 0, 2], "{moment}");
+        let first = (44, kept, kept, kept, kept as i32);
+        assert_eq!(
+            saved(db).await,
+            (vec![first, full(45), full(46)], kept + 10, "0".into()),
+            "{moment}"
+        );
+        a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(
+            saved(db).await,
+            ([44, 45, 46].map(full).to_vec(), 15, "0".into())
+        );
+        let table = if moment.contains("sync_status") {
+            "sync_status"
+        } else {
+            "messages"
+        };
+        sql(
+            db,
+            format!("DROP TRIGGER cut ON {table}; DROP FUNCTION cut(); DROP SEQUENCE cuts"),
+        )
+        .await;
+    }
     empty(db).await;
 }
 
@@ -4335,7 +4382,7 @@ async fn a_lost_database_ends_the_sweep_at_its_first_chat() {
     let mut client = three_chats();
     client.lost = Some(db);
     let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
-    assert!(matches!(result, Err(Error::Database)), "{result:?}");
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
     assert_eq!(client.starts, [0], "the next chat did start");
 }
 

@@ -310,6 +310,8 @@ struct TelegramClient<'a, S> {
     failure: Option<CaptureError>,
     rich_paused: Option<Instant>,
     descriptions_paused: bool,
+    /// Messages that failed in this run. See [failures::Progress::failed].
+    held: HashSet<(i64, i64)>,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -344,6 +346,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             failure: None,
             rich_paused: None,
             descriptions_paused: false,
+            held: HashSet::new(),
             previews: Previews::history(),
         }
     }
@@ -521,7 +524,11 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                     h.ready.push_back((mapped, fields, location));
                 }
                 Ok(None) => return Err(Error::Invalid),
-                Err(Error::Invalid) => h.progress.failed(&self.store, h.chat, id).await,
+                Err(Error::Invalid) => {
+                    h.progress
+                        .failed(&self.store, h.chat, id, &mut self.held)
+                        .await
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -678,7 +685,11 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
-        self.report.unfinished.push(chat);
+        // A second try is not another chat.
+        if !self.report.unfinished.contains(&chat) {
+            self.report.unfinished.push(chat);
+            self.report.dialogs += 1;
+        }
         let after = i32::try_from(after).map_err(|_| Error::Invalid)?;
         if after < 0 {
             return Err(Error::Invalid);
@@ -749,7 +760,6 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         {
             self.live_migrations.insert(chat, target);
         }
-        self.report.dialogs += 1;
         Ok(())
     }
 

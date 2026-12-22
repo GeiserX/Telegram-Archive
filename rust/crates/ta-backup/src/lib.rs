@@ -9,7 +9,7 @@ mod store;
 use chrono::NaiveDateTime;
 use indexmap::IndexMap;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -44,6 +44,8 @@ pub enum Error {
     Invalid,
     #[error("archive database operation failed")]
     Database,
+    #[error("connection to the archive database lost")]
+    Disconnected,
     #[error("media storage operation failed")]
     Storage,
     #[error("incomplete document")]
@@ -74,8 +76,12 @@ impl Error {
 }
 
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Database
+    fn from(e: sqlx::Error) -> Self {
+        if ta_db::is_unavailable_sqlx_error(&e) {
+            Self::Disconnected
+        } else {
+            Self::Database
+        }
     }
 }
 impl From<std::io::Error> for Error {
@@ -562,15 +568,14 @@ impl Archive {
         }
         let mut seen = HashSet::new();
         let mut senders = HashMap::new();
-        for (peer, archived) in regular
+        let mut chats: VecDeque<_> = regular
             .into_iter()
-            .map(|p| (p, false))
-            .chain(archived.into_iter().map(|p| (p, true)))
-        {
+            .map(|p| (p, false, true))
+            .chain(archived.into_iter().map(|p| (p, true, true)))
+            .filter(|(peer, ..)| seen.insert(peer.id))
+            .collect();
+        while let Some((peer, archived, first)) = chats.pop_front() {
             let chat = peer.id;
-            if !seen.insert(chat) {
-                continue;
-            }
             // As 9.x (telegram_backup.py:1846), an error costs only its chat,
             // whose cursor stays at its last stored page. A stop and a
             // rejected session still end the sweep.
@@ -579,15 +584,26 @@ impl Archive {
                 .await
             {
                 Err(e) if !e.ends_the_run() => {
+                    let again = first && matches!(e, Error::Disconnected);
+                    let next = if again {
+                        " It runs once more after the other chats."
+                    } else {
+                        ""
+                    };
                     ta_say::say!(
                         Error,
                         "telegram_backup",
-                        "Error backing up chat {chat}: {e}."
+                        "Error backing up chat {chat}: {e}.{next}"
                     );
                     // A lost database fails every other chat too, each after
                     // the full wait for a connection.
-                    if matches!(e, Error::Database) {
+                    if matches!(e, Error::Database | Error::Disconnected) {
                         self.reachable().await?;
+                    }
+                    // 9.x repeats the write in place, so one short cut costs
+                    // no chat there. The second try goes on at the cursor.
+                    if again {
+                        chats.push_back((peer, archived, false));
                     }
                 }
                 result => result?,
