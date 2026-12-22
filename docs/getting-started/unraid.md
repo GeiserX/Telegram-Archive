@@ -61,9 +61,9 @@ Install `Archive-TG Viewer` and point **Backups** at the same `/mnt/user/appdata
 
 ## Upgrade and rollback
 
-1. On 9.14.2, disable automatic starts and stop both containers. Save the templates, settings and [a verified backup](../operations/backup-and-restore.md) of the session and backups folders and any external database.
+1. On the 9.x release you ran before (9.14.2 or later; 9.15.1 is the latest), disable automatic starts and stop both containers. Save the templates, settings and [a verified backup](../operations/backup-and-restore.md) of the session and backups folders and any external database.
 2. Keep the paths and account names. Set both repositories to `:10`. Start the archiver first. It imports the login automatically. Check the migration and accounts before starting the viewer.
-3. To roll back, stop both containers and restore the saved 9.14.2 templates and Telegram login files. If you restore the untouched database and matching media, start the archiver and then the viewer. If you keep a database written by 10.0, revoke all viewer logins first.
+3. To roll back, stop both containers and restore the saved 9.x templates (the 9.14.2 or later release you ran before) and Telegram login files. If you restore the untouched database and matching media, start the archiver and then the viewer. If you keep a database written by 10.0, revoke all viewer logins first.
 
 ### Revoke viewer logins without Compose
 
@@ -73,10 +73,10 @@ Keep the archiver and every viewer stopped. Run the following commands in the Un
 curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0/scripts/prepare_viewer_rollback.py
 docker run --rm -i --entrypoint python \
   -v /mnt/user/appdata/telegram-archive/backups:/data/backups \
-  drumsergio/telegram-archive-viewer:9.14.2 - --revoke-all < prepare_viewer_rollback.py
+  drumsergio/telegram-archive-viewer:9.15.1 - --revoke-all < prepare_viewer_rollback.py
 ```
 
-If either command fails, leave both containers stopped. After a successful check, start the 9.14.2 viewer, verify access and resume the archiver. Everyone must sign in to the viewer again.
+Replace `9.15.1` with your own 9.x tag (9.14.2 or later) if different. If either command fails, leave both containers stopped. After a successful check, start the 9.x viewer, verify access and resume the archiver. Everyone must sign in to the viewer again.
 
 ## When something goes wrong
 

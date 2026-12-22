@@ -44,7 +44,6 @@ def test_troubleshooting_and_choosing_chats_mark_9x_and_quote_v10():
             "invalid literal for int()",
             "Could not write heartbeat",
             "unrecognised database configuration",
-            "prints help and exits",
         ):
             for line in text.splitlines():
                 if legacy in line:

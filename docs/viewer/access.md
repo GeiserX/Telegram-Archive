@@ -270,7 +270,7 @@ With the `email` claim, an address is refused only when the provider sends `emai
 !!! danger "The provider decides who may sign in"
     The viewer does not keep its own list of who may sign in. Every identity the issuer authenticates gets an account, so the provider's access policy for this client is the only gate: an Authentik application policy, a Keycloak client role, a Cloudflare Access policy or a Google Workspace app set to Internal. With a public issuer such as `https://accounts.google.com` and `OIDC_DEFAULT_ACCESS=all`, anyone with an account at that provider can read every chat.
 
-In 10.0, the viewer checks the ID token signature in addition to issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie. Your provider must advertise `jwks_uri` together with `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, sign with `HS256` using an `OIDC_CLIENT_SECRET` of at least 32 characters (9.15.1 did not verify the ID token signature and accepted providers without those fields or with shorter secrets).
+In 10.0, the viewer checks the ID token signature in addition to issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie. Your provider must advertise `jwks_uri` together with `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, sign with `HS256` using an `OIDC_CLIENT_SECRET` of at least 32 bytes (32 ASCII characters) (9.15.1 did not verify the ID token signature and accepted providers without those fields or with shorter secrets).
 
 ## The audit log
 

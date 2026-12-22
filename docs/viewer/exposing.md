@@ -57,6 +57,7 @@ Every route not listed here needs a session, a share-token session or a proxy lo
 | `/api/login` | Password login. |
 | `/api/logout` | Ends the current session. |
 | `/auth/token` | Share token login. |
+| `/api/oidc/login`, `/api/oidc/callback` | OpenID Connect sign-in start and callback (available only when OIDC is configured). |
 | `/api/push/config` | The notification mode and the public Web Push key. |
 | `/api/notifications/settings` | Whether notifications are on. |
 | `/internal/push` | Live events from the backup. Loopback and private addresses only. |
