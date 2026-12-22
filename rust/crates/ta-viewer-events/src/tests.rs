@@ -2509,16 +2509,24 @@ async fn displayed_never_rewrites_bare_id_when_other_form_configured() {
     .execute(&pool)
     .await
     .unwrap();
-    let mut settings = app.settings.clone();
-    settings.display = Some(vec![811, -811]);
-    let app_fwd = App::new(app.db.clone(), settings);
+    let app_fwd = App::new(
+        app.db.clone(),
+        Settings {
+            display: Some(vec![811, -811]),
+            ..settings()
+        },
+    );
     assert!(
         !app_fwd.displayed(-1_000_000_000_811).await.unwrap(),
         "7,-7 must never expose unconfigured channel -1000000000811"
     );
-    let mut settings_rev = app.settings.clone();
-    settings_rev.display = Some(vec![-811, 811]);
-    let app_rev = App::new(app.db.clone(), settings_rev);
+    let app_rev = App::new(
+        app.db.clone(),
+        Settings {
+            display: Some(vec![-811, 811]),
+            ..settings()
+        },
+    );
     assert!(
         !app_rev.displayed(-1_000_000_000_811).await.unwrap(),
         "-7,7 must never expose unconfigured channel -1000000000811"
