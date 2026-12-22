@@ -367,15 +367,31 @@ async fn mapped_grants_reserved_names_and_removed_admin() {
         "password",
         "proxy",
     ] {
-        failed(
-            &finish(&a, &p, json!({"email":name}), false).await,
-            "refused",
+        let lines = crate::log::capture(|| async {
+            failed(
+                &finish(&a, &p, json!({"email":name}), false).await,
+                "refused",
+            );
+        })
+        .await;
+        assert_eq!(
+            lines,
+            vec!["WARNING - OIDC login refused for a configured identity"],
+            "expected one refusal warning for {name}, got: {lines:?}"
         );
     }
     for name in ["admin", "boss"] {
-        failed(
-            &finish(&a, &p, json!({"email":name}), true).await,
-            "refused",
+        let lines = crate::log::capture(|| async {
+            failed(
+                &finish(&a, &p, json!({"email":name}), true).await,
+                "refused",
+            );
+        })
+        .await;
+        assert_eq!(
+            lines,
+            vec!["WARNING - OIDC login refused for a configured identity"],
+            "expected one refusal warning for viewer-only master {name}, got: {lines:?}"
         );
     }
     let reader = session(&finish(&a, &p, json!({"email":"Delegate"}), true).await);
@@ -389,9 +405,17 @@ async fn mapped_grants_reserved_names_and_removed_admin() {
         &db,
         "UPDATE viewer_accounts SET is_active=0 WHERE username='reader'"
     );
-    failed(
-        &finish(&a, &p, json!({"email":"delegate"}), false).await,
-        "disabled",
+    let disabled_lines = crate::log::capture(|| async {
+        failed(
+            &finish(&a, &p, json!({"email":"delegate"}), false).await,
+            "disabled",
+        );
+    })
+    .await;
+    assert_eq!(
+        disabled_lines,
+        vec!["WARNING - OIDC login refused for a configured identity"],
+        "expected one refusal warning for disabled account, got: {disabled_lines:?}"
     );
     request(&a, "/private", "", &[("cookie", &reader)], 401).await;
     let boss = session(&finish(&a, &p, json!({"email":"Boss"}), false).await);
