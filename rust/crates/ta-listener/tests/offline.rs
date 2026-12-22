@@ -844,7 +844,10 @@ async fn heartbeat_retries_and_cleans_only_its_own_account() {
     sqlx::query("CREATE TRIGGER fail_beat BEFORE INSERT ON metadata WHEN NEW.key='listener_heartbeat_account_2' BEGIN SELECT RAISE(ABORT,'retry'); END").execute(&p).await.unwrap();
     let shutdown = async {
         idle.0.notified().await;
-        assert_ne!(meta(&p, "listener_active_since_account_2").await, "");
+        let since = meta(&p, "listener_active_since_account_2").await;
+        let start = chrono::DateTime::parse_from_rfc3339(&since).unwrap();
+        assert!(since.ends_with('Z'), "{since}");
+        assert!((chrono::Utc::now() - start.to_utc()).num_seconds().abs() < 60);
         sqlx::query("DROP TRIGGER fail_beat")
             .execute(&p)
             .await

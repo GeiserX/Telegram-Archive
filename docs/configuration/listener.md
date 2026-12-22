@@ -191,7 +191,7 @@ archive-tg status --json | jq -r '.listeners[] | select(.active) | "\(.account_i
 
 Alert when the time printed for an account is older than your limit, or `null` while the listener has been active for longer than it.
 
-`active_since`, `last_update_at` and `last_rate_limit_at` are UTC timestamps with a trailing `Z`. During a repeated local hour, the start time uses the first occurrence.
+`active_since`, `last_update_at` and `last_rate_limit_at` are UTC timestamps with a trailing `Z`. A start time that 9.x wrote has no zone. It is read in the local time zone of the process that shows it, and during a repeated local hour as the first occurrence.
 
 When a listener stops, it logs counters for edits, deletions, new messages and the rate limiter. The edit counters are:
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Error, Listener, Result, Stats};
-use chrono::{Local, Utc};
+use chrono::{SecondsFormat, Utc};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -121,7 +121,8 @@ impl<'a> Listener<'a> {
         status
             .write(
                 "listener_active_since",
-                Local::now().naive_local().format("%FT%T%.6f").to_string(),
+                // With its zone: the viewer can run in another one.
+                Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
             )
             .await;
         status.flush(&self.stats, true).await;
