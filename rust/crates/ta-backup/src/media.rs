@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 
 pub(super) const HISTORY_TRIES: usize = 3;
 
@@ -411,7 +411,7 @@ fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
 }
 
 fn copy_new(target: &Path, path: &Path) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::Storage)?)?;
+    let mut tmp = ta_files::builder().tempfile_in(path.parent().ok_or(Error::Storage)?)?;
     std::io::copy(&mut fs::File::open(target)?, &mut tmp)?;
     tmp.as_file().sync_all()?;
     ta_files::publish(tmp.into_temp_path(), path)?;
@@ -422,7 +422,7 @@ fn copy_new(target: &Path, path: &Path) -> Result<()> {
 pub(super) async fn save_bytes(path: &Path, bytes: Vec<u8>) -> Result<()> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::Storage)?)?;
+        let mut tmp = ta_files::builder().tempfile_in(path.parent().ok_or(Error::Storage)?)?;
         tmp.write_all(&bytes)?;
         ta_files::publish(tmp.into_temp_path(), &path)?;
         Ok(())
@@ -692,7 +692,7 @@ impl Destination {
             // Never replace an unrelated blob in a conflicting archive.
             if stage.publish(&target).is_err()
                 && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
-                // An empty file is what a kill leaves on a disk without links.
+                // 9.x fills an empty shared file, for example after a power cut.
                 && complete(&target, &stage.path()).is_err()
             {
                 return Err(Error::Storage);
@@ -1019,6 +1019,29 @@ mod tests {
         fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
         std::os::unix::fs::symlink(dir.path().join("gone"), media.join("44")).unwrap();
         assert_eq!(disk_size(&media), 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_files_get_the_mode_of_any_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bytes, copy) = (dir.path().join("bytes"), dir.path().join("copy"));
+        save_bytes(&bytes, vec![1]).await.unwrap();
+        copy_new(&bytes, &copy).unwrap();
+        ta_files::testing::assert_plain_mode(&bytes);
+        ta_files::testing::assert_plain_mode(&copy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_follow_the_umask() {
+        ta_files::testing::under_umasks(&[concat!(
+            module_path!(),
+            "::saved_files_get_the_mode_of_any_new_file"
+        )
+        .split_once("::")
+        .unwrap()
+        .1]);
     }
 
     #[cfg(unix)]

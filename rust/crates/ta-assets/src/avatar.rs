@@ -116,7 +116,7 @@ impl Avatar {
             expected_bytes: None,
             max_bytes: 8 * 1024 * 1024,
         };
-        receive(request, &path, 1, save).await?;
+        receive(request, &path, 1, true, save).await?;
         Ok(())
     }
 }

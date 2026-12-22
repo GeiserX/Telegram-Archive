@@ -75,6 +75,11 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     let media = root.join("media");
     write(root, vec![row(1)]);
     let mut db = MemoryStore::default();
+    let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let source = fs::File::options()
+        .write(true)
+        .open(root.join("files/item.bin"));
+    source.unwrap().set_modified(date).unwrap();
     import(&mut db, root, &media, &Options::default()).unwrap();
     let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
     assert_eq!(file.id, "import_4_1");
@@ -82,6 +87,9 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     assert_eq!(file.file_path, "4/import_4_1_item.bin");
     let abs = media.join(&file.file_path);
     assert_eq!(fs::read(&abs).unwrap(), b"test");
+    assert_eq!(abs.metadata().unwrap().modified().unwrap(), date);
+    #[cfg(unix)]
+    ta_files::testing::assert_plain_mode(&abs);
     assert!(file.reusable(&media));
     assert_eq!(
         resolve_stored_media_path(root, abs.to_str().unwrap()),
@@ -138,6 +146,12 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     let replay = import(&mut db, root, &media, &opts).unwrap();
     assert_eq!(replay.total_media, 0);
     assert_eq!(db.media[&(key(), 1)].len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_follow_the_umask() {
+    ta_files::testing::under_umasks(&["imported_bytes_natural_keys_and_adoption_are_scoped"]);
 }
 
 #[test]

@@ -1335,3 +1335,39 @@ fn refusal_identifies_the_populated_chat_and_count() {
         "{error}"
     );
 }
+
+/// 9.x warns about each media file it cannot store and goes on.
+#[test]
+fn media_that_cannot_be_stored_is_a_warning() {
+    let tmp = tempdir().unwrap();
+    let (export, media) = (tmp.path().join("export"), tmp.path().join("media"));
+    fs::create_dir(&export).unwrap();
+    fs::create_dir(&media).unwrap();
+    fs::write(export.join("a.bin"), b"synthetic").unwrap();
+    // A file where the chat folder goes stops every copy.
+    fs::write(media.join("4"), b"").unwrap();
+    fs::write(
+        export.join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[
+            {"id":1,"date_unixtime":0,"file":"a.bin"},
+            {"id":2,"date_unixtime":0,"file":"gone.bin"},
+            {"id":3,"date_unixtime":0,"file":"also-gone.bin"}]}"#,
+    )
+    .unwrap();
+    let mut db = MemoryStore::default();
+    let summary = import(&mut db, &export, &media, &Options::default()).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (3, 0));
+    let warnings = &summary.warnings;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.starts_with("media files not imported: "))
+    );
+    assert!(
+        warnings.contains(
+            &"media files not imported: 2 (missing from the export or unreadable)".to_owned()
+        ),
+        "{warnings:?}"
+    );
+}

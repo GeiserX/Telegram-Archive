@@ -129,6 +129,8 @@ async fn verification_replaces_a_file_whose_digest_records_the_damage() {
     for (id, name) in [("empty", "7/e"), ("cut", "7/c")] {
         assert_eq!(fs::read(f.root().join(name)).unwrap(), b"good");
         assert_eq!(f.hash_of(id).await, Some(digest(b"good")));
+        #[cfg(unix)]
+        ta_files::testing::assert_plain_mode(&f.root().join(name));
     }
     assert_eq!(fs::read(f.root().join("7/t")).unwrap(), b"old");
     assert_eq!(f.hash_of("tolerance").await, Some(digest(b"old")));
@@ -140,6 +142,14 @@ async fn verification_replaces_a_file_whose_digest_records_the_damage() {
         4
     );
     assert!(!f.root().join("7/e.verify-bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_follow_the_umask() {
+    ta_files::testing::under_umasks(&[
+        "verification_replaces_a_file_whose_digest_records_the_damage",
+    ]);
 }
 
 // A chat folder removed by hand is created again for the fetch. A failed

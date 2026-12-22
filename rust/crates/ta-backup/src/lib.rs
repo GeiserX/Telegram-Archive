@@ -807,22 +807,26 @@ impl Listener<'_> {
         }
     }
 
+    /// Apply one live event. True when it added a new message.
     pub async fn dispatch(
         &mut self,
         client: &mut impl Client,
         peer: &User,
         event: Update,
         now: NaiveDateTime,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let db = self.archive;
         let chat = peer.id;
         let edit = matches!(event, Update::Edit(_));
         let mut message = match event {
             Update::Reactions(id, counts) => {
                 self.observe(chat, id, counts, false, now);
-                return Ok(());
+                return Ok(false);
             }
-            Update::Delete(id) => return db.delete(chat, id, now).await,
+            Update::Delete(id) => {
+                db.delete(chat, id, now).await?;
+                return Ok(false);
+            }
             Update::Edit(message) | Update::New(message) => message,
         };
         let counts = message.reactions.take();
@@ -841,7 +845,7 @@ impl Listener<'_> {
             tx.commit().await?;
             match outcome {
                 store::Edit::Missing => {}
-                store::Edit::Existing => return Ok(()),
+                store::Edit::Existing => return Ok(false),
                 store::Edit::Attachment => {
                     item.download = db.document(client, chat, &item, 1).await?;
                     if !matches!(item.download, media::Download::Deferred) {
@@ -849,7 +853,7 @@ impl Listener<'_> {
                         tx.save_media(db.account, chat, &item, now).await?;
                         tx.commit().await?;
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -868,9 +872,11 @@ impl Listener<'_> {
         } else if item.metadata.is_none() && item.message.sender.id > 0 {
             tx.sender(&item.message.sender, now).await?;
         }
-        tx.insert(db.account, chat, &item, db.owner, now, "listener")
+        let inserted = tx
+            .insert(db.account, chat, &item, db.owner, now, "listener")
             .await?;
-        tx.commit().await
+        tx.commit().await?;
+        Ok(inserted)
     }
 
     /// Preserve first arrival order while retaining only the newest snapshot.

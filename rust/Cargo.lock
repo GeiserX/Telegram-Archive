@@ -4531,6 +4531,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-files",
  "ta-media",
  "tempfile",
  "thiserror 2.0.21",

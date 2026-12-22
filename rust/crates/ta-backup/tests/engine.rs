@@ -1140,10 +1140,13 @@ async fn a_document_declared_as_empty_is_stored_without_a_transfer() {
         size: 0,
         mime_type: "text/plain".into(),
     });
-    let mut client = Transport::new(vec![m]);
-    a.sweep(&mut client, time(), 1.try_into().unwrap())
-        .await
-        .unwrap();
+    // The second message and the second run find the empty file in place.
+    let mut client = Transport::new(vec![m.clone(), Message { id: 8, ..m }]);
+    for _ in 0..2 {
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+    }
     assert_eq!(client.transfers, 0);
     let (downloaded, path): (i64, String) =
         sqlx::query_as("SELECT downloaded,file_path FROM media WHERE message_id=7")

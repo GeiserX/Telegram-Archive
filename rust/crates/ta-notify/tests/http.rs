@@ -326,6 +326,26 @@ async fn drops_newest_and_aborts_pending_deliveries() {
     );
 }
 
+/// Events that waited for a name have a bound of their own.
+#[tokio::test]
+async fn a_receiver_that_never_answers_fills_the_queue_only_to_its_bound() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    let pair = [event(), event()];
+    for _ in 0..MAX_WAITED / 2 {
+        sender.fire_in_order(&pair, true);
+    }
+    assert_eq!(sender.stats().webhook_dropped, 0);
+    sender.fire_in_order(&pair, true);
+    assert_eq!(sender.stats().webhook_dropped, 2);
+    // Each place is free again when its delivery ends.
+    timeout(Duration::from_secs(5), sender.close())
+        .await
+        .unwrap();
+    sender.fire_in_order(&pair, true);
+    assert_eq!(sender.stats().webhook_dropped, 2);
+}
+
 #[tokio::test]
 async fn sqlite_push_requires_200_and_passes_payload_to_viewer() {
     let server = bind().await;
@@ -840,7 +860,7 @@ mod lines {
     async fn child(level: &str) {
         ta_say::log_archive(level);
         log::warn!(target: "hyper::client", "a library line with http://fixture.invalid/");
-        log::error!(target: "ta_db", "a fixture line of a part that is not printed");
+        log::error!(target: "ta_export", "a fixture line of a part that is not printed");
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
         let mut webhook = EventWebhookSender::new(WebhookConfig {
