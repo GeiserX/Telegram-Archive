@@ -1730,12 +1730,18 @@ fn round2_sensitive_commands_report_only_the_error_type() {
                 continue;
             }
             for migrate in ["0", "1"] {
+                // PostgreSQL retries a refused connection for 30 seconds. Exercise
+                // that path once and use an invalid URL for the remaining opens.
+                let value = if key == "DATABASE_URL" && (args[0] != "export-chat" || migrate != "0") {
+                    "invalid://synthetic"
+                } else {
+                    value
+                };
                 let result = f.native()
                     .env("TELEGRAM_API_ID", "1")
                     .env("TELEGRAM_API_HASH", "x".repeat(32))
                     .env("TELEGRAM_PHONE", "+10000000000")
                     .env("TA_CONTAINER_MIGRATE", migrate)
-                    .env("DATABASE_TIMEOUT", "1")
                     .env(key, value)
                     .args(["--data-dir", "."]).args(args).output().unwrap();
                 assert_eq!(result.status.code(), Some(1));
