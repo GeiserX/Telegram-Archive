@@ -92,8 +92,13 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 struct Failure(u16, &'static str, Option<String>);
+impl PartialEq for Failure {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
 impl Failure {
     const DENIED: Self = Self(401, "Unauthorized", None);
     const INVALID: Self = Self(401, "Invalid credentials", None);

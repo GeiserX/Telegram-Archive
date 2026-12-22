@@ -1480,7 +1480,8 @@ async fn postgres_end_all_and_token_delete_never_deadlock_over_a_late_login() {
 #[tokio::test]
 async fn audit_log_query_validation_matches_9x_table() {
     let (_pool, app) = setup().await;
-    let cases: &[(&str, u16, usize, Option<&str>, Option<&str>)] = &[
+    type Case<'a> = (&'a str, u16, usize, Option<&'a str>, Option<&'a str>);
+    let cases: &[Case<'_>] = &[
         ("limit=2.0", 200, 0, None, None),
         ("offset=0.0", 200, 0, None, None),
         (

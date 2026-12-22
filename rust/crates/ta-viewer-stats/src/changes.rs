@@ -55,7 +55,7 @@ pub(crate) async fn read(
     let mut errors = Vec::new();
     let limit = ta_scope::query::number(&params, "limit", Some(1), Some(200), &mut errors)
         .unwrap_or(50) as usize;
-    let reactions = ta_scope::query::boolean(&params, "reactions", true, &mut errors);
+    let reactions = ta_scope::query::boolean(&params, "reactions", false, &mut errors);
     if !errors.is_empty() {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,

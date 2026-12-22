@@ -933,7 +933,8 @@ async fn changes_query_validation_matches_9x_table() {
     let db = setup().await;
     let app = app(&db);
     // (query, expected_status, expected_errors_len, expected_first_type, expected_ctx_key)
-    let cases: &[(&str, u16, usize, Option<&str>, Option<&str>)] = &[
+    type Case<'a> = (&'a str, u16, usize, Option<&'a str>, Option<&'a str>);
+    let cases: &[Case<'_>] = &[
         ("", 200, 0, None, None),
         ("limit=1", 200, 0, None, None),
         ("limit=200", 200, 0, None, None),
