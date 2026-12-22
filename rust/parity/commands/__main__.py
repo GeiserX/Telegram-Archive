@@ -103,7 +103,7 @@ def observe(case: Case, initial: Path, candidate: Path | None = None) -> Result:
     return result
 
 
-_REFERENCE_ROOT_HELP_SHA256 = "429b0e5b8dd3a2bebb2661812740997d21b3c9a50069389e705a73372975115e"
+_REFERENCE_ROOT_HELP_SHA256 = "3758b16c87c2cb4aaa7ab2749adc6041e6fa7abc3b846e0b75a2c8d9a3ab922a"
 
 
 def _load_v10_root_help() -> bytes:
