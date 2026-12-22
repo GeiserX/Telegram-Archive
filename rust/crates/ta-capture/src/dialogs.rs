@@ -1425,6 +1425,68 @@ mod tests {
         result
     }
 
+    async fn interrupted_sweep(key: &str, value: &str, target: i64, existing: bool, capture: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let db = store().await.db;
+        let archive = ta_backup::Archive::open(db.clone(), temp.path().join("media"), 71, 1, "A").await.unwrap();
+        let ta_db::Database::Sqlite(pool) = &db else { unreachable!() };
+        if existing {
+            sqlx::query("INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id) VALUES (1,?,'room',?,'Room',0)")
+                .bind(target).bind(if target == -7 { "group" } else { "channel" }).execute(pool).await.unwrap();
+        }
+        let cfg = Config::from_map([(key, value), ("PRIORITY_CHAT_IDS", "-8"), ("CHAT_TYPES", "private,groups,channels")]).unwrap();
+        for flood in [true, false] {
+            let store = Store { db: db.clone(), account: archive.account_id() };
+            let mut scope = cfg.for_account(1).unwrap();
+            scope.normalize_filter_ids(&store.chat_ids().await.unwrap());
+            let mut catalog = Catalog::default();
+            catalog.insert(-8, group(8));
+            if key == "CHAT_IDS" {
+                let source = Script::default();
+                source.pages.borrow_mut().push_back(Ok(channel_page(7, false)));
+                catalog.fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10).await;
+                if flood {
+                    assert!(catalog.primary.contains(&target));
+                }
+            } else {
+                let mut dialog = test_peer(target);
+                if target < -1_000_000_000_000 {
+                    dialog.kind = ChatKind { is_channel: true, ..Default::default() };
+                }
+                catalog.insert(target, dialog);
+            }
+            crate::tests::run_filter_sweep(&archive, store, scope, catalog, target, flood).await;
+            let row: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chats WHERE id=?)").bind(target).fetch_one(pool).await.unwrap();
+            assert_eq!(row, existing || (!flood && capture), "{key}={value}, interrupted={flood}");
+            let messages: Vec<String> = sqlx::query_scalar("SELECT text FROM messages WHERE chat_id=?").bind(target).fetch_all(pool).await.unwrap();
+            if !flood && capture {
+                assert_eq!(messages, ["item 1"], "{key}={value}");
+            } else {
+                assert!(messages.is_empty(), "{key}={value}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_sweep_archives_the_rediscovered_channel_and_message() {
+        interrupted_sweep("CHAT_IDS", "7,-8", -1_000_000_000_007, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_sweep_preserves_global_and_per_type_filters() {
+        for (prefix, target) in [("PRIVATE_", 7), ("GROUPS_", -7), ("CHANNELS_", -1_000_000_000_007)] {
+            for scope in ["", prefix] {
+                for existing in [false, true] {
+                    if existing && target > 0 { continue; }
+                    let id = if existing { 7 } else { target };
+                    let included = if scope.is_empty() || scope == "GROUPS_" { format!("{id},-8") } else { id.to_string() };
+                    interrupted_sweep(&format!("{scope}INCLUDE_CHAT_IDS"), &included, target, existing, true).await;
+                    interrupted_sweep(&format!("{scope}EXCLUDE_CHAT_IDS"), &id.to_string(), target, existing, false).await;
+                }
+            }
+        }
+    }
+
     async fn rediscover_before_archive(limited: bool) {
         let store = store().await;
         let cfg = Config::from_map([("CHAT_IDS", "7")]).unwrap();
