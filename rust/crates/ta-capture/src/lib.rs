@@ -347,8 +347,16 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         }
         let before = self.report.completed.len();
         let (adopted, ready) = self.reconcile_migrations().await?;
-        if ready > 0 {
-            self.capture(archive).await?;
+        if ready > 0
+            && let Err(e) = self.capture(archive).await
+        {
+            // The primary chats are saved. The next run captures these.
+            if let CaptureError::Unauthorized
+            | CaptureError::Archive(Error::Interrupted | Error::Unauthorized) = e
+            {
+                return Err(e);
+            }
+            migrations::not_captured(&e);
         }
         if adopted > 0 {
             ta_say::say!(
@@ -872,7 +880,14 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
-        self.finish_maps().await?;
+        // The batch before these is stored, so the chat itself cannot fail.
+        self.finish_maps().await.inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "telegram_backup",
+                "Error backing up chat {chat}: {e}."
+            )
+        })?;
         let h = self.history.take().ok_or(Error::Invalid)?;
         if h.chat != chat {
             return Err(Error::Invalid);

@@ -141,10 +141,18 @@ async fn cleanup(
     report: &ta_capture::Report,
     input: &ta_config::AccountConfig,
     skip: &Ids,
-) -> ta_backup::Result<()> {
+) {
     if !cfg.media.skip_media_delete_existing || skip.is_empty() {
-        return Ok(());
+        return;
     }
+    // As in 9.x, an error costs only the clean-up of its chat.
+    let failure = |e: ta_media_db::Error| {
+        ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Error cleaning up existing media for chat: {e}"
+        );
+    };
     // 9.x deletes before it reads the messages, so also in a chat that failed
     // after its row was saved.
     let saved = [&report.completed[..], &report.unfinished].concat();
@@ -153,16 +161,18 @@ async fn cleanup(
         if !saved.contains(&chat) {
             continue;
         }
-        let (has_media,): (bool,) = rows!(
+        let has_media: Result<(bool,), sqlx::Error> = rows!(
             db,
             fetch_one,
             "SELECT EXISTS(SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2
                  UNION ALL SELECT 1 FROM media_versions WHERE account_id=$1 AND chat_id=$2)",
             i64::from(report.account_id),
             chat,
-        )
-        .map_err(|_| ta_backup::Error::Storage)?;
-        kept += usize::from(has_media);
+        );
+        match has_media {
+            Ok((has_media,)) => kept += usize::from(has_media),
+            Err(e) => failure(e.into()),
+        }
     }
     if kept > 0 {
         ta_say::say!(
@@ -180,7 +190,7 @@ async fn cleanup(
     };
     let mut failed = 0;
     for chat in policy.skip_media_chat_ids.chats() {
-        failed += ta_media_db::cleanup_skipped_chat(
+        match ta_media_db::cleanup_skipped_chat(
             db,
             &cfg.media_path,
             report.account_id.into(),
@@ -188,8 +198,10 @@ async fn cleanup(
             &policy,
         )
         .await
-        .map_err(|_| ta_backup::Error::Storage)?
-        .failed;
+        {
+            Ok(done) => failed += done.failed,
+            Err(e) => failure(e),
+        }
     }
     if failed > 0 {
         ta_say::say!(
@@ -198,7 +210,34 @@ async fn cleanup(
             "Media cleanup could not remove {failed} item(s)."
         );
     }
-    Ok(())
+}
+
+/// As in 9.x, a failed clean-up costs only itself.
+async fn cleanup_youtube(db: &Database, cfg: &ta_config::Config, user: i64) {
+    let policy = CleanupPolicy {
+        youtube_videos_delete_existing: true,
+        ..Default::default()
+    };
+    let done = async {
+        let Some(account) = owner(db, user).await? else {
+            return Ok(Default::default());
+        };
+        ta_media_db::cleanup_youtube_videos(db, &cfg.media_path, account.into(), &policy).await
+    };
+    match done.await {
+        Ok(ta_media_db::CleanupReport { failed: 0, .. }) => {}
+        Ok(done) => ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Media cleanup could not remove {} item(s).",
+            done.failed
+        ),
+        Err(e) => ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Could not scan for YouTube link-preview videos: {e}"
+        ),
+    }
 }
 
 // Both one-shot and scheduled backups enter here with the same borrowed
@@ -212,28 +251,8 @@ pub async fn sweep(
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
     let cfg = scope.base;
     let media = &cfg.media;
-    if media.youtube_videos_delete_existing
-        && !media.download_youtube_videos
-        && let Some(account) = owner(&db, client.me().id())
-            .await
-            .map_err(ta_backup::Error::from)?
-    {
-        let policy = CleanupPolicy {
-            youtube_videos_delete_existing: true,
-            ..Default::default()
-        };
-        let failed =
-            ta_media_db::cleanup_youtube_videos(&db, &cfg.media_path, account.into(), &policy)
-                .await
-                .map_err(|_| ta_backup::Error::Storage)?
-                .failed;
-        if failed > 0 {
-            ta_say::say!(
-                Warn,
-                "telegram_backup",
-                "Media cleanup could not remove {failed} item(s)."
-            );
-        }
+    if media.youtube_videos_delete_existing && !media.download_youtube_videos {
+        cleanup_youtube(&db, cfg, client.me().id()).await;
     }
     let input = scope.account;
     let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
@@ -259,7 +278,7 @@ async fn follow_up(
     let skip = skipped(db, report.account_id, input)
         .await
         .map_err(ta_backup::Error::from)?;
-    cleanup(db, cfg, report, input, &skip).await?;
+    cleanup(db, cfg, report, input, &skip).await;
     if let Some(running) = &report.running {
         running
             .statistics(|| chrono::Utc::now().naive_utc())

@@ -782,7 +782,15 @@ impl BackupJobs for Jobs<'_> {
     }
 
     async fn reload_tracked_chats(&self, account: Account) -> JobResult {
-        let scope = self.scope(account).await?;
+        // As in 9.x, a failed read leaves the listener on the chats it has.
+        let Ok(scope) = self.scope(account).await else {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Could not refresh tracked chats; keeping the previous set"
+            );
+            return Ok(());
+        };
         // run() borrows the listener exclusively, and a receiver can be
         // taken only once. Reopen via the watchdog when the scope changes.
         self.slot(account.index).reload(&scope);

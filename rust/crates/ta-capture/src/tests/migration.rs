@@ -256,3 +256,86 @@ async fn one_failed_follow_lookup_does_not_block_the_others() {
         Err(CaptureError::Flood { .. })
     ));
 }
+
+/// A sweep of one group that turns out to have moved to CHAT.
+fn moved<'a>(
+    source: Fake,
+    db: &Database,
+    archive: &Archive,
+    cfg: &'a Config,
+) -> TelegramClient<'a, Fake> {
+    let source = Fake {
+        migration_row: Some(service(7)),
+        script: Some(vec![message(9)]),
+        ..source
+    };
+    let mut sweep = client(source, db, archive.account_id(), cfg);
+    sweep.catalog = Catalog::default();
+    sweep.catalog.insert(-3, group(3, None));
+    sweep
+}
+
+// As in 9.x (telegram_backup.py:1183), the backup goes on without the new
+// supergroup, and the next one captures it.
+#[tokio::test]
+async fn a_new_supergroup_that_fails_costs_only_itself() {
+    let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    for (error, ends) in [
+        (
+            (|| RpcError::Flood {
+                seconds: 4000,
+                premium: false,
+            }) as fn() -> RpcError,
+            false,
+        ),
+        (|| RpcError::Stopped, true),
+        (|| RpcError::Unauthorized, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let source = Fake {
+            down: Some(peer().id),
+            refresh_error: Some(error),
+            ..Default::default()
+        };
+        let mut sweep = moved(source, &db, &archive, &cfg);
+        let result = sweep.run(&archive).await;
+        assert_eq!(result.is_err(), ends, "{:?}: {result:?}", error());
+        // Kept for the next run in either case.
+        assert_eq!(sweep.store.followed(true).await.unwrap(), Ids::from([CHAT]));
+        if let Ok(report) = result {
+            assert_eq!((report.completed, report.unresolved), (vec![-3], 1));
+            assert!(report.running.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_pass_that_cannot_start_keeps_the_first() {
+    let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_start BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='1' AND EXISTS (SELECT 1 FROM messages)
+         BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut sweep = moved(Fake::default(), &db, &archive, &cfg);
+    let report = sweep.run(&archive).await.unwrap();
+    assert_eq!((report.completed, report.messages), (vec![-3], 1));
+    assert!(report.running.is_some());
+}

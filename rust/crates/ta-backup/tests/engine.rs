@@ -29,6 +29,8 @@ fn message(id: i64) -> Message {
     }
 }
 
+type Failure = fn() -> Error;
+
 struct Transport {
     messages: Vec<Message>,
     /// Every chat has the same messages.
@@ -59,6 +61,8 @@ struct Transport {
     stall: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Panic at the dialog list.
     explode: bool,
+    /// This step (topics, pins or folders) fails with this error.
+    step: Option<(&'static str, Failure)>,
     /// Telegram's own thumbnail for a video, and how often it was asked for.
     thumb: Option<Vec<u8>>,
     thumb_calls: usize,
@@ -89,8 +93,18 @@ impl Transport {
             formatting: ta_backup::Formatting::default(),
             stall: None,
             explode: false,
+            step: None,
             thumb: None,
             thumb_calls: 0,
+        }
+    }
+}
+
+impl Transport {
+    fn fail(&self, step: &str) -> Result<()> {
+        match self.step {
+            Some((name, error)) if name == step => Err(error()),
+            _ => Ok(()),
         }
     }
 }
@@ -177,16 +191,19 @@ impl Client for Transport {
     }
     async fn topics(&mut self, _: i64) -> Result<Vec<ta_backup::ForumTopic>> {
         self.topic_calls += 1;
+        self.fail("topics")?;
         Err(Error::Client)
     }
     async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
         self.pin_calls += 1;
+        self.fail("pins")?;
         if self.forum {
             return Err(Error::Client);
         }
         Ok(vec![7])
     }
     async fn folders(&mut self) -> Result<Vec<Folder>> {
+        self.fail("folders")?;
         if self.folders_unavailable {
             return Err(Error::Client);
         }
@@ -2300,6 +2317,41 @@ async fn unavailable_folders_keep_membership_while_history_advances() {
     .await
     .unwrap();
     assert_eq!(state, (8, 1, 1));
+}
+
+// As in 9.x, topics, pins and folders never fail a chat or the backup. Only
+// a stop and a rejected session end it there.
+#[tokio::test]
+async fn an_error_in_topics_pins_or_folders_costs_only_that_step() {
+    for step in ["topics", "pins", "folders"] {
+        for (error, ends) in [
+            ((|| Error::Invalid) as Failure, false),
+            (|| Error::Storage, false),
+            (|| Error::Flood(4000), false),
+            (|| Error::Interrupted, true),
+            (|| Error::Unauthorized, true),
+        ] {
+            let (_db, pool, _dir, a) = setup().await;
+            let mut client = Transport::new(vec![message(1), message(2)]);
+            client.chats = vec![43, 44];
+            client.forum = step == "topics";
+            client.step = Some((step, error));
+            let result = a.sweep(&mut client, time(), 1.try_into().unwrap()).await;
+            assert_eq!(result.is_err(), ends, "{step} {:?}: {result:?}", error());
+            if ends {
+                continue;
+            }
+            let state: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM messages),
+                    (SELECT COUNT(*) FROM sync_status WHERE last_message_id=2),
+                    (SELECT COUNT(*) FROM metadata WHERE key='cached_stats')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(state, (4, 2, 1), "{step} {:?}", error());
+        }
+    }
 }
 
 #[tokio::test]

@@ -170,8 +170,8 @@ struct Fake {
     /// This many first saves fail with this media location error.
     location: Option<(&'static str, usize)>,
     policy: Option<RefreshPolicy>,
-    /// The followed lookup of this peer fails: with a flood when `flood` is
-    /// set, otherwise with a lost connection.
+    /// The followed lookup of this peer fails: with `refresh_error` when it is
+    /// set, with a flood when `flood` is set, otherwise with a lost connection.
     down: Option<PeerId>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
@@ -182,6 +182,9 @@ impl Source for Fake {
     async fn followed_dialog(&self, id: PeerId, hint: Option<PeerRef>) -> Rpc<Option<Dialog>> {
         self.lookups.lock().unwrap().push((id, hint));
         if self.down == Some(id) {
+            if let Some(error) = self.refresh_error {
+                return Err(error());
+            }
             return Err(if self.flood {
                 RpcError::Flood {
                     seconds: 4000,
@@ -2039,6 +2042,49 @@ fn location(id: i32, lat: f64, hash: i64, live: bool) -> e::Message {
         t::MessageMediaGeo { geo }.into()
     });
     m.into()
+}
+
+// The last batch is stored before its map previews are, so this failure cannot
+// fail the chat. It still gets the line of a failed chat, not a debug line
+// about pins, and the backup goes on.
+#[tokio::test]
+async fn a_failed_map_preview_of_the_last_batch_is_reported() {
+    const CHILD: &str = "TA_TEST_LAST_MAP";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_failed_map_preview_of_the_last_batch_is_reported",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(err.matches("Error backing up chat").count(), 1, "{err}");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_map BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let rows = scripted(vec![location(1, 1.5, 11, false)]);
+    let mut c = client(rows, &db, archive.account_id(), &config);
+    let report = c.run(&archive).await.unwrap();
+    assert_eq!((report.messages, report.downloads), (1, 0));
 }
 
 #[tokio::test]

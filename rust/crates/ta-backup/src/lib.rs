@@ -65,6 +65,14 @@ pub enum Error {
 pub const SIGN_IN: &str = "Session not authorized. Please run authentication setup. \
     https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/";
 
+impl Error {
+    /// A stop and a rejected session. As in 9.x, any other error costs only
+    /// its chat or its step.
+    pub fn ends_the_run(&self) -> bool {
+        matches!(self, Self::Interrupted | Self::Unauthorized)
+    }
+}
+
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
         Self::Database
@@ -568,7 +576,7 @@ impl Archive {
                 .chat(client, &peer, archived, &mut senders, now, batch_size)
                 .await
             {
-                Err(e) if !matches!(e, Error::Interrupted | Error::Unauthorized) => {
+                Err(e) if !e.ends_the_run() => {
                     ta_say::say!(
                         Error,
                         "telegram_backup",
@@ -589,11 +597,11 @@ impl Archive {
         };
         match folders {
             Ok(()) => {}
-            Err(Error::Client | Error::Database) => {
+            Err(e) if !e.ends_the_run() => {
                 ta_say::say!(
                     Warn,
                     "telegram_backup",
-                    "Could not refresh chat folders. Keeping the previous list."
+                    "Failed to backup chat folders: {e}. Keeping the previous list."
                 )
             }
             Err(error) => return Err(error),
@@ -701,11 +709,11 @@ impl Archive {
         // 9.x never fails a chat for its pins, its topics or the folders.
         match pins {
             Ok(()) => {}
-            Err(Error::Client | Error::Database) => {
+            Err(e) if !e.ends_the_run() => {
                 ta_say::say!(
                     Debug,
                     "telegram_backup",
-                    "Could not refresh pinned messages. Keeping the previous list."
+                    "Could not sync pinned messages: {e}. Keeping the previous list."
                 )
             }
             Err(err) => return Err(err),
@@ -727,11 +735,11 @@ impl Archive {
             Err(err) => Err(err),
         };
         match saved {
-            Err(Error::Client | Error::Database) => {
+            Err(e) if !e.ends_the_run() => {
                 ta_say::say!(
                     Warn,
                     "telegram_backup",
-                    "Could not refresh forum topics. Continuing history capture."
+                    "Could not refresh forum topics: {e}. Continuing history capture."
                 );
                 Ok(())
             }

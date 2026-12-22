@@ -132,8 +132,7 @@ async fn cleanup_is_opt_in_and_account_scoped() {
             scope.account,
             &scope.skip_media_chat_ids,
         )
-        .await
-        .unwrap();
+        .await;
         let (count,): (i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media").unwrap();
         assert_eq!(count, expected);
     }
@@ -291,8 +290,7 @@ async fn skip_cleanup_preserves_media_outside_capture() {
             scope.account,
             &scope.skip_media_chat_ids,
         )
-        .await
-        .unwrap();
+        .await;
     }
     let kept: (i64, i64, i64) = rows!(
         &db,
@@ -526,9 +524,7 @@ async fn include_skip_deletes(postgres: bool) {
                 );
                 assert_eq!(scope.should_download_media_for_chat(id), account == 2);
                 let resolved = skipped(&db, account, scope.account).await.unwrap();
-                cleanup(&db, &cfg, &report, scope.account, &resolved)
-                    .await
-                    .unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved).await;
                 check(
                     &db,
                     root,
@@ -578,9 +574,7 @@ async fn exact_skip_deletes(postgres: bool) {
                 let resolved = skipped(&db, report.account_id, scope.account)
                     .await
                     .unwrap();
-                cleanup(&db, &cfg, &report, scope.account, &resolved)
-                    .await
-                    .unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved).await;
                 check(&db, root, id, 2, 2).await;
                 assert_eq!(resolved.contains(&id), skip, "{extra:?}");
             }
@@ -608,9 +602,7 @@ async fn exact_skip_deletes(postgres: bool) {
             let resolved = skipped(&db, report.account_id, scope.account)
                 .await
                 .unwrap();
-            cleanup(&db, &cfg, &report, scope.account, &resolved)
-                .await
-                .unwrap();
+            cleanup(&db, &cfg, &report, scope.account, &resolved).await;
             check(&db, root, id, left, 2).await;
         }
     }
@@ -649,9 +641,7 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
             completed: vec![7, 9],
             ..Default::default()
         };
-        cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8, 9]))
-            .await
-            .unwrap();
+        cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8, 9])).await;
         return;
     }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -670,4 +660,64 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
         1,
         "overstated protected media: {err}"
     );
+}
+
+// As in 9.x (telegram_backup.py:4759, :4930), a failed clean-up costs only
+// its chat, or only the YouTube videos.
+#[tokio::test]
+async fn a_failed_cleanup_costs_only_itself() {
+    const CHILD: &str = "TA_TEST_FAILED_CLEANUP";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::tests::a_failed_cleanup_costs_only_itself",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        for line in [
+            "Error cleaning up existing media for chat: ",
+            "Could not scan for YouTube link-preview videos: ",
+        ] {
+            assert_eq!(err.matches(line).count(), 1, "{line}: {err}");
+        }
+        return;
+    }
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        r#"UPDATE messages SET raw_data='{"webpage":{"url":"https://youtu.be/synthetic"}}'
+            WHERE account_id=1 AND chat_id=7;
+        UPDATE media SET type='webpage',mime_type='video/mp4' WHERE account_id=1 AND chat_id=7;
+        CREATE TRIGGER kept BEFORE DELETE ON media WHEN OLD.account_id=1 AND OLD.chat_id=7
+            BEGIN SELECT RAISE(ABORT,'synthetic'); END;"#,
+    )
+    .await;
+    let mut cfg = Config::from_map([
+        ("SKIP_MEDIA_CHAT_IDS", "7,8"),
+        ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+    ])
+    .unwrap();
+    cfg.media_path = dir.path().to_owned();
+    fs::create_dir_all(dir.path().join("8")).unwrap();
+    fs::write(dir.path().join("8/other"), b"abc").unwrap();
+    let scope = cfg.for_account(1).unwrap();
+    let report = ta_capture::Report {
+        account_id: 1,
+        completed: vec![7, 8],
+        ..Default::default()
+    };
+    cleanup_youtube(&db, &cfg, 22).await;
+    cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8])).await;
+    let left: Vec<(i32, i64)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT account_id,chat_id FROM media ORDER BY account_id"
+    )
+    .unwrap();
+    assert_eq!(left, [(1, 7), (2, 7)]);
 }
