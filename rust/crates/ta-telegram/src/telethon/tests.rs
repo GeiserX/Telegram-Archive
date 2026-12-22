@@ -3660,3 +3660,29 @@ async fn exfat_modes_allow_import_and_reopen() {
     store.close().await.unwrap();
     assert_eq!(live.metadata().unwrap().permissions().mode() & 0o777, 0o777);
 }
+
+#[tokio::test]
+async fn a_changing_authenticated_backup_stops_before_the_older_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("changing");
+    let [_, backup, older] = telethon_files(&dir);
+    fs81_session(&backup, &random_key()).await;
+    fs81_session(&older, &random_key()).await;
+    fn change(path: &Path) {
+        if path.extension().is_some_and(|e| e == "authenticated") {
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&[0]).unwrap();
+        }
+    }
+    for hook in [&BEFORE_PUBLISH, &DURING_COPY] {
+        hook.with(|f| *f.borrow_mut() = Some(change));
+        let result = import_if_missing(&dir).await;
+        hook.with(|f| *f.borrow_mut() = None);
+        assert!(
+            matches!(&result, Err(Error::SessionCandidate { path, source })
+                if *path == real_path(&backup) && matches!(**source, Error::SessionInUse(CHANGED))),
+            "{result:?}"
+        );
+        assert!(!dir.exists());
+    }
+}
