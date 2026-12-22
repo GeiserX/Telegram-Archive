@@ -344,17 +344,18 @@ impl Attempts {
             _ => "TimeoutError",
         };
         let sleep = sleep.as_secs_f64();
+        let reason = error.describe();
         let (retry, retries) = (self.failures + 1, self.retry.retries);
         match self.call {
             Call::History(_) => ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Transient Error ({class}): sleeping {sleep:.2}s before resuming iteration (retry={retry}/{retries}): {error}"
+                "Transient Error ({class}): sleeping {sleep:.2}s before resuming iteration (retry={retry}/{retries}): {reason}"
             ),
             call => ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Transient Error ({class}): sleeping {sleep:.2}s before retrying {} (retry={retry}/{retries}): {error}",
+                "Transient Error ({class}): sleeping {sleep:.2}s before retrying {} (retry={retry}/{retries}): {reason}",
                 call.name()
             ),
         }
@@ -371,6 +372,7 @@ impl Attempts {
         }
         let spent = self.failures >= retries;
         let name = self.call.name();
+        let reason = error.describe();
         match (error, self.call) {
             (Error::Flood { .. }, Call::History(last)) if spent => ta_say::say!(
                 Error,
@@ -404,12 +406,12 @@ impl Attempts {
             (_, Call::History(_)) => ta_say::say!(
                 Error,
                 "telegram_backup",
-                "Transient Error: exceeded {retries} retries without progress while iterating, giving up: {error}"
+                "Transient Error: exceeded {retries} retries without progress while iterating, giving up: {reason}"
             ),
             _ => ta_say::say!(
                 Error,
                 "telegram_backup",
-                "Transient Error: exceeded {retries} retries on {name}, giving up: {error}"
+                "Transient Error: exceeded {retries} retries on {name}, giving up: {reason}"
             ),
         }
     }
@@ -471,6 +473,26 @@ mod tests {
         ];
         assert_eq!(log.take(), expected);
         assert_eq!(policy.backoff.log_from, 10);
+    }
+
+    #[test]
+    fn a_server_error_with_free_text_keeps_only_its_code() {
+        let error = Error::Rpc {
+            code: 500,
+            name: "No room for Example Person".into(),
+            value: None,
+        };
+        let log = ta_say::capture();
+        for call in [Call::History(1), Call::Named("get_me")] {
+            let attempts = Retry::parse(|_| None).attempts(call);
+            attempts.log_transient(&error, false, Duration::from_secs(2));
+            attempts.log_end(&error);
+        }
+        let lines = log.take();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for line in lines {
+            assert!(line.ends_with(": Telegram RPC 500"), "{line}");
+        }
     }
 
     #[test]

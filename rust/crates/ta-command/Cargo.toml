@@ -16,4 +16,5 @@ time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
 futures-executor = "0.3"
+ta-say = { path = "../ta-say", features = ["test-log"] }
 tempfile = "3"

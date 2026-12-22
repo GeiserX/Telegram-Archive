@@ -224,6 +224,11 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     let db = &auth.db;
     let row = store::viewer(db, username).await;
     let db_cause = row.as_ref().err().map(ta_db::describe_sqlx_error);
+    if let Some(cause) = &db_cause {
+        crate::log::warn(format_args!(
+            "Database unavailable during login, falling back to env credentials: {cause}"
+        ));
+    }
     let mut verified = None;
     if let Ok(Some((hash, salt, 1, ..))) = row {
         let input = password.to_owned();
@@ -249,6 +254,10 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
         match auth.issue(&key, Login::Master(username)).await {
             Ok(user) => user,
             Err(ref e) if e.is_db() => {
+                crate::log::warn(format_args!(
+                    "Failed to persist session to database: {}",
+                    e.2.as_deref().unwrap_or("DatabaseError")
+                ));
                 auth.remember_master(key.clone());
                 Identity::new(username, "master")
             }

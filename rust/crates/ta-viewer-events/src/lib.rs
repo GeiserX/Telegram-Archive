@@ -122,6 +122,9 @@ struct App {
     feeds: feed::Feeds,
     push: push::Queue,
     signing: OnceCell<Option<vapid::Keys>>,
+    // One outage meets every socket.
+    check_failed: log::Seldom,
+    read_failed: log::Seldom,
 }
 
 impl App {
@@ -133,6 +136,8 @@ impl App {
             feeds: Default::default(),
             push: Default::default(),
             signing: OnceCell::new(),
+            check_failed: Default::default(),
+            read_failed: Default::default(),
         })
     }
 }

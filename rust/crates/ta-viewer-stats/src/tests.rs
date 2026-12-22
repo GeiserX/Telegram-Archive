@@ -1319,3 +1319,32 @@ async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool, reco
     let (result, ()) = tokio::join!(migration, watch);
     assert!(result.unwrap().skipped_indexes.is_empty());
 }
+
+/// db/adapter.py:7635: an unmounted archive folder.
+#[tokio::test]
+async fn an_empty_archive_folder_with_media_is_one_line() {
+    let db = setup().await;
+    let empty = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    std::fs::write(full.path().join("file"), b"1").unwrap();
+    let missing = empty.path().join("missing");
+    let line = "WARNING - On-disk storage size is 0 while media exists; using DB snapshot for storage stat";
+    let logged = async |storage: Option<PathBuf>| {
+        ta_db::viewer_log::capture(|| async {
+            calculate_and_store_statistics(&db, storage).await.unwrap();
+        })
+        .await
+    };
+    assert_eq!(logged(Some(empty.path().into())).await, [line]);
+    assert_eq!(logged(Some(missing)).await, [line]);
+    assert_eq!(logged(Some(full.path().into())).await, Vec::<String>::new());
+    assert_eq!(logged(None).await, Vec::<String>::new());
+    sqlx::query("UPDATE media SET downloaded=0")
+        .execute(pool(&db))
+        .await
+        .unwrap();
+    assert_eq!(
+        logged(Some(empty.path().into())).await,
+        Vec::<String>::new()
+    );
+}

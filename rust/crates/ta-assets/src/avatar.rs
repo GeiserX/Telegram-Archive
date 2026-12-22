@@ -76,21 +76,40 @@ impl Avatar {
         root: &Path,
         chat: i64,
         save: impl Fn(Download, PathBuf) -> F,
+        live: bool,
     ) {
-        if let Err(e) = self.download(root, chat, save).await {
-            ta_say::say!(Warn, "telegram_backup", "Could not download an avatar: {e}");
+        let dir = match folder(root, chat) {
+            Err(e) if !live => {
+                return ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Error downloading profile photo: {}",
+                    ta_telegram::Error::from(e).describe()
+                );
+            }
+            dir => dir,
+        };
+        let saved = match dir {
+            Ok(dir) => self.download(&dir, chat, save).await,
+            Err(e) => Err(e.into()),
+        };
+        let Err(e) = saved else {
+            return;
+        };
+        let e = e.describe();
+        if live {
+            ta_say::say!(Warn, "listener", "Failed to download avatar: {e}");
+        } else {
+            ta_say::say!(Warn, "telegram_backup", "Failed to download avatar: {e}");
         }
     }
 
     async fn download<F: Future<Output = Rpc<FileOutcome>>>(
         &self,
-        root: &Path,
+        dir: &Path,
         chat: i64,
         save: impl Fn(Download, PathBuf) -> F,
     ) -> Rpc<()> {
-        fs::create_dir_all(root)?;
-        let base = directory(&root.canonicalize()?, "avatars")?;
-        let dir = directory(&base, if chat > 0 { "users" } else { "chats" })?;
         let Some(photo) = self.photo else {
             return Ok(());
         };
@@ -130,6 +149,17 @@ pub struct Capture<'a> {
     pub scope: &'a AccountScopedConfig<'a>,
 }
 
+/// The folder of the avatars of this kind of chat.
+fn folder(root: &Path, chat: i64) -> io::Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let base = directory(&root.canonicalize()?, "avatars")?;
+    directory(&base, if chat > 0 { "users" } else { "chats" })
+}
+
+fn log_refresh(reason: &str) {
+    ta_say::say!(Warn, "listener", "Failed to update chat metadata: {reason}");
+}
+
 struct Metadata<'a> {
     kind: &'static str,
     title: &'a str,
@@ -150,7 +180,9 @@ impl Capture<'_> {
             return Ok(());
         };
         if self.record(chat, avatar.photo, None).await? {
-            avatar.save(&self.scope.base.media_path, chat, save).await;
+            avatar
+                .save(&self.scope.base.media_path, chat, save, false)
+                .await;
         }
         Ok(())
     }
@@ -158,7 +190,7 @@ impl Capture<'_> {
     /// Call only after the listener's tracked/followed, topic and service-row
     /// gates. A failed refresh is isolated from update acknowledgement.
     pub async fn chat_action(&self, source: Backup<'_>, service: &t::MessageService) {
-        let _ = self
+        let refreshed = self
             .refresh(
                 service,
                 |id| async move {
@@ -173,6 +205,9 @@ impl Capture<'_> {
                 |req, path| async move { source.download(&req, &path).await },
             )
             .await;
+        if let Err(e) = refreshed {
+            log_refresh(&ta_db::describe_sqlx_error(&e));
+        }
     }
 
     async fn refresh<
@@ -227,8 +262,12 @@ impl Capture<'_> {
         ) {
             return Ok(());
         }
-        let Ok(chats) = fetch(id).await else {
-            return Ok(());
+        let chats = match fetch(id).await {
+            Ok(chats) => chats,
+            Err(e) => {
+                log_refresh(&e.describe());
+                return Ok(());
+            }
         };
         for entity in &chats {
             let (avatar, meta) = match entity {
@@ -254,7 +293,9 @@ impl Capture<'_> {
                 && self.record(chat, avatar.photo, Some(meta)).await?
                 && download
             {
-                avatar.save(&self.scope.base.media_path, chat, save).await;
+                avatar
+                    .save(&self.scope.base.media_path, chat, save, true)
+                    .await;
             }
             break;
         }
@@ -295,10 +336,16 @@ impl Capture<'_> {
                     let inserted = sqlx::query("INSERT INTO avatar_history(account_id,chat_id,photo_id,seen_at)
                         VALUES($1,$2,$3,$4)").bind(self.account).bind(chat).bind(photo)
                         .bind(&now).execute(&mut *sighting).await;
-                    if inserted.is_ok() {
-                        sighting.commit().await?;
-                    } else {
+                    if let Err(e) = inserted {
                         sighting.rollback().await?;
+                        ta_say::say!(
+                            Warn,
+                            "db.adapter",
+                            "Could not record an avatar sighting ({}); chat update continues",
+                            ta_db::describe_sqlx_error(&e)
+                        );
+                    } else {
+                        sighting.commit().await?;
                     }
                 }
                 tx.commit().await?;

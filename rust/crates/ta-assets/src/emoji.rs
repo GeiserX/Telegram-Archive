@@ -94,6 +94,15 @@ pub async fn drain(
         |req, path| async move { source.download(&req, &path).await },
     )
     .await
+    .inspect_err(|e| log_stop(&ta_db::describe_sqlx_error(e)))
+}
+
+fn log_stop(reason: &str) {
+    ta_say::say!(
+        Warn,
+        "custom_emoji",
+        "Custom emoji fetch stopped ({reason}); the rest wait for the next run"
+    );
 }
 
 /// Run alongside the listener driver. Dropping this future cancels both
@@ -149,8 +158,12 @@ async fn fetch<D: Future<Output = Rpc<Vec<e::Document>>>, F: Future<Output = Rpc
         return Ok(counts);
     };
     counts.deferred = total as usize;
-    let Ok(dir) = directory(&root, CUSTOM_EMOJI_DIR) else {
-        return Ok(counts);
+    let dir = match directory(&root, CUSTOM_EMOJI_DIR) {
+        Ok(dir) => dir,
+        Err(e) => {
+            log_stop(&format!("I/O error ({:?})", e.kind()));
+            return Ok(counts);
+        }
     };
     let ids: Vec<_> = rows.into_iter().map(|(id, _)| id).collect();
     for (i, chunk) in ids.chunks(BATCH).enumerate() {
@@ -161,6 +174,14 @@ async fn fetch<D: Future<Output = Rpc<Vec<e::Document>>>, F: Future<Output = Rpc
         if let Err(Error::Flood { seconds, .. }) = reply {
             counts.flood = Some(seconds.max(1));
             break;
+        }
+        if let Err(e) = &reply {
+            ta_say::say!(
+                Warn,
+                "custom_emoji",
+                "Could not ask for custom emoji ({})",
+                e.describe()
+            );
         }
         counts.asked += chunk.len();
         for &id in chunk {
@@ -173,6 +194,7 @@ async fn fetch<D: Future<Output = Rpc<Vec<e::Document>>>, F: Future<Output = Rpc
             if let Some(doc) = doc {
                 // A mount or directory can change while waiting for a batch.
                 if !dir.canonicalize().is_ok_and(|p| p == dir) {
+                    log_stop("the emoji folder changed");
                     return Ok(counts);
                 }
                 store(db, &dir, doc, &save, &mut counts, below).await?;
@@ -188,6 +210,14 @@ async fn fetch<D: Future<Output = Rpc<Vec<e::Document>>>, F: Future<Output = Rpc
         }
     }
     Ok(counts)
+}
+
+fn log_download(reason: &str) {
+    ta_say::say!(
+        Warn,
+        "custom_emoji",
+        "Could not download a custom emoji ({reason})"
+    );
 }
 
 async fn charge(db: &Database, id: i64, reason: &str, below: i32) -> Result<usize, sqlx::Error> {
@@ -271,7 +301,9 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
                 return Ok(());
             }
             Ok(Ok(FileOutcome::Saved { .. })) => saved = true,
-            _ => {}
+            Ok(Ok(FileOutcome::Exists)) => {}
+            Ok(Err(e)) => log_download(&e.describe()),
+            Err(_) => log_download("no answer within 60s"),
         }
     }
     if dir.canonicalize().is_ok_and(|p| p == dir) && complete(&path, minimum) {

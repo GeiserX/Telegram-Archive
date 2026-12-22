@@ -124,10 +124,13 @@ impl Delivery {
         let audio = audio.clone();
         self.tasks.spawn(async move {
             let mut client = audio.client.lock().await;
-            let _ = audio
+            if let Err(error) = audio
                 .runner
                 .download(audio.account, &storage, &mut client, &audio.settings)
-                .await;
+                .await
+            {
+                ta_say::say!(Warn, "listener", "Immediate transcription failed: {error}");
+            }
         });
     }
 }
@@ -377,5 +380,42 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(elapsed >= VIEWER_PUSH, "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    }
+
+    /// listener.py:2659. The job ends before a request to the server.
+    #[tokio::test]
+    async fn a_failed_immediate_transcription_is_one_line() {
+        let cfg = ta_config::Config::from_map([
+            ("TRANSCRIPTION_ENABLED", "true"),
+            ("TRANSCRIPTION_URL", "http://127.0.0.1:9/"),
+        ])
+        .unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut listener = Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+            .await
+            .unwrap()
+            .with_delivery(RealtimeConfig::default())
+            .unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql("ALTER TABLE media RENAME TO media_away")
+            .execute(pool)
+            .await
+            .unwrap();
+        let log = ta_say::capture();
+        let delivery = listener.delivery.as_mut().unwrap();
+        delivery.download(
+            "7_1_voice".into(),
+            &json!({"type":"voice","mime_type":"audio/ogg"}),
+        );
+        delivery.tasks.join_next().await.unwrap().unwrap();
+        assert_eq!(
+            log.take(),
+            [
+                "WARNING - telegram_archive.listener - Immediate transcription failed: archive database operation failed"
+            ]
+        );
     }
 }

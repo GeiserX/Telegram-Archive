@@ -312,6 +312,29 @@ pub async fn normalize_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Res
     Ok(normalized)
 }
 
+/// How many `DISPLAY_CHAT_IDS` entries the archive names in another form, and
+/// how many it does not hold.
+pub async fn check_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<(usize, usize)> {
+    let normalized = normalize_display_chat_ids(db, ids).await?;
+    let corrected = normalized.iter().zip(ids).filter(|(a, b)| a != b).count();
+    let mut missing = 0;
+    for id in normalized {
+        let sql = "SELECT 1 FROM chats WHERE id=$1 LIMIT 1";
+        let found = match db {
+            Database::Sqlite(pool) => {
+                let row = sqlx::query(sql).bind(id).fetch_optional(pool);
+                row.await?.is_some()
+            }
+            Database::Postgres(pool) => {
+                let row = sqlx::query(sql).bind(id).fetch_optional(pool);
+                row.await?.is_some()
+            }
+        };
+        missing += usize::from(!found);
+    }
+    Ok((corrected, missing))
+}
+
 #[cfg(test)]
 mod display_chat_id_tests {
     use super::normalize_display_chat_ids;

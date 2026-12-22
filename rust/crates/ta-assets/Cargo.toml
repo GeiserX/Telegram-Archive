@@ -22,5 +22,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
+ta-say = { path = "../ta-say", features = ["test-log"] }
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }

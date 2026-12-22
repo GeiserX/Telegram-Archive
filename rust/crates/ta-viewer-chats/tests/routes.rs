@@ -420,6 +420,36 @@ async fn avatar_url_ignores_photos_only_another_account_recorded() {
     );
 }
 
+/// web/main.py:2160. The list is still complete when the lookup fails.
+#[tokio::test]
+async fn a_failed_lookup_of_removed_avatars_is_logged_and_keeps_the_list() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(FIXTURE).execute(pool).await.unwrap();
+    sqlx::raw_sql("DROP TABLE avatar_history")
+        .execute(pool)
+        .await
+        .unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let app = as_user(
+        &router_with_media_path(db.clone(), media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    let lines = ta_db::viewer_log::capture(async || {
+        let chats = get(&app, "/api/chats").await;
+        assert_eq!(chats["chats"].as_array().unwrap().len(), 5);
+    })
+    .await;
+    let lines: Vec<_> = lines.iter().filter(|l| l.contains("removals")).collect();
+    assert_eq!(
+        lines,
+        ["ERROR - Error reading avatar removals: DatabaseError (code 1)"]
+    );
+}
+
 // F011: a chat deleted and archived again keeps its account and Telegram id
 // but gets a new ref. Its stats must not come from the old row's cache entry.
 #[tokio::test]

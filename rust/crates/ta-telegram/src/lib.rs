@@ -116,6 +116,7 @@ impl Error {
         match self {
             Self::File(e) => format!("I/O error ({:?})", e.kind()),
             Self::StoreHeld(_) => "the session file is in use".into(),
+            Self::SessionCandidate { source, .. } => source.describe(),
             Self::Flood { seconds, .. } => format!("FloodWait of {seconds}s"),
             Self::Rpc { code, name, .. }
                 if !name
@@ -124,7 +125,31 @@ impl Error {
             {
                 format!("Telegram RPC {code}")
             }
-            other => other.to_string(),
+            // Their texts are fixed. Each one is named, so that a new variant
+            // needs a decision here.
+            Self::Rpc { .. }
+            | Self::InvalidSession(_)
+            | Self::SessionInUse(_)
+            | Self::Invalid(_)
+            | Self::Reply(_)
+            | Self::MissingStore
+            | Self::Store
+            | Self::Unauthorized
+            | Self::WrongAccount
+            | Self::Cancelled
+            | Self::CodeExpired
+            | Self::Attempts
+            | Self::QrExpired
+            | Self::SignUp
+            | Self::PaidLogin
+            | Self::Disconnected
+            | Self::Stopped
+            | Self::Protocol
+            | Self::RefreshFile
+            | Self::Cdn
+            | Self::Size
+            | Self::Short
+            | Self::CleanupPending(_) => self.to_string(),
         }
     }
 

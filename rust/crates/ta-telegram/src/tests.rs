@@ -1326,3 +1326,34 @@ async fn parts_that_wait_together_log_one_wait() {
     let waits = lines.iter().filter(|l| l.contains("sleeping")).count();
     assert_eq!(waits, 1, "{lines:?}");
 }
+
+/// The text for a log names no path and no words that Telegram chose.
+#[test]
+fn a_described_error_holds_no_path_and_no_text_of_telegram() {
+    let held = || Error::StoreHeld("/home/secret/one.session".into());
+    let rpc = |name: &str| Error::Rpc {
+        code: 400,
+        name: name.into(),
+        value: None,
+    };
+    let candidate = |source| Error::SessionCandidate {
+        path: "/home/secret/one.session".into(),
+        source: Box::new(source),
+    };
+    for (error, expected) in [
+        (held(), "the session file is in use"),
+        (candidate(held()), "the session file is in use"),
+        (candidate(Error::MissingStore), "no account store found"),
+        (
+            Error::File(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "/home/secret",
+            )),
+            "I/O error (NotFound)",
+        ),
+        (rpc("CHAT_INVALID"), "Telegram RPC 400: CHAT_INVALID"),
+        (rpc("secret words"), "Telegram RPC 400"),
+    ] {
+        assert_eq!(error.describe(), expected);
+    }
+}

@@ -1,7 +1,8 @@
 use crate::{
     App,
-    access::{Chat, Identity},
+    access::{Access, Chat, Identity},
     feed::{Batch, frame},
+    log,
 };
 use axum::{
     Extension,
@@ -62,18 +63,44 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
         .await;
 }
 
-async fn send(socket: &mut WebSocket, mut frame: Value) -> bool {
+async fn send(socket: &mut WebSocket, mut frame: Value) -> Result<(), &'static str> {
     // Every frame leaves here, so v10 timestamps and booleans are written in one place,
     // whether the event came from the backup's notification or from polling.
     ta_viewer_shape::frame(&mut frame);
-    matches!(
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            socket.send(Message::Text(frame.to_string().into()))
-        )
-        .await,
-        Ok(Ok(()))
-    )
+    let sent = socket.send(Message::Text(frame.to_string().into()));
+    match tokio::time::timeout(Duration::from_secs(10), sent).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("the connection is closed"),
+        Err(_) => Err("no answer within 10s"),
+    }
+}
+
+/// The access this socket still has. An outage ends every socket.
+pub(crate) async fn check(app: &App, identity: &Identity) -> Option<Access> {
+    let checked = identity.refresh(app).await;
+    if let Err(e) = &checked
+        && app.check_failed.due()
+    {
+        log::warn(format_args!(
+            "Session revalidation sweep failed ({})",
+            ta_db::describe_sqlx_error(e)
+        ));
+    }
+    checked.ok().flatten()
+}
+
+/// The chat of a live event, as it is in the archive now.
+pub(crate) async fn current(app: &App, chat: &Chat) -> Option<Chat> {
+    let read = app.resolve(&chat.chat_ref).await;
+    if let Err(e) = &read
+        && app.read_failed.due()
+    {
+        log::warn(format_args!(
+            "Realtime chat resolution failed ({}); dropping event",
+            ta_db::describe_sqlx_error(e)
+        ));
+    }
+    read.ok().flatten()
 }
 
 pub async fn action(
@@ -131,36 +158,48 @@ pub async fn action(
 
 async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
     let Ok(_permit) = app.connections.try_acquire() else {
+        log::warn(format_args!(
+            "WebSocket refused: connection cap reached ({})",
+            app.settings.connections
+        ));
         return close(&mut socket, 1013, "Too many connections").await;
     };
     let mut subscriptions = Subscriptions::new();
-    let mut check = tokio::time::interval(Duration::from_secs(2));
+    let mut ticks = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
-            _ = check.tick() => {
-                let Ok(Some(access)) = identity.refresh(&app).await else { break };
+            _ = ticks.tick() => {
+                let Some(access) = check(&app, &identity).await else { break };
                 if subscriptions.keys().any(|chat| !access.allows(chat)) { break }
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    let Ok(request @ Value::Object(_)) = serde_json::from_str(&text) else { return };
+                    let request = match serde_json::from_str(&text) {
+                        Ok(request @ Value::Object(_)) => request,
+                        Ok(_) => return log::error("WebSocket error: the message is not a JSON object"),
+                        Err(error) => return log::error(format_args!("WebSocket error: {error}")),
+                    };
                     match action(&app,&identity,&mut subscriptions,request).await {
                         Err(()) => break,
-                        Ok(Some(reply)) => if !send(&mut socket,reply).await { return },
+                        Ok(Some(reply)) => if send(&mut socket,reply).await.is_err() { return },
                         Ok(None) => {}
                     }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(_))) => return log::error("WebSocket error: the message is not text"),
                 _ => return,
             },
             Some((chat, result)) = subscriptions.next(), if !subscriptions.is_empty() => {
                 let Ok(batch) = result else { return };
                 for event in batch.iter() {
-                    let Ok(Some(access)) = identity.refresh(&app).await else { return close(&mut socket,4001,"Session revoked").await };
-                    if !access.allows(&chat) || app.resolve(&chat.chat_ref).await.ok().flatten().as_ref()!=Some(&chat) {
+                    let Some(access) = check(&app, &identity).await else { return close(&mut socket,4001,"Session revoked").await };
+                    if !access.allows(&chat) || current(&app, &chat).await.as_ref() != Some(&chat) {
                         return close(&mut socket,4001,"Session revoked").await;
                     }
-                    if !send(&mut socket,frame(event.clone(),access.no_download)).await { return }
+                    if let Err(reason) = send(&mut socket,frame(event.clone(),access.no_download)).await {
+                        log::warn(format_args!("Failed to send to websocket: {reason}"));
+                        return;
+                    }
                 }
             }
         }

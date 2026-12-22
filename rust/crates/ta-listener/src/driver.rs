@@ -114,6 +114,13 @@ impl<'a> Listener<'a> {
             )
             .await;
         status.flush(&self.stats, true).await;
+        if let Some((reason, _)) = status.failed.take() {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Could not write listener status to DB: {reason}"
+            );
+        }
         let (tx, mut rx) = watch::channel(self.stats.clone());
         let process = async {
             let mut window = if S::TIMED_REACTIONS {
@@ -202,7 +209,12 @@ impl<'a> Listener<'a> {
         };
         let _ = timeout(WRITE_TIMEOUT, status.flush(&self.stats, false)).await;
         status.write("listener_active_since", String::new()).await;
+        status.log_failed();
         self.close_delivery().await;
+        if self.stats.errors > 0 {
+            ta_say::say!(Warn, "listener", "   ⚠️ Errors: {}", self.stats.errors);
+        }
+        self.log_blocked_chats();
         result
     }
 }
@@ -220,6 +232,8 @@ struct Status {
     db: Database,
     account: i32,
     written: HashMap<&'static str, String>,
+    /// Why the first failed write failed, and whether the database was away.
+    failed: Option<(String, bool)>,
 }
 
 trait Scope {
@@ -256,6 +270,7 @@ impl Status {
             db,
             account,
             written: HashMap::new(),
+            failed: None,
         }
     }
     async fn write(&mut self, name: &'static str, value: String) {
@@ -275,9 +290,21 @@ impl Status {
             }
             Ok::<_, sqlx::Error>(())
         };
-        if matches!(timeout(WRITE_TIMEOUT, save).await, Ok(Ok(()))) {
-            self.written.insert(name, value);
-        }
+        let reason = match timeout(WRITE_TIMEOUT, save).await {
+            Ok(Ok(())) => {
+                self.written.insert(name, value);
+                return;
+            }
+            Ok(Err(e)) => (
+                ta_db::describe_sqlx_error(&e),
+                ta_db::is_unavailable_sqlx_error(&e),
+            ),
+            Err(_) => (
+                format!("no answer within {}s", WRITE_TIMEOUT.as_secs()),
+                true,
+            ),
+        };
+        self.failed.get_or_insert(reason);
     }
     async fn flush(&mut self, stats: &Stats, beat: bool) {
         if let Some(t) = stats.last_update {
@@ -301,6 +328,18 @@ impl Status {
             sleep(Duration::from_secs(30)).await;
             let stats = rx.borrow_and_update().clone();
             self.flush(&stats, true).await;
+            self.log_failed();
+        }
+    }
+    /// One line for the writes that failed since the last one. 9.x logs here
+    /// only a database that is locked or away.
+    fn log_failed(&mut self) {
+        if let Some((reason, true)) = self.failed.take() {
+            ta_say::say!(
+                Error,
+                "db.adapter",
+                "Database error on set_metadata. Giving up. {reason}"
+            );
         }
     }
 }
@@ -315,16 +354,23 @@ use ta_telegram::{
 };
 
 impl Listener<'_> {
-    pub(super) async fn complete(&self, msg: Message<'_>) -> Option<types::Message> {
+    pub(super) async fn complete(&mut self, msg: Message<'_>) -> Option<types::Message> {
+        use ta_telegram::Error;
         let tg = self.telegram?;
-        let peer = tg
-            .peer(PeerId::from_bot_api_dialog_id(msg.chat())?)
-            .await
-            .ok()??;
-        let result = tg
-            .rich_message(peer, msg.id().try_into().ok()?)
-            .await
-            .ok()?;
+        let peer = PeerId::from_bot_api_dialog_id(msg.chat())?;
+        let id = msg.id().try_into().ok()?;
+        let result = match tg.peer(peer).await {
+            Ok(Some(peer)) => tg.rich_message(peer, id).await,
+            Ok(None) => Err(Error::Invalid("unknown peer")),
+            Err(e) => Err(e),
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => {
+                self.log_partial(&e);
+                return None;
+            }
+        };
         let messages = match result {
             Messages::Messages(v) => v.messages,
             Messages::Slice(v) => v.messages,
@@ -337,6 +383,29 @@ impl Listener<'_> {
             };
             whole(&m, msg).then_some(m)
         })
+    }
+
+    fn log_partial(&mut self, error: &ta_telegram::Error) {
+        let now = tokio::time::Instant::now();
+        let ta_telegram::Error::Flood { seconds, .. } = *error else {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not fetch the rest of a partial rich message: {}",
+                error.describe()
+            );
+            return;
+        };
+        // Each message still asks, but one wait of Telegram is one line.
+        if self.partial_until.is_some_and(|end| now < end) {
+            return;
+        }
+        self.partial_until = now.checked_add(Duration::from_secs(seconds.into()));
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Partial rich messages stay partial for {seconds}s after a FloodWait"
+        );
     }
 
     /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
@@ -473,6 +542,24 @@ mod tests {
     use super::*;
     use ta_telegram::tl::{Deserializable, Serializable};
 
+    /// db/adapter.py:1120, for the writes after the start.
+    #[tokio::test]
+    async fn each_beat_without_a_database_is_one_line() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        pool.close().await;
+        let mut status = Status::new(db.clone(), 1);
+        let (_stats, mut rx) = watch::channel(Stats::default());
+        let log = ta_say::capture();
+        tokio::time::pause();
+        let _ = timeout(Duration::from_secs(65), status.beats(&mut rx)).await;
+        let line = "ERROR - telegram_archive.db.adapter - Database error on set_metadata. Giving up. PoolClosed";
+        assert_eq!(log.take(), [line, line]);
+    }
+
     fn message(edit: i32, part: bool) -> types::Message {
         text_message(edit, part, "", "")
     }
@@ -538,5 +625,34 @@ mod tests {
         let event = Message::Regular(&queued);
         assert!(whole(&text_message(50, false, "The north lot.", ""), event));
         assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
+    }
+
+    /// telegram_backup.py:823-827. One wait is one line, however many
+    /// messages ask during it.
+    #[tokio::test(start_paused = true)]
+    async fn a_partial_rich_message_logs_its_error_and_one_line_for_each_wait() {
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        tokio::time::resume();
+        db.migrate().await.unwrap();
+        let cfg = ta_config::Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        let mut listener = super::Listener::open(db, scope, 100).await.unwrap();
+        tokio::time::pause();
+        let log = ta_say::capture();
+        let flood = ta_telegram::Error::Flood {
+            seconds: 60,
+            premium: false,
+        };
+        listener.log_partial(&flood);
+        listener.log_partial(&flood);
+        let wait = "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for 60s after a FloodWait";
+        assert_eq!(log.take(), [wait]);
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        listener.log_partial(&flood);
+        assert_eq!(log.take(), [wait]);
+        listener.log_partial(&ta_telegram::Error::Invalid("unknown peer"));
+        let lines = log.take();
+        let start = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: ";
+        assert!(lines.len() == 1 && lines[0].starts_with(start), "{lines:?}");
     }
 }

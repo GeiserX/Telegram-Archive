@@ -265,11 +265,15 @@ impl Previews {
             path: named.join(&image.name),
             ..image
         };
-        let Ok(root) = fs::create_dir_all(root).and_then(|_| root.canonicalize()) else {
-            return Outcome::Deferred;
-        };
-        let Ok(dir) = directory(&root, &loc.chat.to_string()) else {
-            return Outcome::Deferred;
+        let dir = fs::create_dir_all(root)
+            .and_then(|_| root.canonicalize())
+            .and_then(|root| directory(&root, &loc.chat.to_string()));
+        let dir = match dir {
+            Ok(dir) => dir,
+            Err(e) => {
+                log_store(&e);
+                return Outcome::Deferred;
+            }
         };
         if let Some(image) = existing(&dir, &stem) {
             return Outcome::Saved(stored(image));
@@ -281,9 +285,22 @@ impl Previews {
             Ok(bytes) => bytes,
             Err(Error::Flood { seconds, .. }) => {
                 match &mut self.mode {
-                    Mode::History { paused } => *paused = true,
+                    Mode::History { paused } => {
+                        *paused = true;
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Map pictures paused for this run after a FloodWait of {seconds}s; a later run or backfill-details fetches the rest"
+                        );
+                    }
                     Mode::Listener { until } => {
-                        *until = Some(Instant::now() + Duration::from_secs(seconds.max(1).into()))
+                        let seconds = seconds.max(1);
+                        *until = Some(Instant::now() + Duration::from_secs(seconds.into()));
+                        ta_say::say!(
+                            Warn,
+                            "listener",
+                            "Map pictures paused for {seconds}s after a FloodWait; backfill-details fetches the rest"
+                        );
                     }
                 }
                 return Outcome::Deferred;
@@ -293,14 +310,42 @@ impl Previews {
             {
                 return Outcome::Unavailable;
             }
-            Err(_) => return Outcome::Deferred,
+            Err(e) => {
+                ta_say::say!(
+                    Warn,
+                    "map_preview",
+                    "Could not fetch a map picture ({})",
+                    e.describe()
+                );
+                return Outcome::Deferred;
+            }
         };
-        tokio::task::spawn_blocking(move || publish(dir, stem, data))
-            .await
-            .ok()
-            .flatten()
-            .map_or(Outcome::Deferred, |image| Outcome::Saved(stored(image)))
+        if !IMAGES.iter().any(|(sig, _, _)| data.starts_with(sig)) {
+            ta_say::say!(
+                Warn,
+                "map_preview",
+                "Telegram answered a map picture request with no JPEG or PNG"
+            );
+            return Outcome::Deferred;
+        }
+        let published = tokio::task::spawn_blocking(move || publish(dir, stem, data)).await;
+        match published.unwrap_or_else(|e| Err(io::Error::other(e))) {
+            Ok(image) => Outcome::Saved(stored(image)),
+            Err(e) => {
+                log_store(&e);
+                Outcome::Deferred
+            }
+        }
     }
+}
+
+fn log_store(error: &io::Error) {
+    ta_say::say!(
+        Warn,
+        "map_preview",
+        "Could not store a map picture ({:?})",
+        error.kind()
+    );
 }
 
 struct Image {
@@ -339,18 +384,21 @@ fn existing(dir: &Path, stem: &str) -> Option<Image> {
     })
 }
 
-fn publish(dir: PathBuf, stem: String, data: Vec<u8>) -> Option<Image> {
-    let (_, ext, _) = IMAGES.iter().find(|(sig, _, _)| data.starts_with(sig))?;
-    if dir.canonicalize().ok()? != dir {
-        return None;
+fn publish(dir: PathBuf, stem: String, data: Vec<u8>) -> io::Result<Image> {
+    let mut kinds = IMAGES.iter();
+    let Some((_, ext, _)) = kinds.find(|(sig, _, _)| data.starts_with(sig)) else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if dir.canonicalize()? != dir {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     let path = dir.join(format!("{stem}.{ext}"));
     match ta_media::atomic::write_new(&path, |f| f.write_all(&data)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
+        Err(e) => return Err(e),
     }
-    existing(&dir, &stem)
+    existing(&dir, &stem).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 #[cfg(test)]

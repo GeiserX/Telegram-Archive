@@ -108,7 +108,26 @@ async fn sanitized_failures_and_warning_recovery() {
     })
     .await
     .unwrap();
+    // realtime.py:453: this server ends the connection at once.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .port(port)
+        .username("fixture")
+        .database("fixture-archive")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let pool = sqlx::PgPool::connect_lazy_with(options);
+    let mut listener = RealtimeNotifier::postgres(pool).listen(|_| async {});
+    drop(free.accept().await.unwrap());
+    let ended = |logs: &[(Level, String)]| logs.iter().any(|(level, _)| *level == Level::Error);
+    while !ended(&LOG.0.lock().unwrap()) {
+        tokio::task::yield_now().await;
+    }
+    listener.stop().await;
     let logs = LOG.0.lock().unwrap();
+    let (_, last) = logs.last().unwrap();
+    assert!(last.starts_with("PostgreSQL LISTEN error: "), "{last}");
     assert!(
         logs.iter().all(|(_, s)| !s.contains("fixture")
             && !s.contains("-101")
@@ -122,7 +141,8 @@ async fn sanitized_failures_and_warning_recovery() {
             Level::Debug,
             Level::Info,
             Level::Warn,
-            Level::Warn
+            Level::Warn,
+            Level::Error
         ]
     );
 }
