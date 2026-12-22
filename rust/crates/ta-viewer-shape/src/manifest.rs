@@ -13,6 +13,9 @@ pub enum Kind {
     LocalTime,
     /// `0` or `1` becomes `false` or `true`. A boolean stays as it is.
     Boolean,
+    /// A 64-bit Telegram id: a JSON integer becomes its decimal digits as a
+    /// string, which a browser cannot round. A string of digits stays.
+    IdString,
 }
 
 impl Kind {
@@ -21,6 +24,7 @@ impl Kind {
             Self::UtcTime => "utc-time",
             Self::LocalTime => "local-time",
             Self::Boolean => "boolean",
+            Self::IdString => "id-string",
         }
     }
 }
@@ -121,7 +125,7 @@ fn join<const N: usize>(parts: [Vec<Field>; N]) -> Vec<Field> {
     parts.into_iter().flatten().collect()
 }
 
-use Kind::{Boolean, LocalTime, UtcTime};
+use Kind::{Boolean, IdString, LocalTime, UtcTime};
 
 fn transcript_view() -> Vec<Field> {
     fields(UtcTime, &["requested_at", "completed_at"])
@@ -205,6 +209,7 @@ fn chat_row() -> Vec<Field> {
             ],
         ),
         fields(Boolean, &["is_forum", "is_archived"]),
+        fields(IdString, &["avatar_photo_id"]),
     ])
 }
 

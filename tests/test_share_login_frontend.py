@@ -1,11 +1,18 @@
-"""Share-token sign-in explains a 403: the server refuses share links where their session could not sign in."""
+"""Share-token sign-in explains every refusal.
+
+A 403: the server refuses share links where their session could not sign in.
+A 401 on a ``#token=`` link: the link expired or was revoked (#970). A 429: the
+per-IP rate limit. The token leaves the address in every case.
+"""
 
 import json
 
-from test_frontend_audit_fixes import INDEX_HTML, _matching_closing_brace
+from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function
 from test_frontend_bootstrap import _run_setup_program
 
 UNAVAILABLE = "Share login is unavailable in this setup"
+EXPIRED_LINK = "This link has expired or was revoked."
+RATE_LIMITED = "Too many attempts. Try again later."
 
 _LOGIN_PRELUDE = """
 const ref = (value) => ({ value })
@@ -45,24 +52,26 @@ def test_password_form_keeps_its_generic_error_on_403() -> None:
 
 def test_token_link_explains_a_refused_share_login() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
-    start = html.index("if (urlToken) {")
-    block = html[start : _matching_closing_brace(html, html.index("{", start)) + 1]
+    sign_in = _extract_const_arrow_function(html, "signInWithLinkToken", asynchronous=True)
     prelude = """
 const ref = (value) => ({ value })
 const isAuthenticated = ref(false)
+const authRequired = ref(true)
 const loginError = ref('')
-const userRole = ref('')
-const currentUsername = ref('')
-const noDownload = ref(false)
-const urlToken = 'share'
-const window = { location: new URL('https://archive.example/#token=share'), history: { replaceState() {} } }
-const fetch = async () => ({ ok: false, status: STATUS })
+let waitingLinkToken = null
+let exchangingLink = false
+const CLEANED = []
+const window = { location: new URL('https://archive.example/#token=share'), history: { replaceState(_s, _t, url) { CLEANED.push(String(url)) } } }
+const fetch = async () => ({ ok: false, status: STATUS, json: async () => ({ detail: 'Invalid or expired token' }) })
 """
-    for status, expected in ((403, UNAVAILABLE), (401, "")):
+    for status, expected in ((403, UNAVAILABLE), (401, EXPIRED_LINK), (429, RATE_LIMITED)):
         out = _run_setup_program(
             html,
             (),
             f"const STATUS = {status}\n" + prelude,
-            ";(async () => {\n" + block + "\nconsole.log(JSON.stringify(loginError.value))\n})()",
+            ";(async () => {\n"
+            + sign_in
+            + "\nconst signedIn = await signInWithLinkToken()"
+            + "\nconsole.log(JSON.stringify({ signedIn, error: loginError.value, cleaned: CLEANED }))\n})()",
         )
-        assert out == expected, status
+        assert out == {"signedIn": False, "error": expected, "cleaned": ["https://archive.example/"]}, status

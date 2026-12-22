@@ -101,7 +101,7 @@ async fn scoped_snapshot_and_cli_verdict() {
   Statistics updated:   2026-01-15T06:00:00
   Listener, account 1: not running
   Listener, account 4: active since 2026-01-15T03:00:00
-  Media files:          10 downloaded, 3 pending, 2 exhausted, 1 skipped
+  Media rows:           10 downloaded, 3 pending, 2 exhausted, 1 skipped
   Database:             postgresql, 4.0 KB
 Problems:
   - the listener of account 1 is not running"
