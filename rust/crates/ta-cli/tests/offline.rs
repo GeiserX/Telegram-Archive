@@ -2893,3 +2893,135 @@ fn listener_docs_describe_utc() {
             && line.contains("`Z`")));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL cluster from ci/integration.sh"]
+async fn postgres_migrate_reports_index_owned_by_another_table() {
+    let socket = std::env::var("TA_CLI_IDENTITY_TEST_SOCKET").unwrap();
+    let url = format!("postgresql://fixture@localhost/index_conflict?host={socket}");
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Postgres(pool) = &db else {
+        panic!()
+    };
+    sqlx::raw_sql(
+        "DROP INDEX ix_media_transcripts_event_at;
+         CREATE TABLE unrelated (id bigint);
+         CREATE INDEX ix_media_transcripts_event_at ON unrelated(id);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let f = Fixture::new();
+    for _ in 0..2 {
+        let (_, err) = invoke(
+            f.base_command()
+                .env("DATABASE_URL", &url)
+                .env("BACKUP_PATH", f.0.path())
+                .arg("migrate"),
+            0,
+        );
+        assert!(
+            !err.contains("Built index ix_media_transcripts_event_at"),
+            "reported a PostgreSQL build on the wrong table: {err}"
+        );
+        assert!(
+            err.contains("ix_media_transcripts_event_at")
+                && err.contains("unrelated")
+                && err.contains("rename or drop"),
+            "{err}"
+        );
+        assert!(
+            !db.capabilities()
+                .await
+                .unwrap()
+                .has_index("ix_media_transcripts_event_at")
+        );
+        let owner: String = sqlx::query_scalar(
+            "SELECT indrelid::regclass::text FROM pg_index WHERE indexrelid='ix_media_transcripts_event_at'::regclass",
+        ).fetch_one(pool).await.unwrap();
+        assert_eq!(owner, "unrelated");
+    }
+    sqlx::query("DROP INDEX ix_media_transcripts_event_at")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (create, drop_object) in [
+        (
+            "CREATE TABLE ix_media_transcripts_event_at (id bigint)",
+            "DROP TABLE ix_media_transcripts_event_at",
+        ),
+        (
+            "CREATE VIEW ix_media_transcripts_event_at AS SELECT 1 AS id",
+            "DROP VIEW ix_media_transcripts_event_at",
+        ),
+        (
+            "CREATE SEQUENCE ix_media_transcripts_event_at",
+            "DROP SEQUENCE ix_media_transcripts_event_at",
+        ),
+    ] {
+        sqlx::query(create).execute(pool).await.unwrap();
+        let (_, err) = invoke(
+            f.base_command()
+                .env("DATABASE_URL", &url)
+                .env("BACKUP_PATH", f.0.path())
+                .arg("migrate"),
+            0,
+        );
+        assert!(
+            !err.contains("Built index ix_media_transcripts_event_at"),
+            "false build for {create}: {err}"
+        );
+        assert!(
+            err.contains("ix_media_transcripts_event_at") && err.contains("rename or drop"),
+            "{err}"
+        );
+        // Dropping it by its original type also proves migration left it alone.
+        sqlx::query(drop_object).execute(pool).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn migrate_reports_an_index_name_owned_by_another_table() {
+    let f = Fixture::new();
+    f.migrate();
+    let pool = f.db().await;
+    sqlx::raw_sql(
+        "DROP INDEX ix_message_versions_event_at;
+        CREATE TABLE unrelated (id INTEGER);
+        CREATE INDEX ix_message_versions_event_at ON unrelated(id);
+        DROP INDEX ix_reaction_history_event_at;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let (_, err) = invoke(f.command().arg("migrate"), 0);
+    assert!(
+        !err.contains("Built index ix_message_versions_event_at"),
+        "reported a build on the wrong table: {err}"
+    );
+    assert!(
+        err.contains("ix_message_versions_event_at")
+            && err.contains("unrelated")
+            && err.contains("rename or drop"),
+        "{err}"
+    );
+    assert!(
+        err.contains("Built index ix_reaction_history_event_at"),
+        "{err}"
+    );
+    let (_, notice) = invoke(f.command().args(["migrate", "--status"]), 0);
+    assert!(
+        notice.contains("1 index pending: ix_message_versions_event_at"),
+        "{notice}"
+    );
+    let pool = f.db().await;
+    let owner: String = sqlx::query_scalar(
+        "SELECT tbl_name FROM sqlite_schema WHERE name='ix_message_versions_event_at'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, "unrelated");
+}

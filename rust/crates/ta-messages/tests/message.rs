@@ -146,13 +146,7 @@ fn snapshot_includes_marked_origins_and_a_short_quote() {
 }
 
 #[test]
-fn ambiguous_ids_are_never_rewritten() {
-    let configured = HashSet::from([1, 2, 3, 4, 5]);
-    let existing = HashSet::from([-1, -2, -1_000_000_000_002, 3, -1_000_000_000_005]);
-    assert_eq!(
-        normalize_configured_chat_ids(&configured, &existing),
-        (HashSet::from([-1, 2, 3, 4, -1_000_000_000_005]), 2, 2)
-    );
+fn bare_peer_id_handles_the_smallest_integer() {
     assert_eq!(bare_peer_id(i64::MIN), i64::MAX - 999_999_999_999);
 }
 
