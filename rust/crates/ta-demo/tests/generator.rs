@@ -302,3 +302,30 @@ async fn demo_archive_records_backup_database_identity() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn regenerating_after_deleting_db_and_media_refreshes_identity_marker() -> Result<()> {
+    let temp = tempdir()?;
+    let data = temp.path().join("demo");
+    let first = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(first.status.success(), "{first:?}");
+
+    let backups = data.join("backups");
+    fs::remove_file(backups.join("telegram_backup.db"))?;
+    fs::remove_dir_all(backups.join("media"))?;
+
+    let second = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(second.status.success(), "{second:?}");
+
+    let config = ta_config::Config::from_map([("BACKUP_PATH", backups.to_str().unwrap())])?;
+    assert_eq!(
+        ta_db::Database::configured_backup_matches(&config)?,
+        Some(true),
+        "regenerated demo must refresh .telegram-archive-database.json for the new file id"
+    );
+    Ok(())
+}

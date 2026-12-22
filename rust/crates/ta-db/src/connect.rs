@@ -413,6 +413,32 @@ fn a_password_holding_a_query_keeps_the_9x_split() {
 }
 
 #[test]
+fn raw_at_in_path_or_unslashed_query_is_refused() {
+    for url in [
+        "postgresql:///alice:SECRET@db.invalid/db",
+        "postgresql://al/ice:SECRET@db.invalid/db",
+        "postgresql://alice:p@SEC/RET@db.invalid/db",
+        "postgresql://alice:p@SEC?RET@db.invalid/db",
+        "postgresql://alice:p@SEC?host=RET@db.invalid/db",
+        "postgresql://alice:p@SEC?user=RET@db.invalid/db",
+    ] {
+        let err = postgres_options(url).unwrap_err();
+        assert_eq!(err, Error::AmbiguousUrl, "{url}: {err:?}");
+    }
+    let ok =
+        postgres_options("postgresql://user:pw@db.invalid:5432/db?application_name=a@b").unwrap();
+    assert_eq!(ok.get_application_name(), Some("a@b"));
+
+    let ctrl = postgres_options("postgresql://al%0Aice:pw@db.invalid/arch%1Bive").unwrap();
+    let target = postgres_target(&ctrl);
+    assert!(
+        !target.chars().any(char::is_control),
+        "control char in {target:?}"
+    );
+    assert_eq!(target, "al ice@db.invalid:5432/arch ive");
+}
+
+#[test]
 fn a_plain_url_keeps_its_port_and_tls_mode() {
     use sqlx::postgres::PgSslMode;
     let opts = postgres_options("postgresql://user:pw@db.invalid:5432/db?sslmode=require").unwrap();

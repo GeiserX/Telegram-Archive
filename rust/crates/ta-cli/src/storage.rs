@@ -401,6 +401,30 @@ mod tests {
             Target::Url("sqlite:///my_archive.db?mode=rw".into()).safe_location(),
             "my_archive.db"
         );
+        assert_eq!(
+            Target::Url("sqlite:///x.db?mode=memory".into()).safe_location(),
+            ":memory:"
+        );
+        let ctrl_shown =
+            Target::Url("postgresql://al%0Aice:pw@db.invalid/arch%1Bive".into()).safe_location();
+        assert_eq!(
+            ctrl_shown,
+            "postgresql://al ice:***@db.invalid:5432/arch ive"
+        );
+        for bad_at in [
+            format!("postgresql:///alice:sk{tag}a@db.invalid/db"),
+            format!("postgresql://al/ice:sk{tag}b@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}c/rt{tag}@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}d?rt{tag}@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}e?host=rt{tag}@db.invalid/db"),
+            format!("postgresql://alice:p@sk{tag}f?user=rt{tag}@db.invalid/db"),
+        ] {
+            assert_eq!(
+                Target::Url(bad_at.clone()).safe_location(),
+                "<database URL hidden>",
+                "must refuse {bad_at}"
+            );
+        }
         // Split POSTGRES_* settings
         let split_pw = format!("splitpw{tag}xyz");
         let env = Environment::from_map([
