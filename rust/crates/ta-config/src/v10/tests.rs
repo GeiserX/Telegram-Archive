@@ -1040,3 +1040,31 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
     );
     assert_eq!(scheduler.get("HEARTBEAT_FILE"), probe.get("HEARTBEAT_FILE"));
 }
+
+// A secret file can go away once it is loaded. The command runs with what the
+// loader read, so its warnings come from that too.
+#[test]
+fn database_warnings_use_the_values_that_were_loaded() {
+    const CONFLICT: &str = "DATABASE_URL overrides the conflicting DB_TYPE";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("url");
+    fs::write(&path, "sqlite:///archive.db\n").unwrap();
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("DATABASE_URL_FILE", path.to_str().unwrap()),
+            ("DB_TYPE", "postgresql"),
+        ],
+    );
+    let conflicts = |warnings: &[String]| {
+        let conflict = |warning: &&String| warning.starts_with(CONFLICT);
+        warnings.iter().filter(conflict).count()
+    };
+    assert_eq!(conflicts(&loaded.report.warnings), 1);
+    assert_eq!(conflicts(&loaded.database_warnings()), 1);
+    // Another value would not conflict.
+    fs::write(&path, "postgresql://localhost/archive\n").unwrap();
+    assert_eq!(conflicts(&loaded.database_warnings()), 1);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(conflicts(&loaded.database_warnings()), 1);
+}

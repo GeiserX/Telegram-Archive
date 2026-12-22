@@ -126,6 +126,10 @@ def test_upgrading_quotes_the_whole_index_message():
             "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at"'''
     _assert_index_message(up, migrate)
+    # Control: another build prints a line that contradicts the guide.
+    extra = '"Building index {name} on {table}. This takes a few seconds. Stop it whenever you like."'
+    with pytest.raises(AssertionError):
+        _assert_index_message(up, migrate + extra)
     for table in ("{table}", "media_transcripts"):
         line = f"Building index {{name}} on {table}. This can take several minutes on large archives. Do not stop it."
         for changed in (line.replace("Building", "Creating"), line.replace(" Do not stop it.", "")):
