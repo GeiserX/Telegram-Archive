@@ -14,6 +14,16 @@ CLI = ROOT / "docs" / "reference" / "cli.md"
 INTEGRITY_RS = ROOT / "rust" / "crates" / "ta-media" / "src" / "integrity.rs"
 SERVICES_RS = ROOT / "rust" / "crates" / "ta-config" / "src" / "services.rs"
 MIGRATE_RS = ROOT / "rust" / "crates" / "ta-db" / "src" / "migrate.rs"
+DB_RS = ROOT / "rust" / "crates" / "ta-db" / "src" / "lib.rs"
+STORAGE_RS = ROOT / "rust" / "crates" / "ta-cli" / "src" / "storage.rs"
+MAIN_RS = ROOT / "rust" / "crates" / "ta-cli" / "src" / "main.rs"
+HEALTH_RS = ROOT / "rust" / "crates" / "ta-viewer" / "src" / "health.rs"
+
+
+def rust_strings(source: str, place: str, count: int = 1) -> list[str]:
+    """The first string literals after ``place``, which must occur once in ``source``."""
+    assert source.count(place) == 1, f"{place!r} occurs {source.count(place)} times"
+    return re.findall(r'"([^"\\]*)"', source.split(place)[1])[:count]
 
 
 def test_upgrading_does_not_target_9_14_2_alone():
@@ -65,63 +75,84 @@ def test_troubleshooting_splits_db_type_and_database_url_errors():
     assert "postgresql+psycopg2://" not in db_type_rows[0], (
         "DB_TYPE row must not list an unsupported DATABASE_URL scheme as a cause in 10.0"
     )
-    url_rows = [
-        line for line in ts.splitlines() if line.startswith("| `error: DATABASE_URL: invalid archive database URL`")
+
+    # Each program prints its own text for the same bad URL.
+    (invalid,) = rust_strings(DB_RS.read_text(encoding="utf-8"), "pub enum Error {")
+    (backup,) = rust_strings(STORAGE_RS.read_text(encoding="utf-8"), "pub fn db_error(")
+    (viewer,) = rust_strings(HEALTH_RS.read_text(encoding="utf-8"), "pub fn from_url(")
+    (check,) = rust_strings(MAIN_RS.read_text(encoding="utf-8"), "ta_db::Database::check_config(config)")
+    symptoms = [line.split(" | ")[0] for line in ts.splitlines() if "postgresql+psycopg2://" in line]
+    assert symptoms == [
+        f"| `{backup.replace('{e}', invalid)}` from the backup or `{viewer}` from the viewer at start"
+        " (9.x: `ERROR: unrecognised database configuration`)"
     ]
-    assert url_rows, "Missing separate DATABASE_URL troubleshooting row"
-    assert "postgresql+psycopg2://" in url_rows[0]
+    assert f"`config check` prints `error: {check.replace('{error}', invalid)}`" in ts
 
 
-def _assert_v10_quoted_texts(wh_text: str, cli_text: str, up_text: str) -> None:
-    services = SERVICES_RS.read_text(encoding="utf-8")
-    webhook_suffix = "webhook disabled"
-    assert f', {webhook_suffix}"' in services, "Rust services.rs missing expected webhook suffix"
-    assert f"`event {webhook_suffix}`" not in wh_text, "event-webhook.md still quotes old prefix"
-    assert f"ends with `{webhook_suffix}`" in wh_text, "event-webhook.md missing exact webhook suffix"
-
-    integrity = INTEGRITY_RS.read_text(encoding="utf-8")
-    for label, note in (
-        ("Left alone:", "(an entry this process cannot read)"),
-        (
-            "Placeholders:",
-            "(locations, contacts and polls have no file; an old .bin path on them is left as it is)",
-        ),
-    ):
-        assert f'"{label}"' in integrity and note in integrity
-        pattern = rf"{re.escape(label)}\s+<n>\s+{re.escape(note)}"
-        assert re.search(pattern, cli_text), f"cli.md missing full check-media line for {label}"
-
-    migrate = MIGRATE_RS.read_text(encoding="utf-8")
-    sqlite_template = (
-        "Building index {name} on {table}. This can take several minutes on large archives. Do not stop it."
-    )
-    assert sqlite_template in migrate, "migrate.rs missing SQLite Building index template"
-    doc_sqlite = sqlite_template.replace("{name}", "<name>").replace("{table}", "<table>")
-    assert doc_sqlite in up_text, f"upgrading.md missing exact SQLite message: {doc_sqlite}"
-    pg_prefix = "Building index ix_media_transcripts_event_at on media_transcripts"
-    assert pg_prefix in up_text, f"upgrading.md missing exact PostgreSQL index message prefix: {pg_prefix}"
+def _assert_index_message(up_text: str, migrate: str) -> None:
+    """The guide quotes the one line that every index build prints, in full."""
+    messages = {
+        re.sub(r" on (\{table\}|media_transcripts)\.", " on <table>.", message).replace("{name}", "<name>")
+        for message in re.findall(r'"(Building index [^"]*)"', migrate)
+    }
+    assert len(messages) == 1, f"the index builds print different lines: {messages}"
+    assert set(re.findall(r"`(Building index [^`]*)`", up_text)) == messages
 
 
-def test_v10_quoted_texts_match_code():
-    _assert_v10_quoted_texts(
-        WEBHOOK.read_text(encoding="utf-8"),
-        CLI.read_text(encoding="utf-8"),
-        UPGRADING.read_text(encoding="utf-8"),
-    )
+def test_upgrading_quotes_the_whole_index_message():
+    up, migrate = UPGRADING.read_text(encoding="utf-8"), MIGRATE_RS.read_text(encoding="utf-8")
+    _assert_index_message(up, migrate)
+    # Controls: only the ending differs, in the guide or in one source message.
+    with pytest.raises(AssertionError):
+        _assert_index_message(up.replace("Do not stop it.`", "Do not stop.`"), migrate)
+    pg = '"Building index {name} on media_transcripts. This can take several minutes on large archives."'
+    with pytest.raises(AssertionError):
+        _assert_index_message(up, migrate + pg)
 
 
-def test_negative_control_altered_v10_messages_fail():
-    wh = WEBHOOK.read_text(encoding="utf-8")
-    cli = CLI.read_text(encoding="utf-8")
-    up = UPGRADING.read_text(encoding="utf-8")
+# The branch of EventWebhook::validate that refuses each setting.
+WEBHOOK_BRANCHES = {
+    "EVENT_WEBHOOK_URL": "if !valid_url {",
+    "EVENT_WEBHOOK_METHOD": "if !matches!(self.method.as_str(),",
+    "EVENT_WEBHOOK_HEADERS": "serde_json::from_str(headers)",
+    "EVENT_WEBHOOK_EVENTS": "if requested.is_empty() ||",
+    "EVENT_WEBHOOK_CHAT_IDS": '.ids("EVENT_WEBHOOK_CHAT_IDS")',
+}
 
-    with pytest.raises(AssertionError, match="missing exact PostgreSQL index message prefix"):
-        _assert_v10_quoted_texts(
-            wh, cli, up.replace("Building index ix_media_transcripts_event_at", "WRONG ix_media_transcripts_event_at")
-        )
 
-    with pytest.raises(AssertionError, match="missing full check-media line for Placeholders:"):
-        _assert_v10_quoted_texts(wh, cli.replace("locations, contacts and polls", "altered text"), up)
+def _assert_webhook_message(name: str, services: str, wh_text: str) -> None:
+    message = next(m for m in rust_strings(services, WEBHOOK_BRANCHES[name], 3) if " " in m)
+    assert message.startswith(f"{name} ")
+    ending = re.search(r"logs one warning that names the variable and ends with `([^`]+)`", wh_text)
+    assert ending and message.endswith(f", {ending[1]}"), message
 
-    with pytest.raises(AssertionError, match="missing exact webhook suffix"):
-        _assert_v10_quoted_texts(wh.replace("ends with `webhook disabled`", "ends with `wrong text`"), cli, up)
+
+@pytest.mark.parametrize("name", WEBHOOK_BRANCHES)
+def test_webhook_warning_matches_its_branch(name):
+    services, wh_text = SERVICES_RS.read_text(encoding="utf-8"), WEBHOOK.read_text(encoding="utf-8")
+    _assert_webhook_message(name, services, wh_text)
+    # Control: only this branch's message changes.
+    start = services.index(WEBHOOK_BRANCHES[name])
+    changed = services[:start] + services[start:].replace("webhook disabled", "webhook off", 1)
+    with pytest.raises(AssertionError):
+        _assert_webhook_message(name, changed, wh_text)
+
+
+MEDIA_BRANCHES = {"Left alone:": "if r.kept > 0 {", "Placeholders:": "if r.placeholders > 0 {"}
+
+
+def _assert_media_line(branch: str, integrity: str, cli_text: str) -> None:
+    label, note = rust_strings(integrity, branch, 2)
+    lines = [re.sub(r"\s+", " ", line).strip() for line in cli_text.splitlines()]
+    assert f"{label} <n> {note.strip()}" in lines
+
+
+@pytest.mark.parametrize("label", MEDIA_BRANCHES)
+def test_check_media_line_matches_its_branch(label):
+    integrity, cli_text = INTEGRITY_RS.read_text(encoding="utf-8"), CLI.read_text(encoding="utf-8")
+    _assert_media_line(MEDIA_BRANCHES[label], integrity, cli_text)
+    # Control: only this branch's note changes.
+    start = integrity.index(MEDIA_BRANCHES[label])
+    changed = integrity[:start] + integrity[start:].replace(')",', ', changed)",', 1)
+    with pytest.raises(AssertionError):
+        _assert_media_line(MEDIA_BRANCHES[label], changed, cli_text)
