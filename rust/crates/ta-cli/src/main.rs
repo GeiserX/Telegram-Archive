@@ -8,46 +8,66 @@ use ta_config::v10::{Loaded, Role, commands};
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args == ["--version"] {
-        return ExitCode::from(ta_say::status(ta_say::out!(
-            "Archive-TG {}",
-            ta_export::APP_VERSION
-        )));
-    }
     let mut file = None;
     let mut role = Role::Backup;
-    while let Some(first) = args.first().and_then(|s| s.to_str()) {
-        if first == "viewer" && role == Role::Backup {
-            role = Role::Viewer;
-            args.remove(0);
-        } else if first == "--env-file" || first.starts_with("--env-file=") {
-            let option = args.remove(0);
-            let path = if option == "--env-file" {
-                (!args.is_empty()).then(|| args.remove(0))
-            } else {
-                option
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("--env-file="))
-                    .map(OsString::from)
-            };
-            let Some(path) = path.filter(|p| !p.is_empty() && file.is_none()) else {
-                ta_say::err!("Use --env-file PATH once before the command.");
-                return ExitCode::from(2);
-            };
-            file = Some(PathBuf::from(path));
-        } else {
+    let mut index = 0;
+    let mut config = None;
+    // Keep data directory options for the command parser. Use that parser
+    // to distinguish a root switch or subcommand from a path of the same name.
+    while let Some(arg) = args.get(index) {
+        let word = arg.to_str().unwrap_or_default();
+        if !matches!(word, "config" | "viewer" | "--version" | "--env-file")
+            && !word.starts_with("--env-file=")
+        {
+            index += 1;
+            continue;
+        }
+        let Ok(prefix) = ta_command::parse(&args[..index]) else {
+            index += 1;
+            continue;
+        };
+        if prefix.command.is_some() {
             break;
         }
-    }
-    // Parse the prefix with the command parser so a directory or option
-    // value named "config" cannot be mistaken for the subcommand.
-    let config = args.iter().enumerate().find_map(|(index, arg)| {
-        if arg != "config" || (role == Role::Viewer && index != 0) {
-            return None;
+        if (role == Role::Viewer || word == "viewer") && prefix.data_dir.is_some()
+        {
+            ta_say::err!("viewer does not accept --data-dir.");
+            return ExitCode::from(2);
         }
-        let prefix = ta_command::parse(&args[..index]).ok()?;
-        prefix.command.is_none().then_some((index, prefix.data_dir))
-    });
+        match word {
+            "config" => {
+                config = Some((index, prefix.data_dir));
+                break;
+            }
+            "--version" if role == Role::Backup => {
+                return ExitCode::from(ta_say::status(ta_say::out!(
+                    "Archive-TG {}",
+                    ta_export::APP_VERSION
+                )));
+            }
+            "viewer" if role == Role::Backup => {
+                role = Role::Viewer;
+                args.remove(index);
+            }
+            "--version" | "viewer" => break,
+            _ => {
+                let option = args.remove(index);
+                let path = if option == "--env-file" {
+                    (index < args.len()).then(|| args.remove(index))
+                } else {
+                    option
+                        .to_str()
+                        .and_then(|s| s.strip_prefix("--env-file="))
+                        .map(OsString::from)
+                };
+                let Some(path) = path.filter(|p| !p.is_empty() && file.is_none()) else {
+                    ta_say::err!("Use --env-file PATH once before the command.");
+                    return ExitCode::from(2);
+                };
+                file = Some(PathBuf::from(path));
+            }
+        }
+    }
     if let Some((index, data_dir)) = config {
         let Ok(options) = args[index + 1..]
             .iter()
@@ -113,6 +133,10 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
     if role == Role::Viewer && !args.is_empty() {
+        if ta_command::parse(&args).is_ok_and(|p| p.data_dir.is_some()) {
+            ta_say::err!("viewer does not accept --data-dir.");
+            return ExitCode::from(2);
+        }
         if args == ["--help"] || args == ["-h"] {
             return ExitCode::from(ta_say::status(ta_say::out!(
                 "Usage: archive-tg viewer [config <check|show|migrate|docs>]"

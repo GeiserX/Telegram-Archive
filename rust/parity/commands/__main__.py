@@ -146,12 +146,21 @@ def expected_native(case: Case, reference: Result) -> Result:
         if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_ROOT_HELP_SHA256:
             raise AssertionError("9.x top-level help changed")
         return replace(reference, stdout=_V10_ROOT_HELP)
+    # Only the native entry point offers these global options and auth action.
+    auth_usage = b"usage: archive-tg auth [-h] [--qr]"
+    native_auth_usage = b"usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]"
+    if reference.stderr.startswith(b"usage: archive-tg "):
+        usage = reference.stderr.replace(
+            b"usage: archive-tg [-h] [--data-dir PATH] <command> ...", _V10_ROOT_HELP.splitlines()[0], 1
+        ).replace(auth_usage, native_auth_usage, 1)
+        reference = replace(reference, stderr=usage)
     if case.name == "help-auth":
         extra = (
             b"  archive-tg auth import-telethon --from PATH [--account N]\n"
             b"      Reuse a 9.x Telethon session after stopping 9.x.\n\n"
         )
-        return replace(reference, stdout=reference.stdout.replace(b"options:\n", extra + b"options:\n", 1))
+        help_text = reference.stdout.replace(auth_usage, native_auth_usage, 1)
+        return replace(reference, stdout=help_text.replace(b"options:\n", extra + b"options:\n", 1))
     if case.name == "unknown":
         choices = reference.stderr.replace(b"'backfill-details')", b"'backfill-details', 'config', 'viewer')")
         return replace(reference, stderr=choices)

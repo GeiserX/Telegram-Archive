@@ -1122,14 +1122,14 @@ fn disabled_dotenv_and_repeated_startup() {
 
 #[test]
 fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
-    const USAGE: &str = "usage: archive-tg [-h] [--data-dir PATH] <command> ...\n";
+    const USAGE: &str = "usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...\n";
     let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
     for (args, expected) in [
         (&["--data-d", "--help"][..], format!("{USAGE}archive-tg: error: argument --data-dir: expected one argument\n")),
         (&["--bad", "stats", "--late", "one", "two"], format!("{USAGE}archive-tg: error: unrecognized arguments: --bad --late one two\n")),
         (&["status", "--", "--help"], format!("{USAGE}archive-tg: error: unrecognized arguments: -- --help\n")),
         (&["export", "--unknown"], "usage: archive-tg export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]\n                         [-e END_DATE] [--changed-since TIMESTAMP]\narchive-tg export: error: the following arguments are required: -o/--output\n".into()),
-        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
+        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
         (&["fill-gaps", "--thres=1.5"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
         (&["fill-gaps", "-t", "1.5", "-c"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
     ] {

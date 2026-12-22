@@ -5,7 +5,7 @@
 pub(super) fn text(export_only: bool, name: &str) -> &'static str {
     match (export_only, name) {
         (false, "archive-tg") => {
-            r#"usage: archive-tg [-h] [--data-dir PATH] <command> ...
+            r#"usage: archive-tg [-h] [--version] [--env-file PATH] [--data-dir PATH] <command> ...
 
 Archive-TG - Automated Telegram Backup (also available as telegram-archive)
 
@@ -84,7 +84,7 @@ For more information, visit: https://github.com/GeiserX/Archive-TG
 "#
         }
         (false, "auth") => {
-            r#"usage: archive-tg auth [-h] [--qr]
+            r#"usage: archive-tg auth [-h] [--qr | import-telethon --from PATH [--account N]]
 
 Set up Telegram authentication. Creates a session file for future use.
 

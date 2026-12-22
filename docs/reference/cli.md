@@ -73,10 +73,10 @@ For a one-off command, run `docker compose run --rm telegram-backup COMMAND`. Fo
 | Option | Argument | Meaning |
 |--------|----------|---------|
 | `--version` | | Prints the installed version and exits. |
-| `--env-file` | `PATH` | Loads the named settings file. Put it before `--data-dir`. |
+| `--env-file` | `PATH` | Loads the named settings file. Use it once. |
 | `--data-dir` | `PATH` | Sets `BACKUP_PATH` to `PATH/backups` and `SESSION_DIR` to `PATH/session`, and creates both directories for archive operations. |
 
-`--data-dir` must come before the subcommand. It does not override `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH` when one of them is set. Without it, `BACKUP_PATH` defaults to `/data/backups` and the session directory to `/data/session`.
+Put global options before the subcommand in any order. `--version` exits without reading settings or creating directories. `viewer` does not accept `--data-dir`. It does not override `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH` when one of them is set. Without it, `BACKUP_PATH` defaults to `/data/backups` and the session directory to `/data/session`.
 
 Running `archive-tg` with no arguments prints help and exits 0. Running it with `--data-dir` and no subcommand creates the directories, prints help and exits 0. A missing required flag or an unknown option prints the usage and exits 2.
 
