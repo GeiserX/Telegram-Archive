@@ -988,6 +988,22 @@ mod tests {
     }
 
     #[test]
+    fn help_and_for_error_name_later_9x_releases() {
+        let (_, help_out, _) = call(&backup(), &["--help"]);
+        assert!(
+            help_out.contains("9.14.2
+and later 9.x"),
+            "help should name 9.14.2 and later 9.x:\n{help_out}"
+        );
+        let (code, _, err) = call(&backup(), &["check", "--for", "8"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert!(
+            err.contains("9.14.2 or later 9.x, including 9.15.x"),
+            "--for error should name 9.14.2 or later 9.x, including 9.15.x:\n{err}"
+        );
+    }
+
+    #[test]
     fn usage_mistakes_exit_two() {
         let r = backup();
         let cases: [&[&str]; 8] = [
