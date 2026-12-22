@@ -991,8 +991,10 @@ mod tests {
     fn help_and_for_error_name_later_9x_releases() {
         let (_, help_out, _) = call(&backup(), &["--help"]);
         assert!(
-            help_out.contains("9.14.2
-and later 9.x"),
+            help_out.contains(
+                "9.14.2
+and later 9.x"
+            ),
             "help should name 9.14.2 and later 9.x:\n{help_out}"
         );
         let (code, _, err) = call(&backup(), &["check", "--for", "8"]);

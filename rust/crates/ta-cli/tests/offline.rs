@@ -1456,7 +1456,11 @@ fn event_webhook_warning_is_printed_once() {
         "expected transcription warning once on binary stderr:\n{stderr}"
     );
 
-    for sub in [["config", "check"], ["config", "show"], ["config", "migrate"]] {
+    for sub in [
+        ["config", "check"],
+        ["config", "show"],
+        ["config", "migrate"],
+    ] {
         let out = f
             .command()
             .env("EVENT_WEBHOOK_ENABLED", "true")

@@ -1325,7 +1325,6 @@ fn migrate_status_reports_the_stamp_without_migrating() {
     assert_eq!(f.handler.calls, ["migrate default"]);
 }
 
-
 #[test]
 fn direct_run_prints_webhook_and_transcription_warnings_once() {
     let mut f = Fixture::new(&[
