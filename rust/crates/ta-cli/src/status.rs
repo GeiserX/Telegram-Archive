@@ -120,7 +120,7 @@ pub async fn status(ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
         db.initialize_viewer().await.map_err(db_error)?;
         status::collect_status(&Archive(db), cfg.media.max_media_download_attempts, now)
             .await
-            .map_err(|_| Failure::failed("Status failed. Check the archive schema with migrate."))
+            .map_err(|_| Failure::failed("Check the archive schema with migrate."))
     })
     .await?;
     let listeners = if cfg.listener.enable_listener {

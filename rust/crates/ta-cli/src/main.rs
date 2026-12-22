@@ -183,22 +183,19 @@ fn main() -> ExitCode {
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
-        let prefix = parsed
-            .as_ref()
-            .and_then(|cli| cli.command.as_ref())
-            .and_then(ta_command::Command::failure_prefix)
-            .unwrap_or("error:");
+        let command = parsed.as_ref().and_then(|cli| cli.command.as_ref());
         let loaded = Loaded::from_arguments(
             role,
             file.as_deref(),
-            folders(parsed.and_then(|parsed| parsed.data_dir)),
+            folders(parsed.as_ref().and_then(|parsed| parsed.data_dir.clone())),
             migrate,
         );
         for warning in &loaded.report.warnings {
             ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {
-            ta_say::err!("{prefix} {error}");
+            let message = command.map_or_else(|| format!("error: {error}"), |cmd| cmd.settings_failure(error));
+            ta_say::err!("{message}");
         }
         let Ok(loaded) = loaded.install() else {
             return ExitCode::FAILURE;

@@ -47,13 +47,11 @@ pub async fn run(
                 Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
                 _ => None,
             };
-            let prefix = cmd.failure_prefix();
+            let diagnostic = cmd.diagnostic();
             let result = dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await;
-            match (prefix, result) {
-                (Some(prefix), Err(Failure::Failed(message)))
-                    if !message.starts_with(prefix) && message != "Chat not found." =>
-                {
-                    Err(Failure::Failed(format!("{prefix} {message}")))
+            match (diagnostic, result) {
+                (Some(format), Err(Failure::Failed(message))) => {
+                    Err(Failure::Failed(format.operation(message)))
                 }
                 (_, result) => result,
             }
@@ -141,46 +139,80 @@ fn narrow(value: &Integer) -> HandlerResult<i64> {
     i64::try_from(value).map_err(|_| Failure::failed("Integer outside the supported 64-bit range."))
 }
 
-impl Command {
-    /// The same diagnostic prefix applies during settings validation, container
-    /// migration and command execution.
-    pub fn failure_prefix(&self) -> Option<&'static str> {
+/// One policy for settings validation, container migration and execution.
+#[derive(Clone, Copy)]
+enum Diagnostic {
+    Detail(&'static str),
+    TypeOnly(&'static str),
+    Merge,
+}
+
+impl Diagnostic {
+    fn render(self, detail: &str, kind: &str) -> String {
         match self {
-            Self::Export(_) | Self::ExportChat(_) => Some("Export failed:"),
-            Self::Stats => Some("Stats failed:"),
-            Self::Status { .. } => Some("Status failed:"),
-            Self::CheckMedia { .. } => Some("Media check failed:"),
-            Self::ListChats => Some("List chats failed:"),
-            _ => None,
+            Self::Detail(prefix) => format!("{prefix} {detail}"),
+            Self::TypeOnly(prefix) => format!("{prefix} {kind}"),
+            Self::Merge => format!("Merge failed: {kind}. Nothing was committed to the target database."),
         }
+    }
+
+    fn operation(self, message: String) -> String {
+        // Explicit refusals, typed failures and command summaries already
+        // have their final text. A lost commit acknowledgement is one of them.
+        let complete = match self {
+            Self::Detail(prefix) | Self::TypeOnly(prefix) => message.starts_with(prefix),
+            Self::Merge => message.starts_with("Merge refused:") || message.starts_with("Merge failed:"),
+        };
+        if complete || matches!(message.as_str(), "Chat not found." | "Gap-fill failed for all configured accounts.") {
+            return message;
+        }
+        let kind = if message.starts_with("Database error:") {
+            "DatabaseError"
+        } else if message.starts_with("I/O error") {
+            "OSError"
+        } else if message.starts_with("Invalid ") {
+            "ValueError"
+        } else {
+            "RuntimeError"
+        };
+        self.render(&message, kind)
+    }
+}
+
+impl Command {
+    fn diagnostic(&self) -> Option<Diagnostic> {
+        use Diagnostic::{Detail, TypeOnly};
+        Some(match self {
+            Self::Export(_) => Detail("Export failed:"),
+            Self::ExportChat(_) => TypeOnly("Export failed:"),
+            Self::Stats => Detail("Stats failed:"),
+            Self::Status { .. } => Detail("Status failed:"),
+            Self::CheckMedia { .. } => TypeOnly("Media check failed:"),
+            Self::ListChats => Detail("List chats failed:"),
+            Self::Import(_) => Detail("Import failed:"),
+            Self::Merge(_) => Diagnostic::Merge,
+            Self::FillGaps { .. } => Detail("Gap-fill failed:"),
+            Self::BackfillTopics { .. } => Detail("Topic backfill failed:"),
+            Self::ReclassifyRoundVideos { .. } => Detail("Reclassification failed:"),
+            Self::BackfillDetails { .. } => TypeOnly("Details backfill failed:"),
+            _ => return None,
+        })
+    }
+
+    /// Report invalid settings before a command has an installed environment.
+    pub fn settings_failure(&self, error: &str) -> String {
+        self.diagnostic().unwrap_or(Diagnostic::Detail("error:")).render(error, "ValueError")
     }
 }
 
 fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
-    if let Some(prefix) = cmd.failure_prefix() {
-        let detail = if matches!(cmd, Command::ExportChat(_) | Command::CheckMedia { .. }) {
-            "ConfigError".to_owned()
-        } else {
-            config_message(&error)
-        };
-        return Failure::Failed(format!("{prefix} {detail}"));
-    }
-    let prefix = match cmd {
-        Command::BackfillDetails { .. } => {
-            return Failure::failed("Details backfill failed: ConfigError");
-        }
-        Command::Merge(_) => {
-            return Failure::failed(
-                "Merge failed: ConfigError. Nothing was committed to the target database.",
-            );
-        }
-        Command::FillGaps { .. } => "Gap-fill failed",
-        Command::BackfillTopics { .. } => "Topic backfill failed",
-        Command::Import(_) => "Import failed",
-        Command::ReclassifyRoundVideos { .. } => "Reclassification failed",
-        _ => "Configuration error",
+    let diagnostic = cmd.diagnostic().unwrap_or(Diagnostic::Detail("Configuration error:"));
+    let kind = if matches!(error, ConfigError::Invalid { .. }) {
+        "ValueError"
+    } else {
+        "ConfigError"
     };
-    Failure::Failed(format!("{prefix}: {}", config_message(&error)))
+    Failure::Failed(diagnostic.render(&config_message(&error), kind))
 }
 
 fn config_message(error: &ConfigError) -> String {

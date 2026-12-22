@@ -176,7 +176,8 @@ impl Handlers for Commands {
                 ta_merge::MergeError::Refused(reason) => {
                     Failure::Failed(format!("Merge refused: {reason}"))
                 }
-                _ => Failure::Failed(format!("Merge failed: {e}.")),
+                ta_merge::MergeError::CommitUnconfirmed => Failure::Failed(format!("Merge failed: {e}.")),
+                _ => Failure::Failed(format!("Merge failed: {e}. Nothing was committed to the target database.")),
             })?;
         for line in ta_merge::format_report(&report) {
             writeln!(ctx.out, "{line}")?;
@@ -203,7 +204,7 @@ impl Handlers for Commands {
                 .await
                 .map_err(|e| match e {
                     ta_import::Error::Io(_) | ta_import::Error::Storage(_) => {
-                        Failure::failed("Import failed while reading or storing the export.")
+                        Failure::failed("Cannot read or store the export.")
                     }
                     _ => Failure::Failed(format!("Import failed: {e}")),
                 })

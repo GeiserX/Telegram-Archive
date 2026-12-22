@@ -410,7 +410,7 @@ The source is only read. Nothing already in the target is changed or deleted. Vi
 
 It prints `Merge complete:`, then one `Source account <n> -> target account <n>` line per account and the rows added per table. When `--add-missing-parents` added placeholder rows, it lists them per table. When `--account` left out the transcript that a copied transcript points at, a `Transcript copy links left empty` line gives the count. Then come the media files copied, `_shared` files copied, links created, files already in the target, files missing in the source folder, avatar files and the size in MB. Without a source media folder, those media lines are replaced by `Media files: not copied (no source media folder; pass --source-media)`. With `--dry-run` the heading is `[DRY RUN] Merge plan, nothing written:`.
 
-It exits 0 on success. When a check fails, it prints `Merge refused: <reason>` on stderr and exits 1. On any other error it prints `Merge failed: <error type>. Nothing was committed to the target database.` on stderr and exits 1.
+It exits 0 on success. When a check fails, it prints `Merge refused: <reason>` on stderr and exits 1. If the database did not confirm the commit, check the target archive before retrying. The command reports that uncertainty. On other errors it prints `Merge failed: <error type>. Nothing was committed to the target database.` on stderr and exits 1.
 
 ## fill-gaps { #fill-gaps }
 
