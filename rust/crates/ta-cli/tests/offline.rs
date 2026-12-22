@@ -1596,11 +1596,9 @@ async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
     let f = Fixture::new();
     f.migrate();
     drop_event_index(&f).await;
-    let status = f.run(&["migrate", "--status"], 0);
-    assert!(
-        status.contains("pending") && status.contains("ix_message_versions_event_at"),
-        "{status}"
-    );
+    let (status, notice) = invoke(f.command().args(["migrate", "--status"]), 0);
+    assert_eq!(status, "044 (head)\n");
+    assert_eq!(notice, "1 index pending: ix_message_versions_event_at\n");
     let (_, err) = invoke(f.command().arg("migrate"), 0);
     assert!(!err.contains("several minutes"), "{err}");
     assert!(
@@ -1614,4 +1612,26 @@ fn empty_archive_skips_large_index_warnings() {
     let f = Fixture::new();
     let (_, err) = invoke(f.command().arg("migrate"), 0);
     assert!(!err.contains("several minutes"), "{err}");
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_index_keeps_alembic_current_stdout_stable() {
+    let f = Fixture::new();
+    f.migrate();
+    drop_event_index(&f).await;
+    let bin = Path::new(env!("CARGO_BIN_EXE_telegram-archive")).parent().unwrap();
+    let (status, notice) = invoke(
+        Command::new("/bin/sh")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docker/start-archive.sh"))
+            .args(["alembic", "current"])
+            .current_dir(f.0.path())
+            .env("PATH", bin)
+            .env("PYTHON_DOTENV_DISABLED", "1")
+            .env("DATABASE_URL", "sqlite:///backups/telegram_backup.db"),
+        0,
+    );
+    assert_eq!(status, "044 (head)\n");
+    assert!(notice.contains("1 index pending: ix_message_versions_event_at\n"), "{notice}");
 }
