@@ -196,7 +196,9 @@ impl Handlers for Commands {
             // The merge is over here, committed unless it was a dry run, so a
             // failed write says nothing about the target.
             writeln!(ctx.out, "{line}").map_err(|e| match Failure::from(e) {
-                Failure::Failed(reason) => Failure::Failed(format!("Merge report failed: {reason}")),
+                Failure::Failed(reason) => {
+                    Failure::Failed(format!("Merge report failed: {reason}"))
+                }
                 closed => closed,
             })?;
         }

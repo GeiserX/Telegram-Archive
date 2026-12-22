@@ -164,11 +164,9 @@ impl Diagnostic {
         // and so is a merge that is done but could not write its report.
         let complete = match self {
             Self::Detail(prefix) | Self::TypeOnly(prefix) => message.starts_with(prefix),
-            Self::Merge => {
-                ["Merge refused:", "Merge failed:", "Merge report failed:"]
-                    .iter()
-                    .any(|prefix| message.starts_with(prefix))
-            }
+            Self::Merge => ["Merge refused:", "Merge failed:", "Merge report failed:"]
+                .iter()
+                .any(|prefix| message.starts_with(prefix)),
         };
         if complete
             || matches!(
