@@ -37,15 +37,29 @@ pub async fn sweep(
     db: Database,
     client: &Account,
     scope: AccountScopedConfig<'_>,
+    held: &mut ta_capture::Held,
 ) -> std::result::Result<Report, CaptureError> {
     let cfg = scope.base;
-    let report = ta_capture::sweep(db.clone(), client, scope).await?;
+    let report = ta_capture::sweep(db.clone(), client, scope, held).await?;
     if report.dialogs == 0
         || (!cfg.sync_deletions_edits && cfg.listener.reaction_resweep_days <= 0.)
     {
         return Ok(report);
     }
-    let store = Store::new(&db, report.account_id, client.me().id()).await?;
+    // As in 9.x, a check that cannot run costs the backup none of its later
+    // steps. A lost database ends it at the statistics.
+    if let Err(e) = check(&db, client, cfg, &report).await {
+        ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Error checking for deleted and edited messages: {e}."
+        );
+    }
+    Ok(report)
+}
+
+async fn check(db: &Database, client: &Account, cfg: &Config, report: &Report) -> Result<()> {
+    let store = Store::new(db, report.account_id, client.me().id()).await?;
     let source = client.backup();
     let eligible = report.completed.clone();
     let skipped = report.dialogs.saturating_sub(eligible.len());
@@ -64,7 +78,7 @@ pub async fn sweep(
         changes.deferred,
         changes.rotation_flood
     );
-    Ok(report)
+    Ok(())
 }
 
 /// For callers that already have the successful, filtered marked dialog IDs.
@@ -185,7 +199,7 @@ async fn run(
         // next chat.
         if let Err(e) = checked {
             changes.failed_batches += 1;
-            ta_say::say!(Error, "telegram_backup", "Error checking chat {chat}: {e}.");
+            ta_say::say!(Error, "telegram_backup", "Error checking a chat: {e}.");
         }
         // One read tells a lost database, which ends the run, from an error in
         // one chat.
@@ -199,7 +213,7 @@ async fn run(
     let mut remaining = cfg.sync_deletions_edits_older_budget();
     rotation.sort_by_key(|entry| entry.0);
     if let Some(before) = cutoff(days) {
-        for ((.., chat), peer, cursor) in rotation {
+        for (_, peer, cursor) in rotation {
             if remaining <= 0 || changes.rotation_flood {
                 break;
             }
@@ -214,7 +228,7 @@ async fn run(
                 ta_say::say!(
                     Error,
                     "telegram_backup",
-                    "Error checking older messages of chat {chat}: {e}."
+                    "Error checking older messages of a chat: {e}."
                 );
                 store.meta("backup_in_progress").await?;
             }

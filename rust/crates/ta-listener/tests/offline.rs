@@ -189,6 +189,55 @@ fn config(pairs: &[(&str, &str)]) -> Config {
     Config::from_map(pairs.iter().copied()).unwrap()
 }
 
+/// The old version of message 2 can never be stored, and every edit is.
+async fn a_version_that_fails_costs_only_itself(db: Database, refuse: &'static str) {
+    let config = config(&[]);
+    let mut l = Listener::open(db.clone(), config.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    let (first, second): (Vec<_>, Vec<_>) = (1..=3)
+        .map(|id| (new(msg(7, id, "first")), edit(msg(7, id, "second"), 52)))
+        .unzip();
+    l.apply(&mut Offline, &batch(first)).await.unwrap();
+    match &db {
+        Database::Sqlite(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+        Database::Postgres(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+    }
+    .unwrap();
+    l.apply(&mut Offline, &batch(second)).await.unwrap();
+    const READ: &str = "SELECT (SELECT COUNT(*) FROM messages WHERE text='second'),
+        (SELECT COUNT(*) FROM message_versions WHERE message_id<>2),
+        (SELECT COUNT(*) FROM message_versions)";
+    let row: (i64, i64, i64) = match &db {
+        Database::Sqlite(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+    };
+    assert_eq!(row, (3, 2, 2));
+    assert_eq!(l.stats().edits_applied, 3);
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let refuse = "CREATE TRIGGER no_version BEFORE INSERT ON message_versions
+        WHEN NEW.message_id=2 BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    a_version_that_fails_costs_only_itself(db, refuse).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_message_version_costs_only_itself_on_postgres() {
+    let (_cluster, db) = postgres::cluster().await;
+    let refuse = "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+        WHEN (NEW.message_id=2) EXECUTE FUNCTION no_version()";
+    a_version_that_fails_costs_only_itself(db.clone(), refuse).await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn quiet_backfill_formatting_history_and_cursor() {
     let config = config(&[]);
