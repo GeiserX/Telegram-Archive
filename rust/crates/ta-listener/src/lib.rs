@@ -101,6 +101,7 @@ pub struct Listener<'a> {
     db: Database,
     owner: i64,
     tracked: Ids,
+    excluded: Ids,
     followed: Ids,
     polls: IndexMap<i64, PollTargets>,
     stats: Stats,
@@ -154,6 +155,7 @@ impl<'a> Listener<'a> {
             db,
             owner,
             tracked: Ids::new(),
+            excluded: Ids::new(),
             followed: Ids::new(),
             polls: IndexMap::new(),
             stats: Stats::default(),
@@ -189,6 +191,11 @@ impl<'a> Listener<'a> {
         let filters = &self.config.filters;
         if filters.whitelist_mode() {
             return filters.chat_ids.contains(&chat) || self.followed.contains(&chat);
+        }
+        // Updates such as deletions have no type. Never let an excluded
+        // stored peer fall through to the explicit-include fallback.
+        if self.excluded.contains(&chat) {
+            return false;
         }
         if self.tracked.contains(&chat) {
             return true;
@@ -718,6 +725,10 @@ impl<'a> Listener<'a> {
         let mut writer = self.archive.listener();
         let mut snapshots = IndexMap::new();
         for (&(chat, id), snapshot) in pending {
+            // A journaled reaction may predate a restart or scope reload.
+            if self.excluded.contains(&chat) {
+                continue;
+            }
             writer
                 .dispatch(
                     client,

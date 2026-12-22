@@ -36,7 +36,7 @@ pub use accounts::{
 };
 use env::{Env, integer};
 pub use filters::{
-    AccountFilters, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,
+    AccountFilters, CaptureDecision, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,
     normalize_chat_ids,
 };
 pub use listener::{DeletionMode, ListenerConfig};

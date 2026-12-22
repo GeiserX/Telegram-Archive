@@ -73,7 +73,7 @@ For the rate-limit settings, see [Mass-operation protection](#mass-operation-pro
 
 The listener keeps a set of tracked chats. It loads the set when it connects and reloads it after every scheduled backup. If a reload fails, the previous set stays in use.
 
-A chat already in the archive stays tracked even if you later exclude it. The filters below decide only for chats the archive has not seen. To stop capturing an archived chat, remove its rows with `EXCLUDE_DELETE_EXISTING`.
+In type-based mode, only a global or matching per-type exclusion stops live updates to a stored chat after restart, including edits and deletions, and the listener keeps its existing messages.
 
 For new messages and edits, the listener accepts a first event from an unseen chat when the backup's chat filter would accept it. That filter covers the exclude lists, the include lists and `CHAT_TYPES`. See [Choosing chats](choosing-chats.md). A first message from a bot is judged as a private chat until the next backup run classifies it.
 

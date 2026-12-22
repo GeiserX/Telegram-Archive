@@ -21,6 +21,27 @@ pub struct ChatKind {
     pub is_bot: bool,
 }
 
+impl ChatKind {
+    /// Bot conversations are normally stored as private chats with a user flag.
+    pub fn archived(kind: &str, bot: bool) -> Self {
+        Self {
+            is_user: kind == "private" && !bot,
+            is_bot: kind == "bot" || (kind == "private" && bot),
+            is_group: matches!(kind, "group" | "supergroup"),
+            is_channel: kind == "channel",
+        }
+    }
+}
+
+/// Only an explicit exclusion stops live updates to an already stored chat
+/// in type mode. A narrower include list or CHAT_TYPES affects discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureDecision {
+    Selected,
+    Excluded,
+    Unselected,
+}
+
 #[derive(Clone, Default)]
 pub struct Scope {
     pub include_ids: Ids,
@@ -201,12 +222,26 @@ impl AccountFilters {
     }
 
     pub fn should_backup_chat(&self, id: i64, kind: ChatKind) -> bool {
-        if self.whitelist_mode() {
-            return self.chat_ids.contains(&id);
+        self.capture_decision(id, kind) == CaptureDecision::Selected
+    }
+
+    /// Apply this account's filters after correcting ids against its archive.
+    pub fn capture_decision(&self, id: i64, kind: ChatKind) -> CaptureDecision {
+        let selected = if self.whitelist_mode() {
+            self.chat_ids.contains(&id)
+        } else if self.explicitly_excluded(id, kind) {
+            return CaptureDecision::Excluded;
+        } else {
+            self.matches_includes_or_type(id, kind)
+        };
+        if selected {
+            CaptureDecision::Selected
+        } else {
+            CaptureDecision::Unselected
         }
-        if self.explicitly_excluded(id, kind) {
-            return false;
-        }
+    }
+
+    fn matches_includes_or_type(&self, id: i64, kind: ChatKind) -> bool {
         let live = self.live.read().unwrap();
         for (applies, scope, resolved) in [
             (true, &self.global, &live.global_ids),

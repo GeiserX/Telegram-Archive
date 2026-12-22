@@ -735,6 +735,9 @@ async fn poll_miss_then_local_insert_results_only_and_duplicate() {
     );
 }
 
+#[path = "offline/excludes.rs"]
+mod excludes;
+
 fn rename_and_pin() -> UpdateAndPeers {
     let group = e::Peer::Chat(t::PeerChat { chat_id: 11 });
     let m = t::MessageService {
@@ -1120,8 +1123,6 @@ async fn topic_creation_and_channel_deletion_use_separate_gates() {
 
 #[path = "offline/delivery.rs"]
 mod delivery;
-#[path = "offline/excludes.rs"]
-mod excludes;
 #[path = "offline/postgres.rs"]
 mod postgres;
 #[path = "offline/reactions.rs"]
