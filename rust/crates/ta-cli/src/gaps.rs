@@ -385,6 +385,9 @@ impl<S: Source> Scan<'_, S> {
                 {
                     match self.source.rich(peer, m.id).await {
                         Ok(rows) => complete_rich(m, rows),
+                        Err(ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
+                            return Err(Error::Unauthorized);
+                        }
                         Err(ta_telegram::Error::Flood { seconds, .. }) => {
                             *rich_paused =
                                 Some(Instant::now() + Duration::from_secs(seconds.into()));
@@ -457,7 +460,7 @@ impl<S: Source> Scan<'_, S> {
                 .await?;
             batch.rows.clear();
             for location in batch.maps.drain(..) {
-                let _ = previews
+                previews
                     .capture(
                         self.db,
                         self.archive.account_id(),
@@ -465,7 +468,7 @@ impl<S: Source> Scan<'_, S> {
                         Some(&self.source),
                         location,
                     )
-                    .await;
+                    .await?;
             }
         }
         Ok(count)
