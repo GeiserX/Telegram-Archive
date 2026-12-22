@@ -90,9 +90,12 @@ impl<'a> Listener<'a> {
             }
         };
         let downloads = self.file_downloads();
+        // The account's own retry limits hold here, not the ONCE above.
+        let short = self.config.base.media.media_flood_sleep_threshold;
+        let reader = account.backup().with_short_floods(short);
         let files = async {
             match downloads {
-                Some(downloads) => downloads.run(&account.backup()).await,
+                Some(downloads) => downloads.run(&reader).await,
                 None => std::future::pending().await,
             }
         };
