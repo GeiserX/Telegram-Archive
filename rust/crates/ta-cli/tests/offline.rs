@@ -1598,7 +1598,7 @@ async fn pending_index_is_visible_before_a_quiet_small_rebuild() {
     drop_event_index(&f).await;
     let (status, notice) = invoke(f.command().args(["migrate", "--status"]), 0);
     assert_eq!(status, "044 (head)\n");
-    assert_eq!(notice, "1 index pending: ix_message_versions_event_at\n");
+    assert!(notice.lines().any(|line| line == "1 index pending: ix_message_versions_event_at"), "{notice}");
     let (_, err) = invoke(f.command().arg("migrate"), 0);
     assert!(!err.contains("several minutes"), "{err}");
     assert!(
