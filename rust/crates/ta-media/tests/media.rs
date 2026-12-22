@@ -2093,3 +2093,35 @@ fn repair_never_restores_outside_the_media_folder() {
     }
     assert!(!dir.path().join("escape").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_finished_file_moves_to_the_shared_store_and_reuses_an_equal_one() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let first = put(root, "7/doc.bin", b"abcdef");
+    let digest = compute_file_hash(&first).unwrap();
+    share(root, &first, |_| vec![]).unwrap();
+    let blob = root.join("_shared").join(&digest[..2]).join("doc.bin");
+    assert_eq!(first.canonicalize().unwrap(), blob.canonicalize().unwrap());
+    assert!(fs::read_link(&first).unwrap().is_relative());
+    // Another name of the same bytes becomes a link to the same file.
+    let second = put(root, "8/other.bin", b"abcdef");
+    share(root, &second, |hash| {
+        assert_eq!(hash, digest);
+        vec!["doc.bin".into()]
+    })
+    .unwrap();
+    assert_eq!(second.canonicalize().unwrap(), blob.canonicalize().unwrap());
+    // A link stays as it is, and a taken shared name changes nothing.
+    share(root, &second, |_| unreachable!()).unwrap();
+    let third = put(root, "9/doc.bin", b"ghijkl");
+    let taken = compute_file_hash(&third).unwrap();
+    put(root, &format!("_shared/{}/doc.bin", &taken[..2]), b"wrong");
+    share(root, &third, |_| vec![]).unwrap_err();
+    assert!(third.symlink_metadata().unwrap().is_file());
+    assert_eq!(fs::read(&third).unwrap(), b"ghijkl");
+    for chat in ["7", "8", "9"] {
+        assert_eq!(root.join(chat).read_dir().unwrap().count(), 1);
+    }
+}

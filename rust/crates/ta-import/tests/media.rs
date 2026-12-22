@@ -148,6 +148,33 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     assert_eq!(db.media[&(key(), 1)].len(), 1);
 }
 
+/// The export can be larger than /tmp, so its working copy is in the archive.
+#[test]
+fn an_import_needs_no_temporary_folder() {
+    let name = "TA_IMPORT_TEST_ROOT";
+    if let Some(root) = std::env::var_os(name) {
+        let root = Path::new(&root);
+        assert!(tempfile::tempfile().is_err());
+        write(root, vec![row(1)]);
+        let media = root.join("media");
+        let mut db = MemoryStore::default();
+        import(&mut db, root, &media, &Options::default()).unwrap();
+        let left: Vec<_> = fs::read_dir(media).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        return;
+    }
+    let root = tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "an_import_needs_no_temporary_folder"])
+        .env(name, root.path())
+        .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &gone)))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
+}
+
 #[cfg(unix)]
 #[test]
 fn new_files_follow_the_umask() {

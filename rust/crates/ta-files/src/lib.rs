@@ -1,7 +1,11 @@
 //! Give a finished file its name without ever replacing another one, also on
 //! a disk that has neither a rename without replace nor hard links, such as
 //! some FUSE mounts and network shares.
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::{Mutex, PoisonError},
+};
 use tempfile::{PathPersistError, TempPath};
 
 /// The disk cannot do this link or rename at all. EPERM is what Linux
@@ -81,7 +85,7 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         source.disable_cleanup(true);
         match source.persist_noclobber(to) {
             Err(e) if refused(&e.error) => {
-                if_vacant(to.symlink_metadata(), || std::fs::rename(from, to))
+                if_vacant(|| to.symlink_metadata(), || std::fs::rename(from, to))
             }
             result => result.map_err(|e| e.error),
         }
@@ -107,14 +111,21 @@ pub fn rename_new_at(
             result => return result.map_err(Into::into),
         }
     }
-    let found = statat(&dir, to, AtFlags::SYMLINK_NOFOLLOW).map_err(Into::into);
-    if_vacant(found, || {
-        renameat(&from_dir, from, &dir, to).map_err(Into::into)
-    })
+    if_vacant(
+        || statat(&dir, to, AtFlags::SYMLINK_NOFOLLOW).map_err(Into::into),
+        || renameat(&from_dir, from, &dir, to).map_err(Into::into),
+    )
 }
 
-fn if_vacant<T>(found: io::Result<T>, rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    match found {
+fn if_vacant<T>(
+    look: impl FnOnce() -> io::Result<T>,
+    rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    // Two downloads of this process never take the same name between the two
+    // steps. exFAT on macOS always comes this way.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    match look() {
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => rename(),
         Err(e) => Err(e),
@@ -207,21 +218,51 @@ mod tests {
     fn a_kill_before_the_last_rename_leaves_nothing_at_the_final_name() {
         let root = tempfile::tempdir().unwrap();
         let to = root.path().join("to");
-        let error = if_vacant(to.symlink_metadata(), || {
-            assert_eq!(names(root.path()), [""; 0]);
-            Err(io::ErrorKind::Interrupted.into())
-        })
+        let error = if_vacant(
+            || to.symlink_metadata(),
+            || {
+                assert_eq!(names(root.path()), [""; 0]);
+                Err(io::ErrorKind::Interrupted.into())
+            },
+        )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         for taken in ["first", ""] {
             fs::write(&to, taken).unwrap();
-            let kind = if_vacant(to.symlink_metadata(), || unreachable!()).unwrap_err();
+            let kind = if_vacant(|| to.symlink_metadata(), || unreachable!()).unwrap_err();
             assert_eq!(kind.kind(), io::ErrorKind::AlreadyExists);
         }
         let gone = root.path().join("gone");
         let kind = rename_new(&gone, &root.path().join("new")).unwrap_err();
         assert_eq!(kind.kind(), io::ErrorKind::NotFound);
         assert_eq!(names(root.path()), ["to"]);
+    }
+
+    /// Without the turn, the second save renames first and is then replaced.
+    #[test]
+    fn two_saves_at_once_keep_the_first_file() {
+        let root = tempfile::tempdir().unwrap();
+        let to = root.path().join("to");
+        let first = staged(root.path(), b"first");
+        let later = staged(root.path(), b"later");
+        std::thread::scope(|scope| {
+            let mut second = None;
+            if_vacant(
+                || to.symlink_metadata(),
+                || {
+                    second =
+                        Some(scope.spawn(|| {
+                            if_vacant(|| to.symlink_metadata(), || fs::rename(&later, &to))
+                        }));
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    fs::rename(&first, &to)
+                },
+            )
+            .unwrap();
+            let kind = second.unwrap().join().unwrap().unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::AlreadyExists);
+        });
+        assert_eq!(fs::read(&to).unwrap(), b"first");
     }
 
     /// EPERM can also be a missing permission. The last way then fails with

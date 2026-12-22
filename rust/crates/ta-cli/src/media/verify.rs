@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Reader, e, pending::Transfer, rows};
+use super::{
+    Reader, e,
+    pending::{Transfer, filtered, parallel, youtube},
+    rows,
+};
 use std::{fs::File, io, time::Duration};
 use ta_capture::RefreshPolicy;
-use ta_config::{Config, Ids};
+use ta_config::{Config, Ids, MediaConfig};
 use ta_db::Database;
 use ta_media::MediaRow;
 use ta_media_db::{Fetch, VerifyReport};
@@ -29,6 +33,31 @@ fn attachment(media: &e::MessageMedia, max: u64) -> Option<(i64, Download)> {
     } else {
         None
     }
+}
+
+/// The download settings exclude this attachment now. The archived row and its
+/// file stay as they are.
+fn excluded(cfg: &MediaConfig, row: &MediaRow, media: &e::MessageMedia) -> bool {
+    let document = match media {
+        e::MessageMedia::Document(d) => d.document.as_ref(),
+        e::MessageMedia::WebPage(w) => match &w.webpage {
+            e::WebPage::Page(page) => page.document.as_ref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let document = match document {
+        Some(e::Document::Document(d)) => Some(d),
+        _ => None,
+    };
+    let name = document.and_then(|d| {
+        d.attributes.iter().find_map(|a| match a {
+            e::DocumentAttribute::Filename(f) => Some(f.file_name.as_str()),
+            _ => None,
+        })
+    });
+    let mime = document.map(|d| d.mime_type.as_str());
+    (!cfg.download_youtube_videos && youtube(media)) || filtered(cfg, &row.kind, mime, name)
 }
 
 async fn matches_current(
@@ -107,7 +136,8 @@ async fn transfer(
                 let Some((file_id, download)) = attachment(&media, limit) else {
                     return Ok(Err(Fetch::Unavailable));
                 };
-                if download.expected_bytes.is_some_and(|n| n > limit)
+                if excluded(policy, row, &media)
+                    || download.expected_bytes.is_some_and(|n| n > limit)
                     || !matches_current(db, row, message, file_id)
                         .await
                         .map_err(|_| Error::Store)?
@@ -126,7 +156,10 @@ async fn transfer(
         let download = &*current.insert(download);
         let dir = tempfile::tempdir_in(&cfg.media_path)?;
         let path = dir.path().join("media");
-        let options = DownloadOptions::default();
+        let options = DownloadOptions {
+            parallel: parallel(policy),
+            ..Default::default()
+        };
         let download = reader.save(download, &path, &options);
         let result = if policy.download_timeout_seconds > 0 {
             let Ok(r) = tokio::time::timeout(
@@ -313,6 +346,10 @@ pub(super) async fn run(
         return Err(e.into());
     }
     for (row, thumb) in repaired {
+        // Best effort: without its shared copy the file is still complete.
+        if cfg.deduplicate_media {
+            let _ = ta_media_db::share_repaired(db, &cfg.media_path, &row).await;
+        }
         still(reader, cfg, &row, thumb).await;
     }
     Ok(report)
@@ -320,7 +357,10 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Replies, Source, tests::document};
+    use super::super::{
+        Replies, Source, t,
+        tests::{document, youtube_page},
+    };
     use super::*;
     use std::{
         path::Path,
@@ -682,6 +722,81 @@ mod tests {
             source.lookups.load(Ordering::Relaxed),
         );
         (result, seen.0, seen.1)
+    }
+
+    // Says which transfer the settings asked for.
+    struct Asked(t::Message, std::sync::Mutex<Vec<Option<usize>>>);
+    impl Source for Asked {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            Ok([(1, Some(self.0.clone()))].into())
+        }
+    }
+    impl Transfer for Asked {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            options: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            let requests = options.parallel.map(|p| p.requests);
+            self.1.lock().unwrap().push(requests);
+            std::fs::write(path, b"abc").unwrap();
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+
+    // VERIFY_MEDIA fetches through 9.16.0's `_process_media`, which reads these
+    // settings (telegram_backup.py:5396, :5410, :5618).
+    #[tokio::test]
+    async fn verification_follows_the_download_settings() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let refresh = refresh_policy("MEDIA_REFRESH_MAX_ATTEMPTS", None);
+        for (key, value, kind, asked) in [
+            ("DOWNLOAD_MEDIA_TYPES", "photo", "video", None),
+            ("DOWNLOAD_MEDIA_TYPES", "video", "video", Some(None)),
+            (
+                "DOWNLOAD_DOCUMENT_MIME_TYPES",
+                "application/pdf",
+                "document",
+                None,
+            ),
+            (
+                "DOWNLOAD_DOCUMENT_MIME_TYPES",
+                "text/plain",
+                "document",
+                Some(None),
+            ),
+            ("PARALLEL_DOWNLOAD_ENABLED", "true", "video", Some(Some(4))),
+            ("DOWNLOAD_YOUTUBE_VIDEOS", "false", "video", None),
+            ("DOWNLOAD_YOUTUBE_VIDEOS", "true", "video", Some(None)),
+        ] {
+            let root = dir.path().to_str().unwrap();
+            let vars = [
+                ("BACKUP_PATH", root),
+                ("PARALLEL_DOWNLOAD_CONNECTIONS", "4"),
+                (key, value),
+            ];
+            let cfg = Config::from_map(vars).unwrap();
+            std::fs::create_dir_all(&cfg.media_path).unwrap();
+            let message = match key {
+                "DOWNLOAD_YOUTUBE_VIDEOS" => youtube_page(41, 3),
+                _ => document(41, 3),
+            };
+            let source = Asked(message, Default::default());
+            let row = MediaRow {
+                kind: kind.into(),
+                ..video()
+            };
+            let result = transfer(&db, &source, &cfg, &refresh, &row, 1)
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), asked.is_some(), "{key}={value}");
+            if let Err(state) = result {
+                assert_eq!(state, Fetch::Unavailable, "{key}={value}");
+            }
+            let seen = source.1.into_inner().unwrap();
+            assert_eq!(seen, asked.into_iter().collect::<Vec<_>>(), "{key}={value}");
+        }
     }
 
     // 9.x's refresh returns None when it finds no message (telegram_backup.py:

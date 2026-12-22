@@ -601,7 +601,12 @@ pub fn import(
     } else {
         // Parse exactly the bytes that granted resume, even if the source
         // is edited in place between fingerprinting and reading the marker.
-        let mut staged = tempfile::tempfile()?;
+        // The copy is as large as the export, and /tmp is often memory. It has
+        // no name, so it goes away with this process, however that ends.
+        // An archive that takes no files can still take the messages.
+        let mut staged = std::fs::create_dir_all(root)
+            .and_then(|()| tempfile::tempfile_in(root))
+            .or_else(|_| tempfile::tempfile())?;
         let fingerprint = hash_export(&mut file, &mut staged)?;
         staged.rewind()?;
         file = staged;

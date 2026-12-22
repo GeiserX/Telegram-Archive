@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{document, fixture, message, sql},
+    tests::{document, fixture, message, sql, youtube_page},
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ta_telegram::tl::{Deserializable, Serializable};
 
 fn config(dir: &tempfile::TempDir) -> Config {
     Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap()
@@ -483,26 +482,7 @@ async fn disabled_youtube_video_stays_pending_without_an_attempt() {
     let (dir, db) = fixture().await;
     pending(&db).await;
     let cfg = config(&dir);
-    let mut m = document(41, 3);
-    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
-        unreachable!()
-    };
-    let mut bytes = vec![0; 12];
-    bytes.extend("https://youtu.be/sample".to_string().to_bytes());
-    bytes.extend(String::new().to_bytes());
-    bytes.extend(0_i32.to_bytes());
-    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
-    page.document = d.document;
-    m.media = Some(
-        t::MessageMediaWebPage {
-            force_large_media: false,
-            force_small_media: false,
-            manual: false,
-            safe: false,
-            webpage: page.into(),
-        }
-        .into(),
-    );
+    let m = youtube_page(41, 3);
     let p = pass(&db, &cfg);
     let r = p.drain(&Fake(m, Action::Unexpected), 1).await.unwrap();
     assert_eq!(r.skipped, 1);

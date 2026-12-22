@@ -419,6 +419,31 @@ pub(super) fn document(id: i64, size: i64) -> t::Message {
     m
 }
 
+/// A YouTube link whose preview carries the document.
+pub(super) fn youtube_page(id: i64, size: i64) -> t::Message {
+    let mut m = document(id, size);
+    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
+        unreachable!()
+    };
+    let mut bytes = vec![0; 12];
+    bytes.extend("https://youtu.be/sample".to_string().to_bytes());
+    bytes.extend(String::new().to_bytes());
+    bytes.extend(0_i32.to_bytes());
+    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
+    page.document = d.document;
+    m.media = Some(
+        t::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: page.into(),
+        }
+        .into(),
+    );
+    m
+}
+
 #[derive(Default)]
 struct MissingChannels {
     requests: std::cell::RefCell<Vec<usize>>,
