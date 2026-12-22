@@ -100,6 +100,9 @@ def test_the_parser_floor_rejects_newer_syntax(floor):
         ("import dataclasses", "dataclasses"),
         ("from importlib.resources import files", "importlib.resources"),
         ("breakpoint()", "breakpoint"),
+        ("from importlib import resources", "importlib.resources"),
+        ("from functools import cached_property", "functools.cached_property"),
+        ("Path('x').unlink(missing_ok=True)", "missing_ok="),
     ],
 )
 def test_the_36_scan_finds_newer_features(source, feature):
@@ -108,6 +111,7 @@ def test_the_36_scan_finds_newer_features(source, feature):
 
 def test_the_36_scan_leaves_36_code_alone():
     assert newer_than_36("import json\nprint(f'{a}={b!r}', json.loads(b'{}'), x == y, a != b)\n") == []
+    assert newer_than_36("import sys\nflags = sys.version_info.major | 0\n") == []
 
 
 def test_ruff_targets_the_helper_floor():
