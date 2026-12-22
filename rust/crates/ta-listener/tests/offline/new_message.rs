@@ -982,7 +982,7 @@ async fn a_cut_text_goes_out_whole_and_once() {
         let feed = [
             vec![new(place(rich(2, "The north", true, None)))],
             vec![edit(hello(2, USER), 60)],
-            vec![new(hello(3, 0))],
+            vec![new(hello(3, USER + 1))],
         ];
         let (mut feed, mut client) = (Open::new(feed), Offline);
         let checks = async {
