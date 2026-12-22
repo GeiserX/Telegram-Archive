@@ -17,13 +17,14 @@ the exact 8.3.0 template.
 
 import json
 import os
-import shutil
-import subprocess
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from test_frontend_audit_fixes import _run_node
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 
@@ -160,8 +161,6 @@ def test_every_app_surface_lives_inside_the_mount_target():
 def _undefined_theme_tokens(html: str) -> set[str]:
     """Every var(--tg-*) the template reads that nothing declares. A name built
     at run time (``--tg-avatar-${i}``) is checked by its prefix."""
-    import re
-
     used = {name for name, dynamic in re.findall(r"var\((--tg-[a-z0-9-]+)(\$\{)?", html) if not dynamic}
     defined = set(re.findall(r"(--tg-[a-z0-9-]+)\s*:", html))
     return used - defined
@@ -209,6 +208,65 @@ class _OpenMediaAuditor(HTMLParser):
     handle_startendtag = handle_starttag
 
 
+class _CustomButtonAuditor(HTMLParser):
+    """Collect every element that says it is a button and is none."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found: list[tuple[int, str, dict]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if attributes.get("role") == "button" and tag != "button":
+            self.found.append((self.getpos()[0], tag, attributes))
+
+    handle_startendtag = handle_starttag
+
+
+def _handles_key(attributes: dict, key: str) -> bool:
+    """Whether the element runs something on this key, whatever the modifiers."""
+    return any(
+        value and re.match(rf"(?:@|v-on:)keydown\.(?:\w+\.)*{key}(?:\.|$)", name) for name, value in attributes.items()
+    )
+
+
+def _keyboard_button(tag: str, attributes: dict) -> bool:
+    if tag == "button":
+        return True
+    focusable = "tabindex" in attributes or ":tabindex" in attributes
+    return (
+        attributes.get("role") == "button"
+        and focusable
+        and _handles_key(attributes, "enter")
+        and _handles_key(attributes, "space")
+    )
+
+
+def _dead_custom_buttons(source: str) -> list[str]:
+    auditor = _CustomButtonAuditor()
+    auditor.feed(source)
+    auditor.close()
+    return [f"line {line}: <{tag}>" for line, tag, attributes in auditor.found if not _keyboard_button(tag, attributes)]
+
+
+def test_every_custom_button_answers_enter_and_space():
+    source = TEMPLATE.read_text(encoding="utf-8")
+    auditor = _CustomButtonAuditor()
+    auditor.feed(source)
+    assert len(auditor.found) >= 4, "the audit no longer sees the custom buttons"
+    assert _dead_custom_buttons(source) == []
+
+
+def test_a_custom_button_without_its_keys_is_caught():
+    start = '<div role="button" tabindex="0" aria-label="Open photo" @click="openMedia(msg)"'
+    enter, space = ' @keydown.enter.prevent="openMedia(msg)"', ' @keydown.space.self.prevent="openMedia(msg)"'
+    for keys in ("", enter, space, ' @keydown.enter @keydown.space=""'):
+        assert _dead_custom_buttons(f"{start}{keys}></div>"), keys
+        assert _unreachable_media_openers(f"{start}{keys}></div>"), keys
+    assert _dead_custom_buttons(f"{start}{enter}{space}></div>") == []
+    assert _unreachable_media_openers(f"{start}{enter}{space}></div>") == []
+
+
 def _media_openers(source: str) -> list[tuple[int, str, dict]]:
     auditor = _OpenMediaAuditor()
     auditor.feed(source)
@@ -216,15 +274,20 @@ def _media_openers(source: str) -> list[tuple[int, str, dict]]:
     return auditor.openers
 
 
-def test_every_media_opener_is_a_named_keyboard_control():
-    # #967: the video bubble was a bare <div @click>: Tab skipped it and a
-    # screen reader had no name for it. Photos and GIFs were real buttons.
+def _unreachable_media_openers(source: str) -> list[str]:
     bad = []
-    for line, tag, attributes in _media_openers(TEMPLATE.read_text(encoding="utf-8")):
-        keyboard = tag == "button" or (attributes.get("role") == "button" and "tabindex" in attributes)
+    for line, tag, attributes in _media_openers(source):
+        keyboard = _keyboard_button(tag, attributes)
         named = "aria-label" in attributes or ":aria-label" in attributes
         if not (keyboard and named):
             bad.append(f"line {line}: <{tag}> opens media but is not a named button")
+    return bad
+
+
+def test_every_media_opener_is_a_named_keyboard_control():
+    # #967: the video bubble was a bare <div @click>: Tab skipped it and a
+    # screen reader had no name for it. Photos and GIFs were real buttons.
+    bad = _unreachable_media_openers(TEMPLATE.read_text(encoding="utf-8"))
     assert bad == [], "\n".join(bad)
 
 
@@ -241,16 +304,10 @@ def test_the_video_bubble_is_named_play_video():
     line, tag, attributes = openers[0]
     expression = attributes.get(":aria-label")
     assert tag == "button" and expression, f"the video opener is <{tag}> with no accessible name"
-    node = shutil.which("node")
-    names = []
-    for deleted in (False, True):
-        script = (
+    for deleted, name in ((False, "Play video"), (True, "Play video, deleted in Telegram")):
+        _run_node(
             "const t = (key) => key;\n"
             f"const isBubbleDeleted = () => {json.dumps(deleted)};\n"
             f"const msg = {{ is_deleted: {json.dumps(deleted)}, media: {{ type: 'video' }} }};\n"
-            f"process.stdout.write(JSON.stringify(({expression})));\n"
+            f"require('node:assert/strict').equal(({expression}), {json.dumps(name)});\n"
         )
-        result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=False)
-        assert result.returncode == 0, result.stderr
-        names.append(json.loads(result.stdout))
-    assert names == ["Play video", "Play video, deleted in Telegram"]

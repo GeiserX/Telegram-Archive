@@ -49,11 +49,16 @@ const t = (key, params = {}) => key.replace(/\{(\w+)\}/g, (_, name) => String(pa
 // ROUND holds the grid positions of round videos (video_note).
 const PHOTOS = Array.from({ length: TOTAL }, (_, i) => ({ id: 1000 - i, message_id: 5000 - i, type: ROUND.includes(i) ? 'video_note' : 'photo', media_url: '/media/' + i }));
 const PAGES = [];
+let COUNTS_GATE = Promise.resolve();
+let FAIL = 0;
+let COUNTED = TOTAL;
 const fetch = async (url) => {
     const parsed = new URL(url, 'https://archive.example');
-    if (parsed.pathname.endsWith('/media/counts')) return { ok: true, json: async () => ({ photo: TOTAL - ROUND.length, video_note: ROUND.length }) };
+    if (parsed.pathname.endsWith('/media/counts')) await COUNTS_GATE;
+    if (parsed.pathname.endsWith('/media/counts')) return { ok: true, json: async () => ({ photo: COUNTED - ROUND.length, video_note: ROUND.length }) };
     const before = parsed.searchParams.get('before_id');
     PAGES.push(before);
+    if (FAIL > 0) { FAIL -= 1; return { ok: false, status: 502 }; }
     const start = before ? PHOTOS.findIndex((p) => p.id === Number(before)) + 1 : 0;
     const items = PHOTOS.slice(start, start + 50);
     return { ok: true, json: async () => ({ items, has_more: start + 50 < PHOTOS.length }) };
@@ -177,6 +182,116 @@ def test_a_round_video_plays_in_the_viewer_at_its_grid_place() -> None:
             await lightboxNext();
             assert.equal(counterText(), '51 of 123');
             assert.equal(PAGES.length, 2);
+            """,
+        )
+    )
+
+
+def test_a_total_that_arrives_after_the_viewer_opened_is_used() -> None:
+    _run_node(
+        _program(
+            120,
+            [],
+            """
+            let arrive;
+            COUNTS_GATE = new Promise((resolve) => { arrive = resolve; });
+            const counts = loadMediaCounts();
+            await loadMediaGallery();
+            openMediaItem(mediaGalleryItems.value[0]);
+            assert.equal(counterText(), '1 of 50');
+            arrive();
+            await counts;
+            assert.equal(counterText(), '1 of 120', 'the viewer kept the loaded length after the counts arrived');
+            const { seen } = await walk();
+            assert.deepEqual(seen, expected(120));
+            """,
+        )
+    )
+
+
+def test_late_counts_never_go_below_the_loaded_items_or_touch_another_viewer() -> None:
+    _run_node(
+        _program(
+            40,
+            [],
+            """
+            await loadMediaGallery();
+            openMediaItem(mediaGalleryItems.value[0]);
+            // The count was taken before the newest ten arrived.
+            COUNTED = 30;
+            await loadMediaCounts();
+            assert.equal(mediaGalleryCounts.value.photos, 30);
+            assert.equal(counterText(), '1 of 40');
+            // A viewer opened from the chat has no gallery total.
+            lightboxList.value = []; lightboxTotal.value = 0;
+            mediaMessages.value = [{ id: 1 }, { id: 2 }];
+            await loadMediaCounts();
+            assert.equal(lightboxTotal.value, 0, 'the counts changed a viewer opened from the chat');
+            """,
+        )
+    )
+
+
+def test_items_the_grid_loaded_meanwhile_are_steps_without_a_request() -> None:
+    _run_node(
+        _program(
+            80,
+            [],
+            """
+            await loadMediaCounts();
+            await loadMediaGallery();
+            openMediaItem(mediaGalleryItems.value[49]);
+            // The grid loads its last page while the viewer is open.
+            await loadMediaGallery(true);
+            assert.equal(mediaGalleryHasMore.value, false);
+            assert.equal(PAGES.length, 2);
+            await lightboxNext();
+            assert.equal(counterText(), '51 of 80', 'Next ignored the items the grid already holds');
+            assert.equal(hasNext(), true);
+            assert.equal(PAGES.length, 2, 'Next asked for a page it did not need');
+            """,
+        )
+    )
+
+
+def test_a_failed_page_keeps_the_total_and_next() -> None:
+    _run_node(
+        _program(
+            120,
+            [],
+            """
+            await loadMediaCounts();
+            await loadMediaGallery();
+            openMediaItem(mediaGalleryItems.value[49]);
+            FAIL = 5;
+            await lightboxNext();
+            assert.equal(counterText(), '50 of 120', 'a failed page reduced the total');
+            assert.equal(hasNext(), true, 'a failed page hid Next');
+            assert.equal(PAGES.length, 2, 'one press asked more than once after a failure');
+            // The same press works once the server answers again.
+            FAIL = 0;
+            await lightboxNext();
+            assert.equal(counterText(), '51 of 120');
+            """,
+        )
+    )
+
+
+def test_a_gallery_shorter_than_its_count_ends_at_its_last_item() -> None:
+    _run_node(
+        _program(
+            60,
+            [],
+            """
+            await loadMediaGallery();
+            mediaGalleryCounts.value = { photos: 75 };
+            openMediaItem(mediaGalleryItems.value[0]);
+            assert.equal(counterText(), '1 of 75');
+            for (let i = 0; i < 59; i++) await lightboxNext();
+            assert.equal(counterText(), '60 of 75');
+            await lightboxNext();
+            assert.equal(counterText(), '60 of 60', 'the end of the gallery did not correct the total');
+            assert.equal(hasNext(), false);
             """,
         )
     )

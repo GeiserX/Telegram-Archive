@@ -17,6 +17,7 @@ struct Recorder {
     migrate_warnings: Vec<String>,
     migrate_fails: bool,
     flood: Option<u64>,
+    merge_fails: Option<String>,
 }
 
 impl Recorder {
@@ -143,6 +144,9 @@ impl Handlers for Recorder {
         self.record(format!("gaps {id:?} {}", ctx.config.gap_threshold))
     }
     async fn merge(&mut self, _: Context<'_>, a: Merge) -> HandlerResult {
+        if let Some(message) = &self.merge_fails {
+            return Err(Failure::Failed(message.clone()));
+        }
         self.record(format!(
             "merge {} {:?} {:?} {} {}",
             a.source, a.source_media, a.account, a.add_missing_parents, a.dry_run
@@ -1334,4 +1338,28 @@ fn legacy_config_preserves_the_self_check_summary() {
     let mut custom = Fixture::new(&[LOGIN, &[("CHAT_TYPES", "bots,private")]].concat());
     let (_, err) = custom.expect("src.config", &[], 0);
     assert!(err.contains("Chat types: ['bots', 'private']"));
+}
+
+#[test]
+fn only_a_merge_that_did_not_commit_says_so() {
+    for (failure, shown) in [
+        (
+            "Database error: synthetic",
+            "Merge failed: DatabaseError. Nothing was committed to the target database.",
+        ),
+        (
+            "Merge failed: the database did not confirm the commit. Check the target archive before retrying.",
+            "Merge failed: the database did not confirm the commit. Check the target archive before retrying.",
+        ),
+        // The merge is done; only its report could not be written.
+        (
+            "Merge report failed: I/O error (no storage space)",
+            "Merge report failed: I/O error (no storage space)",
+        ),
+    ] {
+        let mut f = Fixture::new(&[]);
+        f.handler.merge_fails = Some(failure.into());
+        let (_, err) = f.expect(BIN, &["merge", "--source", "other"], 1);
+        assert_eq!(err.lines().last(), Some(shown));
+    }
 }

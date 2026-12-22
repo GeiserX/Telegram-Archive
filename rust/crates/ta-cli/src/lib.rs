@@ -350,3 +350,84 @@ pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
     .await;
     code.into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
+    use std::{io::Write, path::Path};
+
+    /// A stdout whose disk is full, not a reader that went away.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn sql(file: &Path, sql: &'static str) -> i64 {
+        let mut db = SqliteConnectOptions::new()
+            .filename(file)
+            .connect()
+            .await
+            .unwrap();
+        let count = sqlx::query_scalar(sql)
+            .fetch_optional(&mut db)
+            .await
+            .unwrap();
+        sqlx::Connection::close(db).await.unwrap();
+        count.unwrap_or_default()
+    }
+
+    async fn archive(root: &Path, user: &'static str) -> std::path::PathBuf {
+        std::fs::create_dir_all(root).unwrap();
+        let file = root.join("telegram_backup.db");
+        let url = Target::File(file.clone()).database_url().unwrap();
+        let db = ta_db::Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        db.close().await;
+        sql(&file, user).await;
+        file
+    }
+
+    #[tokio::test]
+    async fn a_merge_whose_report_cannot_be_written_does_not_deny_its_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let source = archive(
+            &root.path().join("source"),
+            "UPDATE accounts SET telegram_user_id=99 WHERE id=1",
+        )
+        .await;
+        let target = archive(
+            &root.path().join("backups"),
+            "UPDATE accounts SET telegram_user_id=88 WHERE id=1",
+        )
+        .await;
+        let mut env = Environment::from_map([
+            ("BACKUP_PATH", root.path().join("backups").to_str().unwrap()),
+            ("SESSION_DIR", root.path().join("session").to_str().unwrap()),
+        ]);
+        let mut err = Vec::new();
+        let code = ta_command::run(
+            "telegram-archive",
+            ["merge", "--source", source.to_str().unwrap()],
+            &mut env,
+            &mut Commands,
+            &mut Full,
+            &mut err,
+        )
+        .await;
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1, "{err}");
+        // The merge itself is in the target.
+        assert_eq!(sql(&target, "SELECT count(*) FROM accounts").await, 2);
+        assert_eq!(
+            err.lines().last(),
+            Some("Merge report failed: I/O error (no storage space)"),
+        );
+    }
+}
