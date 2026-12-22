@@ -1476,3 +1476,35 @@ async fn postgres_end_all_and_token_delete_never_deadlock_over_a_late_login() {
         .unwrap();
     db.close().await;
 }
+
+#[tokio::test]
+async fn audit_log_query_validation_matches_9x_table() {
+    let (_pool, app) = setup().await;
+    let cases: &[(&str, u16, usize, Option<&str>, Option<&str>)] = &[
+        ("limit=2.0", 200, 0, None, None),
+        ("offset=0.0", 200, 0, None, None),
+        ("limit=99999999999999999999", 422, 1, Some("less_than_equal"), Some("le")),
+        ("offset=-99999999999999999999", 422, 1, Some("greater_than_equal"), Some("ge")),
+        ("limit=501&offset=-1", 422, 2, Some("less_than_equal"), Some("le")),
+        ("limit=no&offset=no", 422, 2, Some("int_parsing"), None),
+        ("limit=0&offset=-1", 422, 2, Some("greater_than_equal"), Some("ge")),
+        ("limit=500&offset=0", 200, 0, None, None),
+    ];
+    for &(qs, want_status, want_len, want_type, want_ctx) in cases {
+        let (_, body) = send(&app, "GET", &format!("audit?{qs}"), "", &[], want_status).await;
+        if want_status == 422 {
+            let detail = body["detail"].as_array().expect("422 detail array");
+            assert_eq!(detail.len(), want_len, "qs={qs} detail={detail:?}");
+            if let Some(t) = want_type {
+                assert_eq!(detail[0]["type"], t, "qs={qs} detail={detail:?}");
+            }
+            if let Some(k) = want_ctx {
+                assert!(detail[0]["ctx"].get(k).is_some(), "qs={qs} detail={detail:?}");
+            }
+            if want_len == 2 {
+                assert_eq!(detail[0]["loc"], json!(["query", "limit"]));
+                assert_eq!(detail[1]["loc"], json!(["query", "offset"]));
+            }
+        }
+    }
+}

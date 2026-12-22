@@ -927,3 +927,55 @@ fn statistics_follow_local_calendar_days_across_clock_changes() {
         assert_eq!(wait.as_secs(), hours * 3600);
     }
 }
+
+#[tokio::test]
+async fn changes_query_validation_matches_9x_table() {
+    let db = setup().await;
+    let app = app(&db);
+    // (query, expected_status, expected_errors_len, expected_first_type, expected_ctx_key)
+    let cases: &[(&str, u16, usize, Option<&str>, Option<&str>)] = &[
+        ("", 200, 0, None, None),
+        ("limit=1", 200, 0, None, None),
+        ("limit=200", 200, 0, None, None),
+        ("limit=2.0", 200, 0, None, None),
+        ("limit=1_0", 200, 0, None, None),
+        ("reactions=true", 200, 0, None, None),
+        ("reactions=false", 200, 0, None, None),
+        ("reactions=1", 200, 0, None, None),
+        ("reactions=0", 200, 0, None, None),
+        ("reactions=yes", 200, 0, None, None),
+        ("reactions=no", 200, 0, None, None),
+        ("limit=0", 422, 1, Some("greater_than_equal"), Some("ge")),
+        ("limit=-5", 422, 1, Some("greater_than_equal"), Some("ge")),
+        ("limit=201", 422, 1, Some("less_than_equal"), Some("le")),
+        ("limit=99999999999999999999", 422, 1, Some("less_than_equal"), Some("le")),
+        ("limit=-99999999999999999999", 422, 1, Some("greater_than_equal"), Some("ge")),
+        ("limit=abc", 422, 1, Some("int_parsing"), None),
+        ("limit=2.5", 422, 1, Some("int_parsing"), None),
+        ("reactions=nope", 422, 1, Some("bool_parsing"), None),
+        ("limit=0&reactions=nope", 422, 2, Some("greater_than_equal"), Some("ge")),
+    ];
+    for &(qs, want_status, want_len, want_type, want_ctx) in cases {
+        let uri = if qs.is_empty() {
+            "/api/changes".to_owned()
+        } else {
+            format!("/api/changes?{qs}")
+        };
+        let body = call(&app, &uri, Some(admin()), &[], want_status).await;
+        if want_status == 422 {
+            let detail = body["detail"].as_array().expect("422 detail array");
+            assert_eq!(detail.len(), want_len, "qs={qs} detail={detail:?}");
+            if let Some(t) = want_type {
+                assert_eq!(detail[0]["type"], t, "qs={qs} detail={detail:?}");
+            }
+            if let Some(k) = want_ctx {
+                assert!(detail[0]["ctx"].get(k).is_some(), "qs={qs} detail={detail:?}");
+            }
+            if qs == "limit=0&reactions=nope" {
+                assert_eq!(detail[0]["loc"], json!(["query", "limit"]));
+                assert_eq!(detail[1]["loc"], json!(["query", "reactions"]));
+                assert_eq!(detail[1]["type"], "bool_parsing");
+            }
+        }
+    }
+}
