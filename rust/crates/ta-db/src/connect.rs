@@ -235,7 +235,7 @@ fn recognized_query(rest: &str) -> Result<String> {
 
 #[test]
 fn unrecognized_query_keys_never_reach_sqlx() {
-    let secret = &format!("pw-{}", std::process::id());
+    let secret = "pwzvxqj";
     let query = format!("sslmode=disable&sslpassword={secret}&options%5Bx%5D=1");
     let kept = recognized_query(&format!("u@db.invalid/archive?{query}")).unwrap();
     assert_eq!(
@@ -1386,7 +1386,7 @@ mod tests {
     }
 
     fn fake_server(host: &str) -> (PgConnectOptions, String) {
-        let (user, secret) = ("archive", format!("pw-{}", std::process::id()));
+        let (user, secret) = ("archive", "pwqkzvx".to_owned());
         let url = format!("postgresql://{user}:{secret}@{host}/archive?password={secret}");
         (postgres_options(&url).unwrap(), secret)
     }
@@ -1470,7 +1470,7 @@ mod tests {
             "{:?}",
             RECORDS.lock().unwrap_or_else(|e| e.into_inner())
         );
-        let secret = &format!("pw-{}", std::process::id());
+        let secret = "pwzvxqj";
         postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
         // The dropped key is named, so a typo or an asyncpg-only option shows.
         assert!(
@@ -1484,8 +1484,7 @@ mod tests {
             RECORDS.lock().unwrap_or_else(|e| e.into_inner())
         );
         // A raw `?` in a password is password text, never a query key.
-        for prefix in ["prefix", "5432"] {
-            let suffix = &format!("sfx{prefix}-{}", std::process::id());
+        for (prefix, suffix) in [("prefix", "sfxqkx"), ("5432", "sfxzvx")] {
             let _ = postgres_options(&format!(
                 "postgresql://archive:{prefix}?{suffix}@db.invalid/archive"
             ));
@@ -1497,14 +1496,16 @@ mod tests {
         }
         // Userinfo that ta-db cannot read as SQLAlchemy does still keeps
         // the text before its last `@` out of the log.
-        for (n, url) in [
-            "postgresql://user/name:prefix?{}@db.invalid/archive",
-            "postgresql://user:p@ss/word?{}@db.invalid/archive",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let secret = &format!("hidden{n}-{}", std::process::id());
+        for (secret, url) in [
+            (
+                "qkzvxj",
+                "postgresql://user/name:prefix?{}@db.invalid/archive",
+            ),
+            (
+                "zvxqkj",
+                "postgresql://user:p@ss/word?{}@db.invalid/archive",
+            ),
+        ] {
             let _ = postgres_options(&url.replace("{}", secret));
             assert!(
                 !seen(secret),
@@ -1519,7 +1520,7 @@ mod tests {
 
     #[test]
     fn postgres_target_names_the_server_without_secrets() {
-        let secret = &format!("pw-{}", std::process::id());
+        let secret = "pwzvxqj";
         for (url, shown) in [
             (
                 "postgresql+asyncpg://role@/archive?host=%2Ftmp%2Fpg".to_owned(),

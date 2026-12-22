@@ -2127,7 +2127,8 @@ async fn explicit_import_names_the_dangling_live_link() {
 #[test]
 fn shipped_binary_never_leaks_database_secrets_in_any_command() {
     let f = Fixture::new();
-    let tag = std::process::id();
+    // Numeric triples can also occur in a port or the fixture API id.
+    let tag = "zvxqj";
     let mut url_cases: Vec<(String, Vec<String>)> = Vec::new();
     for (label, raw_sep, enc_sep) in [
         ("sl", "/", "%2F"),
@@ -2156,11 +2157,13 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         vec![dig_tail],
     ));
     // Query secrets: sslpassword, options, passfile, password
-    for (i, key) in ["password", "sslpassword", "options", "passfile"]
-        .iter()
-        .enumerate()
-    {
-        let tok = format!("qk{tag}v{i}z");
+    for (suffix, key) in [
+        ("a", "password"),
+        ("b", "sslpassword"),
+        ("c", "options"),
+        ("d", "passfile"),
+    ] {
+        let tok = format!("qk{tag}v{suffix}z");
         url_cases.push((
             format!("postgresql://alice@db.invalid:1/archive?{key}={tok}"),
             vec![tok],

@@ -375,7 +375,8 @@ mod tests {
 
     #[test]
     fn safe_location_never_leaks_derived_passwords_or_query_secrets() {
-        let tag = std::process::id();
+        // Numeric triples can also occur in a port or the fixture API id.
+        let tag = "zvxqj";
         let mut secrets = Vec::new();
         let make_secret = |label: &str, sep: &str| format!("sec{tag}{label}{sep}tail{tag}");
         let mut cases = Vec::new();
@@ -401,10 +402,10 @@ mod tests {
             ));
         }
         // Specific CodeRabbit repro: numeric prefix + `/` before `@`
-        let slash_pw = format!("1234/abc{tag}");
-        secrets.push(slash_pw.clone());
-        secrets.push(format!("abc{tag}"));
+        let tail = format!("abc{tag}");
+        let slash_pw = format!("1234/{tail}");
         cases.push(format!("postgresql://alice:{slash_pw}@db.invalid/archive"));
+        secrets.push(tail);
 
         // Query secrets: password, sslpassword, options, passfile
         for key in ["password", "sslpassword", "options", "passfile"] {
@@ -416,8 +417,8 @@ mod tests {
         // No password, Unix socket, IPv6, unparseable
         cases.push("postgresql://alice@db.invalid:5432/archive".to_owned());
         cases.push("postgresql+asyncpg://alice@/archive?host=%2Ftmp%2Fpg".to_owned());
-        cases.push(format!("postgresql://alice:ipv6pw{tag}@[::1]:5433/archive"));
-        secrets.push(format!("ipv6pw{tag}"));
+        cases.push(format!("postgresql://alice:ipvpw{tag}@[::1]:5433/archive"));
+        secrets.push(format!("ipvpw{tag}"));
         let bad_pw = format!("unparse{tag}secret");
         secrets.push(bad_pw.clone());
         cases.push(format!("host=db.invalid password={bad_pw}"));
@@ -456,7 +457,7 @@ mod tests {
             "postgresql://alice:***@/tmp/pg:5432/archive"
         );
         assert_eq!(
-            Target::Url(format!("postgresql://alice:ipv6pw{tag}@[::1]:5433/archive"))
+            Target::Url(format!("postgresql://alice:ipvpw{tag}@[::1]:5433/archive"))
                 .safe_location(),
             "postgresql://alice:***@[::1]:5433/archive"
         );

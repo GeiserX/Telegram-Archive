@@ -495,8 +495,17 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let backup = temp.path().join("backups");
         fs::create_dir_all(&backup)?;
-        let unrelated = r#"{"backend":"postgres","host":"db.example","port":5432,"database":"prod","schema":"public"}"#;
-        fs::write(backup.join(DB_IDENTITY), unrelated)?;
+        fs::write(backup.join(MARKER), SIGNATURE)?;
+        let unrelated = serde_json::json!({
+            "kind": "postgres",
+            "host": "db.example",
+            "port": 5432,
+            "database": "demo",
+            "schema": "public",
+            "revision": ta_db::HEAD
+        })
+        .to_string();
+        fs::write(backup.join(DB_IDENTITY), &unrelated)?;
         let stage = prepare(Args {
             data_dir: temp.path().to_owned(),
             force: false,
@@ -505,7 +514,7 @@ mod tests {
         fs::write(stage.dir.path().join(MARKER), SIGNATURE)?;
         fs::write(
             stage.dir.path().join(DB_IDENTITY),
-            r#"{"backend":"sqlite","file":"/tmp/other.db"}"#,
+            r#"{"kind":"sqlite","file":"other.db"}"#,
         )?;
         fs::create_dir(stage.dir.path().join("media"))?;
         stage.publish()?;
