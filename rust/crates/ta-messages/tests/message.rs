@@ -146,17 +146,6 @@ fn snapshot_includes_marked_origins_and_a_short_quote() {
 }
 
 #[test]
-fn ambiguous_ids_are_never_rewritten() {
-    let configured = HashSet::from([1, 2, 3, 4, 5]);
-    let existing = HashSet::from([-1, -2, -1_000_000_000_002, 3, -1_000_000_000_005]);
-    assert_eq!(
-        normalize_configured_chat_ids(&configured, &existing),
-        (HashSet::from([-1, 2, 3, 4, -1_000_000_000_005]), 2, 2)
-    );
-    assert_eq!(bare_peer_id(i64::MIN), i64::MAX - 999_999_999_999);
-}
-
-#[test]
 fn aggregate_reactions_and_invalid_snapshot_sentinel() {
     let mut mr = json!({"results":[{"reaction":{"emoticon":"👍"},"count":3},
         {"reaction":{"document_id":5},"count":1},{"reaction":{"_":"ReactionPaid"},"count":"7"},

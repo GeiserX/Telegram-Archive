@@ -67,36 +67,6 @@ pub fn bare_peer_id(chat_id: i64) -> i64 {
     }
 }
 
-/// Return normalized IDs, the number corrected and the number unresolved.
-/// Ambiguous matches stay untouched.
-pub fn normalize_configured_chat_ids(
-    configured: &HashSet<i64>,
-    existing: &HashSet<i64>,
-) -> (HashSet<i64>, usize, usize) {
-    let mut normalized = HashSet::new();
-    let (mut corrected, mut unresolved) = (0, 0);
-    for &id in configured {
-        let bare = bare_peer_id(id);
-        let candidates = [Some(bare), Some(-bare), (-CHANNEL_MARK).checked_sub(bare)];
-        let mut matches = candidates
-            .into_iter()
-            .flatten()
-            .filter(|i| existing.contains(i));
-        if existing.contains(&id) {
-            normalized.insert(id);
-        } else if bare > 0
-            && let (Some(canonical), None) = (matches.next(), matches.next())
-        {
-            corrected += 1;
-            normalized.insert(canonical);
-        } else {
-            unresolved += 1;
-            normalized.insert(id);
-        }
-    }
-    (normalized, corrected, unresolved)
-}
-
 pub fn normalize_reaction_emoji(reaction: &Value) -> Option<String> {
     if let Some(emoji) = nonempty(&reaction["emoticon"]) {
         Some(emoji.to_owned())
