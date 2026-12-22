@@ -54,6 +54,7 @@ from .config import AccountConfig, Config, sync_deletions_edits_older_budget, sy
 from .custom_emoji import CUSTOM_EMOJI_MAX_ATTEMPTS, CUSTOM_EMOJI_MAX_PER_RUN, fetch_custom_emoji
 from .db import DatabaseAdapter, create_adapter
 from .db.adapter import archive_has_one_account
+from .db.cleaning import is_data_error, log_set_aside, safe_detail, setting_aside
 from .db.models import account_metadata_key
 from .folder_utils import (
     FolderChat,
@@ -1845,7 +1846,7 @@ class TelegramBackup:
                 except (ChannelPrivateError, ChatForbiddenError, UserBannedInChannelError) as e:
                     logger.warning(f"  → Skipped (no access): {e.__class__.__name__}")
                 except Exception as e:
-                    logger.error(f"  → Error backing up chat: {e}", exc_info=True)
+                    logger.error(f"  → Error backing up chat: {safe_detail(e, e)}", exc_info=not is_data_error(e))
 
             # v6.2.0: Backup archived dialogs that weren't already processed above.
             # Apply the same chat type/ID filters so we don't back up unintended chats.
@@ -1884,7 +1885,7 @@ class TelegramBackup:
                     except (ChannelPrivateError, ChatForbiddenError, UserBannedInChannelError) as e:
                         logger.warning(f"    → Skipped (no access): {e.__class__.__name__}")
                     except Exception as e:
-                        logger.error(f"    → Error: {e}", exc_info=True)
+                        logger.error(f"    → Error: {safe_detail(e, e)}", exc_info=not is_data_error(e))
             else:
                 logger.info("No additional archived dialogs to back up")
 
@@ -3363,6 +3364,9 @@ class TelegramBackup:
             if len(batch_data) >= batch_size:
                 await self._commit_batch(batch_data, chat_id)
                 count = len(batch_data)
+                # A message set aside in it: the final checkpoint must run even
+                # when the batch stored nothing else.
+                cursor_passed_failure |= count < batch_size
                 grand_total += count
                 uncheckpointed_count += count
                 batches_since_checkpoint += 1
@@ -3379,8 +3383,10 @@ class TelegramBackup:
 
         # Flush remaining messages
         if batch_data:
+            pending = len(batch_data)
             await self._commit_batch(batch_data, chat_id)
             count = len(batch_data)
+            cursor_passed_failure |= count < pending
             grand_total += count
             uncheckpointed_count += count
 
@@ -3437,12 +3443,21 @@ class TelegramBackup:
         return grand_total
 
     async def _commit_batch(self, batch_data: list[dict], chat_id: int) -> None:
-        """Persist a batch of processed messages, their media and reactions to the DB."""
-        await self.db.insert_messages_batch(batch_data, account_id=self.account_id)
+        """Persist a batch of processed messages, their media and reactions to the DB.
+
+        A message, file row or reaction the database refuses for its value is
+        logged and set aside; such a message is taken out of ``batch_data``.
+        """
+        refused = await self.db.insert_messages_batch(batch_data, account_id=self.account_id)
+        if refused:
+            for message_id, reason in refused.items():
+                log_set_aside("message", chat_id, message_id, reason, self.config)
+            batch_data[:] = [msg for msg in batch_data if msg["id"] not in refused]
 
         for msg in batch_data:
             if msg.get("_media_data"):
-                await self.db.insert_media(msg["_media_data"], account_id=self.account_id)
+                with setting_aside("file row", chat_id, msg["id"], self.config):
+                    await self.db.insert_media(msg["_media_data"], account_id=self.account_id)
 
         # Reconcile reactions for every processed message, including those whose
         # snapshot is empty ([]), so removals-to-zero on re-fetched messages
@@ -3482,9 +3497,16 @@ class TelegramBackup:
             # while the batch downloaded media stays newer than this snapshot.
             received = msg.get("_reactions_observed_at")
             timing = {"observed_at": received} if received is not None else {}
-            await self.db.reconcile_reactions(
-                msg["id"], chat_id, observed, mark_removed=True, account_id=self.account_id, source="backup", **timing
-            )
+            with setting_aside("reaction", chat_id, msg["id"], self.config):
+                await self.db.reconcile_reactions(
+                    msg["id"],
+                    chat_id,
+                    observed,
+                    mark_removed=True,
+                    account_id=self.account_id,
+                    source="backup",
+                    **timing,
+                )
 
     async def _fill_gap_range(self, entity, chat_id: int, gap_start: int, gap_end: int) -> int:
         """
@@ -6414,7 +6436,7 @@ class TelegramBackup:
             return folder_count
 
         except Exception as e:
-            logger.warning(f"Failed to backup chat folders: {e}")
+            logger.warning(f"Failed to backup chat folders: {safe_detail(e, e)}")
             return 0
 
 

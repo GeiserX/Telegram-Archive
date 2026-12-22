@@ -36,6 +36,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine, make_url
 
 from .db.adapter import SUPERGROUP_ID_CEILING
+from .db.cleaning import storable_rows
 from .db.models import (
     DEFAULT_ACCOUNT_ID,
     Account,
@@ -649,7 +650,7 @@ def copy_custom_emoji(source: Connection, target: Connection, source_media: str 
                 row["downloaded"] = 0
                 row["download_date"] = None
                 row["attempts"] = 0
-        target.execute(sa.insert(CustomEmoji), batch)
+        target.execute(sa.insert(CustomEmoji), storable_rows(target, CustomEmoji.__table__, batch))
         copied += len(batch)
     return copied
 
@@ -992,7 +993,7 @@ def copy_users(source: Connection, target: Connection, wanted: set[int] | None) 
     """Add the source's users the target does not know yet."""
     copied = 0
     for batch in missing_users(source, target, wanted):
-        target.execute(sa.insert(User), batch)
+        target.execute(sa.insert(User), storable_rows(target, User.__table__, batch))
         copied += len(batch)
     return copied
 
@@ -1014,7 +1015,7 @@ def copy_account_table(
             row["account_id"] = account_map[row["account_id"]]
             if transform is not None:
                 transform(row)
-        target.execute(sa.insert(table), batch)
+        target.execute(sa.insert(table), storable_rows(target, table, batch))
         copied += len(batch)
     return copied
 
@@ -1032,7 +1033,7 @@ def copy_transcripts(source: Connection, target: Connection, account_map: dict[i
     copied = 0
     dropped = 0
     for batch in stream(source, stmt):
-        for row in batch:
+        for row in storable_rows(target, table, batch):
             old_id = row.pop("id")
             row["account_id"] = account_map[row["account_id"]]
             if row["copied_from_id"] is not None:

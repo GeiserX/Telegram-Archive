@@ -187,7 +187,7 @@ class Message(Base):
     # 0 when it shows, NULL when unknown (rows from before migration 034, imports).
     edit_hide: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # v6.0.0: media_type, media_id, media_path REMOVED - normalized to media table
-    raw_data: Mapped[str | None] = mapped_column(Text)  # JSON string
+    raw_data: Mapped[str | None] = mapped_column(Text, info={"json": True})  # JSON string
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, server_default=func.now())
     is_outgoing: Mapped[int] = mapped_column(Integer, default=0)  # 0 or 1
     is_pinned: Mapped[int] = mapped_column(Integer, default=0)  # 0 or 1 - whether this message is pinned
@@ -301,9 +301,9 @@ class MessageVersion(Base):
     date: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     change_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     captured_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, server_default=func.now())
-    entities: Mapped[str | None] = mapped_column(Text)  # JSON string
+    entities: Mapped[str | None] = mapped_column(Text, info={"json": True})  # JSON string
     source: Mapped[str | None] = mapped_column(String(16))
-    rich_message: Mapped[str | None] = mapped_column(Text)  # JSON string
+    rich_message: Mapped[str | None] = mapped_column(Text, info={"json": True})  # JSON string
 
     message: Mapped[Message] = relationship(
         "Message",
@@ -630,7 +630,7 @@ class MessageSnapshot(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    payload: Mapped[str] = mapped_column(Text, nullable=False)  # JSON string
+    payload: Mapped[str] = mapped_column(Text, nullable=False, info={"json": True})  # JSON string
     observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
     source: Mapped[str | None] = mapped_column(String(16))
 
