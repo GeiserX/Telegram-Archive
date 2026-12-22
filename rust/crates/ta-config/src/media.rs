@@ -71,7 +71,7 @@ impl MediaConfig {
                 .map(normalize_mime)
                 .collect();
         let mut extensions = BTreeSet::new();
-        let mut unknown = false;
+        let mut unknown = vec![];
         for mime in &download_document_mime_types {
             if !mime
                 .split_once('/')
@@ -85,12 +85,17 @@ impl MediaConfig {
             if let Some(exts) = mime_guess::get_mime_extensions_str(mime) {
                 extensions.extend(exts.iter().map(|e| format!(".{}", e.to_lowercase())));
             } else {
-                unknown = true;
+                unknown.push(mime.as_str());
             }
         }
         // One line for the whole list, as in 9.x.
-        if unknown {
-            warnings.push("DOWNLOAD_DOCUMENT_MIME_TYPES contains a type with no known extension");
+        if !unknown.is_empty() {
+            let warning = format!(
+                "No filename extension is known for {}; documents carrying one of these types are matched by their declared MIME type only",
+                unknown.join(", ")
+            );
+            // The settings are read a few times at most in one process.
+            warnings.push(warning.leak());
         }
         let kb = env
             .int("PARALLEL_DOWNLOAD_PART_SIZE_KB", 512)

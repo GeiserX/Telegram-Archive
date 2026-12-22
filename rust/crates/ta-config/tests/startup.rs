@@ -495,7 +495,8 @@ fn media_validation_and_parallel_thresholds() {
     assert!(!m.document_mime_allowed(None, Some("folder/...pdf")));
     assert!(m.document_mime_allowed(None, Some(".scan.pdf")));
     assert!(!m.should_delete_youtube_videos());
-    assert_eq!(c.warnings.len(), 1);
+    let unknown = "No filename extension is known for application/x-synthetic-other, application/x-synthetic-unknown; documents carrying one of these types are matched by their declared MIME type only";
+    assert_eq!(c.warnings, [unknown]);
 }
 
 #[test]
