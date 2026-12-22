@@ -71,7 +71,7 @@ impl Summary {
         if self.map_preview_failed {
             writeln!(
                 err,
-                "Could not store one or more map previews during gap-fill; run backfill-details to retry."
+                "Could not store one or more map previews during gap-fill; run backfill-details --apply to retry."
             )?;
         }
         if self.stats_failed {
