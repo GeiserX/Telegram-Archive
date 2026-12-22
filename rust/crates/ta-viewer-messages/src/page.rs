@@ -355,6 +355,18 @@ fn sqlite_page(
 const SQLITE_ORDER: &str = "substr(m.date,1,19) DESC,
     substr(substr(m.date,21) || '000000',1,6) DESC, m.id DESC";
 
+// One instant has several spellings ("2024-01-01 05:00:00.1" and
+// "2024-01-01T05:00:00.100000"); both parts read the same for all of them.
+const SECOND: &str = "replace(substr(m.date,1,19),'T',' ')";
+const MICROS: &str = "substr(substr(m.date,21) || '000000',1,6)";
+
+// The page after a date, on the raw date index. 'T' sorts after ' ', so inside
+// a day every T row follows every space row: no newer row, in either spelling,
+// sorts before the cursor's second written with a space.
+//
+// `head` is the first limit+offset matches in raw order. A full head can still
+// miss rows of its latest second (`edge`) or, in the T spelling, of that day's
+// earlier ones. `tied` and `rest` add those; a short head holds every match.
 fn sqlite_after_page(
     args: &mut Args,
     predicate: &str,
@@ -363,17 +375,44 @@ fn sqlite_after_page(
     date: NaiveDateTime,
     after_id: Option<i64>,
 ) -> String {
-    let normalized = "substr(replace(m.date,'T',' '),1,19) || '.' || substr(substr(replace(m.date,'T',' '),21) || '000000',1,6)";
-    let cursor = args.text(date.format("%F %T%.6f").to_string());
+    let second = args.text(date.format("%F %T").to_string());
+    let micros = args.text(date.format("%6f").to_string());
     let bound = if let Some(id) = after_id {
-        format!(" AND ({normalized},m.id)>({cursor},{})", args.id(id))
+        let id = args.id(id);
+        format!("({SECOND},{MICROS},m.id)>({second},{micros},{id})")
     } else {
-        format!(" AND {normalized}>{cursor}")
+        format!("({SECOND},{MICROS})>({second},{micros})")
     };
+    let count = args.id(offset.saturating_add(limit));
+    let last = args.id(offset.saturating_add(limit - 1));
+    let limit = args.id(limit);
+    let offset = args.id(offset);
+    let rows = |columns: &str, from: &str| {
+        format!(
+            "SELECT m.id,{SECOND} AS second,{MICROS} AS micros{columns}
+            FROM {from} WHERE {predicate} AND {bound}"
+        )
+    };
+    let head = rows(",m.date,m.rowid AS r", "messages m");
+    let tied = rows("", "last CROSS JOIN messages m");
+    let rest = rows("", "span CROSS JOIN messages m");
     format!(
-        " AND {predicate}{bound} ORDER BY {normalized} ASC,m.id ASC LIMIT {} OFFSET {}",
-        args.id(limit),
-        args.id(offset)
+        " AND m.id IN (
+            WITH head AS MATERIALIZED (
+                {head} AND m.date>={second} ORDER BY m.date,m.rowid DESC LIMIT {count}
+            ), last AS (
+                SELECT date,r,(SELECT MAX(second) FROM head) AS edge
+                FROM head ORDER BY date,r DESC LIMIT 1 OFFSET {last}
+            ), span(lo,hi) AS (
+                SELECT date,edge || '~' FROM last UNION ALL
+                SELECT MAX(date,substr(edge,1,10) || 'T'),replace(edge,' ','T') || '~' FROM last
+            )
+            SELECT id FROM (
+                SELECT id,second,micros FROM head
+                UNION ALL {tied} AND m.date=last.date AND m.rowid<last.r
+                UNION ALL {rest} AND m.date>span.lo AND m.date<span.hi
+            ) ORDER BY second,micros,id LIMIT {limit} OFFSET {offset}
+        ) ORDER BY {SECOND},{MICROS},m.id"
     )
 }
 
@@ -648,6 +687,243 @@ SELECT account_id,chat_id,id,date,'h' || chat_id || '-' || id,'old',date FROM me
                     && line.ends_with("(account_id=? AND chat_id=? AND id=?)")),
             "{plan:?}"
         );
+    }
+
+    // The page after a date as it was: it normalizes and sorts every message
+    // of the chat.
+    fn scanned_after_page(
+        args: &mut Args,
+        predicate: &str,
+        limit: i64,
+        offset: i64,
+        date: NaiveDateTime,
+        after_id: Option<i64>,
+    ) -> String {
+        let normalized = "substr(replace(m.date,'T',' '),1,19) || '.' || substr(substr(replace(m.date,'T',' '),21) || '000000',1,6)";
+        let cursor = args.text(date.format("%F %T%.6f").to_string());
+        let bound = if let Some(id) = after_id {
+            format!(" AND ({normalized},m.id)>({cursor},{})", args.id(id))
+        } else {
+            format!(" AND {normalized}>{cursor}")
+        };
+        format!(
+            " AND {predicate}{bound} ORDER BY {normalized} ASC,m.id ASC LIMIT {} OFFSET {}",
+            args.id(limit),
+            args.id(offset)
+        )
+    }
+
+    // A fixed sequence, so a failing case comes back on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: i64) -> i64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            i64::try_from(self.0 >> 33).unwrap() % sides
+        }
+        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            of[usize::try_from(self.roll(i64::try_from(of.len()).unwrap())).unwrap()]
+        }
+    }
+
+    const FRACTIONS: [&str; 10] = [
+        "", ".0", ".000000", ".1", ".100000", ".05", ".123", ".999999", ".0001", ".12345",
+    ];
+
+    // Few or many rows, on one second or over a month, with both spellings.
+    // Two accounts share chat 10. Ids run against the dates.
+    async fn random_chat(dice: &mut Dice) -> (Database, Vec<NaiveDateTime>) {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let days = dice.pick(&[1, 2, 4, 30]);
+        let seconds = dice.pick(&[1, 3, 60, 86_400]);
+        let rows = dice.pick(&[1, 20, 80, 200]);
+        let t_of_ten = dice.pick(&[0, 1, 5, 10]);
+        let midnight = NaiveDateTime::parse_from_str("2024-02-27 00:00:00", "%F %T").unwrap();
+        let mut dates = Vec::new();
+        let mut sql = String::from(
+            "INSERT INTO accounts(id,label) VALUES(2,'second');
+             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+             (1,10,'a','group',0),(1,11,'b','group',0),(2,10,'c','group',0),(2,11,'d','group',0);",
+        );
+        for n in 1..=rows {
+            // 1009 is prime, so every id comes once and in no date order.
+            let id = n * 259 % 1009;
+            let account = dice.pick(&[1, 1, 1, 2]);
+            let chat = dice.pick(&[10, 10, 10, 11]);
+            let second = dice.roll(seconds);
+            let second = dice.pick(&[second, second, 0, 86_399]);
+            let day = midnight + chrono::Duration::days(dice.roll(days));
+            let whole = day + chrono::Duration::seconds(second);
+            let form = if dice.roll(10) < t_of_ten {
+                "%FT%T"
+            } else {
+                "%F %T"
+            };
+            let fraction = dice.pick(&FRACTIONS);
+            let date = format!("{}{fraction}", whole.format(form));
+            dates.push(calendar::cursor(&date).ok().unwrap());
+            let word = dice.pick(&["needle", "50% off", "other"]);
+            let topic = dice.pick(&["NULL", "1", "4"]);
+            let deleted = dice.roll(2);
+            let edited = dice.pick(&["NULL", "'2024-05-01 00:00:00'"]);
+            let raw = dice.pick(&["NULL", "'bad json'", r#"'{"action_type":"joined"}'"#]);
+            sql.push_str(&format!(
+                "INSERT INTO messages(account_id,chat_id,id,date,text,reply_to_top_id,is_deleted,
+                    edit_date,raw_data,is_outgoing,is_pinned)
+                 VALUES({account},{chat},{id},'{date}','{word}',{topic},{deleted},{edited},{raw},0,0);"
+            ));
+            if dice.roll(3) == 0 {
+                sql.push_str(&format!(
+                    "INSERT INTO message_versions(account_id,chat_id,message_id,date,change_hash,text)
+                     VALUES({account},{chat},{id},'{date}','h{chat}-{id}','old');"
+                ));
+            }
+            if dice.roll(3) == 0 {
+                let done = dice.roll(2);
+                sql.push_str(&format!(
+                    "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded)
+                     VALUES({account},{chat},{id},'m{chat}-{id}','voice',{done});
+                     INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text)
+                     VALUES({account},'m{chat}-{id}','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'needle');"
+                ));
+            }
+        }
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+        (db, dates)
+    }
+
+    fn chat(db: &Database, no_download: bool) -> Chat {
+        let viewer = Viewer {
+            db: db.clone(),
+            timezone: chrono_tz::Tz::UTC,
+            media_root: "/data/backups/media".into(),
+            transcripts: true,
+            attempts: 5,
+            indexes: tokio::sync::OnceCell::new(),
+            json_input_check: tokio::sync::OnceCell::new(),
+            avatars: media::Avatars::default(),
+            chat_avatars: media::Avatars::default(),
+        };
+        Chat {
+            viewer: std::sync::Arc::new(viewer),
+            principal: ta_scope::Principal {
+                username: "viewer".into(),
+                role: "viewer".into(),
+                scope: ta_scope::ChatScope::from_columns([], None, None, false),
+                no_download,
+            },
+            account: 1,
+            id: 10,
+            reference: "a".into(),
+            params: Params::new(Default::default(), None),
+        }
+    }
+
+    // Every filter the page route can pass, and some of them together.
+    fn every_filter() -> Vec<Filters> {
+        let search = |text: &str| Filters {
+            search: Some(text.into()),
+            ..Filters::default()
+        };
+        vec![
+            Filters::default(),
+            Filters::topic(Some(1)),
+            Filters {
+                deleted: true,
+                ..Filters::default()
+            },
+            Filters {
+                edited: true,
+                ..Filters::default()
+            },
+            Filters {
+                hide_pending_media: true,
+                ..Filters::default()
+            },
+            Filters {
+                hide_service: true,
+                ..Filters::default()
+            },
+            search("needle"),
+            // No word to look up, so this one reads the text itself.
+            search("%"),
+            Filters {
+                topic: Some(4),
+                hide_pending_media: true,
+                hide_service: true,
+                ..search("needle")
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn sqlite_after_page_matches_a_full_scan() {
+        let mut dice = Dice(20_241_222);
+        let filters = every_filter();
+        let mut compared = vec![0; filters.len()];
+        for _ in 0..60 {
+            let (db, dates) = random_chat(&mut dice).await;
+            let chat = chat(&db, dice.roll(4) == 0);
+            for (filter, compared) in filters.iter().zip(&mut compared) {
+                for _ in 0..12 {
+                    let date = dice.pick(&dates)
+                        + chrono::Duration::seconds(dice.pick(&[0, 0, 0, -1, 40_000]));
+                    let id = dice.pick(&[None, Some(0), Some(500), Some(2000)]);
+                    let limit = dice.pick(&[1, 2, 7, 50, 500]);
+                    let offset = dice.pick(&[0, 0, 1, 5, 60, 300]);
+                    let mut pages = Vec::new();
+                    for page in [scanned_after_page, sqlite_after_page] {
+                        let mut args = Args::scoped(&chat);
+                        let (predicate, _) = filter.predicate(&chat, &mut args).await.ok().unwrap();
+                        let clause = page(&mut args, &predicate, limit, offset, date, id);
+                        let sql = format!("SELECT m.id FROM messages m WHERE {predicate}{clause}");
+                        pages.push(args.rows(&db, sql).await.ok().unwrap());
+                    }
+                    assert_eq!(pages[1], pages[0], "{date} {id:?} {limit} {offset}");
+                    *compared += usize::from(!pages[0].is_empty());
+                }
+            }
+        }
+        // Most cases of every filter must have compared rows, not empty pages.
+        assert!(compared.iter().all(|&n| n > 100), "{compared:?}");
+    }
+
+    #[tokio::test]
+    async fn sqlite_after_page_seeks_the_date_index() {
+        let db = tied().await;
+        let date = NaiveDateTime::parse_from_str("2025-01-01 00:00:07.1", "%F %T%.f").unwrap();
+        for id in [None, Some(955)] {
+            let mut args = Args::default();
+            let predicate = format!("m.account_id={} AND m.chat_id={}", args.id(1), args.id(10));
+            let clause = sqlite_after_page(&mut args, &predicate, 50, 0, date, id);
+            let sql =
+                format!("EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE {predicate}{clause}");
+            let plan = args.rows(&db, sql).await.ok().unwrap();
+            let reads = plan
+                .iter()
+                .filter_map(|row| row["detail"].as_str())
+                .filter(|line| line.starts_with("SEARCH m ") || line.starts_with("SCAN m "))
+                .collect::<Vec<_>>();
+            // The page by primary key, its ids by date. A read that names only
+            // the account and the chat goes through every message.
+            assert!(
+                reads.len() > 1
+                    && reads.iter().all(|line| line
+                        .contains("INDEX idx_messages_chat_date_desc (chat_id=? AND date")
+                        || line.ends_with("(account_id=? AND chat_id=? AND id=?)")),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]
