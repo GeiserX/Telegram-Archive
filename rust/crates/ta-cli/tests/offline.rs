@@ -1712,7 +1712,7 @@ fn maintenance_checks_the_chat_before_opening_a_session() {
 }
 
 #[tokio::test]
-async fn round2_status_reports_a_missing_table_once() {
+async fn status_reports_a_missing_table_once() {
     let f = Fixture::new();
     f.migrate();
     let db = f.db().await;
@@ -1724,7 +1724,7 @@ async fn round2_status_reports_a_missing_table_once() {
 }
 
 #[test]
-fn round2_sensitive_commands_report_only_the_error_type() {
+fn sensitive_commands_report_only_the_error_type() {
     let f = Fixture::new();
     let password = "p".repeat(12);
     let url = format!("postgresql://user:{password}@127.0.0.1:1/x");
@@ -1806,7 +1806,7 @@ async fn retained_chat_data() -> Fixture {
 }
 
 #[tokio::test]
-async fn round2_export_accepts_retained_data() {
+async fn export_accepts_retained_data() {
     let f = retained_chat_data().await;
     for id in ["7", "8"] {
         let name = format!("{id}.json");
@@ -1853,13 +1853,13 @@ async fn check_retained_data(command: &str, expected: &str) {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn round2_fill_gaps_accepts_retained_data() {
+async fn fill_gaps_accepts_retained_data() {
     check_retained_data("fill-gaps", "Gap-fill failed for all configured accounts.").await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn round2_reclassification_accepts_retained_data() {
+async fn reclassification_accepts_retained_data() {
     check_retained_data(
         "reclassify-round-videos",
         "could not resume an authorized Telegram account.",
@@ -1869,18 +1869,18 @@ async fn round2_reclassification_accepts_retained_data() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn round2_backfills_still_require_metadata() {
+async fn backfills_still_require_metadata() {
     check_retained_data("backfill-details", "Chat not found.").await;
     check_retained_data("backfill-topics", "Chat not found.").await;
 }
 
 #[test]
-fn round2_document_zero_filter() {
+fn document_zero_filter() {
     assert!(include_str!("../../../../docs/reference/cli.md").contains("rejects `export -c 0`"));
 }
 
 #[test]
-fn round2_viewer_rejects_a_data_directory_explicitly() {
+fn viewer_rejects_a_data_directory_explicitly() {
     let f = Fixture::new();
     for args in [
         ["--data-dir", "sample", "viewer"],
@@ -1892,7 +1892,7 @@ fn round2_viewer_rejects_a_data_directory_explicitly() {
 }
 
 #[test]
-fn round2_version_accepts_global_options_in_any_order() {
+fn version_accepts_global_options_in_any_order() {
     let f = Fixture::new();
     let (version, _) = invoke(f.native().arg("--version"), 0);
     for args in [
@@ -1907,7 +1907,7 @@ fn round2_version_accepts_global_options_in_any_order() {
 }
 
 #[test]
-fn round2_config_accepts_global_options_in_any_order() {
+fn config_accepts_global_options_in_any_order() {
     let f = Fixture::new();
     fs::write(f.0.path().join("settings"), "VIEWER_TIMEZONE=Asia/Tokyo\n").unwrap();
     for args in [
@@ -1924,17 +1924,18 @@ fn round2_config_accepts_global_options_in_any_order() {
 }
 
 #[test]
-fn round2_usage_lists_global_and_auth_options() {
+fn usage_lists_global_and_auth_options() {
     let f = Fixture::new();
-    for (args, options) in [
+    for (args, invalid, options) in [
         (
             &[][..],
+            "--unknown",
             &["--version", "--env-file PATH", "--data-dir PATH"][..],
         ),
-        (&["auth"], &["import-telethon"]),
+        (&["auth"], "--qr=no", &["import-telethon"]),
     ] {
         let (help, _) = invoke(f.native().args(args).arg("--help"), 0);
-        let (_, error) = invoke(f.native().args(args).arg("--unknown"), 2);
+        let (_, error) = invoke(f.native().args(args).arg(invalid), 2);
         for option in options {
             assert!(
                 help.lines().next().unwrap().contains(option),
@@ -1949,7 +1950,7 @@ fn round2_usage_lists_global_and_auth_options() {
 }
 
 #[tokio::test]
-async fn round2_status_uses_the_first_occurrence_in_autumn() {
+async fn status_uses_the_first_occurrence_in_autumn() {
     let f = Fixture::new();
     f.migrate();
     let db = f.db().await;
@@ -1975,7 +1976,7 @@ async fn round2_status_uses_the_first_occurrence_in_autumn() {
 }
 
 #[test]
-fn round2_listener_docs_describe_utc() {
+fn listener_docs_describe_utc() {
     for page in [
         include_str!("../../../../docs/reference/cli.md"),
         include_str!("../../../../docs/configuration/listener.md"),

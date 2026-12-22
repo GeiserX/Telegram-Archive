@@ -791,12 +791,12 @@ async fn head_wrapper_drops_range_header_when_synthesizing_get() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn round2_http_status_uses_the_first_occurrence_in_autumn() {
+async fn http_status_uses_the_first_occurrence_in_autumn() {
     // Isolate TZ and chrono's per-thread local zone cache from other tests.
     const CHILD: &str = "TA_TEST_LOCAL_FOLD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("round2_http_status_uses_the_first_occurrence_in_autumn")
+            .arg("http_status_uses_the_first_occurrence_in_autumn")
             .env("TZ", "Europe/Madrid")
             .env(CHILD, "1")
             .status()
