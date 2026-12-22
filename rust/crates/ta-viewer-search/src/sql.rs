@@ -4,7 +4,7 @@ use ta_scope::ChatScope;
 
 pub(super) struct Grants {
     pub display: Option<String>,
-    pub accounts: Option<String>,
+    pub accounts: Option<Vec<i64>>,
     pub refs: Option<String>,
 }
 
@@ -16,7 +16,7 @@ impl From<&ChatScope> for Grants {
                 .map(|ids| serde_json::json!(ids).to_string()),
             accounts: scope
                 .allowed_accounts()
-                .map(|ids| serde_json::json!(ids).to_string()),
+                .map(|ids| ids.iter().copied().collect()),
             refs: scope
                 .allowed_chat_refs()
                 .map(|refs| serde_json::json!(refs).to_string()),
@@ -26,13 +26,22 @@ impl From<&ChatScope> for Grants {
 
 // Only internal SQL fragments and numeric bounds enter the statement. Search
 // text and all grant sets are parameters. A NULL grant differs from an empty
-// JSON array, which gives an empty IN set even for large lists of refs.
+// array, which gives an empty IN set even for large lists of refs.
 macro_rules! scoped_query {
-    ($row:ty, $sql:expr, $term:expr, $grants:expr) => {
+    (sqlite, $grants:expr) => {
+        $grants
+            .accounts
+            .as_ref()
+            .map(|ids| serde_json::json!(ids).to_string())
+    };
+    (pg, $grants:expr) => {
+        $grants.accounts.as_deref()
+    };
+    ($backend:ident, $row:ty, $sql:expr, $term:expr, $grants:expr) => {
         sqlx::query_as::<_, $row>(sqlx::AssertSqlSafe($sql))
             .bind($term)
             .bind($grants.display.as_deref())
-            .bind($grants.accounts.as_deref())
+            .bind(scoped_query!($backend, $grants))
             .bind($grants.refs.as_deref())
     };
 }
@@ -41,7 +50,7 @@ pub(super) use scoped_query;
 pub(super) fn access(postgres: bool) -> String {
     let sets = if postgres {
         "display_ids AS (SELECT CAST(value AS BIGINT) FROM jsonb_array_elements_text(CAST($2 AS jsonb))),
-         accounts_allowed AS (SELECT CAST(value AS BIGINT) FROM jsonb_array_elements_text(CAST($3 AS jsonb))),
+         accounts_allowed AS (SELECT unnest($3::bigint[])),
          refs_allowed AS (SELECT value FROM jsonb_array_elements_text(CAST($4 AS jsonb)))"
     } else {
         "display_ids AS (SELECT value FROM json_each($2)),

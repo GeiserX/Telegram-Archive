@@ -12,9 +12,11 @@ mod stamp;
 mod startup;
 mod viewer;
 
-pub use connect::{connect, postgres_options, read_stamp, sqlite_in_memory};
+pub use connect::{
+    MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
+};
 pub use migrate::{
-    HEAD, Migrated, OPTIONAL_INDEXES, Progress, migrate, migrate_report,
+    HEAD, Migrated, OPTIONAL_INDEXES, POSTGRES_CHANGE_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
 };
 pub use schema::Capabilities;
@@ -53,7 +55,7 @@ impl Database {
         migrate_report(self).await
     }
 
-    /// [Database::migrate_report], calling `progress` while SQLite works.
+    /// [Database::migrate_report], with SQLite and PostgreSQL index progress.
     /// See [migrate_report_with_progress].
     pub async fn migrate_report_with_progress(
         &self,
@@ -114,7 +116,7 @@ pub enum Error {
     Sql,
     /// SQLite 5, after waiting DATABASE_TIMEOUT.
     #[error(
-        "the archive database is busy: another program held its lock longer than DATABASE_TIMEOUT; stop that program or raise DATABASE_TIMEOUT"
+        "the archive database is busy: another program held its lock longer than DATABASE_TIMEOUT; stop that program or raise DATABASE_TIMEOUT. If a network share cannot provide SQLite locks, move the archive to a local disk or use PostgreSQL."
     )]
     Busy,
     /// SQLite 6: two statements of this program met on one table.
@@ -137,8 +139,8 @@ pub enum Error {
         "the archive upgrade needs the database to itself: stop the viewer and every other program that uses it, then run the upgrade again"
     )]
     UpgradeBusy,
-    #[error("unsupported or ambiguous Alembic revision")]
-    UnknownRevision,
+    #[error("{}. This release supports revision {HEAD}. Use the release that wrote this archive, or restore a backup.", describe_revisions(.0))]
+    UnknownRevision(Vec<String>),
     #[error("archive upgrade committed, but SQLite connection cleanup failed")]
     CommittedCleanup,
     #[error("unsupported or ambiguous legacy archive")]
@@ -159,6 +161,18 @@ pub enum Error {
         "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
     )]
     OtherSchemas(String),
+}
+
+fn describe_revisions(stamps: &[String]) -> String {
+    // Revision text comes from the archive. Keep control characters out of logs.
+    let show = |stamp: &String| stamp.escape_debug().to_string();
+    match stamps {
+        [stamp] => format!("The archive is at schema revision {}", show(stamp)),
+        _ => format!(
+            "The archive has multiple schema revisions ({})",
+            stamps.iter().map(show).collect::<Vec<_>>().join(", ")
+        ),
+    }
 }
 
 impl From<sqlx::Error> for Error {

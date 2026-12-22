@@ -213,8 +213,11 @@ impl<S: Storage> Run<'_, S> {
                 .resume
                 .as_ref()
                 .is_some_and(|r| r.progress.started == Some(id));
-            if !options.merge && !resuming && self.db.has_messages(key)? {
-                return Err(Error::AlreadyImported);
+            if !options.merge && !resuming {
+                let count = self.db.message_count(key)?;
+                if count > 0 {
+                    return Err(Error::AlreadyImported { chat_id: id, count });
+                }
             }
             if let Some(resume) = &mut self.resume {
                 resume.checkpoint(self.db, Some(id))?;

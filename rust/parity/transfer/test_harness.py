@@ -180,7 +180,7 @@ def refusing(monkeypatch, plant=None):
             if plant == "archive" and len(runs) == 3:
                 with closing(sqlite3.connect(root / DB)) as db, db:
                     db.execute("UPDATE messages SET text='planted difference' WHERE chat_id=101")
-            stderr = b"Import failed: chat already has messages. Use --merge to import into it\n"
+            stderr = b"Import failed: chat 101 already has 1 message. Use --merge to import into it\n"
             now = datetime.now(UTC)
             return subprocess.CompletedProcess(args, status, b"", stderr), now, now
         result = invoke(root, command, args)

@@ -2898,6 +2898,16 @@
             width: 20px;
             height: 20px;
         }
+        .changes-dot.changes-warning {
+            top: 1px;
+            right: 0;
+            width: 14px;
+            height: 14px;
+            color: rgb(var(--tg-on-accent));
+            background: rgb(var(--tg-accent-strong));
+            font: bold 11px/14px sans-serif;
+            text-align: center;
+        }
         /* New entries in What changed since it was last opened. */
         .changes-dot {
             position: absolute;
@@ -7151,9 +7161,10 @@
                              it was opened. -->
                         <button @click="openChangesFeed" type="button" class="sidebar-icon-btn"
                             :class="{ 'is-on': showChangesFeed }"
-                            :title="t('What changed')" :aria-label="t('What changed')"
-                            :aria-description="changesUnseen ? t('New changes since your last visit') : null">
+                            :title="changesBadgeError || t('What changed')" :aria-label="t('What changed')"
+                            :aria-description="changesBadgeError || (changesUnseen ? t('New changes since your last visit') : null)">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
+                            <span v-if="changesBadgeError" class="changes-dot changes-warning" aria-hidden="true">!</span>
                             <span v-if="changesUnseen" class="changes-dot" aria-hidden="true"></span>
                         </button>
                         <!-- The main menu, Telegram Desktop's three lines: who is signed
@@ -7185,7 +7196,8 @@
                                     <button type="button" class="tg-row menu-row" @click="closeMainMenu(false); openChangesFeed(true)">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="tg-row-label">{{ t('What changed') }}</span>
-                                        <span v-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ plural(changesUnseenCount, 'new change', 'new changes') }}</span></span>
+                                        <span v-if="changesBadgeError" class="tg-badge" role="status" :title="changesBadgeError">!<span class="sr-only">{{ changesBadgeError }}</span></span>
+                                        <span v-else-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ plural(changesUnseenCount, 'new change', 'new changes') }}</span></span>
                                     </button>
                                     <button v-if="showStatsUI" type="button" class="tg-row menu-row" @click="openMainMenuPage('stats')">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-4"/><path d="M12 16V8"/><path d="M17 16v-7"/></svg>
@@ -13176,7 +13188,10 @@
                 // How many entries are new, for the badge in the main menu: up to a
                 // page of them, "99+" past that.
                 const changesUnseenCount = ref(0)
+                const changesBadgeError = ref('')
+                let changesBadgeGeneration = 0
                 const checkNewChanges = async () => {
+                    const generation = ++changesBadgeGeneration
                     try {
                         let seen = null
                         try { seen = localStorage.getItem(changesSeenKey()) } catch (e) { /* private mode */ }
@@ -13184,8 +13199,9 @@
                         if (seen) params.set('since', seen)
                         if (changesKinds.value.reaction) params.set('reactions', 'true')
                         const resp = await fetch(`/api/changes?${params}`, { credentials: 'same-origin' })
-                        if (!resp.ok) return
+                        if (!resp.ok) throw new Error(String(resp.status))
                         const data = await resp.json()
+                        if (generation !== changesBadgeGeneration) return
                         const rows = data.changes || []
                         const latest = rows[0]?.date || null
                         changesLatestDate.value = laterIso(changesLatestDate.value, latest)
@@ -13196,9 +13212,12 @@
                         const entries = new Set(fresh
                             .filter(row => changesKinds.value[row.kind] !== false)
                             .map(row => `${row.kind}:${row.chat?.ref}:${row.message_id}`))
+                        changesBadgeError.value = ''
                         changesUnseenCount.value = entries.size
                         changesUnseen.value = entries.size > 0
                     } catch (e) {
+                        if (generation !== changesBadgeGeneration) return
+                        changesBadgeError.value = t('Could not load the changes.')
                         changesUnseen.value = false
                         changesUnseenCount.value = 0
                     }
@@ -13207,6 +13226,8 @@
                 // the date read at sign-in, whichever is later. A change that arrived
                 // while the page was open and was read in the feed stays read.
                 const markChangesSeen = () => {
+                    ++changesBadgeGeneration
+                    changesBadgeError.value = ''
                     changesUnseen.value = false
                     changesUnseenCount.value = 0
                     const newest = laterIso(changesLatestDate.value, changesFeed.value[0]?.date)
@@ -24615,6 +24636,7 @@
                     TRANSCRIPTION_DOCS_URL,
                     statusDiskTotal,
                     changesUnseenCount,
+                    changesBadgeError,
                     notificationsAvailable,
                     notificationsOn,
                     notificationsBlockedByBrowser,

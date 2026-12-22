@@ -73,7 +73,9 @@ Whitelist mode ignores the exclude lists, so `EXCLUDE_DELETE_EXISTING` does noth
 
 Telegram sometimes cannot resolve an id the session has not seen yet. This is usually a private chat the account has not opened since logging in. The backup then scans up to [WHITELIST_RESOLVE_DIALOG_LIMIT] dialogs once to find it. The default is 1000, and 0 turns the scan off. The scan stops after 300 seconds whatever the limit.
 
-The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan.
+The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan. An interrupted scan does not put new ids on that list.
+
+Unlike 9.15.1, the backup keeps separately configured ids in include and exclude lists even when only one chat with that number is archived. It looks for each exact [CHAT_IDS] entry. On every run, it reports missing entries that share a number with another configured chat separately from other misses, using counts only.
 
 ### Type-based mode
 
@@ -173,7 +175,7 @@ To find an id, run one backup first. Then use any of these:
 - The viewer's chat list shows `ID:` on each chat.
 - The chat info panel in the viewer shows the id as **Telegram ID**.
 
-At the start of each backup, the backup rewrites a positive id in your lists to its `-100` form when the archive already holds that chat. The log reports only counts: how many ids it rewrote and how many configured ids are not in the archive yet. It never prints the ids.
+At the start of a backup, a positive id in a filter list is corrected to its `-100` form if that is the only matching chat in the archive and the list does not already contain that form. If you configured both ids, the backup keeps both.
 
 !!! danger "A typo in an id list stops startup"
     Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup with Python's generic `invalid literal for int()` error. The error does not say which variable is wrong, so check every id list when you see it.

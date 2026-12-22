@@ -477,7 +477,7 @@ pub(crate) fn target(url: &str) -> Result<Target<'_>> {
 
 pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     let db = match target(url)? {
-        Target::Sqlite(target, options) => sqlite(target, *options, timeout).await,
+        Target::Sqlite(target, options) => sqlite(target, *options, timeout, ACQUIRE).await,
         Target::Postgres(opts) => postgres(opts.disable_statement_logging(), ACQUIRE).await,
     }?;
     match &db {
@@ -511,7 +511,12 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     Ok(db)
 }
 
-async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Result<Database> {
+async fn sqlite(
+    target: &str,
+    options: SqliteConnectOptions,
+    timeout: f64,
+    acquire: Duration,
+) -> Result<Database> {
     let (_, params) = target.split_once('?').unwrap_or((target, ""));
     let mut options = options
         .disable_statement_logging()
@@ -547,19 +552,25 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Re
     if !memory && create && is_empty(options.get_filename()) {
         options = options.journal_mode(SqliteJournalMode::Wal);
     }
-    let mut pool = SqlitePoolOptions::new().after_connect(|conn, _| {
-        Box::pin(async move {
-            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-                .fetch_one(&mut *conn)
-                .await?;
-            if mode.eq_ignore_ascii_case("wal") {
-                sqlx::query("PRAGMA synchronous=NORMAL")
-                    .execute(&mut *conn)
+    // WAL initialization can wait for SQLite's full busy timeout. Let
+    // SQLite report its error before SQLx replaces it with PoolTimedOut.
+    // Allow a little extra time to start the worker and return the result.
+    let acquire = acquire.max(busy_timeout(timeout) + Duration::from_secs(1));
+    let mut pool = SqlitePoolOptions::new()
+        .acquire_timeout(acquire)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                    .fetch_one(&mut *conn)
                     .await?;
-            }
-            Ok(())
-        })
-    });
+                if mode.eq_ignore_ascii_case("wal") {
+                    sqlx::query("PRAGMA synchronous=NORMAL")
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                Ok(())
+            })
+        });
     if memory {
         pool = pool
             .max_connections(1)
@@ -727,6 +738,17 @@ pub fn sqlite_in_memory(opts: &SqliteConnectOptions) -> bool {
 /// Report the Alembic stamp without creating a database or running the
 /// startup migration. Never infer a stamp from an unstamped schema.
 pub async fn read_stamp(url: &str) -> Result<Option<String>> {
+    Ok(read_migration_status(url).await?.revision)
+}
+
+#[derive(Debug)]
+pub struct MigrationStatus {
+    pub revision: Option<String>,
+    pub pending_indexes: Vec<&'static str>,
+}
+
+/// Inspect the stamp and optional change-feed indexes on one read-only connection.
+pub async fn read_migration_status(url: &str) -> Result<MigrationStatus> {
     let seconds = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
     let limit = busy_timeout(seconds.trim().parse().unwrap_or(60.0));
     tokio::time::timeout(limit, read_stamp_inner(url, limit))
@@ -734,7 +756,14 @@ pub async fn read_stamp(url: &str) -> Result<Option<String>> {
         .map_err(|_| Error::Open)?
 }
 
-async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> {
+fn pending_indexes(
+    names: impl IntoIterator<Item = &'static str>,
+    ready: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    names.into_iter().filter(|name| !ready(name)).collect()
+}
+
+async fn read_stamp_inner(url: &str, limit: Duration) -> Result<MigrationStatus> {
     match url.split_once(':') {
         Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
             let opts = SqliteConnectOptions::from_str(sqlite_target(rest))
@@ -762,7 +791,21 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
                 .execute(&mut conn)
                 .await
                 .map_err(|e| failed(e.to_string()))?;
-            Session::Sqlite(&mut conn).stamp().await
+            let mut tx = conn.begin().await?;
+            let revision = Session::Sqlite(&mut tx).stamp().await?;
+            let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
+                let indexes = crate::schema::sqlite_indexes(&mut tx).await?;
+                pending_indexes(crate::OPTIONAL_INDEXES, |name| {
+                    indexes.iter().any(|i| i == name)
+                })
+            } else {
+                Vec::new()
+            };
+            tx.commit().await?;
+            Ok(MigrationStatus {
+                revision,
+                pending_indexes,
+            })
         }
         Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
             let opts = postgres_options(url)?.disable_statement_logging();
@@ -773,7 +816,26 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
                 .execute(&mut conn)
                 .await
                 .map_err(failed)?;
-            Session::Postgres(&mut conn).stamp().await
+            let mut tx = conn.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *tx)
+                .await?;
+            let mut session = Session::Postgres(&mut tx);
+            let revision = session.stamp().await?;
+            // Avoid probing legacy tables for an unstamped or older archive.
+            let pending_indexes = if revision.as_deref() == Some(crate::HEAD) {
+                let schema = session.inspect().await?;
+                pending_indexes(crate::POSTGRES_CHANGE_INDEXES, |name| {
+                    schema.has_index(name)
+                })
+            } else {
+                Vec::new()
+            };
+            tx.commit().await?;
+            Ok(MigrationStatus {
+                revision,
+                pending_indexes,
+            })
         }
         _ => Err(Error::InvalidUrl),
     }
@@ -929,6 +991,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(Error::from(other), Error::Sql);
+    }
+
+    #[tokio::test]
+    async fn sqlite_busy_budget_can_exceed_the_pool_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let mut holder = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let url = crate::sqlite_url(&path).unwrap();
+        // Scale down the production 30s pool and 60s busy deadlines.
+        let Target::Sqlite(name, options) = target(&url).unwrap() else {
+            unreachable!()
+        };
+        let error = sqlite(name, *options, 0.1, Duration::from_millis(50))
+            .await
+            .unwrap_err()
+            .to_string();
+        holder.close().await.unwrap();
+        assert!(error.contains(&Error::Busy.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn locked_empty_archive_reports_lock_before_pool_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.db");
+        let mut holder = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        let url = crate::sqlite_url(&path).unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), with_timeout(&url, 0.001))
+            .await
+            .expect("locked SQLite open outlasted the busy timeout")
+            .unwrap_err()
+            .to_string();
+        holder.close().await.unwrap();
+        assert!(
+            message.starts_with(&format!(
+                "could not open archive database {}: ",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&Error::Busy.to_string()) && !message.contains("pool timed out"),
+            "{message}"
+        );
+        assert!(
+            message.contains("local disk") && message.contains("PostgreSQL"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -1252,7 +1380,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read_stamp(&url).await,
-            Err(Error::UnknownRevision)
+            Err(Error::UnknownRevision(_))
         ));
     }
 
