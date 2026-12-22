@@ -31,11 +31,30 @@ pub use queue::VerifiedSession;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
-struct Error(StatusCode, String, Option<u64>);
+struct Error {
+    status: StatusCode,
+    detail: String,
+    retry_after: Option<u64>,
+    cause: Option<String>,
+}
 
 impl Error {
     fn new(status: StatusCode, detail: &str) -> Self {
-        Self(status, detail.to_owned(), None)
+        Self {
+            status,
+            detail: detail.to_owned(),
+            retry_after: None,
+            cause: None,
+        }
+    }
+
+    fn with_retry(status: StatusCode, detail: String, retry_after: Option<u64>) -> Self {
+        Self {
+            status,
+            detail,
+            retry_after,
+            cause: None,
+        }
     }
 
     fn file() -> Self {
@@ -45,36 +64,35 @@ impl Error {
 
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
-        let unavailable = match err {
-            sqlx::Error::PoolClosed
-            | sqlx::Error::PoolTimedOut
-            | sqlx::Error::Io(_)
-            | sqlx::Error::Tls(_)
-            | sqlx::Error::WorkerCrashed => true,
-            sqlx::Error::Database(e) => e.code().is_some_and(|code| {
-                code.starts_with("08")
-                    || matches!(code.as_ref(), "53300" | "57P01" | "57P02" | "57P03")
-            }),
-            _ => false,
-        };
-        if unavailable {
-            Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Database temporarily unavailable",
-            )
+        let cause = Some(ta_db::describe_sqlx_error(&err));
+        if ta_db::is_unavailable_sqlx_error(&err) {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: "Database temporarily unavailable".into(),
+                retry_after: None,
+                cause,
+            }
         } else {
-            Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: "Internal server error".into(),
+                retry_after: None,
+                cause,
+            }
         }
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut response = (self.0, Json(json!({"detail": self.1}))).into_response();
-        if let Some(seconds) = self.2 {
+        let mut response = (self.status, Json(json!({"detail": self.detail}))).into_response();
+        if let Some(seconds) = self.retry_after {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, seconds.into());
+        }
+        if let Some(cause) = self.cause {
+            response.extensions_mut().insert(ta_db::ErrorCause(cause));
         }
         response
     }

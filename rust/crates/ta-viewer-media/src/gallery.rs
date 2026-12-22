@@ -111,29 +111,15 @@ impl Item {
 }
 
 fn limit(args: &Args) -> Result<i64> {
-    let Some(raw) = args.get("limit") else {
-        return Ok(50);
-    };
-    let value = integer("query", "limit", raw)?;
-    let (kind, msg, ctx) = if value < 1 {
-        (
-            "greater_than_equal",
-            "Input should be greater than or equal to 1",
-            json!({"ge":1}),
-        )
-    } else if value > 200 {
-        (
-            "less_than_equal",
-            "Input should be less than or equal to 200",
-            json!({"le":200}),
-        )
-    } else {
-        return Ok(value);
-    };
-    Err(Error(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        json!([{"type":kind,"loc":["query","limit"],"msg":msg,"input":raw,"ctx":ctx}]),
-    ))
+    let mut errors = Vec::new();
+    let value = ta_scope::query::number(args, "limit", Some(1), Some(200), &mut errors);
+    if !errors.is_empty() {
+        return Err(Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Value::Array(errors),
+        ));
+    }
+    Ok(value.unwrap_or(50))
 }
 
 pub(super) async fn page(
@@ -147,7 +133,7 @@ pub(super) async fn page(
     let before = args.get("before_id").filter(|s| !s.is_empty());
     let after = args.get("after_id").filter(|s| !s.is_empty());
     if before.is_some() && after.is_some() {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::BAD_REQUEST,
             json!("before_id and after_id are mutually exclusive"),
         ));

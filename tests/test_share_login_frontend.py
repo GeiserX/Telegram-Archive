@@ -75,3 +75,51 @@ const fetch = async () => ({ ok: false, status: STATUS, json: async () => ({ det
             + "\nconsole.log(JSON.stringify({ signedIn, error: loginError.value, cleaned: CLEANED }))\n})()",
         )
         assert out == {"signedIn": False, "error": expected, "cleaned": ["https://archive.example/"]}, status
+
+
+def test_password_form_shows_503_detail_when_auth_unconfigured() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    prelude = (
+        _LOGIN_PRELUDE.replace(
+            "const fetch = async () => ({ ok: false, status: 403 })",
+            "const fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'Viewer authentication is not configured' }) })",
+        )
+        + "\nconst t = (key) => 'TR:' + key\n"
+    )
+    out = _run_setup_program(
+        html,
+        ("const performLogin = async () =>",),
+        'const MODE = "password"\n' + prelude,
+        "performLogin().then(() => console.log(JSON.stringify(loginError.value)))",
+    )
+    assert out == "TR:Viewer authentication is not configured"
+
+
+def test_password_form_translates_known_503_details_and_keeps_unknown_verbatim() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    cases = [
+        ("Password sign-in is not configured", "TR:Password sign-in is not configured"),
+        ("Database temporarily unavailable", "TR:Database temporarily unavailable"),
+        (
+            "Database temporarily unavailable, please try again later",
+            "TR:Database temporarily unavailable, please try again later",
+        ),
+        ("Custom upstream maintenance", "Custom upstream maintenance"),
+        ("toString", "toString"),
+        ("constructor", "constructor"),
+    ]
+    for detail, expected in cases:
+        prelude = (
+            _LOGIN_PRELUDE.replace(
+                "const fetch = async () => ({ ok: false, status: 403 })",
+                f"const fetch = async () => ({{ ok: false, status: 503, json: async () => ({{ detail: {json.dumps(detail)} }}) }})",
+            )
+            + "\nconst t = (key) => 'TR:' + key\n"
+        )
+        out = _run_setup_program(
+            html,
+            ("const performLogin = async () =>",),
+            'const MODE = "password"\n' + prelude,
+            "performLogin().then(() => console.log(JSON.stringify(loginError.value)))",
+        )
+        assert out == expected, f"detail={detail!r}: got {out!r}, want {expected!r}"

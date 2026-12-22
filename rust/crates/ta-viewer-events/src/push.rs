@@ -8,6 +8,7 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode, header::USER_AGENT},
+    response::IntoResponse,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -27,23 +28,28 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
-type Error = (StatusCode, Json<Value>);
+type Error = axum::response::Response;
 type Reply = Result<Json<Value>, Error>;
 
 fn bad(detail: &str) -> Error {
-    (StatusCode::BAD_REQUEST, Json(json!({"detail":detail})))
+    (StatusCode::BAD_REQUEST, Json(json!({"detail":detail}))).into_response()
 }
-fn unavailable(_: sqlx::Error) -> Error {
-    (
+fn unavailable(err: sqlx::Error) -> Error {
+    let mut resp = (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"detail":"Database temporarily unavailable"})),
     )
+        .into_response();
+    resp.extensions_mut()
+        .insert(ta_db::ErrorCause(ta_db::describe_sqlx_error(&err)));
+    resp
 }
 fn unauthorized() -> Error {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({"detail":"Unauthorized"})),
     )
+        .into_response()
 }
 fn field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data[key].as_str().filter(|s| !s.is_empty())
@@ -166,6 +172,7 @@ pub async fn subscribe(
             StatusCode::NOT_FOUND,
             Json(json!({"detail":"Chat not found"})),
         )
+            .into_response()
     };
     let topic = match &data["chat_ref"] {
         Value::Null => None,
@@ -205,11 +212,15 @@ pub async fn subscribe(
          username=excluded.username, allowed_chat_ids=excluded.allowed_chat_ids, allowed_accounts=excluded.allowed_accounts,
          allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent,
          last_used_at=CURRENT_TIMESTAMP RETURNING id";
-    let failed = |_: sqlx::Error| {
-        (
+    let failed = |err: sqlx::Error| {
+        let mut resp = (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail":"Failed to store subscription"})),
         )
+            .into_response();
+        resp.extensions_mut()
+            .insert(ta_db::ErrorCause(ta_db::describe_sqlx_error(&err)));
+        resp
     };
     macro_rules! register {
         ($tx:expr, $refresh:ident) => {{
@@ -284,8 +295,9 @@ pub async fn subscribe(
 /// so no viewer account session can carry that name then. A refusal says
 /// what to change.
 fn registrable(owner: PushOwner, user: &Principal, source: Option<i32>) -> Result<(), Error> {
-    let refused =
-        |status: StatusCode, detail: &str| Err((status, Json(json!({ "detail": detail }))));
+    let refused = |status: StatusCode, detail: &str| {
+        Err((status, Json(json!({ "detail": detail }))).into_response())
+    };
     let token = user.role == "token";
     match owner {
         PushOwner::Owner(Claimant::Share(id)) if token && source == Some(id) => Ok(()),
@@ -412,6 +424,9 @@ impl Subscription {
     // the push service refused, often for our own VAPID or clock state, and
     // deleting on it would silently drop every device of that service.
     pub async fn prune(&self, app: &App, status: u16) {
+        if !(200..300).contains(&status) {
+            crate::log::warn(format!("Push notification failed: HTTP {status}"));
+        }
         if matches!(status, 404 | 410) {
             let _ = query!(&app.db,fetch_optional,(i32,),
                 "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
@@ -419,34 +434,44 @@ impl Subscription {
         }
     }
 
-    async fn send(&self, app: &App, chat: &Chat, keys: &vapid::Keys, payload: &[u8]) -> Option<()> {
-        let body = vapid::encrypt(&self.p256dh, &self.auth, payload)?;
-        let (url, addresses) = endpoint(&self.endpoint).await?;
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(ta_http::tls_config(None)?)
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .resolve_to_addrs(url.host_str()?, &addresses)
-            .build()
-            .ok()?;
+    async fn send_with<R, RFut, F, Fut>(
+        &self,
+        app: &App,
+        chat: &Chat,
+        keys: &vapid::Keys,
+        payload: &[u8],
+        resolve: &R,
+        transport: &F,
+    ) -> bool
+    where
+        R: Fn(String) -> RFut + Sync,
+        RFut: std::future::Future<Output = Option<(Url, Vec<SocketAddr>)>> + Send,
+        F: Fn(reqwest::Client, Url, String, Vec<u8>) -> Fut + Sync,
+        Fut: std::future::Future<Output = Option<u16>> + Send,
+    {
+        let Some(body) = vapid::encrypt(&self.p256dh, &self.auth, payload) else {
+            crate::log::warn("Push notification error: encryption failed");
+            return false;
+        };
+        // Resolve DNS and build the pinned HTTP client BEFORE checking `current()`
+        // so a logout or grant revocation during the lookup (up to 5 s) cancels
+        // delivery before any POST is sent.
+        let Some((url, addresses)) = resolve(self.endpoint.clone()).await else {
+            crate::log::warn("Push notification error: invalid endpoint");
+            return false;
+        };
+        let Some(client) = build_client(&url, &addresses) else {
+            return false;
+        };
         let auth = keys.authorization(&url.origin().ascii_serialization(), &app.settings.contact);
-        if !self.current(app, chat).await.ok()? {
-            return None;
+        if !matches!(self.current(app, chat).await, Ok(true)) {
+            return false;
         }
-        let result = client
-            .post(url)
-            .header("Authorization", auth)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "0")
-            .body(body)
-            .send()
-            .await
-            .ok()?;
-        self.prune(app, result.status().as_u16()).await;
-        Some(())
+        let Some(status) = transport(client, url, auth, body).await else {
+            return false;
+        };
+        self.prune(app, status).await;
+        (200..300).contains(&status)
     }
 }
 
@@ -622,7 +647,73 @@ pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
     }
 }
 
+fn build_client(url: &Url, addresses: &[SocketAddr]) -> Option<reqwest::Client> {
+    let Some(tls) = ta_http::tls_config(None) else {
+        crate::log::warn("Push notification error: TLS configuration unavailable");
+        return None;
+    };
+    let Some(host) = url.host_str() else {
+        crate::log::warn("Push notification error: invalid endpoint host");
+        return None;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve_to_addrs(host, addresses)
+        .build()
+    else {
+        crate::log::warn("Push notification error: HTTP client unavailable");
+        return None;
+    };
+    Some(client)
+}
+
+async fn real_http_transport(
+    client: reqwest::Client,
+    url: Url,
+    auth: String,
+    body: Vec<u8>,
+) -> Option<u16> {
+    let Ok(result) = client
+        .post(url)
+        .header("Authorization", auth)
+        .header("Content-Encoding", "aes128gcm")
+        .header("Content-Type", "application/octet-stream")
+        .header("TTL", "0")
+        .body(body)
+        .send()
+        .await
+    else {
+        crate::log::warn("Push notification error: request failed");
+        return None;
+    };
+    Some(result.status().as_u16())
+}
+
 async fn deliver(app: &App, notice: Notice) {
+    deliver_with(
+        app,
+        notice,
+        |raw: String| async move { endpoint(&raw).await },
+        real_http_transport,
+    )
+    .await;
+}
+
+pub(crate) async fn deliver_with<R, RFut, F, Fut>(
+    app: &App,
+    notice: Notice,
+    resolve: R,
+    transport: F,
+) where
+    R: Fn(String) -> RFut + Sync,
+    RFut: std::future::Future<Output = Option<(Url, Vec<SocketAddr>)>> + Send,
+    F: Fn(reqwest::Client, Url, String, Vec<u8>) -> Fut + Sync,
+    Fut: std::future::Future<Output = Option<u16>> + Send,
+{
     let Some(keys) = app.keys().await else {
         return;
     };
@@ -638,11 +729,49 @@ async fn deliver(app: &App, notice: Notice) {
         return;
     };
     let body = payload.to_string();
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    let chat = &notice.chat;
+    let body_bytes = body.as_bytes();
+    let resolve = &resolve;
+    let transport = &transport;
     stream::iter(&subs)
-        .for_each_concurrent(SENDS, |sub| async {
-            sub.send(app, &notice.chat, keys, body.as_bytes()).await;
+        .for_each_concurrent(SENDS, |sub| {
+            let sent = &sent;
+            async move {
+                if sub
+                    .send_with(app, chat, keys, body_bytes, resolve, transport)
+                    .await
+                {
+                    sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         })
         .await;
+    let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+    if sent > 0 {
+        crate::log::info(format!("Sent {sent} push notifications"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn deliver_with_transport<F, Fut>(app: &App, notice: Notice, transport: F)
+where
+    F: Fn(String, String, Vec<u8>) -> Fut + Sync,
+    Fut: std::future::Future<Output = Option<u16>> + Send,
+{
+    let resolve = |raw: String| async move {
+        if let Ok(url) = Url::parse(&raw)
+            && url.scheme() == "https"
+            && url.host_str() == Some("push.example")
+        {
+            return Some((url, vec![SocketAddr::from(([198, 51, 100, 1], 443))]));
+        }
+        endpoint(&raw).await
+    };
+    deliver_with(app, notice, resolve, |_client, url, auth, body| {
+        transport(url.to_string(), auth, body)
+    })
+    .await;
 }
 
 /// Start the delivery task once. It holds only a weak reference: it ends

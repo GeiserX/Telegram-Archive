@@ -79,6 +79,14 @@ impl Config {
     pub fn unconfigured(&self) -> bool {
         !self.passwords() && self.proxy.is_none()
     }
+    pub fn auth_configured(&self) -> bool {
+        ta_config::viewer_auth_configured(
+            &self.master,
+            &self.password,
+            self.proxy.as_ref().map_or("", HeaderName::as_str),
+            if self.anonymous { "true" } else { "" },
+        )
+    }
 }
 
 pub(super) struct RequestInfo {

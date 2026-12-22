@@ -86,7 +86,7 @@ impl Presses {
                 let seconds = WINDOW.as_secs() - now.duration_since(times[0]).as_secs();
                 let minutes = seconds.div_ceil(60);
                 let unit = if minutes == 1 { "minute" } else { "minutes" };
-                return Err(Error(
+                return Err(Error::with_retry(
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("Too many transcript requests. Try again in {minutes} {unit}."),
                     Some(seconds),
@@ -134,7 +134,7 @@ impl Viewer {
             }
             let cap = self.settings.max_open;
             if cap > 0 && db::waiting(&self.db).await? >= cap {
-                return Err(Error(
+                return Err(Error::with_retry(
                     StatusCode::TOO_MANY_REQUESTS,
                     "Many transcripts are waiting to be sent. Try again later.".into(),
                     Some(900),
@@ -164,8 +164,8 @@ mod tests {
             let error = presses
                 .check(&client, 1, start + Duration::from_millis(elapsed))
                 .unwrap_err();
-            assert_eq!(error.2, Some(wait));
-            assert!(error.1.ends_with(phrase));
+            assert_eq!(error.retry_after, Some(wait));
+            assert!(error.detail.ends_with(phrase));
         }
         presses.check(&client, 1, start + WINDOW).unwrap();
     }

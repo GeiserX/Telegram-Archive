@@ -11,6 +11,8 @@ mod share;
 mod stamp;
 mod startup;
 mod viewer;
+#[doc(hidden)]
+pub mod viewer_log;
 
 pub use connect::safe_database_location;
 pub use connect::{
@@ -30,7 +32,7 @@ pub use share::{
 use sqlx::{PgPool, SqlitePool};
 pub use stamp::Stamp;
 pub use startup::{optional_viewer_startup, viewer_startup};
-pub use viewer::AvatarPhotos;
+pub use viewer::{AvatarPhotos, normalize_display_chat_ids};
 
 #[derive(Clone, Debug)]
 pub enum Database {
@@ -249,5 +251,94 @@ mod sqlite_codes {
         for code in [1, 14, 19, 2067] {
             assert_eq!(Error::sqlite(code), None, "{code}");
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_ioerr_is_unavailable_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioerr.db");
+        let url = crate::sqlite_url(&path).unwrap();
+        let db = crate::Database::connect(&url).await.unwrap();
+        let crate::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA journal_mode=DELETE")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE filler (id INTEGER PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        // Block rollback-journal creation with a directory of the same name. SQLite
+        // returns SQLITE_IOERR (10), and on Windows SQLITE_CANTOPEN (14).
+        let expected = if cfg!(windows) { 14 } else { 10 };
+        let journal = dir.path().join("ioerr.db-journal");
+        std::fs::create_dir(&journal).unwrap();
+        let err = sqlx::query("INSERT INTO filler (id) VALUES (1)")
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        let code = crate::sqlite_code(&err);
+        assert_eq!(
+            code.map(|c| c & 0xff),
+            Some(expected),
+            "expected primary code {expected}, got code={code:?} err={err}"
+        );
+        assert!(
+            crate::is_unavailable_sqlx_error(&err),
+            "SQLite code {code:?} must map to 503 unavailable"
+        );
+    }
+}
+
+/// Redacted error cause attached to HTTP 5xx responses for server-side logging.
+/// Never carries file paths, chat ids, message text, or query parameters.
+#[derive(Clone, Debug)]
+pub struct ErrorCause(pub String);
+
+/// Describe a SQLx error by its error class and SQLSTATE code only,
+/// without exposing SQL text, parameters, chat ids, or file paths.
+pub fn describe_sqlx_error(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Database(db) => match db.code() {
+            Some(code) => format!("DatabaseError (code {code})"),
+            None => "DatabaseError".to_owned(),
+        },
+        sqlx::Error::Io(io) => format!("IoError ({:?})", io.kind()),
+        sqlx::Error::Tls(_) => "TlsError".to_owned(),
+        sqlx::Error::PoolTimedOut => "PoolTimedOut".to_owned(),
+        sqlx::Error::PoolClosed => "PoolClosed".to_owned(),
+        sqlx::Error::RowNotFound => "RowNotFound".to_owned(),
+        sqlx::Error::ColumnNotFound(_) => "ColumnNotFound".to_owned(),
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "DecodeError".to_owned(),
+        sqlx::Error::Protocol(_) => "ProtocolError".to_owned(),
+        sqlx::Error::WorkerCrashed => "WorkerCrashed".to_owned(),
+        sqlx::Error::Configuration(_) => "ConfigurationError".to_owned(),
+        _ => "SqlxError".to_owned(),
+    }
+}
+
+/// Whether a SQLx error represents a transient database availability or
+/// connection failure that should answer HTTP 503 ("Database temporarily
+/// unavailable"). Covers transport/pool failures, PostgreSQL connection and
+/// shutdown SQLSTATEs (`08*`, `53300`, `57P01`, `57P02`, `57P03`), and SQLite
+/// busy/locked/ioerr/cantopen codes (`5`, `6`, `10`, `14`, including extended codes).
+pub fn is_unavailable_sqlx_error(err: &sqlx::Error) -> bool {
+    if let Some(code) = sqlite_code(err) {
+        return matches!(code & 0xff, 5 | 6 | 10 | 14);
+    }
+    match err {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Database(db) => db.code().is_some_and(|code| {
+            let code = code.as_ref();
+            code.starts_with("08") || matches!(code, "53300" | "57P01" | "57P02" | "57P03")
+        }),
+        _ => false,
     }
 }

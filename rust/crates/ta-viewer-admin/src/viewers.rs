@@ -63,7 +63,7 @@ fn password(value: &Value) -> Result<String> {
 }
 
 fn missing() -> Error {
-    Error(StatusCode::NOT_FOUND, json!("Viewer not found"))
+    Error::new(StatusCode::NOT_FOUND, json!("Viewer not found"))
 }
 
 pub async fn create(admin: Admin, body: Bytes) -> Result {
@@ -77,12 +77,12 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
     if username.to_lowercase() == master.trim().to_lowercase()
         && ta_config::environment::var("VIEWER_PASSWORD").is_ok_and(|s| !s.trim().is_empty())
     {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::CONFLICT,
             json!("Username conflicts with master account"),
         ));
     }
-    let duplicate = || Error(StatusCode::CONFLICT, json!("Username already exists"));
+    let duplicate = || Error::new(StatusCode::CONFLICT, json!("Username already exists"));
     let exists: bool = with_pool!(
         admin.db,
         pool,

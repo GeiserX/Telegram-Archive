@@ -175,7 +175,9 @@ async fn lifecycle(db: &Database) {
         VALUES (-1000000000007,'example','channel',0)"
     );
     assert_eq!(
-        store::normalize(db, &[7, -8]).await.unwrap(),
+        ta_db::normalize_display_chat_ids(db, &[7, -8])
+            .await
+            .unwrap(),
         [-1000000000007, -8]
     );
     // Python hashlib.pbkdf2_hmac with the same synthetic salt as text for
@@ -811,7 +813,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     };
     assert_eq!((kept.username.as_str(), kept.role), ("operator", "master"));
     let expired = auth.offline_master("kept", 1001.0 + lifetime);
-    assert!(expired.err() == Some(Failure(401, "Session expired")));
+    assert!(expired.err() == Some(Failure::fixed(401, "Session expired")));
     assert!(auth.temporary.lock().unwrap().is_empty());
     assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
 }
@@ -2017,4 +2019,203 @@ async fn a_stalled_lookup_falls_back_to_the_cache_before_it_goes_stale() {
         let _clock = ta_clock::fix(at + chrono::Duration::milliseconds(30_001));
         request(&a, "/private", "", &c, 503).await;
     }
+}
+
+#[tokio::test]
+async fn whitespace_auth_and_share_token_only_behave_as_unconfigured() {
+    let db = memory().await;
+    for (label, vars) in [
+        (
+            "whitespace password",
+            &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")][..],
+        ),
+        ("whitespace proxy", &[("AUTH_PROXY_HEADER", "   ")][..]),
+        ("share-token-only", &[][..]),
+    ] {
+        let cfg = Config::from_vars(|k| {
+            vars.iter()
+                .find(|(key, _)| *key == k)
+                .map_or_else(String::new, |(_, v)| (*v).to_owned())
+        })
+        .unwrap();
+        assert!(!cfg.auth_configured(), "{label}");
+        let app = app(&db, cfg);
+        let _ = request(&app, "/private", "", &[], 503).await;
+        let _ = request(&app, "/auth/token", r#"{"token":"tok"}"#, &[], 403).await;
+    }
+}
+
+#[tokio::test]
+async fn display_chat_ids_never_rewrites_bare_id_when_marked_channel_also_configured() {
+    let db = memory().await;
+    // Start with only the channel -1000000000007 archived; user chat 7 is not archived yet.
+    execute!(
+        &db,
+        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES (-1000000000007, 'channel', 'Chan 7', 'c7', 0)"
+    );
+    for display in ["7,-1000000000007", "-1000000000007,7"] {
+        let cfg = Config::from_vars(|k| match k {
+            "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+            "DISPLAY_CHAT_IDS" => display.to_owned(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let probe = Router::new().route(
+            "/allows-7",
+            axum::routing::get(
+                |axum::Extension(p): axum::Extension<Principal>| async move {
+                    axum::Json(json!({
+                        "user7": p.scope.allows(1, 7, "u7"),
+                        "chan7": p.scope.allows(1, -1_000_000_000_007, "c7"),
+                    }))
+                },
+            ),
+        );
+        let app = build(db.clone(), probe, cfg);
+        // Prime the running viewer while only the channel is archived.
+        let _ = request(&app, "/allows-7", "", &[], 200).await;
+        // Archive user chat 7 while the viewer is running (no restart).
+        execute!(
+            &db,
+            "INSERT OR IGNORE INTO chats(id, type, title, ref, last_synced_message_id) VALUES (7, 'private', 'User 7', 'u7', 0)"
+        );
+        // An allowed login must now see chat 7 without restarting the viewer.
+        let r2 = request(&app, "/allows-7", "", &[], 200).await;
+        assert_eq!(
+            r2.body,
+            json!({"user7": true, "chan7": true}),
+            "display={display}: chat 7 stayed hidden until restart"
+        );
+        execute!(&db, "DELETE FROM chats WHERE id = 7");
+    }
+    // A lone bare id 7 when only channel -1000000000007 exists is still corrected.
+    let lone = ta_db::normalize_display_chat_ids(&db, &[7]).await.unwrap();
+    assert_eq!(lone, vec![-1_000_000_000_007]);
+}
+
+#[tokio::test]
+async fn display_chat_ids_never_rewrites_when_opposite_sign_or_all_three_configured() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES
+         (-1000000000701, 'channel', 'Chan 701', 'c701', 0),
+         (-1000000000702, 'channel', 'Chan 702', 'c702', 0),
+         (-1000000000703, 'channel', 'Chan 703', 'c703', 0)"
+    );
+    // Both orders of 701,-701: channel -1000000000701 is NOT on the list and must stay hidden.
+    for display in ["701,-701", "-701,701"] {
+        let cfg = Config::from_vars(|k| match k {
+            "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+            "DISPLAY_CHAT_IDS" => display.to_owned(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let probe = Router::new().route(
+            "/allows-701",
+            axum::routing::get(
+                |axum::Extension(p): axum::Extension<Principal>| async move {
+                    axum::Json(json!({
+                        "user": p.scope.allows(1, 701, "u701"),
+                        "group": p.scope.allows(1, -701, "g701"),
+                        "chan": p.scope.allows(1, -1_000_000_000_701, "c701"),
+                    }))
+                },
+            ),
+        );
+        let app = build(db.clone(), probe, cfg);
+        let r = request(&app, "/allows-701", "", &[], 200).await;
+        assert_eq!(
+            r.body,
+            json!({"user": true, "group": true, "chan": false}),
+            "display={display}: unconfigured channel must not become visible"
+        );
+    }
+    // All three forms in both orders: bare 702 is not rewritten.
+    for display in ["702,-702,-1000000000702", "-1000000000702,-702,702"] {
+        let cfg = Config::from_vars(|k| match k {
+            "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+            "DISPLAY_CHAT_IDS" => display.to_owned(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let probe = Router::new().route(
+            "/allows-702",
+            axum::routing::get(
+                |axum::Extension(p): axum::Extension<Principal>| async move {
+                    axum::Json(json!({
+                        "user": p.scope.allows(1, 702, "u702"),
+                        "group": p.scope.allows(1, -702, "g702"),
+                        "chan": p.scope.allows(1, -1_000_000_000_702, "c702"),
+                    }))
+                },
+            ),
+        );
+        let app = build(db.clone(), probe, cfg);
+        let r = request(&app, "/allows-702", "", &[], 200).await;
+        assert_eq!(
+            r.body,
+            json!({"user": true, "group": true, "chan": true}),
+            "display={display}: all three forms must stay allowed"
+        );
+    }
+    // Lone 703 with only channel -1000000000703 archived is still corrected.
+    let cfg = Config::from_vars(|k| match k {
+        "ALLOW_ANONYMOUS_VIEWER" => "true".to_owned(),
+        "DISPLAY_CHAT_IDS" => "703".to_owned(),
+        _ => String::new(),
+    })
+    .unwrap();
+    let probe = Router::new().route(
+        "/allows-703",
+        axum::routing::get(
+            |axum::Extension(p): axum::Extension<Principal>| async move {
+                axum::Json(json!({
+                    "user": p.scope.allows(1, 703, "u703"),
+                    "chan": p.scope.allows(1, -1_000_000_000_703, "c703"),
+                }))
+            },
+        ),
+    );
+    let app = build(db.clone(), probe, cfg);
+    let r = request(&app, "/allows-703", "", &[], 200).await;
+    assert_eq!(r.body, json!({"user": false, "chan": true}));
+}
+
+#[test]
+fn allow_anonymous_viewer_is_not_trimmed() {
+    let cfg = Config::from_vars(|k| match k {
+        "ALLOW_ANONYMOUS_VIEWER" => " true ".to_owned(),
+        _ => String::new(),
+    })
+    .unwrap();
+    assert!(!cfg.anonymous, "ALLOW_ANONYMOUS_VIEWER must not be trimmed");
+    assert!(
+        !cfg.auth_configured(),
+        "whitespace-padded ALLOW_ANONYMOUS_VIEWER must not count as configured"
+    );
+}
+
+#[tokio::test]
+async fn proxy_only_login_reports_password_signin_not_configured() {
+    let db = memory().await;
+    let proxy_only = Config::from_vars(|k| match k {
+        "AUTH_PROXY_HEADER" => "X-Remote-User".to_owned(),
+        _ => String::new(),
+    })
+    .unwrap();
+    let app_proxy = app(&db, proxy_only);
+    let resp = request(&app_proxy, "/api/login", MASTER, &[], 503).await;
+    assert_eq!(
+        resp.body["detail"], "Password sign-in is not configured",
+        "proxy-only auth must not report Viewer authentication is not configured"
+    );
+
+    let unconfigured = Config::from_vars(|_| String::new()).unwrap();
+    let app_none = app(&db, unconfigured);
+    let resp_none = request(&app_none, "/api/login", MASTER, &[], 503).await;
+    assert_eq!(
+        resp_none.body["detail"],
+        "Viewer authentication is not configured"
+    );
 }

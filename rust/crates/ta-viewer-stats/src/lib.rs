@@ -130,7 +130,7 @@ pub struct PushEnabled(pub bool);
 fn user(principal: User) -> Result<Principal> {
     principal
         .map(|Extension(p)| p)
-        .ok_or(Error(StatusCode::UNAUTHORIZED, "Unauthorized"))
+        .ok_or(Error::new(StatusCode::UNAUTHORIZED, "Unauthorized"))
 }
 
 fn master(principal: User, headers: &HeaderMap) -> Result<()> {
@@ -140,31 +140,59 @@ fn master(principal: User, headers: &HeaderMap) -> Result<()> {
             .iter()
             .any(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
     {
-        return Err(Error(StatusCode::FORBIDDEN, "Admin access required"));
+        return Err(Error::new(StatusCode::FORBIDDEN, "Admin access required"));
     }
     Ok(())
 }
 
-struct Error(StatusCode, &'static str);
+struct Error {
+    status: StatusCode,
+    detail: &'static str,
+    cause: Option<String>,
+}
 
-const INTERNAL: Error = Error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+const INTERNAL: Error = Error {
+    status: StatusCode::INTERNAL_SERVER_ERROR,
+    detail: "Internal server error",
+    cause: None,
+};
+
+impl Error {
+    const fn new(status: StatusCode, detail: &'static str) -> Self {
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
+    }
+}
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        use sqlx::Error::*;
-        match error {
-            PoolClosed | PoolTimedOut | Io(_) | Tls(_) | WorkerCrashed => Self(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Database temporarily unavailable",
-            ),
-            _ => INTERNAL,
+        let cause = Some(ta_db::describe_sqlx_error(&error));
+        if ta_db::is_unavailable_sqlx_error(&error) {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: "Database temporarily unavailable",
+                cause,
+            }
+        } else {
+            Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: "Internal server error",
+                cause,
+            }
         }
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail": self.1}))).into_response()
+        let mut resp = (self.status, Json(json!({"detail": self.detail}))).into_response();
+        if let Some(cause) = self.cause {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 

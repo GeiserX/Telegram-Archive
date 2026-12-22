@@ -340,6 +340,99 @@ fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
 }
 
 #[test]
+fn viewer_startup_logs_unconfigured_auth_once_while_config_check_warns() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let db_path = root.join("telegram_backup.db");
+    let db_url = ta_db::sqlite_url(&db_path).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = ta_db::Database::connect(&db_url).await.unwrap();
+            db.migrate().await.unwrap();
+            db.close().await;
+        });
+
+    let keep_win = |cmd: &mut Command| {
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    };
+
+    // 1. `viewer config check` reports the warning once.
+    let mut check_cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    check_cmd
+        .current_dir(root)
+        .env_clear()
+        .env("TZ", "UTC")
+        .env("BACKUP_PATH", root)
+        .env("DATABASE_URL", &db_url)
+        .env("DB_PATH", &db_path)
+        .args(["viewer", "config", "check"]);
+    keep_win(&mut check_cmd);
+    let check = check_cmd.output().unwrap();
+    let check_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(
+        check_out
+            .matches("Viewer authentication is not configured")
+            .count(),
+        1,
+        "expected config check to warn once, got:
+{check_out}"
+    );
+
+    // 2. `viewer` startup emits ONLY the single ERROR line (not warning + ERROR).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut viewer_cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+    viewer_cmd
+        .current_dir(root)
+        .env_clear()
+        .env("TZ", "UTC")
+        .env("BACKUP_PATH", root)
+        .env("DATABASE_URL", &db_url)
+        .env("VIEWER_HOST", "127.0.0.1")
+        .env("VIEWER_PORT", port.to_string())
+        .arg("viewer")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    keep_win(&mut viewer_cmd);
+    let mut child = viewer_cmd.spawn().unwrap();
+
+    let stderr = child.stderr.take().unwrap();
+    let (stderr_buf, reader_handle) =
+        read_lines_until(stderr, "Viewer listening on", Duration::from_secs(10));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_handle.join();
+    assert_eq!(
+        stderr_buf
+            .matches("Viewer authentication is not configured")
+            .count(),
+        1,
+        "expected viewer startup to log unconfigured auth once, got:
+{stderr_buf}"
+    );
+    assert!(
+        stderr_buf.contains("ERROR - Viewer authentication is not configured"),
+        "expected ERROR line at viewer startup, got:
+{stderr_buf}"
+    );
+}
+
+#[test]
 fn missing_env_file_reports_file_does_not_exist() {
     let dir = tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
@@ -358,5 +451,72 @@ fn missing_env_file_reports_file_does_not_exist() {
     assert!(
         err.contains("does not exist") && !err.contains("entity not found"),
         "missing --env-file message was not plain: {err}"
+    );
+}
+
+fn read_lines_until<R: std::io::Read + Send + 'static>(
+    stream: R,
+    stop: &str,
+    timeout: std::time::Duration,
+) -> (String, std::thread::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut buf = String::new();
+    let deadline = std::time::Instant::now() + timeout;
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                buf.push_str(&line);
+                if line.contains(stop) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, handle)
+}
+
+#[test]
+fn startup_reader_respects_timeout_when_stderr_blocks() {
+    struct BlockingReader(std::sync::mpsc::Receiver<()>);
+    impl std::io::Read for BlockingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Unblock after 400ms so a blocking implementation fails cleanly instead of hanging.
+    let guard = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = tx.send(());
+    });
+    let start = std::time::Instant::now();
+    let (_, reader_handle) = read_lines_until(
+        BlockingReader(rx),
+        "Viewer listening on",
+        std::time::Duration::from_millis(50),
+    );
+    let elapsed = start.elapsed();
+    let _ = guard.join();
+    let _ = reader_handle.join();
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "blocking read exceeded timeout: took {elapsed:?}"
     );
 }

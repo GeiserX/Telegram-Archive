@@ -264,3 +264,153 @@ mod avatar_tests {
         assert!(!AvatarPhotos::Only(HashSet::new()).allows("8_45.jpg", 8));
     }
 }
+
+/// Normalize `DISPLAY_CHAT_IDS` against the archive's `chats` table.
+///
+/// A bare positive id `raw` is rewritten only when no other form of the same
+/// number (neither `-raw` nor `-1_000_000_000_000 - raw`) is already in `ids`,
+/// `raw` itself is absent from `chats`, and exactly one other form (`-raw` or
+/// `-1_000_000_000_000 - raw`) is archived in `chats`. When both other forms
+/// are archived (or neither is), `raw` is kept as written.
+pub async fn normalize_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<Vec<i64>> {
+    let mut normalized = ids.to_vec();
+    for id in &mut normalized {
+        let raw = *id;
+        if raw > 0
+            && let Some(neg) = raw.checked_neg()
+            && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
+            && !ids.contains(&neg)
+            && !ids.contains(&marked)
+        {
+            let rows: Vec<(i64,)> = match db {
+                Database::Sqlite(pool) => {
+                    sqlx::query_as("SELECT id FROM chats WHERE id IN ($1, $2, $3)")
+                        .bind(raw)
+                        .bind(neg)
+                        .bind(marked)
+                        .fetch_all(pool)
+                        .await?
+                }
+                Database::Postgres(pool) => {
+                    sqlx::query_as("SELECT id FROM chats WHERE id IN ($1, $2, $3)")
+                        .bind(raw)
+                        .bind(neg)
+                        .bind(marked)
+                        .fetch_all(pool)
+                        .await?
+                }
+            };
+            if !rows.contains(&(raw,)) {
+                match (rows.contains(&(neg,)), rows.contains(&(marked,))) {
+                    (true, false) => *id = neg,
+                    (false, true) => *id = marked,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+#[cfg(test)]
+mod display_chat_id_tests {
+    use super::normalize_display_chat_ids;
+    use crate::Database;
+
+    async fn check_cases(db: &Database) {
+        // Seed both -911 (basic group) and -1000000000911 (channel), plus unique-match chats:
+        // -912 (group only), -1000000000913 (channel only), 914 (bare user only).
+        let seed = "
+            INSERT INTO chats(id, type, title, ref, last_synced_message_id) VALUES
+              (-911, 'group', 'Group 911', 'g911', 0),
+              (-1000000000911, 'channel', 'Chan 911', 'c911', 0),
+              (-912, 'group', 'Group 912', 'g912', 0),
+              (-1000000000913, 'channel', 'Chan 913', 'c913', 0),
+              (914, 'private', 'User 914', 'u914', 0);
+        ";
+        match db {
+            Database::Sqlite(pool) => {
+                sqlx::raw_sql(seed).execute(pool).await.unwrap();
+            }
+            Database::Postgres(pool) => {
+                sqlx::raw_sql(seed).execute(pool).await.unwrap();
+            }
+        }
+
+        // 1. Both -911 and -1000000000911 archived: bare 911 is ambiguous and must stay 911.
+        assert_eq!(
+            normalize_display_chat_ids(db, &[911]).await.unwrap(),
+            vec![911],
+            "bare 911 with both -911 and -1000000000911 archived must stay 911"
+        );
+        // 2. Only -912 archived: bare 912 uniquely resolves to -912.
+        assert_eq!(
+            normalize_display_chat_ids(db, &[912]).await.unwrap(),
+            vec![-912],
+            "bare 912 with only -912 archived must resolve to -912"
+        );
+        // 3. Only -1000000000913 archived: bare 913 uniquely resolves to -1000000000913.
+        assert_eq!(
+            normalize_display_chat_ids(db, &[913]).await.unwrap(),
+            vec![-1_000_000_000_913],
+            "bare 913 with only -1000000000913 archived must resolve to -1000000000913"
+        );
+        // 4. Bare 914 exists: kept as 914.
+        assert_eq!(
+            normalize_display_chat_ids(db, &[914]).await.unwrap(),
+            vec![914]
+        );
+        // 5. Multiple ids in both orders: each entry follows the unique-match rule independently.
+        assert_eq!(
+            normalize_display_chat_ids(db, &[911, 912, 913, 914])
+                .await
+                .unwrap(),
+            vec![911, -912, -1_000_000_000_913, 914]
+        );
+        assert_eq!(
+            normalize_display_chat_ids(db, &[914, 913, 912, 911])
+                .await
+                .unwrap(),
+            vec![914, -1_000_000_000_913, -912, 911]
+        );
+        // 6. Another form present in the list blocks rewriting regardless of order.
+        for pair in [
+            vec![912, -912],
+            vec![-912, 912],
+            vec![913, -913],
+            vec![-913, 913],
+            vec![913, -1_000_000_000_913],
+            vec![-1_000_000_000_913, 913],
+        ] {
+            assert_eq!(
+                normalize_display_chat_ids(db, &pair).await.unwrap(),
+                pair,
+                "other form in list must block rewrite for {pair:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn normalize_display_chat_ids_requires_unique_other_form_sqlite() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        check_cases(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database on TA_DB_TEST_SOCKET"]
+    async fn normalize_display_chat_ids_requires_unique_other_form_postgres() {
+        let socket = std::env::var("TA_DB_TEST_SOCKET").unwrap();
+        let opts = sqlx::postgres::PgConnectOptions::new()
+            .socket(&socket)
+            .username("fixture")
+            .database("display_test");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let db = Database::Postgres(pool);
+        db.migrate().await.unwrap();
+        check_cases(&db).await;
+    }
+}

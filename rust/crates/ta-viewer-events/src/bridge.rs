@@ -79,6 +79,7 @@ async fn internal(
     let forbidden =
         |reason| (StatusCode::FORBIDDEN, Json(json!({"detail":reason}))).into_response();
     if !ip.is_loopback() && !private {
+        crate::log::warn(format!("Rejected /internal/push from non-private IP: {ip}"));
         return forbidden("Forbidden");
     }
     if let Some(expected) = &bridge.secret {
@@ -86,21 +87,33 @@ async fn internal(
             .get("authorization")
             .map_or(&[][..], |h| h.as_bytes());
         if !bool::from(auth.ct_eq(format!("Bearer {expected}").as_bytes())) {
+            crate::log::warn(format!(
+                "Rejected /internal/push: invalid or missing secret from {ip}"
+            ));
             return forbidden("Forbidden");
         }
     } else if !ip.is_loopback() {
+        crate::log::warn(format!(
+            "Rejected /internal/push from {ip}: INTERNAL_PUSH_SECRET is required"
+        ));
         return forbidden("INTERNAL_PUSH_SECRET required");
     }
-    if let Ok(payload @ Value::Object(_)) = serde_json::from_slice(&body)
-        && deliver(&bridge.app, payload).await.is_ok()
-    {
-        return Json(json!({"status":"ok"})).into_response();
-    }
-    (
+    let cause = match serde_json::from_slice::<Value>(&body) {
+        Ok(payload @ Value::Object(_)) => match deliver(&bridge.app, payload).await {
+            Ok(()) => return Json(json!({"status":"ok"})).into_response(),
+            Err(err) => Some(ta_db::describe_sqlx_error(&err)),
+        },
+        _ => None,
+    };
+    let mut resp = (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"status":"error","detail":"Internal push processing failed"})),
     )
-        .into_response()
+        .into_response();
+    if let Some(cause) = cause {
+        resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+    }
+    resp
 }
 
 pub(super) async fn deliver(app: &App, payload: Value) -> sqlx::Result<()> {
@@ -132,4 +145,15 @@ pub(super) async fn deliver(app: &App, payload: Value) -> sqlx::Result<()> {
         app.feeds.publish(chat, event).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn routes_with_secret(app: Arc<App>, secret: Option<String>) -> Router {
+    Router::new()
+        .route("/internal/push", post(internal))
+        .with_state(Arc::new(Bridge {
+            app,
+            secret,
+            _listener: None,
+        }))
 }

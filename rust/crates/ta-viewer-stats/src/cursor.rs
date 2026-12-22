@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 const AAD: &[u8] = b"telegram-archive/changes-cursor/v1";
-const INVALID: Error = Error(
+const INVALID: Error = Error::new(
     StatusCode::BAD_REQUEST,
     "Invalid cursor. Pass next_cursor back as it came.",
 );

@@ -40,6 +40,8 @@ ta-viewer-transcripts = { path = "../ta-viewer-transcripts" }
 ta-viewer-stats = { path = "../ta-viewer-stats" }
 ta-viewer-shape = { path = "../ta-viewer-shape" }
 [dev-dependencies]
+ta-db = { path = "../ta-db", features = ["test-log"] }
+ta-viewer-access = { path = "../ta-viewer-access", features = ["test-router"] }
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 tokio = { version = "1", features = ["test-util", "process", "io-util"] }
 tempfile = "3"

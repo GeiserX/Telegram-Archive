@@ -196,6 +196,13 @@ fn main() -> ExitCode {
             ta_say::err!("notice: {notice}");
         }
         for warning in &loaded.report.warnings {
+            if role == Role::Viewer
+                && loaded.config().is_some()
+                && warning == ta_config::VIEWER_AUTH_UNCONFIGURED_WARNING
+            {
+                // ta-viewer-access logs the single startup ERROR for this condition.
+                continue;
+            }
             ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {

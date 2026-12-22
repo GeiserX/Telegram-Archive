@@ -114,41 +114,66 @@ type Shared = Arc<App>;
 type Result<T> = std::result::Result<T, Error>;
 type Args = HashMap<String, String>;
 
-struct Error(StatusCode, Value);
+struct Error {
+    status: StatusCode,
+    detail: Value,
+    cause: Option<String>,
+}
+impl Error {
+    fn new(status: StatusCode, detail: Value) -> Self {
+        Self {
+            status,
+            detail,
+            cause: None,
+        }
+    }
+}
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail":self.1}))).into_response()
+        let mut resp = (self.status, Json(json!({"detail":self.detail}))).into_response();
+        if let Some(cause) = self.cause {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
-        use sqlx::Error::*;
-        match e {
-            Io(_) | PoolTimedOut | PoolClosed | WorkerCrashed => Error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!("Database temporarily unavailable"),
-            ),
-            _ => Error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!("Internal server error"),
-            ),
+        let cause = Some(ta_db::describe_sqlx_error(&e));
+        if ta_db::is_unavailable_sqlx_error(&e) {
+            Error {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                detail: json!("Database temporarily unavailable"),
+                cause,
+            }
+        } else {
+            Error {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: json!("Internal server error"),
+                cause,
+            }
         }
     }
 }
 fn missing(what: &str) -> Error {
-    Error(StatusCode::NOT_FOUND, json!(what))
+    Error::new(StatusCode::NOT_FOUND, json!(what))
 }
 fn no_file() -> Error {
     missing("File not found")
 }
 fn forbidden(what: &str) -> Error {
-    Error(StatusCode::FORBIDDEN, json!(what))
+    Error::new(StatusCode::FORBIDDEN, json!(what))
 }
 
 fn integer(loc: &str, name: &str, raw: &str) -> Result<i64> {
-    raw.trim().parse().map_err(|_|Error(StatusCode::UNPROCESSABLE_ENTITY,json!([{
-        "type":"int_parsing","loc":[loc,name],"msg":"Input should be a valid integer, unable to parse string as an integer","input":raw
-    }])))
+    ta_scope::query::integer(raw).ok_or_else(|| {
+        Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!([{
+                "type":"int_parsing","loc":[loc,name],"msg":"Input should be a valid integer, unable to parse string as an integer","input":raw
+            }]),
+        )
+    })
 }
 fn iso(time: NaiveDateTime) -> String {
     time.format(if time.and_utc().timestamp_subsec_micros() == 0 {

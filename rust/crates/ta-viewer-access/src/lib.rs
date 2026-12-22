@@ -3,6 +3,7 @@
 //! Pass only protected routes to [router]. Merge public assets and health
 //! routes into the returned router separately.
 mod config;
+mod log;
 mod oidc;
 mod routes;
 mod store;
@@ -91,31 +92,49 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Failure(u16, &'static str);
+#[derive(Clone, PartialEq, Eq)]
+struct Failure(u16, &'static str, Option<String>);
 impl Failure {
-    const DENIED: Self = Self(401, "Unauthorized");
-    const INVALID: Self = Self(401, "Invalid credentials");
-    const TOKEN: Self = Self(401, "Invalid or expired token");
-    const DB: Self = Self(503, "Database temporarily unavailable");
-    const SETUP: Self = Self(503, "Viewer authentication is not configured");
-    const BAD: Self = Self(400, "Invalid request");
-    const INTERNAL: Self = Self(500, "Internal server error");
-    const NO_SHARE: Self = Self(403, "Share links need password authentication");
+    const DENIED: Self = Self(401, "Unauthorized", None);
+    const INVALID: Self = Self(401, "Invalid credentials", None);
+    const TOKEN: Self = Self(401, "Invalid or expired token", None);
+    const DB: Self = Self(503, "Database temporarily unavailable", None);
+    const SETUP: Self = Self(503, "Viewer authentication is not configured", None);
+    const NO_PASSWORD: Self = Self(503, "Password sign-in is not configured", None);
+    const BAD: Self = Self(400, "Invalid request", None);
+    const INTERNAL: Self = Self(500, "Internal server error", None);
+    const NO_SHARE: Self = Self(403, "Share links need password authentication", None);
+    const fn fixed(status: u16, detail: &'static str) -> Self {
+        Self(status, detail, None)
+    }
+    fn db_cause(cause: impl Into<String>) -> Self {
+        Self(503, "Database temporarily unavailable", Some(cause.into()))
+    }
+    fn is_db(&self) -> bool {
+        self.0 == Self::DB.0 && self.1 == Self::DB.1
+    }
 }
 
 impl From<sqlx::Error> for Failure {
-    fn from(_: sqlx::Error) -> Self {
-        Self::DB
+    fn from(err: sqlx::Error) -> Self {
+        Self(
+            503,
+            "Database temporarily unavailable",
+            Some(ta_db::describe_sqlx_error(&err)),
+        )
     }
 }
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (
+        let mut resp = (
             StatusCode::from_u16(self.0).unwrap(),
             Json(json!({"detail":self.1})),
         )
-            .into_response()
+            .into_response();
+        if let Some(cause) = self.2 {
+            resp.extensions_mut().insert(ta_db::ErrorCause(cause));
+        }
+        resp
     }
 }
 
@@ -197,7 +216,7 @@ impl Auth {
             }
             Some(_) => {
                 temporary.remove(key);
-                Err(Failure(401, "Session expired"))
+                Err(Failure::fixed(401, "Session expired"))
             }
             None => Err(Failure::DENIED),
         }
@@ -238,7 +257,7 @@ impl Auth {
             let at = now();
             if !temporary_live(created, self.cfg.lifetime, at) {
                 self.temporary.lock().unwrap().remove(key);
-                return Err(Failure(401, "Session expired"));
+                return Err(Failure::fixed(401, "Session expired"));
             }
             if at - created < 60.0 {
                 return Ok(Identity::new(&self.cfg.master, "master"));
@@ -249,17 +268,17 @@ impl Auth {
         #[cfg(test)]
         after_lookup().await;
         let mut retries = 0;
-        while matches!(result, Err(Failure::DB))
+        while matches!(result, Err(ref e) if e.is_db())
             && retries < COLD_RETRIES
             && matches!(self.reader, Database::Sqlite(_))
-            && matches!(self.cached_session(key, now()), Err(Failure::DB))
+            && matches!(self.cached_session(key, now(), Failure::DB), Err(ref e) if e.is_db())
         {
             retries += 1;
             tokio::time::sleep(Duration::from_millis(50)).await;
             result = self.lookup(key).await;
         }
         if temporary.is_some() {
-            if matches!(result, Err(Failure::DB)) {
+            if matches!(result, Err(ref e) if e.is_db()) {
                 return self.offline_master(key, now());
             }
             self.temporary.lock().unwrap().remove(key);
@@ -278,7 +297,7 @@ impl Auth {
                 }
                 Ok(user)
             }
-            Err(Failure::DB) => self.cached_session(key, now()),
+            Err(e) if e.is_db() => self.cached_session(key, now(), e),
             Err(err) => {
                 self.deny_session(key);
                 Err(err)
@@ -295,7 +314,7 @@ impl Auth {
         };
         tokio::time::timeout(LOOKUP_DEADLINE, read)
             .await
-            .unwrap_or(Err(Failure::DB))
+            .unwrap_or_else(|_| Err(Failure::db_cause("LookupTimeout")))
     }
 
     fn evict_sessions(&self, sessions: &mut HashMap<String, CachedSession>, at: f64) {
@@ -413,18 +432,18 @@ impl Auth {
     /// means the cache cannot answer: the session is unknown, or its last
     /// confirmation is more than STALE_SECS old (or in the future, after a
     /// clock step).
-    fn cached_session(&self, key: &str, at: f64) -> Result<Identity, Failure> {
+    fn cached_session(&self, key: &str, at: f64, fallback: Failure) -> Result<Identity, Failure> {
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get(key) {
             Some(entry) if entry.revoked => Err(Failure::DENIED),
             Some(entry) if !temporary_live(entry.created_at, self.cfg.lifetime, at) => {
                 sessions.remove(key);
-                Err(Failure(401, "Session expired"))
+                Err(Failure::fixed(401, "Session expired"))
             }
             Some(entry) if (0.0..=STALE_SECS).contains(&(at - entry.verified_at)) => {
                 Ok(entry.user.clone())
             }
-            _ => Err(Failure::DB),
+            _ => Err(fallback),
         }
     }
 
@@ -531,7 +550,7 @@ async fn enforce(
         return Ok(next.run(request).await);
     }
     let user = match auth.resolve(&meta, true).await {
-        Err(Failure::DB) => return Err(Failure::DB),
+        Err(e) if e.is_db() => return Err(e),
         Err(_) if request.uri().path() == "/ws/updates" => {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
@@ -540,12 +559,12 @@ async fn enforce(
     if request.uri().path().starts_with("/api/admin/")
         && (user.role != "master" || meta.viewer_only)
     {
-        return Err(Failure(403, "Admin access required"));
+        return Err(Failure::fixed(403, "Admin access required"));
     }
     // A cold cache must not turn a database outage into a 503 for sessions
     // that still resolve, such as a temporary master.
     let display = ta_scope::display_filter(&auth.cfg.display, || {
-        store::normalize(&auth.db, &auth.cfg.display)
+        ta_db::normalize_display_chat_ids(&auth.db, &auth.cfg.display)
     })
     .await;
     if meta.proxy.is_none()
@@ -568,7 +587,25 @@ pub fn router(db: Database, protected: Router) -> Router {
     build(db, protected, Config::load().unwrap_or_default())
 }
 
+/// Build the access router from an explicit environment lookup instead of the
+/// process environment. Only compiled for tests.
+#[cfg(any(test, feature = "test-router"))]
+pub fn router_from_vars(db: Database, protected: Router, get: impl Fn(&str) -> String) -> Router {
+    build(db, protected, Config::from_vars(get).unwrap_or_default())
+}
+
 fn build(db: Database, protected: Router, cfg: Config) -> Router {
+    if !cfg.auth_configured() {
+        log::error(
+            "Viewer authentication is not configured. Set VIEWER_USERNAME/VIEWER_PASSWORD, AUTH_PROXY_HEADER, or ALLOW_ANONYMOUS_VIEWER=true",
+        );
+    }
+    if let Some(oidc) = &cfg.oidc {
+        log::info(format!(
+            "OpenID Connect single sign-on is ENABLED (Issuer: {})",
+            oidc.issuer_for_log()
+        ));
+    }
     let auth = Arc::new(Auth {
         reader: store::reader(&db),
         db,

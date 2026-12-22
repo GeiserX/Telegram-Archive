@@ -812,7 +812,7 @@ async fn competing_inserts_share_the_winning_row_and_anonymous_terminal_race_doe
     let Err(error) = db::enqueue(&db, &media, false).await else {
         panic!("queued over a completed row")
     };
-    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(error.1, "Try again");
+    assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.detail, "Try again");
     assert_eq!(db::records(&db, &media, false).await.unwrap().len(), 1);
 }

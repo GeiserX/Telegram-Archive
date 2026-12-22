@@ -1042,6 +1042,58 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
 }
 
 #[test]
+fn viewer_config_check_warns_when_no_login_method_is_configured() {
+    let loaded = read(Role::Viewer, &[]);
+    let all: Vec<&str> = loaded
+        .report
+        .errors
+        .iter()
+        .chain(loaded.report.warnings.iter())
+        .map(String::as_str)
+        .collect();
+    assert!(
+        all.iter().any(|m| {
+            m.contains("VIEWER_USERNAME")
+                && m.contains("VIEWER_PASSWORD")
+                && m.contains("AUTH_PROXY_HEADER")
+                && m.contains("ALLOW_ANONYMOUS_VIEWER")
+        }),
+        "expected missing viewer login method diagnostic, got: {all:?}"
+    );
+}
+
+#[test]
+fn viewer_auth_check_trims_whitespace_password_and_proxy_header() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "whitespace-only password",
+            &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "   ")],
+        ),
+        (
+            "whitespace-only username",
+            &[("VIEWER_USERNAME", "   "), ("VIEWER_PASSWORD", "secret")],
+        ),
+        (
+            "whitespace-only proxy header",
+            &[("AUTH_PROXY_HEADER", "   ")],
+        ),
+        ("share-token-only (no password, proxy, or anonymous)", &[]),
+    ];
+    for (label, vars) in cases {
+        let loaded = read(Role::Viewer, vars);
+        assert!(
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Viewer authentication is not configured")),
+            "{label}: expected missing-viewer-auth warning, got: {:?}",
+            loaded.report.warnings
+        );
+    }
+}
+
+#[test]
 fn unknown_db_type_is_an_error() {
     let loaded = read(Role::Backup, &[("DB_TYPE", "postgressql")]);
     assert!(
