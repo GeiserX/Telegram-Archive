@@ -947,3 +947,167 @@ fn statistics_follow_local_calendar_days_across_clock_changes() {
         assert_eq!(wait.as_secs(), hours * 3600);
     }
 }
+
+// The all-time badge has no date bound. Even a small LIMIT used to build
+// the entire transcript/owner join before finding its first page.
+#[tokio::test]
+#[ignore = "requires an empty PostgreSQL database from ci/integration.sh"]
+async fn postgres_all_time_changes_use_ordered_events() {
+    let url = std::env::var("TA_VIEWER_STATS_TEST_POSTGRES").unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    let Database::Postgres(pg) = &db else {
+        panic!("expected PostgreSQL");
+    };
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         SELECT 1,-n,'test'||n,'group',0 FROM generate_series(1,100) n;
+         INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted,deleted_at)
+         SELECT 1,-(n%100+1),n,d,0,0,1,d FROM (
+             SELECT n,timestamp '2026-01-01'+n*interval '1 second' d FROM generate_series(1,30000) n
+         ) events;
+         INSERT INTO media (account_id,chat_id,message_id,id,downloaded)
+         SELECT 1,chat_id,id,'audio'||id,0 FROM messages WHERE id%2=0;
+         INSERT INTO media_versions (account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         SELECT 1,chat_id,id,'audio'||id,0,date,date FROM messages WHERE id%2=1;
+         INSERT INTO media_transcripts (account_id,media_id,status,created_at,requested_at,completed_at,text)
+         SELECT 1,'audio'||id,'done',date,date,date,'Test' FROM messages;
+         INSERT INTO message_versions (account_id,chat_id,message_id,date,captured_at,change_hash)
+         SELECT 1,chat_id,id,date,date,id::text FROM messages;
+         INSERT INTO reaction_history (account_id,chat_id,message_id,emoji,count,previous_count,observed_at)
+         SELECT 1,chat_id,id,'+',1,2,date FROM messages;
+         ANALYZE chats, messages, media, media_versions, media_transcripts, message_versions, reaction_history;",
+    )
+    .execute(pg)
+    .await
+    .unwrap();
+
+    for (kind, index) in [
+        (cursor::Kind::Transcript, "ix_media_transcripts_event_at"),
+        (cursor::Kind::Deleted, "idx_messages_deleted_at"),
+        (cursor::Kind::Edited, "idx_message_versions_captured_at"),
+        (cursor::Kind::Reaction, "ix_reaction_history_"),
+    ] {
+        let sql = format!("EXPLAIN {}", changes::stream_sql(&db, kind, false));
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for _ in 0..3 {
+            query = query.bind(None::<String>);
+        }
+        let plan = query
+            .bind(None::<i64>)
+            .bind(None::<i64>)
+            .bind(None::<chrono::NaiveDateTime>)
+            .bind(None::<chrono::NaiveDateTime>)
+            .bind(None::<chrono::NaiveDateTime>)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(100_i64)
+            .fetch_all(pg)
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(&format!("Backward using {index}")),
+            "missing ordered scan of {index}: {plan}"
+        );
+        for node in [
+            "Gather",
+            "Parallel",
+            "Seq Scan on messages",
+            "Seq Scan on media",
+        ] {
+            assert!(!plan.contains(node), "{plan}");
+        }
+    }
+
+    let router = app(&db);
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let router = router.clone();
+        requests.spawn(async move {
+            let page = get(&router, "/api/changes?limit=100", admin()).await;
+            assert_eq!(page["changes"].as_array().unwrap().len(), 100);
+        });
+    }
+    requests.join_all().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a separate empty PostgreSQL database from ci/integration.sh"]
+async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
+    let url = std::env::var("TA_VIEWER_INDEX_TEST_POSTGRES").unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    let Database::Postgres(pg) = &db else {
+        panic!("expected PostgreSQL");
+    };
+    db.migrate().await.unwrap();
+    let router = app(&db);
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,-123456789,'test','group',0);
+         INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned)
+         VALUES (1,-123456789,1,now(),0,0);
+         INSERT INTO media (account_id,chat_id,message_id,id,downloaded)
+         VALUES (1,-123456789,1,'voice',0);
+         INSERT INTO media_transcripts (account_id,media_id,status,created_at,requested_at,completed_at,text)
+         VALUES (1,'voice','done',now(),now(),now(),'Test voice');
+         DROP INDEX ix_media_transcripts_event_at;",
+    )
+    .execute(pg)
+    .await
+    .unwrap();
+    let page = async || {
+        let mut result = get(&router, "/api/changes?limit=100", admin()).await;
+        let rows = result["changes"].as_array_mut().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "Test voice");
+        rows[0].as_object_mut().unwrap().remove("cursor");
+        result
+    };
+    let without = page().await;
+    let options = ta_db::postgres_options(&url)
+        .unwrap()
+        .options([("default_transaction_read_only", "on")]);
+    let reader = Database::Postgres(sqlx::PgPool::connect_with(options).await.unwrap());
+    let skipped = reader.migrate_report().await.unwrap().skipped_indexes;
+    assert_eq!(skipped, ta_db::POSTGRES_CHANGE_INDEXES);
+    reader.close().await;
+    // A concurrent build installs its catalog entry, then waits for
+    // pre-existing writers. Force that wait to fail, leaving INVALID.
+    let mut writer = pg.begin().await.unwrap();
+    sqlx::query("LOCK TABLE media_transcripts IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut builder = pg.acquire().await.unwrap();
+    builder.close_on_drop();
+    sqlx::query("SET lock_timeout = '200ms'")
+        .execute(&mut *builder)
+        .await
+        .unwrap();
+    let error = sqlx::query(
+        "CREATE INDEX CONCURRENTLY ix_media_transcripts_event_at
+         ON media_transcripts (completed_at, id) WHERE status='done' AND completed_at IS NOT NULL",
+    )
+    .execute(&mut *builder)
+    .await
+    .unwrap_err();
+    assert!(matches!(error, sqlx::Error::Database(e) if e.code().as_deref() == Some("55P03")));
+    writer.rollback().await.unwrap();
+    drop(builder);
+    let [index] = ta_db::POSTGRES_CHANGE_INDEXES;
+    assert!(!db.capabilities().await.unwrap().has_index(index));
+    assert_eq!(page().await, without);
+    db.migrate().await.unwrap();
+    let ready: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid='ix_media_transcripts_event_at'::regclass",
+    )
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    assert!(ready, "migrate must rebuild an invalid transcript index");
+    assert!(db.capabilities().await.unwrap().has_index(index));
+    assert_eq!(page().await, without);
+}

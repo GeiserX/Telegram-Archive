@@ -190,7 +190,7 @@ pub(super) async fn search(
     // stop after the lookahead on later pages where no count is required.
     let mut rows = match &db {
         Database::Sqlite(pool) => {
-            let mut query = scoped_query!(TagHit, sql, pattern, grants);
+            let mut query = scoped_query!(sqlite, TagHit, sql, pattern, grants);
             if let Some((account, id)) = chat {
                 query = query.bind(account).bind(id);
             }
@@ -203,7 +203,7 @@ pub(super) async fn search(
             query.fetch(pool)
         }
         Database::Postgres(pool) => {
-            let mut query = scoped_query!(TagHit, sql, pattern, grants);
+            let mut query = scoped_query!(pg, TagHit, sql, pattern, grants);
             if let Some((account, id)) = chat {
                 query = query.bind(account).bind(id);
             }
