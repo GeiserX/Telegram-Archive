@@ -56,7 +56,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `EVENT_WEBHOOK_HEADERS` | empty | backup | secret, `_FILE` | <span id="event_webhook_headers"></span>Extra request headers as a JSON object. They travel in cleartext unless EVENT_WEBHOOK_URL is https://. See [Settings](../configuration/event-webhook.md#settings). |
 | `EVENT_WEBHOOK_METHOD` | `POST` | backup |  | <span id="event_webhook_method"></span>HTTP method: POST or PUT. |
 | `EVENT_WEBHOOK_URL` | empty | backup | secret, `_FILE` | <span id="event_webhook_url"></span>Address the events go to. |
-| `EXCLUDE_DELETE_EXISTING` | `false` | backup |  | <span id="exclude_delete_existing"></span>Delete what the archive holds for chats in any exclude list. |
+| `EXCLUDE_DELETE_EXISTING` | `false` | backup |  | <span id="exclude_delete_existing"></span>Delete what the archive holds for a chat whose exact id is in an exclude list that applies to it. |
 | `FILL_GAPS` | `false` | backup |  | <span id="fill_gaps"></span>Fill message id gaps after the startup backup and after each scheduled backup. |
 | `FLOOD_WAIT_LOG_THRESHOLD` | `10` | backup |  | <span id="flood_wait_log_threshold"></span>While fetching history, a first flood wait shorter than this many seconds is not logged. |
 | `FOLLOW_CHAT_MIGRATIONS` | `false` | backup |  | <span id="follow_chat_migrations"></span>When a tracked group becomes a supergroup, archive the supergroup too. |
@@ -130,7 +130,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `SESSION_PATH` | unset | backup |  | <span id="session_path"></span>Login file for the chat restore command. Prefer its flag. |
 | `SHOW_STATS` | `true` | viewer |  | <span id="show_stats"></span>false hides the statistics menu entry. |
 | `SKIP_MEDIA_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="skip_media_chat_ids"></span>Chats whose media is not downloaded. Their messages are still archived. |
-| `SKIP_MEDIA_DELETE_EXISTING` | `false` | backup |  | <span id="skip_media_delete_existing"></span>Delete media already downloaded from chats in SKIP_MEDIA_CHAT_IDS. |
+| `SKIP_MEDIA_DELETE_EXISTING` | `false` | backup |  | <span id="skip_media_delete_existing"></span>Delete media already downloaded from a chat whose exact id is in SKIP_MEDIA_CHAT_IDS. |
 | `SKIP_TOPIC_IDS` | empty | backup | list | <span id="skip_topic_ids"></span>Forum topics not archived, as chat:topic pairs. |
 | `SQLITE_PATH` | unset | backup |  | <span id="sqlite_path"></span>SQLite source file for the database copy command. Prefer its flag. |
 | `STATS_CALCULATION_HOUR` | `3` | viewer |  | <span id="stats_calculation_hour"></span>Hour, 0 to 23 in VIEWER_TIMEZONE, of the daily statistics run. |
