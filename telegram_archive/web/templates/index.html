@@ -2433,6 +2433,13 @@
         .chat-row .chat-row-line .account-tag {
             min-width: 0;
         }
+        /* The "+N" after the first account's chip (#999): never cut, in the
+           line's muted colour, since it stands for several accounts. */
+        .chat-row .chat-row-line .account-more {
+            flex-shrink: 0;
+            color: rgb(var(--tg-muted));
+            background: rgb(var(--tg-muted) / 0.10);
+        }
         /* The preview's sender ("Esme:", "You:") in the title's colour, the
            text after it in the line's muted one, as Telegram's list draws it. */
         .chat-row .chat-preview-sender {
@@ -6321,6 +6328,13 @@
         .media-open:focus {
             outline: none;
         }
+        /* The play button over a video's still fills its frame (#967). */
+        .video-open:focus {
+            outline: none;
+        }
+        .video-open:focus-visible {
+            box-shadow: inset 0 0 0 3px rgb(var(--tg-focus)), inset 0 0 0 5px rgb(var(--tg-bubble-fill, var(--tg-bg)));
+        }
         .media-open:focus-visible::after {
             content: '';
             position: absolute;
@@ -7204,6 +7218,14 @@
                                         <span class="tg-row-value">{{ currentLanguageName }}</span>
                                         <svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
                                     </button>
+                                    <!-- Install to the home screen, on a phone only (#992). -->
+                                    <button v-if="installAppRow" type="button" class="tg-row menu-row" @click="installApp()"
+                                        :aria-expanded="installPromptEvent ? null : (installHintOpen ? 'true' : 'false')">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 7v7"/><path d="m9 11 3 3 3-3"/></svg>
+                                        <span class="tg-row-label">{{ t('Install app') }}
+                                            <span v-if="installHintOpen" class="tg-row-sub">{{ t('In the browser, tap Share or the menu, then Add to Home Screen.') }}</span>
+                                        </span>
+                                    </button>
                                     <!-- Notifications: one switch, on subscribes and off
                                          unsubscribes. A browser that blocked them says so here
                                          instead of in a banner, with the switch disabled. -->
@@ -7314,13 +7336,14 @@
                                         <div v-if="row.heading" class="theme-group-title" role="presentation">{{ t(row.heading) }}</div>
                                         <button v-else type="button" @click="setTheme(row.theme.id)"
                                             :aria-pressed="currentTheme === row.theme.id ? 'true' : 'false'"
+                                            :aria-label="row.theme.id === 'system' ? t('Match system, now {theme}', { theme: t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }) : null"
                                             class="sheet-row menu-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-sm text-left transition hover:bg-tg-n700"
                                             :class="[currentTheme === row.theme.id ? 'bg-tg-n700/70 text-tg-ink' : 'text-tg-n300', row.theme.id === 'system' ? 'theme-row-system' : '']">
                                             <span class="theme-swatch" aria-hidden="true"
                                                 :style="{ '--sw-pane': row.theme.swatch.pane, '--sw-in': row.theme.swatch.in, '--sw-out': row.theme.swatch.out }"></span>
                                             <span class="theme-row-label flex-1 min-w-0">
                                                 <span class="block truncate">{{ t(row.theme.label) }}</span>
-                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') }} </span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
+                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') + ' ' }}</span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
                                             </span>
                                             <svg v-if="currentTheme === row.theme.id" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
                                         </button>
@@ -7606,8 +7629,14 @@
                         <!-- Empty state. A viewer restricted to archived chats has an
                              empty main list, so the Archived Chats row below must still
                              be reachable; the empty note yields to it. -->
-                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex justify-center py-10" role="status">
+                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex flex-col items-center gap-2 px-6 py-10 text-center" role="status">
                             <span class="pane-note-plain">{{ currentNav.filter === 'archived' ? t('No archived chats') : t('No chats yet') }}</span>
+                            <!-- An archive with no backup yet: the first chat appears only
+                                 after the backup service signs in to Telegram (#1009). -->
+                            <template v-if="currentNav.filter !== 'archived' && sidebarStatus.kind === 'never'">
+                                <span class="pane-note-plain">{{ t('Sign in to Telegram on the backup service to start the first backup.') }}</span>
+                                <a :href="FIRST_BACKUP_DOCS_URL" target="_blank" rel="noopener noreferrer" class="text-tg-accent-soft underline">{{ t('First backup guide') }}</a>
+                            </template>
                         </div>
                         <template v-else>
                             <!-- The first-run notifications prompt, shaped like a chat row as
@@ -7714,11 +7743,19 @@
                                         <p v-if="chat.preview" class="chat-row-sub text-tg-muted truncate flex-1 min-w-0" dir="auto"
                                             :title="chatListLine(chat)"><span v-if="chat.preview.sender" class="chat-preview-sender">{{ chat.preview.sender }}: </span>{{ chatPreviewText(chat.preview) }}</p>
                                         <p v-else class="chat-row-sub text-tg-muted truncate flex-1 min-w-0">{{ chatListLine(chat) }}</p>
-                                        <!-- At most 40% of the line, each chip yielding with an
-                                             ellipsis, so the subtitle keeps its room on a phone. -->
-                                        <span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips">
-                                            <span v-for="chip in chatAccountLabels(chat)" :key="chip.id"
-                                                class="account-tag" :style="accountTagStyle(chip.id)" :title="chip.label">{{ chip.label }}</span>
+                                        <!-- At most 40% of the line, so the subtitle keeps its room
+                                             on a phone. The first account's chip, and "+N" for the
+                                             others (#999): on a 360px phone three chips in that 40%
+                                             each cut to two letters. The tooltip and screen readers
+                                             get every name; the chat header and the info panel list
+                                             them all. -->
+                                        <span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips"
+                                            :title="chatAccountLabels(chat).map((chip) => chip.label).join(', ')">
+                                            <span class="account-tag" :style="accountTagStyle(chatAccountLabels(chat)[0].id)">{{ chatAccountLabels(chat)[0].label }}</span>
+                                            <template v-if="chatAccountLabels(chat).length > 1">
+                                                <span class="account-tag account-more" aria-hidden="true">+{{ chatAccountLabels(chat).length - 1 }}</span>
+                                                <span class="sr-only">{{ chatAccountLabels(chat).slice(1).map((chip) => chip.label).join(', ') }}</span>
+                                            </template>
                                         </span>
                                     </div>
                                 </div>
@@ -7764,6 +7801,10 @@
                                             <span v-if="row.chat.is_forum" :title="t('Forum')"><svg class="forum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/></svg><span class="sr-only">{{ t('Forum:') }} </span></span>{{ getChatName(row.chat) }}<span v-if="row.topic_title" class="text-tg-muted font-normal"> › {{ row.topic_title }}</span>
                                         </h3>
                                         <span v-if="isKeptDeletedAccount(row.chat)" class="chat-row-sub deleted-account-tag" :title="t('Deleted account')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke-width="2"/><path d="M4 21a8 8 0 0 1 12.5-6.6" stroke-width="2" stroke-linecap="round"/><path d="m17 17 4 4m0-4-4 4" stroke-width="2" stroke-linecap="round"/></svg><span class="truncate">{{ t('Deleted account') }}</span></span>
+                                        <!-- Which account the hit came from, as the chat rows say it,
+                                             only on an archive of more than one account (#996). -->
+                                        <span v-if="multiAccount && row.chat.account_id != null" class="account-tag shrink-0"
+                                            :style="accountTagStyle(Number(row.chat.account_id))" :title="accountLabel(row.chat.account_id)">{{ accountLabel(row.chat.account_id) }}</span>
                                         </div>
                                         <span class="text-xs text-tg-muted shrink-0" :title="formatDateTitle(row.date)">{{ formatDate(row.date) }}</span>
                                     </div>
@@ -8166,6 +8207,10 @@
                                         class="info-action">
                                         <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="flex-1 text-left">{{ t('What changed in this chat') }}</span>
+                                    </button>
+                                    <button type="button" @click="copyChatLink()" class="info-action">
+                                        <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                                        <span class="flex-1 text-left">{{ t('Copy chat link') }}</span>
                                     </button>
                                     <button v-if="!noDownload" type="button" @click="chatMenuOpen = false; exportChat()"
                                         class="info-action">
@@ -9139,9 +9184,7 @@
                                              round video, and the text opens under the player. -->
                                         <div v-else-if="msg.media?.type === 'video'">
                                             <div class="relative group media-frame"
-                                                :class="msg.mediaLoadFailed ? '' : 'cursor-pointer'"
-                                                :style="mediaFrameStyle(msg, index)"
-                                                @click="msg.mediaLoadFailed || openMedia(msg)">
+                                                :style="mediaFrameStyle(msg, index)">
                                                 <!-- A clip that fails to load flags its row (handleMediaError)
                                                      and the shared placeholder above takes its place. -->
                                                 <template v-if="!msg.mediaLoadFailed">
@@ -9152,14 +9195,18 @@
                                                         loading="lazy" class="pointer-events-none"
                                                         @load="noteNaturalSize(msg, $event.target.naturalWidth, $event.target.naturalHeight)"
                                                         @error="failVideoStill(msg)">
-                                                    <!-- Play overlay -->
-                                                    <div class="absolute inset-0 flex items-center justify-center bg-tg-scrim/20 group-hover:bg-tg-scrim/40 transition rounded-lg">
-                                                        <div class="w-14 h-14 bg-tg-on-scrim/90 rounded-full flex items-center justify-center shadow-lg">
+                                                    <!-- Play overlay: the frame's own button, so Tab reaches it,
+                                                         Enter and Space open the lightbox, and a screen reader
+                                                         names it. The transcript button stays its sibling. -->
+                                                    <button type="button" class="video-open absolute inset-0 w-full h-full flex items-center justify-center bg-tg-scrim/20 group-hover:bg-tg-scrim/40 transition rounded-lg cursor-pointer"
+                                                        :aria-label="t('Play video') + (isBubbleDeleted(msg) ? t(', deleted in Telegram') : '')"
+                                                        @click="openMedia(msg)">
+                                                        <div class="w-14 h-14 bg-tg-on-scrim/90 rounded-full flex items-center justify-center shadow-lg" aria-hidden="true">
                                                             <svg class="w-8 h-8 text-tg-scrim/80 ml-1" fill="currentColor" viewBox="0 0 24 24">
                                                                 <path d="M8 5v14l11-7z"/>
                                                             </svg>
                                                         </div>
-                                                    </div>
+                                                    </button>
                                                 </template>
                                                 <button v-if="!msg.mediaLoadFailed && hasTranscriptButton(msg)" type="button"
                                                     class="transcript-btn transcript-btn--overlay hit-40"
@@ -10512,9 +10559,10 @@
                                     :aria-checked="adminViewerForm.no_download ? 'false' : 'true'"
                                     @click="adminViewerForm.no_download = !adminViewerForm.no_download"></button>
                             </div>
+                            <p v-if="adminEditingId" id="admin-viewer-save-note" class="tg-note">{{ t('Save signs this viewer out on every device.') }}</p>
                             <div class="tg-dialog-actions !px-1">
                                 <button type="button" @click="cancelEdit" class="tg-text-btn">{{ t('Cancel') }}</button>
-                                <button type="submit" class="tg-text-btn">{{ adminEditingId ? t('Save') : t('Create') }}</button>
+                                <button type="submit" class="tg-text-btn" :aria-describedby="adminEditingId ? 'admin-viewer-save-note' : null">{{ adminEditingId ? t('Save') : t('Create') }}</button>
                             </div>
                         </form>
 
@@ -10640,7 +10688,7 @@
                                 <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.4 3.6a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                             </span>
                             <span class="min-w-0 flex-1">
-                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}</span>
+                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}<template v-if="auditSubject(log.action)">: <bdi>{{ auditSubject(log.action) }}</bdi></template></span>
                                 <span class="block truncate text-[13px] leading-[18px] text-tg-muted" :title="formatStamp(log.created_at, true)"><bdi>{{ auditWho(log) }}</bdi><template v-for="part in [t(AUDIT_ROLES[log.role] || log.role), auditRest(log)].filter(Boolean)" :key="part"> · {{ part }}</template></span>
                             </span>
                         </div>
@@ -11479,6 +11527,7 @@
                 const openAvatarAt = (list, index) => {
                     if (!list[index]) return
                     lightboxList.value = list
+                    lightboxTotal.value = 0
                     lightboxIndex.value = index
                     lightboxMedia.value = list[index]
                     showLightbox()
@@ -11652,6 +11701,29 @@
                     }
                 }
                 takeLinkFromUrl()
+                // An open chat has its own address (#952): /?chat=<ref>, and
+                // /?chat=<ref>&msg=<id> while the message link the page opened
+                // with stays on its chat, the form Copy message link writes. Only
+                // the current history entry changes (replaceState, with its
+                // state), so the Back guard still keeps a single entry. A reload,
+                // Back from another site and a copied address bring the chat back
+                // through takeLinkFromUrl above.
+                let addressLink = heldLink
+                const writeChatAddress = (chatRef) => {
+                    if (addressLink && addressLink.chat !== chatRef) addressLink = null
+                    const url = new URL(window.location.href)
+                    url.searchParams.delete('chat')
+                    url.searchParams.delete('msg')
+                    if (chatRef) {
+                        url.searchParams.set('chat', chatRef)
+                        if (addressLink?.msg) url.searchParams.set('msg', addressLink.msg)
+                    }
+                    if (url.href === window.location.href) return
+                    try {
+                        history.replaceState(history.state, '', url)
+                    } catch (e) { /* The address is a convenience; the chat stays open. */ }
+                }
+                watch(() => selectedChat.value?.ref, writeChatAddress)
                 const loginForm = ref({ username: '', password: '' })
                 const loginError = ref('')
                 const userRole = ref('')
@@ -12323,6 +12395,9 @@
                 const lightboxMedia = ref(null)  // Current media being viewed
                 const lightboxIndex = ref(0)    // Index in lightboxList array
                 const lightboxList = ref([])    // Current set of items for prev/next navigation
+                // The chat's total when the lightbox opened from the gallery: the
+                // counter says "1 of 120", not the 50 loaded so far (#988). 0 otherwise.
+                const lightboxTotal = ref(0)
 
                 // Get all viewable media messages (photos, videos, animations) for lightbox navigation
                 const mediaMessages = computed(() => {
@@ -12341,14 +12416,15 @@
                     return msg.media?.type === 'photo' || (msg.media?.type === 'document' && isImageDocument(msg))
                 }
 
-                // Check if media should show as video in lightbox
-                // Deliberately NOT video_note: round videos play in place in the
-                // message list and never open fullscreen, in this viewer as in every
-                // official client. Adding one to a lightbox ENTRY POINT without also
-                // adding an arm here renders a black modal, because the overlay is
-                // `<img v-if>` / `<video v-else-if>` with no `v-else`.
+                // Check if media should show as video in lightbox. A round video
+                // (video_note) plays here too, in the same square player, when the
+                // Photos & Videos tab opens it (#988): the tab counts it, so the
+                // viewer must reach it. In the message list it still plays in place.
+                // A lightbox ENTRY POINT needs an arm here, or it renders a black
+                // modal: the overlay is `<img v-if>` / `<video v-else-if>` with no
+                // `v-else`.
                 const isLightboxVideo = (msg) => {
-                    return msg.media?.type === 'video' || msg.media?.type === 'animation'
+                    return msg.media?.type === 'video' || msg.media?.type === 'animation' || msg.media?.type === 'video_note'
                 }
 
                 const loadChats = async (append = false) => {
@@ -13901,6 +13977,44 @@
                 const mainMenuPage = ref('main')
                 const mainMenuButton = ref(null)
 
+                // Install to the home screen (#992). The viewer ships a manifest,
+                // but nothing said so. On a phone the main menu offers it: Chrome
+                // and Edge on Android fire beforeinstallprompt, and the row opens
+                // that prompt; Safari on iOS never does, and the row shows the
+                // Share, then Add to Home Screen hint. A viewer already running
+                // as an installed app (display-mode: standalone) shows no row.
+                const installPromptEvent = ref(null)
+                const installHintOpen = ref(false)
+                const viewerInstalled = ref(
+                    !!window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true
+                )
+                const viewerOnPhone = !!window.matchMedia?.('(pointer: coarse) and (max-width: 767px)').matches
+                const installAppRow = computed(() => viewerOnPhone && !viewerInstalled.value)
+                const onBeforeInstallPrompt = (event) => {
+                    // Keep the browser's own mini bar away; the menu row asks instead.
+                    event.preventDefault()
+                    installPromptEvent.value = event
+                }
+                const installApp = async () => {
+                    const event = installPromptEvent.value
+                    if (!event) {
+                        installHintOpen.value = !installHintOpen.value
+                        return
+                    }
+                    // A prompt event works once.
+                    installPromptEvent.value = null
+                    installHintOpen.value = false
+                    try {
+                        await event.prompt()
+                        await event.userChoice
+                    } catch (e) { /* the browser refused: the hint still helps */ }
+                }
+                window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt)
+                window.addEventListener('appinstalled', () => {
+                    installPromptEvent.value = null
+                    viewerInstalled.value = true
+                })
+
                 // --- Color themes. A tiny script in <head> already set
                 // data-theme from localStorage/?theme= before first paint;
                 // this state drives the picker and persists the choice.
@@ -14432,6 +14546,19 @@
                     }
                 }
 
+                // The chat header's More actions: the chat's own address (#952).
+                const copyChatLink = async () => {
+                    chatMenuOpen.value = false
+                    if (!selectedChat.value) return
+                    const url = `${window.location.origin}/?chat=${encodeURIComponent(selectedChat.value.ref)}`
+                    try {
+                        await navigator.clipboard.writeText(url)
+                        showToast(t('Link copied'))
+                    } catch (e) {
+                        showToast(url)  // clipboard unavailable (http origin): show it instead
+                    }
+                }
+
                 // A notification click can arrive before initialization has loaded the
                 // chat list (the listener is registered before the first await below,
                 // so it hears clicks from the very start). Until the app can act on a
@@ -14625,6 +14752,62 @@
                     await link
                 }
 
+                // Auto-login via a share link. It runs on load and again when the
+                // address of an open page changes to #token= (#998), so a link
+                // pasted into an open sign-in page works without a reload. Prefer
+                // #token= so bearer-equivalent share tokens are not sent to
+                // servers/proxies in request logs.
+                const signInWithLinkToken = async () => {
+                    if (!isAuthenticated.value && authRequired.value) {
+                        const urlParams = new URLSearchParams(window.location.search)
+                        const hashParams = window.location.hash.startsWith('#')
+                            ? new URLSearchParams(window.location.hash.slice(1))
+                            : new URLSearchParams()
+                        const urlToken = hashParams.get('token') || urlParams.get('token')
+                        if (urlToken) {
+                            try {
+                                const tokenRes = await fetch('/auth/token', {
+                                    method: 'POST', credentials: 'include',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ token: urlToken }),
+                                })
+                                if (tokenRes.ok) {
+                                    const tokenData = await tokenRes.json()
+                                    if (tokenData.success) {
+                                        isAuthenticated.value = true
+                                        userRole.value = tokenData.role || 'token'
+                                        currentUsername.value = tokenData.username || ''
+                                        noDownload.value = !!tokenData.no_download
+                                    }
+                                } else if (tokenRes.status === 403) {
+                                    loginError.value = t('Share login is unavailable in this setup')
+                                } else if (tokenRes.status === 401) {
+                                    // The link reached a server that no longer takes it.
+                                    loginError.value = t('This link has expired or was revoked.')
+                                } else if (tokenRes.status === 429) {
+                                    loginError.value = t('Too many attempts. Try again later.')
+                                }
+                            } catch (e) { console.error('Token auto-login failed:', e) }
+                            // Remove token from URL to prevent leaking in browser history
+                            const cleanUrl = new URL(window.location)
+                            cleanUrl.searchParams.delete('token')
+                            cleanUrl.hash = ''
+                            window.history.replaceState({}, '', cleanUrl)
+                        }
+                    }
+                }
+
+                const onLinkTokenHashChange = async () => {
+                    const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : ''
+                    if (!new URLSearchParams(hash).get('token') || isAuthenticated.value) return
+                    loginError.value = ''
+                    await signInWithLinkToken()
+                    if (isAuthenticated.value) {
+                        await openInitialView()
+                        await initNotifications()
+                    }
+                }
+
                 // Auth check on mount
                 onMounted(async () => {
                     // Listen for notification clicks when app is already open.
@@ -14691,40 +14874,7 @@
                                 }
                             }
 
-                            // Auto-login via token URL. Prefer #token= so bearer-equivalent
-                            // share tokens are not sent to servers/proxies in request logs.
-                            if (!isAuthenticated.value && authRequired.value) {
-                                const urlParams = new URLSearchParams(window.location.search)
-                                const hashParams = window.location.hash.startsWith('#')
-                                    ? new URLSearchParams(window.location.hash.slice(1))
-                                    : new URLSearchParams()
-                                const urlToken = hashParams.get('token') || urlParams.get('token')
-                                if (urlToken) {
-                                    try {
-                                        const tokenRes = await fetch('/auth/token', {
-                                            method: 'POST', credentials: 'include',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ token: urlToken }),
-                                        })
-                                        if (tokenRes.ok) {
-                                            const tokenData = await tokenRes.json()
-                                            if (tokenData.success) {
-                                                isAuthenticated.value = true
-                                                userRole.value = tokenData.role || 'token'
-                                                currentUsername.value = tokenData.username || ''
-                                                noDownload.value = !!tokenData.no_download
-                                            }
-                                        } else if (tokenRes.status === 403) {
-                                            loginError.value = t('Share login is unavailable in this setup')
-                                        }
-                                    } catch (e) { console.error('Token auto-login failed:', e) }
-                                    // Remove token from URL to prevent leaking in browser history
-                                    const cleanUrl = new URL(window.location)
-                                    cleanUrl.searchParams.delete('token')
-                                    cleanUrl.hash = ''
-                                    window.history.replaceState({}, '', cleanUrl)
-                                }
-                            }
+                            await signInWithLinkToken()
 
                             checkingSession.value = false
                             if (isAuthenticated.value) {
@@ -14746,9 +14896,12 @@
                         loadingAuth.value = false
                     }
 
-                    // Initialize WebSocket and notifications (v5.0)
+                    // A #token= pasted into this open page signs in like a load does.
+                    window.addEventListener('hashchange', onLinkTokenHashChange)
+
+                    // Notifications (v5.0). The live-update socket follows the
+                    // session through its own watcher, so it is not opened here.
                     await initNotifications()
-                    initWebSocket()
 
                     // Initialization is far enough along to act on notification clicks:
                     // replay any click that arrived while the app was still loading.
@@ -14759,7 +14912,7 @@
                 })
 
                 // WebSocket initialization for real-time updates
-                const initWebSocket = () => {
+                const stopWebSocket = () => {
                     if (wsReconnectTimer) {
                         clearTimeout(wsReconnectTimer)
                         wsReconnectTimer = null
@@ -14769,6 +14922,30 @@
                         ws.close()
                         ws = null
                     }
+                }
+
+                // A handshake refused before it opened is most often a session
+                // that ended (the server answers 403). Ask once: an ended session
+                // goes back to sign-in instead of retrying every 5 seconds. A
+                // server that cannot answer keeps the retry, as before.
+                const sessionStillLive = async () => {
+                    try {
+                        const res = await fetch('/api/auth/check', { credentials: 'include' })
+                        if (!res.ok) return true
+                        const data = await res.json()
+                        if (data.authenticated) return true
+                        isAuthenticated.value = false
+                        return false
+                    } catch (e) {
+                        return true
+                    }
+                }
+
+                const initWebSocket = () => {
+                    stopWebSocket()
+                    // The server refuses /ws/updates before sign-in, so the
+                    // sign-in page opens no socket.
+                    if (!isAuthenticated.value) return
 
                     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
                     const wsUrl = `${protocol}//${window.location.host}/ws/updates`
@@ -14776,8 +14953,10 @@
                     try {
                         const socket = new WebSocket(wsUrl)
                         ws = socket
+                        let opened = false
 
                         socket.onopen = () => {
+                            opened = true
                             console.log('[WS] Connected to real-time updates')
                             // Subscribe to current chat if selected
                             if (selectedChat.value) {
@@ -14797,8 +14976,10 @@
                             }
                         }
 
-                        socket.onclose = () => {
+                        socket.onclose = async () => {
                             if (ws !== socket) return
+                            if (!opened && !(await sessionStillLive())) return
+                            if (ws !== socket || !isAuthenticated.value) return
                             console.log('[WS] Connection closed, reconnecting in 5s...')
                             wsReconnectTimer = setTimeout(initWebSocket, 5000)
                         }
@@ -14810,6 +14991,14 @@
                         console.warn('[WS] Failed to connect:', e)
                     }
                 }
+
+                // Signing in opens the socket once, without a reload; the
+                // session ending closes it.
+                const followSessionForLiveUpdates = (signedIn) => {
+                    if (signedIn) initWebSocket()
+                    else stopWebSocket()
+                }
+                watch(isAuthenticated, followSessionForLiveUpdates)
 
                 let deferredArrival = null
                 const recheckEditedMedia = async (row) => {
@@ -15383,6 +15572,7 @@
                 const AKOU_URL = 'https://github.com/GeiserX/akou'
                 // How to set up transcription, for Archive status when no server is set.
                 const TRANSCRIPTION_DOCS_URL = 'https://geiserx.github.io/Archive-TG/configuration/transcription/'
+                const FIRST_BACKUP_DOCS_URL = 'https://geiserx.github.io/Archive-TG/getting-started/first-backup/'
                 const transcriptPlaceholderBars = [6, 10, 14, 9, 16, 12, 7, 13, 18, 11, 8, 15, 10, 6, 12, 16, 9, 13, 7, 11]
                 const readTranscriptMap = (key) => {
                     try {
@@ -16636,40 +16826,46 @@
                     return (ext || 'file').slice(0, 3).toUpperCase()
                 }
 
+                // The Photos & Videos tab's loaded tiles in the media viewer's own
+                // shape, every one of them, round videos included: the viewer
+                // steps through exactly what the tab counts (#988).
+                const galleryLightboxList = () => {
+                    const viewable = mediaGalleryItems.value.filter(m =>
+                        m.type === 'photo' || m.type === 'video' || m.type === 'animation' || m.type === 'video_note'
+                    )
+                    return viewable.map(m => ({
+                        galleryItem: m,
+                        media: {
+                            type: m.type,
+                            // The server-built URL is the only way to the bytes now;
+                            // file_path stays as display data (getMediaDisplayName).
+                            url: m.media_url || null,
+                            file_path: m.file_path,
+                            file_name: m.file_name,
+                            width: m.width,
+                            height: m.height,
+                            mime_type: m.mime_type,
+                        },
+                        id: m.message_id,
+                        date: m.message_date,
+                        sender_name: m.sender_name,
+                        // The caption and the "deleted" tag with its date, as the chat shows them.
+                        text: m.text || '',
+                        is_deleted: !!m.is_deleted,
+                        deleted_at: m.deleted_at || null,
+                    }))
+                }
+
                 const openMediaItem = (item) => {
-                    // A round video has no fullscreen form, so the tile goes where the
-                    // voice tab's tiles go: to the message it belongs to. Before this
-                    // the click did nothing at all.
-                    if (item.type === 'video_note') {
-                        jumpToMessage(item)
-                        return
-                    }
-                    if (item.type === 'photo' || item.type === 'video' || item.type === 'animation') {
-                        const mediaList = mediaGalleryItems.value.filter(m =>
-                            m.type === 'photo' || m.type === 'video' || m.type === 'animation'
-                        )
-                        const idx = mediaList.indexOf(item)
-                        const mapped = mediaList.map(m => ({
-                            media: {
-                                type: m.type,
-                                // The server-built URL is the only way to the bytes now;
-                                // file_path stays as display data (getMediaDisplayName).
-                                url: m.media_url || null,
-                                file_path: m.file_path,
-                                file_name: m.file_name,
-                                width: m.width,
-                                height: m.height,
-                                mime_type: m.mime_type,
-                            },
-                            id: m.message_id,
-                            date: m.message_date,
-                            sender_name: m.sender_name,
-                            // The caption and the "deleted" tag with its date, as the chat shows them.
-                            text: m.text || '',
-                            is_deleted: !!m.is_deleted,
-                            deleted_at: m.deleted_at || null,
-                        }))
+                    // A round video opens in the viewer like any clip (#988): the tab
+                    // counts it, so the viewer's "of N" must reach it too.
+                    if (item.type === 'photo' || item.type === 'video' || item.type === 'animation' || item.type === 'video_note') {
+                        const mapped = galleryLightboxList()
+                        const idx = mapped.findIndex(entry => entry.galleryItem === item)
                         lightboxList.value = mapped
+                        // The chat's total from the tab's counts, not the pages loaded so
+                        // far; Next loads the next page at the last loaded item (#988).
+                        lightboxTotal.value = Math.max(mediaGalleryCounts.value.photos || 0, mapped.length)
                         const startIdx = idx >= 0 ? idx : 0
                         lightboxIndex.value = startIdx
                         lightboxMedia.value = mapped[startIdx]
@@ -21015,6 +21211,7 @@
                         (msg.media?.type === 'document' && isImageDocument(msg))) {
                         lightboxList.value = []
                         lightboxMedia.value = msg
+                        lightboxTotal.value = 0
                         lightboxIndex.value = mediaMessages.value.findIndex(m => m.id === msg.id && m.chat_id === msg.chat_id)
                         showLightbox()
                     } else {
@@ -21040,6 +21237,7 @@
                     lightboxOpen.value = false
                     lightboxMedia.value = null
                     lightboxList.value = []
+                    lightboxTotal.value = 0
                     lightboxZoom.value = 1
                     lightboxPanX.value = 0
                     lightboxPanY.value = 0
@@ -21065,16 +21263,38 @@
                     }
                 }
 
-                const lightboxNext = () => {
+                // Past the gallery's last loaded tile, Next loads its next page (#988).
+                // A page that adds nothing is tried again, up to three. A press
+                // while a page is on its way does nothing: the grid may be loading it.
+                const lightboxNext = async () => {
                     const list = lightboxList.value.length > 0 ? lightboxList.value : mediaMessages.value
                     if (lightboxIndex.value < list.length - 1) {
                         lightboxIndex.value++
                         lightboxMedia.value = list[lightboxIndex.value]
                         resetLightboxZoom()
+                        return
                     }
+                    if (!lightboxTotal.value || lightboxTotal.value <= list.length) return
+                    const shown = lightboxMedia.value
+                    let longer = list
+                    for (let page = 0; page < 3 && longer.length <= list.length && mediaGalleryHasMore.value; page++) {
+                        if (mediaGalleryLoading.value) return
+                        await loadMediaGallery(true)
+                        if (!lightboxOpen.value || lightboxMedia.value !== shown) return
+                        longer = galleryLightboxList()
+                    }
+                    if (longer.length <= list.length) {
+                        // The counts promised more than the gallery holds: say what is there.
+                        lightboxTotal.value = list.length
+                        return
+                    }
+                    lightboxList.value = longer
+                    lightboxIndex.value++
+                    lightboxMedia.value = longer[lightboxIndex.value]
+                    resetLightboxZoom()
                 }
 
-                const lightboxCount = computed(() => (lightboxList.value.length || mediaMessages.value.length))
+                const lightboxCount = computed(() => Math.max(lightboxTotal.value, lightboxList.value.length || mediaMessages.value.length))
 
                 // ---- Media viewer zoom -----------------------------------------
                 // Pictures zoom, pan and pinch. Videos keep their native controls,
@@ -21228,7 +21448,7 @@
                     await nextTick()
                     if (!jump.current()) return
                     const row = findMessageElement(messageId)
-                    const target = row?.querySelector('.media-open') || row
+                    const target = row?.querySelector('.media-open, .video-open') || row
                     if (!target) return
                     if (target === row && !row.hasAttribute('tabindex')) row.setAttribute('tabindex', '-1')
                     target.focus({ preventScroll: true })
@@ -23467,6 +23687,22 @@
                 // the words come from the part before it.
                 const auditAction = (action) => String(action || '').split(':')[0]
                 const auditWords = (action) => t(AUDIT_WORDS[auditAction(action)] || auditAction(action).replace(/_/g, ' '))
+                // What a change was about (#972): a viewer's username, a setting's
+                // key, or a share token, which reads as its label while the token
+                // still exists and as its id after. An archived name: never
+                // translated. Other actions (sessions_ended_all:kept_current) keep
+                // only their words.
+                const auditSubject = (action) => {
+                    const text = String(action || '')
+                    const at = text.indexOf(':')
+                    if (at < 0) return ''
+                    const base = text.slice(0, at)
+                    const subject = text.slice(at + 1)
+                    if (base.startsWith('token_')) {
+                        return adminTokens.value.find((token) => String(token.id) === subject)?.label || subject
+                    }
+                    return base.startsWith('viewer_') || base.startsWith('setting_') ? subject : ''
+                }
                 const auditFamily = (action) => {
                     const base = auditAction(action)
                     if (base === 'login_failed' || base === 'token_auth_failed') return 'failed'
@@ -23559,6 +23795,17 @@
                     await Promise.all([loadAccounts(), loadAdminViewers(), loadAdminChats(), loadAdminAudit(), loadAdminTokens()])
                 }
 
+                // A 401 from an admin call means this session ended: another
+                // sign-in pushed it out, or a logout in another tab ended it. Go
+                // back to sign-in like every other 401 (see the isAuthenticated
+                // watch); the form says so too, in case that reload is held back.
+                // A 403 ("Admin access required") keeps the server's own words.
+                const adminSessionEnded = (res) => {
+                    if (res.status !== 401) return false
+                    isAuthenticated.value = false
+                    return true
+                }
+
                 const saveViewer = async () => {
                     adminError.value = ''
                     const chatRefs = adminViewerForm.value.allowed_chat_refs
@@ -23588,6 +23835,10 @@
                                 headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify(body)
                             })
+                        }
+                        if (adminSessionEnded(res)) {
+                            adminError.value = t('Your session ended. Sign in again.')
+                            return
                         }
                         if (!res.ok) {
                             const err = await res.json()
@@ -23623,9 +23874,13 @@
                     const sure = await askConfirm({ title: t('Delete viewer'), body: t('Delete viewer {name}? Their sessions end.', { name: viewer.username }), action: t('Delete') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
+                        const res = await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminViewers()
                     } catch (e) { adminError.value = t('Failed to delete') }
                 }
@@ -23671,6 +23926,10 @@
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify(body)
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         if (!res.ok) {
                             const err = await res.json()
                             adminTokenError.value = err.detail || t('Failed to create token')
@@ -23688,11 +23947,15 @@
                     const sure = await askConfirm({ title: t('Revoke share token'), body: t('Revoke {name}? The link stops working; the token stays in the list.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Revoke') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
+                        const res = await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
                             method: 'PUT', credentials: 'include',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ is_revoked: true })
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminTokens()
                     } catch (e) { console.error('Failed to revoke token:', e) }
                 }
@@ -23701,9 +23964,13 @@
                     const sure = await askConfirm({ title: t('Delete share token'), body: t('Delete {name} for good? The link stops working.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Delete') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
+                        const res = await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminTokens()
                     } catch (e) { console.error('Failed to delete token:', e) }
                 }
@@ -23724,6 +23991,10 @@
                         const res = await fetch(`/api/admin/sessions/end-all?keep_current=${keepCurrent ? 'true' : 'false'}`, {
                             method: 'POST', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminSessionsError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}))
                             adminSessionsError.value = err.detail || t('Failed to end sessions')
@@ -24365,6 +24636,7 @@
                     adminAuditFilter,
                     adminAuditRows,
                     auditWords,
+                    auditSubject,
                     auditFamily,
                     auditWho,
                     auditRest,
@@ -24547,6 +24819,7 @@
                     folderTab,
                     showArchived,
                     copyMessageLink,
+                    copyChatLink,
                     getForwardOriginChat,
                     openForwardOrigin,
                     showChangesFeed,
@@ -24588,6 +24861,10 @@
                     chatMenuOpen,
                     mainMenuOpen,
                     mainMenuPage,
+                    installAppRow,
+                    installHintOpen,
+                    installPromptEvent,
+                    installApp,
                     mainMenuButton,
                     toggleMainMenu,
                     closeMainMenu,
@@ -24613,6 +24890,7 @@
                     formatClock,
                     transcriptionEngineLink,
                     TRANSCRIPTION_DOCS_URL,
+                    FIRST_BACKUP_DOCS_URL,
                     statusDiskTotal,
                     changesUnseenCount,
                     notificationsAvailable,

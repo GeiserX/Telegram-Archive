@@ -1,4 +1,9 @@
-"""Share-token sign-in explains a 403: the server refuses share links where their session could not sign in."""
+"""Share-token sign-in explains every refusal.
+
+A 403: the server refuses share links where their session could not sign in.
+A 401 on a ``#token=`` link: the link expired or was revoked (#970). A 429: the
+per-IP rate limit. The token leaves the address in every case.
+"""
 
 import json
 
@@ -6,6 +11,8 @@ from test_frontend_audit_fixes import INDEX_HTML, _matching_closing_brace
 from test_frontend_bootstrap import _run_setup_program
 
 UNAVAILABLE = "Share login is unavailable in this setup"
+EXPIRED_LINK = "This link has expired or was revoked."
+RATE_LIMITED = "Too many attempts. Try again later."
 
 _LOGIN_PRELUDE = """
 const ref = (value) => ({ value })
@@ -55,14 +62,17 @@ const userRole = ref('')
 const currentUsername = ref('')
 const noDownload = ref(false)
 const urlToken = 'share'
-const window = { location: new URL('https://archive.example/#token=share'), history: { replaceState() {} } }
-const fetch = async () => ({ ok: false, status: STATUS })
+const CLEANED = []
+const window = { location: new URL('https://archive.example/#token=share'), history: { replaceState(_s, _t, url) { CLEANED.push(String(url)) } } }
+const fetch = async () => ({ ok: false, status: STATUS, json: async () => ({ detail: 'Invalid or expired token' }) })
 """
-    for status, expected in ((403, UNAVAILABLE), (401, "")):
+    for status, expected in ((403, UNAVAILABLE), (401, EXPIRED_LINK), (429, RATE_LIMITED)):
         out = _run_setup_program(
             html,
             (),
             f"const STATUS = {status}\n" + prelude,
-            ";(async () => {\n" + block + "\nconsole.log(JSON.stringify(loginError.value))\n})()",
+            ";(async () => {\n"
+            + block
+            + "\nconsole.log(JSON.stringify({ error: loginError.value, cleaned: CLEANED }))\n})()",
         )
-        assert out == expected, status
+        assert out == {"error": expected, "cleaned": ["https://archive.example/"]}, status

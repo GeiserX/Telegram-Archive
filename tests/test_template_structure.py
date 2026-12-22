@@ -15,7 +15,10 @@ the late modals and the toast included — sits inside ``#app``. It fails on
 the exact 8.3.0 template.
 """
 
+import json
 import os
+import shutil
+import subprocess
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -189,3 +192,65 @@ def test_the_toast_wraps_between_words():
     assert "break-all" not in toast
     assert "break-words" in toast
     assert "w-max" in toast.split()
+
+
+class _OpenMediaAuditor(HTMLParser):
+    """Collect every element whose click handler opens the media viewer."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.openers: list[tuple[int, str, dict]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if "openMedia(" in (attributes.get("@click") or "") + (attributes.get("@click.stop") or ""):
+            self.openers.append((self.getpos()[0], tag, attributes))
+
+    handle_startendtag = handle_starttag
+
+
+def _media_openers(source: str) -> list[tuple[int, str, dict]]:
+    auditor = _OpenMediaAuditor()
+    auditor.feed(source)
+    auditor.close()
+    return auditor.openers
+
+
+def test_every_media_opener_is_a_named_keyboard_control():
+    # #967: the video bubble was a bare <div @click>: Tab skipped it and a
+    # screen reader had no name for it. Photos and GIFs were real buttons.
+    bad = []
+    for line, tag, attributes in _media_openers(TEMPLATE.read_text(encoding="utf-8")):
+        keyboard = tag == "button" or (attributes.get("role") == "button" and "tabindex" in attributes)
+        named = "aria-label" in attributes or ":aria-label" in attributes
+        if not (keyboard and named):
+            bad.append(f"line {line}: <{tag}> opens media but is not a named button")
+    assert bad == [], "\n".join(bad)
+
+
+def test_the_media_opener_check_can_fail():
+    assert _media_openers('<div class="frame" @click="msg.mediaLoadFailed || openMedia(msg)"></div>')
+    assert _media_openers('<button type="button" :aria-label="t(\'Open photo\')" @click="openMedia(msg)"></button>')
+
+
+def test_the_video_bubble_is_named_play_video():
+    html = TEMPLATE.read_text(encoding="utf-8")
+    start = html.index("<div v-else-if=\"msg.media?.type === 'video'\">")
+    openers = _media_openers(html[start : start + 6000])
+    assert openers, "the video bubble has no element that opens the lightbox"
+    line, tag, attributes = openers[0]
+    expression = attributes.get(":aria-label")
+    assert tag == "button" and expression, f"the video opener is <{tag}> with no accessible name"
+    node = shutil.which("node")
+    names = []
+    for deleted in (False, True):
+        script = (
+            "const t = (key) => key;\n"
+            f"const isBubbleDeleted = () => {json.dumps(deleted)};\n"
+            f"const msg = {{ is_deleted: {json.dumps(deleted)}, media: {{ type: 'video' }} }};\n"
+            f"process.stdout.write(JSON.stringify(({expression})));\n"
+        )
+        result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        assert result.returncode == 0, result.stderr
+        names.append(json.loads(result.stdout))
+    assert names == ["Play video", "Play video, deleted in Telegram"]
