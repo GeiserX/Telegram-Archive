@@ -1625,10 +1625,20 @@ async fn pending_index_keeps_alembic_current_stdout_stable() {
     let f = Fixture::new();
     f.migrate();
     drop_event_index(&f).await;
+    let (status, notice) = alembic_current(&f);
+    assert_eq!(status, "044 (head)\n");
+    assert!(
+        notice.contains("1 index pending: ix_message_versions_event_at\n"),
+        "{notice}"
+    );
+}
+
+#[cfg(unix)]
+fn alembic_current(f: &Fixture) -> (String, String) {
     let bin = Path::new(env!("CARGO_BIN_EXE_telegram-archive"))
         .parent()
         .unwrap();
-    let (status, notice) = invoke(
+    invoke(
         Command::new("/bin/sh")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -1640,12 +1650,21 @@ async fn pending_index_keeps_alembic_current_stdout_stable() {
             .env("PYTHON_DOTENV_DISABLED", "1")
             .env("DATABASE_URL", "sqlite:///backups/telegram_backup.db"),
         0,
-    );
-    assert_eq!(status, "044 (head)\n");
-    assert!(
-        notice.contains("1 index pending: ix_message_versions_event_at\n"),
-        "{notice}"
-    );
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unstamped_archive_keeps_alembic_current_stdout_empty() {
+    let f = Fixture::new();
+    f.migrate();
+    let pool = f.db().await;
+    sqlx::query("DROP TABLE alembic_version").execute(&pool).await.unwrap();
+    pool.close().await;
+    assert_eq!(f.run(&["migrate", "--status"], 0), "unstamped\n");
+    let (stdout, stderr) = alembic_current(&f);
+    assert_eq!(stdout, "");
+    assert!(stderr.lines().any(|line| line == "unstamped"), "{stderr}");
 }
 
 #[test]
