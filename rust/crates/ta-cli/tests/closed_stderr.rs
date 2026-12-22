@@ -35,6 +35,13 @@ const FRESH: Settings = &[("BACKUP_PATH", "fresh")];
 /// Every command of the binary needs a row.
 const COMMANDS: &[(&str, &str, Settings, i32, &str)] = &[
     ("auth", "", NONE, 1, ""),
+    (
+        "auth import-telethon",
+        "--from absent.session",
+        LOGIN,
+        1,
+        "",
+    ),
     ("backup", "", LOGIN, 1, ""),
     ("schedule", "", LOGIN, 1, ""),
     ("fill-gaps", "", LOGIN, 1, ""),
@@ -157,19 +164,31 @@ fn result(
     (code, stdout.replace(path.to_str().unwrap(), "<dir>"))
 }
 
-/// The viewer's exit code and stdout after a stop signal.
-fn serve(mut cmd: Command, port: u16) -> (Option<i32>, String) {
-    let mut viewer = cmd.spawn().unwrap();
-    if wait_until_healthy(&mut viewer, port) {
-        let stop = format!("kill -TERM {}", viewer.id());
-        let stopped = Command::new("sh").args(["-c", &stop]).status().unwrap();
-        assert!(stopped.success());
+/// Stops and reaps the viewer, however its row ends.
+struct Viewer(Child);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    let output = viewer.wait_with_output().unwrap();
-    (
-        output.status.code(),
-        String::from_utf8(output.stdout).unwrap(),
-    )
+}
+
+/// The viewer's exit code and stdout after a stop signal. There is no exit
+/// code when it never answered.
+fn serve(mut cmd: Command, port: u16) -> (Option<i32>, String) {
+    let mut viewer = Viewer(cmd.spawn().unwrap());
+    if !becomes_healthy(&mut viewer.0, port) {
+        return (None, "the viewer never answered".into());
+    }
+    let stop = format!("kill -TERM {}", viewer.0.id());
+    let stopped = Command::new("sh").args(["-c", &stop]).status().unwrap();
+    assert!(stopped.success());
+    let code = viewer.0.wait().unwrap().code();
+    let mut stdout = String::new();
+    let mut pipe = viewer.0.stdout.take().unwrap();
+    pipe.read_to_string(&mut stdout).unwrap();
+    (code, stdout)
 }
 
 /// An exit code of 0 is no result when the viewer never answered.
@@ -180,12 +199,16 @@ fn a_viewer_that_exits_before_it_answers_has_no_exit_code() {
     assert_eq!(serve(cmd, 9).0, None);
 }
 
-/// Whether the viewer answers a request, or has already exited.
-fn wait_until_healthy(viewer: &mut Child, port: u16) -> bool {
+/// Whether the viewer answers a health request before it exits or a minute
+/// passes.
+fn becomes_healthy(viewer: &mut Child, port: u16) -> bool {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while viewer.try_wait().unwrap().is_none() {
+    while Instant::now() < deadline && viewer.try_wait().unwrap().is_none() {
         let mut answer = String::new();
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let patience = Some(Duration::from_secs(5));
+            stream.set_read_timeout(patience).unwrap();
+            stream.set_write_timeout(patience).unwrap();
             let _ = stream.write_all(
                 b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             );
@@ -194,7 +217,6 @@ fn wait_until_healthy(viewer: &mut Child, port: u16) -> bool {
         if answer.starts_with("HTTP/1.1 200") {
             return true;
         }
-        assert!(Instant::now() < deadline, "the viewer never became healthy");
         thread::sleep(Duration::from_millis(50));
     }
     false

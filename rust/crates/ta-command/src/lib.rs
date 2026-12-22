@@ -22,7 +22,6 @@ pub use num_bigint::BigInt as Integer;
 use clap::error::ErrorKind;
 use std::{
     ffi::OsString,
-    fs,
     io::{self, Write},
 };
 use ta_config::{Config, ConfigError, LogLevel};
@@ -110,8 +109,9 @@ fn startup(
         }
         _ => return Err(unknown()),
     };
-    // Complete the settings and report their warnings before the first step
-    // that can stop the command, a usage error included.
+    // Complete the settings and report their warnings before anything stops
+    // the command, a usage error included. As in 9.x, the folders of
+    // --data-dir exist before the search for .env, which can start in them.
     let folders = data_dir.map(|path| env.data_dir(&path)).transpose();
     let loaded = match &command {
         Ok(None) => Ok(()),
@@ -121,9 +121,7 @@ fn startup(
         writeln!(err, "warning: {warning}")?;
     }
     let command = command?;
-    for folder in folders?.into_iter().flatten() {
-        fs::create_dir_all(folder)?;
-    }
+    folders?;
     let Some(command) = command else {
         let help = args::parser(module == "export_backup").render_help();
         write!(out, "{help}")?;

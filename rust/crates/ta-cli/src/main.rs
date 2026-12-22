@@ -125,9 +125,13 @@ fn main() -> ExitCode {
     });
     let health = ta_cli::legacy_command(&args).filter(|(_, name, _)| *name == "check-health");
     let early = role == Role::Backup
-        && ((args.is_empty() && ta_cli::entry_point().is_none())
-            || (reads_argv && ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0))
-            || health.is_some());
+        && (health.is_some()
+            || reads_argv
+                && match ta_command::parse(&args) {
+                    // Without a command, 9.x prints the help.
+                    Ok(cli) => cli.command.is_none(),
+                    Err(error) => error.exit_code() == 0,
+                });
     let env = if early {
         let settings = if let Some((_, _, options)) = health {
             // The probe reads the heartbeat path the scheduler writes.

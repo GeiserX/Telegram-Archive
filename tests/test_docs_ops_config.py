@@ -21,9 +21,22 @@ HEALTH_RS = ROOT / "rust" / "crates" / "ta-viewer" / "src" / "health.rs"
 
 
 def rust_strings(source: str, place: str, count: int = 1) -> list[str]:
-    """The first string literals after ``place``, which must occur once in ``source``."""
+    """The first string literals after ``place``, which must occur once in ``source``.
+
+    A place that opens a block with ``{`` ends where that block does.
+    """
     assert source.count(place) == 1, f"{place!r} occurs {source.count(place)} times"
-    return re.findall(r'"([^"\\]*)"', source.split(place)[1])[:count]
+    body = source.split(place)[1]
+    if place.endswith("{"):
+        depth = 1
+        for end, char in enumerate(body):
+            depth += {"{": 1, "}": -1}.get(char, 0)
+            if not depth:
+                body = body[:end]
+                break
+    found = re.findall(r'"([^"\\]*)"', body)[:count]
+    assert len(found) == count, f"{place!r} holds {len(found)} of {count} messages"
+    return found
 
 
 def test_upgrading_does_not_target_9_14_2_alone():
@@ -91,36 +104,39 @@ def test_troubleshooting_splits_db_type_and_database_url_errors():
 
 def _assert_index_message(up_text: str, migrate: str) -> None:
     """The guide quotes the one line that every index build prints, in full."""
-    messages = {
-        re.sub(r" on (\{table\}|media_transcripts)\.", " on <table>.", message).replace("{name}", "<name>")
-        for message in re.findall(r'"(Building index [^"]*)"', migrate)
-    }
-    assert len(messages) == 1, f"the index builds print different lines: {messages}"
-    assert set(re.findall(r"`(Building index [^`]*)`", up_text)) == messages
+    (quoted,) = set(re.findall(r"`(Building index [^`]*)`", up_text))
+    tables = ["{table}"]
+    # PostgreSQL builds its one index on its own, so it has its own line.
+    if "CREATE INDEX CONCURRENTLY" in migrate:
+        tables.append("media_transcripts")
+    for table in tables:
+        printed = quoted.replace("<name>", "{name}").replace("<table>", table)
+        assert f'"{printed}"' in migrate, f"no index build prints {printed!r}"
 
 
 def test_upgrading_quotes_the_whole_index_message():
     up, migrate = UPGRADING.read_text(encoding="utf-8"), MIGRATE_RS.read_text(encoding="utf-8")
     _assert_index_message(up, migrate)
-    # Controls: only the ending differs, in the guide or in one source message.
+    # Control: the guide differs in its ending only.
     with pytest.raises(AssertionError):
         _assert_index_message(up.replace("Do not stop it.`", "Do not stop.`"), migrate)
-    pg = '"Building index {name} on media_transcripts. This can take several minutes on large archives."'
-    with pytest.raises(AssertionError):
-        _assert_index_message(up, migrate + pg)
-    # Control: PostgreSQL's builder starts its line with another word.
-    landed = '''
-        "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
-        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at"'''
-    _assert_index_message(up, migrate + landed)
-    with pytest.raises(AssertionError):
-        _assert_index_message(up, migrate + landed.replace("Building", "Creating"))
+    # Controls: each builder's line differs in its first word, or its ending.
+    if "CREATE INDEX CONCURRENTLY" not in migrate:
+        migrate += '''
+            "Building index {name} on media_transcripts. This can take several minutes on large archives. Do not stop it."
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_media_transcripts_event_at"'''
+    _assert_index_message(up, migrate)
+    for table in ("{table}", "media_transcripts"):
+        line = f"Building index {{name}} on {table}. This can take several minutes on large archives. Do not stop it."
+        for changed in (line.replace("Building", "Creating"), line.replace(" Do not stop it.", "")):
+            with pytest.raises(AssertionError):
+                _assert_index_message(up, migrate.replace(line, changed))
 
 
 # The branch of EventWebhook::validate that refuses each setting.
 WEBHOOK_BRANCHES = {
     "EVENT_WEBHOOK_URL": "if !valid_url {",
-    "EVENT_WEBHOOK_METHOD": "if !matches!(self.method.as_str(),",
+    "EVENT_WEBHOOK_METHOD": 'if !matches!(self.method.as_str(), "POST" | "PUT") {',
     "EVENT_WEBHOOK_HEADERS": "serde_json::from_str(headers)",
     "EVENT_WEBHOOK_EVENTS": "if requested.is_empty() ||",
     "EVENT_WEBHOOK_CHAT_IDS": '.ids("EVENT_WEBHOOK_CHAT_IDS")',
@@ -128,7 +144,7 @@ WEBHOOK_BRANCHES = {
 
 
 def _assert_webhook_message(name: str, services: str, wh_text: str) -> None:
-    message = next(m for m in rust_strings(services, WEBHOOK_BRANCHES[name], 3) if " " in m)
+    (message,) = rust_strings(services, WEBHOOK_BRANCHES[name])
     assert message.startswith(f"{name} ")
     ending = re.search(r"logs one warning that names the variable and ends with `([^`]+)`", wh_text)
     assert ending and message.endswith(f", {ending[1]}"), message
@@ -148,8 +164,9 @@ def test_webhook_warning_matches_its_branch(name):
 MEDIA_BRANCHES = {"Left alone:": "if r.kept > 0 {", "Placeholders:": "if r.placeholders > 0 {"}
 
 
-def _assert_media_line(branch: str, integrity: str, cli_text: str) -> None:
-    label, note = rust_strings(integrity, branch, 2)
+def _assert_media_line(label: str, integrity: str, cli_text: str) -> None:
+    printed, note = rust_strings(integrity, MEDIA_BRANCHES[label], 2)
+    assert printed == label
     lines = [re.sub(r"\s+", " ", line).strip() for line in cli_text.splitlines()]
     assert f"{label} <n> {note.strip()}" in lines
 
@@ -157,13 +174,13 @@ def _assert_media_line(branch: str, integrity: str, cli_text: str) -> None:
 @pytest.mark.parametrize("label", MEDIA_BRANCHES)
 def test_check_media_line_matches_its_branch(label):
     integrity, cli_text = INTEGRITY_RS.read_text(encoding="utf-8"), CLI.read_text(encoding="utf-8")
-    _assert_media_line(MEDIA_BRANCHES[label], integrity, cli_text)
+    _assert_media_line(label, integrity, cli_text)
     # Control: only this branch's note changes.
     start = integrity.index(MEDIA_BRANCHES[label])
     changed = integrity[:start] + integrity[start:].replace(')",', ', changed)",', 1)
     with pytest.raises(AssertionError):
-        _assert_media_line(MEDIA_BRANCHES[label], changed, cli_text)
+        _assert_media_line(label, changed, cli_text)
     # Control: the branch prints nothing.
     emptied = integrity[: start + len(MEDIA_BRANCHES[label])] + integrity[integrity.index("\n    }\n", start) :]
     with pytest.raises(AssertionError):
-        _assert_media_line(MEDIA_BRANCHES[label], emptied, cli_text)
+        _assert_media_line(label, emptied, cli_text)

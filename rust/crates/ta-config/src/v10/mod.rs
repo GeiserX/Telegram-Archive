@@ -50,6 +50,10 @@ pub struct Loaded {
     // Transport names read from the settings file, with that source. The
     // report drops sources without a value, so keep them for migrate.
     transport_files: Values,
+    // For database_warnings: what the settings file search reported, and the
+    // database settings under the names they were given.
+    discovery: Vec<String>,
+    database: Values,
 }
 
 static STARTUP: OnceLock<Loaded> = OnceLock::new();
@@ -140,6 +144,14 @@ impl Loaded {
         self.report.warnings.extend(viewer.warnings);
         self.report.values.extend(viewer.values);
         self.report
+    }
+    /// The warnings for a command that uses only the database, as if the
+    /// settings had been loaded for it.
+    pub fn database_warnings(&self) -> Vec<String> {
+        let database = Self::from_values(self.report.role, self.database.clone(), true);
+        let mut warnings = self.discovery.clone();
+        warnings.extend(database.report.warnings);
+        warnings
     }
     pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
@@ -247,6 +259,7 @@ impl Loaded {
             from_file: Default::default(),
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
+        let discovery = report.warnings.clone();
         // Private launcher controls come only from the process, never dotenv.
         let from_process = |key: &str| report.sources.get(key).is_some_and(|s| s == "environment");
         let mut controls = [
@@ -290,13 +303,15 @@ impl Loaded {
                 }
             }
         }
+        let mut database = input.clone();
+        database.retain(|name, _| {
+            name == "BACKUP_PATH"
+                || name.starts_with("DB_")
+                || name.starts_with("DATABASE_")
+                || name.starts_with("POSTGRES_")
+        });
         if database_only {
-            input.retain(|name, _| {
-                name == "BACKUP_PATH"
-                    || name.starts_with("DB_")
-                    || name.starts_with("DATABASE_")
-                    || name.starts_with("POSTGRES_")
-            });
+            input = database.clone();
         }
         let mut migration: Values = input
             .iter()
@@ -332,6 +347,8 @@ impl Loaded {
             controls,
             migration,
             transport_files,
+            discovery,
+            database,
         }
     }
 

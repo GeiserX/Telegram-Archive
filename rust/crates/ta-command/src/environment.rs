@@ -28,7 +28,10 @@ enum Source {
     /// Look for a .env file from this folder upwards at startup.
     Dotenv(PathBuf),
     /// The loader has read every source. These are its warnings.
-    Loaded(Vec<String>),
+    Loaded {
+        all: Vec<String>,
+        database: Vec<String>,
+    },
 }
 
 impl Environment {
@@ -71,20 +74,26 @@ impl Environment {
     /// prints those warnings, so the caller must not.
     pub fn from_loaded(loaded: &Loaded) -> Self {
         Self {
-            source: Source::Loaded(loaded.report.warnings.clone()),
+            source: Source::Loaded {
+                all: loaded.report.warnings.clone(),
+                database: loaded.database_warnings(),
+            },
             ..Self::from_map(loaded.effective())
         }
     }
 
-    /// The loader's warnings. Given values go through the loader's own
-    /// validation here, so both ways to start a command report the same.
+    /// The loader's warnings that apply to this command: none for help, and
+    /// only those about the database for a migration. Given values go through
+    /// the loader's own validation here, so both ways to start report the same.
     pub(crate) fn warnings(&self, command: &HandlerResult<Option<Command>>) -> Vec<String> {
+        if matches!(command, Ok(None)) {
+            return vec![];
+        }
         let database_only = matches!(command, Ok(Some(Command::Migrate { .. })));
         match &self.source {
-            Source::Loaded(warnings) => warnings.clone(),
-            // Help does not depend on the settings.
-            _ if matches!(command, Ok(None)) => vec![],
-            _ => {
+            Source::Loaded { database, .. } if database_only => database.clone(),
+            Source::Loaded { all, .. } => all.clone(),
+            Source::Given | Source::Dotenv(_) => {
                 Loaded::from_values(Role::Backup, self.values.clone(), database_only)
                     .report
                     .warnings
@@ -100,14 +109,15 @@ impl Environment {
         &self.values
     }
 
-    /// Select the folders of `--data-dir`. The caller creates them.
-    pub(crate) fn data_dir(&mut self, path: &str) -> io::Result<[PathBuf; 2]> {
+    /// Select and create the folders of `--data-dir`.
+    pub(crate) fn data_dir(&mut self, path: &str) -> io::Result<()> {
         let (backup, session) = data_dir_paths(path)?;
         self.values
             .insert("BACKUP_PATH".into(), backup.to_string_lossy().into_owned());
         self.values
             .insert("SESSION_DIR".into(), session.to_string_lossy().into_owned());
-        Ok([backup, session])
+        fs::create_dir_all(backup)?;
+        fs::create_dir_all(session)
     }
 
     /// The settings of backfill-topics: only this chat, and only its history.
