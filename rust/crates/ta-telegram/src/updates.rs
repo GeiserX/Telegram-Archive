@@ -1,4 +1,4 @@
-use crate::{Backup, ChannelState, Error, PeerId, Result, cache, store::Store, tl};
+use crate::{Backup, ChannelState, Error, PeerId, Result, cache, retry::Call, store::Store, tl};
 use grammers_client::sender::UpdatesReceiver;
 use grammers_session::{
     Session,
@@ -1096,7 +1096,7 @@ impl Listener<'_> {
     }
 
     async fn prepare(&mut self) -> Result<()> {
-        let mut failures = 0;
+        let mut attempts = self.backup.retry.attempts(Call::Named("get_difference"));
         while self.pending.is_none() {
             // Read one row at a time. Keep a failed read retryable and avoid
             // an extra SQLite query on ordinary live batches once drained.
@@ -1148,13 +1148,11 @@ impl Listener<'_> {
                         Err(error) => return Err(error),
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => attempts.answered(),
                 Err(error) => {
-                    self.backup
-                        .retry
-                        .wait(failures, self.backup.read_error(error))
-                        .await?;
-                    failures += 1;
+                    let error = self.backup.read_error(error);
+                    let lost = matches!(error, Error::Disconnected);
+                    attempts.wait(error, lost).await?;
                 }
             }
         }

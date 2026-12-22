@@ -62,6 +62,10 @@ pub fn log_line_to(
 
 /// Whether a logger took the line. It took a line that its level hides too.
 fn logged(level: Level, target: &'static str, text: fmt::Arguments<'_>) -> bool {
+    #[cfg(any(test, feature = "test-log"))]
+    if crate::captured::took(level, target, text) {
+        return true;
+    }
     let metadata = Metadata::builder().level(level).target(target).build();
     let logger = log::logger().enabled(&metadata);
     if logger {

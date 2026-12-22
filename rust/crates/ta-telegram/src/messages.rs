@@ -1,4 +1,4 @@
-use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, cache, tl};
+use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, cache, retry::Call, tl};
 use grammers_session::types::PeerKind;
 use tl::{
     enums::{Message, Peer, messages::Messages},
@@ -219,18 +219,18 @@ impl Backup<'_> {
         {
             return Err(Error::Invalid("history bounds or peer"));
         }
-        let raw = self
-            .read(&messages::GetHistory {
-                peer: peer.into(),
-                offset_id: after + 1,
-                offset_date: 0,
-                add_offset: -limit,
-                limit,
-                max_id: before.unwrap_or(0),
-                min_id: after,
-                hash: 0,
-            })
-            .await?;
+        let request = messages::GetHistory {
+            peer: peer.into(),
+            offset_id: after + 1,
+            offset_date: 0,
+            add_offset: -limit,
+            limit,
+            max_id: before.unwrap_or(0),
+            min_id: after,
+            hash: 0,
+        };
+        let dc = self.session.home_dc_id().map_err(|_| Error::Store)?;
+        let raw = self.read_as(Call::History(after), dc, &request).await?;
         if matches!(raw, Messages::NotModified(_)) {
             return Err(Error::Reply("history without messages"));
         }

@@ -1154,3 +1154,174 @@ async fn only_a_channel_must_be_known_to_read_the_sender_from_a_message() {
     assert_eq!(mock.backup().sender(channel, 8, 5).await.unwrap(), None);
     assert!(mock.sent.lock().unwrap().is_empty());
 }
+
+/// The numbers of a wait are random. Compare the words around them.
+fn without_times(lines: Vec<String>) -> Vec<String> {
+    let number = |c: char| c.is_ascii_digit() || c == '.';
+    let word = |word: &str| match word.split_once("jitter=") {
+        Some((start, _)) => format!("{start}jitter=#s)"),
+        None if word.ends_with('s') && word[..word.len() - 1].chars().all(number) => "#s".into(),
+        None => word.to_owned(),
+    };
+    let line = |line: String| line.split(' ').map(word).collect::<Vec<_>>().join(" ");
+    lines.into_iter().map(line).collect()
+}
+
+fn lost() -> Response {
+    Err(InvocationError::Io(std::io::Error::other("10.0.0.1:443")))
+}
+
+// 9.x: telegram_backup.py:517-548.
+#[tokio::test(start_paused = true)]
+async fn each_flood_wait_of_a_call_is_logged_with_its_end() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_1"),
+        rpc(420, "FLOOD_WAIT_7"),
+        rpc(420, "FLOOD_WAIT_7"),
+        rpc(420, "FLOOD_WAIT_3601"),
+    ]);
+    let policy = Retry {
+        retries: 2,
+        ..Default::default()
+    };
+    let backup = mock.backup().with_retry(policy);
+    assert!(backup.dialog_filters().await.is_err());
+    assert!(backup.dialog_filters().await.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 2.00s (wait=1s, backoff=2s, jitter=0.00s) before retrying get_dialog_filters (retry=1/2)",
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 7.00s (wait=7s, backoff=4s, jitter=0.00s) before retrying get_dialog_filters (retry=2/2)",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: exceeded 2 retries on get_dialog_filters, giving up",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600 on get_dialog_filters",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// 9.x: telegram_backup.py:478-482, 579-601. No line carries the address.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_is_logged_once_and_so_is_its_return() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        lost(),
+        lost(),
+        Ok(t::messages::DialogFilters {
+            tags_enabled: false,
+            filters: vec![],
+        }
+        .into())
+        .map(|r: enums::messages::DialogFilters| r.to_bytes()),
+        rpc(500, "RPC_CALL_FAIL"),
+        lost(),
+    ]);
+    let policy = Retry {
+        retries: 2,
+        ..Default::default()
+    };
+    mock.backup()
+        .with_retry(policy)
+        .dialog_filters()
+        .await
+        .unwrap();
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 2.00s before retrying get_dialog_filters (retry=1/2): Telegram connection interrupted",
+        "WARNING - telegram_archive.telegram_backup - Connection is down — reconnecting before retrying get_dialog_filters",
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 4.00s before retrying get_dialog_filters (retry=2/2): Telegram connection interrupted",
+        "INFO - telegram_archive.telegram_backup - Reconnected to Telegram before retrying get_dialog_filters",
+    ];
+    assert_eq!(log.take(), expected);
+    let policy = Retry {
+        retries: 1,
+        ..policy
+    };
+    let failed = mock.backup().with_retry(policy).dialog_filters().await;
+    assert!(failed.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ServerError): sleeping 2.00s before retrying get_dialog_filters (retry=1/1): Telegram RPC 500: RPC_CALL_FAIL",
+        "ERROR - telegram_archive.telegram_backup - Transient Error: exceeded 1 retries on get_dialog_filters, giving up: Telegram connection interrupted",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// 9.x: telegram_backup.py:726-782.
+#[tokio::test(start_paused = true)]
+async fn the_history_hides_only_a_first_short_wait() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_9"),
+        rpc(420, "FLOOD_WAIT_9"),
+        messages(vec![]),
+        rpc(420, "FLOOD_WAIT_10"),
+        lost(),
+        rpc(420, "FLOOD_WAIT_3601"),
+        rpc(420, "FLOOD_WAIT_9"),
+    ]);
+    let policy = Retry {
+        retries: 3,
+        ..Default::default()
+    };
+    let backup = mock.backup().with_retry(policy);
+    backup.history(chat(), 41, None, 10).await.unwrap();
+    assert!(backup.history(chat(), 41, None, 10).await.is_err());
+    let none = Retry {
+        retries: 0,
+        ..Default::default()
+    };
+    let backup = mock.backup().with_retry(none);
+    assert!(backup.history(chat(), 41, None, 10).await.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 9.00s (wait=9s, backoff=4s, jitter=0.00s) before resuming (last_msg_id=41, retry=2/3)",
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 10.00s (wait=10s, backoff=2s, jitter=0.00s) before resuming (last_msg_id=41, retry=1/3)",
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 4.00s before resuming iteration (retry=2/3): Telegram connection interrupted",
+        "WARNING - telegram_archive.telegram_backup - Connection is down — reconnecting before retrying iter_messages",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600; aborting (last_msg_id=41)",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: exceeded 0 retries without progress, giving up (last_msg_id=41)",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// 9.x absorbs short waits inside Telethon, whose INFO lines are hidden. A
+// single attempt is reported by its caller.
+#[tokio::test(start_paused = true)]
+async fn absorbed_waits_and_single_attempts_are_silent() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_60"),
+        messages(vec![]),
+        rpc(420, "FLOOD_WAIT_60"),
+        rpc(420, "FLOOD_WAIT_61"),
+    ]);
+    let short = mock.backup().with_short_floods(60);
+    short.history(chat(), 3, None, 10).await.unwrap();
+    let once = mock.backup().with_retry(Retry::ONCE);
+    assert!(once.dialog_filters().await.is_err());
+    assert_eq!(log.take(), Vec::<String>::new());
+    // A pass that leaves a long wait to a later run does not name the setting.
+    let pass = mock.backup().with_retry(Retry {
+        max_wait: Duration::from_secs(60),
+        ..Default::default()
+    });
+    assert!(pass.dialog_filters().await.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - FloodWait: required wait 61s exceeds the 60s that this pass waits on get_dialog_filters, leaving it for later",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// Two to eight parts of one file wait at the same time.
+#[tokio::test(start_paused = true)]
+async fn parts_that_wait_together_log_one_wait() {
+    let log = ta_say::capture();
+    let mut replies: Vec<_> = (0..4).map(|_| rpc(420, "FLOOD_WAIT_30")).collect();
+    replies.extend((0..4).map(|_| lost()));
+    let mock = Mock::new(replies);
+    let backup = mock.backup().with_retry(Retry {
+        retries: 1,
+        ..Default::default()
+    });
+    let read = || backup.dialog_filters();
+    let parts = crate::retry::together(async { tokio::join!(read(), read(), read(), read()) });
+    parts.await;
+    let lines = without_times(log.take());
+    let waits = lines.iter().filter(|l| l.contains("sleeping")).count();
+    assert_eq!(waits, 1, "{lines:?}");
+}

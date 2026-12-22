@@ -1,6 +1,7 @@
 //! Redirects grant only a file token to the CDN. Hashes, reuploads and
 //! routing information always come from regular, authorized data centers.
 use super::{Backup, CHUNK, Download, Error, MIB, Options, Result, Staging, tl};
+use crate::retry::Call;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
@@ -241,7 +242,7 @@ impl Backup<'_> {
         hashes: &mut Hashes,
         bound: u64,
     ) -> Result<Option<Vec<u8>>> {
-        let mut failures = 0;
+        let mut attempts = self.retry.attempts(Call::Named("download_media"));
         let mut reuploaded = false;
         loop {
             let read = cdn.get(GetCdnFile {
@@ -249,10 +250,12 @@ impl Backup<'_> {
                 offset: offset as i64,
                 limit: CHUNK,
             });
-            match timeout(Duration::from_secs(60), read)
-                .await
-                .unwrap_or(Err(Error::Disconnected))
-            {
+            let reply = timeout(Duration::from_secs(60), read).await;
+            let lost = matches!(reply, Ok(Err(Error::Disconnected)));
+            if matches!(reply, Ok(Ok(_))) {
+                attempts.answered();
+            }
+            match reply.unwrap_or(Err(Error::Disconnected)) {
                 Ok(CdnFile::File(page)) => return Ok(Some(page.bytes)),
                 Ok(CdnFile::ReuploadNeeded(need)) => {
                     if reuploaded || need.request_token.is_empty() {
@@ -269,10 +272,7 @@ impl Backup<'_> {
                     }
                 }
                 Err(e) if token_rejected(&e) => return Ok(None),
-                Err(e) => {
-                    self.retry.wait(failures, e).await?;
-                    failures += 1;
-                }
+                Err(e) => attempts.wait(e, lost).await?,
             }
         }
     }

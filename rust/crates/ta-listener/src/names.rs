@@ -209,6 +209,8 @@ impl SenderLookup {
             if let Err(Error::Flood { seconds, .. }) = reply {
                 // As 9.x: so many waits, each at most so long, then no name.
                 let pause = self.retry.after_flood(person.floods, seconds);
+                self.retry
+                    .log_flood("get_sender", person.floods, seconds, pause);
                 self.paused = self.paused.max(Instant::now().checked_add(pause));
                 person.floods += 1;
                 person.asked = false;
