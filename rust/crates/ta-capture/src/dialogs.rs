@@ -1379,7 +1379,13 @@ mod tests {
         assert!(catalog.peers[&-2].archived);
         assert_eq!(catalog.order, [-2]);
         assert_eq!(*source.retries.borrow(), [Ids::from([-3])]);
-        assert!(Proof::load(&store).await.ids.is_empty());
+        assert_eq!(
+            Proof::load(&store).await,
+            Proof {
+                limit: 2,
+                ids: Ids::from([-3])
+            }
+        );
     }
 
     #[tokio::test]
@@ -1589,29 +1595,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_limited_walk_cannot_suppress_an_exact_user() {
+    async fn a_limited_walk_retries_without_rescanning_until_the_limit_increases() {
         let store = store().await;
         let wanted = Ids::from([-7, 7]);
+        let source = Script::default();
+        source.pages.borrow_mut().extend([
+            Ok(page(&[19], true)),
+            Ok(page(&[19], true)),
+            Ok(user_page(7, false)),
+        ]);
+        for _ in 0..2 {
+            let mut catalog = Catalog::default();
+            catalog.insert(-7, group(7));
+            catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+            assert_eq!(source.pages.borrow().len(), 2, "the same limit started another dialog walk");
+        }
+        assert_eq!(*source.retries.borrow(), [Ids::from([7]), Ids::from([7])]);
+        assert_eq!(Proof::load(&store).await, Proof { limit: 1, ids: Ids::from([7]) });
+
         let mut catalog = Catalog::default();
         catalog.insert(-7, group(7));
-        let source = Script::default();
-        source.pages.borrow_mut().push_back(Ok(page(&[19], true)));
-        catalog
-            .fallback(&source, &store, &wanted, &Ids::new(), 1)
-            .await;
-        assert!(Proof::load(&store).await.ids.is_empty());
-        assert_eq!(
-            *source.retries.borrow(),
-            [Ids::from([7])],
-            "limited walk skipped the user retry"
-        );
-        let next = Script::default();
-        next.pages.borrow_mut().push_back(Ok(user_page(7, false)));
-        catalog
-            .fallback(&next, &store, &wanted, &Ids::new(), 1)
-            .await;
+        catalog.fallback(&source, &store, &wanted, &Ids::new(), 2).await;
+        assert!(source.pages.borrow().is_empty());
         assert!(catalog.peers.contains_key(&7));
         assert_eq!(catalog.primary, wanted);
+        assert!(Proof::load(&store).await.ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_walk_does_not_suppress_the_user_at_the_same_limit() {
+        let store = store().await;
+        let wanted = Ids::from([-7, 7]);
+        let source = Script::default();
+        source.pages.borrow_mut().extend([
+            Err(ta_telegram::Error::Disconnected),
+            Ok(user_page(7, false)),
+        ]);
+        let mut catalog = Catalog::default();
+        catalog.insert(-7, group(7));
+        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+        assert!(Proof::load(&store).await.ids.is_empty());
+        catalog.fallback(&source, &store, &wanted, &Ids::new(), 1).await;
+        assert_eq!(catalog.primary, wanted);
+        assert!(catalog.peers.contains_key(&7));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1663,13 +1689,18 @@ mod tests {
         if let Ok(mode) = std::env::var(CHILD) {
             let store = store().await;
             let source = Script::default();
-            source.pages.borrow_mut().push_back(Ok(page(&[], false)));
+            let first = if mode == "limited" { page(&[19], true) } else { page(&[], false) };
+            source.pages.borrow_mut().push_back(Ok(first));
             let wanted = if mode == "alone" {
                 Ids::from([-7, 7])
             } else {
                 Ids::from([-7, 7, 123456789])
             };
-            let limit = if mode == "disabled" { 0 } else { 10 };
+            let limit = match mode.as_str() {
+                "disabled" => 0,
+                "limited" => 1,
+                _ => 10,
+            };
             for _ in 0..2 {
                 let mut catalog = Catalog::default();
                 catalog.insert(-7, group(7));
@@ -1679,7 +1710,7 @@ mod tests {
             }
             return;
         }
-        for mode in ["enabled", "disabled", "alone"] {
+        for mode in ["enabled", "disabled", "alone", "limited"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
