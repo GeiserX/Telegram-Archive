@@ -282,32 +282,24 @@ impl Message<'_> {
                 }
             }
             Self::Service(m) => {
-                use e::MessageAction::*;
-                let mut a = json!({"_":constructor(&m.action)});
-                let mut actor = None;
-                match &m.action {
-                    ChatCreate(v) => a["title"] = json!(v.title),
-                    ChatEditTitle(v) => a["title"] = json!(v.title),
-                    ChannelCreate(v) => a["title"] = json!(v.title),
-                    TopicCreate(v) => a["title"] = json!(v.title),
-                    ChatAddUser(v) => {
-                        actor = v.users.first().copied();
-                        a["users"] = json!(v.users)
-                    }
-                    ChatDeleteUser(v) => {
-                        actor = Some(v.user_id);
-                        a["user_id"] = v.user_id.into()
-                    }
-                    _ => {}
-                }
+                let actor = match &m.action {
+                    e::MessageAction::ChatAddUser(v) => v.users.first().copied(),
+                    e::MessageAction::ChatDeleteUser(v) => Some(v.user_id),
+                    _ => None,
+                };
                 input["affected_name"] = actor
                     .and_then(|id| ta_messages::sender_display_name(&peers.identity(id)))
                     .into();
-                input["action"] = a;
+                input["action"] = ta_capture::service_action(&m.action);
             }
         }
         let mut row = ta_messages::message_snapshot(&input);
         row["forward_from_id"] = Value::Null;
+        // As in 9.x, a live service message has no formatting list. The next
+        // backup that reads it adds one.
+        if let (Self::Service(_), Some(raw)) = (self, row["raw_data"].as_object_mut()) {
+            raw.shift_remove("entities");
+        }
         row
     }
 }

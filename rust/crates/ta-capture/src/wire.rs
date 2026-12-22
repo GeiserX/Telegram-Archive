@@ -462,10 +462,11 @@ pub fn regular(m: &t::Message, names: &Names) -> Result<Value> {
     Ok(input)
 }
 
-pub fn service(action: &e::MessageAction, names: &Names) -> Value {
+/// The parts of a service action that an archive row keeps. The backup and the
+/// listener share it, so both store the same.
+pub fn service_action(action: &e::MessageAction) -> Value {
     use e::MessageAction::*;
     let mut a = json!({"_":constructor(action)});
-    let mut subject = None;
     match action {
         ChatCreate(v) => a["title"] = json!(v.title),
         ChatEditTitle(v) => a["title"] = json!(v.title),
@@ -477,15 +478,18 @@ pub fn service(action: &e::MessageAction, names: &Names) -> Value {
             a["title"] = json!(v.title);
             a["chat_id"] = v.chat_id.into()
         }
-        ChatAddUser(v) => {
-            subject = v.users.first();
-            a["users"] = json!(v.users)
-        }
-        ChatDeleteUser(v) => {
-            subject = Some(&v.user_id);
-            a["user_id"] = v.user_id.into()
-        }
+        ChatAddUser(v) => a["users"] = json!(v.users),
+        ChatDeleteUser(v) => a["user_id"] = v.user_id.into(),
         _ => {}
     }
-    json!({"action":a,"affected_name":subject.and_then(|id|names.get(id))})
+    a
+}
+
+pub fn service(action: &e::MessageAction, names: &Names) -> Value {
+    let subject = match action {
+        e::MessageAction::ChatAddUser(v) => v.users.first(),
+        e::MessageAction::ChatDeleteUser(v) => Some(&v.user_id),
+        _ => None,
+    };
+    json!({"action":service_action(action),"affected_name":subject.and_then(|id|names.get(id))})
 }

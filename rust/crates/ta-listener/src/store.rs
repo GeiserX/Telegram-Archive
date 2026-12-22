@@ -559,7 +559,20 @@ impl Listener<'_> {
                 return Ok((Outcome::Inserted, None));
             }
         }
-        if !edit || prior.is_none() {
+        // As in 9.x, a service message changes its chat only with a new title. A
+        // new photo is refreshed after the message (ta-assets, avatar.rs).
+        let mut keeps_chat = false;
+        if service && incoming["action_type"] != "chat_edit_title" {
+            let known: Option<(i64,)> = rows!(
+                &mut tx,
+                fetch_optional,
+                "SELECT id FROM chats WHERE account_id=$1 AND id=$2",
+                a,
+                c
+            );
+            keeps_chat = known.is_some();
+        }
+        if !keeps_chat && (!edit || prior.is_none()) {
             let kind = peers.kind(c).map(|k| {
                 if k.is_user {
                     "private"
@@ -649,7 +662,7 @@ impl Listener<'_> {
             write!(&mut tx,"INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,reply_to_msg_id,
                     reply_to_top_id,edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0)",a,c,id,sender,sender_name.as_deref(),
-                    Stamp(msg.date()),text,reply,msg.topic(),msg.edit_date().map(Stamp),hidden,archive_json(incoming),Stamp(now),outgoing);
+                    Stamp(msg.date()),text,reply,msg.topic(),msg.edit_date().map(Stamp),(!service).then_some(hidden),archive_json(incoming),Stamp(now),outgoing);
             Outcome::Inserted
         };
         for doc in ta_messages::custom_emoji_ids_from_entities(&incoming["entities"]) {

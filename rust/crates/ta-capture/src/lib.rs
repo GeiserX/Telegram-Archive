@@ -11,7 +11,7 @@ mod failures;
 mod topics;
 mod transport;
 mod wire;
-pub use wire::{giveaway_until, rich as rich_message};
+pub use wire::{giveaway_until, rich as rich_message, service_action};
 
 use chrono::Utc;
 use dialogs::{Catalog, Dialog};
