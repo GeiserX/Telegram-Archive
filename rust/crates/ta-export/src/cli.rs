@@ -141,6 +141,20 @@ fn atomic<T>(
     Ok(Ok(result))
 }
 
+/// Writes to the first and fails once the second does: nobody waits for the
+/// export then, and its unfinished file must go.
+struct Watched<'a, F, W>(&'a mut F, &'a mut W);
+
+impl<F: Write, W: Write> Write for Watched<'_, F, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.1.flush()?;
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 impl ChatArgs {
     fn lookup(&self, db: &mut dyn ChatLookup) -> io::Result<Vec<Value>> {
         if let Some(name) = self.chat.strip_prefix('@') {
@@ -261,6 +275,7 @@ impl ChatArgs {
             return Ok(2);
         }
         let result = atomic(&path, self.force, |out| {
+            let out = &mut Watched(out, stdout);
             if let Some(options) = &options {
                 HtmlExport {
                     options,

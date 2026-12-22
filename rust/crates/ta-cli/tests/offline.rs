@@ -1189,6 +1189,145 @@ fn a_failed_or_interrupted_auth_leaves_its_session_name_free() {
     }
 }
 
+/// Ctrl+C during a large export deletes the unfinished file, as 9.x does. A
+/// second one, or five seconds, ends a command that is blocked on a full pipe.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
+    use std::{process::Stdio, time::Instant};
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,title,last_synced_message_id)
+         VALUES (1,7,'room','private','synthetic',0);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60000)
+         INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         SELECT 1,7,i,7,'2024-01-02 12:00:00',printf('%0500d',i),0,0 FROM n;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let folder = f.0.path().join("out");
+    fs::create_dir(&folder).unwrap();
+    let target = folder.join("chat.json").display().to_string();
+    let files = || -> Vec<String> {
+        fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let spawn = |output: &str| {
+        let mut command = f.command();
+        command
+            .args([
+                "export-chat",
+                "--chat",
+                "room",
+                "--format",
+                "json",
+                "--output",
+                output,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command.spawn().unwrap()
+    };
+    let interrupt = |child: &std::process::Child| {
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let mut child = spawn(&target);
+    while files().is_empty() {
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let unfinished = files();
+    assert!(
+        unfinished.len() == 1
+            && unfinished[0].starts_with(".export-")
+            && unfinished[0].ends_with(".part"),
+        "{unfinished:?}"
+    );
+    interrupt(&child);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(files(), [""; 0], "the unfinished export stayed");
+    // Nobody reads this pipe, so the command blocks once it is full.
+    for twice in [true, false] {
+        let mut child = spawn("-");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_none());
+        let began = Instant::now();
+        interrupt(&child);
+        if twice {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(child.try_wait().unwrap().is_none());
+            interrupt(&child);
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        let took = began.elapsed();
+        if twice {
+            assert!(took < Duration::from_secs(4), "second Ctrl+C: {took:?}");
+        } else {
+            assert!(took > Duration::from_secs(4), "too early: {took:?}");
+            assert!(took < Duration::from_secs(9), "no limit: {took:?}");
+        }
+    }
+}
+
+/// A `backup` that gets Ctrl+C while it works deletes its private copies.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_a_backup_without_its_temporary_files() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    telethon_file(&folder.join("synthetic.session")).await;
+    let staged = || {
+        fs::read_dir(&folder)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".ta-telethon-import-")
+            })
+            .count()
+    };
+    // A silent local proxy holds the work. Nothing reaches Telegram.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = session_command(&f, "backup")
+        .env("SESSION_NAME", "synthetic")
+        .env("TELEGRAM_PROXY_TYPE", "socks5")
+        .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+        .env(
+            "TELEGRAM_PROXY_PORT",
+            proxy.local_addr().unwrap().port().to_string(),
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _connection = proxy.accept().unwrap();
+    assert_eq!(staged(), 1);
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(staged(), 0);
+}
+
 /// A reader that goes away, as with `| head`, ends the command quietly with
 /// exit status 141: no panic and no error line. The help text and a
 /// command's own output both go through it.

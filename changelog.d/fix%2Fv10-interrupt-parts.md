@@ -1,0 +1,1 @@
+- Ctrl+C during `backup`, `fill-gaps` or `export-chat` deletes the unfinished file, as in 9.x. A second Ctrl+C, or five seconds, ends the command at once.
