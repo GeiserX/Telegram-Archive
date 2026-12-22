@@ -1,6 +1,7 @@
 use clap::CommandFactory;
 use futures_executor::block_on;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -12,6 +13,8 @@ const BIN: &str = "archive-tg";
 #[derive(Default)]
 struct Recorder {
     calls: Vec<String>,
+    /// The settings the last migrate, backup or status ran with.
+    seen: BTreeMap<String, String>,
     unhealthy: bool,
     rows: u64,
     migrate_warnings: Vec<String>,
@@ -35,6 +38,7 @@ impl Handlers for Recorder {
         Ok("Database schema revision: 001".into())
     }
     async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
+        self.seen = env.values().clone();
         self.record(format!(
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
@@ -72,6 +76,7 @@ impl Handlers for Recorder {
         self.record(format!("telethon {from} {account:?}"))
     }
     async fn backup(&mut self, ctx: Context<'_>) -> HandlerResult {
+        self.seen = ctx.env.values().clone();
         if let Some(ids) = ctx.env.get("CHAT_IDS") {
             assert!(!ctx.config.media.download_media);
             assert!(!ctx.config.verify_media);
@@ -114,7 +119,8 @@ impl Handlers for Recorder {
     async fn stats(&mut self, _: Context<'_>) -> HandlerResult {
         self.record("stats")
     }
-    async fn status(&mut self, _: Context<'_>, json: bool) -> HandlerResult<bool> {
+    async fn status(&mut self, ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
+        self.seen = ctx.env.values().clone();
         self.record(format!("status {json}"))?;
         Ok(!self.unhealthy)
     }
@@ -169,7 +175,8 @@ impl Handlers for Recorder {
 
 struct Fixture {
     root: TempDir,
-    env: Environment,
+    values: BTreeMap<String, String>,
+    dotenv: Option<PathBuf>,
     handler: Recorder,
 }
 
@@ -178,26 +185,40 @@ impl Fixture {
         let root = tempdir().unwrap();
         let backup = root.path().join("backups");
         let session = root.path().join("session");
-        let env = Environment::from_map(
-            [
-                ("BACKUP_PATH", backup.to_str().unwrap()),
-                ("SESSION_DIR", session.to_str().unwrap()),
-            ]
-            .into_iter()
-            .chain(extra.iter().copied()),
-        );
+        let values = [
+            ("BACKUP_PATH", backup.to_str().unwrap()),
+            ("SESSION_DIR", session.to_str().unwrap()),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
         Self {
             root,
-            env,
+            values,
+            dotenv: None,
             handler: Recorder::default(),
         }
+    }
+    /// A new one for each run, which consumes it.
+    fn env(&self) -> Environment {
+        match &self.dotenv {
+            Some(folder) => Environment::with_dotenv(self.values.clone(), folder),
+            None => Environment::from_map(self.values.clone()),
+        }
+    }
+    fn set(&mut self, key: &str, value: &str) {
+        self.values.insert(key.into(), value.into());
+    }
+    fn seen(&self, key: &str) -> Option<&str> {
+        self.handler.seen.get(key).map(String::as_str)
     }
     fn capture(&mut self, name: &str, args: &[&str]) -> (u8, String, String) {
         let (mut out, mut err) = (vec![], vec![]);
         let code = block_on(run(
             name,
             args.iter().copied(),
-            &mut self.env,
+            self.env(),
             &mut self.handler,
             &mut out,
             &mut err,
@@ -441,17 +462,19 @@ fn data_dir_precedence_and_creation() {
     assert!(!f.root.path().join("nested").exists());
     f.expect(BIN, &["--data", text], 0);
     let resolved = resolved(f.root.path()).join("nested/data");
-    for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
-        assert_eq!(Path::new(f.env.get(key).unwrap()), resolved.join(sub));
+    for sub in ["backups", "session"] {
         assert!(resolved.join(sub).is_dir());
     }
-    assert_eq!(f.env.get("DB_PATH"), Some("fixed"));
-    assert_eq!(f.env.get("DATABASE_PATH"), Some("explicit"));
-    f.expect(BIN, &["--data-dir", ""], 0);
-    assert_eq!(
-        Path::new(f.env.get("BACKUP_PATH").unwrap()),
-        resolved.join("backups")
-    );
+    assert!(f.handler.calls.is_empty());
+    f.expect(BIN, &["--data", text, "migrate"], 0);
+    for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
+        assert_eq!(Path::new(f.seen(key).unwrap()), resolved.join(sub));
+    }
+    assert_eq!(f.seen("DB_PATH"), Some("fixed"));
+    assert_eq!(f.seen("DATABASE_PATH"), Some("explicit"));
+    f.expect(BIN, &["--data-dir", "", "migrate"], 0);
+    assert_eq!(f.handler.seen, f.values);
+    f.handler.calls.clear();
     let file = f.root.path().join("file");
     fs::write(&file, "").unwrap();
     f.expect(BIN, &["--data-dir", file.to_str().unwrap(), "migrate"], 1);
@@ -554,12 +577,12 @@ fn implicit_migration_requires_an_explicit_launcher_setting() {
         "TA_CONTAINER_MIGRATE=1\nDATABASE_PATH=${BACKUP_PATH}/custom.db\n",
     )
     .unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     f.expect(BIN, &["fill-gaps"], 0);
     assert!(unmigrated(&f), "{:?}", f.handler.calls);
 
     let mut container = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
-    container.env = container.env.with_dotenv_from(f.root.path());
+    container.dotenv = Some(f.root.path().into());
     let dir = container.root.path().join("chosen");
     container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
     // The dotenv value joins with `/`, so the data directory must be plain.
@@ -586,13 +609,11 @@ FALLBACK=${UNSET:-yes}
 "#,
     )
     .unwrap();
-    f.env = f.env.with_dotenv_from(&dir);
-    f.expect(BIN, &["--help"], 0);
-    assert_eq!(f.env.get("STEM"), None);
+    f.dotenv = Some(dir.clone());
     f.expect(BIN, &["--data-dir", dir.to_str().unwrap(), "migrate"], 0);
-    assert_eq!(f.env.get("EMPTY"), Some(""));
-    assert_eq!(f.env.get("REFERENCE"), Some(""));
-    assert_eq!(f.env.get("FALLBACK"), Some("yes"));
+    assert_eq!(f.seen("EMPTY"), Some(""));
+    assert_eq!(f.seen("REFERENCE"), Some(""));
+    assert_eq!(f.seen("FALLBACK"), Some("yes"));
     assert_eq!(
         f.handler.calls,
         [format!(
@@ -706,38 +727,23 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
     assert!(out.contains("not in the archive"));
     assert_eq!(f.handler.calls, ["reset -5"]);
-    assert_eq!(f.env.get("CHAT_IDS"), None);
-    assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
 }
 
-// Review 4898419344: the overlay covers the reset and its follow-up backup,
-// never a later command on the same Environment.
+// Review 4898419344: the overlay covers the reset and its follow-up backup.
 #[test]
-fn topic_overrides_stay_in_their_invocation() {
+fn topic_overrides_cover_the_follow_up_backup() {
     let mut extra = vec![("DOWNLOAD_MEDIA", "true"), ("VERIFY_MEDIA", "true")];
     extra.extend_from_slice(LOGIN);
     let mut f = Fixture::new(&extra);
-    let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert!(out.contains("not in the archive"));
-    for (key, value) in [
-        ("CHAT_IDS", None),
-        ("DOWNLOAD_MEDIA", Some("true")),
-        ("VERIFY_MEDIA", Some("true")),
-        ("SYNC_DELETIONS_EDITS", None),
-    ] {
-        assert_eq!(f.env.get(key), value, "{key}");
-    }
     f.expect(BIN, &["backup"], 0);
+    assert_eq!(f.handler.seen, f.values);
     f.handler.rows = 1;
     // Recorder::backup asserts the overlay while CHAT_IDS is visible.
     f.expect(BIN, &["backfill-topics", "-c", "-6"], 0);
-    assert_eq!(f.env.get("CHAT_IDS"), None);
-    assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
+    assert_eq!(f.seen("CHAT_IDS"), Some("-6"));
     assert_eq!(
         f.handler.calls,
-        [
-            "reset -5", "layout", "backup", "reset -6", "layout", "backup"
-        ]
+        ["layout", "backup", "reset -6", "layout", "backup"]
     );
 }
 
@@ -745,7 +751,7 @@ fn topic_overrides_stay_in_their_invocation() {
 fn missing_handler_never_claims_success() {
     struct Empty;
     impl Handlers for Empty {}
-    let mut f = Fixture::new(LOGIN);
+    let f = Fixture::new(LOGIN);
     for args in [
         &["migrate"][..],
         &["stats"],
@@ -756,7 +762,7 @@ fn missing_handler_never_claims_success() {
         let code = block_on(run(
             BIN,
             args.iter().copied(),
-            &mut f.env,
+            f.env(),
             &mut Empty,
             &mut out,
             &mut err,
@@ -1028,27 +1034,18 @@ fn unicode_decimal_chat_ids() {
     assert!(chat("\u{2160}".into()).is_err());
 }
 
-// Review 4898419346: a failed discovery stays pending for the next run.
+// Review 4898419346: an unreadable .env stops the command.
 #[test]
-fn failed_dotenv_discovery_is_retried() {
+fn failed_dotenv_discovery_stops_the_command() {
     let mut f = Fixture::new(&[]);
     let path = f.root.path().join(".env");
     fs::write(&path, b"DATABASE_PATH=/synthetic/\xff.sqlite\n").unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     f.expect(BIN, &["migrate"], 1);
     assert!(f.handler.calls.is_empty());
     fs::write(&path, "DATABASE_PATH=/synthetic/one.sqlite\n").unwrap();
     f.expect(BIN, &["migrate"], 0);
-    // A successful startup stays cached.
-    fs::write(&path, "DATABASE_PATH=/synthetic/two.sqlite\n").unwrap();
-    f.expect(BIN, &["migrate"], 0);
-    assert_eq!(
-        f.handler.calls,
-        [
-            "migrate /synthetic/one.sqlite",
-            "migrate /synthetic/one.sqlite"
-        ]
-    );
+    assert_eq!(f.handler.calls, ["migrate /synthetic/one.sqlite"]);
 }
 
 // A read-only archive at the head migrates without its optional indexes and
@@ -1076,8 +1073,8 @@ fn dotenv_assignment_delimiter_and_quotes() {
         "BACKUP_PATH # example=/archive\n'QUOTED=KEY' # note=1\nEMPTY_VALUE=\nPADDED=  \"23\"\nSPACED=\u{a0}'quoted'\nPLAIN=  value # note\nBATCH_SIZE=  \"unterminated\n",
     )
     .unwrap();
-    f.env =
-        Environment::from_map(std::iter::empty::<(&str, &str)>()).with_dotenv_from(f.root.path());
+    f.values.clear();
+    f.dotenv = Some(f.root.path().into());
     let (_, err) = f.expect(BIN, &["migrate"], 0);
     assert_eq!(err.matches("Ignored malformed .env entry").count(), 1);
     for (key, value) in [
@@ -1089,18 +1086,18 @@ fn dotenv_assignment_delimiter_and_quotes() {
         ("PLAIN", Some("value")),
         ("BATCH_SIZE", None),
     ] {
-        assert_eq!(f.env.get(key), value, "{key}");
+        assert_eq!(f.seen(key), value, "{key}");
     }
 }
 
 #[test]
-fn disabled_dotenv_and_repeated_startup() {
+fn disabled_and_enabled_dotenv() {
     let mut f = Fixture::new(&[("PYTHON_DOTENV_DISABLED", "yes")]);
     let path = f.root.path().join(".env");
     fs::write(&path, "DELETION_MODE=bad").unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     f.expect(BIN, &["status"], 0);
-    assert_eq!(f.env.get("DELETION_MODE"), None);
+    assert_eq!(f.seen("DELETION_MODE"), None);
     let mut f = Fixture::new(&[]);
     let path = f.root.path().join(".env");
     fs::write(
@@ -1108,16 +1105,14 @@ fn disabled_dotenv_and_repeated_startup() {
         "DEVICE=synthetic\nTELEGRAM_DEVICE_MODEL=\"${DEVICE} # model\"\nLOG_LEVEL=WARNING\n",
     )
     .unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     let (_, err) = f.expect(BIN, &["status"], 0);
-    assert!(err.is_empty());
+    // The loader gives the same warning for this value in the binary.
     assert_eq!(
-        f.env.get("TELEGRAM_DEVICE_MODEL"),
-        Some("synthetic # model")
+        err,
+        "warning: TELEGRAM_DEVICE_MODEL contains an inline comment. Put the comment on its own line.\n"
     );
-    fs::write(&path, "DELETION_MODE=bad").unwrap();
-    f.expect(BIN, &["status"], 0);
-    assert_eq!(f.env.get("DELETION_MODE"), None);
+    assert_eq!(f.seen("TELEGRAM_DEVICE_MODEL"), Some("synthetic # model"));
 }
 
 #[test]
@@ -1389,11 +1384,10 @@ fn direct_run_warns_once_before_a_folder_error() {
     let file = f.root.path().join("file");
     fs::write(&file, "").unwrap();
     let blocked = file.join("backups");
-    f.env = Environment::from_map(
-        BAD_URLS
-            .into_iter()
-            .chain([("BACKUP_PATH", blocked.to_str().unwrap())]),
-    );
+    for (key, value) in BAD_URLS {
+        f.set(key, value);
+    }
+    f.set("BACKUP_PATH", blocked.to_str().unwrap());
     let (_, stderr) = f.expect(BIN, &["stats"], 1);
     assert_warned_once_before(&stderr, "Stats failed: ");
     assert!(f.handler.calls.is_empty());
@@ -1403,7 +1397,7 @@ fn direct_run_warns_once_before_a_folder_error() {
 fn loaded_warnings_are_printed_once_whatever_the_command_does() {
     use ta_config::v10::{Loaded, Role};
     let mut f = Fixture::new(&BAD_URLS);
-    let mut values = f.env.values().clone();
+    let mut values = f.values.clone();
     // Only the loader reports this one, so it shows whose warnings are printed.
     values.insert("ENABLE_LISTENER".into(), "false".into());
     let loaded = Loaded::read(Role::Backup, values, None, false);
@@ -1414,16 +1408,21 @@ fn loaded_warnings_are_printed_once_whatever_the_command_does() {
         (&["migrate"], 0),
         (&["no-such-command"], 2),
     ] {
-        f.env = Environment::from_loaded(&loaded);
-        let (_, stderr) = f.expect(BIN, args, code);
-        assert_eq!(stderr.matches(loader_only).count(), 1, "{args:?}: {stderr}");
-        for warning in URL_WARNINGS {
+        let mut err = vec![];
+        let got = block_on(run(
+            BIN,
+            args.iter().copied(),
+            Environment::from_loaded(&loaded),
+            &mut f.handler,
+            &mut vec![],
+            &mut err,
+        ));
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(got, code, "{args:?}: {stderr}");
+        for warning in URL_WARNINGS.into_iter().chain([loader_only]) {
             assert_eq!(stderr.matches(warning).count(), 1, "{args:?}: {stderr}");
         }
     }
-    // The same environment in a second run: its own parse, again once.
-    let (_, stderr) = f.expect(BIN, &["backup"], 1);
-    assert_warned_once_before(&stderr, "missing required Telegram credentials");
 }
 
 /// A stream whose reader went away.
@@ -1448,7 +1447,7 @@ fn a_closed_stderr_stops_no_command() {
         let code = block_on(run(
             entry,
             [command],
-            &mut f.env,
+            f.env(),
             &mut f.handler,
             &mut vec![],
             &mut Broken,
@@ -1479,7 +1478,7 @@ fn a_closed_stdout_still_ends_the_command() {
     let code = block_on(run(
         BIN,
         ["migrate"],
-        &mut f.env,
+        f.env(),
         &mut f.handler,
         &mut Broken,
         &mut err,
@@ -1513,38 +1512,4 @@ fn direct_run_warns_once_before_a_usage_error() {
     let mut f = Fixture::new(&BAD_URLS);
     let (_, stderr) = f.expect(BIN, &["no-such-command"], 2);
     assert_warned_once_before(&stderr, "invalid choice");
-}
-
-#[test]
-fn a_loaded_environment_keeps_its_warnings_in_a_second_run() {
-    use ta_config::v10::{Loaded, Role};
-    let f = Fixture::new(&BAD_URLS);
-    let mut values = f.env.values().clone();
-    values.insert("ENABLE_LISTENER".into(), "false".into());
-    let mut f = Fixture::new(&[]);
-    f.env = Environment::from_loaded(&Loaded::read(Role::Backup, values, None, false));
-    let printed = [(); 2].map(|()| {
-        let (_, stderr) = f.expect(BIN, &["stats"], 0);
-        stderr
-            .matches("EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER")
-            .count()
-    });
-    assert_eq!(printed, [1, 1]);
-}
-
-#[test]
-fn a_loaded_environment_with_a_dotenv_reports_what_the_dotenv_adds() {
-    use ta_config::v10::{Loaded, Role};
-    let mut f = Fixture::new(&[]);
-    fs::write(
-        f.root.path().join(".env"),
-        BAD_URLS
-            .map(|(key, value)| format!("{key}={value}\n"))
-            .concat(),
-    )
-    .unwrap();
-    let loaded = Loaded::read(Role::Backup, f.env.values().clone(), None, false);
-    f.env = Environment::from_loaded(&loaded).with_dotenv_from(f.root.path());
-    let (_, stderr) = f.expect(BIN, &["stats"], 0);
-    assert_warned_once_before(&stderr, "Configuration loaded successfully");
 }

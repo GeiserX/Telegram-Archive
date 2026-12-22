@@ -317,7 +317,7 @@ pub fn entry_point() -> Option<String> {
 }
 
 /// Execute the native command selected by this process's argument vector.
-pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
+pub async fn run(env: Environment, args: Vec<OsString>) -> ExitCode {
     // Validate the prefix with the real parser, without applying --data-dir
     // or loading dotenv for a probe.
     if let Some((i, "check-health", _)) = legacy_command(&args) {
@@ -328,7 +328,7 @@ pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
     let code = ta_command::run(
         entry.as_deref().unwrap_or("archive-tg"),
         args,
-        &mut env,
+        env,
         &mut Commands,
         &mut io::stdout(),
         &mut io::stderr(),
