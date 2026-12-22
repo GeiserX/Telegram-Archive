@@ -1313,7 +1313,7 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_respects_excluded_alternates_and_exact_requests() {
-        for id in [-7,-1_000_000_000_007] {
+        for id in [-7_i64,-1_000_000_000_007] {
             let archived=Ids::from([id]);
             for key in ["EXCLUDE_CHAT_IDS","PRIVATE_EXCLUDE_CHAT_IDS","GROUPS_EXCLUDE_CHAT_IDS","CHANNELS_EXCLUDE_CHAT_IDS","SKIP_MEDIA_CHAT_IDS","PRIORITY_CHAT_IDS"] {
                 let store=store().await;
@@ -1362,7 +1362,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let store=store().await;
             let source=Script::default();
-            for id in [-7,-1_000_000_000_007] {
+            for id in [-7_i64,-1_000_000_000_007] {
                 let cfg=Config::from_map([("CHAT_IDS","7"),("EXCLUDE_CHAT_IDS",&id.to_string())]).unwrap();
                 let scope=cfg.for_account(1).unwrap();
                 let db=crate::dialogs::tests::store().await;
