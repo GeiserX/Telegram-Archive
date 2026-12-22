@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use ta_backup::{Document, Error, Message, Result, User};
 use ta_backup::{HistoryMetadata, MediaMetadata, SenderProfile};
 use ta_config::{AccountScopedConfig, MediaConfig};
-use ta_telegram::{Download, PeerId, tl::enums as e};
+use ta_telegram::{
+    Download, PeerId,
+    tl::{self, enums as e},
+};
 
 pub type Names = HashMap<i64, String>;
 
@@ -109,14 +112,27 @@ pub(crate) fn attachment(
 
 type Observation = (MediaMetadata, Option<(Document, Attachment)>);
 
+/// The photo or the document that a link preview stores. A video can come with
+/// a cover photo. The file is then the video, stored under the photo's id, as
+/// in 9.x (message_utils.py:1081-1094 and :2611-2614).
+pub fn preview_file(
+    page: &tl::types::WebPage,
+) -> (Option<&e::Photo>, Option<&e::Document>, Option<i64>) {
+    match (page.photo.as_ref(), page.document.as_ref()) {
+        (Some(e::Photo::Photo(p)), doc @ Some(e::Document::Document(_))) => (None, doc, Some(p.id)),
+        (photo, doc) => (photo, doc, None),
+    }
+}
+
 fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation> {
     if !config.download_media {
         return None;
     }
     let max = config.get_max_media_size_bytes() as u64;
-    let (photo, doc, web) = match media {
-        e::MessageMedia::Document(m) => (None, m.document.as_ref(), false),
-        e::MessageMedia::Photo(m) => (m.photo.as_ref(), None, false),
+    let mut web = false;
+    let (photo, doc, cover) = match media {
+        e::MessageMedia::Document(m) => (None, m.document.as_ref(), None),
+        e::MessageMedia::Photo(m) => (m.photo.as_ref(), None, None),
         e::MessageMedia::WebPage(m) => {
             let e::WebPage::Page(w) = &m.webpage else {
                 return None;
@@ -127,7 +143,8 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
             {
                 return None;
             }
-            (w.photo.as_ref(), w.document.as_ref(), true)
+            web = true;
+            preview_file(w)
         }
         _ => return None,
     };
@@ -179,7 +196,8 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
         if matches!(meta.kind, "video" | "animation" | "video_note") {
             thumb = Download::video_thumb(d);
         }
-        (d.id, name, Download::document(d, max).ok()?)
+        let id = cover.unwrap_or(d.id);
+        (id, name, Download::document(d, max).ok()?)
     } else {
         return None;
     };

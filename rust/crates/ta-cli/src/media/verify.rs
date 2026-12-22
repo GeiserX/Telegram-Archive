@@ -11,21 +11,22 @@ use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
 fn attachment(media: &e::MessageMedia, max: u64) -> Option<(i64, Download)> {
-    let (photo, document) = match media {
-        e::MessageMedia::Photo(p) => (p.photo.as_ref(), None),
-        e::MessageMedia::Document(d) => (None, d.document.as_ref()),
+    let (photo, document, cover) = match media {
+        e::MessageMedia::Photo(p) => (p.photo.as_ref(), None, None),
+        e::MessageMedia::Document(d) => (None, d.document.as_ref(), None),
         e::MessageMedia::WebPage(w) => {
             let e::WebPage::Page(page) = &w.webpage else {
                 return None;
             };
-            (page.photo.as_ref(), page.document.as_ref())
+            ta_capture::preview_file(page)
         }
         _ => return None,
     };
     if let Some(e::Photo::Photo(p)) = photo {
         Some((p.id, Download::photo(p, max).ok()?))
     } else if let Some(e::Document::Document(d)) = document {
-        Some((d.id, Download::document(d, max).ok()?))
+        let id = cover.unwrap_or(d.id);
+        Some((id, Download::document(d, max).ok()?))
     } else {
         None
     }
@@ -730,5 +731,44 @@ mod tests {
         let (result, saves, lookups) = verify_with(Refresh::Fails(flood)).await;
         assert!(matches!(result, Err(Error::Flood { .. })), "{result:?}");
         assert_eq!((saves, lookups), (1, 2));
+    }
+
+    /// Serves the 3 bytes of the video, or the 2 bytes of the cover photo.
+    struct Covered;
+    impl Source for Covered {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            Ok([(1, Some(super::super::tests::covered(41, 90)))].into())
+        }
+    }
+    impl Transfer for Covered {
+        async fn save(
+            &self,
+            file: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            let bytes = &b"abc"[..file.expected_bytes.unwrap() as usize];
+            std::fs::write(path, bytes)?;
+            Ok(FileOutcome::Saved {
+                bytes: bytes.len() as u64,
+            })
+        }
+    }
+
+    // A 9.x archive holds the video of such a preview under the photo's id.
+    // Verification fetches the same file again.
+    #[tokio::test]
+    async fn verification_of_a_preview_with_a_cover_photo_fetches_the_video() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        let refresh = refresh_policy("MEDIA_REFRESH_MAX_ATTEMPTS", None);
+        let mut row = video();
+        row.kind = "webpage".into();
+        let (staged, _) = transfer(&db, &Covered, &cfg, &refresh, &row, 1)
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("no file"));
+        assert_eq!(std::fs::read(staged.path().join("media")).unwrap(), b"abc");
     }
 }

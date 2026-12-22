@@ -1368,3 +1368,28 @@ async fn the_backup_retries_pending_media_only_after_backing_up_a_dialog() {
     assert_eq!(saved, 1);
     assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
 }
+
+// 9.x's retry pass takes the video of a preview that also has a cover photo,
+// under the photo's id, as its capture does.
+#[tokio::test]
+async fn a_pending_preview_with_a_cover_photo_and_a_video_gets_the_video() {
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        "UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='webpage',file_size=NULL
+         WHERE account_id=1 AND id='v';",
+    )
+    .await;
+    let cfg = config(&dir);
+    let source = Fake(super::super::tests::covered(41, 90), Action::Save);
+    let report = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((report.downloaded, report.failed), (1, 0));
+    let row: (String, String, i64, i32, String) = rows!(
+        &db,
+        fetch_one,
+        "SELECT telegram_file_id,mime_type,file_size,downloaded,file_path FROM media WHERE account_id=1 AND id='v'"
+    )
+    .unwrap();
+    assert_eq!((&*row.0, &*row.1, row.2, row.3), ("41", "text/plain", 3, 1));
+    assert_eq!(std::fs::read(row.4).unwrap(), b"abc");
+}

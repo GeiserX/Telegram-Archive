@@ -419,6 +419,52 @@ pub(super) fn document(id: i64, size: i64) -> t::Message {
     m
 }
 
+/// A link preview with a cover photo of 2 bytes and a video of 3 bytes.
+pub(super) fn covered(photo: i64, video: i64) -> t::Message {
+    let mut m = document(video, 3);
+    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
+        unreachable!()
+    };
+    let mut bytes = vec![0; 12];
+    bytes.extend("https://example.invalid/clip".to_string().to_bytes());
+    bytes.extend(String::new().to_bytes());
+    bytes.extend(0_i32.to_bytes());
+    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
+    page.document = d.document;
+    page.photo = Some(
+        t::Photo {
+            id: photo,
+            has_stickers: false,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            dc_id: 1,
+            video_sizes: None,
+            sizes: vec![
+                t::PhotoSize {
+                    r#type: "x".into(),
+                    w: 4,
+                    h: 2,
+                    size: 2,
+                }
+                .into(),
+            ],
+        }
+        .into(),
+    );
+    m.media = Some(
+        t::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: page.into(),
+        }
+        .into(),
+    );
+    m
+}
+
 #[derive(Default)]
 struct MissingChannels {
     requests: std::cell::RefCell<Vec<usize>>,

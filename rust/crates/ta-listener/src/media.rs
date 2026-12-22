@@ -30,14 +30,16 @@ impl Attachment {
         let Message::Regular(m) = msg else {
             return None;
         };
-        let (photo, doc, url) = match m.media.as_ref()? {
+        let mut url = None;
+        let (photo, doc, cover) = match m.media.as_ref()? {
             e::MessageMedia::Photo(p) => (p.photo.as_ref(), None, None),
             e::MessageMedia::Document(d) => (None, d.document.as_ref(), None),
             e::MessageMedia::WebPage(p) => {
                 let e::WebPage::Page(w) = &p.webpage else {
                     return None;
                 };
-                (w.photo.as_ref(), w.document.as_ref(), Some(&w.url))
+                url = Some(&w.url);
+                ta_capture::preview_file(w)
             }
             _ => return None,
         };
@@ -74,7 +76,7 @@ impl Attachment {
             }).collect::<Vec<_>>();
             thumb = Download::video_thumb(d);
             (
-                d.id,
+                cover.unwrap_or(d.id),
                 Download::document(d, max).ok()?,
                 json!({"_":"MessageMediaDocument","document":{"attributes":attrs,"size":d.size,"mime_type":d.mime_type}}),
             )
