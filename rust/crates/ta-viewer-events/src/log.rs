@@ -4,7 +4,7 @@
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
-static CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CAPTURE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 #[cfg(test)]
 static CAPTURED: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
 
@@ -38,9 +38,9 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let _serial = CAPTURE_LOCK
-        .get_or_init(|| Mutex::new(()))
+        .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .await;
     let slot = CAPTURED.get_or_init(|| Mutex::new(None));
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
     f().await;

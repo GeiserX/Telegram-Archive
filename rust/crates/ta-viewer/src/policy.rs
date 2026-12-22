@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
-static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LOG_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static LOG_SINK: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
 
 pub(crate) fn emit_log(line: &str) {
@@ -20,9 +20,9 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let _serial = LOG_LOCK
-        .get_or_init(|| Mutex::new(()))
+        .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .await;
     let slot = LOG_SINK.get_or_init(|| Mutex::new(None));
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
     f().await;
