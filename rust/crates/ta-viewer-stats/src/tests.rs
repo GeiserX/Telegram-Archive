@@ -1086,4 +1086,47 @@ async fn postgres_transcript_index_recovers_after_an_interrupted_build() {
     assert!(ta_db::read_migration_status(&url).await.unwrap().pending_indexes.is_empty());
     assert!(db.capabilities().await.unwrap().has_index(index));
     assert_eq!(page().await, without);
+    check_concurrent_index_heartbeat(&db, pg).await;
+}
+
+// Hold the concurrent build behind a real pre-existing writer. Advance
+// only the heartbeat clock once PostgreSQL confirms it is building.
+async fn check_concurrent_index_heartbeat(db: &Database, pg: &sqlx::PgPool) {
+    use std::time::Duration;
+    use tokio::time::{self, Instant};
+
+    sqlx::query("DROP INDEX ix_media_transcripts_event_at").execute(pg).await.unwrap();
+    let mut writer = pg.begin().await.unwrap();
+    sqlx::query("LOCK TABLE media_transcripts IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer).await.unwrap();
+    let (beat, mut beats) = tokio::sync::mpsc::unbounded_channel();
+    let migration = db.migrate_report_with_progress(move || {
+        beat.send(Instant::now()).unwrap();
+    });
+    let watch = async {
+        time::timeout(Duration::from_secs(30), async {
+            loop {
+                let building: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index
+                     WHERE datid = (SELECT oid FROM pg_database WHERE datname=current_database())
+                       AND relid = 'media_transcripts'::regclass AND command = 'CREATE INDEX CONCURRENTLY')"
+                ).fetch_one(pg).await.unwrap();
+                if building {
+                    break;
+                }
+            }
+        }).await.expect("PostgreSQL never entered the concurrent build");
+        time::pause();
+        time::sleep(Duration::from_secs(310)).await;
+        let mut last = None;
+        while let Ok(at) = beats.try_recv() {
+            last = Some(at);
+        }
+        let fresh = last.is_some_and(|at| at.elapsed() < Duration::from_secs(180));
+        time::resume();
+        writer.rollback().await.unwrap();
+        assert!(fresh, "PostgreSQL index build lost its heartbeat past the 300s startup grace");
+    };
+    let (result, ()) = tokio::join!(migration, watch);
+    assert!(result.unwrap().skipped_indexes.is_empty());
 }
