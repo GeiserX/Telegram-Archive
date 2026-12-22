@@ -124,3 +124,16 @@ pub(super) async fn check(State(config): State<Shared>) -> Response {
             .into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_database_url_includes_percent_encode_advice() {
+        assert_eq!(
+            DatabaseProbe::from_url("not-a-url").err(),
+            Some("Invalid DATABASE_URL (percent-encode @ / ? # in the password)")
+        );
+    }
+}

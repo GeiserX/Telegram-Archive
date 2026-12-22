@@ -439,4 +439,23 @@ mod tests {
         assert_eq!(url.path(), "/name%2Fpart");
         assert_eq!(url.query_pairs().next().unwrap().1, "/socket");
     }
+
+    #[test]
+    fn postgres_db_with_at_and_file_control_chars_are_safe() {
+        let env = Environment::from_map([
+            ("DB_TYPE", "postgresql"),
+            ("POSTGRES_HOST", "db.invalid"),
+            ("POSTGRES_USER", "alice"),
+            ("POSTGRES_PASSWORD", "secret"),
+            ("POSTGRES_DB", "d@b"),
+        ]);
+        let target = Target::resolve(&env).unwrap();
+        assert_eq!(target.safe_location(), "<database URL hidden>");
+        let url = target.database_url().unwrap();
+        assert!(ta_db::postgres_options(&url).is_ok(), "POSTGRES_DB=d@b must parse: {url}");
+
+        let ctrl_file = Target::File(PathBuf::from("/tmp/bad\n\x1barchive.db"));
+        let loc = ctrl_file.safe_location();
+        assert!(!loc.chars().any(char::is_control), "control char in {loc:?}");
+    }
 }

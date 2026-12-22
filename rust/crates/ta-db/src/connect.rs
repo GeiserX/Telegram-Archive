@@ -403,7 +403,7 @@ fn a_database_path_before_the_query_keeps_host_and_tls_mode() {
 fn a_login_with_a_port_and_a_query_keeps_host_and_tls_mode() {
     use sqlx::postgres::PgSslMode;
     let opts = postgres_options(
-        "postgresql://user:pw@db.invalid:5432/db?sslmode=require&application_name=a@b",
+        "postgresql://user:pw@db.invalid:5432?sslmode=require&application_name=a@b",
     )
     .unwrap();
     assert_eq!(
@@ -428,54 +428,86 @@ fn a_password_holding_a_query_keeps_the_9x_split() {
 }
 
 #[test]
-fn valid_forms_keep_connecting_and_db_name_at_is_refused() {
+fn valid_forms_including_at_in_db_name_keep_connecting() {
     // User with raw `@`
     let u = postgres_options("postgresql://us@er:pw@db.invalid/archive").unwrap();
     assert_eq!(
         (u.get_username(), u.get_host(), u.get_database()),
         ("us@er", "db.invalid", Some("archive"))
     );
-    // Password with raw `/`, `?`, or `#` and no second `@`
+    assert_eq!(
+        safe_database_location("postgresql://us@er:pw@db.invalid/archive"),
+        "postgresql://us@er:***@db.invalid:5432/archive"
+    );
+    // Forms that must keep connecting, including raw `@` in database name or query.
     for url in [
         "postgresql://user:p/w@db.invalid/archive",
         "postgresql://user:p?w@db.invalid/archive",
         "postgresql://user:p#w@db.invalid/archive",
         "postgresql://user:p%40ss@db.invalid/archive",
         "postgresql://user:pw@db.invalid/d%40b",
+        "postgresql://user:pw@db.invalid/d@b",
         "postgresql+asyncpg://user@/archive?host=%2Ftmp%2Fpg",
         "postgresql://user:pw@db.invalid/archive?application_name=a@b",
+        "postgresql://user:pw@db.invalid:5432?sslmode=require&application_name=a@b",
     ] {
         assert!(postgres_options(url).is_ok(), "must keep connecting: {url}");
     }
-    // Raw `@` in password (host shift) and raw `@` in database name are both refused
-    for refused in [
-        "postgresql://user:p@ss@db.invalid/archive",
+    // Forms with a remaining raw `@` after userinfo connect, with location hidden.
+    for hidden in [
         "postgresql://user:pw@db.invalid/d@b",
+        "postgresql://user:pw@db.invalid/archive?application_name=a@b",
+        "postgresql://user:pw@db.invalid:5432?sslmode=require&application_name=a@b",
     ] {
         assert_eq!(
-            postgres_options(refused).unwrap_err(),
-            Error::AmbiguousUrl,
-            "{refused}"
+            safe_database_location(hidden),
+            "<database URL hidden>",
+            "{hidden}"
         );
     }
+    // Raw `@` in password shifts host; 9.x/SQLAlchemy refused it as invalid URL.
+    assert_eq!(
+        postgres_options("postgresql://user:p@ss@db.invalid/archive").unwrap_err(),
+        Error::InvalidUrl
+    );
+    assert_eq!(
+        safe_database_location("postgresql://user:p@ss@db.invalid/archive"),
+        "<database URL hidden>"
+    );
 }
 
-#[test]
-fn raw_at_in_path_or_unslashed_query_is_refused() {
-    for url in [
-        "postgresql:///alice:SECRET@db.invalid/db",
-        "postgresql://al/ice:SECRET@db.invalid/db",
-        "postgresql://alice:p@SEC/RET@db.invalid/db",
-        "postgresql://alice:p@SEC?RET@db.invalid/db",
-        "postgresql://alice:p@SEC?host=RET@db.invalid/db",
-        "postgresql://alice:p@SEC?user=RET@db.invalid/db",
+#[tokio::test]
+async fn ambiguous_postgres_urls_hide_location_and_open_error() {
+    for (url, secret) in [
+        ("postgresql://alice:p@qkz/vxj?r@127.0.0.1:1/a", "qkzvxj"),
+        ("postgresql:///alice:qkz?vxj@127.0.0.1:1/a", "qkzvxj"),
+        ("postgresql://al/ice:qkz?vxj@127.0.0.1:1/a", "qkzvxj"),
+        ("postgresql:///alice:qkzvxj@127.0.0.1:1/db", "qkzvxj"),
+        ("postgresql://al/ice:qkzvxj@127.0.0.1:1/db", "qkzvxj"),
+        ("postgresql://alice:p@qkz/vxj@127.0.0.1:1/db", "qkzvxj"),
+        ("postgresql://alice:p@qkz?vxj@127.0.0.1:1/db", "qkzvxj"),
+        ("postgresql://alice:p@qkz?host=vxj@127.0.0.1:1/db", "qkzvxj"),
+        ("postgresql://alice:p@qkz?user=vxj@127.0.0.1:1/db", "qkzvxj"),
     ] {
-        let err = postgres_options(url).unwrap_err();
-        assert_eq!(err, Error::AmbiguousUrl, "{url}: {err:?}");
+        assert_eq!(
+            safe_database_location(url),
+            "<database URL hidden>",
+            "{url}"
+        );
+        let err = with_timeout(url, 1.0).await.unwrap_err();
+        let text = format!("{err} {err:?}");
+        for start in 0..secret.len().saturating_sub(2) {
+            let piece = &secret[start..start + 3];
+            assert!(!text.contains(piece), "leaked {piece:?} for {url}: {text}");
+        }
+        if matches!(err, Error::OpenAt { .. }) {
+            assert!(
+                text.contains("<database URL hidden>")
+                    && text.contains("percent-encode @ / ? # in the password"),
+                "ambiguous OpenAt must hide target and give advice for {url}: {text}"
+            );
+        }
     }
-    let ok =
-        postgres_options("postgresql://user:pw@db.invalid:5432/db?application_name=a@b").unwrap();
-    assert_eq!(ok.get_application_name(), Some("a@b"));
 
     let ctrl = postgres_options("postgresql://al%0Aice:pw@db.invalid/arch%1Bive").unwrap();
     let target = postgres_target(&ctrl);
@@ -484,6 +516,64 @@ fn raw_at_in_path_or_unslashed_query_is_refused() {
         "control char in {target:?}"
     );
     assert_eq!(target, "al ice@db.invalid:5432/arch ive");
+
+    let sqlite_err = open_failed("bad\x1bpath\n.db", "no such file", Error::Open);
+    let sqlite_text = sqlite_err.to_string();
+    assert!(
+        !sqlite_text.chars().any(char::is_control),
+        "control char in SQLite open error: {sqlite_text:?}"
+    );
+}
+
+#[test]
+fn generated_special_chars_in_secret_never_leak_any_3char_piece() {
+    let secret = "qkzvxj";
+    let specials = ["/", "?", "#", ":", "@", "9"];
+    let pieces: Vec<&str> = (0..secret.len() - 2).map(|i| &secret[i..i + 3]).collect();
+    let mut variants = Vec::new();
+    // Insert 1 special at every position 0..=6
+    for pos in 0..=secret.len() {
+        for sp in specials {
+            let mut v = String::with_capacity(secret.len() + 1);
+            v.push_str(&secret[..pos]);
+            v.push_str(sp);
+            v.push_str(&secret[pos..]);
+            variants.push(v);
+        }
+    }
+    // Insert 2 specials at every ordered pair of positions 0..=6
+    for p1 in 0..=secret.len() {
+        for s1 in specials {
+            for p2 in p1..=secret.len() {
+                for s2 in specials {
+                    let mut v = String::with_capacity(secret.len() + 2);
+                    v.push_str(&secret[..p1]);
+                    v.push_str(s1);
+                    v.push_str(&secret[p1..p2]);
+                    v.push_str(s2);
+                    v.push_str(&secret[p2..]);
+                    variants.push(v);
+                }
+            }
+        }
+    }
+    let templates = [
+        "postgresql://alice:{}@db.invalid:5432/archive",
+        "postgresql:///alice:{}@db.invalid:5432/archive",
+        "postgresql://al/ice:{}@db.invalid:5432/archive",
+    ];
+    for tmpl in templates {
+        for v in &variants {
+            let url = tmpl.replace("{}", v);
+            let loc = safe_database_location(&url);
+            for piece in &pieces {
+                assert!(
+                    !loc.contains(piece),
+                    "safe_database_location leaked {piece:?} for {url}: {loc}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -265,6 +265,38 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     .unwrap();
     assert_eq!(split_marker["schema"], "public");
     split.close().await;
+
+    // A reachable PostgreSQL server would quote the parsed database name in
+    // its error text when a raw `@` remains after userinfo. Assert nothing of
+    // the secret appears in stdout or stderr.
+    let leak_secret = "qkzvxj";
+    let ambig_url =
+        format!("postgresql:///fixture:{leak_secret}@localhost/identity_test?host={socket}");
+    let out = f
+        .base_command()
+        .env("DATABASE_URL", &ambig_url)
+        .env("BACKUP_PATH", backups)
+        .arg("stats")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "ambiguous PG URL must fail");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("<database URL hidden>")
+            && combined.contains("percent-encode @ / ? # in the password"),
+        "expected hidden target + advice: {combined}"
+    );
+    for start in 0..leak_secret.len() - 2 {
+        let piece = &leak_secret[start..start + 3];
+        assert!(
+            !combined.contains(piece),
+            "reachable PG leaked {piece:?}: {combined}"
+        );
+    }
     // A marker written before markers had a schema names only the
     // database, which may hold several schemas. `migrate` updates its
     // revision and adds no schema, so it stays unverified until a backup
@@ -2149,6 +2181,9 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         ("d", "postgresql://alice:p@{}?rt@127.0.0.1:1/archive"),
         ("e", "postgresql://alice:p@{}?host=rt@127.0.0.1:1/archive"),
         ("f", "postgresql://alice:p@{}?user=rt@127.0.0.1:1/archive"),
+        ("g", "postgresql://alice:p@{}/rt?r@127.0.0.1:1/a"),
+        ("h", "postgresql:///alice:{}?rt@127.0.0.1:1/a"),
+        ("i", "postgresql://al/ice:{}?rt@127.0.0.1:1/a"),
     ] {
         let tok = format!("ra{tag}{suffix}z");
         url_cases.push((template.replace("{}", &tok), vec![tok]));
@@ -2206,23 +2241,33 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
         }
     }
 
-    // Failing connection path via `stats`, `backup`, and `viewer` (exercises driver connect error)
+    // Failing connection path via `stats` and `backup` (with BACKUP_PATH and
+    // Telegram credentials so both actually reach the database) plus one
+    // refused-connection `viewer` case so total runtime stays well under 30 s.
     let len = url_cases.len();
-    for idx in [
+    let fail_indices = [
         0usize,
         14,
         15,
         19,
         20,
+        len - 9,
+        len - 8,
+        len - 7,
         len - 6,
         len - 5,
         len - 4,
         len - 3,
         len - 2,
         len - 1,
-    ] {
+    ];
+    for (pos, &idx) in fail_indices.iter().enumerate() {
         let (url, secrets) = &url_cases[idx];
-        for args in [&["stats"][..], &["backup"][..], &["viewer"][..]] {
+        let mut cmds: Vec<&[&str]> = vec![&["stats"], &["backup"]];
+        if pos == 0 {
+            cmds.push(&["viewer"]);
+        }
+        for args in cmds {
             let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
             cmd.current_dir(f.0.path()).env_clear();
             for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -2233,13 +2278,29 @@ fn shipped_binary_never_leaks_database_secrets_in_any_command() {
             cmd.env("TZ", "UTC")
                 .env("TA_CONTAINER", "1")
                 .env("DATABASE_TIMEOUT", "1")
+                .env("BACKUP_PATH", f.0.path())
                 .env("DATABASE_URL", url)
+                .env("TELEGRAM_API_ID", "12345")
+                .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+                .env("TELEGRAM_PHONE", "+15550100")
                 .env("ALLOW_ANONYMOUS_VIEWER", "true")
                 .args(args);
             let out = cmd.output().unwrap();
             assert!(
                 !out.status.success(),
                 "unreachable/invalid DB should fail: {args:?} {url}"
+            );
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                combined.contains("Database error")
+                    || combined.contains("could not open archive database")
+                    || combined.contains("Invalid DATABASE_URL")
+                    || combined.contains("database URL"),
+                "expected a database error from {args:?} for {url}, got: {combined}"
             );
             check_no_leak(&out, secrets, &format!("{args:?} url={url}"));
         }
