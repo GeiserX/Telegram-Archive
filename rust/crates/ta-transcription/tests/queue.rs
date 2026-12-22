@@ -676,13 +676,11 @@ async fn a_drain_logs_what_the_server_did() {
         )
     };
     // Nothing answers: one line, and no summary of a run that never began.
-    // The socket holds its port and never listens. An HTTP status, even a
-    // 503, is an answer.
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    // No server uses port 1. macOS lets a port that is bound but does not
+    // listen time out. An HTTP status, even a 503, is an answer.
     let (_file, q) = fixture(3);
     let mut c = TranscriptionClient::new(
-        &format!("http://{}", closed.local_addr().unwrap()),
+        "http://127.0.0.1:1",
         "synthetic",
         serde_json::from_value(json!({})).unwrap(),
     )

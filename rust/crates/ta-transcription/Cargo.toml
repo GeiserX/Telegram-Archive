@@ -25,5 +25,5 @@ tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
 ta-say = { path = "../ta-say", features = ["test-log"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
