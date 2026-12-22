@@ -610,3 +610,14 @@ def test_env_file_search_starts_in_the_project_folder_without_a_9x_package(monke
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
     monkeypatch.chdir(tmp_path)
     assert rollback._viewer_dotenv_dir() == os.getcwd()
+
+
+def test_help_names_the_9x_release_you_ran_before():
+    """The rollback target is the 9.x release run before 10.0, not only 9.14.2."""
+    module_doc, url_doc = rollback.__doc__, rollback.resolve_database_url.__doc__
+    assert "9.x release you ran before" in module_doc.splitlines()[0]
+    assert "9.15.1" in module_doc
+    for doc in (module_doc, url_doc):
+        assert "to 9.14.2." not in doc
+        assert "restored 9.14.2" not in doc
+        assert "the 9.14.2 viewer" not in doc
