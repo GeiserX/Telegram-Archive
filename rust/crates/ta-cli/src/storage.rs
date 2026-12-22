@@ -163,6 +163,8 @@ pub async fn with_open_error<T>(
         ta_say::err!("Database: {location}");
     }
     let result = f(&db).await;
+    // As 9.x does in `finally`: a stopped sweep clears its busy flag first.
+    ta_backup::settled().await;
     db.close().await;
     result
 }

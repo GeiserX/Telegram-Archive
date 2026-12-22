@@ -299,7 +299,26 @@ impl Drop for InProgress<'_> {
             let _ = Archive::clear_own(&db, account, &stamp).await;
             let _ = done.send(true);
         });
+        let mut resets = RESETS.lock().unwrap_or_else(PoisonError::into_inner);
+        resets.retain(|reset| !*reset.borrow());
+        resets.push(cut.clone());
         *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
+    }
+}
+
+/// The flag resets of dropped sweeps, also of archives that are gone.
+static RESETS: Mutex<Vec<tokio::sync::watch::Receiver<bool>>> = Mutex::new(Vec::new());
+
+/// Wait for the flag reset of every dropped sweep. Call it before the database
+/// closes.
+pub async fn settled() {
+    let resets = RESETS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    for mut reset in resets {
+        // An error means the runtime stopped and dropped the reset.
+        let _ = reset.wait_for(|done| *done).await;
     }
 }
 

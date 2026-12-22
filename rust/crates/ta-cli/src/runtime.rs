@@ -216,8 +216,27 @@ pub async fn backfill_topics(ctx: Context<'_>, chat_id: i64) -> HandlerResult<bo
     sweep_accounts(ctx, Some(chat_id)).await
 }
 
+/// [`with_db`] for a sweep. After Ctrl+C it ends the process only when the
+/// database is closed, and returns nothing to report.
+async fn with_sweep<T>(
+    env: &Environment,
+    f: impl AsyncFnOnce(&Database) -> HandlerResult<T>,
+) -> HandlerResult<T> {
+    let mut sweep = None;
+    let result = with_db(env, async |db| {
+        sweep = Some(crate::SWEEP.lock().await);
+        f(db).await
+    })
+    .await;
+    drop(sweep);
+    if crate::STOP.initialized() {
+        std::future::pending().await
+    }
+    result
+}
+
 async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<bool> {
-    with_db(ctx.env, async |db| {
+    with_sweep(ctx.env, async |db| {
         check_schema(db).await?;
         if let Some(id) = topic
             && !crate::storage::chat_exists(db, id, crate::storage::ChatScope::Metadata).await?
@@ -305,9 +324,9 @@ impl Sweeps for Live<'_> {
     }
 }
 
-/// Run the sweep, then shut down every client still held, whichever way the
-/// sweep ended. A client that is only dropped neither waits for its runner
-/// nor drains its update relay.
+/// Run the sweep until it ends or Ctrl+C stops it, then shut down every client
+/// still held, whichever way the sweep ended. A client that is only dropped
+/// neither waits for its runner nor drains its update relay.
 async fn sweep_with<S: Sweeps>(
     sweeps: &S,
     indexes: &[usize],
@@ -316,7 +335,11 @@ async fn sweep_with<S: Sweeps>(
     err: &mut dyn std::io::Write,
 ) -> HandlerResult<bool> {
     let mut held = Vec::new();
-    let result = sweep_held(sweeps, indexes, topic, &mut held, out, err).await;
+    let result = tokio::select! {
+        biased;
+        _ = crate::STOP.wait() => Err(Failure::Reported),
+        result = sweep_held(sweeps, indexes, topic, &mut held, out, err) => result,
+    };
     shutdown_all(sweeps, &mut held).await;
     result
 }
@@ -394,7 +417,10 @@ async fn sweep_held<S: Sweeps>(
                 }
             },
         };
-        let result = sweeps.sweep(&client, i).await;
+        // A stopped sweep leaves its client in `held`.
+        held.resize_with(held.len().max(n + 1), || None);
+        let result = sweeps.sweep(held[n].insert(client), i).await;
+        let client = held[n].take().expect("inserted above");
         let mut account_failed = false;
         if sweeps.shutdown(client).await.is_err() {
             let _ = writeln!(err, "Account {i}: shutdown failed.");

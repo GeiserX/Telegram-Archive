@@ -220,15 +220,17 @@ fn main() -> ExitCode {
             return ta_viewer::serve();
         }
         // Services shut down cleanly on Ctrl+C. A login deletes its new store.
-        use ta_command::Command::{Auth, Backup, ExportChat, FillGaps, Schedule};
+        use ta_command::Command::{Auth, BackfillTopics, Backup, ExportChat, FillGaps, Schedule};
         let module = ta_cli::entry_point().unwrap_or_default();
         let handled = matches!(command, Some(Schedule | Auth { action: None, .. }))
             || module.ends_with(".scheduler")
             || module.ends_with(".listener")
             || module.ends_with(".setup_auth");
-        // Their temporary files can be large, so Ctrl+C drops the work first.
-        cleans = matches!(command, Some(Backup | FillGaps { .. } | ExportChat(_)))
-            || module.ends_with(".telegram_backup");
+        // Ctrl+C lets a sweep close first and drops the work with its files.
+        cleans = matches!(
+            command,
+            Some(Backup | BackfillTopics { .. } | FillGaps { .. } | ExportChat(_))
+        ) || module.ends_with(".telegram_backup");
         if !handled {
             end_on_interrupt(cleans);
         }
@@ -245,7 +247,7 @@ fn main() -> ExitCode {
     let code = runtime.block_on(async {
         tokio::select! {
             biased;
-            Ok(()) = tokio::signal::ctrl_c(), if cleans => None,
+            () = ta_cli::interrupted(), if cleans => None,
             code = ta_cli::run(env, args) => Some(code),
         }
     });
