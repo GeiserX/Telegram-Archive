@@ -111,6 +111,23 @@ pub enum Error {
 }
 
 impl Error {
+    /// The error for a log line: no path, and no text that names a peer.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::File(e) => format!("I/O error ({:?})", e.kind()),
+            Self::StoreHeld(_) => "the session file is in use".into(),
+            Self::Flood { seconds, .. } => format!("FloodWait of {seconds}s"),
+            Self::Rpc { code, name, .. }
+                if !name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                format!("Telegram RPC {code}")
+            }
+            other => other.to_string(),
+        }
+    }
+
     /// Telegram reports the stored location of a media file as unavailable or
     /// invalid. A fresh message gives a new location, so the download loops
     /// refresh and try again, as 9.x does (media_errors.py:27-41). Map

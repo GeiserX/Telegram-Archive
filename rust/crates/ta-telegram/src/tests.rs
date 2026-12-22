@@ -1320,7 +1320,8 @@ async fn parts_that_wait_together_log_one_wait() {
     });
     let read = || backup.dialog_filters();
     let parts = crate::retry::together(async { tokio::join!(read(), read(), read(), read()) });
-    parts.await;
+    let (a, b, c, d) = parts.await;
+    assert!([a, b, c, d].iter().all(Result::is_err));
     let lines = without_times(log.take());
     let waits = lines.iter().filter(|l| l.contains("sleeping")).count();
     assert_eq!(waits, 1, "{lines:?}");
