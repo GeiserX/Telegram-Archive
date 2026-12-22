@@ -140,8 +140,11 @@ fn a_logged_out_session_reports_the_9x_sign_in_message() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains(&format!("Account 1: {}", ta_backup::SIGN_IN)),
-        "{out:?}"
+        stderr.contains(&format!("Account 1: {}", ta_backup::SIGN_IN))
+            && stderr.contains("Configure only this account with an unused session name.")
+            && stderr.contains("archive-tg auth")
+            && stderr.contains("docker compose run --rm telegram-backup auth"),
+        "rejected login needs a fresh session name: {stderr}"
     );
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("resumed false"),
