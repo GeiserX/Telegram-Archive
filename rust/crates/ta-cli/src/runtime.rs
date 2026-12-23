@@ -2,7 +2,7 @@
 use crate::{
     heartbeat,
     status::zone,
-    storage::{db_error, rows, with_db},
+    storage::{db_error, with_db},
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -22,11 +22,11 @@ use ta_schedule::{
     },
 };
 use ta_telegram::{Account as Client, Error, Options};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 mod handoff;
 mod jobs;
-mod live;
+pub(crate) mod live;
 mod slot;
 
 type Slot = slot::Slot<Client>;
@@ -618,16 +618,6 @@ impl Jobs<'_> {
         slot.install(client, fresh);
         Ok(())
     }
-
-    async fn scope(&self, account: Account) -> JobResult<Vec<(i64,)>> {
-        rows!(
-            self.db,
-            fetch_all,
-            "SELECT id FROM chats WHERE account_id=$1 ORDER BY id",
-            i32::try_from(account.id).map_err(|_| JobError)?
-        )
-        .map_err(|_| JobError)
-    }
 }
 
 #[async_trait]
@@ -743,7 +733,6 @@ impl BackupJobs for Jobs<'_> {
             self.reopen(i, &mut guard).await?;
         }
         let client = guard.as_ref().ok_or(JobError)?.clone();
-        let scope = self.scope(account).await?;
         let viewer = match self.db {
             Database::Postgres(_) => ta_listener::RealtimeConfig::default(),
             // An unparsable VIEWER_PORT turns off only the viewer push: the
@@ -758,6 +747,7 @@ impl BackupJobs for Jobs<'_> {
         let (stop, rx) = oneshot::channel();
         let (tx, ready) = oneshot::channel();
         let listened = Arc::new(AtomicBool::new(false));
+        let reload = Arc::<Notify>::default();
         let task = live::run(
             self.db.clone(),
             self.cfg.clone(),
@@ -767,8 +757,9 @@ impl BackupJobs for Jobs<'_> {
             tx,
             rx,
             listened.clone(),
+            reload.clone(),
         );
-        slot.spawn(task, stop, ready, scope, listened)
+        slot.spawn(task, stop, ready, reload, listened)
     }
 
     async fn start_listener(&self, account: Account) -> JobResult {
@@ -777,18 +768,7 @@ impl BackupJobs for Jobs<'_> {
     }
 
     async fn reload_tracked_chats(&self, account: Account) -> JobResult {
-        // As in 9.x, a failed read leaves the listener on the chats it has.
-        let Ok(scope) = self.scope(account).await else {
-            ta_say::say!(
-                Warn,
-                "listener",
-                "Could not refresh tracked chats; keeping the previous set"
-            );
-            return Ok(());
-        };
-        // run() borrows the listener exclusively, and a receiver can be
-        // taken only once. Reopen via the watchdog when the scope changes.
-        self.slot(account.index).reload(&scope);
+        self.slot(account.index).reload();
         Ok(())
     }
 

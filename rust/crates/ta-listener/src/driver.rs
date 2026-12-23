@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Error, Listener, Result, Stats};
-use chrono::{Local, Utc};
+use crate::{Error, Listener, Result, Stats, downloads::Work};
+use chrono::{SecondsFormat, Utc};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -21,6 +22,9 @@ pub trait Source {
     /// snapshot is durable in the archive, possibly awaiting reconciliation.
     /// Replay sources retain their synchronous history-at-ack contract.
     const TIMED_REACTIONS: bool = false;
+    /// The waits, in seconds, before each new try of a failed archive write.
+    /// After the last one the error ends `drive`.
+    const PAUSES: &'static [f64] = &[];
 
     fn batch(&mut self) -> impl Future<Output = ta_telegram::Result<&UpdateAndPeers>> + Send;
     /// The identity of the envelope that `batch` returned. Every repeat of it
@@ -31,6 +35,9 @@ pub trait Source {
 
 impl Source for ta_telegram::Listener<'_> {
     const TIMED_REACTIONS: bool = true;
+    // A new receiver would miss the reactions that come meanwhile. 25 seconds in
+    // all: a deletion keeps its place in the limiter's window (30 seconds).
+    const PAUSES: &'static [f64] = &[1., 2., 4., 8., 10.];
 
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
         self.batch().await
@@ -77,7 +84,6 @@ impl<'a> Listener<'a> {
             source = account.listen(channels) => source?,
         };
         ready()?;
-        self.telegram = Some(account.backup().with_retry(ta_telegram::Retry::ONCE));
         let db = self.db.clone();
         let root = self.config.base.media_path.clone();
         let enabled = self.config.base.listener.enable_listener;
@@ -89,12 +95,22 @@ impl<'a> Listener<'a> {
                 None => std::future::pending().await,
             }
         };
+        let downloads = self.file_downloads();
+        // The account's own retry limits hold here.
+        let short = self.config.base.media.media_flood_sleep_threshold;
+        let reader = account.backup().with_short_floods(short);
+        let files = async {
+            match downloads {
+                Some(downloads) => downloads.run(&reader).await,
+                None => std::future::pending().await,
+            }
+        };
         let result = tokio::select! {
             result = self.drive(&mut source, client, shutdown) => result,
             () = ta_assets::emoji::listen(&db, &root, account.backup()), if enabled => unreachable!(),
             () = names => unreachable!(),
+            () = files => unreachable!(),
         };
-        self.telegram = None;
         result
     }
 
@@ -110,7 +126,8 @@ impl<'a> Listener<'a> {
         status
             .write(
                 "listener_active_since",
-                Local::now().naive_local().format("%FT%T%.6f").to_string(),
+                // With its zone: the viewer can run in another one.
+                Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
             )
             .await;
         status.flush(&self.stats, true).await;
@@ -124,6 +141,15 @@ impl<'a> Listener<'a> {
             // Finish any previously checkpointed work before taking new input,
             // even if the operator has since disabled new observations.
             self.drain_reactions(client, &mut window).await?;
+            for (message, cut) in self.restore_cuts().await? {
+                if !self.allows(message.0, None) {
+                    // Only the journal row goes.
+                    let none = serde_json::Value::Null;
+                    self.fill_text(message, &cut, None, &none).await?;
+                    continue;
+                }
+                self.files.push(message, cut.name(message), Work::Rich(cut));
+            }
             let cfg = &self.config.base.listener;
             let timed = S::TIMED_REACTIONS && cfg.listen_reactions;
             let period =
@@ -150,7 +176,15 @@ impl<'a> Listener<'a> {
                                 () = scope.notified() => {
                                     // A sweep changed the archived chats. Apply
                                     // them between envelopes, keeping the windows.
-                                    reload(self, &scope).await?;
+                                    reload(self, &scope).await;
+                                }
+                                Some(done) = self.files.done.recv() => {
+                                    let mut retry = Retry::new(S::PAUSES);
+                                    while let Err(e) = self.finished(&done).await {
+                                        if retry.stopped(e, &mut shutdown).await? {
+                                            return Ok(());
+                                        }
+                                    }
                                 }
                                 batch = &mut receive => break batch.map(|_| ())?,
                             }
@@ -160,7 +194,7 @@ impl<'a> Listener<'a> {
                     // to it: the request leaves a permit.
                     tokio::select! {
                         biased;
-                        () = scope.notified() => reload(self, &scope).await?,
+                        () = scope.notified() => reload(self, &scope).await,
                         () = std::future::ready(()) => {}
                     }
                     // The source repeats the envelope until its checkpoint.
@@ -176,12 +210,20 @@ impl<'a> Listener<'a> {
                     if self.receipt.is_none_or(|(held, _)| held != id) {
                         self.receipt = Some((id, Utc::now().naive_utc()));
                         self.replacing.clear();
+                        self.applied = Default::default();
                     }
                     let at = self
                         .receipt
                         .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
-                    self.apply_envelope(client, batch, at, timed.then_some(&mut window), None)
-                        .await?;
+                    let mut retry = Retry::new(S::PAUSES);
+                    while let Err(e) = self
+                        .apply_envelope(client, batch, at, timed.then_some(&mut window), None)
+                        .await
+                    {
+                        if retry.stopped(e, &mut shutdown).await? {
+                            return Ok(());
+                        }
+                    }
                     tx.send_replace(self.stats.clone());
                     source.ack().await?;
                     self.receipt = None;
@@ -215,6 +257,41 @@ pub(crate) fn key(name: &str, account: i32) -> String {
     }
 }
 
+/// The new tries of one failed archive write.
+struct Retry {
+    pauses: std::slice::Iter<'static, f64>,
+    said: String,
+}
+
+impl Retry {
+    fn new(pauses: &'static [f64]) -> Self {
+        let (pauses, said) = (pauses.iter(), String::new());
+        Self { pauses, said }
+    }
+    /// Wait for the next try. True if a stop request came first. Any other
+    /// error, and the one after the last pause, goes back to the caller.
+    async fn stopped(&mut self, e: Error, stop: impl Future<Output = ()>) -> Result<bool> {
+        use ta_backup::Error::{Database, Disconnected, Locked, Storage};
+        let archive = matches!(
+            e,
+            Error::Database | Error::Writer(Database | Disconnected | Locked | Storage)
+        );
+        let Some(&pause) = self.pauses.next().filter(|_| archive) else {
+            return Err(e);
+        };
+        let text = e.to_string();
+        if self.said != text {
+            ta_say::say!(
+                Error,
+                "listener",
+                "Error storing a live update: {text}. Trying again."
+            );
+            self.said = text;
+        }
+        Ok(timeout(Duration::from_secs_f64(pause), stop).await.is_ok())
+    }
+}
+
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 struct Status {
     db: Database,
@@ -233,19 +310,21 @@ impl Scope for Listener<'_> {
 }
 
 /// Apply a requested scope reload, and then every request made while it
-/// ran, so the next envelope sees the newest scope. A reload that fails is
-/// requested again, so a retry of the driver on the same listener still
-/// applies it.
-async fn reload(listener: &mut impl Scope, scope: &tokio::sync::Notify) -> Result<()> {
+/// ran, so the next envelope sees the newest scope. As in 9.x, a failed read
+/// leaves the listener on the chats it has, until the next backup asks again.
+async fn reload(listener: &mut impl Scope, scope: &tokio::sync::Notify) {
     loop {
-        if let Err(error) = listener.reload_scope().await {
-            scope.notify_one();
-            return Err(error);
+        if listener.reload_scope().await.is_err() {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Could not refresh tracked chats; keeping the previous set"
+            );
         }
         tokio::select! {
             biased;
             () = scope.notified() => {}
-            () = std::future::ready(()) => return Ok(()),
+            () = std::future::ready(()) => return,
         }
     }
 }
@@ -315,30 +394,6 @@ use ta_telegram::{
 };
 
 impl Listener<'_> {
-    pub(super) async fn complete(&self, msg: Message<'_>) -> Option<types::Message> {
-        let tg = self.telegram?;
-        let peer = tg
-            .peer(PeerId::from_bot_api_dialog_id(msg.chat())?)
-            .await
-            .ok()??;
-        let result = tg
-            .rich_message(peer, msg.id().try_into().ok()?)
-            .await
-            .ok()?;
-        let messages = match result {
-            Messages::Messages(v) => v.messages,
-            Messages::Slice(v) => v.messages,
-            Messages::ChannelMessages(v) => v.messages,
-            _ => return None,
-        };
-        messages.into_iter().find_map(|m| {
-            let enums::Message::Message(m) = m else {
-                return None;
-            };
-            whole(&m, msg).then_some(m)
-        })
-    }
-
     /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
     /// tombstone from the transport is deletion evidence. Missing peers,
     /// incomplete results and unrelated messages cannot remove archive rows.
@@ -407,23 +462,89 @@ impl Listener<'_> {
     }
 }
 
-/// The complete tree of the same message at the same edit, whose text starts
-/// with the text that arrived, as 9.x requires (telegram_backup.py:816-826).
-/// A later edit's text must not take this event's edit date.
-fn whole(m: &types::Message, event: Message<'_>) -> bool {
-    let Message::Regular(arrived) = event else {
-        return false;
+pub(crate) async fn fetch(
+    source: &ta_telegram::Backup<'_>,
+    (chat, id): (i64, i64),
+) -> ta_telegram::Result<Option<types::Message>> {
+    let Some(peer) = PeerId::from_bot_api_dialog_id(chat) else {
+        return Ok(None);
     };
-    i64::from(m.id) == event.id()
-        && marked(&m.peer_id) == event.chat()
-        && Message::Regular(m).edit_date() == event.edit_date()
-        && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
-        && plain(m).starts_with(&plain(arrived))
+    let peer = source.peer(peer).await?;
+    let peer = peer.ok_or(ta_telegram::Error::Invalid("unresolved chat"))?;
+    let messages = match source.rich_message(peer, id as i32).await? {
+        Messages::Messages(v) => v.messages,
+        Messages::Slice(v) => v.messages,
+        Messages::ChannelMessages(v) => v.messages,
+        Messages::NotModified(_) => return Ok(None),
+    };
+    Ok(messages.into_iter().find_map(|m| match m {
+        enums::Message::Message(m) if i64::from(m.id) == id => Some(m),
+        _ => None,
+    }))
+}
+
+/// A rich message that arrived cut: which edit of it, and a digest of the text
+/// that came. The journal keeps it without the text.
+#[derive(Clone)]
+pub(crate) struct Cut {
+    /// It came as an edit.
+    pub edit: bool,
+    at: Option<i32>,
+    len: usize,
+    digest: String,
+}
+
+impl Cut {
+    pub fn new(m: &types::Message, edit: bool) -> Self {
+        let text = plain(m);
+        Self {
+            edit,
+            at: m.edit_date,
+            len: text.len(),
+            digest: hex::encode(Sha256::digest(&text)),
+        }
+    }
+
+    /// The name of one edit of one message. A later edit has its own.
+    pub fn name(&self, (chat, id): (i64, i64)) -> String {
+        format!("{chat}:{id}:{}", self.at.unwrap_or_default())
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}:{}:{}", u8::from(self.edit), self.len, self.digest)
+    }
+
+    pub fn decode(name: &str, value: &str) -> Option<((i64, i64), Self)> {
+        let mut name = name.split(':');
+        let message = (name.next()?.parse().ok()?, name.next()?.parse().ok()?);
+        let at: i32 = name.next()?.parse().ok()?;
+        let mut value = value.split(':');
+        let cut = Self {
+            edit: value.next()? == "1",
+            at: (at != 0).then_some(at),
+            len: value.next()?.parse().ok()?,
+            digest: value.next()?.to_owned(),
+        };
+        Some((message, cut))
+    }
+
+    /// The complete tree of the same message at the same edit, whose text starts
+    /// with the text that arrived, as 9.x requires (telegram_backup.py:816-826).
+    /// A later edit's text must not take this event's edit date.
+    pub fn completes(&self, m: &types::Message, (chat, id): (i64, i64)) -> bool {
+        i64::from(m.id) == id
+            && marked(&m.peer_id) == chat
+            && m.edit_date == self.at
+            && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+            && plain(m)
+                .get(..self.len)
+                .is_some_and(|start| hex::encode(Sha256::digest(start)) == self.digest)
+    }
 }
 
 /// The wire text, or the rendered tree when that is empty, as 9.x's
 /// `message_plain_text` reads a message (message_utils.py:2022-2044).
-fn plain(m: &types::Message) -> String {
+pub(crate) fn plain(m: &types::Message) -> String {
     if !m.message.is_empty() {
         return m.message.clone();
     }
@@ -466,7 +587,7 @@ mod tests {
             scope: &scope,
             reloads: 0,
         };
-        super::reload(&mut sweep, &scope).await.unwrap();
+        super::reload(&mut sweep, &scope).await;
         assert_eq!(sweep.reloads, 2);
     }
 
@@ -511,10 +632,10 @@ mod tests {
     #[test]
     fn partial_edit_expands_only_from_the_same_edit() {
         let queued = message(50, true);
-        let event = Message::Regular(&queued);
-        assert!(whole(&message(50, false), event));
-        assert!(!whole(&message(51, false), event));
-        assert!(!whole(&message(50, true), event));
+        let cut = Cut::new(&queued, true);
+        assert!(cut.completes(&message(50, false), (7, 2)));
+        assert!(!cut.completes(&message(51, false), (7, 2)));
+        assert!(!cut.completes(&message(50, true), (7, 2)));
     }
 
     // 9.x takes the fetched copy only when its plain text starts with the text
@@ -524,19 +645,16 @@ mod tests {
     #[test]
     fn a_completed_rich_message_must_start_with_the_text_that_arrived() {
         let queued = text_message(50, true, "", "The north");
-        let event = Message::Regular(&queued);
-        assert!(whole(&text_message(50, false, "", "The north lot."), event));
-        assert!(!whole(
-            &text_message(50, false, "", "The south lot."),
-            event
-        ));
+        let cut = Cut::new(&queued, true);
+        assert!(cut.completes(&text_message(50, false, "", "The north lot."), (7, 2)));
+        assert!(!cut.completes(&text_message(50, false, "", "The south lot."), (7, 2)));
     }
 
     #[test]
     fn a_completed_message_with_wire_text_must_start_with_that_text() {
         let queued = text_message(50, true, "The north", "");
-        let event = Message::Regular(&queued);
-        assert!(whole(&text_message(50, false, "The north lot.", ""), event));
-        assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
+        let cut = Cut::new(&queued, true);
+        assert!(cut.completes(&text_message(50, false, "The north lot.", ""), (7, 2)));
+        assert!(!cut.completes(&text_message(50, false, "A north lot.", ""), (7, 2)));
     }
 }

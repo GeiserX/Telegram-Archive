@@ -16,6 +16,8 @@ The supported way to run the listener is the `schedule` command. The shipped com
 
 A watchdog checks the listeners once a second and restarts a dead one after a 5-second pause. Healthy accounts are left alone.
 
+When the archive cannot store a live update, for example because the database restarts, the listener stays connected and tries the same update again, after 1, 2, 4, 8 and 10 seconds. The log shows `Error storing a live update` once for each kind of error. Newer updates wait behind it, reactions included, so nothing is lost or stored out of order. If the last try fails too, the listener ends and the watchdog restarts it. Telegram then sends the update again, but not the reactions that came in between.
+
 While a listener runs, it stamps a heartbeat in the database every 30 seconds. The viewer's **Live** line, Archive status and `archive-tg status` count a listener as running only while that stamp is under three minutes old, so a killed container or a power cut does not read as a running listener.
 
 ## Catching up after a disconnect
@@ -91,7 +93,9 @@ In a group, Telegram often sends only the sender's id. The listener then takes t
 
 One request serves all messages of a person that wait at that time. When Telegram asks for a flood wait, all lookups of that account pause until it ends. After `MAX_FLOOD_RETRIES` waits, or one above `MAX_FLOOD_WAIT_SECONDS`, the listener gives up on that person. At most 4096 messages per account wait at once. Messages beyond that are stored without a lookup, and the log says how many. A sender name that stays missing is filled in when a later backup reads the message again. A line that says "Someone" stays as it is.
 
-The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md).
+The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md). A wait that Telegram asks for pauses files only, and the [retry limits](schedule.md) of the backup apply. A file that still fails stays pending, and the next backup fetches it.
+
+Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, or Telegram asks for a flood wait, it asks again at the next start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived.
 
 ## Edits
 
@@ -191,7 +195,7 @@ archive-tg status --json | jq -r '.listeners[] | select(.active) | "\(.account_i
 
 Alert when the time printed for an account is older than your limit, or `null` while the listener has been active for longer than it.
 
-`active_since`, `last_update_at` and `last_rate_limit_at` are UTC timestamps with a trailing `Z`. During a repeated local hour, the start time uses the first occurrence.
+`active_since`, `last_update_at` and `last_rate_limit_at` are UTC timestamps with a trailing `Z`. A start time that 9.x wrote has no zone. It is read in the local time zone of the process that shows it, and during a repeated local hour as the first occurrence.
 
 When a listener stops, it logs counters for edits, deletions, new messages and the rate limiter. The edit counters are:
 

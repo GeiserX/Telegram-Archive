@@ -4,9 +4,10 @@
 use crate::{
     Ids, Listener, Result, Target,
     delivery::Before,
-    driver::key,
+    downloads::Place,
+    driver::{Cut, key},
     guard::{Verdict, Window},
-    media::Attachment,
+    media::{Attachment, File},
     names::Unnamed,
     wire::{Message, Peers},
 };
@@ -27,6 +28,8 @@ pub(super) enum Outcome {
         preserved: Option<String>,
         prior: Before,
     },
+    /// The rest of a cut text came. That is no new version.
+    Completed,
     Unchanged,
 }
 
@@ -95,6 +98,17 @@ impl Tx {
         }
         Ok(())
     }
+    async fn prior(&mut self, account: i32, (chat, id): (i64, i64)) -> Result<Option<Prior>> {
+        Ok(rows!(
+            self,
+            fetch_optional,
+            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at,is_outgoing FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            account,
+            chat,
+            id
+        ))
+    }
+
     async fn emoji(&mut self, id: i64) -> Result<()> {
         write!(
             self,
@@ -495,6 +509,11 @@ impl Listener<'_> {
                     "DELETE FROM metadata WHERE key=$1",
                     format!("{}{c}:{id}", self.reaction_prefix())
                 );
+                write!(
+                    &mut tx,
+                    "DELETE FROM metadata WHERE key LIKE $1",
+                    format!("{}{c}:{id}:%", self.cut_prefix())
+                );
                 write!(&mut tx,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN
             (SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
              UNION SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)",a,c,id);
@@ -617,7 +636,7 @@ impl Listener<'_> {
         msg: &Message<'_>,
         peers: &Peers<'_>,
         row: &Value,
-        edit: bool,
+        (edit, cut): (bool, Option<&Cut>),
         file: Option<(&Attachment, &HashSet<String>)>,
     ) -> Result<(Outcome, Option<String>, Option<Stored>)> {
         let a = self.account_id();
@@ -625,14 +644,7 @@ impl Listener<'_> {
         let id = msg.id();
         let now = ta_clock::now().naive_utc();
         let mut tx = self.writer().await?;
-        let prior: Option<Prior> = rows!(
-            &mut tx,
-            fetch_optional,
-            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name,created_at,is_outgoing FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
-            a,
-            c,
-            id
-        );
+        let prior = tx.prior(a, (c, id)).await?;
         if edit && prior.is_none() && !self.config.base.listener.listen_new_messages {
             return Ok((Outcome::Missing, None, None));
         }
@@ -839,11 +851,81 @@ impl Listener<'_> {
             }
             Outcome::Inserted
         };
+        // A file that downloads later: its row commits with the message, so
+        // whatever stops the download, the retry pass finds it.
+        if let (Some((file, _)), Some(storage)) = (file, &storage)
+            && self.files.worker.is_none()
+            && file.wanted(&self.config, c)
+        {
+            let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());
+            write!(&mut tx,"INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_name,file_size,
+                    mime_type,width,height,duration,downloaded,created_at)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,0,$13) ON CONFLICT(account_id,id) DO NOTHING",
+                    a,storage,c,id,file.kind,&file.id,&file.name,file.attrs["file_size"].as_i64(),
+                    file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),Stamp(now));
+        }
         for doc in ta_messages::custom_emoji_ids_from_entities(&incoming["entities"]) {
             tx.emoji(doc).await?
         }
+        if let Some(cut) = cut {
+            write!(
+                &mut tx,
+                "INSERT INTO metadata(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                self.cut_prefix() + &cut.name((c, id)),
+                cut.encode()
+            );
+        }
         tx.commit().await?;
         Ok((outcome, storage, stored))
+    }
+
+    fn cut_prefix(&self) -> String {
+        key("listener_rich", self.account_id()) + ":"
+    }
+
+    /// The cut texts that an earlier run left.
+    pub(super) async fn restore_cuts(&self) -> Result<Vec<((i64, i64), Cut)>> {
+        let prefix = self.cut_prefix();
+        let rows: Vec<(String, String)> = read!(
+            self.db,
+            fetch_all,
+            "SELECT key,value FROM metadata WHERE key LIKE $1 ORDER BY key LIMIT $2",
+            format!("{prefix}%"),
+            crate::downloads::LIMIT as i64
+        );
+        let cut = |(key, value): &(String, String)| Cut::decode(key.strip_prefix(&prefix)?, value);
+        Ok(rows.iter().filter_map(cut).collect())
+    }
+
+    /// Put the whole text in place of the cut one, or of the text before that
+    /// edit, and forget the journal row. A message that is gone or that has a
+    /// later edit stays as it is.
+    pub(super) async fn fill_text(
+        &self,
+        (c, id): (i64, i64),
+        cut: &Cut,
+        full: Option<Message<'_>>,
+        row: &Value,
+    ) -> Result<Outcome> {
+        let a = self.account_id();
+        let mut tx = self.writer().await?;
+        let mut outcome = Outcome::Missing;
+        if let Some(msg) = full
+            && let Some(prior) = tx.prior(a, (c, id)).await?
+        {
+            let update = self.update_text(&mut tx, &msg, row, prior, cut.edit, false);
+            outcome = update.await?.unwrap_or(Outcome::Unchanged);
+            for doc in ta_messages::custom_emoji_ids_from_entities(&row["raw_data"]["entities"]) {
+                tx.emoji(doc).await?
+            }
+        }
+        write!(
+            &mut tx,
+            "DELETE FROM metadata WHERE key=$1",
+            self.cut_prefix() + &cut.name((c, id))
+        );
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// None when a service message meets a row that is not about the same
@@ -889,7 +971,14 @@ impl Listener<'_> {
         let stamp = msg.edit_date();
         let partial = row["text_may_be_truncated"] == true && old_text.starts_with(text);
         let text = if partial { old_text } else { text };
-        let apply = (replaced && stamp > edited && text == old_text)
+        let completed = previous["rich_message"]["part"] == true
+            // A whole tree has no such key.
+            && incoming["rich_message"].is_object()
+            && incoming["rich_message"]["part"] != true
+            && stamp == edited
+            && text.starts_with(old_text);
+        let apply = completed
+            || (replaced && stamp > edited && text == old_text)
             || !partial
                 && if text != old_text {
                     (!edit && old_text.is_empty()) || (stamp >= edited && (edit || stamp.is_some()))
@@ -933,6 +1022,14 @@ impl Listener<'_> {
         }
         if !apply {
             return Ok(Some(Outcome::Unchanged));
+        }
+        if completed {
+            write!(
+                tx,
+                "UPDATE messages SET text=$4 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                a, c, id, text
+            );
+            return Ok(Some(Outcome::Completed));
         }
         let since = if hidden == Some(1) {
             date
@@ -1131,18 +1228,36 @@ impl Listener<'_> {
                 "mime_type":mime,"width":width,"height":height,"duration":duration,"downloaded":downloaded})
         }))
     }
-    pub(super) async fn capture(
+}
+
+impl Place<'_> {
+    /// Whether this file's row, or the version an edit made of it, is still
+    /// there and still waits for the file.
+    pub(super) async fn waits(&self, storage: &str, file: &str) -> Result<bool> {
+        let row: Option<(i32,)> = read!(
+            self.db,
+            fetch_optional,
+            "SELECT 1 FROM media WHERE account_id=$1 AND id=$2 AND telegram_file_id=$3 AND downloaded=0
+             UNION ALL SELECT 1 FROM media_versions
+             WHERE account_id=$1 AND media_id=$2 AND telegram_file_id=$3 AND downloaded=0 LIMIT 1",
+            self.account,
+            storage,
+            file
+        );
+        Ok(row.is_some())
+    }
+
+    /// Write the row of a downloaded file. None if the row is another file's
+    /// by now, or its message is gone.
+    pub(super) async fn record(
         &self,
-        client: &mut impl Client,
-        msg: Message<'_>,
+        (c, id): (i64, i64),
         file: &Attachment,
         storage: &str,
+        saved: &File,
     ) -> Result<Option<Value>> {
-        let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
-        let Some(saved) = file.fetch(self, client, c, id).await else {
-            return Ok(None);
-        };
-        let mut tx = self.writer().await?;
+        let a = self.account;
+        let mut tx = writer(&self.db, a).await?;
         let current: Option<(String, Option<String>)> = rows!(
             &mut tx,
             fetch_optional,
@@ -1152,6 +1267,14 @@ impl Listener<'_> {
             id
         );
         if current.is_some_and(|(key, fid)| key != storage || fid.is_some_and(|s| s != file.id)) {
+            // An edit replaced the file meanwhile. As in 9.x, the version
+            // before the edit keeps the file it had.
+            write!(&mut tx,"UPDATE media_versions SET file_path=$4,file_name=$5,file_size=$6,content_hash=$7,mime_type=$8,
+                downloaded=1,download_date=$9,skip_reason=NULL
+                WHERE account_id=$1 AND media_id=$2 AND telegram_file_id=$3 AND downloaded=0",
+                a,storage,&file.id,&saved.path,&file.name,saved.bytes,&saved.hash,file.attrs["mime_type"].as_str(),
+                Stamp(ta_clock::now().naive_utc()));
+            tx.commit().await?;
             return Ok(None);
         }
         let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());

@@ -763,12 +763,9 @@ impl Archive {
             .filter(|name| stored(name, doc))
             .map_or_else(|| filename(doc), str::to_owned);
         let mut gone = None;
-        let prior = match self
-            .prior_file(chat, item.message.id, doc.id, doc.size)
-            .await?
-        {
-            Some(Prior::Unproven(stored)) => {
-                let (root, size) = (self.media.clone(), doc.size);
+        let prior = match self.prior_file(chat, item.message.id, doc).await? {
+            Some(Prior::Unproven(stored, size)) => {
+                let root = self.media.clone();
                 let check = tokio::task::spawn_blocking(move || unproven(&root, &stored, size))
                     .await
                     .map_err(|_| Error::Storage)?;

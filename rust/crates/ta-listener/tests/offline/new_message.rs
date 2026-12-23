@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The `message_new` webhook (#1040). The expected bodies are those that the
 //! 9.x listener sent for the same updates, with Telethon's own dispatch.
+use super::files::{Open, Slow as Files, rich};
 use super::names::{from, joined, user};
 use super::*;
 use serde_json::json;
@@ -767,7 +768,8 @@ async fn a_lookup_that_ends_at_its_limit_releases_them_too(db: Database) {
         edits_and_deletions_during_the_lookup(&mut l).await;
         people.asked_for(1).await;
         assert_eq!(ids(&events(&server, 1).await), [("message_new", 7)]);
-        people.end.notify_one();
+        // Each message has its own request, and each ends at the limit.
+        people.end.notify_waiters();
         assert_waited(&events(&server, 8).await, "");
     })
     .await;
@@ -966,4 +968,188 @@ async fn a_stop_sends_every_waiting_event(db: Database) {
     assert_eq!(unique.len(), 101);
     let stats = l.webhook_stats();
     assert_eq!((stats.webhook_sent, stats.webhook_dropped), (101, 0));
+}
+
+/// The event of a cut text waits for the rest of it and for the name, in either
+/// order. It goes out once, also when the request for the text fails, and an
+/// edit and a deletion of that message stay behind it.
+#[tokio::test]
+async fn a_cut_text_goes_out_whole_and_once() {
+    for (name_first, broken) in [(true, false), (false, false), (false, true)] {
+        let server = hook(204).await;
+        let soft = [("LISTEN_DELETIONS", "true"), ("DELETION_MODE", "soft")];
+        let cfg = settings(&server, ALL, &soft);
+        let db = sqlite().await;
+        let mut l = live(&db, &cfg).await;
+        let (lookup, downloads) = (l.sender_lookup().unwrap(), l.file_downloads().unwrap());
+        let people = People {
+            hang: if name_first { [].into() } else { [USER].into() },
+            ..People::default()
+        };
+        let peer = hello(2, USER);
+        let place = |mut m: t::Message| {
+            (m.peer_id, m.from_id) = (peer.peer_id.clone(), peer.from_id.clone());
+            m
+        };
+        let mut files = Files::new(0);
+        files.texts = vec![place(rich(2, "The north lot", false, None))];
+        if broken {
+            files.fails = Some(|| ta_telegram::Error::Disconnected);
+        }
+        let feed = [
+            vec![new(place(rich(2, "The north", true, None)))],
+            vec![edit(hello(2, USER), 60)],
+            vec![delete(&[2])],
+            vec![new(hello(3, USER + 1))],
+        ];
+        let (mut feed, mut client) = (Open::new(feed), Offline);
+        let checks = async {
+            people.asked_for(1).await;
+            files.starts(1).await;
+            // Only the message without a cut text or a missing name is told.
+            let first = events(&server, 1).await;
+            assert_eq!(ids(&first), [("message_new", 3)]);
+            if name_first {
+                files.permits.add_permits(1);
+            } else {
+                files.permits.add_permits(1);
+                events(&server, 1).await;
+                people.end.notify_one();
+            }
+            events(&server, 4).await
+        };
+        let sent = tokio::select! {
+            r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+            () = downloads.run(&files) => unreachable!(),
+            () = lookup.run(&people) => unreachable!(),
+            sent = checks => sent,
+        };
+        let text = if broken { "The north" } else { "The north lot" };
+        let name = if name_first { "Test User0" } else { "" };
+        assert_eq!(sent[1]["event"], "message_new", "{name_first} {broken}");
+        assert_eq!(
+            (&sent[1]["text"], &sent[1]["sender_name"]),
+            (&json!(text), &json!(name))
+        );
+        assert_eq!(sent[2]["event"], "message_edited");
+        assert_eq!(
+            (&sent[2]["new_text"], &sent[2]["sender_name"]),
+            (&json!("hello"), &json!(name))
+        );
+        assert_eq!(sent[3]["event"], "message_deleted");
+    }
+}
+
+/// The event of an edit whose text arrived cut waits for the whole text too.
+#[tokio::test]
+async fn a_cut_edit_goes_out_whole() {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let db = sqlite().await;
+    let mut l = live(&db, &cfg).await;
+    let downloads = l.file_downloads().unwrap();
+    // The name is known, so only the text is missing.
+    let named = envelope(vec![new(hello(2, USER))], vec![user(USER, "Test User")]);
+    l.apply(&mut Offline, &named).await.unwrap();
+    let place = |text, part| {
+        let (mut m, peer) = (rich(2, text, part, Some(60)), hello(2, USER));
+        (m.peer_id, m.from_id) = (peer.peer_id, peer.from_id);
+        m
+    };
+    let mut files = Files::new(0);
+    files.texts = vec![place("The north lot", false)];
+    let cut = edit(place("The north", true), 60);
+    let feed = [vec![cut]];
+    let (mut feed, mut client) = (Open::new(feed), Offline);
+    let checks = async {
+        files.starts(1).await;
+        // The text is asked for, and the edit is not told yet.
+        assert_eq!(ids(&events(&server, 1).await), [("message_new", 2)]);
+        files.permits.add_permits(1);
+        events(&server, 2).await
+    };
+    let sent = tokio::select! {
+        r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+        () = downloads.run(&files) => unreachable!(),
+        sent = checks => sent,
+    };
+    assert_eq!(sent[1]["event"], "message_edited");
+    assert_eq!(sent[1]["new_text"], "The north lot");
+}
+
+/// Two requests for one person: each ends when the test says so, one
+/// without a name and the other with one.
+struct Pair {
+    people: People,
+    ends: [tokio::sync::Notify; 2],
+    fails: usize,
+    reply: fn() -> ta_telegram::Result<Option<t::User>>,
+}
+
+impl Senders for Pair {
+    async fn sender(&self, _: i64, _: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
+        let turn = {
+            let mut asked = self.people.asked.lock().unwrap();
+            asked.push(id);
+            asked.len() - 1
+        };
+        self.ends[turn].notified().await;
+        if turn == self.fails {
+            return (self.reply)();
+        }
+        Ok(Some(user(id, "Test User")))
+    }
+}
+
+/// Each message asks for itself, as in 9.x. A request without a name lets only
+/// its own message go, so the other one still gets the name.
+#[tokio::test]
+async fn a_failed_request_costs_only_its_own_message_the_name() {
+    type Reply = fn() -> ta_telegram::Result<Option<t::User>>;
+    let failed: Reply = || Err(ta_telegram::Error::Disconnected);
+    for (fails, reply) in [(0, failed), (1, failed), (0, || Ok(None))] {
+        let server = hook(204).await;
+        let cfg = settings(&server, "message_new", &[]);
+        let db = sqlite().await;
+        let mut l = live(&db, &cfg).await;
+        let mut viewer = l.subscribe();
+        let lookup = l.sender_lookup().unwrap();
+        let pair = Pair {
+            people: People::default(),
+            ends: Default::default(),
+            fails,
+            reply,
+        };
+        beside(lookup, &pair, async {
+            l.apply(&mut Offline, &bare(1, USER)).await.unwrap();
+            pair.people.asked_for(1).await;
+            l.apply(&mut Offline, &bare(2, USER)).await.unwrap();
+            pair.people.asked_for(2).await;
+            pair.ends[fails].notify_one();
+            let id = |turn: usize| turn as i64 + 1;
+            let sent = events(&server, 1).await;
+            assert_eq!(
+                (&sent[0]["message_id"], &sent[0]["sender_name"]),
+                (&json!(id(fails)), &json!(""))
+            );
+            pair.ends[1 - fails].notify_one();
+            let sent = events(&server, 2).await;
+            let named = (&sent[1]["message_id"], &sent[1]["sender_name"]);
+            assert_eq!(named, (&json!(id(1 - fails)), &json!("Test User")));
+            // The viewer waits for the same request: one end for each message.
+            let mut told = vec![];
+            while let Ok(event) = viewer.try_recv() {
+                if event["type"] == "edit" {
+                    let data = &event["data"];
+                    told.push((data["message_id"].clone(), data["sender_name"].clone()));
+                }
+            }
+            let ends = [
+                (json!(id(fails)), Value::Null),
+                (json!(id(1 - fails)), json!("Test User")),
+            ];
+            assert_eq!(told, ends, "{fails}");
+        })
+        .await;
+    }
 }

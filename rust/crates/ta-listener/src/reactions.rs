@@ -9,6 +9,7 @@ use ta_backup::Client;
 pub(super) type Pending = IndexMap<(i64, i64), Snapshot>;
 pub(super) const MAX_PENDING: usize = 512;
 
+#[derive(Clone)]
 pub(super) struct Snapshot {
     pub counts: Counts,
     pub at: NaiveDateTime,

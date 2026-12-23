@@ -3168,3 +3168,216 @@ async fn a_backup_empties_no_field_that_a_partial_user_lacks_on_postgres() {
     let (_cluster, db) = people::postgres().await;
     people_of_a_backup(db).await;
 }
+
+fn preview(id: i32, photo: Option<i64>, document: Option<i64>, url: &str) -> e::Message {
+    let document = document.map(|id| {
+        let e::MessageMedia::Document(d) = media(id) else {
+            unreachable!()
+        };
+        let Some(e::Document::Document(mut d)) = d.document else {
+            unreachable!()
+        };
+        d.mime_type = "video/mp4".into();
+        let mut video = t::DocumentAttributeVideo::from_bytes(&[0; 20]).unwrap();
+        (video.w, video.h, video.duration) = (640, 360, 9.0);
+        d.attributes = vec![video.into()];
+        d.into()
+    });
+    let mut media = webpage(url, "Clip", document);
+    let e::MessageMedia::WebPage(w) = &mut media else {
+        unreachable!()
+    };
+    let e::WebPage::Page(page) = &mut w.webpage else {
+        unreachable!()
+    };
+    page.photo = photo.map(|id| {
+        t::Photo {
+            id,
+            has_stickers: false,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            dc_id: 1,
+            video_sizes: None,
+            sizes: vec![
+                t::PhotoSize {
+                    r#type: "x".into(),
+                    w: 4,
+                    h: 2,
+                    // Another size than the video, which has 3 bytes.
+                    size: if page.document.is_some() { 2 } else { 3 },
+                }
+                .into(),
+            ],
+        }
+        .into()
+    });
+    let mut m = raw(id);
+    m.media = Some(media);
+    m.into()
+}
+
+type Preview = (
+    i64,
+    String,
+    Option<String>,
+    i64,
+    Option<i32>,
+    Option<i32>,
+    i32,
+    String,
+);
+const PREVIEWS: &str =
+    "SELECT message_id,telegram_file_id,mime_type,file_size,width,duration,downloaded,file_name
+     FROM media WHERE type='webpage' ORDER BY message_id";
+
+// 9.x takes the video of a link preview that also has a cover photo, and
+// stores it under the photo's id (telegram_backup.py:5464-5477 through
+// Telethon's `document or photo`, message_utils.py:1081-1094 and :2611-2614).
+#[tokio::test]
+async fn a_preview_with_a_cover_photo_and_a_video_stores_the_video() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let cfg = Config::from_map([("DOWNLOAD_YOUTUBE_VIDEOS", "false")]).unwrap();
+    let url = "https://example.invalid/clip";
+    let rows = vec![
+        preview(8, Some(30), Some(40), url),
+        preview(9, Some(31), None, url),
+        preview(10, None, Some(42), url),
+        // Declined: a YouTube video, with or without a cover photo.
+        preview(11, Some(33), Some(43), "https://youtu.be/sample"),
+    ];
+    let mut sweep = client(scripted(rows), &db, archive.account_id(), &cfg);
+    assert_eq!(sweep.run(&archive).await.unwrap().downloads, 3);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let found: Vec<Preview> = sqlx::query_as(PREVIEWS).fetch_all(pool).await.unwrap();
+    let video = |message, id: &str| {
+        let name = format!("{id}.mp4");
+        let mime = Some("video/mp4".to_owned());
+        (message, id.to_owned(), mime, 3, Some(640), Some(9), 1, name)
+    };
+    let photo = (9, "31".into(), None, 3, Some(4), None, 1, "31.jpg".into());
+    assert_eq!(found, [video(8, "30"), photo, video(10, "42")]);
+}
+
+// A file stored under the photo's id stays as it is when the message is read
+// again: the video, as 9.x stores it, and the cover photo, as a preview had it
+// before its video came. As in 9.x (telegram_backup.py:5343-5371), there is no
+// second download and no second row. A photo that is gone becomes the video,
+// from its shared copy if there is one.
+#[tokio::test]
+async fn a_stored_file_of_a_covered_preview_is_not_downloaded_again() {
+    for shared in [true, false] {
+        covered_preview(shared).await;
+    }
+}
+
+async fn covered_preview(shared: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let media = root.path().join("media");
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), media.clone(), OWNER, 1, "A")
+        .await
+        .unwrap()
+        .deduplicate_media(shared);
+    let cfg = Config::from_map([] as [(&str, &str); 0]).unwrap();
+    let url = "https://example.invalid/clip";
+    let sweep = async || {
+        let rows = vec![
+            preview(8, Some(30), Some(40), url),
+            preview(9, Some(31), Some(41), url),
+        ];
+        let mut client = client(scripted(rows), &db, archive.account_id(), &cfg);
+        client.run(&archive).await.unwrap().downloads
+    };
+    assert_eq!(sweep().await, 2);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let cover = media.join(CHAT.to_string()).join("30.jpg");
+    std::fs::write(&cover, b"ab").unwrap();
+    sqlx::query(
+        "UPDATE media SET file_name='30.jpg',file_path=$1,file_size=2,content_hash=NULL,mime_type=NULL,
+            width=4,height=2,duration=NULL WHERE message_id=8",
+    )
+    .bind(cover.to_str())
+    .execute(pool)
+    .await
+    .unwrap();
+    let state = async || {
+        sqlx::query("DELETE FROM sync_status")
+            .execute(pool)
+            .await
+            .unwrap();
+        let rows: Vec<Preview> = sqlx::query_as(PREVIEWS).fetch_all(pool).await.unwrap();
+        rows
+    };
+    let before = state().await;
+    assert_eq!(sweep().await, 0);
+    assert_eq!(state().await, before);
+    assert_eq!(std::fs::read(&cover).unwrap(), b"ab");
+    std::fs::remove_file(&cover).unwrap();
+    // The first run stored the video. An older archive does not have it.
+    std::fs::remove_file(cover.with_file_name("30.mp4")).unwrap();
+    assert_eq!(sweep().await, usize::from(!shared));
+    let after = state().await;
+    assert_eq!(after.len(), 2);
+    assert_eq!((after[0].3, &*after[0].7), (3, "30.mp4"));
+    let video = std::fs::read(cover.with_file_name("30.mp4")).unwrap();
+    assert_eq!(video.len(), 3);
+}
+
+// 9.x keeps a row for a photo that Telegram no longer gives
+// (telegram_backup.py:5483-5491), so the viewer shows that there was one.
+#[tokio::test]
+async fn a_photo_that_is_gone_keeps_its_marker() {
+    for (setting, value, expected) in [
+        ("DOWNLOAD_MEDIA", "true", Some(None)),
+        ("DOWNLOAD_MEDIA_TYPES", "video", Some(Some("filtered"))),
+        ("DOWNLOAD_MEDIA", "false", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let cfg = Config::from_map([(setting, value)]).unwrap();
+        let mut m = raw(8);
+        m.media = Some(
+            t::MessageMediaPhoto {
+                spoiler: false,
+                live_photo: false,
+                photo: None,
+                ttl_seconds: Some(60),
+                video: None,
+            }
+            .into(),
+        );
+        let mut sweep = client(scripted(vec![m.into()]), &db, archive.account_id(), &cfg);
+        assert_eq!(sweep.run(&archive).await.unwrap().downloads, 0);
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        type Row = (String, i32, Option<String>, Option<String>);
+        let found: Vec<Row> = sqlx::query_as(
+            "SELECT type,downloaded,file_path,skip_reason FROM media WHERE message_id=8",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let row = |skip: Option<&str>| ("photo".to_owned(), 0, None, skip.map(str::to_owned));
+        assert_eq!(
+            found,
+            Vec::from_iter(expected.map(row)),
+            "{setting}={value}"
+        );
+    }
+}

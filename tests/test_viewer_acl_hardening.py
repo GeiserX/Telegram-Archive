@@ -1141,6 +1141,8 @@ class TestAvatarLookupScans(unittest.TestCase):
     def test_a_new_avatar_is_picked_up_without_waiting(self):
         """The listing is keyed on the folder's own mtime, so it cannot go stale."""
         self.assertIsNone(web_main._find_avatar_path(2001, "private"))
+        # Some filesystems give two changes within a few milliseconds the same mtime.
+        time.sleep(0.05)
         self._touch("2001_5.jpg")
         self.assertEqual("avatars/users/2001_5.jpg", web_main._find_avatar_path(2001, "private"))
 

@@ -368,7 +368,8 @@ fn observe(
             let e::WebPage::Page(p) = &w.webpage else {
                 return None;
             };
-            (p.photo.as_ref(), p.document.as_ref())
+            let (photo, document, _) = ta_capture::preview_file(p);
+            (photo, document)
         }
         _ => return None,
     };

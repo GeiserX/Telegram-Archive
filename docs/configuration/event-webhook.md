@@ -23,7 +23,7 @@ The webhook never fires for:
 
 An album is several messages in Telegram, one per photo or video, so it fires `message_new` once for each item.
 
-`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. One case waits a little longer: when Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. If that message is edited or deleted meanwhile, those events wait behind it. They go out without the name when Telegram does not answer with one, or when about 2,000 messages already wait for a name. A restart can lose an event that waits.
+`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. Two cases wait a little longer. When Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. If that message is edited or deleted meanwhile, those events wait behind it. They go out without the name when Telegram does not answer with one, or when about 2,000 messages already wait for a name. The event of a very long formatted message also waits, because Telegram first sends only the start of its text. The event goes out with the whole text, or with the start if the request for the rest fails. An edit with such a text waits the same way. A restart can lose an event that waits.
 
 ## Prerequisites
 
@@ -226,7 +226,7 @@ Delivery is best effort: up to 3 attempts, then the event is lost. The listener 
 - Each delivery runs on its own. While one is retried, a later edit or deletion of the same message can arrive first.
 - Any status below 300 counts as success.
 - A 3xx or any other 4xx response is a permanent failure. Redirects are never followed, so set `EVENT_WEBHOOK_URL` to the final URL.
-- When 100 deliveries are already in flight, new events are dropped. An event that waited for a name waits for a free place instead. At most 8,192 such events can be undelivered at once. Past that they are dropped too.
+- When 100 deliveries are already in flight, new events are dropped. An event that waited for a name or a long text waits for a free place instead. At most 8,192 such events can be undelivered at once. Past that they are dropped too.
 - After a restart the listener [replays what it missed](listener.md#catching-up-after-a-disconnect), so the events arrive in one burst. With `message_new`, that includes new messages from the outage that the backup has not stored yet. Their `date` is the time they were sent. Past 100 in flight the rest are dropped, logged only at DEBUG.
 - Nothing is stored for redelivery. A failed or dropped event is gone, and the archive itself is unaffected.
 - Shutdown cancels any delivery still in flight.

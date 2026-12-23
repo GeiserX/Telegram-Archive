@@ -181,7 +181,7 @@ Two settings limit the time spent on one file:
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | Limit for one download attempt by the backup. `0` disables it. Live listener downloads have no limit, as in 9.x. |
-| `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | The backup waits out a FloodWait of up to this many seconds without stopping the transfer. |
+| `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | The backup and the live listener wait out a FloodWait of up to this many seconds without stopping the transfer. |
 
 Time spent waiting out a FloodWait during a download counts toward `DOWNLOAD_TIMEOUT_SECONDS`. If your account hits FloodWaits often, raise both together.
 

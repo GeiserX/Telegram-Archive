@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    Archive, Database, Error, Folder, ForumTopic, Prepared, Result, SenderProfile, SharedDialog,
-    SharedKind, User,
+    Archive, Database, Document, Error, Folder, ForumTopic, Prepared, Result, SenderProfile,
+    SharedDialog, SharedKind, User,
 };
 use crate::{formatting::archive_json, media::Download};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -1269,10 +1269,10 @@ impl Archive {
         &self,
         chat: i64,
         message: i64,
-        file: i64,
-        size: u64,
+        doc: &Document,
     ) -> Result<Option<Prior>> {
         type Row = (
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -1282,17 +1282,25 @@ impl Archive {
         );
         let mut tx = Tx::begin(&self.db).await?;
         let row: Option<Row> = rows!(&mut tx, fetch_optional,
-            "SELECT telegram_file_id,file_name,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
+            "SELECT telegram_file_id,CASE WHEN type='webpage' THEN COALESCE(mime_type,'') END,
+             file_name,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
             self.account,chat,message);
         tx.commit().await?;
-        let Some((id, name, Some(path), hash, recorded, downloaded)) = row else {
+        let Some((id, preview, name, Some(path), hash, recorded, downloaded)) = row else {
             return Ok(None);
         };
-        let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
+        let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(doc.size);
         let hash = hash.filter(|_| whole);
-        let file = file.to_string();
+        let file = doc.id.to_string();
+        // A link preview's cover photo, stored before the preview had a video
+        // or by an earlier 10.0 build. The video has the photo's ID. As in
+        // 9.x, the stored file stays while it is there, whatever its size.
+        let cover = preview.as_deref() == Some("")
+            && !doc.mime_type.is_empty()
+            && name.as_deref() == Some(&format!("{file}.jpg"));
         Ok(match id.filter(|id| !id.is_empty()) {
+            Some(id) if id == file && cover && downloaded != 0 => Some(Prior::Unproven(path, 0)),
             Some(id) if id == file => Some(Prior::Recorded(path, hash)),
             // A row from before file IDs were recorded holds this file only
             // when the ID in its file name says so. As in 9.x, that guess
@@ -1301,7 +1309,7 @@ impl Archive {
                 if ta_messages::stored_media_file_id(None, name.as_deref()) == Some(file.as_str()) {
                     Prior::Legacy(path, hash)
                 } else {
-                    Prior::Unproven(path)
+                    Prior::Unproven(path, doc.size)
                 },
             ),
             _ => None,
@@ -1386,6 +1394,6 @@ pub(super) enum Prior {
     /// A row from before file IDs were recorded, named for this file.
     Legacy(String, Option<String>),
     /// A downloaded row from before file IDs, not proven to be this file,
-    /// with its stored path.
-    Unproven(String),
+    /// with its stored path and the size below which it counts as cut.
+    Unproven(String, u64),
 }

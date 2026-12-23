@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use crate::storage::rows;
 use std::{fs, sync::Mutex};
 
 type Log = Arc<Mutex<Vec<String>>>;
