@@ -317,7 +317,7 @@ pub(super) fn reader<'a>(source: Backup<'a>, cfg: &Config) -> Backup<'a> {
             max_wait: Duration::ZERO,
             ..Retry::from_env()
         })
-        .hand_back_floods()
+        .hand_back_floods(true)
         .with_short_floods(cfg.media.media_flood_sleep_threshold)
 }
 

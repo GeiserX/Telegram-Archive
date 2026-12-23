@@ -338,3 +338,46 @@ async fn a_map_is_recorded_below_the_media_folder_as_configured() {
     assert_eq!(path, media.join("7").join(&name).to_str().unwrap());
     assert!(fs::metadata(&path).unwrap().is_file());
 }
+
+/// The command stops at this wait, so no other place can log it.
+#[tokio::test]
+async fn a_long_wait_for_a_map_has_one_line() {
+    use maps::Maps;
+    use ta_telegram::mock::Mock;
+    let root = tempfile::tempdir().unwrap();
+    let cfg =
+        ta_config::Config::from_map([("BACKUP_PATH", root.path().to_str().unwrap())]).unwrap();
+    let point = t::GeoPoint {
+        lat: 0.0,
+        long: 1.0,
+        access_hash: 1,
+        accuracy_radius: None,
+    };
+    let line = |seconds, name| {
+        format!(
+            "WARNING - telegram_archive.telegram_backup - FloodWait: required wait {seconds}s exceeds the 60s that this pass waits on {name}, leaving it for later"
+        )
+    };
+    // The first request asks for the data center, the second for the map.
+    for (first, seconds, name) in [
+        (None, 61, "get_config"),
+        (
+            Some((400, "CONFIG_FAILED".to_owned())),
+            3601,
+            "_fetch_media_bytes_bounded",
+        ),
+    ] {
+        let flood = (420, format!("FLOOD_WAIT_{seconds}"));
+        let replies: Vec<_> = first.into_iter().chain([flood]).collect();
+        let left = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        let mock = Mock::new(|_: &[u8]| Err(left.lock().unwrap().pop_front().unwrap()));
+        let log = ta_say::capture();
+        let done = wired(mock.backup(), &cfg).picture(&point).await;
+        assert!(
+            matches!(done, Err(Error::Flood { seconds: s, .. }) if s == seconds),
+            "{name}"
+        );
+        assert!(left.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(log.take(), [line(seconds, name)]);
+    }
+}
