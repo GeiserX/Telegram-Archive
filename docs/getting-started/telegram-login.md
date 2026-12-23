@@ -50,7 +50,7 @@ A kept store can hold a working login, so do not delete it at once. Run `backup`
 
 Keep each session store directory, `SESSION_DIR/<name>/` with `SESSION_NAME` minus a `.session` ending, private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
 
-Each time a login works, 10.0 also saves a copy of the store as `session.sqlite.authenticated` in the same directory. When `session.sqlite` is missing or damaged at a start, 10.0 puts that copy back, writes one line to the log and keeps the damaged file as `session.sqlite.damaged`. It never replaces a session that can be read, and never uses the copy of another account. If Telegram does not accept the saved login key, 10.0 keeps the key, tries again and writes one line to the log. If that line comes back at every start, log in again with a new session name.
+Each time a login works, 10.0 also saves a copy of the store as `session.sqlite.authenticated` in the same directory. If it cannot, the log says `Could not save a copy of the session`, and the login works without a new copy. When `session.sqlite` is missing or damaged at a start, 10.0 puts that copy back, writes one line to the log and keeps the damaged file as `session.sqlite.damaged`. It never replaces a session that can be read, and never uses the copy of another account. If Telegram does not accept the saved login key, 10.0 keeps the key, tries again and writes one line to the log. If that line comes back at every start, log in again with a new session name.
 
 ## Run the login
 

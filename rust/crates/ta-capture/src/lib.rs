@@ -323,7 +323,7 @@ struct History {
     current: Option<(i64, Attachment)>,
     metadata: Option<HistoryMetadata>,
     progress: failures::Progress,
-    /// The rows of this sweep before this chat.
+    /// The new rows of this sweep that are not of this chat.
     stored: usize,
     inaccessible: bool,
 }
@@ -348,8 +348,9 @@ struct TelegramClient<'a, S> {
     descriptions_paused: bool,
     progress: progress::Progress,
     held: Held,
-    /// Map previews that a failed chat still needs, for its second try.
-    waiting: BTreeMap<i64, Vec<Location>>,
+    /// The map previews that a failed chat still needs and the number of its
+    /// new rows, for its second try.
+    waiting: BTreeMap<i64, (Vec<Location>, usize)>,
     previews: Previews,
     cdn: Option<ta_telegram::Options>,
 }
@@ -913,10 +914,11 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         }
 
         if let Some(failed) = self.history.take() {
-            self.waiting.insert(failed.chat, failed.maps);
+            let new = self.report.messages - failed.stored;
+            self.waiting.insert(failed.chat, (failed.maps, new));
         }
         // The messages after the cursor are read again, with their locations.
-        let mut maps = self.waiting.remove(&chat).unwrap_or_default();
+        let (mut maps, new) = self.waiting.remove(&chat).unwrap_or_default();
         maps.retain(|location| location.id <= i64::from(after));
         self.history = Some(History {
             peer,
@@ -933,7 +935,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             current: None,
             metadata: None,
             progress: failures::Progress::new(i64::from(after)),
-            stored: self.report.messages,
+            stored: self.report.messages - new,
             inaccessible: false,
         });
         // Only selected dialogs contribute live evidence. An unrelated group

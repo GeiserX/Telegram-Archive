@@ -84,6 +84,20 @@ pub struct Attachment {
     pub thumb: Option<Download>,
 }
 
+impl Attachment {
+    /// The other one is this file, perhaps with a new reference. `id` alone
+    /// does not tell: a preview's video has the id of the cover photo.
+    pub fn same_file(&self, other: &Self) -> bool {
+        use e::InputFileLocation as L;
+        let source = |file: &Self| match &file.download.location {
+            L::InputDocumentFileLocation(l) => Some(l.id),
+            L::InputPhotoFileLocation(l) => Some(l.id),
+            _ => None,
+        };
+        (self.id, self.kind, source(self)) == (other.id, other.kind, source(other))
+    }
+}
+
 fn category(attrs: &[e::DocumentAttribute]) -> &'static str {
     use e::DocumentAttribute as A;
     if attrs.iter().any(|a| matches!(a, A::Sticker(_))) {

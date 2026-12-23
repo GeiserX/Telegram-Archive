@@ -146,6 +146,15 @@ async fn run_pending(
 async fn only_a_code_without_a_clear_answer_can_leave_a_login_behind() {
     let lost = || Err(InvocationError::Dropped("synthetic"));
     let closed = || UpdatesLike::ConnectionClosed;
+    let flood = || {
+        Err(InvocationError::Rpc(
+            types::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_40".into(),
+            }
+            .into(),
+        ))
+    };
     let expired = (0..=MAX_CODES).map(|_| code()).collect();
     for (name, replies, updates, pending) in [
         ("no network", vec![lost()], vec![], false),
@@ -153,6 +162,13 @@ async fn only_a_code_without_a_clear_answer_can_leave_a_login_behind() {
         ("password", vec![code(), password()], vec![scanned()], false),
         ("closed", vec![code()], vec![closed()], true),
         ("lost", vec![code(), lost()], vec![scanned()], true),
+        ("wait before a code", vec![flood()], vec![], false),
+        (
+            "wait after a code",
+            vec![code(), flood()],
+            vec![scanned()],
+            true,
+        ),
         (
             "lost in the other DC",
             vec![code(), migration(), lost()],

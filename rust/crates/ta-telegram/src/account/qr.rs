@@ -137,7 +137,14 @@ async fn scan(
     // One final export after the last wait catches approval at the expiry boundary.
     let mut shown = false;
     for attempt in 0..=MAX_CODES {
-        let mut reply = settle(pending, exchange(backup, request.to_vec()).await, open)?;
+        let reply = exchange(backup, request.to_vec()).await;
+        // Once a code was shown, a failed export does not tell whether the owner
+        // approved it, whatever the error is.
+        let mut reply = if shown && reply.is_err() {
+            reply?
+        } else {
+            settle(pending, reply, open)?
+        };
         if let Some(LoginToken::Token(code)) = reply {
             let token = Zeroizing::new(code.token);
             if attempt == MAX_CODES {
