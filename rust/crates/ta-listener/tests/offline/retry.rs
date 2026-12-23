@@ -559,6 +559,11 @@ async fn a_late_text_reaches_the_webhook_after_a_failed_write() {
         ("EVENT_WEBHOOK_EVENTS", "message_new"),
     ]);
     let (l, p) = setup(&cfg).await;
+    // With a name for the sender, the event waits for the text alone.
+    sqlx::query("INSERT INTO users(id,first_name,is_bot) VALUES(7,'Test User',0)")
+        .execute(&p)
+        .await
+        .unwrap();
     let mut l = l.with_delivery(viewer(&server)).unwrap();
     let mut files = Slow::new(0);
     files.texts = vec![rich(2, "The north lot", false, None)];

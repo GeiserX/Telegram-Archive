@@ -2495,7 +2495,8 @@ async fn a_folder_icon_is_stored_changed_and_removed() {
     for (id, icon, stored) in [
         (7, Some("🐱"), Some("🐱")),
         (8, Some("🎓"), Some("🎓")),
-        (9, Some(long.as_str()), Some(&long[..50])),
+        // As in 9.16.2, only PostgreSQL cuts it: `every_text_column_takes_a_bad_value_on_postgres`.
+        (9, Some(long.as_str()), Some(long.as_str())),
         (10, None, None),
     ] {
         let mut client = Transport::new(vec![message(id)]);
