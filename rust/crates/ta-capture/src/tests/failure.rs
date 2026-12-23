@@ -488,7 +488,18 @@ async fn a_second_try_in_the_same_run_gives_up_no_message_on_postgres() {
     let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
     let rows = vec![message(1), broken(2), message(3), message(4), message(5)];
     let mut c = client(scripted(rows), &db, a.account_id(), &cfg);
+    let log = ta_say::capture();
     let report = c.run(&a).await.unwrap();
+    // Two rows of the first try and two of the second.
+    let said = log.take();
+    let new: Vec<_> = said
+        .iter()
+        .filter(|l| l.contains(" new messages"))
+        .collect();
+    assert!(
+        new.len() == 1 && new[0].ends_with("Backed up 4 new messages"),
+        "{new:?}"
+    );
     assert_eq!(c.source.starts.lock().unwrap().len(), 2);
     assert_eq!(
         (report.dialogs, report.completed, report.unfinished),

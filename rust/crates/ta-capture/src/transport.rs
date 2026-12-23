@@ -580,10 +580,7 @@ async fn attempts(
                     }
                     let (_, file) =
                         mapping::attachment(m.media.as_ref(), config).ok_or(Error::RefreshFile)?;
-                    if file.id != original.id
-                        || file.kind != original.kind
-                        || file.download.expected_bytes != Some(size)
-                    {
+                    if !file.same_file(original) || file.download.expected_bytes != Some(size) {
                         return Err(Error::RefreshFile);
                     }
                     Some(file)

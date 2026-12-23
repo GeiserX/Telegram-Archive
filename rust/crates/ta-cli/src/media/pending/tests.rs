@@ -1693,6 +1693,45 @@ async fn a_pending_preview_with_a_cover_photo_and_a_video_gets_the_video() {
     assert_eq!(std::fs::read(row.4).unwrap(), b"abc");
 }
 
+// The new reference must be for the same video. Another video under the same
+// cover photo is not the file that this row asks for.
+#[tokio::test]
+async fn a_refresh_of_a_covered_preview_accepts_only_the_same_video() {
+    struct Renewed(i64, AtomicUsize, AtomicUsize);
+    impl Source for Renewed {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let first = self.1.fetch_add(1, Ordering::Relaxed) == 0;
+            let video = if first { 90 } else { self.0 };
+            Ok([(1, Some(super::super::tests::covered(41, video)))].into())
+        }
+    }
+    impl Transfer for Renewed {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            if self.2.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(Error::RefreshFile);
+            }
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+    for (video, saves, downloaded) in [(90, 2, 1), (91, 1, 0)] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let kind = "UPDATE media SET type='webpage' WHERE account_id=1 AND id='v'";
+        sql(&db, kind).await;
+        let cfg = config(&dir);
+        let source = Renewed(video, AtomicUsize::new(0), AtomicUsize::new(0));
+        let report = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+        assert_eq!(report.downloaded, downloaded, "{video}");
+        assert_eq!(source.2.into_inner(), saves, "{video}");
+    }
+}
+
 /// One file through the real reader, with limits of 30 seconds.
 async fn transferred(source: &Scripted, attempts: &'static str) -> ta_telegram::Result<()> {
     let (dir, db) = fixture().await;
@@ -2105,7 +2144,8 @@ async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
     assert!(p.drain(&Chats(None), 1).await.is_err());
 }
 
-/// The old caption can not be stored. The new one and the new file are.
+/// The old caption can not be stored as a version, so it stays in the message.
+/// The new file is stored, and the edit date leaves the edit to the next check.
 async fn a_version_that_fails_costs_only_itself(db: Database, refuse: &'static str) {
     let run = async |statement: &'static str| {
         match &db {
@@ -2135,12 +2175,12 @@ async fn a_version_that_fails_costs_only_itself(db: Database, refuse: &'static s
     let state: (String, i64, i64, i64) = rows!(
         &db,
         fetch_one,
-        "SELECT (SELECT text FROM messages WHERE chat_id=7),
+        "SELECT (SELECT text FROM messages WHERE chat_id=7 AND edit_date IS NULL AND raw_data='{}'),
             (SELECT COUNT(*) FROM message_versions),(SELECT COUNT(*) FROM media_versions),
             (SELECT COUNT(*) FROM media WHERE downloaded=1 AND telegram_file_id='42')"
     )
     .unwrap();
-    assert_eq!(state, ("next".into(), 0, 1, 1));
+    assert_eq!(state, ("prior".into(), 0, 1, 1));
 }
 
 #[tokio::test]
