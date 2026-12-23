@@ -73,7 +73,7 @@ mod cleanup;
 mod rows;
 mod verify;
 pub use cleanup::{CleanupPolicy, CleanupReport, cleanup_skipped_chat, cleanup_youtube_videos};
-pub use verify::{Fetch, VerifyReport, verify_media};
+pub use verify::{Fetch, VerifyReport, share_repaired, verify_media};
 
 /// Run the synchronous media passes outside the executor. The worker can
 /// await SQL from lazy callbacks, including on a single-thread Tokio runtime.

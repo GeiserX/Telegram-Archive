@@ -279,3 +279,24 @@ pub(crate) async fn apply(
         WriteOutcome::Changed
     })
 }
+
+/// Names under which this account may have a shared copy of these bytes.
+pub(crate) fn names(db: &Database, account: i64, hash: &str) -> Vec<String> {
+    wait(async {
+        with_pool!(
+            db,
+            pool,
+            sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT file_name FROM media WHERE account_id = $1
+                 AND content_hash = $2 AND downloaded = 1 AND file_name IS NOT NULL
+                 ORDER BY file_name LIMIT $3"
+            )
+            .bind(account)
+            .bind(hash)
+            .bind(TWIN_LIMIT as i64)
+            .fetch_all(pool)
+            .await
+        )
+    })
+    .unwrap_or_default()
+}

@@ -21,11 +21,21 @@ use tokio::{
     time::Instant,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     /// Telegram asked for this many seconds before the next request.
     Flood(u32),
-    Other,
+    /// The cause in fixed words, fit for the log.
+    Other(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Flood(seconds) => write!(f, "rate limited for {seconds} seconds"),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
 }
 
 pub(super) type Outcome = Result<(), Failure>;
@@ -54,6 +64,8 @@ struct State {
     spent: bool,
     worker: Option<Worker>,
     retry_after: Option<Instant>,
+    /// Why the last job of this account failed, for the line that says so.
+    reason: Option<String>,
 }
 
 struct Worker {
@@ -67,11 +79,27 @@ struct Worker {
     generation: u64,
     listened: Arc<AtomicBool>,
     requested: bool,
+    /// The log already has the cause of this listener's end.
+    told: bool,
 }
 
 impl<C> Slot<C> {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    /// Keep the cause of a failure until its event is reported.
+    pub(super) fn fail(&self, reason: impl std::fmt::Display) -> JobError {
+        self.state().reason = Some(reason.to_string());
+        JobError
+    }
+
+    pub(super) fn reason(&self) -> Option<String> {
+        self.state().reason.clone()
+    }
+
+    pub(super) fn take_reason(&self) -> Option<String> {
+        self.state().reason.take()
     }
 
     pub(super) fn connection(&self) -> Connection {
@@ -155,7 +183,7 @@ impl<C> Slot<C> {
         let task = tokio::spawn(task);
         let handle = task.abort_handle();
         let done = task
-            .map(|joined| joined.unwrap_or(Err(Failure::Other)))
+            .map(|joined| joined.unwrap_or_else(|_| Err(Failure::Other("the task stopped".into()))))
             .boxed()
             .shared();
         state.worker = Some(Worker {
@@ -167,12 +195,28 @@ impl<C> Slot<C> {
             generation: state.generation,
             listened,
             requested: false,
+            told: false,
         });
         Ok(())
     }
 
     pub(super) fn take_ready(&self) -> Option<oneshot::Receiver<()>> {
         self.state().worker.as_mut().and_then(|w| w.ready.take())
+    }
+
+    /// Wait for a listener that ended during its start, and keep the cause.
+    pub(super) async fn ended(&self) -> JobError {
+        let done = match self.state().worker.as_mut() {
+            Some(w) => {
+                w.told = true;
+                w.done.clone()
+            }
+            None => return JobError,
+        };
+        match done.await {
+            Ok(()) => self.fail("it stopped before it was ready"),
+            Err(failure) => self.fail(failure),
+        }
     }
 
     /// Ask the listener to read its tracked chats again, as 9.x does after
@@ -199,22 +243,25 @@ impl<C> Slot<C> {
             (w.done.clone(), w.requested)
         };
         let outcome = done.clone().await;
+        let mut told = false;
         {
             let mut state = self.state();
             if state.worker.as_ref().is_some_and(|w| w.done.ptr_eq(&done)) {
                 let w = state.worker.take().expect("checked above");
+                told = w.told;
                 if w.generation == state.generation && w.listened.load(Ordering::Acquire) {
                     state.spent = true;
                 }
             }
         }
+        if let Err(Failure::Flood(seconds)) = outcome {
+            self.defer(seconds);
+        }
         match outcome {
             Ok(()) if requested => Ok(()),
-            Err(Failure::Flood(seconds)) => {
-                self.defer(seconds);
-                Err(JobError)
-            }
-            _ => Err(JobError),
+            _ if told => Err(JobError),
+            Ok(()) => Err(self.fail("it ended without an error")),
+            Err(failure) => Err(self.fail(failure)),
         }
     }
 }
@@ -266,10 +313,12 @@ mod tests {
     #[tokio::test]
     async fn dead_listener_closes_while_a_sweep_holds_the_client() {
         let slot = connected().await;
-        worker(&slot, true, |_| async { Err(Failure::Other) }.boxed())
-            .await
-            .send(())
-            .unwrap();
+        worker(&slot, true, |_| {
+            async { Err(Failure::Other("archive operation failed".into())) }.boxed()
+        })
+        .await
+        .send(())
+        .unwrap();
         settle(&slot).await;
         assert_eq!(slot.listener(), Listener::Dead);
         let sweep = slot.client.lock().await;
@@ -279,10 +328,34 @@ mod tests {
             Err(JobError)
         );
         assert_eq!(slot.listener(), Listener::Absent);
+        assert_eq!(
+            slot.take_reason().as_deref(),
+            Some("archive operation failed"),
+            "the log line of a dead listener gives its cause"
+        );
         // The sweep keeps its client; only the next attach replaces it.
         assert!(sweep.is_some());
         assert!(slot.connection().connected);
         assert!(slot.spent());
+    }
+
+    /// A listener that ends during its start gives its cause to the line of
+    /// the failed start. Its close is not a second failure.
+    #[tokio::test]
+    async fn a_listener_that_ends_during_its_start_gives_its_cause_once() {
+        let slot = connected().await;
+        worker(&slot, false, |_| async { Err(Failure::Flood(300)) }.boxed())
+            .await
+            .send(())
+            .unwrap();
+        assert!(slot.take_ready().unwrap().await.is_err());
+        assert_eq!(slot.ended().await, JobError);
+        assert_eq!(
+            slot.take_reason().as_deref(),
+            Some("rate limited for 300 seconds")
+        );
+        assert_eq!(slot.close().await, Err(JobError));
+        assert_eq!(slot.take_reason(), None);
     }
 
     #[tokio::test]

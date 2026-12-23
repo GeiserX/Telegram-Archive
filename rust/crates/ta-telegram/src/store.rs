@@ -29,6 +29,10 @@ const FILES: [&str; 5] = [
     "session.sqlite-journal",
     MARKER,
 ];
+/// The copy of the last logged-in session, beside it as in 9.x.
+const COPY: &str = "session.sqlite.authenticated";
+/// Where a session file that cannot be read goes when the copy replaces it.
+const DAMAGED: &str = "session.sqlite.damaged";
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
     open_at(dir, fresh, dir).await
@@ -71,6 +75,103 @@ async fn open_owned(
         .await
         .map_err(|_| Error::Store)?;
     Ok((store, new))
+}
+
+/// [`open`] an existing store. When its session file is missing or damaged,
+/// first put back the copy of the last login, if it belongs to `phone`.
+pub(crate) async fn resume(dir: &Path, phone: &str) -> crate::Result<Store> {
+    match open(dir, false).await {
+        Err(e @ (Error::Store | Error::File(_))) => match restore(dir, phone).await {
+            Ok(true) => open(dir, false).await,
+            _ => Err(e),
+        },
+        opened => opened,
+    }
+}
+
+async fn restore(dir: &Path, phone: &str) -> crate::Result<bool> {
+    // Never while another process holds the store.
+    let marker = dir.join(MARKER);
+    let lock = OpenOptions::new().read(true).write(true).open(&marker)?;
+    match try_lock(&lock) {
+        Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {}
+        result => result.map_err(|_| Error::Store)?,
+    }
+    let _lock = Lease(lock);
+    still_at(&_lock.0, &marker)?;
+    let dir = fs::canonicalize(dir)?;
+    let (db, copy) = (dir.join(DATABASE), dir.join(COPY));
+    if !unusable(&db).await || !copy.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut saved = read_only(&copy).await.map_err(|_| Error::Store)?;
+    let owner: sqlx::Result<String> =
+        sqlx::query_scalar("SELECT login.phone FROM login, ta_session WHERE version = 1")
+            .fetch_one(&mut saved)
+            .await;
+    let _ = saved.close().await;
+    if !owner.is_ok_and(|owner| crate::account::matches_phone(phone, Some(&owner))) {
+        return Ok(false);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    std::io::copy(&mut File::open(&copy)?, &mut file)?;
+    file.as_file().sync_all()?;
+    // A journal of the old file must never be replayed into the copy.
+    for part in ["-journal", "-wal", "-shm", ""] {
+        match fs::rename(
+            dir.join(format!("{DATABASE}{part}")),
+            dir.join(format!("{DAMAGED}{part}")),
+        ) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    file.persist(&db).map_err(|e| e.error)?;
+    ta_say::say!(
+        Warn,
+        "connection",
+        "The session file {} was missing or damaged. Restored it from the copy of the last login.",
+        db.display()
+    );
+    Ok(true)
+}
+
+async fn read_only(path: &Path) -> sqlx::Result<SqliteConnection> {
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    options.disable_statement_logging().connect().await
+}
+
+/// True only for a session file that is gone or that SQLite calls damaged. A
+/// missing permission, a busy file or a full disk says nothing about it.
+async fn unusable(db: &Path) -> bool {
+    match db.symlink_metadata() {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) if !m.is_file() => return false,
+        Ok(_) => {}
+    }
+    // Not read-only: SQLite must be able to finish an interrupted write first.
+    let options = SqliteConnectOptions::new().filename(db);
+    let read = async {
+        let mut db = options.disable_statement_logging().connect().await?;
+        let read = async {
+            sqlx::query("SELECT version FROM ta_session")
+                .fetch_optional(&mut db)
+                .await?;
+            sqlx::query_scalar::<_, String>("PRAGMA quick_check(1)")
+                .fetch_one(&mut db)
+                .await
+        }
+        .await;
+        let _ = db.close().await;
+        read
+    };
+    let e = match read.await {
+        Err(sqlx::Error::Database(e)) => e,
+        read => return read.is_ok_and(|found| found != "ok"),
+    };
+    let code = e.code().and_then(|c| c.parse::<i32>().ok()).unwrap_or(0) & 0xff;
+    // SQLITE_CORRUPT, SQLITE_NOTADB, or an emptied file.
+    matches!(code, 11 | 26) || code == 1 && e.message() == "no such table: ta_session"
 }
 
 #[cfg(unix)]
@@ -125,6 +226,7 @@ fn protect(dir: &Path, destination: &Path) {
         ("session.sqlite-wal", 0o600, true),
         ("session.sqlite-shm", 0o600, true),
         ("session.sqlite-journal", 0o600, true),
+        (COPY, 0o600, true),
     ] {
         let entry = |root: &Path| {
             if name.is_empty() {
@@ -385,6 +487,11 @@ impl Drop for Lease {
 pub(crate) struct Store {
     db: Mutex<SqliteConnection>,
     defer_login: AtomicBool,
+    /// Opened, not created: its key may be the only one of a login, also when
+    /// no start has checked it yet, as after an import.
+    existing: bool,
+    /// This store refused to replace the key of its login.
+    pub(crate) key_refused: AtomicBool,
     // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
     routing: RwLock<SessionData>,
     // Held until the last grammers handle (including the runner) releases the store.
@@ -526,9 +633,33 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             defer_login: AtomicBool::new(false),
+            existing: !fresh,
+            key_refused: AtomicBool::new(false),
             routing: RwLock::new(data),
             _lock: Lease(lock),
         })
+    }
+
+    /// Copy this logged-in store beside it. SQLite writes the copy, so it
+    /// holds every committed change.
+    pub(crate) async fn keep_copy(&self, dir: &Path, phone: &str) -> crate::Result<()> {
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        let path = file.path().to_str().ok_or(Error::Store)?;
+        {
+            let mut db = self.db.lock().await;
+            for query in [
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS login (id INTEGER PRIMARY KEY, phone TEXT NOT NULL)",
+                ),
+                sqlx::query("INSERT OR REPLACE INTO login VALUES (1, ?)").bind(phone),
+                sqlx::query("VACUUM INTO ?").bind(path),
+            ] {
+                query.execute(&mut *db).await.map_err(|_| Error::Store)?;
+            }
+        }
+        file.as_file().sync_all()?;
+        file.persist(dir.join(COPY)).map_err(|e| e.error)?;
+        Ok(())
     }
 
     pub(crate) fn defer_login_checkpoint(&self) {
@@ -759,6 +890,31 @@ impl Session for Store {
         let dc = option.clone();
         Box::pin(async move {
             let mut db = self.db.lock().await;
+            // After a transport error 404 grammers makes a new key, which is
+            // not logged in. Keep the key of the login: this connection ends
+            // and the next one tries that key again. A new login always
+            // starts in a new store, so it can still replace its key.
+            let replaced = {
+                let data = self.routing.read().map_err(|_| StoreError)?;
+                let saved = data.dc_options.get(&dc.id).and_then(|dc| dc.auth_key);
+                data.home_dc == dc.id && saved.is_some() && saved != dc.auth_key
+            };
+            if replaced
+                && (self.existing
+                    || sqlx::query("SELECT 1 FROM peer WHERE is_self = 1")
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .is_some())
+            {
+                if !self.key_refused.swap(true, Ordering::AcqRel) {
+                    ta_say::say!(
+                        Warn,
+                        "connection",
+                        "Telegram did not accept the saved login key. The saved login is kept and tried again. If this message comes back at every start, log in again."
+                    );
+                }
+                return Err(StoreError);
+            }
             sqlx::query("INSERT OR REPLACE INTO dc (id, ipv4, ipv6, auth_key) VALUES (?, ?, ?, ?)")
                 .bind(dc.id)
                 .bind(dc.ipv4.to_string())
@@ -915,7 +1071,7 @@ impl Session for Store {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod lock_tests {

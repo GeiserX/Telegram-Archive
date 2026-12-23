@@ -4232,6 +4232,7 @@ dependencies = [
  "sqlx",
  "ta-clock",
  "ta-db",
+ "ta-files",
  "ta-media",
  "ta-messages",
  "ta-say",
@@ -4402,9 +4403,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "ta-files",
  "tempfile",
  "toml",
  "zip",
+]
+
+[[package]]
+name = "ta-files"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -4432,6 +4442,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "ta-files",
  "ta-say",
  "tempfile",
  "thiserror 2.0.21",
@@ -4519,9 +4530,10 @@ version = "0.1.0"
 dependencies = [
  "image",
  "mime_guess",
- "rustix",
  "sha2 0.11.3",
+ "ta-files",
  "ta-messages",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -4535,6 +4547,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-files",
  "ta-media",
  "tempfile",
  "thiserror 2.0.21",
@@ -4561,6 +4574,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-files",
  "tempfile",
  "tokio",
  "url",
@@ -4681,10 +4695,13 @@ dependencies = [
  "num-bigint",
  "rsa 0.10.0",
  "rustix",
+ "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx",
  "ta-config",
+ "ta-files",
+ "ta-messages",
  "ta-say",
  "tempfile",
  "thiserror 2.0.21",
@@ -4703,6 +4720,7 @@ dependencies = [
  "log",
  "sha2 0.11.3",
  "ta-export",
+ "ta-say",
  "tempfile",
  "tokio",
  "turbojpeg",
@@ -4725,6 +4743,7 @@ dependencies = [
  "sha2 0.11.3",
  "ta-config",
  "ta-http",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4902,6 +4921,7 @@ dependencies = [
  "ta-config",
  "ta-db",
  "ta-export",
+ "ta-say",
  "ta-scope",
  "ta-thumbnails",
  "tempfile",

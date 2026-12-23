@@ -51,6 +51,7 @@ struct Transport {
     archived_only: bool,
     forum: bool,
     folders_unavailable: bool,
+    folder_icon: Option<String>,
     topic_calls: usize,
     pin_calls: usize,
     transfers: usize,
@@ -89,6 +90,7 @@ impl Transport {
             archived_only: false,
             forum: false,
             folders_unavailable: false,
+            folder_icon: None,
             topic_calls: 0,
             pin_calls: 0,
             transfers: 0,
@@ -225,6 +227,7 @@ impl Client for Transport {
         Ok(vec![Folder {
             id: 4,
             title: "One".into(),
+            emoticon: self.folder_icon.clone(),
             chat_ids: vec![44, 45],
         }])
     }
@@ -657,6 +660,40 @@ async fn retries_short_writes_and_reuses_shared_content() {
         std::fs::canonicalize(&paths[0]).unwrap(),
         std::fs::canonicalize(&paths[1]).unwrap()
     );
+}
+
+#[tokio::test]
+async fn an_empty_shared_file_of_a_killed_run_is_filled() {
+    let mut shared = None;
+    // The first archive tells the shared name, the second starts with it.
+    for _ in 0..2 {
+        let (_, pool, dir, a) = setup().await;
+        if let Some(shared) = &shared {
+            let left = dir.path().join(shared);
+            std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+            std::fs::write(left, b"").unwrap();
+        }
+        let mut client = Transport::new(vec![Message {
+            document: Some(Document {
+                id: 7,
+                name: "one.bin".into(),
+                size: 3,
+                mime_type: "text/plain".into(),
+            }),
+            ..message(7)
+        }]);
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let path: String = sqlx::query_scalar("SELECT file_path FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
+        let root = dir.path().canonicalize().unwrap();
+        let real = std::fs::canonicalize(&path).unwrap();
+        shared = Some(real.strip_prefix(root).unwrap().to_owned());
+    }
 }
 
 /// Exercise the same write path on an isolated, socket-only PostgreSQL
@@ -1157,10 +1194,13 @@ async fn a_document_declared_as_empty_is_stored_without_a_transfer() {
         size: 0,
         mime_type: "text/plain".into(),
     });
-    let mut client = Transport::new(vec![m]);
-    a.sweep(&mut client, time(), 1.try_into().unwrap())
-        .await
-        .unwrap();
+    // The second message and the second run find the empty file in place.
+    let mut client = Transport::new(vec![m.clone(), Message { id: 8, ..m }]);
+    for _ in 0..2 {
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+    }
     assert_eq!(client.transfers, 0);
     let (downloaded, path): (i64, String) =
         sqlx::query_as("SELECT downloaded,file_path FROM media WHERE message_id=7")
@@ -2371,6 +2411,30 @@ async fn an_error_in_topics_pins_or_folders_costs_only_that_step() {
 }
 
 #[tokio::test]
+async fn a_folder_icon_is_stored_changed_and_removed() {
+    let (_db, pool, _dir, archive) = setup().await;
+    let long = "x".repeat(51);
+    for (id, icon, stored) in [
+        (7, Some("🐱"), Some("🐱")),
+        (8, Some("🎓"), Some("🎓")),
+        (9, Some(long.as_str()), Some(&long[..50])),
+        (10, None, None),
+    ] {
+        let mut client = Transport::new(vec![message(id)]);
+        client.folder_icon = icon.map(Into::into);
+        archive
+            .sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let icon: Option<String> = sqlx::query_scalar("SELECT emoticon FROM chat_folders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(icon.as_deref(), stored);
+    }
+}
+
+#[tokio::test]
 async fn folder_refresh_repairs_an_existing_null_ref() {
     let (_db, pool, _dir, archive) = setup().await;
     let batch = 1.try_into().unwrap();
@@ -3375,6 +3439,8 @@ async fn a_dangling_link_is_restored_without_deduplication() {
             .unwrap();
         let case = format!("shared {shared}, recorded {recorded}");
         assert_eq!(client.transfers, 1, "{case}");
+        // The warning at the end of a run counts recorded files only.
+        assert_eq!(a.broken_links(), usize::from(recorded), "{case}");
         assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
         assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{case}");
         let row: (Option<String>, i32) =
@@ -3964,6 +4030,32 @@ async fn statistics_are_dated_when_counted() {
         counted.timestamp_micros() >= before,
         "stale statistics: {stamps:?}"
     );
+}
+
+/// The folders are counted after they are stored, and a failed write is not.
+#[tokio::test]
+async fn a_backup_logs_how_many_folders_it_stored() {
+    for (refuse, count) in [(false, 1), (true, 0)] {
+        let (_, pool, _dir, a) = setup().await;
+        if refuse {
+            sqlx::raw_sql("CREATE TRIGGER full BEFORE INSERT ON chat_folders BEGIN SELECT RAISE(ABORT,'full'); END;")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut client = Transport::new(vec![message(1)]);
+        let log = ta_say::capture();
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let said = log.take();
+        let line = "INFO - telegram_archive.telegram_backup - Backed up 1 chat folders";
+        assert_eq!(
+            said.iter().filter(|l| *l == line).count(),
+            count,
+            "{said:?}"
+        );
+    }
 }
 
 /// The count of a large archive takes long. Stop it in the middle: another

@@ -25,7 +25,7 @@ use std::{
 use zeroize::Zeroizing;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// What an import adopted. The key itself never leaves the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

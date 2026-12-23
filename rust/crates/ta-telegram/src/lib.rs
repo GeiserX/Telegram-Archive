@@ -7,9 +7,12 @@
 mod account;
 mod download;
 mod messages;
+#[cfg(feature = "mock")]
+pub mod mock;
 mod mtproxy;
 mod pages;
 mod retry;
+use retry::Call;
 pub use retry::{Backoff, Retry};
 mod store;
 pub mod telethon;
@@ -80,7 +83,7 @@ pub enum Error {
     PaidLogin,
     #[error("rate limited for {seconds} seconds (premium: {premium})")]
     Flood { seconds: u32, premium: bool },
-    #[error("Telegram RPC {code}: {name}")]
+    #[error("Telegram RPC {code}{}", known(name))]
     Rpc {
         code: i32,
         name: String,
@@ -109,7 +112,58 @@ pub enum Error {
     File(#[from] io::Error),
 }
 
+/// The error names of Telegram that a text may show. The server chooses the
+/// name, so any other one can hold the name of a person and is left out.
+const KNOWN: &str = "API_ID_INVALID AUTH_KEY_DUPLICATED AUTH_KEY_UNREGISTERED CHANNEL_INVALID \
+     CHANNEL_PRIVATE CHAT_ADMIN_REQUIRED CHAT_FORBIDDEN CHAT_ID_INVALID FILE_ID_INVALID \
+     FILE_MIGRATE FILE_TOKEN_INVALID LOCATION_INVALID LOCATION_NOT_AVAILABLE MSG_ID_INVALID \
+     PASSWORD_HASH_INVALID PEER_ID_INVALID PHONE_CODE_INVALID PHONE_NUMBER_BANNED \
+     PHONE_NUMBER_INVALID RPC_CALL_FAIL SESSION_REVOKED USER_BANNED_IN_CHANNEL \
+     USER_DEACTIVATED WEBFILE_NOT_AVAILABLE";
+
+fn known(name: &str) -> String {
+    match KNOWN.split(' ').find(|&known| known == name) {
+        Some(name) => format!(": {name}"),
+        None => String::new(),
+    }
+}
+
 impl Error {
+    /// The error for a log line: no path, and no text that names a peer.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::File(e) => format!("I/O error ({:?})", e.kind()),
+            Self::StoreHeld(_) => "the session file is in use".into(),
+            Self::SessionCandidate { source, .. } => source.describe(),
+            Self::Flood { seconds, .. } => format!("FloodWait of {seconds}s"),
+            // Their texts are fixed. Each one is named, so that a new variant
+            // needs a decision here.
+            Self::Rpc { .. }
+            | Self::InvalidSession(_)
+            | Self::SessionInUse(_)
+            | Self::Invalid(_)
+            | Self::Reply(_)
+            | Self::MissingStore
+            | Self::Store
+            | Self::Unauthorized
+            | Self::WrongAccount
+            | Self::Cancelled
+            | Self::CodeExpired
+            | Self::Attempts
+            | Self::QrExpired
+            | Self::SignUp
+            | Self::PaidLogin
+            | Self::Disconnected
+            | Self::Stopped
+            | Self::Protocol
+            | Self::RefreshFile
+            | Self::Cdn
+            | Self::Size
+            | Self::Short
+            | Self::CleanupPending(_) => self.to_string(),
+        }
+    }
+
     /// Telegram reports the stored location of a media file as unavailable or
     /// invalid. A fresh message gives a new location, so the download loops
     /// refresh and try again, as 9.x does (media_errors.py:27-41). Map
@@ -180,6 +234,20 @@ impl Backup<'_> {
     /// escalation. Copies of the reader keep independent operation thresholds.
     pub fn with_short_floods(mut self, seconds: i64) -> Self {
         self.retry.backoff.short_wait = Duration::from_secs(seconds.max(0) as u64);
+        self.retry.backoff.transfer = "_fetch_media_bytes_bounded";
+        self
+    }
+
+    /// The caller waits out each flood wait above the ceiling, and logs it.
+    pub fn hand_back_floods(mut self) -> Self {
+        self.retry.backoff.hands_back = true;
+        self
+    }
+
+    /// Inside a request, wait out only what [Self::with_short_floods] allows.
+    /// A longer flood wait is returned at once.
+    pub fn only_short_floods(mut self) -> Self {
+        self.retry.max_wait = self.retry.backoff.short_wait;
         self
     }
 
@@ -190,9 +258,13 @@ impl Backup<'_> {
     fn read_error(&self, error: InvocationError) -> Error {
         // An interrupted connection can drop a pending oneshot while its
         // pool remains healthy. A fresh read then creates a new connection.
-        if matches!(error, InvocationError::Dropped(_))
-            && self.account.is_some_and(Account::running)
-        {
+        // After a refused key, that connection tries the saved key again.
+        let lost = match error {
+            InvocationError::Dropped(_) => self.account.is_some_and(Account::running),
+            InvocationError::Session(_) => self.account.is_some_and(Account::key_refused),
+            _ => false,
+        };
+        if lost {
             Error::Disconnected
         } else {
             error.into()
@@ -204,12 +276,30 @@ impl Backup<'_> {
         self.read_in(dc, request).await
     }
 
+    async fn get_me(&self) -> Result<Vec<tl::enums::User>> {
+        let request = tl::functions::users::GetUsers {
+            id: vec![tl::enums::InputUser::UserSelf],
+        };
+        let dc = self.session.home_dc_id().map_err(|_| Error::Store)?;
+        self.read_as(Call::Named("get_me"), dc, &request).await
+    }
+
     async fn read_in<R: RemoteCall>(&self, dc: i32, request: &R) -> Result<R::Return> {
-        let mut failures = 0;
+        self.read_as(Call::of::<R>(), dc, request).await
+    }
+
+    async fn read_as<R: RemoteCall>(&self, call: Call, dc: i32, request: &R) -> Result<R::Return> {
+        let mut attempts = self.retry.attempts(call);
         loop {
+            let mut lost = false;
             let sent = self.wire.send(dc, request.to_bytes());
+            #[cfg(test)]
+            let sent = not_found(self.session, dc, sent);
             let failure = match tokio::time::timeout(Duration::from_secs(60), sent).await {
-                Ok(Ok(bytes)) => return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol),
+                Ok(Ok(bytes)) => {
+                    attempts.answered();
+                    return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol);
+                }
                 // Only an unregistered foreign key permits a media authorization exchange.
                 Ok(Err(InvocationError::Rpc(e)))
                     if e.code == 401
@@ -222,11 +312,14 @@ impl Backup<'_> {
                         value: e.value,
                     });
                 }
-                Ok(Err(e)) => self.read_error(e),
+                Ok(Err(e)) => {
+                    let failure = self.read_error(e);
+                    lost = matches!(failure, Error::Disconnected);
+                    failure
+                }
                 Err(_) => Error::Disconnected,
             };
-            self.retry.wait(failures, failure).await?;
-            failures += 1;
+            attempts.wait(failure, lost).await?;
         }
     }
 }
@@ -245,6 +338,32 @@ async fn cache(
         .chain(chats.iter().map(PeerInfo::from))
         .collect();
     session.cache_peers(peers).await.map_err(|_| Error::Store)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys that the next reads of this thread get after error 404.
+    pub(crate) static NEW_KEYS: std::cell::RefCell<Vec<[u8; 256]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Does what grammers does after the transport error 404: it stores a new key
+/// before it uses the connection (`create_connection` in its sender pool).
+#[cfg(test)]
+fn not_found<'a>(
+    session: &'a ErasedSession,
+    dc: i32,
+    sent: BoxFuture<'a, grammers_client::Result<Vec<u8>>>,
+) -> BoxFuture<'a, grammers_client::Result<Vec<u8>>> {
+    Box::pin(async move {
+        if let Some(key) = NEW_KEYS.with_borrow_mut(Vec::pop) {
+            let mut option = session.dc_option(dc).unwrap().unwrap();
+            option.auth_key = Some(key);
+            let saved = session.set_dc_option(&option).await;
+            saved.map_err(InvocationError::Session)?;
+        }
+        sent.await
+    })
 }
 
 /// How long a socket test may wait before it counts as hung. It only stops

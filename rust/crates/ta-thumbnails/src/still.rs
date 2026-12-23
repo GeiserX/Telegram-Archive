@@ -1,6 +1,6 @@
 //! The 320 px still the backup saves for a file it has just stored, so the
 //! viewer finds it in its cache instead of making it on first view.
-use crate::{image, render};
+use crate::{Failure, image, render};
 use std::{
     future::Future,
     path::{Component, Path, PathBuf},
@@ -20,8 +20,9 @@ const VIDEOS: [&str; 7] = ["mp4", "mkv", "avi", "mov", "webm", "m4v", "3gp"];
 /// `telegram` fetches Telegram's own thumbnail. It is polled only when the
 /// cache has no still yet; a caller with no thumbnail passes a ready `None`.
 /// When it gives nothing, an image is resized and a video gets a frame from
-/// ffmpeg, with the viewer's limits. Every failure is silent: the viewer
-/// still makes the still on first view. Nothing here touches the source.
+/// ffmpeg, with the viewer's limits. As in 9.x only a failed video logs a
+/// warning: the viewer still makes the still on first view. Nothing here
+/// touches the source.
 pub async fn pregenerate(
     root: &Path,
     configured: Option<&Path>,
@@ -123,18 +124,18 @@ async fn pregenerate_with<V, F>(
     let save = |bytes: Vec<u8>| {
         let (root, configured, rel) = (root.clone(), configured.clone(), rel.clone());
         blocking(move || {
-            let Some(cache) = StillCache::open(&root, configured.as_deref()) else {
-                log::debug!("Thumbnail pre-generation found no writable cache");
-                return true;
-            };
-            match cache.save(&rel, &bytes) {
-                Ok(_) => cache.has(&rel),
-                Err(_) => {
-                    log::debug!("Thumbnail pre-generation could not write the cache");
-                    true
-                }
-            }
+            let cache = StillCache::open(&root, configured.as_deref())
+                .ok_or_else(|| Failure::Other("the cache folder cannot be used".into()))?;
+            cache.save(&rel, &bytes)?;
+            Ok::<_, Failure>(cache.has(&rel))
         })
+    };
+    let kind = kind(&rel);
+    let unsaved = |failure: Failure| {
+        log::debug!("Thumbnail pre-generation could not write the cache");
+        if kind == Kind::Video {
+            failure.log_video();
+        }
     };
     // Telegram's own thumbnail is the frame the sender saw, and cheaper
     // than decoding the video.
@@ -143,24 +144,24 @@ async fn pregenerate_with<V, F>(
             let Ok(_permit) = crate::IMAGE_DECODES.acquire().await else {
                 return;
             };
-            blocking(move || render(&bytes)).await.flatten()
+            blocking(move || render(&bytes).ok()).await.flatten()
         };
         match decoded {
-            Some(webp) => {
-                if save(webp).await.unwrap_or(true) {
-                    return;
-                }
-            }
+            Some(webp) => match save(webp).await {
+                Some(Ok(false)) => {}
+                Some(Err(failure)) => return unsaved(failure),
+                Some(Ok(true)) | None => return,
+            },
             None => log::debug!("Telegram's thumbnail did not decode"),
         }
     }
-    let made = match kind(&rel) {
+    let made = match kind {
         Kind::Image => {
             let Ok(_permit) = crate::IMAGE_DECODES.acquire().await else {
                 return;
             };
             let path = source.to_owned();
-            blocking(move || image(&path)).await.flatten()
+            blocking(move || image(&path).ok()).await.flatten()
         }
         Kind::Video => {
             let Ok(_permit) = crate::VIDEO_DECODES.acquire().await else {
@@ -171,9 +172,11 @@ async fn pregenerate_with<V, F>(
         Kind::Other => return,
     };
     match made {
-        Some(webp) => {
-            save(webp).await;
-        }
+        Some(webp) => match save(webp).await {
+            Some(Err(failure)) => unsaved(failure),
+            Some(Ok(false)) => unsaved(Failure::Other("the cache folder cannot be used".into())),
+            Some(Ok(true)) | None => {}
+        },
         None => log::debug!("Thumbnail pre-generation could not decode the file"),
     }
 }

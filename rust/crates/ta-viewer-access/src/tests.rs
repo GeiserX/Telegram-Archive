@@ -825,6 +825,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
         sessions: Mutex::default(),
         generation: AtomicU64::new(0),
         hashing: Arc::new(Semaphore::new(1)),
+        stale_warned: Default::default(),
     };
     let lifetime = auth.cfg.lifetime as f64;
     assert!(temporary_live(1000.0, auth.cfg.lifetime, 1000.0 + lifetime));
@@ -2244,4 +2245,236 @@ async fn proxy_only_login_reports_password_signin_not_configured() {
         resp_none.body["detail"],
         "Viewer authentication is not configured"
     );
+}
+
+/// The lines of one step, without those of the HTTP layer.
+async fn logged(step: impl Future<Output = ()>) -> Vec<String> {
+    crate::log::capture(|| step).await
+}
+
+fn starts(lines: &[String], expected: &[&str]) {
+    let same =
+        lines.len() == expected.len() && lines.iter().zip(expected).all(|(l, e)| l.starts_with(e));
+    assert!(same, "{lines:#?}");
+}
+
+/// web/main.py: ALLOW_ANONYMOUS_VIEWER turns the login off.
+#[tokio::test]
+async fn an_open_viewer_says_so_at_the_start() {
+    let db = memory().await;
+    let open = Config {
+        anonymous: true,
+        ..Default::default()
+    };
+    let lines = logged(async { drop(app(&db, open)) }).await;
+    let disabled =
+        "WARNING - Viewer authentication is DISABLED by explicit ALLOW_ANONYMOUS_VIEWER=true";
+    assert_eq!(lines, [disabled]);
+    let both = Config {
+        anonymous: true,
+        ..config()
+    };
+    let lines = logged(async { drop(app(&db, both)) }).await;
+    assert!(lines.iter().all(|l| l != disabled), "{lines:?}");
+}
+
+/// web/main.py:2897 and the other audit rows. 9.x names who signed in. A name
+/// typed at a login can be a password, so no line has one.
+#[tokio::test]
+async fn a_lost_audit_row_names_the_event_and_no_one() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263')"
+    );
+    execute!(&db, "DROP TABLE viewer_audit_log");
+    let a = app(&db, config());
+    let wrong = r#"{"username":"typed-secret","password":"other-secret"}"#;
+    for (data, status, event) in [
+        (wrong, 401, " for failed login ("),
+        (MASTER, 200, " for master login ("),
+        (VIEWER, 200, " for viewer login ("),
+    ] {
+        let lines = logged(async {
+            request(&a, "/api/login", data, &[], status).await;
+        })
+        .await;
+        starts(
+            &lines,
+            &[&format!("WARNING - Failed to write audit log{event}")],
+        );
+        for name in ["secret", "operator", "reader"] {
+            assert!(!lines[0].contains(name), "{lines:?}");
+        }
+    }
+    let headers: HeaderMap = [(header::USER_AGENT, "test".parse().unwrap())]
+        .into_iter()
+        .collect();
+    let mut req = Request::builder().uri("/");
+    *req.headers_mut().unwrap() = headers;
+    let meta = RequestInfo::read(&req.body(Body::empty()).unwrap(), &config());
+    for (action, endpoint, event) in [
+        ("login_failed", oidc::CALLBACK, " for failed OIDC login ("),
+        ("login_success", oidc::CALLBACK, " for OIDC login ("),
+        ("logout", "/api/logout", " ("),
+    ] {
+        let lines = logged(store::audit(
+            &db, &meta, "secret", "viewer", action, endpoint,
+        ))
+        .await;
+        starts(
+            &lines,
+            &[&format!("WARNING - Failed to write audit log{event}")],
+        );
+        assert!(!lines[0].contains("secret"), "{lines:?}");
+    }
+}
+
+/// web/main.py: a login while the database is away.
+#[tokio::test]
+async fn a_login_without_the_database_says_what_it_did() {
+    let db = memory().await;
+    let a = app(&db, config());
+    db.close().await;
+    let lines = logged(async {
+        request(&a, "/api/login", MASTER, &[], 200).await;
+    })
+    .await;
+    starts(
+        &lines,
+        &[
+            "WARNING - Database unavailable during login, falling back to env credentials: ",
+            "WARNING - Failed to persist session to database: ",
+            "WARNING - Failed to write audit log for master login (",
+        ],
+    );
+    assert!(lines.iter().all(|l| !l.contains("operator")), "{lines:?}");
+}
+
+/// Every request reads its session again in an outage. 9.x waits ten seconds.
+#[tokio::test]
+async fn an_outage_logs_the_kept_session_once_in_ten_seconds() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let c = [("cookie", cookie.as_str())];
+    request(&a, "/private", "", &c, 200).await;
+    db.close().await;
+    let twice = async || {
+        logged(async {
+            for _ in 0..2 {
+                request(&a, "/private", "", &c, 200).await;
+            }
+        })
+        .await
+    };
+    let kept = "WARNING - Session revalidation failed (";
+    starts(&twice().await, &[kept]);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    starts(&twice().await, &[kept]);
+}
+
+#[tokio::test]
+async fn the_session_clean_up_logs_its_count_and_its_failure() {
+    let db = memory().await;
+    let a = app(&db, config());
+    request(&a, "/api/login", MASTER, &[], 200).await;
+    let swept = logged(store::sweep(&db, now() + 60.)).await;
+    assert_eq!(
+        swept,
+        ["INFO - Cleaned up 1 expired sessions from database"]
+    );
+    assert!(logged(store::sweep(&db, now() + 60.)).await.is_empty());
+    execute!(&db, "DROP TABLE viewer_sessions");
+    let failed = logged(store::sweep(&db, now())).await;
+    starts(&failed, &["WARNING - DB session cleanup failed: "]);
+}
+
+/// web/main.py:981. The grant of 7.x gives no chat, and the line says why the
+/// person sees none. Not for each request of one session.
+#[tokio::test]
+async fn an_old_grant_is_one_line_for_each_session() {
+    const LINE: &str =
+        "WARNING - Viewer identity carries an unconverted legacy grant; denying all chats";
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt,allowed_chat_ids)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[7]')"
+    );
+    let a = app(&db, config());
+    let login = logged(async {
+        let cookie = request(&a, "/api/login", VIEWER, &[], 200).await.cookie();
+        let c = [("cookie", cookie.as_str())];
+        for _ in 0..3 {
+            let seen = request(&a, "/private", "", &c, 200).await;
+            assert_eq!(seen.body[2], false);
+        }
+    })
+    .await;
+    assert_eq!(login, [LINE]);
+    // A session row that 7.x wrote is read after a restart of the viewer.
+    let cookie = request(&a, "/api/login", VIEWER, &[], 200).await.cookie();
+    execute!(
+        &db,
+        "UPDATE viewer_sessions
+         SET allowed_accounts=NULL,allowed_chat_refs=NULL,allowed_chat_ids='[7]'"
+    );
+    let restarted = app(&db, config());
+    let c = [("cookie", cookie.as_str())];
+    let again = logged(async {
+        for _ in 0..3 {
+            request(&restarted, "/private", "", &c, 200).await;
+        }
+    })
+    .await;
+    assert_eq!(again, [LINE]);
+    execute!(&db, "UPDATE viewer_accounts SET allowed_chat_ids=NULL");
+    let converted = logged(async {
+        request(&a, "/api/login", VIEWER, &[], 200).await;
+    })
+    .await;
+    assert_eq!(converted, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_proxy_on_this_machine_without_its_setting_is_one_warning() {
+    let read = |cfg: &Config, peer: &str, forwarded: bool| {
+        let mut req = Request::builder().uri("/");
+        if forwarded {
+            req = req.header("x-forwarded-for", "203.0.113.9");
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        let peer: std::net::SocketAddr = peer.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        RequestInfo::read(&req, cfg).ip
+    };
+    let mut cfg = config();
+    cfg.trust_forwarded = false;
+    let lines = logged(async {
+        read(&cfg, "127.0.0.1:9", false);
+        read(&cfg, "192.0.2.7:9", true);
+    })
+    .await;
+    assert_eq!(lines, Vec::<String>::new());
+    let lines = logged(async {
+        // The address that counts stays the one of the connection.
+        assert_eq!(read(&cfg, "127.0.0.1:9", true), "127.0.0.1");
+        assert_eq!(read(&cfg, "[::1]:9", true), "::1");
+        assert_eq!(read(&cfg, "[::ffff:127.0.0.1]:9", true), "::ffff:127.0.0.1");
+    })
+    .await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("WARNING - "), "{lines:?}");
+    assert!(lines[0].contains("TRUST_PROXY_HEADERS"), "{lines:?}");
+    assert!(!lines[0].contains("127.0.0.1") && !lines[0].contains("203.0"));
+    let trusted = config();
+    let lines = logged(async {
+        assert_eq!(read(&trusted, "127.0.0.1:9", true), "203.0.113.9");
+    })
+    .await;
+    assert_eq!(lines, Vec::<String>::new());
 }

@@ -1705,3 +1705,27 @@ async fn an_update_empties_no_field_that_a_partial_user_lacks_on_postgres() {
     let (_cluster, db) = people::postgres().await;
     people_of_an_update(db).await;
 }
+
+/// 9.x logs the waits of this request as those of every other one
+/// (telegram_backup.py:514-548).
+#[tokio::test]
+async fn a_flood_wait_of_a_lookup_is_logged_and_so_is_the_end() {
+    let cfg = config(&[]);
+    for (seconds, start) in [
+        (
+            30,
+            "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 3",
+        ),
+        (3601, "ERROR - telegram_archive.telegram_backup - FloodWait"),
+    ] {
+        let (mut l, _p) = setup(&cfg).await;
+        l.apply(&mut Offline, &bare(1)).await.unwrap();
+        let log = ta_say::capture();
+        let mut lookup = l.sender_lookup().unwrap();
+        lookup.settle(&Flooding::new(seconds)).await;
+        let lines = super::log::problems(&log);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with(start), "{lines:?}");
+        assert!(lines[0].contains("get_sender"), "{lines:?}");
+    }
+}

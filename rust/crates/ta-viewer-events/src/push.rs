@@ -177,9 +177,10 @@ pub async fn subscribe(
     if !vapid::valid_keys(p256dh, auth) {
         return Err(bad("Invalid subscription keys"));
     }
-    endpoint(raw)
-        .await
-        .ok_or_else(|| bad("Invalid subscription endpoint"))?;
+    endpoint(raw).await.ok_or_else(|| {
+        crate::log::warn("Rejected push subscription with invalid endpoint");
+        bad("Invalid subscription endpoint")
+    })?;
     let identity = Identity::new(&app, user, &headers);
     let access = identity
         .refresh(&app)

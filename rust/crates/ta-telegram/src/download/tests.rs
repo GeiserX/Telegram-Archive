@@ -296,6 +296,8 @@ async fn check_parallel_reassembly(size: u64) {
         .await
         .unwrap();
     assert_eq!(wire.peak.load(SeqCst), 8);
+    #[cfg(unix)]
+    ta_files::testing::assert_plain_mode(&path);
     let bytes = fs::read(path).unwrap();
     assert_eq!(bytes.len() as u64, size);
     for (i, chunk) in bytes.chunks(64 * 1024).enumerate() {
@@ -306,6 +308,14 @@ async fn check_parallel_reassembly(size: u64) {
 #[tokio::test]
 async fn parallel_is_bounded_and_reassembles_partial_last_page_in_order() {
     check_parallel_reassembly(MIB + 7).await;
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_follow_the_umask() {
+    ta_files::testing::under_umasks(&[
+        "download::tests::parallel_is_bounded_and_reassembles_partial_last_page_in_order",
+    ]);
 }
 
 #[tokio::test]

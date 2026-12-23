@@ -83,7 +83,7 @@ impl Sweeps for Recorder {
             return Err(ta_capture::CaptureError::Unauthorized);
         }
         if self.fails.contains(&index) {
-            return Err(ta_capture::CaptureError::Telegram);
+            return Err(ta_capture::CaptureError::Telegram("synthetic".into()));
         }
         Ok(ta_capture::Report {
             account_id: i32::try_from(client.index).unwrap(),

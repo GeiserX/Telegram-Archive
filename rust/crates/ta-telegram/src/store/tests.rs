@@ -351,3 +351,209 @@ fn protect_skips_sidecar_links() {
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
     }
 }
+
+/// A logged-in store with synthetic keys, and its copy.
+pub(crate) async fn logged_in(dir: &Path, key: u8, phone: &str) -> Store {
+    let store = open(dir, true).await.unwrap();
+    let mut dc = home(&store);
+    dc.auth_key = Some([key; 256]);
+    store.set_dc_option(&dc).await.unwrap();
+    store
+        .cache_peer(PeerInfo::User {
+            id: 3,
+            auth: None,
+            bot: Some(false),
+            is_self: Some(true),
+        })
+        .await
+        .unwrap();
+    store.keep_copy(dir, phone).await.unwrap();
+    store
+}
+
+pub(crate) fn home(store: &Store) -> DcOption {
+    let id = store.home_dc_id().unwrap();
+    store.dc_option(id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_missing_or_damaged_session_comes_back_from_its_copy() {
+    const PHONE: &str = "+10000000001";
+    let root = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("missing", None),
+        ("empty", Some(b"".as_slice())),
+        (
+            "damaged",
+            Some(b"not a database, but long enough to be read as one"),
+        ),
+    ] {
+        let dir = root.path().join(name);
+        logged_in(&dir, 7, PHONE).await.close().await.unwrap();
+        let db = dir.join(DATABASE);
+        fs::remove_file(&db).unwrap();
+        if let Some(bytes) = bytes {
+            fs::write(&db, bytes).unwrap();
+        }
+        // The journal belongs to the lost file.
+        fs::write(dir.join("session.sqlite-journal"), b"old").unwrap();
+        // Another account never gets this login.
+        assert!(resume(&dir, "+10000000002").await.is_err(), "{name}");
+        assert!(!dir.join(DAMAGED).exists());
+        let store = resume(&dir, PHONE).await.unwrap();
+        assert!(home(&store).auth_key == Some([7; 256]), "{name}");
+        assert_eq!(fs::read(dir.join(DAMAGED)).ok().as_deref(), bytes, "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&db, &dir.join(COPY)] {
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_copy_never_replaces_a_readable_session_or_one_in_use() {
+    const PHONE: &str = "+10000000001";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let store = logged_in(&dir, 7, PHONE).await;
+    assert!(matches!(
+        resume(&dir, PHONE).await,
+        Err(Error::StoreHeld(_))
+    ));
+    assert!(restore(&dir, PHONE).await.is_err());
+    // A key saved after the copy stays.
+    sqlx::query("UPDATE dc SET auth_key = ? WHERE auth_key IS NOT NULL")
+        .bind([8; 256].as_slice())
+        .execute(&mut *store.db.lock().await)
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    assert!(!restore(&dir, PHONE).await.unwrap());
+    let store = resume(&dir, PHONE).await.unwrap();
+    assert!(home(&store).auth_key == Some([8; 256]));
+    store.close().await.unwrap();
+    // A new login takes a new folder: the old copy cannot reach it.
+    fs::remove_dir_all(&dir).unwrap();
+    let store = logged_in(&dir, 9, "+10000000002").await;
+    store.close().await.unwrap();
+    fs::remove_file(dir.join(DATABASE)).unwrap();
+    assert!(resume(&dir, PHONE).await.is_err());
+    let store = resume(&dir, "+10000000002").await.unwrap();
+    assert!(home(&store).auth_key == Some([9; 256]));
+}
+
+#[tokio::test]
+async fn a_replaced_key_is_refused_only_for_the_login_itself() {
+    let root = tempfile::tempdir().unwrap();
+    // Before a login is complete, every new key is saved.
+    let fresh = open(&root.path().join("fresh"), true).await.unwrap();
+    let mut dc = home(&fresh);
+    for key in [1, 2] {
+        dc.auth_key = Some([key; 256]);
+        fresh.set_dc_option(&dc).await.unwrap();
+        assert!(home(&fresh).auth_key == dc.auth_key);
+    }
+    let dir = root.path().join("account");
+    let store = logged_in(&dir, 7, "+10000000001").await;
+    let good = home(&store);
+    store.set_dc_option(&good).await.unwrap();
+    assert!(!store.key_refused.load(Ordering::Acquire));
+    for key in [1, 2] {
+        dc.auth_key = Some([key; 256]);
+        assert!(store.set_dc_option(&dc).await.is_err());
+        assert!(store.key_refused.load(Ordering::Acquire));
+        assert!(home(&store).auth_key == good.auth_key);
+    }
+    // Another data centre may change its key.
+    dc.id = 42;
+    for key in [1, 2] {
+        dc.auth_key = Some([key; 256]);
+        store.set_dc_option(&dc).await.unwrap();
+        assert!(store.dc_option(42).unwrap().unwrap().auth_key == dc.auth_key);
+    }
+    store.close().await.unwrap();
+    let store = open(&dir, false).await.unwrap();
+    assert!(home(&store).auth_key == good.auth_key);
+}
+
+/// A kill leaves one of these states behind. Every one starts again, and
+/// neither the damaged file nor the copy is lost.
+#[tokio::test]
+async fn a_restore_killed_at_any_step_is_finished_by_the_next_start() {
+    const PHONE: &str = "+10000000001";
+    let root = tempfile::tempdir().unwrap();
+    for step in 0..4 {
+        let dir = root.path().join(step.to_string());
+        logged_in(&dir, 7, PHONE).await.close().await.unwrap();
+        let name = |name: &str, step_done: bool| {
+            let base = if step_done { DAMAGED } else { DATABASE };
+            dir.join(format!("{base}{name}"))
+        };
+        fs::remove_file(dir.join(DATABASE)).unwrap();
+        // 0: before the first rename. 1: the journal is aside. 2: the session
+        // file is aside too. 3: a staged copy was left behind as well.
+        fs::write(name("-journal", step >= 1), b"old").unwrap();
+        fs::write(name("", step >= 2), b"not a database, but long enough").unwrap();
+        if step == 3 {
+            fs::copy(dir.join(COPY), dir.join(".tmpAbCdEf")).unwrap();
+        }
+        let store = resume(&dir, PHONE).await.unwrap();
+        assert!(home(&store).auth_key == Some([7; 256]), "{step}");
+        store.close().await.unwrap();
+        assert_eq!(
+            fs::read(name("", true)).unwrap(),
+            b"not a database, but long enough"
+        );
+        // SQLite removes a journal that it cannot use when it opens the file.
+        let journal = fs::read(name("-journal", true)).ok();
+        assert_eq!(journal.as_deref(), (step >= 1).then_some(&b"old"[..]));
+        assert!(dir.join(COPY).is_file());
+        let store = resume(&dir, PHONE).await.unwrap();
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_move_to_another_main_data_centre_is_saved_and_guarded_there() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let store = logged_in(&dir, 7, "+10000000001").await;
+    let old = home(&store);
+    store.set_home_dc_id(42).await.unwrap();
+    let mut dc = DcOption {
+        id: 42,
+        ..old.clone()
+    };
+    dc.auth_key = Some([8; 256]);
+    store.set_dc_option(&dc).await.unwrap();
+    assert!(home(&store).auth_key == Some([8; 256]));
+    dc.auth_key = Some([9; 256]);
+    assert!(store.set_dc_option(&dc).await.is_err());
+    store.close().await.unwrap();
+    let store = open(&dir, false).await.unwrap();
+    assert_eq!(store.home_dc_id().unwrap(), 42);
+    assert!(home(&store).auth_key == Some([8; 256]));
+    assert!(store.dc_option(old.id).unwrap().unwrap().auth_key == old.auth_key);
+}
+
+/// `auth` starts in a new folder, so a login that Telegram ended never blocks
+/// it, for the same account or another one.
+#[tokio::test]
+async fn a_new_login_works_beside_a_refused_one() {
+    let root = tempfile::tempdir().unwrap();
+    let old = logged_in(&root.path().join("old"), 7, "+10000000001").await;
+    let mut dc = home(&old);
+    dc.auth_key = Some([1; 256]);
+    assert!(old.set_dc_option(&dc).await.is_err());
+    for (name, phone) in [("same", "+10000000001"), ("other", "+10000000002")] {
+        let dir = root.path().join(name);
+        logged_in(&dir, 8, phone).await.close().await.unwrap();
+        fs::remove_file(dir.join(DATABASE)).unwrap();
+        let store = resume(&dir, phone).await.unwrap();
+        assert!(home(&store).auth_key == Some([8; 256]), "{name}");
+    }
+}

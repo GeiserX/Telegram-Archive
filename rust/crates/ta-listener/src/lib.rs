@@ -34,6 +34,7 @@ pub use delivery::DisabledDelivery;
 use downloads::{Done, Work};
 pub use downloads::{FileDownloads, Files};
 pub use driver::Source;
+pub use media::Failure as DownloadFailure;
 pub use names::{SenderLookup, Senders};
 pub use ta_notify::realtime::RealtimeConfig;
 
@@ -126,6 +127,10 @@ pub struct Listener<'a> {
     applied: Applied,
     // A failed standalone envelope: its digest, receipt time and replacements.
     standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
+    // The deletions of one event that the limiter refused.
+    refused: Vec<i64>,
+    // The chats that the limiter blocked, for the line at the end.
+    blocked: IndexMap<i64, guard::Block>,
 }
 
 /// The updates of the driven envelope that are stored and sent. A new try goes
@@ -200,6 +205,8 @@ impl<'a> Listener<'a> {
             replacing: HashSet::new(),
             applied: Applied::default(),
             standalone: None,
+            refused: Vec::new(),
+            blocked: IndexMap::new(),
         };
         this.reload_scope().await?;
         Ok(this)
@@ -324,6 +331,12 @@ impl<'a> Listener<'a> {
 
     /// The messages that a hard delete removed.
     async fn delete(&mut self, known: Option<i64>, ids: &[i32]) -> Result<Vec<(i64, i64)>> {
+        let removed = self.delete_each(known, ids).await;
+        self.log_refused();
+        removed
+    }
+
+    async fn delete_each(&mut self, known: Option<i64>, ids: &[i32]) -> Result<Vec<(i64, i64)>> {
         let cfg = &self.config.base.listener;
         let mut removed = Vec::new();
         if !cfg.listen_deletions {

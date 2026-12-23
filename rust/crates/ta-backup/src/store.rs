@@ -1242,9 +1242,14 @@ impl Archive {
         }
         for (order, f) in folders.iter().enumerate() {
             let reference = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
-            run!(&mut t,"INSERT INTO chat_folders(account_id,id,ref,title,sort_order,created_at,updated_at)
-                VALUES($1,$2,$3,$4,$5,$6,$6) ON CONFLICT(account_id,id) DO UPDATE SET ref=COALESCE(chat_folders.ref,$3),title=$4,sort_order=$5,updated_at=$6",
-                a,f.id,&reference,&f.title,order as i32,Stamp(now));
+            // The column holds 50 characters; PostgreSQL refuses a longer value.
+            let emoticon = f
+                .emoticon
+                .as_ref()
+                .map(|s| s.chars().take(50).collect::<String>());
+            run!(&mut t,"INSERT INTO chat_folders(account_id,id,ref,title,sort_order,created_at,updated_at,emoticon)
+                VALUES($1,$2,$3,$4,$5,$6,$6,$7) ON CONFLICT(account_id,id) DO UPDATE SET ref=COALESCE(chat_folders.ref,$3),title=$4,sort_order=$5,updated_at=$6,emoticon=$7",
+                a,f.id,&reference,&f.title,order as i32,Stamp(now),emoticon.as_deref());
             run!(
                 &mut t,
                 "DELETE FROM chat_folder_members WHERE account_id=$1 AND folder_id=$2",
@@ -1290,6 +1295,9 @@ impl Archive {
         let Some((id, preview, name, Some(path), hash, recorded, downloaded)) = row else {
             return Ok(None);
         };
+        if downloaded != 0 {
+            self.note_broken_link(chat, message, &path);
+        }
         let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(doc.size);
         let hash = hash.filter(|_| whole);
         let file = doc.id.to_string();

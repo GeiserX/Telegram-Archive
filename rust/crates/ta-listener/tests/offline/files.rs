@@ -171,11 +171,11 @@ impl Files for Slow {
         file: &Download,
         _: Option<&Document>,
         to: &std::path::Path,
-    ) -> bool {
+    ) -> std::result::Result<(), ta_listener::DownloadFailure> {
         self.started.lock().unwrap().push(message);
         self.permits.acquire().await.unwrap().forget();
         std::fs::write(to, vec![1; file.expected_bytes.unwrap() as usize]).unwrap();
-        true
+        Ok(())
     }
     async fn still(&self, _: (i64, i64), _: &Download, _: Option<&Document>) -> Option<Vec<u8>> {
         None

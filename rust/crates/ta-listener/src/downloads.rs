@@ -12,7 +12,10 @@
 //!
 //! So does the rest of a long rich message that arrived cut. No backup fills in
 //! a cut text, so a journal row in the archive keeps it for the next start.
-use crate::{driver::Cut, media::Attachment};
+use crate::{
+    driver::{Cut, log_partial},
+    media::{Attachment, Failure, check},
+};
 use futures_util::{
     future::{AbortHandle, AbortRegistration, Abortable},
     stream::{StreamExt, poll_fn},
@@ -46,14 +49,14 @@ pub(crate) const LIMIT: usize = 512;
 
 /// Reads the files of one message through the receiving account's own client.
 pub trait Files {
-    /// Whether the whole file is at `to`.
+    /// Write the whole file to `to`.
     fn file(
         &self,
         message: (i64, i64),
         file: &Download,
         document: Option<&Document>,
         to: &Path,
-    ) -> impl Future<Output = bool>;
+    ) -> impl Future<Output = Result<(), Failure>>;
     /// Telegram's own small picture of a video.
     fn still(
         &self,
@@ -79,8 +82,17 @@ pub trait Files {
 }
 
 impl Files for Backup<'_> {
-    async fn file(&self, _: (i64, i64), file: &Download, _: Option<&Document>, to: &Path) -> bool {
-        matches!(self.download(file, to).await, Ok(FileOutcome::Saved { .. }))
+    async fn file(
+        &self,
+        _: (i64, i64),
+        file: &Download,
+        _: Option<&Document>,
+        to: &Path,
+    ) -> Result<(), Failure> {
+        match self.download(file, to).await? {
+            FileOutcome::Saved { .. } => Ok(()),
+            FileOutcome::Exists => Err(Failure::NoFile),
+        }
     }
     async fn still(
         &self,
@@ -113,12 +125,11 @@ impl<C: Client> Files for Inline<'_, C> {
         _: &Download,
         document: Option<&Document>,
         to: &Path,
-    ) -> bool {
-        let Some(doc) = document else { return false };
-        match self.0.lock().await.download(chat, id, doc).await {
-            Ok(bytes) => tokio::fs::write(to, bytes).await.is_ok(),
-            Err(_) => false,
-        }
+    ) -> Result<(), Failure> {
+        let doc = document.ok_or(Failure::NoFile)?;
+        let bytes = self.0.lock().await.download(chat, id, doc).await?;
+        check(bytes.len() as u64, doc.size)?;
+        Ok(tokio::fs::write(to, bytes).await?)
     }
     async fn still(
         &self,
@@ -284,6 +295,13 @@ impl<'a> FileDownloads<'a> {
                                 .fetch(place, files, message, Some(key.as_str()))
                                 .await?;
                             let row = place.record(message, file, key, &saved).await;
+                            let row = row.inspect_err(|error| {
+                                ta_say::say!(
+                                    Error,
+                                    "listener",
+                                    "Error storing a downloaded file: {error}"
+                                );
+                            });
                             if let Some(row) = row.ok()? {
                                 let _ = done.send(Done::File(key.clone(), row));
                             }
@@ -324,7 +342,10 @@ impl<'a> FileDownloads<'a> {
                                         *end = (*end).max(Instant::now().checked_add(wait));
                                         None
                                     }
-                                    Err(e) => refused(&e).then_some(None),
+                                    Err(e) => {
+                                        log_partial(&e);
+                                        refused(&e).then_some(None)
+                                    }
                                 }
                             };
                             let _ = done.send(Done::Rich(message, cut.clone(), full));

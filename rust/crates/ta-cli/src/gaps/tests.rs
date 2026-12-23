@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::telegram::Page;
+use super::telegram::{Fault, Page};
 use super::*;
 use std::{collections::VecDeque, sync::Mutex};
 use ta_config::{Config, MediaConfig};
@@ -21,7 +21,7 @@ fn message(id: i32) -> t::Message {
     t::Message::from_bytes(&bytes).unwrap()
 }
 
-fn page(ids: &[i32], next: Option<i32>) -> Result<Page> {
+fn page(ids: &[i32], next: Option<i32>) -> std::result::Result<Page, Fault> {
     Ok(Page {
         received: chrono::DateTime::from_timestamp(1735689600, 0)
             .unwrap()
@@ -33,7 +33,7 @@ fn page(ids: &[i32], next: Option<i32>) -> Result<Page> {
     })
 }
 
-type Request = (i32, i32, Result<Page>);
+type Request = (i32, i32, std::result::Result<Page, Fault>);
 
 #[derive(Default)]
 struct Fake {
@@ -65,20 +65,25 @@ impl Source for Fake {
     async fn rich(&self, _: PeerRef, _: i32) -> ta_telegram::Result<Vec<e::Message>> {
         Ok(vec![])
     }
-    async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
+    async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
         self.resolved.lock().unwrap().push(chat);
         match chat {
-            18 => Ok(None),
-            19 => Err(Error::Client),
-            _ => Ok(Some(Entity {
+            18 => Err(Fault::NoAccess("Telegram RPC 400: CHANNEL_PRIVATE".into())),
+            19 => Err(ta_telegram::Error::Disconnected.into()),
+            _ => Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Fixture".into(),
-            })),
+            }),
         }
     }
-    async fn page(&self, peer: PeerRef, after: i32, before: i32) -> Result<Page> {
+    async fn page(
+        &self,
+        peer: PeerRef,
+        after: i32,
+        before: i32,
+    ) -> std::result::Result<Page, Fault> {
         assert_eq!(peer.id, PeerId::user(CHAT).unwrap());
         let (lo, hi, result) = self
             .requests
@@ -197,10 +202,27 @@ async fn interrupted_page_keeps_committed_batch_and_rescans_only_remaining_holes
     f.seed(2, CHAT, &[2, 3, 4, 5, 6, 7, 9, 10]).await;
     let first = f.scan([
         (1, 8, page(&[2, 3, 4], Some(4))),
-        (4, 8, Err(Error::Interrupted)),
+        (4, 8, Err(Error::Interrupted.into())),
         (8, 11, page(&[9, 10], None)),
     ]);
+    let log = ta_say::capture();
     let report = first.run(None).await.unwrap();
+    assert_eq!(
+        log.take(),
+        [
+            "INFO - telegram_archive.telegram_backup - Gap-fill: scanning 1 chat(s) with threshold=1",
+            "INFO - telegram_archive.telegram_backup - Gap-fill: chat has 2 gap(s)",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Filling gap (size 7)",
+            &format!(
+                "ERROR - telegram_archive.telegram_backup -     Error filling gap (size 7): {}",
+                Error::Interrupted
+            ),
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Filling gap (size 3)",
+            "INFO - telegram_archive.telegram_backup -     Recovered 2 messages",
+            "INFO - telegram_archive.telegram_backup - Gap-fill complete with errors: 1 chats scanned, 2 gaps found, 2 messages recovered, 1 error(s)",
+            "INFO - telegram_archive.telegram_backup - Stats recalculated after gap-fill recovery",
+        ]
+    );
     assert_eq!(
         (
             report.chats_scanned,
@@ -221,7 +243,6 @@ async fn interrupted_page_keeps_committed_batch_and_rescans_only_remaining_holes
         (report.total_gaps, report.total_recovered, report.errors),
         (1, 4, 0)
     );
-    assert!(!report.stats_failed);
     assert_eq!(f.ids(1).await, (1..=11).collect::<Vec<_>>());
     assert_eq!(f.ids(2).await, [2, 3, 4, 5, 6, 7, 9, 10]);
     let status:(i64,i64,i64,i64)=sqlx::query_as(
@@ -264,12 +285,49 @@ async fn failed_transaction_rolls_back_a_whole_batch_and_leaves_retryable_interv
     assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6]);
 }
 
+/// Each error that the summary counts has its line of 9.x
+/// (telegram_backup.py:3624, :3633, :3656 and :3674).
+#[tokio::test]
+async fn every_counted_error_of_a_gap_fill_is_one_line() {
+    let f = Fixture::new(&[1, 8]).await;
+    f.seed(1, 19, &[1]).await;
+    f.seed(1, 20, &[-100]).await;
+    f.seed(1, 21, &[]).await;
+    // An id that is no number: chat 20 has it after another id, chat 21 alone.
+    for chat in [20, 21] {
+        sqlx::query("INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES(1,$1,'x',CURRENT_TIMESTAMP,0,1)")
+            .bind(chat)
+            .execute(f.pool())
+            .await
+            .unwrap();
+    }
+    let log = ta_say::capture();
+    let scan = f.scan([(1, 8, Err(Error::Client.into()))]);
+    let report = scan.run(None).await.unwrap();
+    let mut lines = log.take();
+    lines.retain(|line| !line.starts_with("INFO "));
+    lines.sort();
+    let expected = [
+        "ERROR - telegram_archive.telegram_backup -     Error filling gap (size 7): client request failed",
+        "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to detect gaps for chat: archive database operation failed",
+        "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to get entity for chat: Telegram connection interrupted",
+        "WARNING - telegram_archive.telegram_backup - Gap-fill: could not probe the leading range: archive database operation failed",
+    ];
+    assert_eq!(lines, expected);
+    assert_eq!(report.errors, expected.len());
+}
+
 #[tokio::test]
 async fn strict_threshold_and_leading_holes_are_report_only() {
     let mut f = Fixture::new(&[5, 8]).await;
     f.config.gap_threshold = 3;
     f.seed(1, 20, &[4, 7]).await;
+    let log = ta_say::capture();
     let report = f.scan([]).run(None).await.unwrap();
+    assert_eq!(
+        log.take().last().unwrap(),
+        "INFO - telegram_archive.telegram_backup - Gap-fill complete: 2 chats scanned, 0 gaps found, 0 messages recovered; 1 chat(s) have history missing before their earliest archived message (reported only, never auto-fetched)"
+    );
     assert_eq!(
         (
             report.chats_scanned,
@@ -427,7 +485,11 @@ async fn skips_excluded_topics_and_bad_rows_but_flushes_good_tail() {
         .await
         .unwrap();
     assert_eq!(report.errors, 1);
+    let log = ta_say::capture();
     let report = f.scan([(1, 7, Ok(data))]).run(None).await.unwrap();
+    let said = log.take();
+    let line = "WARNING - telegram_archive.telegram_backup -     \u{2192} 1 message(s) in this gap could not be processed";
+    assert!(said.iter().any(|l| l == line), "{said:?}");
     assert_eq!(
         (
             report.total_recovered,
@@ -627,13 +689,64 @@ async fn a_flood_wait_in_a_media_refresh_ends_the_range() {
     }
 }
 
+/// A chat that cannot be read says why, without its id.
+#[tokio::test]
+async fn a_chat_the_scan_cannot_read_is_logged() {
+    let f = Fixture::new(&[1]).await;
+    f.seed(1, 18, &[1]).await;
+    f.seed(1, 19, &[1]).await;
+    let log = ta_say::capture();
+    f.scan([]).run(None).await.unwrap();
+    let said = log.take();
+    for expected in [
+        "WARNING - telegram_archive.telegram_backup - Gap-fill: skipping chat (no access): Telegram RPC 400: CHANNEL_PRIVATE"
+            .to_owned(),
+        format!(
+            "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to get entity for chat: {}",
+            ta_capture::reason(&ta_telegram::Error::Disconnected)
+        ),
+    ] {
+        let count = said.iter().filter(|l| **l == expected).count();
+        assert_eq!(count, 1, "{expected}: {said:?}");
+    }
+}
+
+/// A damaged row and a failed refresh of the totals are named, and the scan
+/// goes on.
+#[tokio::test]
+async fn a_gap_fill_names_what_the_archive_refuses() {
+    let f = Fixture::new(&[1, 3]).await;
+    f.seed(1, 20, &[-100]).await;
+    f.seed(1, 21, &[]).await;
+    // An id that is not a number: the first chat has it after another id, the
+    // second has no other.
+    for chat in [20, 21] {
+        sqlx::query("INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES(1,$1,'x',CURRENT_TIMESTAMP,0,1)")
+            .bind(chat).execute(f.pool()).await.unwrap();
+    }
+    sqlx::raw_sql("CREATE TRIGGER keep_totals BEFORE INSERT ON metadata WHEN NEW.key='cached_stats' BEGIN SELECT RAISE(ABORT,'refused'); END;")
+        .execute(f.pool()).await.unwrap();
+    let log = ta_say::capture();
+    let report = f.scan([(1, 3, page(&[2], None))]).run(None).await.unwrap();
+    assert_eq!((report.total_recovered, report.errors), (1, 2));
+    let said = log.take();
+    for start in [
+        "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to detect gaps for chat: ",
+        "WARNING - telegram_archive.telegram_backup - Gap-fill: could not probe the leading range: ",
+        "WARNING - telegram_archive.telegram_backup - Failed to recalculate stats after gap-fill: archive database operation failed",
+    ] {
+        let count = said.iter().filter(|l| l.starts_with(start)).count();
+        assert_eq!(count, 1, "{start}: {said:?}");
+    }
+}
+
 // A rejected session ends the scan at once, as it ends the sweep: the next
 // range is never requested and the caller reports a sign-in problem. Before,
 // each range and chat counted one error and the scan kept asking Telegram.
 #[tokio::test]
 async fn a_rejected_session_stops_the_scan_and_asks_nothing_more() {
     let f = Fixture::new(&[1, 8, 11]).await;
-    let scan = f.scan([(1, 8, Err(Error::Unauthorized))]);
+    let scan = f.scan([(1, 8, Err(Error::Unauthorized.into()))]);
     assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
     assert!(scan.source.requests.lock().unwrap().is_empty());
     assert_eq!(f.ids(1).await, [1, 8, 11]);
@@ -647,7 +760,7 @@ async fn a_rejected_session_still_refreshes_totals_for_what_it_recovered() {
     let f = Fixture::new(&[1, 8, 11]).await;
     let scan = f.scan([
         (1, 8, page(&[2, 3, 4, 5, 6, 7], None)),
-        (8, 11, Err(Error::Unauthorized)),
+        (8, 11, Err(Error::Unauthorized.into())),
     ]);
     assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
     assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6, 7, 8, 11]);
@@ -665,19 +778,33 @@ async fn a_rejected_session_still_refreshes_totals_for_what_it_recovered() {
 // the chat or range it hit, as in 9.14.2.
 #[test]
 fn only_auth_errors_read_as_a_rejected_session() {
-    use super::telegram::rejected;
-    assert!(matches!(
-        rejected(ta_telegram::Error::Unauthorized),
-        Error::Unauthorized
-    ));
-    assert!(matches!(
-        rejected(ta_telegram::Error::CodeExpired),
-        Error::Unauthorized
-    ));
-    assert!(matches!(
-        rejected(ta_telegram::Error::Stopped),
-        Error::Client
-    ));
+    use ta_telegram::Error::{CodeExpired, Stopped, Unauthorized};
+    for (error, signed_out) in [(Unauthorized, true), (CodeExpired, true), (Stopped, false)] {
+        let error = Error::from(Fault::from(error));
+        assert_eq!(matches!(error, Error::Unauthorized), signed_out);
+        assert_eq!(matches!(error, Error::Client), !signed_out);
+    }
+}
+
+/// A range that Telegram refuses names the code, and a skipped message is
+/// said once, not again at the end.
+#[tokio::test]
+async fn a_failed_range_names_the_code_of_telegram() {
+    let f = Fixture::new(&[1, 8]).await;
+    let refused = ta_telegram::Error::Rpc {
+        code: 400,
+        name: "MSG_ID_INVALID".into(),
+        value: None,
+    };
+    let scan = f.scan([(1, 8, Err(refused.into()))]);
+    let log = ta_say::capture();
+    let mut report = scan.run(None).await.unwrap();
+    let line = "ERROR - telegram_archive.telegram_backup -     Error filling gap (size 7): Telegram RPC 400: MSG_ID_INVALID";
+    assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
+    report.skipped_messages = 1;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    report.print(&mut out, &mut err).unwrap();
+    assert!(err.is_empty() && log.take().is_empty());
 }
 
 mod parity_1029 {
@@ -1236,15 +1363,20 @@ mod parity_1029 {
     }
 
     impl Source for GapSource {
-        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
-            Ok(Some(Entity {
+        async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
+            Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Test Group".into(),
-            }))
+            })
         }
-        async fn page(&self, _peer: PeerRef, _after: i32, _before: i32) -> Result<Page> {
+        async fn page(
+            &self,
+            _peer: PeerRef,
+            _after: i32,
+            _before: i32,
+        ) -> std::result::Result<Page, Fault> {
             let mut done = self.done.lock().unwrap();
             if *done {
                 return Ok(Page {
@@ -1968,15 +2100,20 @@ mod parity_1029 {
     }
 
     impl Source for RecordingSource {
-        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
-            Ok(Some(Entity {
+        async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
+            Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Test Group".into(),
-            }))
+            })
         }
-        async fn page(&self, _: PeerRef, after: i32, before: i32) -> Result<Page> {
+        async fn page(
+            &self,
+            _: PeerRef,
+            after: i32,
+            before: i32,
+        ) -> std::result::Result<Page, Fault> {
             Ok(Page {
                 received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
                     .unwrap()
@@ -2453,15 +2590,20 @@ mod parity_1029 {
     }
 
     impl Source for RichAuthSource {
-        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
-            Ok(Some(Entity {
+        async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
+            Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Test Group".into(),
-            }))
+            })
         }
-        async fn page(&self, _: PeerRef, after: i32, before: i32) -> Result<Page> {
+        async fn page(
+            &self,
+            _: PeerRef,
+            after: i32,
+            before: i32,
+        ) -> std::result::Result<Page, Fault> {
             Ok(Page {
                 received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
                     .unwrap()
@@ -2697,6 +2839,7 @@ mod parity_1029 {
                 media_bytes: vec![],
             },
         };
+        let log = ta_say::capture();
         let report = scan.run(Some(GROUP)).await.unwrap();
         let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
             .fetch_one(pool)
@@ -2708,6 +2851,16 @@ mod parity_1029 {
         );
         assert_eq!(report.total_recovered, 129);
         assert_eq!(report.errors, 1);
+        let start =
+            "ERROR - telegram_archive.telegram_backup - Gap-fill: could not store a map preview: ";
+        let lines = log.take();
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with(start)).count(),
+            1,
+            "{lines:?}"
+        );
+        // The summary below goes to its own writer again.
+        drop(log);
         let stats: String =
             sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
                 .fetch_one(pool)

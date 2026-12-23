@@ -265,15 +265,14 @@ async fn sync_batch(
     let observed = now();
     let mut batch = wire::batch(peer, ids, &reply);
     if !batch.deleted.is_empty() {
-        match source.confirm(peer, &batch.deleted).await {
-            Ok(true) => {}
+        let deleted = match source::confirmed(source, peer, &batch).await {
             Err(ReadError::Flood { .. }) => return Ok(BatchStatus::Flood),
-            Ok(false) | Err(_) => {
-                changes.failed_batches += 1;
-                batch.unknown += batch.deleted.len();
-                batch.deleted.clear();
-            }
-        }
+            deleted => deleted.unwrap_or_default(),
+        };
+        let refused = batch.deleted.len() - deleted.len();
+        changes.failed_batches += usize::from(refused > 0);
+        batch.unknown += refused;
+        batch.deleted = deleted;
     }
     if batch.present.is_empty() && batch.deleted.is_empty() {
         changes.unknown += batch.unknown;

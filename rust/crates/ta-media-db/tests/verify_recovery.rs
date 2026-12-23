@@ -129,6 +129,8 @@ async fn verification_replaces_a_file_whose_digest_records_the_damage() {
     for (id, name) in [("empty", "7/e"), ("cut", "7/c")] {
         assert_eq!(fs::read(f.root().join(name)).unwrap(), b"good");
         assert_eq!(f.hash_of(id).await, Some(digest(b"good")));
+        #[cfg(unix)]
+        ta_files::testing::assert_plain_mode(&f.root().join(name));
     }
     assert_eq!(fs::read(f.root().join("7/t")).unwrap(), b"old");
     assert_eq!(f.hash_of("tolerance").await, Some(digest(b"old")));
@@ -140,6 +142,14 @@ async fn verification_replaces_a_file_whose_digest_records_the_damage() {
         4
     );
     assert!(!f.root().join("7/e.verify-bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_follow_the_umask() {
+    ta_files::testing::under_umasks(&[
+        "verification_replaces_a_file_whose_digest_records_the_damage",
+    ]);
 }
 
 // A chat folder removed by hand is created again for the fetch. A failed
@@ -440,4 +450,47 @@ async fn verification_resyncs_a_shared_bucket_an_earlier_run_created() {
     }
     assert_eq!(run().await.unwrap().redownloaded, 1);
     assert_eq!(fs::read(root.join("_shared/ab/s")).unwrap(), b"good");
+}
+
+// With DEDUPLICATE_MEDIA a repaired file ends as a link to the account's
+// shared copy of the same bytes, under whatever name that copy has.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repaired_file_gets_its_shared_copy() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,type,file_name,file_path,file_size,downloaded)
+        VALUES (1,'old',1,8,'document','first','8/first',4,1),
+        (1,'new',1,7,'document','second','7/second',4,1);",
+    )
+    .await;
+    let hash = digest(b"good");
+    let blob = f.root().join("_shared").join(&hash[..2]).join("first");
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::create_dir(f.root().join("7")).unwrap();
+    fs::write(&blob, b"good").unwrap();
+    let path = f.root().join("7/second");
+    fs::write(&path, b"good").unwrap();
+    f.set_hash("old", &hash).await;
+    f.set_hash("new", &hash).await;
+    let row = MediaRow {
+        key: MediaKey {
+            account_id: 1,
+            id: "new".into(),
+        },
+        chat_id: 7,
+        kind: "document".into(),
+        file_name: Some("second".into()),
+        file_path: Some("7/second".into()),
+        file_size: Some(4),
+        content_hash: None,
+        downloaded: true,
+        skip_reason: None,
+        width: None,
+        height: None,
+    };
+    share_repaired(&f.db, f.root(), &row).await.unwrap();
+    assert!(path.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(path.canonicalize().unwrap(), blob.canonicalize().unwrap());
+    assert_eq!(f.hash_of("new").await, Some(hash));
 }

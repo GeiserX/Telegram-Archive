@@ -186,7 +186,7 @@ fn digits(value: &str) -> Zeroizing<String> {
     digits
 }
 
-fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
+pub(crate) fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
     let expected = digits(expected);
     !expected.is_empty() && returned.is_some_and(|s| digits(s) == expected)
 }
@@ -372,6 +372,8 @@ pub struct Account {
     needs_baseline: bool,
     retry: Retry,
     me: tl::enums::User,
+    /// When Telegram takes requests for whole rich messages again.
+    pub(crate) rich_pause: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Account {
@@ -404,7 +406,7 @@ impl Account {
                 prompt,
             )
             .await?;
-            account.finish_login(phone).await
+            account.finish_login(dir, phone).await
         };
         until(stop, login).await
     }
@@ -424,10 +426,11 @@ impl Account {
         Ok((store, Self::start_prepared(session, &options).await?))
     }
 
-    async fn finish_login(mut self, phone: &str) -> Result<Self> {
+    async fn finish_login(mut self, dir: &Path, phone: &str) -> Result<Self> {
         if let Err(e) = self.verify(phone).await {
             return Err(reject_login(e, self.client.sign_out()).await);
         }
+        self.keep_copy(dir, phone).await;
         Ok(self)
     }
 
@@ -530,14 +533,18 @@ impl Account {
                 Err(e) => return Err(e),
             }
         }
-        let mut account = Self::start(dir, &options, false).await?;
+        let store = crate::store::resume(&crate::telethon::store_dir(dir), phone).await?;
+        let mut account = Self::start_prepared(store, &options).await?;
         let checked = tokio::select! {
             biased;
             checked = account.verify(phone) => checked,
             () = stop.as_mut() => Err(Error::Cancelled),
         };
         match checked {
-            Ok(()) => Ok(account),
+            Ok(()) => {
+                account.keep_copy(dir, phone).await;
+                Ok(account)
+            }
             Err(e) => {
                 let _ = account.shutdown().await;
                 Err(e)
@@ -555,6 +562,7 @@ impl Account {
         options.validate_proxy()
     }
 
+    #[cfg(test)]
     async fn start(dir: &Path, options: &Options, fresh: bool) -> Result<Self> {
         // Callers pass the configured session path; see telethon::store_dir.
         let dir = &crate::telethon::store_dir(dir);
@@ -605,16 +613,12 @@ impl Account {
             needs_baseline,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
+            rich_pause: Default::default(),
         })
     }
 
     async fn verify(&mut self, phone: &str) -> Result<()> {
-        let users = self
-            .backup()
-            .read(&tl::functions::users::GetUsers {
-                id: vec![tl::enums::InputUser::UserSelf],
-            })
-            .await?;
+        let users = self.backup().get_me().await?;
         let [tl::enums::User::User(user)] = users.as_slice() else {
             return Err(Error::Unauthorized);
         };
@@ -639,6 +643,25 @@ impl Account {
         }
         self.me = users.into_iter().next().unwrap();
         Ok(())
+    }
+
+    pub(crate) fn key_refused(&self) -> bool {
+        let store = self.store.as_ref();
+        store.is_some_and(|store| store.key_refused.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Best effort: a login that works must not fail for its copy.
+    async fn keep_copy(&self, dir: &Path, phone: &str) {
+        let dir = crate::telethon::store_dir(dir);
+        let Some(store) = &self.store else { return };
+        if store.keep_copy(&dir, phone).await.is_err() {
+            ta_say::say!(
+                Warn,
+                "connection",
+                "Could not save a copy of the session in {}. The login works without it.",
+                dir.display()
+            );
+        }
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -741,9 +764,10 @@ impl Drop for Account {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::future::ready;
+    use crate::store::tests::{home, logged_in};
+    use std::{future::ready, sync::atomic::Ordering};
 
     #[test]
     fn paid_login_is_an_error_and_ordinary_challenges_keep_the_code_hash() {
@@ -1085,13 +1109,13 @@ mod tests {
         crate::store::open(&dir, false).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn listener_slot_is_exclusive_only_after_success() {
+    /// An account without a connection.
+    pub(crate) fn offline() -> Account {
         let pool = SenderPool::new(
             Arc::new(grammers_session::storages::MemorySession::default()),
             1,
         );
-        let account = Account {
+        Account {
             client: Client::new(pool.handle.clone()),
             handle: pool.handle,
             runner: None,
@@ -1101,7 +1125,13 @@ mod tests {
             needs_baseline: false,
             retry: Retry::ONCE,
             me: tl::types::UserEmpty { id: 0 }.into(),
-        };
+            rich_pause: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_slot_is_exclusive_only_after_success() {
+        let account = offline();
         assert!(matches!(
             account.listen(&[ChannelState { id: 1, pts: 0 }]).await,
             Err(Error::Invalid("channel state"))
@@ -1254,6 +1284,123 @@ mod tests {
             let result = Account::start(&dir, &options, true).await;
             assert!(matches!(result, Err(Error::Invalid(_))));
             assert!(!dir.exists());
+        }
+    }
+
+    /// A login that was started and never finished leaves a key without a
+    /// login. `auth` refuses that folder and takes a new one, where error 404
+    /// still brings a new key.
+    #[tokio::test]
+    async fn an_unfinished_login_never_keeps_a_new_login_from_a_new_key() {
+        use crate::telethon::tests::mock;
+        const PHONE: &str = "15550100";
+        let root = tempfile::tempdir().unwrap();
+        let (port, _) = mock::start([8; 256], mock::Reply::Authorized { phone: PHONE }).await;
+        let mut options = Options::new(1);
+        options.retry = Retry::quick(1, Duration::from_millis(10));
+        let dead = async |dir: &Path| {
+            let account = Account::start(dir, &options, true).await.unwrap();
+            let store = account.store.as_ref().unwrap();
+            let mut dc = home(store);
+            dc.ipv4 = std::net::SocketAddrV4::new([127, 0, 0, 1].into(), port);
+            dc.auth_key = Some([7; 256]);
+            store.set_dc_option(&dc).await.unwrap();
+            account
+        };
+        let dir = root.path().join("unfinished");
+        dead(&dir).await.shutdown_and_close().await.unwrap();
+        crate::NEW_KEYS.set(vec![[8; 256]; 2]);
+        let store = crate::store::resume(&dir, PHONE).await.unwrap();
+        let mut account = Account::start_prepared(store, &options).await.unwrap();
+        let start = account.verify(PHONE).await;
+        assert!(matches!(start, Err(Error::Disconnected)), "{start:?}");
+        assert!(crate::NEW_KEYS.take().is_empty());
+        account.shutdown_and_close().await.unwrap();
+        let again = Account::fresh(&dir, Options::new(1), PHONE, "synthetic").await;
+        assert!(
+            matches!(again, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        let dir = root.path().join("new");
+        let account = dead(&dir).await;
+        crate::NEW_KEYS.set(vec![[8; 256]]);
+        let account = account.finish_login(&dir, PHONE).await.unwrap();
+        assert!(crate::NEW_KEYS.take().is_empty());
+        account.shutdown_and_close().await.unwrap();
+        let account = Account::resume(&dir, options, PHONE).await.unwrap();
+        assert!(home(account.store.as_ref().unwrap()).auth_key == Some([8; 256]));
+        account.shutdown_and_close().await.unwrap();
+    }
+
+    /// Does what grammers does after the transport error 404: it stores a new key
+    /// before it uses the connection (`create_connection` in its sender pool).
+    struct NotFound {
+        store: Arc<Store>,
+        /// How many of the next connections meet the error.
+        times: std::sync::atomic::AtomicUsize,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::Wire for NotFound {
+        fn send(
+            &self,
+            dc: i32,
+            _: Vec<u8>,
+        ) -> futures_util::future::BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            Box::pin(async move {
+                let sent = self.sent.fetch_add(1, Ordering::AcqRel);
+                if sent < self.times.load(Ordering::Acquire) {
+                    let mut dc = self.store.dc_option(dc).unwrap().unwrap();
+                    dc.auth_key = Some([100 + sent as u8; 256]);
+                    let saved = self.store.set_dc_option(&dc).await;
+                    saved.map_err(|e| grammers_client::InvocationError::Session(e.into()))?;
+                    panic!("a new key replaced the login");
+                }
+                Ok(crate::tl::Serializable::to_bytes(&Vec::<
+                    crate::tl::enums::User,
+                >::new()))
+            })
+        }
+    }
+
+    /// Error 404 once: the next attempt uses the old key. Every time: the read
+    /// ends as a lost connection does, after the same number of waits.
+    #[tokio::test]
+    async fn a_refused_key_is_tried_again_with_the_waits_of_a_lost_connection() {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+        let root = tempfile::tempdir().unwrap();
+        for (times, attempts) in [(1, 2), (usize::MAX, 4)] {
+            let dir = root.path().join(attempts.to_string());
+            let store = logged_in(&dir, 7, "+10000000001").await;
+            let before = home(&store).auth_key;
+            store.close().await.unwrap();
+            let account = Account::start(&dir, &Options::new(1), false).await.unwrap();
+            let wire = NotFound {
+                store: account.store.clone().unwrap(),
+                times: times.into(),
+                sent: 0.into(),
+            };
+            let backup = crate::Backup {
+                wire: &wire,
+                session: &*account.handle.session,
+                retry: Retry::quick(3, WAIT),
+                account: Some(&account),
+            };
+            let start = std::time::Instant::now();
+            let read = backup
+                .read(&crate::tl::functions::users::GetUsers { id: vec![] })
+                .await;
+            match read {
+                Ok(_) => assert_eq!(times, 1),
+                Err(e) => assert!(matches!(e, Error::Disconnected), "{e:?}"),
+            }
+            assert_eq!(wire.sent.load(Ordering::Acquire), attempts);
+            assert!(start.elapsed() >= WAIT * (attempts as u32 - 1));
+            assert!(home(&wire.store).auth_key == before);
+            drop(wire);
+            account.shutdown_and_close().await.unwrap();
+            let store = crate::store::open(&dir, false).await.unwrap();
+            assert!(home(&store).auth_key == before);
+            store.close().await.unwrap();
         }
     }
 }

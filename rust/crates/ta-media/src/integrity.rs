@@ -225,6 +225,18 @@ fn chat_folder_inside(root: &Path, folder: &Path) -> io::Result<()> {
 }
 
 pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutcome> {
+    restore(root, copy).inspect_err(|e| {
+        // The kind only: the path names the chat's folder.
+        ta_say::say!(
+            Warn,
+            "media_integrity",
+            "Could not restore a media file from its copy: I/O error ({:?})",
+            e.kind()
+        );
+    })
+}
+
+fn restore(root: &Path, copy: &Restore) -> io::Result<RestoreOutcome> {
     let shared = root.join(SHARED);
     chat_folder_inside(root, parent(&copy.path)?)?;
     if copy.broken_link {

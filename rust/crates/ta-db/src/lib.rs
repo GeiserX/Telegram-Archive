@@ -5,6 +5,7 @@ mod begin;
 mod connect;
 mod counters;
 mod identity;
+mod iso;
 mod legacy;
 mod migrate;
 mod profile;
@@ -23,6 +24,7 @@ pub use connect::{
     MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
 };
 pub use identity::record_staged_sqlite;
+pub use iso::parse_iso;
 pub use migrate::{
     HEAD, Migrated, OPTIONAL_INDEXES, POSTGRES_CHANGE_INDEXES, Progress, migrate, migrate_report,
     migrate_report_with_progress,
@@ -37,7 +39,7 @@ pub use share::{
 use sqlx::{PgPool, SqlitePool};
 pub use stamp::Stamp;
 pub use startup::{optional_viewer_startup, viewer_startup};
-pub use viewer::{AvatarPhotos, normalize_display_chat_ids};
+pub use viewer::{AvatarPhotos, check_display_chat_ids, normalize_display_chat_ids};
 
 #[derive(Clone, Debug)]
 pub enum Database {

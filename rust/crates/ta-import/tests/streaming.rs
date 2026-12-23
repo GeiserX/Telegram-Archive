@@ -508,6 +508,7 @@ fn nested_arrays_and_missing_or_late_owner() {
             Event::Begin(_) => '[',
             Event::End(_) => ']',
             Event::Owner(_) => 'o',
+            Event::NoOwner => 'n',
             Event::Message(_) => 'm',
         });
         Ok(())
@@ -1362,5 +1363,40 @@ fn refusal_identifies_the_populated_chat_and_count() {
     assert!(
         error.contains("-123456789") && error.contains("4 messages") && error.contains("--merge"),
         "{error}"
+    );
+}
+
+/// 9.x warns about each media file it cannot store and goes on.
+#[test]
+fn media_that_cannot_be_stored_is_a_warning() {
+    let tmp = tempdir().unwrap();
+    let (export, media) = (tmp.path().join("export"), tmp.path().join("media"));
+    fs::create_dir(&export).unwrap();
+    fs::create_dir(&media).unwrap();
+    fs::write(export.join("a.bin"), b"synthetic").unwrap();
+    // A file where the chat folder goes stops every copy.
+    fs::write(media.join("4"), b"").unwrap();
+    fs::write(
+        export.join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[
+            {"id":1,"date_unixtime":0,"file":"a.bin"},
+            {"id":2,"date_unixtime":0,"file":"gone.bin"},
+            {"id":3,"date_unixtime":0,"file":"also-gone.bin"}]}"#,
+    )
+    .unwrap();
+    let mut db = MemoryStore::default();
+    let log = ta_say::capture();
+    let summary = import(&mut db, &export, &media, &Options::default()).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (3, 0));
+    let said = log.take();
+    let said: Vec<_> = said.iter().filter(|l| l.contains("Skipping")).collect();
+    let missing = "WARNING - telegram_archive.telegram_import - Skipping imported media outside the export root or missing from the export";
+    assert_eq!(
+        said,
+        [
+            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error (I/O error (AlreadyExists))",
+            missing,
+            missing,
+        ]
     );
 }

@@ -9,6 +9,7 @@ use ta_telegram::{
 use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
+mod log_lines;
 mod migration;
 mod receipt;
 mod staging;
@@ -140,8 +141,8 @@ struct Fake {
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
-    /// This step (topics, lookup, icons, pins, rich or description) fails with
-    /// this error.
+    /// This step (topics, topics after the history, lookup, icons, pins, rich
+    /// or description) fails with this error.
     rejected: Option<(&'static str, Failure)>,
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
@@ -188,6 +189,17 @@ struct Fake {
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
+    /// These requests fail with these errors.
+    refuses: Vec<(&'static str, Failure)>,
+}
+
+impl Fake {
+    fn refusal(&self, request: &str) -> Rpc<()> {
+        match self.refuses.iter().find(|(name, _)| *name == request) {
+            Some((_, error)) => Err(error()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Fake {
@@ -228,6 +240,7 @@ impl Source for Fake {
     }
 
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
+        self.refusal("page")?;
         if let Some(target) = self.sweep_target {
             if p.id == PeerId::chat(8).unwrap()
                 && let Some(error) = self.refused
@@ -316,7 +329,11 @@ impl Source for Fake {
         Ok(None)
     }
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
+        self.refusal("topics")?;
         self.step("topics")?;
+        if *self.pins_seen.lock().unwrap() {
+            self.step("topics after the history")?;
+        }
         // The single topics are asked for only when the list fails.
         self.step("lookup").map_err(|_| RpcError::Disconnected)?;
         let mut current = topic(2);
@@ -341,16 +358,19 @@ impl Source for Fake {
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
+        self.refusal("rich")?;
         self.step("rich")?;
         Ok(self.whole.clone())
     }
     async fn description(&self, _: PeerRef) -> Rpc<(Option<String>, Option<i32>)> {
+        self.refusal("description")?;
         self.step("description")?;
         Ok((Some("Example forum".into()), Some(13)))
     }
     async fn icons(&self, ids: &[i64]) -> Rpc<Vec<e::Document>> {
         self.step("icons")?;
         assert!(ids.contains(&55));
+        self.refusal("icons")?;
         let e::MessageMedia::Document(d) = media(55) else {
             unreachable!()
         };
@@ -2316,7 +2336,7 @@ async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
         &config,
     );
     // An earlier pass recorded a failure that the archive then swallowed.
-    capture.failure = Some(CaptureError::Telegram);
+    capture.failure = Some(CaptureError::Telegram("synthetic".into()));
     capture.capture(&archive).await.unwrap();
     assert!(capture.failure.is_none());
 }
@@ -3378,6 +3398,103 @@ async fn a_photo_that_is_gone_keeps_its_marker() {
             found,
             Vec::from_iter(expected.map(row)),
             "{setting}={value}"
+        );
+    }
+}
+
+/// Each failed attempt has its line, and the last one says that it was the last.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
+    let config = Config::from_map([
+        ("DOWNLOAD_MEDIA_TYPES", "document"),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "10"),
+    ])
+    .unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let short = "WARNING - telegram_archive.telegram_backup - Media download stopped early on all 3 attempt(s); leaving it for a future backup run";
+    let late = "ERROR - telegram_archive.telegram_backup - Media download timed out after 10s on attempt 3/3; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
+    for (source, expected, last) in [
+        (
+            Fake {
+                short: usize::MAX,
+                ..Default::default()
+            },
+            "Media download stopped early",
+            short,
+        ),
+        (
+            Fake {
+                truncated: true,
+                ..Default::default()
+            },
+            "Media download stopped early",
+            short,
+        ),
+        (
+            Fake {
+                slow: usize::MAX,
+                ..Default::default()
+            },
+            "Media download timed out after 10s",
+            late,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("3"))),
+            ..source
+        };
+        let log = ta_say::capture();
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .unwrap_err();
+        let line = |n| {
+            format!(
+                "WARNING - telegram_archive.telegram_backup - {expected} (attempt {n}/3); retrying"
+            )
+        };
+        assert_eq!(log.take(), [line(1), line(2), last.into()]);
+    }
+}
+
+/// A new reference, or the old one again, and the end with its cause.
+#[tokio::test(start_paused = true)]
+async fn a_download_with_an_expired_reference_logs_each_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for (refresh_empty, outcome) in [
+        (
+            false,
+            "Refreshed media reference after a transient error (attempt 1/2); retrying",
+        ),
+        (
+            true,
+            "Could not refresh media reference (attempt 1/2); retrying anyway",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Fake {
+            expired: usize::MAX,
+            refresh: Some(12),
+            refresh_empty,
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("2"))),
+            ..Default::default()
+        };
+        let path = dir.path().join("file");
+        let log = ta_say::capture();
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            log.take(),
+            [
+                format!("INFO - telegram_archive.telegram_backup - {outcome}"),
+                format!(
+                    "WARNING - telegram_archive.telegram_backup - Media still unavailable after 2 attempt(s) ({}); leaving it for a future backup run",
+                    reason(&RpcError::RefreshFile)
+                ),
+            ]
         );
     }
 }

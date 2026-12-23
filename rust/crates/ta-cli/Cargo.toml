@@ -51,6 +51,8 @@ url = "2"
 [dev-dependencies]
 grammers-session = { version = "0.12", default-features = false }
 jiff-tzdb = "1.0"
+ta-say = { path = "../ta-say", features = ["test-log"] }
+ta-telegram = { path = "../ta-telegram", features = ["mock"] }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

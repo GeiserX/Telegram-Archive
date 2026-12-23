@@ -56,6 +56,22 @@ pub fn routes() -> Router<Shared> {
         )
 }
 
+/// The paths of the schema and of its pages, except `/`.
+pub fn paths() -> &'static [String] {
+    static PATHS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| {
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../api/openapi.json"))
+            .expect("bundled openapi.json must be valid JSON");
+        let pages = ["/docs", "/docs/oauth2-redirect", "/openapi.json", "/redoc"];
+        let listed = doc["paths"].as_object().into_iter().flatten();
+        listed
+            .map(|(path, _)| path.clone())
+            .filter(|path| path != "/")
+            .chain(pages.map(str::to_owned))
+            .collect()
+    })
+}
+
 // These public resources come from the versioned Python API contract, with
 // info.version stamped from the build version.
 async fn schema() -> impl axum::response::IntoResponse {

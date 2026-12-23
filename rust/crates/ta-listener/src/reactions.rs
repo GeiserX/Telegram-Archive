@@ -14,6 +14,8 @@ pub(super) struct Snapshot {
     pub counts: Counts,
     pub at: NaiveDateTime,
     overwrite: bool,
+    /// Its failure is in the log. A failed snapshot is tried on every tick.
+    logged: bool,
 }
 
 impl Snapshot {
@@ -22,6 +24,7 @@ impl Snapshot {
             counts,
             at,
             overwrite,
+            logged: false,
         }
     }
 
@@ -54,6 +57,7 @@ impl Snapshot {
             counts,
             at: at.naive_utc(),
             overwrite: true,
+            logged: false,
         })
     }
 }
@@ -90,7 +94,7 @@ impl Listener<'_> {
         window: &mut Pending,
     ) -> Result<()> {
         let mut failure = None;
-        for (key, snapshot) in std::mem::take(window) {
+        for (key, mut snapshot) in std::mem::take(window) {
             // Isolate failures by message. A crash after commit but before
             // deletion replays at the original observation time, idempotently.
             let result = async {
@@ -101,6 +105,9 @@ impl Listener<'_> {
             .await;
             if let Err(error) = result {
                 self.stats.errors += 1;
+                if !std::mem::replace(&mut snapshot.logged, true) {
+                    ta_say::say!(Error, "listener", "Error reconciling reactions: {error}");
+                }
                 window.insert(key, snapshot);
                 failure = Some(error);
             }

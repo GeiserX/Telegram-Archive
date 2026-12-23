@@ -32,7 +32,13 @@ struct Server {
     placed: bool,
 }
 impl Files for Server {
-    async fn file(&self, _: (i64, i64), _: &Download, _: Option<&Document>, to: &Path) -> bool {
+    async fn file(
+        &self,
+        _: (i64, i64),
+        _: &Download,
+        _: Option<&Document>,
+        to: &Path,
+    ) -> Result<(), ta_listener::DownloadFailure> {
         if !self.placed {
             std::fs::write(to, b"ab").unwrap();
             std::fs::write(self.root.join("half"), b"").unwrap();
@@ -43,7 +49,7 @@ impl Files for Server {
         };
         std::mem::forget(pool.begin_with("BEGIN IMMEDIATE").await.unwrap());
         std::fs::write(to, b"abc").unwrap();
-        true
+        Ok(())
     }
     async fn still(&self, _: (i64, i64), _: &Download, _: Option<&Document>) -> Option<Vec<u8>> {
         None

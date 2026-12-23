@@ -2067,16 +2067,25 @@ fn log_level_selects_the_start_lines_and_each_comes_once() {
                 line.to_owned()
             })
             .collect();
-        let count = |text| lines.iter().filter(|line| line.starts_with(text)).count();
+        let count = |text: &str| lines.iter().filter(|line| line.starts_with(text)).count();
+        let settings = [
+            "Telegram Backup Automation",
+            "Backup path: ",
+            "Download media: ",
+            "Chat types: ",
+            "Capture scope [account 1]: ",
+        ]
+        .map(|text| count(&format!("scheduler - INFO - {text}")));
         [
+            settings.iter().sum(),
             count("config - INFO - Configuration loaded successfully"),
             count("scheduler - INFO - Capture mode: "),
             count("config - WARNING - EXCLUDE_DELETE_EXISTING deletes"),
         ]
     };
-    assert_eq!(shown("INFO"), [1, 1, 1]);
-    assert_eq!(shown("WARNING"), [0, 0, 1]);
-    assert_eq!(shown("ERROR"), [0, 0, 0]);
+    assert_eq!(shown("INFO"), [5, 1, 1, 1]);
+    assert_eq!(shown("WARNING"), [0, 0, 0, 1]);
+    assert_eq!(shown("ERROR"), [0, 0, 0, 0]);
 }
 
 /// F6 (#960): when PYTHON_DOTENV_DISABLED is truthy (9.x parity), the venv

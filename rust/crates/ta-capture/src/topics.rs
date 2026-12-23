@@ -65,9 +65,10 @@ impl<S: Source> TelegramClient<'_, S> {
         }
     }
 
-    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) -> Result<()> {
+    /// The number of topics stored.
+    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) -> Result<usize> {
         if peer.id.bot_api_dialog_id() != Some(chat) {
-            return Ok(());
+            return Ok(0);
         }
         // Release the database connection before asking for any root messages.
         let Ok(ids) = self.store.topic_ids(chat).await else {
@@ -76,8 +77,9 @@ impl<S: Source> TelegramClient<'_, S> {
                 "telegram_backup",
                 "Could not read forum topic IDs for inference."
             );
-            return Ok(());
+            return Ok(0);
         };
+        let mut found = 0;
         for id in ids {
             if id <= 0 || self.config.base.should_skip_topic(chat, Some(id)) {
                 continue;
@@ -119,9 +121,34 @@ impl<S: Source> TelegramClient<'_, S> {
                 .is_ok()
             {
                 self.count_topic(chat, id);
+                found += 1;
             }
         }
-        Ok(())
+        Ok(found)
+    }
+}
+
+/// The listing of a forum's topics failed: say what the archive has instead.
+pub(super) fn failed(reason: &str, kept: usize, inferred: usize) {
+    if kept > 0 {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "GetForumTopicsRequest failed mid-pagination ({reason}); keeping {kept} topics fetched so far"
+        );
+        return;
+    }
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "GetForumTopicsRequest failed ({reason}), falling back to message inference"
+    );
+    if inferred > 0 {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "  \u{2192} Inferred {inferred} forum topics from messages"
+        );
     }
 }
 
@@ -352,7 +379,25 @@ mod tests {
         ])
         .unwrap();
         let mut sweep = client(&db, &config);
+        let log = ta_say::capture();
         let report = sweep.run(&archive).await.unwrap();
+        // The read before the history and the one after it both fail, and each
+        // says so, as in 9.16.0. The history brings the root of topic 20.
+        let said = log.take();
+        let said: Vec<_> = said
+            .iter()
+            .filter(|l| l.contains("orum topics") || l.contains("ForumTopics"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
+                "INFO - telegram_archive.telegram_backup -   \u{2192} Inferred 2 forum topics from messages",
+                "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
+                "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed (Telegram RPC 403: CHAT_ADMIN_REQUIRED), falling back to message inference",
+                "INFO - telegram_archive.telegram_backup -   \u{2192} Inferred 3 forum topics from messages",
+            ]
+        );
         assert_eq!(report.completed, [CHAT]);
         assert_eq!((report.topics, report.messages), (3, 1));
         assert_eq!(
@@ -460,7 +505,15 @@ mod tests {
             Err(Error::Disconnected),
         ]);
         assert!(sweep.topics(CHAT).await.unwrap().is_empty());
+        let log = ta_say::capture();
         let partial = sweep.topics(CHAT).await.unwrap();
+        assert_eq!(
+            log.take(),
+            [
+                "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
+                "WARNING - telegram_archive.telegram_backup - GetForumTopicsRequest failed mid-pagination (FloodWait of 1s); keeping 1 topics fetched so far",
+            ]
+        );
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "Listed");
         assert!(sweep.source.roots.lock().unwrap().is_empty());

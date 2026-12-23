@@ -92,7 +92,7 @@ impl Account {
                 )
                 .await?;
             }
-            account.finish_login(phone).await
+            account.finish_login(dir, phone).await
         };
         until(stop, login).await
     }

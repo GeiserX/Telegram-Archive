@@ -306,6 +306,84 @@ async fn methods_and_slash_redirects() {
     }
 }
 
+/// The whole route list of 9.x: any method, no login, the query unchanged.
+#[tokio::test]
+async fn every_documented_path_redirects_without_its_slash() {
+    let app = app(ViewerConfig::new(WEB));
+    let (_, body) = request(&app, "GET", "/openapi.json", &[]).await;
+    let schema = json_body(&body);
+    let mut seen = 0;
+    for (path, operations) in schema["paths"].as_object().unwrap() {
+        if path == "/" {
+            continue;
+        }
+        let path: Vec<_> = path
+            .split('/')
+            .map(|part| if part.starts_with('{') { "7" } else { part })
+            .collect();
+        let path = path.join("/");
+        let methods = operations.as_object().unwrap().keys();
+        for method in methods.map(String::as_str).chain(["patch"]) {
+            for (slashes, query) in [("/", ""), ("//", ""), ("/", "?limit=5&q=a%20b")] {
+                let from = format!("{path}{slashes}{query}");
+                let (parts, body) = request(&app, &method.to_uppercase(), &from, &[]).await;
+                assert_eq!(parts.status, 307, "{method} {from}");
+                assert_eq!(parts.headers["location"], format!("{path}{query}"));
+                assert!(body.is_empty());
+                security(&parts);
+            }
+        }
+        seen += operations.as_object().unwrap().len();
+    }
+    assert_eq!(seen, 62);
+}
+
+/// The redirect answers before the login check, as in 9.x.
+#[tokio::test]
+async fn a_slash_redirects_without_a_login() {
+    let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let chats = Router::new().route("/api/chats", get(|| async { "chats" }));
+    let routes = ta_viewer_access::router_from_vars(db, chats, |name| match name {
+        "VIEWER_USERNAME" => "owner".into(),
+        "VIEWER_PASSWORD" => "synthetic".into(),
+        _ => String::new(),
+    });
+    let app = router(ViewerConfig::new(WEB), routes);
+    let (parts, _) = request(&app, "GET", "/api/chats", &[]).await;
+    assert_eq!(parts.status, 401);
+    let (parts, _) = request(&app, "GET", "/api/chats/", &[]).await;
+    assert_eq!(parts.status, 307);
+    assert_eq!(parts.headers["location"], "/api/chats");
+}
+
+/// A redirect of one of these would send the browser to another server.
+#[tokio::test]
+async fn unknown_paths_with_a_slash_stay_missing() {
+    let app = app(ViewerConfig::new(WEB));
+    for path in [
+        "//",
+        "//?q=1",
+        "//other.host/",
+        "//other.host//",
+        "//other.host/api/chats/",
+        "/\\other.host/",
+        "/%2Fother.host/",
+        "/%5Cother.host/",
+        "/missing/",
+        "/api/",
+        "/api/chats/7/missing/",
+        "/api//chats/",
+        "/api/chats//messages/",
+        "/api/chats",
+    ] {
+        let (parts, body) = request(&app, "GET", path, &[]).await;
+        assert_eq!(parts.status, 404, "{path}");
+        assert!(!parts.headers.contains_key("location"), "{path}");
+        assert_eq!(json_body(&body), json!({"detail":"Not Found"}));
+    }
+}
+
 #[tokio::test]
 async fn cors_defaults_and_explicit_lists_apply_even_on_errors() {
     let mut config = ViewerConfig::new(WEB);
