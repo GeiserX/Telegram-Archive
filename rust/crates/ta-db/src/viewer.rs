@@ -276,7 +276,8 @@ pub async fn normalize_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Res
     let mut normalized = ids.to_vec();
     for id in &mut normalized {
         let raw = *id;
-        let Some(marked) = marked(raw) else {
+        let listed = |marked: &i64| ids.contains(&-raw) || ids.contains(marked);
+        let Some(marked) = marked(raw).filter(|marked| !listed(marked)) else {
             continue;
         };
         let sql = "SELECT id FROM chats WHERE id IN ($1, $2, $3)";
@@ -317,6 +318,9 @@ fn archived_form(raw: i64, ids: &[i64], archived: impl Fn(i64) -> bool) -> i64 {
 /// How many `DISPLAY_CHAT_IDS` entries stand for a channel, how many for a
 /// basic group, and how many the archive does not hold.
 pub async fn check_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<[usize; 3]> {
+    if ids.is_empty() {
+        return Ok([0; 3]);
+    }
     let sql = "SELECT DISTINCT id FROM chats";
     let archived: HashSet<i64> = match db {
         Database::Sqlite(pool) => sqlx::query_scalar(sql).fetch_all(pool).await?,
@@ -330,7 +334,7 @@ pub async fn check_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<
         if !archived.contains(&id) {
             counts[2] += 1;
         } else if id != raw {
-            counts[usize::from(id == -raw)] += 1;
+            counts[usize::from(id > -1_000_000_000_000)] += 1;
         }
     }
     Ok(counts)
@@ -419,6 +423,13 @@ mod display_chat_id_tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
         check_cases(&db).await;
+        // With another form in the list there is nothing to look up.
+        db.close().await;
+        for pair in [[912, -912], [913, -1_000_000_000_913]] {
+            let kept = normalize_display_chat_ids(&db, &pair).await;
+            assert_eq!(kept.unwrap(), pair);
+        }
+        assert!(normalize_display_chat_ids(&db, &[912]).await.is_err());
     }
 
     #[tokio::test]

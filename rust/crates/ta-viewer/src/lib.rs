@@ -377,7 +377,6 @@ mod start_tests {
         .await
         .unwrap();
         let check = async |ids: &[i64]| capture(|| check_display_ids(&db, ids)).await;
-        assert_eq!(check(&[]).await, Vec::<String>::new());
         assert_eq!(check(&[7, -1000000000009]).await, Vec::<String>::new());
         assert_eq!(
             check(&[7, 9, 12345, 12346]).await,
@@ -400,7 +399,16 @@ mod start_tests {
                 "WARNING - DISPLAY_CHAT_IDS: auto-corrected 2 positive entries to negative (basic group) format",
             ]
         );
+        // A channel that lacks only its minus sign is still a channel.
+        assert_eq!(
+            check(&[1000000000009]).await,
+            [
+                "WARNING - DISPLAY_CHAT_IDS: auto-corrected 1 positive entry to marked (channel/supergroup) format"
+            ]
+        );
         db.close().await;
+        // No setting: the database is not asked.
+        assert_eq!(check(&[]).await, Vec::<String>::new());
         let lines = check(&[7]).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         let start = "WARNING - DISPLAY_CHAT_IDS could not be checked (";
