@@ -3899,6 +3899,10 @@ async fn a_backup_logs_how_many_folders_it_stored() {
         assert_eq!(result.is_err(), refuse);
         let said = log.take();
         let line = "INFO - telegram_archive.telegram_backup - Backed up 1 chat folders";
-        assert_eq!(said.iter().filter(|l| *l == line).count(), count, "{said:?}");
+        assert_eq!(
+            said.iter().filter(|l| *l == line).count(),
+            count,
+            "{said:?}"
+        );
     }
 }
