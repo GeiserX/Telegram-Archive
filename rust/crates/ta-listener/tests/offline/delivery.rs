@@ -9,7 +9,7 @@ use wiremock::{
     matchers::{method, path},
 };
 
-fn viewer(server: &MockServer) -> RealtimeConfig {
+pub(super) fn viewer(server: &MockServer) -> RealtimeConfig {
     RealtimeConfig {
         viewer_host: "127.0.0.1".into(),
         viewer_port: server.address().port(),
@@ -17,7 +17,7 @@ fn viewer(server: &MockServer) -> RealtimeConfig {
     }
 }
 
-async fn bodies(server: &MockServer, route: &str) -> Vec<Value> {
+pub(super) async fn bodies(server: &MockServer, route: &str) -> Vec<Value> {
     server
         .received_requests()
         .await
@@ -28,7 +28,7 @@ async fn bodies(server: &MockServer, route: &str) -> Vec<Value> {
         .collect()
 }
 
-async fn endpoints(push_status: u16) -> MockServer {
+pub(super) async fn endpoints(push_status: u16) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/internal/push"))

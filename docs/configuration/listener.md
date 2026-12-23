@@ -16,6 +16,8 @@ The supported way to run the listener is the `schedule` command. The shipped com
 
 A watchdog checks the listeners once a second and restarts a dead one after a 5-second pause. Healthy accounts are left alone.
 
+When the archive cannot store a live update, for example because the database restarts, the listener stays connected and tries the same update again, after 1, 2, 4, 8 and 10 seconds. The log shows `Error storing a live update` once for each kind of error. Newer updates wait behind it, reactions included, so nothing is lost or stored out of order. If the last try fails too, the listener ends and the watchdog restarts it. Telegram then sends the update again, but not the reactions that came in between.
+
 While a listener runs, it stamps a heartbeat in the database every 30 seconds. The viewer's **Live** line, Archive status and `archive-tg status` count a listener as running only while that stamp is under three minutes old, so a killed container or a power cut does not read as a running listener.
 
 ## Catching up after a disconnect

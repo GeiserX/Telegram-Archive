@@ -1185,6 +1185,8 @@ mod new_message;
 mod postgres;
 #[path = "offline/reactions.rs"]
 mod reactions;
+#[path = "offline/retry.rs"]
+mod retry;
 
 #[tokio::test]
 async fn cached_venue_reaches_the_live_frame_only_when_media_is_enabled() {

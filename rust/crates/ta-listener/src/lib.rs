@@ -123,8 +123,18 @@ pub struct Listener<'a> {
     // transfer on an edit; any other pending row stays with the backup, as in 9.x.
     // A standalone call passes its own set instead, so this one never leaves.
     replacing: HashSet<String>,
+    applied: Applied,
     // A failed standalone envelope: its digest, receipt time and replacements.
     standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
+}
+
+/// The updates of the driven envelope that are stored and sent. A new try goes
+/// on after them, so that it sends and counts none of them twice.
+#[derive(Default)]
+struct Applied {
+    updates: usize,
+    pending: Pending,
+    stats: Option<Stats>,
 }
 
 /// What the envelope of one message collects: its reactions and, for a
@@ -188,6 +198,7 @@ impl<'a> Listener<'a> {
             scope: Arc::default(),
             receipt: None,
             replacing: HashSet::new(),
+            applied: Applied::default(),
             standalone: None,
         };
         this.reload_scope().await?;
@@ -678,27 +689,28 @@ impl<'a> Listener<'a> {
     }
 
     /// Take over what ended beside the updates.
-    async fn finished(&mut self, done: Done) -> Result<()> {
+    async fn finished(&mut self, done: &Done) -> Result<()> {
         let (message, cut, full) = match done {
             Done::File(storage, media) => {
                 if let Some(delivery) = &mut self.delivery {
-                    delivery.download(storage, &media);
+                    delivery.download(storage.clone(), media);
                 }
                 return Ok(());
             }
-            Done::Rich(message, cut, full) => (message, cut, full),
+            Done::Rich(message, cut, full) => (*message, cut, full),
         };
         let text = full.iter().flatten().next().map(|m| driver::plain(m));
         self.outlet()
             .completed(message, Some(&cut.name(message)), text.as_deref());
         // The journal row stays while a later try can bring the text.
         let Some(full) = full else { return Ok(()) };
-        let full = full.filter(|_| !self.excluded.contains(&message.0));
-        let msg = full.as_deref().map(Message::Regular);
+        let kept = !self.excluded.contains(&message.0);
+        let full = full.as_ref().filter(|_| kept);
+        let msg = full.map(|m| Message::Regular(m));
         let mut row = msg.map_or(Value::Null, |m| {
             m.snapshot(&Peers::new(&[], &[]), self.owner)
         });
-        let outcome = self.fill_text(message, &cut, msg, &row).await?;
+        let outcome = self.fill_text(message, cut, msg, &row).await?;
         let Some(msg) = msg else { return Ok(()) };
         let (preserved, prior) = match outcome {
             store::Outcome::Applied { preserved, prior } => (preserved, Some(prior)),
@@ -791,8 +803,16 @@ impl<'a> Listener<'a> {
         window: Option<&mut Pending>,
         own: Option<&mut HashSet<String>>,
     ) -> Result<()> {
-        let before = self.stats.clone();
-        if let Err(e) = self.dispatch(client, batch, at, window, own).await {
+        let driven = own.is_none();
+        let held = driven.then(|| std::mem::take(&mut self.applied));
+        let mut done = held.unwrap_or_default();
+        let mut before = self.stats.clone();
+        let result = self.dispatch(client, batch, at, window, own, &mut done);
+        if let Err(e) = result.await {
+            if driven {
+                before = done.stats.get_or_insert(before).clone();
+                self.applied = done;
+            }
             self.stats = Stats {
                 // Inserts commit before media and snapshots. A retry
                 // finds those rows and cannot count them again.
@@ -821,10 +841,11 @@ impl<'a> Listener<'a> {
         at: NaiveDateTime,
         mut window: Option<&mut Pending>,
         mut own: Option<&mut HashSet<String>>,
+        done: &mut Applied,
     ) -> Result<()> {
         let peers = Peers::new(&batch.1, &batch.2);
-        let mut pending = IndexMap::new();
-        for (update, _) in &batch.0 {
+        let pending = &mut done.pending;
+        for (update, _) in batch.0.iter().skip(done.updates) {
             self.stats.last_update = Some(Utc::now());
             let cfg = &self.config.base.listener;
             match classify(update) {
@@ -835,7 +856,7 @@ impl<'a> Listener<'a> {
                         false,
                         &peers,
                         Envelope {
-                            pending: &mut pending,
+                            pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
                         },
@@ -850,7 +871,7 @@ impl<'a> Listener<'a> {
                         true,
                         &peers,
                         Envelope {
-                            pending: &mut pending,
+                            pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
                         },
@@ -865,7 +886,7 @@ impl<'a> Listener<'a> {
                         false,
                         &peers,
                         Envelope {
-                            pending: &mut pending,
+                            pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
                         },
@@ -916,9 +937,11 @@ impl<'a> Listener<'a> {
                 Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,
                 _ => {}
             }
+            done.updates += 1;
+            done.stats = Some(self.stats.clone());
         }
         if let Some(window) = window {
-            self.stage_reactions(client, window, pending).await
+            self.stage_reactions(client, window, pending.clone()).await
         } else {
             self.flush(client, pending.iter()).await
         }

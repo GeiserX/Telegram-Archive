@@ -22,6 +22,9 @@ pub trait Source {
     /// snapshot is durable in the archive, possibly awaiting reconciliation.
     /// Replay sources retain their synchronous history-at-ack contract.
     const TIMED_REACTIONS: bool = false;
+    /// The waits, in seconds, before each new try of a failed archive write.
+    /// After the last one the error ends `drive`.
+    const PAUSES: &'static [f64] = &[];
 
     fn batch(&mut self) -> impl Future<Output = ta_telegram::Result<&UpdateAndPeers>> + Send;
     /// The identity of the envelope that `batch` returned. Every repeat of it
@@ -32,6 +35,9 @@ pub trait Source {
 
 impl Source for ta_telegram::Listener<'_> {
     const TIMED_REACTIONS: bool = true;
+    // A new receiver would miss the reactions that come meanwhile. 25 seconds in
+    // all: a deletion keeps its place in the limiter's window (30 seconds).
+    const PAUSES: &'static [f64] = &[1., 2., 4., 8., 10.];
 
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
         self.batch().await
@@ -172,7 +178,14 @@ impl<'a> Listener<'a> {
                                     // them between envelopes, keeping the windows.
                                     reload(self, &scope).await;
                                 }
-                                Some(done) = self.files.done.recv() => self.finished(done).await?,
+                                Some(done) = self.files.done.recv() => {
+                                    let mut retry = Retry::new(S::PAUSES);
+                                    while let Err(e) = self.finished(&done).await {
+                                        if retry.stopped(e, &mut shutdown).await? {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
                                 batch = &mut receive => break batch.map(|_| ())?,
                             }
                         }
@@ -197,12 +210,20 @@ impl<'a> Listener<'a> {
                     if self.receipt.is_none_or(|(held, _)| held != id) {
                         self.receipt = Some((id, Utc::now().naive_utc()));
                         self.replacing.clear();
+                        self.applied = Default::default();
                     }
                     let at = self
                         .receipt
                         .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
-                    self.apply_envelope(client, batch, at, timed.then_some(&mut window), None)
-                        .await?;
+                    let mut retry = Retry::new(S::PAUSES);
+                    while let Err(e) = self
+                        .apply_envelope(client, batch, at, timed.then_some(&mut window), None)
+                        .await
+                    {
+                        if retry.stopped(e, &mut shutdown).await? {
+                            return Ok(());
+                        }
+                    }
                     tx.send_replace(self.stats.clone());
                     source.ack().await?;
                     self.receipt = None;
@@ -233,6 +254,41 @@ pub(crate) fn key(name: &str, account: i32) -> String {
         name.to_owned()
     } else {
         format!("{name}_account_{account}")
+    }
+}
+
+/// The new tries of one failed archive write.
+struct Retry {
+    pauses: std::slice::Iter<'static, f64>,
+    said: String,
+}
+
+impl Retry {
+    fn new(pauses: &'static [f64]) -> Self {
+        let (pauses, said) = (pauses.iter(), String::new());
+        Self { pauses, said }
+    }
+    /// Wait for the next try. True if a stop request came first. Any other
+    /// error, and the one after the last pause, goes back to the caller.
+    async fn stopped(&mut self, e: Error, stop: impl Future<Output = ()>) -> Result<bool> {
+        use ta_backup::Error::{Database, Disconnected, Locked, Storage};
+        let archive = matches!(
+            e,
+            Error::Database | Error::Writer(Database | Disconnected | Locked | Storage)
+        );
+        let Some(&pause) = self.pauses.next().filter(|_| archive) else {
+            return Err(e);
+        };
+        let text = e.to_string();
+        if self.said != text {
+            ta_say::say!(
+                Error,
+                "listener",
+                "Error storing a live update: {text}. Trying again."
+            );
+            self.said = text;
+        }
+        Ok(timeout(Duration::from_secs_f64(pause), stop).await.is_ok())
     }
 }
 
