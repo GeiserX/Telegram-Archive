@@ -1,0 +1,1 @@
+- When the archive cannot store a live update for a moment, for example because the database restarts, the listener stays connected and tries again for up to 25 seconds. Reactions that arrive in that time are kept, and no message is announced twice.

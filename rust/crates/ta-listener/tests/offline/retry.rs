@@ -5,7 +5,7 @@ use super::delivery::{bodies, endpoints, viewer};
 use super::files::{Slow, rich};
 use super::*;
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 /// An open connection. It makes `TRIES` new tries, each after `MS`.
 struct Wire<const TRIES: usize, const MS: u64> {
@@ -65,8 +65,9 @@ impl<const TRIES: usize, const MS: u64> Source for Wire<TRIES, MS> {
     }
 }
 
-/// The archive refuses this column of message `id` until `allow`.
-async fn refuse(pool: &SqlitePool, column: &str, id: i64) {
+/// The archive refuses this column of message `id` until `allow`. The result
+/// counts the writes that failed: SQLite reports each one as it rolls back.
+async fn refuse(pool: &SqlitePool, column: &str, id: i64) -> watch::Receiver<usize> {
     let sql = format!(
         "CREATE TRIGGER refuse BEFORE UPDATE OF {column} ON messages WHEN NEW.id={id}
          BEGIN SELECT RAISE(ABORT,'retry'); END"
@@ -75,6 +76,16 @@ async fn refuse(pool: &SqlitePool, column: &str, id: i64) {
         .execute(pool)
         .await
         .unwrap();
+    let (tx, failed) = watch::channel(0);
+    let mut connection = pool.acquire().await.unwrap();
+    let mut handle = connection.lock_handle().await.unwrap();
+    handle.set_rollback_hook(move || tx.send_modify(|n| *n += 1));
+    failed
+}
+
+/// The first try and a new one failed.
+async fn fails_again(failed: &mut watch::Receiver<usize>) {
+    failed.wait_for(|n| *n >= 2).await.unwrap();
 }
 
 async fn allow(pool: &SqlitePool) {
@@ -102,7 +113,7 @@ async fn through<const TRIES: usize, const MS: u64>(
     };
     let mut client = Offline;
     let both = async { tokio::join!(l.drive(wire, &mut client, stop), step) };
-    let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+    let both = tokio::time::timeout(Duration::from_secs(120), both).await;
     let end = both.expect("a failed write is tried again").0;
     assert_eq!(end.unwrap_err().to_string(), closed());
 }
@@ -129,16 +140,15 @@ async fn a_failed_write_loses_no_reaction_and_sends_nothing_twice() {
         .unwrap()
         .with_delivery(viewer(&server))
         .unwrap();
-    refuse(&p, "text", 2).await;
-    let (tx, mut wire) = Wire::<200, 50>::new(vec![
+    let mut failed = refuse(&p, "text", 2).await;
+    let (tx, mut wire) = Wire::<2000, 50>::new(vec![
         new(msg(7, 3, "before")),
         edit(msg(7, 2, "second"), 52),
         new(msg(7, 4, "after")),
     ]);
     through(&mut l, &mut wire, async {
         tx.send(batch(vec![react(5, false)])).unwrap();
-        // Some tries fail first.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        fails_again(&mut failed).await;
         assert_eq!(scalar(&p, "SELECT count(*) FROM messages").await, 2);
         allow(&p).await;
         drop(tx);
@@ -177,14 +187,20 @@ async fn a_stop_ends_the_pause_and_keeps_the_update() {
     let (mut l, p) = setup(&cfg).await;
     let old = batch(vec![new(msg(7, 2, "old"))]);
     l.apply(&mut Offline, &old).await.unwrap();
-    refuse(&p, "text", 2).await;
+    let mut failed = refuse(&p, "text", 2).await;
     let (_tx, mut wire) = Wire::<1, 600_000>::new(vec![edit(msg(7, 2, "second"), 52)]);
-    let stop = wire.pause();
+    let pause = wire.pause();
+    // Only the pause polls this, so the sleep starts and ends inside it.
+    let stop = async {
+        pause.await;
+        failed.wait_for(|n| *n == 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let mut client = Offline;
     let end = l.drive(&mut wire, &mut client, stop);
     let end = tokio::time::timeout(Duration::from_secs(60), end).await;
     end.expect("the stop ends the pause").unwrap();
-    assert_eq!(wire.acks, 0);
+    assert_eq!((wire.acks, *failed.borrow()), (0, 1));
 }
 
 #[tokio::test]
@@ -230,11 +246,11 @@ async fn a_half_done_deletion_is_not_charged_twice() {
     let (mut l, p) = setup(&cfg).await;
     let rows = (2..=4).map(|id| new(msg(7, id, "row"))).collect();
     l.apply(&mut Offline, &batch(rows)).await.unwrap();
-    refuse(&p, "is_deleted", 3).await;
+    let mut failed = refuse(&p, "is_deleted", 3).await;
     const GONE: &str = "SELECT count(*) FROM messages WHERE is_deleted=1";
-    let (tx, mut wire) = Wire::<200, 50>::new(vec![delete(&[2, 3])]);
+    let (tx, mut wire) = Wire::<2000, 50>::new(vec![delete(&[2, 3])]);
     through(&mut l, &mut wire, async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        fails_again(&mut failed).await;
         assert_eq!(scalar(&p, GONE).await, 1);
         allow(&p).await;
         drop(tx);
@@ -259,32 +275,30 @@ async fn a_late_text_is_tried_again_and_shown_once() {
     let mut files = Slow::new(0);
     files.texts = vec![rich(2, "The north lot", false, Some(60))];
     let downloads = l.file_downloads().unwrap();
-    let (_tx, mut wire) = Wire::<200, 50>::new(vec![edit(rich(2, "The north", true, None), 60)]);
+    let (tx, mut wire) = Wire::<2000, 50>::new(vec![edit(rich(2, "The north", true, None), 60)]);
     let checks = async {
         files.starts(1).await;
-        refuse(&p, "text", 2).await;
+        let mut failed = refuse(&p, "text", 2).await;
         files.permits.add_permits(1);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        fails_again(&mut failed).await;
+        // It waits behind the text, so its event ends the list.
+        tx.send(batch(vec![new(msg(7, 3, "later"))])).unwrap();
         allow(&p).await;
-        let whole = "SELECT count(*) FROM messages WHERE text='The north lot'";
-        while scalar(&p, whole).await == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut types = vec![];
+        while types.last().is_none_or(|last| last != "new_message") {
+            let frame = frames.recv().await.unwrap();
+            types.push(frame["type"].as_str().unwrap().to_owned());
         }
-        // Longer than a pause: a second event would come now.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        types
     };
     let mut client = Offline;
-    tokio::select! {
+    let types = tokio::select! {
         end = l.drive(&mut wire, &mut client, pending()) => panic!("the listener ended: {end:?}"),
         () = downloads.run(&files) => unreachable!(),
-        done = tokio::time::timeout(Duration::from_secs(60), checks) => done.unwrap(),
-    }
-    let mut types = vec![];
-    while let Ok(frame) = frames.try_recv() {
-        types.push(frame["type"].as_str().unwrap().to_owned());
-    }
+        done = tokio::time::timeout(Duration::from_secs(120), checks) => done.unwrap(),
+    };
     // The edit with the cut text, then the whole text.
-    assert_eq!(types, ["edit", "edit"]);
+    assert_eq!(types, ["edit", "edit", "new_message"]);
 }
 
 // A charge of the deletion limiter lasts for its window. A new try after that
