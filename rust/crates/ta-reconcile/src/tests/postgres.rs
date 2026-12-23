@@ -147,7 +147,8 @@ async fn hard_delete_waits_for_the_chat_lock_on_postgres() {
     db.close().await;
 }
 
-/// PostgreSQL hands out a used row id when its sequence is behind.
+/// PostgreSQL hands out a used row id when its sequence is behind. The next
+/// migration moves it, and then the same batch is stored.
 #[tokio::test]
 #[ignore = "needs initdb, pg_ctl and pg_trgm"]
 async fn a_used_reaction_id_names_the_counter_on_postgres() {
@@ -161,20 +162,59 @@ async fn a_used_reaction_id_names_the_counter_on_postgres() {
         INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
           VALUES (1,1,42,CURRENT_TIMESTAMP,'one',0,0),(1,2,42,CURRENT_TIMESTAMP,'two',0,0);
         INSERT INTO reactions(id,account_id,chat_id,message_id,emoji,count,created_at)
-          VALUES (1,1,42,1,'paid',1,CURRENT_TIMESTAMP);",
+          SELECT id,1,42,1,'old '||id,1,CURRENT_TIMESTAMP FROM generate_series(1,9) id;",
     )
     .execute(&pool)
     .await
     .unwrap();
     let store = Store::new(&db, 1, 10).await.unwrap();
-    let update = [(2, vec![("paid".to_owned(), 1)])].into();
+    let refresh = || {
+        let update = [(2, vec![("paid".to_owned(), 1)])].into();
+        store.refresh(42, update, crate::now())
+    };
     let log = ta_say::capture();
-    assert!(store.refresh(42, update, crate::now()).await.is_err());
-    assert_eq!(
-        log.take(),
-        [
-            "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored. Run archive-tg migrate to check the id counters"
-        ]
-    );
+    // A second try alone does not help: the next id is used too.
+    for _ in 0..2 {
+        assert!(refresh().await.is_err());
+        assert_eq!(
+            log.take(),
+            [
+                "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored. Run archive-tg migrate to check the id counters"
+            ]
+        );
+    }
+    db.migrate().await.unwrap();
+    refresh().await.unwrap();
+    let new: Vec<(i32, String)> =
+        sqlx::query_as("SELECT id,emoji FROM reactions WHERE message_id=2")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(new, [(10, "paid".to_owned())]);
+    assert!(log.take().is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_damaged_row_does_not_undo_its_batch_on_postgres() {
+    let (_cluster, db) = cluster().await;
+    let refuse = "UPDATE accounts SET telegram_user_id=10 WHERE id=1;
+        INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
+          VALUES (1,1,42,CURRENT_TIMESTAMP,'before',0,0),(1,2,42,CURRENT_TIMESTAMP,'second',0,0);
+        CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+        WHEN (NEW.message_id=6) EXECUTE FUNCTION no_version()";
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (1,42,'first','private',0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    damaged_rows_cost_only_themselves(&db, refuse).await;
     db.close().await;
 }

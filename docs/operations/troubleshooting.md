@@ -124,6 +124,14 @@ By default, the logs never contain chat ids, message text, account names or phon
 
 The backup appends the title to the end of each line. For a private chat it writes `private chat` instead of the name.
 
+The same setting also names the channel in the listener's warning about a replay dropped as too long. It adds the cleaned title and the channel id, as the archive stores it:
+
+```text
+Telegram dropped a channel's replay as too long: "Demo News" (id -1001234567890) (pts 40→400); ...
+```
+
+When Telegram's answer does not include the channel, the title reads `untitled chat` and the id is still there.
+
 `FLOOD_WAIT_LOG_THRESHOLD` hides short Telegram rate-limit pauses, called FloodWaits. The default is 10 seconds. While it fetches message history, the backup does not log a FloodWait shorter than this the first time it occurs. Set it to `0` to log every one.
 
 ### Specific log lines
@@ -198,7 +206,7 @@ This prints cached figures. They are all zero until the first backup has complet
 | `missing from the archive disk` in an open tab after `reclassify-round-videos` | The tab holds old media addresses. See [Import and maintenance tasks](maintenance.md#reclassify-round-videos). | Reload the page. |
 | An excluded chat still shows in the viewer | Excluded chats keep their archived data by default. See [Choosing chats](../configuration/choosing-chats.md#changing-filters-later). | Set `EXCLUDE_DELETE_EXISTING=true` to delete it on the next run. This cannot be undone. |
 | Telegram logged the account out after a one-off command | A second process used the same session file while `schedule` ran. See [Log in to Telegram](../getting-started/telegram-login.md#one-client-per-session). | Log in again. From then on, stop the backup service before running commands that connect to Telegram. |
-| `duplicate key value violates unique constraint "reactions_pkey"` on PostgreSQL | The reactions id sequence is out of step with the table, often after a restore. See [Duplicate key errors on reactions](../configuration/database.md#duplicate-key-errors-on-reactions). | The backup resets the sequence and retries on its own. If the error persists, run the statement on that page. |
+| `duplicate key value violates unique constraint "reactions_pkey"`, or the same with another table, on PostgreSQL | The id sequence of that table is behind its rows, often after a move from SQLite. See [Duplicate key errors on PostgreSQL](../configuration/database.md#duplicate-key-errors-on-reactions). | Restart the backup. It moves the sequences at start. If the error persists, check the log for a warning about id counters. |
 
 ## Secrets in diagnostics
 
@@ -213,7 +221,7 @@ Open a bug report at [github.com/GeiserX/Archive-TG/issues](https://github.com/G
 - Whether you run SQLite or PostgreSQL.
 - Your operating system, Docker version or Python version.
 
-The logs carry no chat content, so you can paste them as they are. If you turned on `LOG_CHAT_TITLES`, remove the chat titles first.
+The logs carry no chat content, so you can paste them as they are. If you turned on `LOG_CHAT_TITLES`, remove the chat titles and ids first.
 
 An issue with no activity for 14 days is marked stale and closed 14 days later. Reply to it to keep it open.
 

@@ -114,11 +114,11 @@ impl Progress {
 
     /// Access was lost, so the chat keeps what it has.
     pub(crate) fn skipped(&self, chat: i64, error: &ta_telegram::Error) {
+        let indent = self.indent(chat);
         ta_say::say!(
             Warn,
             "telegram_backup",
-            "{}\u{2192} Skipped (no access): {}",
-            self.indent(chat),
+            "{indent}\u{2192} Skipped (no access): {}",
             reason(error)
         );
     }

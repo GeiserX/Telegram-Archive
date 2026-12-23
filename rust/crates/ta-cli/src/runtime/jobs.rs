@@ -7,7 +7,7 @@ use ta_config::{Config, Transcription};
 use ta_db::Database;
 use ta_jobs::{
     Runner,
-    transcription::{DrainSettings, ProviderOptions, TranscriptionClient},
+    transcription::{ConfigError, DrainSettings, ProviderOptions, TranscriptionClient},
 };
 use ta_notify::realtime::{RealtimeConfig, RealtimeNotifier};
 use ta_schedule::runtime::{DrainStats, JobError, JobResult};
@@ -22,7 +22,12 @@ fn provider(t: &Transcription) -> JobResult<TranscriptionClient> {
         hotwords: t.hotwords.clone(),
         callback_url: (!t.callback_url.is_empty()).then(|| t.callback_url.clone()),
     };
-    TranscriptionClient::new(&t.url, &t.api_key, options).map_err(|_| JobError)
+    TranscriptionClient::new(&t.url, &t.api_key, options).map_err(|error| {
+        if error == ConfigError::Certificates {
+            ta_say::say!(Warn, "transcription", "{error}");
+        }
+        JobError
+    })
 }
 
 fn settings(t: &Transcription) -> DrainSettings {
@@ -142,6 +147,7 @@ mod tests {
     use crate::runtime::Jobs;
     use serde_json::{Value, json};
     use std::{fs, time::Duration};
+    use ta_config::v10::{Loaded, Role};
     use ta_jobs::transcription::{Preset, Provider};
     use ta_schedule::runtime::{Account, BackupJobs, DrainOutcome};
     use tokio::sync::{Mutex, Notify};
@@ -187,16 +193,20 @@ mod tests {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let server = MockServer::start().await;
-            let env = Environment::from_map([
+            let set = [
                 ("BACKUP_PATH", dir.path().to_str().unwrap().to_owned()),
                 ("DOWNLOAD_MEDIA", "false".into()),
                 ("TRANSCRIPTION_URL", server.uri()),
                 ("TRANSCRIPTION_API_KEY", "synthetic-provider".into()),
                 ("TRANSCRIPTION_PROVIDER", "openai".into()),
                 ("VIEWER_HOST", "127.0.0.1".into()),
-                ("VIEWER_PORT", server.address().port().to_string()),
+                ("VIEWER_PORT", format!(" {} ", server.address().port())),
                 ("INTERNAL_PUSH_SECRET", "synthetic-push".into()),
-            ]);
+            ];
+            // As the program starts: 9.x sends to a port with blanks too.
+            let set = set.map(|(name, value)| (name.to_owned(), value)).into();
+            let loaded = Loaded::read(Role::Backup, set, None, true);
+            let env = Environment::from_map(loaded.effective());
             let cfg = Config::from_map(env.values()).unwrap();
             let db = Database::connect(&ta_db::sqlite_url(&cfg.database_path).unwrap())
                 .await
@@ -337,6 +347,16 @@ mod tests {
                 "data":{"account_id":7,"chat_id":11,"message_id":1,"media_id":"sample","transcript_id":id,"status":"done"}
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_of_the_tracked_chats_does_not_fail_the_backup() {
+        let f = Fixture::new().await;
+        let jobs = f.scheduler();
+        f.db.close().await;
+        assert!(jobs.reload_tracked_chats(ACCOUNT).await.is_ok());
+        // The first read of a listener still needs its chats.
+        assert!(jobs.scope(ACCOUNT).await.is_err());
     }
 
     #[tokio::test]

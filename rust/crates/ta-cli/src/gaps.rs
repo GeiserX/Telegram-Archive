@@ -18,7 +18,7 @@ mod telegram;
 use telegram::{Entity, Fault, Source};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Default, Debug)]
 pub(super) struct Summary {
@@ -278,11 +278,11 @@ impl<S: Source> Scan<'_, S> {
         let mut rich_paused: Option<Instant> = None;
         let mut previews = Previews::history();
         let chats = self.chats(requested).await?;
+        let count = chats.len();
         ta_say::say!(
             Info,
             "telegram_backup",
-            "Gap-fill: scanning {} chat(s) with threshold={}",
-            chats.len(),
+            "Gap-fill: scanning {count} chat(s) with threshold={}",
             self.config.base.gap_threshold
         );
         for chat in chats {
@@ -297,6 +297,7 @@ impl<S: Source> Scan<'_, S> {
                     signed_out = true;
                     break;
                 }
+                // `scan_chat` has logged it.
                 Err(_) => summary.errors += 1,
             }
         }
@@ -610,7 +611,7 @@ impl<S: Source> Scan<'_, S> {
                 .await?;
             batch.rows.clear();
             for location in batch.maps.drain(..) {
-                if previews
+                if let Err(e) = previews
                     .capture(
                         self.db,
                         self.archive.account_id(),
@@ -619,9 +620,14 @@ impl<S: Source> Scan<'_, S> {
                         location,
                     )
                     .await
-                    .is_err()
                 {
                     *errors += 1;
+                    ta_say::say!(
+                        Error,
+                        "telegram_backup",
+                        "Gap-fill: could not store a map preview: {}",
+                        Error::from(e)
+                    );
                     *map_preview_failed = true;
                 }
             }

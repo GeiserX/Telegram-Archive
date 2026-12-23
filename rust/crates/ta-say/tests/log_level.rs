@@ -12,7 +12,7 @@ fn a_line_has_the_form_of_9x_obeys_the_level_and_comes_once() {
         let err = &mut std::io::stderr();
         ta_say::say!(Debug, "telegram_backup", "one");
         ta_say::say!(Info, "db.base", "two {}", 2);
-        ta_say::say_to!(err, Warn, "config", "WARNING: three").unwrap();
+        ta_say::say_to!(err, Warn, "config", "three").unwrap();
         ta_say::say_to!(err, Error, "scheduler", "four {level}").unwrap();
         return;
     }
@@ -29,7 +29,7 @@ fn a_line_has_the_form_of_9x_obeys_the_level_and_comes_once() {
     let all = [
         "telegram_archive.telegram_backup - DEBUG - one",
         "telegram_archive.db.base - INFO - two 2",
-        "telegram_archive.config - WARNING - WARNING: three",
+        "telegram_archive.config - WARNING - three",
         "telegram_archive.scheduler - ERROR - four ",
     ];
     for (level, hidden) in [
@@ -56,5 +56,5 @@ fn a_line_has_the_form_of_9x_obeys_the_level_and_comes_once() {
     }
     let text = run("no logger");
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines, ["one", "two 2", "WARNING: three", "four no logger"]);
+    assert_eq!(lines, ["one", "two 2", "three", "four no logger"]);
 }

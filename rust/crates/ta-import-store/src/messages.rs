@@ -214,7 +214,23 @@ struct Version<'a> {
 }
 
 impl Version<'_> {
+    /// As in 9.x, a version that cannot be stored costs only itself.
     async fn record(&self, tx: &mut Tx) -> Sql<()> {
+        execute!(tx, "SAVEPOINT message_version");
+        if self.write(tx).await.is_err() {
+            execute!(tx, "ROLLBACK TO SAVEPOINT message_version");
+            // Driver errors can contain private archive values.
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version; message update continues"
+            );
+        }
+        execute!(tx, "RELEASE SAVEPOINT message_version");
+        Ok(())
+    }
+
+    async fn write(&self, tx: &mut Tx) -> Sql<()> {
         let entities = self
             .raw
             .and_then(|o| o.get("entities"))

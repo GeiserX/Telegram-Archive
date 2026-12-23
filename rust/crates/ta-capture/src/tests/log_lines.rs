@@ -306,10 +306,12 @@ async fn topics_are_backed_up_only_when_the_archive_has_them() {
     let config = Config::from_map(NONE).unwrap();
     let mut client = client(Fake::default(), &db, archive.account_id(), &config);
     let log = ta_say::capture();
-    client.run(&archive).await.unwrap_err();
+    client.run(&archive).await.unwrap();
     let said = log.take();
-    assert!(said.iter().any(|l| l.contains("Resolved 1")), "{said:?}");
-    assert!(!said.iter().any(|l| l.contains("Backed up")), "{said:?}");
+    let any = |text| said.iter().any(|l| l.contains(text));
+    assert!(any("Resolved 1"), "{said:?}");
+    assert!(any("Could not refresh forum topics: "), "{said:?}");
+    assert!(!any("forum topics via API"), "{said:?}");
 }
 
 /// The second run meets a stored file whose link points at nothing.

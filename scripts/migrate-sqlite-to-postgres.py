@@ -12,9 +12,10 @@ read are not copied, rows written behind the cursor are not re-read, and the
 final count verification compares against a source that has moved on.
 
 Usage:
-    # Via Docker (recommended)
+    # Via Docker (recommended). Mount the folder and keep it writable: SQLite
+    # creates two helper files beside the database, even to read it.
     docker run --rm -it \
-        -v /path/to/sqlite/db:/data/db:ro \
+        -v /path/to/sqlite/db:/data/db \
         -e POSTGRES_HOST=your-postgres-host \
         -e POSTGRES_PORT=5432 \
         -e POSTGRES_USER=telegram \
@@ -25,10 +26,10 @@ Usage:
 
     # Or with explicit paths
     docker run --rm -it \
-        -v /path/to/sqlite/telegram_backup.db:/sqlite.db:ro \
+        -v /path/to/sqlite/db:/data/db \
         -e DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/dbname \
         drumsergio/telegram-archive:9.14.2 \
-        python scripts/migrate-sqlite-to-postgres.py --sqlite /sqlite.db
+        python scripts/migrate-sqlite-to-postgres.py --sqlite /data/db/telegram_backup.db
 
 Environment Variables:
     SQLITE_PATH or DATABASE_DIR or DB_PATH: Path to SQLite database

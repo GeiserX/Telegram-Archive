@@ -87,7 +87,8 @@ impl DatabaseProbe {
                 .port(port)
                 .username(&setting("POSTGRES_USER", "telegram"))
                 .password(&setting("POSTGRES_PASSWORD", ""))
-                .database(&setting("POSTGRES_DB", "telegram_backup"));
+                .database(&setting("POSTGRES_DB", "telegram_backup"))
+                .extra_float_digits(None);
             return Ok(Some(Self::postgres(options)));
         }
         let path = |key| {

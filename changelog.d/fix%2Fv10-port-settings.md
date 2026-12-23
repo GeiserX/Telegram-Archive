@@ -1,0 +1,1 @@
+- Blanks around `VIEWER_PORT` and `POSTGRES_PORT` no longer count, and an empty `VIEWER_PORT` means not set, as in 9.x. With a blank in `VIEWER_PORT`, the backup of a SQLite archive sent no live updates to the viewer. In a container, a `.env` file in the working directory now gives a warning at the start and in `config check`, because 10.0 does not read it there.

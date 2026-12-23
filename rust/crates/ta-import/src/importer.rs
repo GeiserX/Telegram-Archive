@@ -152,6 +152,8 @@ struct Run<'a, S> {
     deferred: bool,
     // The line about the chats that the override leaves out was written.
     limited: bool,
+    // An entry without an id was left out.
+    nameless: bool,
 }
 
 fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
@@ -178,7 +180,14 @@ impl<S: Storage> Run<'_, S> {
             }
             return Ok(None);
         }
-        let id = effective_id(&meta, options)?;
+        let id = match effective_id(&meta, options) {
+            // As in 9.x, it costs only itself.
+            Err(Error::MissingId) => {
+                self.nameless = true;
+                0
+            }
+            id => id?,
+        };
         if id == 0 {
             ta_say::say!(Warn, "telegram_import", "Skipping a chat entry with no ID");
             return Ok(None);
@@ -371,12 +380,8 @@ impl<S: Storage> Run<'_, S> {
             }
         }
         if full {
-            ta_say::say!(
-                Info,
-                "telegram_import",
-                "  Progress: {} messages",
-                chat.stats.messages
-            );
+            let read = chat.stats.messages;
+            ta_say::say!(Info, "telegram_import", "  Progress: {read} messages");
         }
         Ok(())
     }
@@ -557,6 +562,7 @@ fn import_html(
         summary: Summary::default(),
         deferred: false,
         limited: false,
+        nameless: false,
     };
     let mut parser = crate::html::Parser::default();
     let mut warnings = Vec::new();
@@ -713,7 +719,10 @@ pub fn import(
     {
         stream_export(&mut file, |event| {
             if let Event::Begin(meta) = event {
-                effective_id(&meta, options)?;
+                match effective_id(&meta, options) {
+                    Err(Error::MissingId) => {}
+                    id => drop(id?),
+                }
             }
             Ok(())
         })?;
@@ -729,6 +738,7 @@ pub fn import(
         summary: Summary::default(),
         deferred: false,
         limited: false,
+        nameless: false,
     };
     let mut chat = None;
     stream_export(file, |event| {
@@ -753,6 +763,10 @@ pub fn import(
         }
         Ok(())
     })?;
+    // An export of one chat without an id needs --chat-id.
+    if run.nameless && run.summary.details.is_empty() && run.summary.chats_skipped == 0 {
+        return Err(Error::MissingId);
+    }
     if !options.dry_run
         && let Some(mut resume) = run.resume
     {

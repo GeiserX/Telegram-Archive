@@ -93,6 +93,8 @@ pub enum ConfigError {
     InvalidKey,
     #[error("invalid {0} option")]
     InvalidOption(&'static str),
+    #[error("Transcription cannot use the certificate file in SSL_CERT_FILE. Check the file.")]
+    Certificates,
     #[error("could not build HTTP client")]
     Client,
 }

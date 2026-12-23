@@ -7,7 +7,12 @@ use tempfile::TempDir;
 
 pub(super) async fn fixture() -> (TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = archive("sqlite::memory:").await;
+    (dir, db)
+}
+
+pub(super) async fn archive(url: &str) -> Database {
+    let db = Database::connect(url).await.unwrap();
     db.migrate().await.unwrap();
     sql(&db,"UPDATE accounts SET telegram_user_id=22 WHERE id=1;
         INSERT INTO accounts(id,telegram_user_id) VALUES(2,11);
@@ -19,7 +24,7 @@ pub(super) async fn fixture() -> (TempDir, Database) {
           (1,7,1,'v','video','video','7/video',3,1,'41'),
           (1,8,1,'w','video','other','8/other',3,1,'41'),
           (2,7,1,'v','video','video','7/video',3,1,'41');").await;
-    (dir, db)
+    db
 }
 
 pub(super) async fn sql(db: &Database, statement: &'static str) {
@@ -132,8 +137,7 @@ async fn cleanup_is_opt_in_and_account_scoped() {
             scope.account,
             &scope.skip_media_chat_ids,
         )
-        .await
-        .unwrap();
+        .await;
         let (count,): (i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media").unwrap();
         assert_eq!(count, expected);
     }
@@ -303,8 +307,7 @@ async fn skip_cleanup_preserves_media_outside_capture() {
             scope.account,
             &scope.skip_media_chat_ids,
         )
-        .await
-        .unwrap();
+        .await;
     }
     let kept: (i64, i64, i64) = rows!(
         &db,
@@ -538,9 +541,7 @@ async fn include_skip_deletes(postgres: bool) {
                 );
                 assert_eq!(scope.should_download_media_for_chat(id), account == 2);
                 let resolved = skipped(&db, account, scope.account).await.unwrap();
-                cleanup(&db, &cfg, &report, scope.account, &resolved)
-                    .await
-                    .unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved).await;
                 check(
                     &db,
                     root,
@@ -590,9 +591,7 @@ async fn exact_skip_deletes(postgres: bool) {
                 let resolved = skipped(&db, report.account_id, scope.account)
                     .await
                     .unwrap();
-                cleanup(&db, &cfg, &report, scope.account, &resolved)
-                    .await
-                    .unwrap();
+                cleanup(&db, &cfg, &report, scope.account, &resolved).await;
                 check(&db, root, id, 2, 2).await;
                 assert_eq!(resolved.contains(&id), skip, "{extra:?}");
             }
@@ -600,12 +599,19 @@ async fn exact_skip_deletes(postgres: bool) {
         // Discovery may admit this exact skip via a differently written
         // CHAT_IDS. Only the skip list authorizes media deletion.
         let mut cfg = config(root, "SKIP_MEDIA_CHAT_IDS", id, other, ("CHAT_IDS", other));
-        let report = ta_capture::Report {
-            account_id: 1,
-            completed: vec![id],
-            ..Default::default()
-        };
-        for enabled in [false, true] {
+        // As in 9.x, a chat that failed after its row was saved loses its media
+        // too, but never one whose row could not be saved.
+        for (completed, unfinished, enabled, left) in [
+            (vec![id], vec![], false, 2),
+            (vec![], vec![], true, 2),
+            (vec![], vec![id], true, 1),
+        ] {
+            let report = ta_capture::Report {
+                account_id: 1,
+                completed,
+                unfinished,
+                ..Default::default()
+            };
             cfg.media.skip_media_delete_existing = enabled;
             let mut scope = cfg.for_account(1).unwrap();
             scope.normalize_filter_ids(&Ids::from([id]));
@@ -613,10 +619,8 @@ async fn exact_skip_deletes(postgres: bool) {
             let resolved = skipped(&db, report.account_id, scope.account)
                 .await
                 .unwrap();
-            cleanup(&db, &cfg, &report, scope.account, &resolved)
-                .await
-                .unwrap();
-            check(&db, root, id, if enabled { 1 } else { 2 }, 2).await;
+            cleanup(&db, &cfg, &report, scope.account, &resolved).await;
+            check(&db, root, id, left, 2).await;
         }
     }
 }
@@ -654,9 +658,7 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
             completed: vec![7, 9],
             ..Default::default()
         };
-        cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8, 9]))
-            .await
-            .unwrap();
+        cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8, 9])).await;
         return;
     }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -747,4 +749,156 @@ fn the_custom_emoji_pass_logs_its_counts() {
             &failed,
         ]
     );
+}
+
+// As in 9.x (telegram_backup.py:4759, :4930), a failed clean-up costs only
+// its chat, or only the YouTube videos.
+#[tokio::test]
+async fn a_failed_cleanup_costs_only_itself() {
+    const CHILD: &str = "TA_TEST_FAILED_CLEANUP";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::tests::a_failed_cleanup_costs_only_itself",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        for line in [
+            "Error cleaning up existing media for chat: ",
+            "Could not scan for YouTube link-preview videos: ",
+        ] {
+            assert_eq!(err.matches(line).count(), 1, "{line}: {err}");
+        }
+        return;
+    }
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        r#"UPDATE messages SET raw_data='{"webpage":{"url":"https://youtu.be/synthetic"}}'
+            WHERE account_id=1 AND chat_id=7;
+        UPDATE media SET type='webpage',mime_type='video/mp4' WHERE account_id=1 AND chat_id=7;
+        CREATE TRIGGER kept BEFORE DELETE ON media WHEN OLD.account_id=1 AND OLD.chat_id=7
+            BEGIN SELECT RAISE(ABORT,'synthetic'); END;"#,
+    )
+    .await;
+    let mut cfg = Config::from_map([
+        ("SKIP_MEDIA_CHAT_IDS", "7,8"),
+        ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+    ])
+    .unwrap();
+    cfg.media_path = dir.path().to_owned();
+    fs::create_dir_all(dir.path().join("8")).unwrap();
+    fs::write(dir.path().join("8/other"), b"abc").unwrap();
+    let scope = cfg.for_account(1).unwrap();
+    let report = ta_capture::Report {
+        account_id: 1,
+        completed: vec![7, 8],
+        ..Default::default()
+    };
+    cleanup_youtube(&db, &cfg, 22).await;
+    cleanup(&db, &cfg, &report, scope.account, &Ids::from([7, 8])).await;
+    let left: Vec<(i32, i64)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT account_id,chat_id FROM media ORDER BY account_id"
+    )
+    .unwrap();
+    assert_eq!(left, [(1, 7), (2, 7)]);
+}
+
+/// The first backup of an old archive, whose account 1 has no owner yet, also
+/// runs the two clean-ups. An unknown second login cleans nothing there.
+#[tokio::test]
+async fn the_first_backup_of_an_old_archive_runs_the_clean_ups() {
+    for (index, left) in [(1, 1), (2, 3)] {
+        let (dir, db) = fixture().await;
+        sql(
+            &db,
+            r#"UPDATE accounts SET telegram_user_id=NULL WHERE id=1;
+            UPDATE messages SET raw_data='{"webpage":{"url":"https://youtu.be/synthetic"}}'
+                WHERE account_id=1 AND chat_id=7;
+            UPDATE media SET type='webpage',mime_type='video/mp4' WHERE account_id=1 AND chat_id=7;
+            UPDATE media SET type='voice' WHERE account_id=1 AND chat_id=8;
+            INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded)
+                VALUES(1,8,1,'x','audio','8/other',1);"#,
+        )
+        .await;
+        let mut cfg = Config::from_map([
+            ("YOUTUBE_VIDEOS_DELETE_EXISTING", "true"),
+            ("DOWNLOAD_YOUTUBE_VIDEOS", "false"),
+        ])
+        .unwrap();
+        cfg.media_path = dir.path().to_owned();
+        // An empty media folder can be a disk that is not mounted: nothing goes.
+        fs::create_dir_all(dir.path().join("8")).unwrap();
+        fs::write(dir.path().join("8/other"), b"abc").unwrap();
+        let input = ta_config::AccountConfig {
+            index,
+            ..cfg.for_account(1).unwrap().account.clone()
+        };
+        clean_first(&db, &cfg, &input, 33).await;
+        let rows: Vec<(i64,)> = rows!(
+            &db,
+            fetch_all,
+            "SELECT chat_id FROM media WHERE account_id=1"
+        )
+        .unwrap();
+        assert_eq!(rows.len(), left, "login {index}");
+        assert!(owner(&db, 33).await.unwrap().is_some());
+    }
+}
+
+/// The rows that 9.16.0 leaves from the same start (twins.json), run twice.
+async fn voice_twins_as_9x(db: &Database) {
+    let seed = include_str!("twins.sql");
+    match db {
+        Database::Sqlite(pool) => sqlx::raw_sql(seed).execute(pool).await.map(drop),
+        Database::Postgres(pool) => sqlx::raw_sql(seed).execute(pool).await.map(drop),
+    }
+    .unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!("twins.json")).unwrap();
+    for _ in 0..2 {
+        // Telegram user 21 is account 1. User 99 has no account.
+        remove_voice_twins(db, 99).await;
+        remove_voice_twins(db, 21).await;
+        type Row = (i32, i64, i64, String, String, Option<String>, i32);
+        let media: Vec<Row> = rows!(
+            db,
+            fetch_all,
+            "SELECT account_id,chat_id,message_id,id,type,file_path,downloaded
+             FROM media ORDER BY account_id,id"
+        )
+        .unwrap();
+        assert_eq!(serde_json::json!(media), expected["media"]);
+        let transcripts: Vec<(i32, String, String)> = rows!(
+            db,
+            fetch_all,
+            "SELECT account_id,media_id,status FROM media_transcripts ORDER BY id"
+        )
+        .unwrap();
+        assert_eq!(serde_json::json!(transcripts), expected["transcripts"]);
+    }
+    // A failure is only logged.
+    db.close().await;
+    remove_voice_twins(db, 21).await;
+}
+
+#[tokio::test]
+async fn duplicate_voice_rows_go_as_in_9x() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    voice_twins_as_9x(&db).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn duplicate_voice_rows_go_as_in_9x_on_postgres() {
+    let (_cluster, db) = crate::gaps::tests::people::postgres().await;
+    voice_twins_as_9x(&db).await;
 }

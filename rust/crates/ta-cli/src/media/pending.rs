@@ -595,7 +595,7 @@ impl Pass<'_> {
         }
         match self.db {
             Database::Sqlite(pool) => {
-                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                let mut tx = ta_db::begin_write(pool).await?;
                 apply!(tx);
             }
             Database::Postgres(pool) => {

@@ -57,6 +57,21 @@ impl Tx {
         let mut applied = false;
         let snapshot = wire::snapshot(m, expanded);
         let incoming = &snapshot["raw_data"];
+        // Read everything stored before the first write. The caller then leaves
+        // out a damaged row (Error::Invalid) without undoing a half-made edit.
+        let observed = ta_messages::observed_snapshot_states(incoming);
+        let mut newest = json!({});
+        for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
+            if observed.get(kind).is_none() {
+                continue;
+            }
+            let latest: Option<(String,)> = rows!(self,fetch_optional,
+                "SELECT payload FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND kind=$4
+                 ORDER BY observed_at DESC,id DESC LIMIT 1",a,c,i,kind);
+            if let Some((payload,)) = latest {
+                newest[kind] = serde_json::from_str(&payload).map_err(|_| Error::Invalid)?;
+            }
+        }
         if let Some(remote) = edit_date {
             if Some(remote) == edited {
                 if hidden.is_none() {
@@ -120,19 +135,6 @@ impl Tx {
                 }
             }
         }
-        let observed = ta_messages::observed_snapshot_states(incoming);
-        let mut newest = json!({});
-        for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
-            if observed.get(kind).is_none() {
-                continue;
-            }
-            let latest: Option<(String,)> = rows!(self,fetch_optional,
-                "SELECT payload FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND kind=$4
-                 ORDER BY observed_at DESC,id DESC LIMIT 1",a,c,i,kind);
-            if let Some((payload,)) = latest {
-                newest[kind] = serde_json::from_str(&payload).map_err(|_| Error::Invalid)?;
-            }
-        }
         let plan = ta_messages::snapshot_plan(&raw, &newest, &observed);
         for (kind, payload) in plan.rows {
             run!(self,"INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
@@ -159,6 +161,27 @@ impl Tx {
     }
 
     async fn version(
+        &mut self,
+        key: Key,
+        text: Option<&str>,
+        since: Time,
+        raw: &Value,
+    ) -> Result<()> {
+        // As in 9.x, a version that cannot be stored costs only itself.
+        run!(self, "SAVEPOINT message_version");
+        if let Err(e) = self.write_version(key, text, since, raw).await {
+            run!(self, "ROLLBACK TO SAVEPOINT message_version");
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version ({e}); message update continues"
+            );
+        }
+        run!(self, "RELEASE SAVEPOINT message_version");
+        Ok(())
+    }
+
+    async fn write_version(
         &mut self,
         Key {
             account: a,

@@ -88,6 +88,16 @@ fn candidates(
         .collect()
 }
 
+/// As in 9.x, this costs only that supergroup. It is saved as followed, so
+/// the next run captures it.
+pub(crate) fn not_captured(e: &CaptureError) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Could not capture a followed supergroup: {e}"
+    );
+}
+
 impl<S: Source> TelegramClient<'_, S> {
     // Run after the writer commits the last partial batch. That makes a service
     // action first observed in this sweep as useful as a previously stored one.

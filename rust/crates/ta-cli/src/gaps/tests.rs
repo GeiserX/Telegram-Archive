@@ -285,6 +285,38 @@ async fn failed_transaction_rolls_back_a_whole_batch_and_leaves_retryable_interv
     assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6]);
 }
 
+/// Each error that the summary counts has its line of 9.x
+/// (telegram_backup.py:3624, :3633, :3656 and :3674).
+#[tokio::test]
+async fn every_counted_error_of_a_gap_fill_is_one_line() {
+    let f = Fixture::new(&[1, 8]).await;
+    f.seed(1, 19, &[1]).await;
+    f.seed(1, 20, &[-100]).await;
+    f.seed(1, 21, &[]).await;
+    // An id that is no number: chat 20 has it after another id, chat 21 alone.
+    for chat in [20, 21] {
+        sqlx::query("INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES(1,$1,'x',CURRENT_TIMESTAMP,0,1)")
+            .bind(chat)
+            .execute(f.pool())
+            .await
+            .unwrap();
+    }
+    let log = ta_say::capture();
+    let scan = f.scan([(1, 8, Err(Error::Client.into()))]);
+    let report = scan.run(None).await.unwrap();
+    let mut lines = log.take();
+    lines.retain(|line| !line.starts_with("INFO "));
+    lines.sort();
+    let expected = [
+        "ERROR - telegram_archive.telegram_backup -     Error filling gap (size 7): client request failed",
+        "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to detect gaps for chat: archive database operation failed",
+        "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to get entity for chat: Telegram connection interrupted",
+        "WARNING - telegram_archive.telegram_backup - Gap-fill: could not probe the leading range: archive database operation failed",
+    ];
+    assert_eq!(lines, expected);
+    assert_eq!(report.errors, expected.len());
+}
+
 #[tokio::test]
 async fn strict_threshold_and_leading_holes_are_report_only() {
     let mut f = Fixture::new(&[5, 8]).await;
@@ -2807,6 +2839,7 @@ mod parity_1029 {
                 media_bytes: vec![],
             },
         };
+        let log = ta_say::capture();
         let report = scan.run(Some(GROUP)).await.unwrap();
         let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
             .fetch_one(pool)
@@ -2818,6 +2851,16 @@ mod parity_1029 {
         );
         assert_eq!(report.total_recovered, 129);
         assert_eq!(report.errors, 1);
+        let start =
+            "ERROR - telegram_archive.telegram_backup - Gap-fill: could not store a map preview: ";
+        let lines = log.take();
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with(start)).count(),
+            1,
+            "{lines:?}"
+        );
+        // The summary below goes to its own writer again.
+        drop(log);
         let stats: String =
             sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
                 .fetch_one(pool)
@@ -3092,7 +3135,7 @@ mod parity_1029 {
 }
 
 #[path = "../../../ta-db/tests/people/mod.rs"]
-mod people;
+pub(crate) mod people;
 
 /// A page that gap-fill reads carries the same people as a backup page.
 async fn people_of_a_gap(db: Database) {

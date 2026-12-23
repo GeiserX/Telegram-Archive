@@ -153,7 +153,7 @@ impl std::fmt::Display for DisabledDelivery {
             }
             Self::ViewerPush => "Viewer push disabled: check VIEWER_HOST and VIEWER_PORT",
             Self::Transcription => {
-                "Immediate transcription disabled: check the TRANSCRIPTION_* settings"
+                "Immediate transcription disabled: check the TRANSCRIPTION_* settings and SSL_CERT_FILE"
             }
         })
     }

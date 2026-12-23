@@ -4,7 +4,7 @@ use crate::{Store, TelegramClient, mapping, transport::Source};
 use chrono::{NaiveDateTime, Utc};
 use ta_backup::Result;
 use ta_db::Database;
-use ta_db::Stamp;
+use ta_db::{Stamp, begin_write};
 use ta_telegram::{PeerRef, tl::enums as e};
 
 impl Store {
@@ -41,6 +41,7 @@ impl Store {
             is_closed=0,is_pinned=0,is_hidden=0,updated_at=excluded.updated_at";
         let now = Utc::now().naive_utc();
         with_pool!(self.db, pool, {
+            let mut tx = begin_write(pool).await?;
             sqlx::query(SQL)
                 .bind(self.account)
                 .bind(chat)
@@ -48,8 +49,9 @@ impl Store {
                 .bind(title)
                 .bind(Stamp(date))
                 .bind(Stamp(now))
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         });
         Ok(())
     }
@@ -64,9 +66,9 @@ impl<S: Source> TelegramClient<'_, S> {
     }
 
     /// The number of topics stored.
-    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) -> usize {
+    pub(super) async fn infer_topics(&mut self, chat: i64, peer: PeerRef) -> Result<usize> {
         if peer.id.bot_api_dialog_id() != Some(chat) {
-            return 0;
+            return Ok(0);
         }
         // Release the database connection before asking for any root messages.
         let Ok(ids) = self.store.topic_ids(chat).await else {
@@ -75,7 +77,7 @@ impl<S: Source> TelegramClient<'_, S> {
                 "telegram_backup",
                 "Could not read forum topic IDs for inference."
             );
-            return 0;
+            return Ok(0);
         };
         let mut found = 0;
         for id in ids {
@@ -85,8 +87,13 @@ impl<S: Source> TelegramClient<'_, S> {
             let Ok(root) = i32::try_from(id) else {
                 continue;
             };
-            let Ok(Some(message)) = self.source.lookup_message(peer, root).await else {
-                continue;
+            let message = match self.source.lookup_message(peer, root).await {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(err) => {
+                    crate::ends(&err)?;
+                    continue;
+                }
             };
             if message.id() != root {
                 continue;
@@ -117,7 +124,7 @@ impl<S: Source> TelegramClient<'_, S> {
                 found += 1;
             }
         }
-        found
+        Ok(found)
     }
 }
 
