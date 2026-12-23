@@ -3402,6 +3402,55 @@ async fn a_photo_that_is_gone_keeps_its_marker() {
     }
 }
 
+fn not_downloaded(cause: &str) -> String {
+    format!("ERROR - telegram_archive.telegram_backup - Error downloading media: {cause}")
+}
+
+/// A disk error has one line with its kind, in the sweep and in the gap fill.
+/// A FloodWait has its own line, and the end of the run is reported there.
+#[tokio::test]
+async fn a_file_that_fails_for_another_cause_is_one_line() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let full = || RpcError::File(std::io::ErrorKind::StorageFull.into());
+    let cases: [(Failure, Option<&str>); 6] = [
+        (full, Some("I/O error (StorageFull)")),
+        (
+            || RpcError::Flood {
+                seconds: 900,
+                premium: false,
+            },
+            None,
+        ),
+        (|| RpcError::Unauthorized, None),
+        (|| RpcError::CodeExpired, None),
+        (|| RpcError::Stopped, None),
+        (|| RpcError::Store, None),
+    ];
+    for (error, cause) in cases {
+        for gap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            let source = Fake {
+                save_error: Some(error),
+                ..Default::default()
+            };
+            let log = ta_say::capture();
+            if gap {
+                gap_transfer(&source, peer(), 4, &file, &config.media, &path)
+                    .await
+                    .unwrap_err();
+            } else {
+                transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+                    .await
+                    .unwrap_err();
+            }
+            let expected: Vec<_> = cause.map(not_downloaded).into_iter().collect();
+            assert_eq!(log.take(), expected);
+        }
+    }
+}
+
 /// Each failed attempt has its line, and the last one says that it was the last.
 #[tokio::test(start_paused = true)]
 async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
@@ -3454,7 +3503,15 @@ async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
                 "WARNING - telegram_archive.telegram_backup - {expected} (attempt {n}/3); retrying"
             )
         };
-        assert_eq!(log.take(), [line(1), line(2), last.into()]);
+        let cause = if last == late {
+            "I/O error (TimedOut)".into()
+        } else {
+            reason(&RpcError::Short)
+        };
+        assert_eq!(
+            log.take(),
+            [line(1), line(2), last.into(), not_downloaded(&cause)]
+        );
     }
 }
 
@@ -3494,6 +3551,7 @@ async fn a_download_with_an_expired_reference_logs_each_refresh() {
                     "WARNING - telegram_archive.telegram_backup - Media still unavailable after 2 attempt(s) ({}); leaving it for a future backup run",
                     reason(&RpcError::RefreshFile)
                 ),
+                not_downloaded(&reason(&RpcError::RefreshFile)),
             ]
         );
     }

@@ -145,7 +145,25 @@ pub fn refreshable(error: &Error) -> bool {
 }
 
 // The lines about one attempt of a download, at the levels of 9.16.2
-// (telegram_backup.py:5132-5187). The last attempt has its own line.
+// (telegram_backup.py:5132-5187). The last attempt has its own line, and then
+// the one of a failed file, as in 9.16.2.
+
+/// The file was not downloaded. A FloodWait has its line already, and the
+/// errors that end the run are reported there.
+pub fn download_failed(error: &Error) {
+    if !matches!(
+        error,
+        Error::Flood { .. }
+            | Error::Stopped
+            | Error::Cancelled
+            | Error::WrongAccount
+            | Error::Unauthorized
+            | Error::CodeExpired
+            | Error::Store
+    ) {
+        ta_backup::download_failed(crate::reason(error));
+    }
+}
 
 /// The download stopped early.
 pub fn stopped_early(attempt: u64, tries: u64) {
@@ -161,6 +179,7 @@ pub fn stopped_early(attempt: u64, tries: u64) {
             "telegram_backup",
             "Media download stopped early on all {tries} attempt(s); leaving it for a future backup run"
         );
+        download_failed(&Error::Short);
     }
 }
 
@@ -178,6 +197,7 @@ pub fn timed_out(seconds: i64, attempt: u64, tries: u64) {
             "telegram_backup",
             "Media download timed out after {seconds}s on attempt {attempt}/{tries}; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)"
         );
+        download_failed(&Error::File(std::io::ErrorKind::TimedOut.into()));
     }
 }
 
@@ -206,6 +226,7 @@ pub fn unavailable(error: &Error, tries: u64) {
         "Media still unavailable after {tries} attempt(s) ({}); leaving it for a future backup run",
         crate::reason(error)
     );
+    download_failed(error);
 }
 
 pub(crate) fn inaccessible(error: &Error) -> bool {
@@ -403,6 +424,31 @@ pub(crate) async fn transfer_with_stop(
     cdn: Option<&Options>,
     stop: &mut bool,
 ) -> Result<()> {
+    let mut said = false;
+    let done = attempts(
+        source, peer, message, original, path, config, cdn, stop, &mut said,
+    )
+    .await;
+    done.inspect_err(|e| {
+        if !said {
+            download_failed(e);
+        }
+    })
+}
+
+/// `said`: the last attempt has its lines.
+#[allow(clippy::too_many_arguments)]
+async fn attempts(
+    source: &impl Source,
+    peer: PeerRef,
+    message: i64,
+    original: &Attachment,
+    path: &Path,
+    config: &MediaConfig,
+    cdn: Option<&Options>,
+    stop: &mut bool,
+    said: &mut bool,
+) -> Result<()> {
     let id = i32::try_from(message).map_err(|_| Error::Invalid("message"))?;
     let size = original.download.expected_bytes.ok_or(Error::Size)?;
     let options = DownloadOptions {
@@ -453,6 +499,7 @@ pub(crate) async fn transfer_with_stop(
                 }
                 stopped_early(attempt, policy.max_attempts);
                 if !more {
+                    *said = true;
                     return Err(Error::Short);
                 }
             }
@@ -481,12 +528,14 @@ pub(crate) async fn transfer_with_stop(
                     policy.max_attempts,
                 );
                 if !more {
+                    *said = true;
                     return Err(Error::Disconnected);
                 }
             }
             Some(Err(Error::Short)) => {
                 stopped_early(attempt, policy.max_attempts);
                 if !more {
+                    *said = true;
                     return Err(Error::Short);
                 }
             }
@@ -553,6 +602,7 @@ pub(crate) async fn transfer_with_stop(
             }
             Some(Err(e)) => {
                 if refreshable(&e) {
+                    *said = true;
                     unavailable(&e, policy.max_attempts);
                 }
                 return Err(e);

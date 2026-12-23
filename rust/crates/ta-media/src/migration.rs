@@ -230,9 +230,19 @@ fn migrate_one(shared: &Path, src: &Path, links: &[Link]) -> io::Result<bool> {
     Ok(created)
 }
 
+/// Closing the file does not release the lock while a child process still has
+/// a copy of it between fork and exec. Unlock on every way out.
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // Lock a stable entry before inspecting the marker or taking a snapshot.
 // Otherwise another run could adopt a new shard before its creator rolls back.
-fn migration_lock(shared: &Path) -> io::Result<fs::File> {
+fn migration_lock(shared: &Path) -> io::Result<Lock> {
     #[cfg(unix)]
     let lock = fs::File::open(shared)?;
     #[cfg(not(unix))]
@@ -243,7 +253,7 @@ fn migration_lock(shared: &Path) -> io::Result<fs::File> {
         .truncate(false)
         .open(shared.join(".ta-migrate.lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
-    Ok(lock)
+    Ok(Lock(lock))
 }
 
 fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
@@ -354,6 +364,17 @@ mod tests {
         let chat = root.join("7/doc");
         symlink(format!("../_shared/{}/other", &hash[..2]), &chat).unwrap();
         (shared, bucket, chat)
+    }
+
+    // The second handle is what a child holds between fork and exec.
+    #[test]
+    fn a_finished_migration_leaves_no_lock_to_a_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = migration_lock(dir.path()).unwrap();
+        let _child = lock.0.try_clone().unwrap();
+        assert!(migration_lock(dir.path()).is_err());
+        drop(lock);
+        assert!(migration_lock(dir.path()).is_ok());
     }
 
     #[test]

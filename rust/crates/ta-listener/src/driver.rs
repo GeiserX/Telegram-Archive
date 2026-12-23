@@ -285,10 +285,10 @@ impl Retry {
     /// Wait for the next try. True if a stop request came first. Any other
     /// error, and the one after the last pause, goes back to the caller.
     async fn stopped(&mut self, e: Error, stop: impl Future<Output = ()>) -> Result<bool> {
-        use ta_backup::Error::{Database, Disconnected, Locked, Storage};
+        use ta_backup::Error::{Database, Disconnected, Io, Locked, Storage};
         let archive = matches!(
             e,
-            Error::Database | Error::Writer(Database | Disconnected | Locked | Storage)
+            Error::Database | Error::Writer(Database | Disconnected | Locked | Storage | Io(_))
         );
         let Some(&pause) = self.pauses.next().filter(|_| archive) else {
             return Err(e);
@@ -767,6 +767,19 @@ mod tests {
         let cut = Cut::new(&queued, true);
         assert!(cut.completes(&text_message(50, false, "The north lot.", ""), (7, 2)));
         assert!(!cut.completes(&text_message(50, false, "A north lot.", ""), (7, 2)));
+    }
+
+    #[tokio::test]
+    async fn a_disk_error_is_tried_again_and_a_refused_login_is_not() {
+        let disk = Error::Writer(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        for (error, again) in [
+            (disk, true),
+            (Error::Writer(ta_backup::Error::Unauthorized), false),
+        ] {
+            let mut retry = Retry::new(&[0.0]);
+            let stopped = retry.stopped(error, std::future::pending()).await;
+            assert_eq!(matches!(stopped, Ok(false)), again, "{stopped:?}");
+        }
     }
 
     /// Without a request there is no answer: the journal must keep the text.

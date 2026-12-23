@@ -54,8 +54,12 @@ pub enum Error {
     Locked,
     #[error("media storage operation failed")]
     Storage,
+    /// Only the kind: the text of the system can hold a path.
+    #[error("I/O error ({0:?})")]
+    Io(std::io::ErrorKind),
     #[error("incomplete document")]
     ShortDownload,
+    /// The client keeps the cause. For a file it has logged it.
     #[error("client request failed")]
     Client,
     /// Telegram asks for a wait that is too long, or asked too often.
@@ -94,10 +98,17 @@ impl From<sqlx::Error> for Error {
     }
 }
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::Storage
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.kind())
     }
 }
+
+/// 9.16.2's line for a file that was not downloaded (telegram_backup.py:5707).
+/// The cause holds no path and no name.
+pub fn download_failed(cause: impl std::fmt::Display) {
+    ta_say::say!(Error, "telegram_backup", "Error downloading media: {cause}");
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

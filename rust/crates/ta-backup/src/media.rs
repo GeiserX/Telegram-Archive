@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Archive, Client, Document, Error, Prepared, Result, store::Prior};
+use crate::{Archive, Client, Document, Error, Prepared, Result, download_failed, store::Prior};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -862,8 +862,12 @@ impl Archive {
         })
         .await
         .map_err(|_| Error::Storage)?;
-        let Ok((dest, existing, missing, kept)) = setup else {
-            return Ok(Download::Pending(None));
+        let (dest, existing, missing, kept) = match setup {
+            Ok(ready) => ready,
+            Err(e) => {
+                download_failed(e);
+                return Ok(Download::Pending(None));
+            }
         };
         match existing {
             Ok(Some(file)) => {
@@ -873,7 +877,10 @@ impl Archive {
                 });
             }
             Ok(None) => {}
-            Err(_) => return Ok(Download::Pending(missing)),
+            Err(e) => {
+                download_failed(e);
+                return Ok(Download::Pending(missing));
+            }
         }
         for _ in 0..tries {
             // The transport owns reference refresh and RPC retries. Retry
@@ -882,11 +889,17 @@ impl Archive {
                 match Stage::receive(dest.staging()?, client, chat, item.message.id, doc).await {
                     Ok(verified) => verified,
                     Err(Error::ShortDownload) => continue,
-                    Err(Error::Client | Error::Storage) => break,
+                    // The client has logged the cause.
+                    Err(Error::Client) => return Ok(Download::Pending(missing)),
+                    Err(e @ (Error::Storage | Error::Io(_))) => {
+                        download_failed(e);
+                        return Ok(Download::Pending(missing));
+                    }
                     Err(error) => return Err(error),
                 };
             if !dest.accepts(&hash) {
-                break;
+                download_failed("the file differs from the recorded one");
+                return Ok(Download::Pending(missing));
             }
             let duplicate = if dest.deduplicate {
                 self.duplicate(&hash).await?
@@ -899,9 +912,13 @@ impl Archive {
                     .map_err(|_| Error::Storage)?;
             return Ok(match published {
                 Ok(file) => Download::Stored(file),
-                Err(_) => Download::Pending(missing),
+                Err(e) => {
+                    download_failed(e);
+                    Download::Pending(missing)
+                }
             });
         }
+        download_failed(Error::ShortDownload);
         Ok(Download::Pending(missing))
     }
 }
@@ -924,7 +941,7 @@ mod tests {
         std::os::unix::fs::symlink("../_shared/01/a.bin", &path).unwrap();
         let log = ta_say::capture();
         assert!(place_link(&path, &shared, &target).is_err());
-        let line = "WARNING - telegram_archive.telegram_backup - Could not restore the file behind a broken media link: media storage operation failed";
+        let line = "WARNING - telegram_archive.telegram_backup - Could not restore the file behind a broken media link: I/O error (NotFound)";
         assert_eq!(log.take(), [line]);
         fs::write(&target, b"abc").unwrap();
         place_link(&path, &shared, &target).unwrap();

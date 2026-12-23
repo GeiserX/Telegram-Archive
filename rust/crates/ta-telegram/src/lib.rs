@@ -238,9 +238,9 @@ impl Backup<'_> {
         self
     }
 
-    /// The caller waits out each flood wait above the ceiling, and logs it.
-    pub fn hand_back_floods(mut self) -> Self {
-        self.retry.backoff.hands_back = true;
+    /// Whether the caller waits out each flood wait above the ceiling, and logs it.
+    pub fn hand_back_floods(mut self, on: bool) -> Self {
+        self.retry.backoff.hands_back = on;
         self
     }
 

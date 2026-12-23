@@ -38,7 +38,8 @@ impl Maps for Reader<'_> {
             zoom: 15,
             scale: 2,
         };
-        let source = self.source.only_short_floods();
+        // A longer wait stops the command, so the request itself logs it.
+        let source = self.source.only_short_floods().hand_back_floods(false);
         let dc = match source.webfile_dc().await {
             Ok(dc) => dc,
             Err(e @ Error::Flood { .. }) => return Err(e),

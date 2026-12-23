@@ -313,7 +313,15 @@ async fn a_stop_does_not_wait_for_a_file() {
 async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
     let refused = "Error downloading media: ";
     let unstored = "Error storing a downloaded file: archive operation failed";
-    for (fails, start) in [(true, refused), (false, unstored)] {
+    type Fails = Option<fn() -> ta_telegram::Error>;
+    let cases: [(Fails, Option<&str>); 4] = [
+        (Some(|| rpc(400, "FILE_REFERENCE_EXPIRED")), Some(refused)),
+        (None, Some(unstored)),
+        // The request itself has the line of a FloodWait.
+        (Some(flood), None),
+        (Some(|| ta_telegram::Error::Stopped), None),
+    ];
+    for (fails, start) in cases {
         let temp = tempfile::tempdir().unwrap();
         let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
         let (mut l, p) = setup(&cfg).await;
@@ -324,7 +332,7 @@ async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
         .await
         .unwrap();
         let mut files = Slow::new(1);
-        files.fails = fails.then_some(|| rpc(400, "FILE_REFERENCE_EXPIRED"));
+        files.fails = fails;
         let log = ta_say::capture();
         let feed = [vec![new(doc(12345))]];
         let said = beside(&mut l, &files, feed, async {
@@ -333,9 +341,12 @@ async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
             log::problems(&log)
         })
         .await;
-        let start = format!("ERROR - telegram_archive.listener - {start}");
-        assert!(said.len() == 1 && said[0].starts_with(&start), "{said:?}");
-        assert!(!said[0].contains("secret"), "{said:?}");
+        assert_eq!(said.len(), usize::from(start.is_some()), "{said:?}");
+        for (line, start) in said.iter().zip(start) {
+            let start = format!("ERROR - telegram_archive.listener - {start}");
+            assert!(line.starts_with(&start), "{line}");
+            assert!(!line.contains("secret"), "{line}");
+        }
         assert_eq!(scalar(&p, DONE).await, 0);
     }
 }

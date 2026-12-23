@@ -1984,6 +1984,55 @@ async fn failed_files_commit_with_history_and_leave_the_pending_budget_intact() 
     assert_eq!(std::fs::read_dir(dir.path().join("44")).unwrap().count(), 0);
 }
 
+/// 9.16.2's one line for a file that the disk refuses, with the kind of the
+/// error. A failure of the client has its line there.
+#[tokio::test]
+async fn a_file_that_the_disk_refuses_is_one_line_with_its_kind() {
+    enum Case {
+        Blocked,
+        Fails(Error),
+        Short,
+        Client,
+    }
+    let kind = |k| Case::Fails(Error::Io(k));
+    for (case, cause) in [
+        (Case::Blocked, Some("I/O error (AlreadyExists)")),
+        (
+            kind(std::io::ErrorKind::StorageFull),
+            Some("I/O error (StorageFull)"),
+        ),
+        (Case::Short, Some("incomplete document")),
+        (Case::Client, None),
+    ] {
+        let (_, pool, dir, archive) = setup().await;
+        let mut client = Transport::new(vec![attachment(7, 71)]);
+        client.metadata = Some(metadata(71, None));
+        match case {
+            Case::Blocked => std::fs::write(dir.path().join("44"), b"").unwrap(),
+            Case::Fails(e) => client.downloads.push_back(Err(e)),
+            Case::Client => client.downloads.push_back(Err(Error::Client)),
+            Case::Short => client
+                .downloads
+                .extend((0..4).map(|_| Err(Error::ShortDownload))),
+        }
+        let log = ta_say::capture();
+        archive
+            .sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let mut said = log.take();
+        said.retain(|line| line.contains("download"));
+        let line =
+            |c| format!("ERROR - telegram_archive.telegram_backup - Error downloading media: {c}");
+        assert_eq!(said, cause.map(line).into_iter().collect::<Vec<_>>());
+        let row: (i32, i32) = sqlx::query_as("SELECT downloaded,download_attempts FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row, (0, 0));
+    }
+}
+
 #[tokio::test]
 async fn cancellation_during_download_rolls_back_the_batch() {
     let (_, pool, _dir, archive) = setup().await;

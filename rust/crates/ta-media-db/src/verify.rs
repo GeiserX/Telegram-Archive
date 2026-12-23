@@ -136,9 +136,28 @@ pub async fn verify_media(
                 continue;
             }
             let dest = broken.as_deref().unwrap_or(&path);
+            let mut fetched = false;
             let result = replace_file(db, &visible, row, dest, replace, |file| {
-                fetch(row, message, file)
+                let state = fetch(row, message, file);
+                fetched = state == Fetch::Complete;
+                state
             });
+            // The callback logs its own failures. These are the ones of a
+            // complete download, at the levels of 9.16.2
+            // (telegram_backup.py:2878-2883).
+            match &result {
+                Ok(Fetch::Failed) if fetched => ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Failed to re-download media for message"
+                ),
+                Err(e) => ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Error re-downloading media for message: {e}"
+                ),
+                Ok(_) => {}
+            }
             match result {
                 Ok(Fetch::Complete) => {
                     report.redownloaded += 1;
@@ -360,7 +379,7 @@ fn stage(
         return Ok(Fetch::Failed);
     }
     let Some((before, _)) = before else {
-        publish_new(tmp, dest).map_err(|_| Error::Storage)?;
+        publish_new(tmp, dest)?;
         wait(save(db, row, size, &hash))?;
         return Ok(Fetch::Complete);
     };
@@ -370,10 +389,9 @@ fn stage(
     }
     match replace_committed(dest, tmp, &before, || wait(save(db, row, size, &hash)))? {
         Replaced::Committed => Ok(Fetch::Complete),
-        Replaced::RolledBack(e) => Err(e),
         // A missed CAS can mean another writer replaced the row and its
         // file. Its file stays; the old bytes never go over it.
-        Replaced::NotRestored(_) => Ok(Fetch::Failed),
+        Replaced::RolledBack(e) | Replaced::NotRestored(e) => Err(e),
         Replaced::Changed | Replaced::BackupKept => Err(Error::Storage),
     }
 }

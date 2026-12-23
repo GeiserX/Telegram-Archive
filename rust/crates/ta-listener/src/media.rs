@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use ta_backup::Document;
 use ta_media::download::{DownloadError, Publication};
-use ta_telegram::{Download, tl::enums as e};
+use ta_telegram::{Download, Error, tl::enums as e};
 use tokio::fs;
 
 pub(super) struct Attachment {
@@ -38,7 +38,7 @@ pub enum Failure {
     Task,
     #[error("I/O error ({0:?})")]
     Io(std::io::ErrorKind),
-    #[error("{}", .0.describe())]
+    #[error("{}", ta_capture::reason(.0))]
     Telegram(#[from] ta_telegram::Error),
     #[error(transparent)]
     Client(#[from] ta_backup::Error),
@@ -289,6 +289,17 @@ impl Attachment {
                 ta_say::say!(Warn, "listener", "{}", Failure::NoFile);
                 return None;
             }
+            // A FloodWait has its line already, and the errors that end the
+            // listener are reported there, as with `ta_capture::download_failed`.
+            Err(Failure::Telegram(
+                Error::Flood { .. }
+                | Error::Stopped
+                | Error::Cancelled
+                | Error::WrongAccount
+                | Error::Unauthorized
+                | Error::CodeExpired
+                | Error::Store,
+            )) => return None,
             Err(e) => {
                 ta_say::say!(Error, "listener", "Error downloading media: {e}");
                 return None;

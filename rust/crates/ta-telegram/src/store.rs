@@ -270,7 +270,7 @@ fn protect(dir: &Path, destination: &Path) {
     }
 }
 
-fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File, Option<NewStore>)> {
+fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, Lease, Option<NewStore>)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
     let mut new = None;
@@ -333,7 +333,8 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File, Option<NewS
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => warn_unlocked(dir),
         Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
     }
-    still_at(&lock, &marker)?;
+    let lock = Lease(lock);
+    still_at(&lock.0, &marker)?;
     if let Some(new) = &mut new {
         new.db = Some(files.open(&db)?.metadata()?);
     }
@@ -524,7 +525,7 @@ impl Store {
         Ok(())
     }
 
-    async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
+    async fn connect(path: &Path, lock: Lease, fresh: bool) -> Result<Self> {
         let mut db = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
@@ -636,7 +637,7 @@ impl Store {
             existing: !fresh,
             key_refused: AtomicBool::new(false),
             routing: RwLock::new(data),
-            _lock: Lease(lock),
+            _lock: lock,
         })
     }
 
@@ -1086,7 +1087,7 @@ mod lock_tests {
     }
 
     /// A new store that its login keeps, and its lock.
-    fn prepare_kept(dir: &Path) -> File {
+    fn prepare_kept(dir: &Path) -> Lease {
         let (_, lock, new) = prepare(dir, true).unwrap();
         new.unwrap().pending.store(true, Ordering::Relaxed);
         lock
@@ -1211,6 +1212,19 @@ mod lock_tests {
         LOCK_ERROR.with(|e| e.set(None));
         assert!(matches!(opened, Err(Error::Store)), "{:?}", opened.err());
         assert!(!unlocked(&dir));
+    }
+
+    /// [resume] takes the lock again at once, to put back a damaged session.
+    /// The second handle is what a child holds between fork and exec.
+    #[tokio::test]
+    async fn a_store_that_does_not_open_leaves_no_lock_to_a_child_process() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("damaged");
+        let (path, lock, _new) = prepare(&dir, true).unwrap();
+        let _child = lock.0.try_clone().unwrap();
+        fs::write(&path, b"no database").unwrap();
+        assert!(Store::connect(&path, lock, false).await.is_err());
+        assert!(prepare(&dir, false).is_ok());
     }
 
     /// Control: a lock another handle holds still refuses.
