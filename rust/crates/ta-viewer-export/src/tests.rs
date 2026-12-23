@@ -508,7 +508,7 @@ async fn late_failures_abort_body() {
 async fn bounded_writes_stop_on_disconnect() {
     let (tx, mut rx) = mpsc::channel(2);
     let writer = tokio::task::spawn_blocking(move || {
-        let mut output = Output(tx, Duration::from_secs(60));
+        let mut output = Output(tx, Duration::from_secs(60), false);
         output.write_all(&vec![1; ta_export::CHUNK * 5])
     });
     assert_eq!(rx.recv().await.unwrap().len(), PIECE);
@@ -610,13 +610,17 @@ async fn json_and_html_exports_share_three_places() {
 async fn an_export_ends_when_its_client_takes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let limits = Limits {
-        piece: Duration::from_millis(300),
+        piece: Duration::from_secs(3),
         ..limits()
     };
     let (db, router) = crowded(dir.path(), &limits).await;
     for path in [JSON, HTML] {
+        let start = std::time::Instant::now();
         let mut body = stalled(&router, path).await;
         all_free(&limits).await;
+        // One limit, not a second one for what was still in a buffer.
+        let waited = start.elapsed();
+        assert!(waited < limits.piece * 2, "{path}: {waited:?}");
         // The client sees that the file is not complete.
         let end = loop {
             match piece(&mut body).await {

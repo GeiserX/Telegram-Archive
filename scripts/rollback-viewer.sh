@@ -48,6 +48,7 @@ fi
 # tests/test_rollback_scripts_python_floor.py checks.
 image=$(python3 -I - "$viewer" <<'PY'
 import json
+import os
 import re
 import subprocess
 import sys
@@ -64,8 +65,15 @@ login = r"[A-Za-z0-9_.~%-]+(?::[A-Za-z0-9_.~%-]*)?"
 server = re.fullmatch(r"postgres(?:ql)?(?:\+asyncpg)?://" + login + r"@([A-Za-z0-9.-]+)(?::[0-9]+)?/([A-Za-z0-9_-]+)", url)
 file = re.fullmatch(r"sqlite(?:\+aiosqlite)?:///(/?[A-Za-z0-9_./-]+)", url)
 place = ": host %s, database %s" % server.groups() if server else ": " + file.group(1) if file else ""
-names = "DB_TYPE DATABASE_PATH DATABASE_DIR DB_PATH POSTGRES_HOST POSTGRES_PORT POSTGRES_DB".split()
-shown = ", ".join(name + "=" + env[name] for name in names if env.get(name))
+# Without a DATABASE_URL: the same order as resolve_database_url in
+# prepare_viewer_rollback.py.
+names = "DB_TYPE POSTGRES_HOST POSTGRES_PORT POSTGRES_DB".split()
+postgres = ", ".join(name + "=" + env[name] for name in names if env.get(name))
+folder = "/data/backups" if env.get("BACKUP_PATH") is None else env["BACKUP_PATH"]
+in_folder = os.path.join(env.get("DATABASE_DIR") or folder, "telegram_backup.db")
+paths = [env.get("DATABASE_PATH"), env.get("DATABASE_DIR") and in_folder, env.get("DB_PATH"), in_folder]
+is_postgres = (env.get("DB_TYPE") or "").lower() in ("postgresql", "postgres")
+shown = postgres if is_postgres else "a SQLite database: " + next(filter(None, paths))
 sys.stderr.write("Compose project: %s\n" % project.get("name", "unknown"))
 sys.stderr.write("Database of the viewer: %s\n" % (kind + " database set by DATABASE_URL" + place if url else shown))
 print(service["image"])

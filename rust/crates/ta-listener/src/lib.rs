@@ -269,6 +269,9 @@ impl<'a> Listener<'a> {
     /// The downloads of live files, once, for a caller of `drive` or `apply`
     /// that runs them beside it. Until somebody takes them, each file downloads
     /// in turn with its message. `run` takes them itself.
+    ///
+    /// Only `drive` stores the rest of a long text and releases the webhook
+    /// that waits for it. With `apply` alone, only files are recorded.
     pub fn file_downloads(&mut self) -> Option<FileDownloads<'a>> {
         self.files.worker.take()
     }
