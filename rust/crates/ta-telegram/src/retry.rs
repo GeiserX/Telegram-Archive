@@ -80,24 +80,31 @@ pub(super) struct Attempts {
 }
 
 tokio::task_local! {
-    /// The end of the last wait that the parts of one file logged.
-    static LOGGED: Cell<Option<Instant>>;
+    /// The end of the last wait of each kind that the parts of one file logged.
+    static LOGGED: Cell<[Option<Instant>; 3]>;
 }
 
 /// The parts of one file wait at the same time. Log that wait once.
 pub(super) async fn together<T>(parts: impl Future<Output = T>) -> T {
-    LOGGED.scope(Cell::new(None), parts).await
+    LOGGED.scope(Cell::new([None; 3]), parts).await
 }
 
-fn already_logged(end: Instant) -> bool {
+fn already_logged(error: &Error, lost: bool, end: Instant) -> bool {
+    // A line about one kind of wait must not hide another kind.
+    let kind = match error {
+        Error::Flood { .. } => 0,
+        _ if lost => 1,
+        _ => 2,
+    };
     LOGGED
         .try_with(|logged| {
+            let mut ends = logged.get();
             // The jitter of two equal waits differs by less than two seconds.
-            let same = logged
-                .get()
+            let same = ends[kind]
                 .is_some_and(|last| Instant::now() < last && end <= last + Duration::from_secs(2));
             if !same {
-                logged.set(Some(end));
+                ends[kind] = Some(end);
+                logged.set(ends);
             }
             same
         })
@@ -309,7 +316,9 @@ impl Attempts {
         let Some(deadline) = Instant::now().checked_add(duration) else {
             return Err(error);
         };
-        let logged = !retry.backoff.silent && already_logged(deadline);
+        // A short wait has no line, so it cannot stand for the wait of another part.
+        let short = minimum.is_some_and(|wait| retry.backoff.is_short(wait));
+        let logged = !retry.backoff.silent && !short && already_logged(&error, lost, deadline);
         match error {
             _ if logged => {}
             Error::Flood { seconds, .. } => self.log_flood(seconds, duration),

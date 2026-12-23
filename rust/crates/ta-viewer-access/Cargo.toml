@@ -33,5 +33,5 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 [dev-dependencies]
 ta-db = { path = "../ta-db", features = ["test-log"] }
 ta-clock = { path = "../ta-clock", features = ["test-clock"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5", features = ["util"] }

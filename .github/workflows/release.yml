@@ -46,7 +46,7 @@ jobs:
     # required reviewers are the approval step.
     environment:
       name: pypi
-      url: https://pypi.org/project/archive-tg/
+      url: https://pypi.org/project/telegram-archive/
     permissions:
       contents: read
       id-token: write
@@ -68,7 +68,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Require one checked wheel per project and platform
+      - name: Require every platform wheel and the archive-tg wheel
         run: python rust/packaging/wheel.py check --all-targets dist/*.whl
 
       - name: Record build provenance for the wheels
@@ -78,21 +78,19 @@ jobs:
 
       - name: Separate the projects for Trusted Publishing
         run: |
-          mkdir dist/archive-tg dist/telegram-archive
+          mkdir dist/telegram-archive dist/archive-tg
+          mv dist/telegram_archive-*.whl dist/telegram-archive/
           mv dist/archive_tg-*.whl dist/archive-tg/
-          if [[ "$GITHUB_REF_NAME" == v10.* ]]; then
-            mv dist/telegram_archive-*.whl dist/telegram-archive/
-          fi
+
+      # First, because archive-tg depends on this exact version.
+      - name: Publish telegram-archive
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/telegram-archive
+          skip-existing: true
 
       - name: Publish archive-tg
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/archive-tg
-          skip-existing: true
-
-      - name: Publish telegram-archive
-        if: startsWith(github.ref_name, 'v10.')
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: dist/telegram-archive
           skip-existing: true

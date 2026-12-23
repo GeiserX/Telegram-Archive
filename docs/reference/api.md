@@ -8,9 +8,9 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - Chats are addressed by an opaque `ref`, never by the Telegram chat id. Get refs from `GET /api/chats`.
 - Request bodies are JSON. Send `Content-Type: application/json`.
 - The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
-- Flags are JSON booleans. `edit_hide` can also be `null`. A 64-bit Telegram id, such as a chat's `avatar_photo_id`, is a string of digits, because a JSON number above 2^53 is rounded in a browser. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
+- Flags are JSON booleans, except `edit_hide` on message routes, which stays `0`, `1` or `null` (`edit_hide` is a JSON boolean only in the `/ws/updates` `edit` frame). A 64-bit Telegram id, such as a chat's `avatar_photo_id`, is a string of digits, because a JSON number above 2^53 is rounded in a browser. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
-The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. `info.version` comes from `pyproject.toml` at build time; when built without the manifest, it uses `TA_APP_VERSION` if set and otherwise falls back to `CARGO_PKG_VERSION`. The `/docs` (Swagger UI) and `/redoc` pages work under the viewer's content security policy using bundled same-origin scripts. The document lists paths, query parameters and request bodies on 11 paths, but it has no response shapes and no permission rules. Use this page for those.
+The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. `info.version` comes from `pyproject.toml` at build time; when built without the manifest, it uses `TA_APP_VERSION` if set and otherwise falls back to `CARGO_PKG_VERSION`. The `/docs` (Swagger UI) and `/redoc` pages serve a working API browser from local assets under `/docs/assets/*`, also without a login (block them at the proxy if you do not want them public). The document lists paths, query parameters, request bodies on 11 paths and validation-error schemas (`HTTPValidationError`), but it has no success response shapes and no permission rules. Use this page for those.
 
 ## Authentication
 
@@ -103,7 +103,7 @@ A share link in the browser carries the token as `#token=<value>`. The web app r
 {"authenticated": true, "auth_required": true, "role": "viewer", "username": "alice", "no_download": false}
 ```
 
-Proxy users also get `"proxy_auth": true`. When no login mode is configured, the answer carries `"setup_required": true`.
+Proxy users also get `"proxy_auth": true`. When no login mode is configured, the answer carries `"setup_required": true`. A caller with no session gets `"oidc_enabled": true` or `false` when password login is on and the request did not come through the auth proxy.
 
 ### Log out
 
@@ -123,7 +123,7 @@ The master can end other people's sessions through the admin routes. See [End se
 
 | Level | Who passes | Routes |
 |-------|-----------|--------|
-| Public | Anyone | `GET /`, `GET /sw.js`, `/static/*`, `GET /api/health`, `GET /api/auth/check`, `GET /api/push/config`, `GET /api/notifications/settings`, `POST /api/login`, `POST /api/logout`, `POST /auth/token`, `/docs`, `/redoc`, `/openapi.json` |
+| Public | Anyone | `GET /`, `GET /sw.js`, `/static/*`, `GET /api/health`, `GET /api/auth/check`, `GET /api/push/config`, `GET /api/notifications/settings`, `POST /api/login`, `POST /api/logout`, `POST /auth/token`, `GET /api/oidc/login` and `GET /api/oidc/callback` (when OIDC is configured), `/docs`, `/docs/assets/*`, `/redoc`, `/openapi.json` |
 | Any login | master, viewer, share token, anonymous | Accounts, chat list, folders, stats, search, tags, change feed, transcription status, push subscriptions |
 | Chat entitlement | Any login that can see the chat | Every route with `{chat_ref}` in the path |
 | Master only | The master login or a proxy admin | `/api/status`, `/api/stats/refresh`, `/api/admin/*`, `/media/open/*`, `/media/open-path/*` |
@@ -163,13 +163,13 @@ curl -s -b jar.txt http://localhost:8000/api/status
 
 ```json
 {
-  "backup": {"last_run": "2026-09-28T03:00:12", "in_progress": false},
-  "stats_calculated_at": "2026-09-28T00:00:05",
+  "backup": {"last_run": "2026-09-28T03:00:12Z", "in_progress": false},
+  "stats_calculated_at": "2026-09-28T00:00:05Z",
   "listeners": [
     {
       "account_id": 1,
       "active": true,
-      "active_since": "2026-09-27T18:04:40",
+      "active_since": "2026-09-27T18:04:40Z",
       "last_update_at": "2026-09-28T09:41:12.503118+00:00",
       "deletions_blocked": 0,
       "last_rate_limit_at": null
@@ -200,7 +200,7 @@ All of these need any login.
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
 | `GET /api/accounts` | None | `{accounts: [{id, label}]}`. `label` is `TG_ACCOUNT_<N>_LABEL` when set; otherwise `default` for the first account and `account<N>` for the others. |
-| `GET /api/chats` | `limit` default 50, 1 to 1000. `offset`. `search` matches the title, the first or last name, the full "first last" name, or the username with or without a leading `@`. `archived` true or false. `folder_id`. | `{chats, total, limit, offset, has_more}`. Each chat carries `ref`, `avatar_url`, `accounts`, `account_deleted_at` and `preview`, its newest message for the list's second line. See [The chat list preview](#the-chat-list-preview) and [Deleted accounts](#deleted-accounts). |
+| `GET /api/chats` | `limit` default 50, 1 to 1000. `offset`. `search` matches the title, the first or last name, the full "first last" name, or the username with or without a leading `@`. `archived` true or false. `folder_id`. | `{chats, total, limit, offset, has_more}`, ordered newest `last_message_date` first (chats with no messages last). Each chat carries `ref`, `avatar_url`, `accounts`, `account_deleted_at` and `preview`, its newest message for the list's second line. See [The chat list preview](#the-chat-list-preview) and [Deleted accounts](#deleted-accounts). |
 | `GET /api/chats/{chat_ref}` | None | One chat in the shape of a list row, without `preview` |
 | `GET /api/folders` | None | `{folders}` with chat counts limited to what the caller can see |
 | `GET /api/archived/count` | None | `{count}` |
@@ -230,7 +230,7 @@ Example:
 ```json
 "preview": {
   "message_id": 1288,
-  "date": "2026-09-30T08:57:00",
+  "date": "2026-09-30T08:57:00Z",
   "text": "Perfect, save me a seat",
   "sender": "Esme",
   "kind": "text",
@@ -246,10 +246,10 @@ All of these need a login that can see the chat.
 
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
-| `GET /api/chats/{chat_ref}/messages` | `limit` default 50, 1 to 500. `offset`. `search`. `topic_id`. `deleted_only` and `edited_only`, default false. Cursor: `before_date` plus `before_id`, `before_id` alone, or `after_id`. See [Paging through messages](#paging-through-messages). | A JSON array of messages, newest first |
+| `GET /api/chats/{chat_ref}/messages` | `limit` default 50, 1 to 500. `offset`. `search`. `topic_id`. `deleted_only` and `edited_only`, default false. Cursor: `before_date` plus `before_id`, `after_date` (paired with `after_id` for later pages), `before_id` alone, or `after_id` alone. See [Paging through messages](#paging-through-messages). | A JSON array of messages, newest first |
 | `GET /api/chats/{chat_ref}/messages/{message_id}/versions` | `limit` default 100, up to 500 | Earlier versions of an edited message, newest first: `[{chat_id, message_id, text, date, captured_at, source, entities, rich_message}]`, with `media` on a version whose photo or file an edit replaced. See [Message versions](#message-versions) |
 | `GET /api/chats/{chat_ref}/pinned` | None | Pinned messages, newest first, each with the `snapshots`, `reactions`, `removed_reactions`, `reaction_history` and `reaction_history_omitted` the messages route gives it |
-| `GET /api/chats/{chat_ref}/messages/by-date` | `date` as `YYYY-MM-DD`. `timezone` as an IANA name, optional; defaults to the viewer's configured timezone. `topic_id`. | The first message on or after local midnight of that day, or 404 |
+| `GET /api/chats/{chat_ref}/messages/by-date` | `date` as `YYYY-MM-DD`. `timezone` as an IANA name, optional; defaults to the viewer's configured timezone. `topic_id`. | The first message on or after local midnight of that day; if none, the last message before that day. Answers 404 only when the chat (or topic) has no messages |
 | `GET /api/chats/{chat_ref}/messages/dates` | `month` as `YYYY-MM` and `timezone`, both required. `topic_id`. | `{month, timezone, topic_id, dates: ["YYYY-MM-DD", ...]}` |
 | `GET /api/chats/{chat_ref}/topics` | None | `{topics}` for a forum chat |
 | `GET /api/chats/{chat_ref}/stats` | None | `{chat_id, messages, media_files, total_size_bytes, total_size_mb, first_message_date, last_message_date, deleted_messages, edited_messages}`, cached for 60 seconds. `deleted_messages` counts the messages deleted in Telegram that the archive kept, `edited_messages` the messages edited at least once |
@@ -264,9 +264,9 @@ curl -s -b jar.txt \
   'http://localhost:8000/api/chats/<ref>/messages?limit=200&before_date=2026-09-01T10:15:00&before_id=48213'
 ```
 
-A lone `before_id=N` returns messages with ids below N. `after_id=N` returns messages with ids above N.
+To page forward from a timestamp `T`, pass `after_date=T` for the first window, then pass the newest message's `date` and `id` as `after_date` and `after_id` for later pages so imported messages whose ids and dates are out of order are not skipped (forward pages are returned newest first). A lone `before_id=N` returns messages with ids below N, and a lone `after_id=N` returns messages with ids above N.
 
-`deleted_only=true` keeps only the messages deleted in Telegram that the archive kept, the rows with `is_deleted` set to 1, newest first. It works with or without `search`: without it you get every kept deletion of the chat, with it the deletions that match. It combines with `topic_id` and the cursors like the other filters. It is a read and stays inside the chat the ref names, so a viewer restricted to some chats or accounts, or a share link, gets the same 404 for another chat as without it.
+`deleted_only=true` keeps only the messages deleted in Telegram that the archive kept, the rows with `is_deleted` set to `true`, newest first. It works with or without `search`: without it you get every kept deletion of the chat, with it the deletions that match. It combines with `topic_id` and the cursors like the other filters. It is a read and stays inside the chat the ref names, so a viewer restricted to some chats or accounts, or a share link, gets the same 404 for another chat as without it.
 
 ```bash
 curl -s -b jar.txt \
@@ -335,8 +335,8 @@ All of these need any login. Results cover only chats the caller can see.
 
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
-| `GET /api/search/messages` | `q` required, 1 to 500 characters. `limit` default 20, up to 100. `offset` up to 5000. | `{query, limit, offset, has_more, indexed, results}` |
-| `GET /api/tags/{tag}` | `scope` is `chat`, `mine` or `all`, default `all`. `chat_ref`, required with `scope=chat`. `limit` default 50, up to 200. `offset`. | `{tag, results, has_more, truncated}` |
+| `GET /api/search/messages` | `q` required, 1 to 500 characters. `limit` default 20, up to 100. `offset` up to 5000. | `{query, limit, offset, has_more, indexed, total, total_capped, results}` (`total` and `total_capped` appear on the first page, `offset=0`, and are `null` after it) |
+| `GET /api/tags/{tag}` | `scope` is `chat`, `mine` or `all`, default `all`. `chat_ref`, required with `scope=chat`. `limit` default 50, up to 200. `offset`. | `{tag, results, has_more, truncated, total, total_capped}` (`total` and `total_capped` appear on the first page, `offset=0`, and are `null` after it) |
 | `GET /api/changes` | `since` ISO, inclusive. `cursor` from `next_cursor`, to page older. `before` ISO, exclusive (older date-only bound). `limit` default 50, up to 200. `chat_ref` for one chat. `reactions=true` adds reactions taken back. | `{changes, next_cursor, next_before}` |
 
 `/api/search/messages` is a word-prefix full-text search across chats, newest first. Each result has `id`, `date`, `text`, `sender_name`, `sender_account_id`, `is_deleted`, `topic_title`, `matched_in` and a `chat` object with `ref`, `title`, `first_name`, `last_name`, `username`, `type`, `is_forum`, `account_deleted_at`, `avatar_url` and `account_id`, the archived account the chat belongs to (the same number `GET /api/chats` gives as `account_id`). 9.x sent no `account_id` in a hit.
@@ -347,7 +347,7 @@ All of these need any login. Results cover only chats the caller can see.
 curl -s -b jar.txt 'http://localhost:8000/api/tags/%23holiday?scope=all&limit=50'
 ```
 
-`/api/changes` lists deletions, edits and new transcripts, newest first, and with `reactions=true` the reactions taken back. Each change has `kind`, `date`, `cursor`, `chat` with `ref`, `title` and `type`, `message_id` and `sender_name`, plus:
+`/api/changes` lists deletions, edits and new transcripts, newest first, and with `reactions=true` the reactions taken back. It does not list new messages: to poll for new messages since `T`, page `GET /api/chats` (ordered newest `last_message_date` first) until `last_message_date` is older than `T`, then read each newer chat with `GET /api/chats/{chat_ref}/messages?after_date=T` for the first window and the `after_date` + `after_id` cursor for later pages (forward pages are returned newest first). Each change has `kind`, `date`, `cursor`, `chat` with `ref`, `title` and `type`, `message_id` and `sender_name`, plus:
 
 | `kind` | Extra fields |
 |--------|-------------|
@@ -488,14 +488,14 @@ So every transcript in the file names a media listed in the same file, on its me
 {
   "id": 1270,
   "text": "",
-  "edit_date": "2026-10-01T10:40:00",
+  "edit_date": "2026-10-01T10:40:00Z",
   "media": [
     {"media_id": "-1001900000001_1270_voice_v1", "type": "voice", "file_name": "1270_second.ogg",
      "file_size": 9000, "mime_type": "audio/ogg", "width": null, "height": null, "duration": 9}
   ],
   "versions": [
     {
-      "text": "", "date": "2026-10-01T10:38:00", "captured_at": "2026-10-01T10:40:00",
+      "text": "", "date": "2026-10-01T10:38:00Z", "captured_at": "2026-10-01T10:40:00Z",
       "source": "listener", "entities": null, "rich_message": null,
       "media": [
         {"media_id": "-1001900000001_1270_voice", "type": "voice", "file_name": "1270_first.ogg",
@@ -600,13 +600,13 @@ The viewer closes a socket with 4001 `Session revoked` when its session ends: lo
 | Method and path | Login | Purpose |
 |-----------------|-------|---------|
 | `GET /api/push/config` | Public | `{mode, enabled, vapid_public_key}` |
-| `GET /api/notifications/settings` | Public | `{enabled, mode, websocket_url: "/ws/updates"}` |
+| `GET /api/notifications/settings` | Public | `{enabled, mode, websocket_url: "/ws/updates"}`, or `{"enabled": false, "reason": "Not authenticated"}` when logged out with password login on (see below) |
 | `POST /api/push/subscribe` | Any | Register a Web Push subscription |
 | `POST /api/push/unsubscribe` | Any | Remove a Web Push subscription |
 
 `/api/notifications/settings` answers `{"enabled": false, "reason": "Not authenticated"}` when password login is on and the cookie is missing or expired.
 
-`POST /api/push/subscribe` takes `{endpoint, keys: {p256dh, auth}, chat_ref}`, with `chat_ref` optional to follow one chat. It answers 400 unless `PUSH_NOTIFICATIONS=full`, 400 for an invalid endpoint, and 400 when the body sends `chat_id` instead of `chat_ref`. On success it answers `{"status": "subscribed", "chat_ref": ...}`. `POST /api/push/unsubscribe` takes `{endpoint}` and answers `{"status": "unsubscribed"}` or `{"status": "not_found"}`. It answers 400 `Push notifications not enabled` when push is off.
+`POST /api/push/subscribe` takes `{endpoint, keys: {p256dh, auth}, chat_ref}`, with `chat_ref` optional to follow one chat. It answers 400 unless `PUSH_NOTIFICATIONS=full`, 400 for an invalid endpoint, 400 `{"detail": "Invalid subscription keys"}` when `p256dh` is not an uncompressed P-256 public key (65 bytes) or `auth` is not 16 bytes (both base64url-encoded), and 400 when the body sends `chat_id` instead of `chat_ref`. On success it answers `{"status": "subscribed", "chat_ref": ...}`. `POST /api/push/unsubscribe` takes `{endpoint}` and answers `{"status": "unsubscribed"}` or `{"status": "not_found"}`. It answers 400 `Push notifications not enabled` when push is off.
 
 ## Administration
 
@@ -642,7 +642,7 @@ curl -s -b jar.txt -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"id": 3, "username": "alice", "allowed_accounts": null, "allowed_chat_refs": ["<ref1>", "<ref2>"], "is_active": 1, "no_download": 0}
+{"id": 3, "username": "alice", "allowed_accounts": null, "allowed_chat_refs": ["<ref1>", "<ref2>"], "is_active": true, "no_download": false}
 ```
 
 `PUT` takes any of the same fields. It answers 400 when the body changes nothing and 404 for an unknown id.
@@ -665,7 +665,7 @@ curl -s -b jar.txt -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"id": 5, "label": "family", "token": "<64 hex characters>", "allowed_chat_refs": ["<ref1>"], "no_download": 1, "expires_at": "2026-12-31T23:59:59", "created_at": "2026-09-28T10:00:00"}
+{"id": 5, "label": "family", "token": "<64 hex characters>", "allowed_chat_refs": ["<ref1>"], "no_download": true, "expires_at": "2026-12-31T23:59:59Z", "created_at": "2026-09-28T10:00:00Z"}
 ```
 
 !!! warning "The token is shown once"
@@ -730,17 +730,18 @@ These routes serve other parts of the system. Clients should not call them.
 
 ## Errors and headers
 
-Errors come back as `{"detail": "..."}`.
+Errors come back as `{"detail": "..."}`, except 422 validation errors where `detail` is a list of error objects with `loc`, `msg` and `type` (for example `{"detail": [{"loc": ["query", "q"], "msg": "...", "type": "..."}]}`).
 
 | Status | Meaning |
 |--------|---------|
-| 400 | Bad JSON, a missing field or an invalid parameter |
+| 400 | Bad JSON, a missing or invalid body field, an unrecognised hashtag in `/api/tags/{tag}`, or `scope=chat` without `chat_ref` |
 | 401 | Not logged in, or wrong credentials or token |
 | 403 | Master only, `X-Viewer-Only` set, or downloads disabled for this login |
 | 404 | Not found, including chats the caller may not see |
 | 409 | A name clash, or a transcript that cannot be made |
 | 413 | A transcription callback body over 256 KiB |
 | 415 | `/media/open` on a type the viewer does not show inline |
+| 422 | Missing or invalid query or path parameter (`detail` is a list of `{loc, msg, type}` objects) |
 | 429 | Login rate limit, or a transcript ask limit. Comes with `Retry-After` on transcript asks |
 | 500 | Any other failure. On data routes, this includes a missing database table, a read-only database (SQLite code 8) or a full disk (SQLite code 13) on either SQLite or PostgreSQL (9.15.1 returned 503 for every SQLite `OperationalError`). The detail is `Internal server error`, with three exceptions. `POST /api/push/subscribe` answers `Failed to store subscription` when storing the subscription fails. `/media/open/*` and `/media/open-path/*` say why the command did not run: its template was refused, it failed to start or it exited with an error status. `POST /internal/push` answers `Internal push processing failed` |
 | 503 | Database unreachable, locked, busy or hitting a disk I/O error (SQLite code 10), database errors on authentication routes (including `POST /auth/token`), `POST /api/push/unsubscribe`, and pre-write checks on `POST /api/push/subscribe`, or no login mode configured |

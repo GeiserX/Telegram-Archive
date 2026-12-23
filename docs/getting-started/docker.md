@@ -16,8 +16,8 @@ docker run --rm --network none ta-backup:local --help
 
 | Service | Image | Default command |
 | --- | --- | --- |
-| `telegram-backup` | `drumsergio/archive-tg:10.0.0` | `archive-tg schedule` |
-| `telegram-viewer` | `drumsergio/archive-tg-viewer:10.0.0` | `archive-tg viewer` |
+| `telegram-backup` | `drumsergio/telegram-archive:10.0.0` | `archive-tg schedule` |
+| `telegram-viewer` | `drumsergio/telegram-archive-viewer:10.0.0` | `archive-tg viewer` |
 
 The images run as UID 1000. The backup checks its heartbeat, and the viewer checks the response from `/api/health`. A healthy process can still be pointed at the wrong archive, so check the accounts and chat counts after setup.
 
@@ -30,7 +30,7 @@ Install Docker with Compose 2.24 or later. The stock file uses optional `env_fil
 Nothing in the archive deletes data on its own, so the data directory only grows. Plan for:
 
 - Media takes the most space: every photo, video, voice note, sticker and document from every chat you back up, up to `MAX_MEDIA_SIZE_MB`. The default limit is 100 MB. With the default `DEDUPLICATE_MEDIA=true`, a file shared by several chats of one account is stored once.
-- The database grows with every message. The archive keeps the earlier text of every edited message. By default it also keeps deleted messages and only marks them as deleted.
+- The database grows with every message. The archive keeps the earlier text of every edited message. It also keeps the messages that are deleted in Telegram later. With `LISTEN_DELETIONS=true` and the real-time listener running, the default `DELETION_MODE=soft` marks them as deleted. `DELETION_MODE=hard` removes them instead.
 - Thumbnails in `media/.thumbs` are a cache. You can delete them, and the viewer rebuilds them.
 - An import copies the export's media into the archive, so it needs that much free space again.
 - The upgrade from 7.x needs free space of three times the database file plus its `-wal` file.
@@ -135,6 +135,25 @@ The viewer receives an explicit list of settings from the Compose project enviro
 
 The containers use `BACKUP_PATH=/data/backups`. Both must resolve the same database. When changing a setting, recreate the containers with `docker compose up -d`. A restart alone keeps the previous environment. Use [the environment reference](../reference/environment-variables.md) to check the default and role of each name.
 
+The backup reads all of `.env` and `telegram.env`. The viewer gets only the names in its own `environment:` block. The viewer can also use these settings, but a value in `.env` alone does not reach it:
+
+- `DATABASE_TIMEOUT` and `DB_ECHO`
+- `ENABLE_NOTIFICATIONS`
+- `HEALTHCHECK_URL`
+- `MAX_WS_CONNECTIONS` and `MAX_WS_SUBSCRIPTIONS_PER_CONNECTION`
+- `MEDIA_MAX_DOWNLOAD_ATTEMPTS`
+- `STATS_CALCULATION_HOUR`
+- `THUMBNAIL_CACHE_DIR`
+
+To use one, add a line to the block:
+
+```yaml
+services:
+  telegram-viewer:
+    environment:
+      STATS_CALCULATION_HOUR: ${STATS_CALCULATION_HOUR:-3}
+```
+
 ### Optional services
 
 The three commented-out services are:
@@ -169,13 +188,13 @@ Create private, role-specific environment files using the examples. Include the 
 ```bash
 docker network create telegram-archive
 docker run --rm --env-file .env --env-file telegram.env -v "$PWD/data:/data" \
-  drumsergio/archive-tg:10.0.0 migrate
+  drumsergio/telegram-archive:10.0.0 migrate
 docker run -d --name telegram-viewer --network telegram-archive \
   --env-file viewer.env -v "$PWD/data/backups:/data/backups" -p 127.0.0.1:8000:8000 \
-  drumsergio/archive-tg-viewer:10.0.0
+  drumsergio/telegram-archive-viewer:10.0.0
 docker run -d --name telegram-backup --network telegram-archive \
   --env-file .env --env-file telegram.env -v "$PWD/data:/data" \
-  -e VIEWER_HOST=telegram-viewer -e VIEWER_PORT=8000 drumsergio/archive-tg:10.0.0
+  -e VIEWER_HOST=telegram-viewer -e VIEWER_PORT=8000 drumsergio/telegram-archive:10.0.0
 ```
 
 For a new installation, complete [Telegram login](telegram-login.md) before starting the scheduler. Docker’s `--env-file` passes quote marks through literally. Use plain values without inline comments.
@@ -188,4 +207,16 @@ docker compose down
 
 This removes the containers and the network and keeps `./data`. With the optional PostgreSQL service, `docker compose down -v` also removes the `postgres_data` volume.
 
-The Telegram login stays valid until you end it. In Telegram, open **Settings > Devices** and terminate the backup's session. Then delete `./data` if you no longer want the archive. To move the archive to another machine instead, copy `./data/backups`, `./data/session`, `.env`, `telegram.env` if present, secret files, `docker-compose.yml` and any PostgreSQL dump as described in [Backing up the archive](../operations/backup-and-restore.md), and never run both machines at once.
+The Telegram login stays valid until you end it. In Telegram, open **Settings > Devices** and terminate the backup's session.
+
+To remove the archive data, configuration files and downloaded images as well:
+
+```bash
+sudo rm -rf data
+rm -f .env telegram.env
+docker image rm drumsergio/telegram-archive:10.0.0 drumsergio/telegram-archive-viewer:10.0.0
+```
+
+`sudo` is needed on Linux because `./data` is owned by UID 1000 (the Colima setup in step 3 does not need `sudo`). `.env` and `telegram.env` hold the viewer password and Telegram API settings, so remove them if you are retiring the host.
+
+To move the archive to another machine instead, copy `./data/backups`, `./data/session`, `.env`, `telegram.env` if present, secret files, `docker-compose.yml` and any PostgreSQL dump as described in [Backing up the archive](../operations/backup-and-restore.md), and never run both machines at once.

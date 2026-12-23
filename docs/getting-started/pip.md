@@ -1,8 +1,8 @@
 # Install from PyPI
 
-The `archive-tg` wheel installs the native program, viewer assets and the `telegram_archive` Python package. Both `archive-tg` and `telegram-archive` run the same program through 10.x. For an existing installation, start with [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100).
+The `telegram-archive` package installs the native program, viewer assets and the `telegram_archive` Python package. Both `archive-tg` and `telegram-archive` run the same program through 10.x. For an existing installation, start with [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100).
 
-Both PyPI projects ship the same files and commands throughout 10.x. Install just one. To upgrade 9.x in place, use `python -m pip install -U "telegram-archive<11"`. To switch to `archive-tg`, uninstall `telegram-archive` first. See [Upgrading a pip install](../operations/upgrading.md#upgrading-a-pip-install).
+To upgrade 9.x in place, use `python -m pip install -U "telegram-archive<11"`. See [Upgrading a pip install](../operations/upgrading.md#upgrading-a-pip-install).
 
 ## Availability
 
@@ -24,11 +24,13 @@ Without them, no command fails. Videos get no thumbnail, and transcription sends
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "archive-tg==10.0.0"
+python -m pip install "telegram-archive==10.0.0"
 archive-tg --version
 ```
 
 On Windows use `.venv\Scripts\Activate.ps1` in PowerShell. The version must be `10.0.0`.
+
+The PyPI package `archive-tg` has no files of its own. It installs the same version of `telegram-archive`, which holds the program and both commands. `pip install archive-tg` works, but `pipx` and `uv tool install` need a package with its own commands, so give them `telegram-archive`.
 
 ## Configuration
 

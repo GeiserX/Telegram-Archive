@@ -175,9 +175,10 @@ def expected_native(case: Case, reference: Result) -> Result:
         )
         if reference.stderr != original:
             raise AssertionError("9.x invalid API ID diagnostic changed")
-        return replace(reference, stderr=(
-            b"Stats failed: TELEGRAM_API_ID: expected the numeric API ID from https://my.telegram.org/apps.\n"
-        ))
+        return replace(
+            reference,
+            stderr=(b"Stats failed: TELEGRAM_API_ID: expected the numeric API ID from https://my.telegram.org/apps.\n"),
+        )
     if "stats" in case.args and reference.code == 0:
         out = reference.stdout
         for old, new in (

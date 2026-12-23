@@ -236,7 +236,7 @@ class ComposeTest(unittest.TestCase):
             )
 
     def test_compose_restates_no_settings(self):
-        """Only container wiring is hardcoded; Telegram credentials never appear in environment:."""
+        """Only container wiring is hardcoded. No Telegram value uses its own name in environment:."""
         env_anchors = anchors(self.compose)
         backup_env = environment(self.backup, env_anchors)
         viewer_env = environment(self.viewer, env_anchors)

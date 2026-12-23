@@ -3305,9 +3305,9 @@ async fn a_refused_and_a_broken_socket_are_one_line_each() {
     free().await;
     let mut gone = open_socket(&app, origin).await.unwrap();
     assert_eq!(exchange(&mut gone, sub).await["type"], "subscribed");
-    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE messages SET text=$1")
-        .bind("a".repeat(256 * 1024))
+    // The feed must never see a short text first.
+    let large = INSERT.replace("hello", &"a".repeat(256 * 1024));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(large))
         .execute(&pool)
         .await
         .unwrap();

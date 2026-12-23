@@ -49,6 +49,7 @@ tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync"
 url = "2"
 
 [dev-dependencies]
+clap = "4.6"
 grammers-session = { version = "0.12", default-features = false }
 jiff-tzdb = "1.0"
 ta-say = { path = "../ta-say", features = ["test-log"] }
