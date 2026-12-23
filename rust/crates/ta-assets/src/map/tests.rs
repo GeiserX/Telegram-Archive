@@ -359,7 +359,7 @@ async fn a_missing_map_picture_is_in_the_log() {
         lines,
         [
             "WARNING - telegram_archive.map_preview - Telegram answered a map picture request with no JPEG or PNG",
-            "WARNING - telegram_archive.telegram_backup - Map pictures paused for this run after a FloodWait of 61s; a later run or backfill-details fetches the rest",
+            "WARNING - telegram_archive.telegram_backup - Map pictures paused for this run after a FloodWait of 61s; backfill-details fetches the rest",
             "WARNING - telegram_archive.listener - Map pictures paused for 61s after a FloodWait; backfill-details fetches the rest",
         ]
     );
