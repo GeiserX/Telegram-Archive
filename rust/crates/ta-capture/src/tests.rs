@@ -3019,7 +3019,7 @@ async fn a_backup_empties_no_field_that_a_partial_user_lacks_on_postgres() {
     people_of_a_backup(db).await;
 }
 
-/// Each attempt that is followed by another one says so, the last one not.
+/// Each failed attempt has its line, and the last one says that it was the last.
 #[tokio::test(start_paused = true)]
 async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
     let config = Config::from_map([
@@ -3028,13 +3028,16 @@ async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
     ])
     .unwrap();
     let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
-    for (source, expected) in [
+    let short = "WARNING - telegram_archive.telegram_backup - Media download stopped early on all 3 attempt(s); leaving it for a future backup run";
+    let late = "ERROR - telegram_archive.telegram_backup - Media download timed out after 10s on attempt 3/3; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
+    for (source, expected, last) in [
         (
             Fake {
                 short: usize::MAX,
                 ..Default::default()
             },
             "Media download stopped early",
+            short,
         ),
         (
             Fake {
@@ -3042,6 +3045,7 @@ async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
                 ..Default::default()
             },
             "Media download stopped early",
+            short,
         ),
         (
             Fake {
@@ -3049,6 +3053,7 @@ async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
                 ..Default::default()
             },
             "Media download timed out after 10s",
+            late,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -3061,11 +3066,52 @@ async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
         transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
             .await
             .unwrap_err();
+        let line = |n| {
+            format!(
+                "WARNING - telegram_archive.telegram_backup - {expected} (attempt {n}/3); retrying"
+            )
+        };
+        assert_eq!(log.take(), [line(1), line(2), last.into()]);
+    }
+}
+
+/// A new reference, or the old one again, and the end with its cause.
+#[tokio::test(start_paused = true)]
+async fn a_download_with_an_expired_reference_logs_each_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for (refresh_empty, outcome) in [
+        (
+            false,
+            "Refreshed media reference after a transient error (attempt 1/2); retrying",
+        ),
+        (
+            true,
+            "Could not refresh media reference (attempt 1/2); retrying anyway",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Fake {
+            expired: usize::MAX,
+            refresh: Some(12),
+            refresh_empty,
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("2"))),
+            ..Default::default()
+        };
+        let path = dir.path().join("file");
+        let log = ta_say::capture();
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .unwrap_err();
         assert_eq!(
             log.take(),
-            [1, 2].map(|n| format!(
-                "WARNING - telegram_archive.telegram_backup - {expected} (attempt {n}/3); retrying"
-            ))
+            [
+                format!("INFO - telegram_archive.telegram_backup - {outcome}"),
+                format!(
+                    "WARNING - telegram_archive.telegram_backup - Media still unavailable after 2 attempt(s) ({}); leaving it for a future backup run",
+                    reason(&RpcError::RefreshFile)
+                ),
+            ]
         );
     }
 }

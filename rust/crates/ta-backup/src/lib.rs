@@ -215,6 +215,8 @@ pub trait Client {
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
     /// Called only after a history batch commits. Excludes rows already present.
     fn messages_inserted(&mut self, _count: usize) {}
+    /// Called only after the topics of the last listing commit.
+    fn topics_stored(&mut self) {}
     /// UTC receipt time of the current history result, sampled before any
     /// enrichment or download. Return the original page stamp for every
     /// buffered row, or the result's receipt time for an unbuffered read.
@@ -583,7 +585,17 @@ impl Archive {
             }
         }
         match client.folders().await {
-            Ok(folders) => self.folders(&folders, now).await?,
+            Ok(folders) => {
+                self.folders(&folders, now).await?;
+                if !folders.is_empty() {
+                    ta_say::say!(
+                        Info,
+                        "telegram_backup",
+                        "Backed up {} chat folders",
+                        folders.len()
+                    );
+                }
+            }
             Err(Error::Client) => {
                 ta_say::say!(
                     Warn,
@@ -614,14 +626,15 @@ impl Archive {
             }
             Err(err) => return Err(err),
         };
-        if topics.is_empty() {
-            return Ok(());
+        if !topics.is_empty() {
+            let mut tx = self.writer().await?;
+            for topic in topics {
+                tx.topic(self.account, chat, &topic, now).await?;
+            }
+            tx.commit().await?;
         }
-        let mut tx = self.writer().await?;
-        for topic in topics {
-            tx.topic(self.account, chat, &topic, now).await?;
-        }
-        tx.commit().await
+        client.topics_stored();
+        Ok(())
     }
 
     async fn checkpoint(

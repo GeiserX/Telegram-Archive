@@ -252,6 +252,28 @@ impl Pass<'_> {
         Ok(work.into_values().collect())
     }
 
+    /// Nothing was replaced: the row changed meanwhile, or its key is already
+    /// a version. Only the second one has a line, and a failed look has none.
+    async fn unkept(&self, id: &str) {
+        let taken: sqlx::Result<Option<(i32,)>> = async {
+            Ok(rows!(
+                self.db,
+                fetch_optional,
+                "SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id=$2",
+                self.account,
+                id
+            )?)
+        }
+        .await;
+        if matches!(taken, Ok(Some(_))) {
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not keep replaced media as a version; the row is unchanged"
+            );
+        }
+    }
+
     async fn charge(&self, row: &Item) -> ta_backup::Result<()> {
         execute!(
             self.db,
@@ -507,17 +529,8 @@ impl Pass<'_> {
                     .bind(a).bind(c).bind(i).bind(&row.id).bind(stored).bind(since)
                     .bind(&row.file).bind(&row.name).bind(row.attempts).execute(&mut *$tx).await?;
                 if kept.rows_affected() != 1 {
-                    // The row changed meanwhile, or its key is already a version.
-                    let taken: Option<(i32,)> = sqlx::query_as(
-                        "SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id=$2")
-                        .bind(a).bind(&row.id).fetch_optional(&mut *$tx).await?;
-                    if taken.is_some() {
-                        ta_say::say!(
-                            Warn,
-                            "db.adapter",
-                            "Could not keep replaced media as a version; the row is unchanged"
-                        );
-                    }
+                    let _ = $tx.rollback().await;
+                    self.unkept(&row.id).await;
                     return Ok(false);
                 }
                 let changed = sqlx::query(
@@ -643,10 +656,7 @@ impl Pass<'_> {
             let result = if policy.download_timeout_seconds > 0 {
                 let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
                 let Ok(result) = tokio::time::timeout(limit, save).await else {
-                    if attempt < tries {
-                        let seconds = policy.download_timeout_seconds;
-                        ta_capture::retry_timeout(seconds, attempt, tries);
-                    }
+                    ta_capture::timed_out(policy.download_timeout_seconds, attempt, tries);
                     continue;
                 };
                 result
@@ -655,11 +665,8 @@ impl Pass<'_> {
             };
             match result {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
-                Err(Error::Size) => {
-                    if attempt < tries {
-                        ta_capture::retry_short(attempt, tries);
-                    }
-                }
+                Err(Error::Short) => ta_capture::stopped_early(attempt, tries),
+                Err(Error::Size) => {}
                 Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
                     // side or finds no message keeps the current reference,
@@ -695,6 +702,7 @@ impl Pass<'_> {
                         }
                         Some(next)
                     };
+                    ta_capture::refreshed(refreshed.is_some(), attempt, tries);
                     if let Some(next) = refreshed {
                         fresh = next;
                         request = &fresh.file.download;
@@ -708,7 +716,10 @@ impl Pass<'_> {
                 // Exhausted retries are a transfer failure, as in 9.x, also
                 // when no refresh found the message. A changed attachment
                 // above is not.
-                Err(error) if ta_capture::refreshable(&error) => return Err(Error::Size),
+                Err(error) if ta_capture::refreshable(&error) => {
+                    ta_capture::unavailable(&error, tries);
+                    return Err(Error::Size);
+                }
                 Err(err) => return Err(err),
                 Ok(_) => return Err(Error::Size),
             }
@@ -1049,7 +1060,13 @@ impl Pass<'_> {
                 let replies = match source.lookup(chat, batch).await {
                     Ok(replies) => replies,
                     Err(err) if stop(&err) => return Err(err.into()),
-                    Err(_) => {
+                    Err(err) => {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Cannot access chat for pending media retry: {}",
+                            ta_capture::reason(&err)
+                        );
                         report.failed += batch.iter().map(|id| items[id].len()).sum::<usize>();
                         continue;
                     }

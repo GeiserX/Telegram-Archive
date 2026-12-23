@@ -50,9 +50,12 @@ async fn a_backup_logs_its_progress_in_the_words_of_9x() {
             "INFO - telegram_archive.telegram_backup - Backing up 1 dialogs after filtering",
             "INFO - telegram_archive.telegram_backup - No additional archived dialogs to back up",
             "INFO - telegram_archive.telegram_backup - [1/1] Backing up",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Resolved 1 topic emojis",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Processed 2 messages...",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 3 new messages",
             "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Resolved 1 topic emojis",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
             "INFO - telegram_archive.telegram_backup - Backing up chat folders...",
         ]
@@ -69,6 +72,7 @@ async fn a_run_without_a_forum_still_says_that_it_checks_the_topics() {
         said[2..],
         [
             "INFO - telegram_archive.telegram_backup - [1/1] Backing up",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Processed 2 messages...",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 3 new messages",
             "INFO - telegram_archive.telegram_backup - Checking for forum topics...",
             "INFO - telegram_archive.telegram_backup - Backing up chat folders...",
@@ -103,12 +107,14 @@ async fn only_log_chat_titles_puts_a_title_in_the_log() {
     archived.archived = true;
     let (_, said) = sweep(Fake::default(), &[("LOG_CHAT_TITLES", "true")], archived).await;
     assert_eq!(
-        said[..5],
+        said[..7],
         [
             "INFO - telegram_archive.telegram_backup - Backing up 0 dialogs after filtering",
             "INFO - telegram_archive.telegram_backup - Backing up 1 additional archived dialogs...",
             "INFO - telegram_archive.telegram_backup -   [Archived 1/1]: \"Forum\"",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Resolved 1 topic emojis",
             "INFO - telegram_archive.telegram_backup -   \u{2192} Backed up 2 forum topics via API",
+            "INFO - telegram_archive.telegram_backup -   \u{2192} Processed 2 messages...",
             "INFO - telegram_archive.telegram_backup -     \u{2192} Backed up 3 new messages",
         ]
     );
@@ -252,7 +258,11 @@ async fn a_partial_rich_message_logs_its_cause() {
         let (result, said) = sweep(source, &NONE, forum_dialog()).await;
         assert_eq!(result.unwrap().messages, 2);
         let expected = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: Telegram RPC 400: CHANNEL_PRIVATE";
-        assert_eq!(said.iter().filter(|l| *l == expected).count(), count, "{said:?}");
+        assert_eq!(
+            said.iter().filter(|l| *l == expected).count(),
+            count,
+            "{said:?}"
+        );
     }
 }
 
@@ -263,16 +273,83 @@ fn a_reason_gives_no_path() {
     assert_eq!(reason(&file.into()), "I/O error (Other)");
 }
 
-#[test]
-fn broken_shared_links_are_one_warning_with_a_count() {
+/// The count of the full batches of a chat, not of its new rows.
+#[tokio::test]
+async fn each_full_batch_logs_the_running_count() {
+    let rows = (1..=5).map(|id| raw(id).into()).collect();
+    let (_, said) = sweep(scripted(rows), &NONE, forum_dialog()).await;
+    let said: Vec<_> = said.iter().filter(|l| l.contains("Processed")).collect();
+    let line = |n| {
+        format!("INFO - telegram_archive.telegram_backup -   \u{2192} Processed {n} messages...")
+    };
+    assert_eq!(said, [&line(2), &line(4)]);
+}
+
+/// Topics that the archive did not store are not said to be backed up.
+#[tokio::test]
+async fn topics_are_backed_up_only_when_the_archive_has_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "CREATE TRIGGER full BEFORE INSERT ON forum_topics BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map(NONE).unwrap();
+    let mut client = client(Fake::default(), &db, archive.account_id(), &config);
     let log = ta_say::capture();
-    broken_links(2);
+    client.run(&archive).await.unwrap_err();
     let said = log.take();
-    assert_eq!(said.len(), 1);
-    assert!(
-        said[0].starts_with(
-            "WARNING - telegram_archive.telegram_backup - This run met 2 downloaded media file(s)"
-        ) && said[0].contains("archive-tg check-media"),
-        "{said:?}"
-    );
+    assert!(said.iter().any(|l| l.contains("Resolved 1")), "{said:?}");
+    assert!(!said.iter().any(|l| l.contains("Backed up")), "{said:?}");
+}
+
+/// The second run meets a stored file whose link points at nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn broken_shared_links_are_one_warning_with_a_count() {
+    let temp = tempfile::tempdir().unwrap();
+    let media_path = temp.path().join("media");
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let mut row = raw(4);
+    row.media = Some(media(12));
+    for (verify, count) in [("false", 0), ("false", 1), ("true", 0)] {
+        let archive = Archive::open(db.clone(), media_path.clone(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let config = Config::from_map([("VERIFY_MEDIA", verify)]).unwrap();
+        let rows = vec![row.clone().into()];
+        let mut client = client(scripted(rows), &db, archive.account_id(), &config);
+        let log = ta_say::capture();
+        client.run(&archive).await.unwrap();
+        let said = log.take();
+        let warned: Vec<_> = said.iter().filter(|l| l.contains("_shared")).collect();
+        assert_eq!(warned.len(), count, "{said:?}");
+        assert!(
+            warned.iter().all(|l| l.starts_with(
+                "WARNING - telegram_archive.telegram_backup - This run met 1 downloaded media file(s)"
+            ) && l.contains("archive-tg check-media")),
+            "{said:?}"
+        );
+        std::fs::remove_dir_all(media_path.join("_shared")).unwrap();
+        std::fs::create_dir(media_path.join("_shared")).unwrap();
+        sqlx::raw_sql(
+            "UPDATE sync_status SET last_message_id=0; UPDATE chats SET last_synced_message_id=0;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 }

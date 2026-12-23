@@ -35,7 +35,8 @@ use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 use transport::Source;
 pub use transport::{
-    RefreshPolicy, passing as refresh_failure_passes, refreshable, retry_short, retry_timeout,
+    RefreshPolicy, passing as refresh_failure_passes, refreshable, refreshed, stopped_early,
+    timed_out, unavailable,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -136,14 +137,7 @@ pub async fn sweep(
         });
     let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
     let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
-    let verify = client.config.base.verify_media;
-    let result = client.run(&archive).await;
-    // VERIFY_MEDIA checks and repairs every row, so it has nothing to add.
-    let met = archive.broken_links();
-    if met > 0 && !verify {
-        broken_links(met);
-    }
-    result
+    client.run(&archive).await
 }
 
 fn broken_links(met: usize) {
@@ -279,6 +273,8 @@ struct History {
     received: Option<chrono::NaiveDateTime>,
     ready: VecDeque<(Mapped, HistoryMetadata, Option<Location>)>,
     batch_len: usize,
+    /// Rows of this chat in the full batches stored so far.
+    processed: usize,
     maps: Vec<Location>,
     current: Option<(i64, Attachment)>,
     metadata: Option<HistoryMetadata>,
@@ -306,6 +302,8 @@ struct TelegramClient<'a, S> {
     /// `download_to` sets it, right before it returns Error::Interrupted.
     flood: Option<u32>,
     rich_paused: Option<Instant>,
+    /// Topics that Telegram listed in full and the writer has not stored yet.
+    listed_topics: Option<usize>,
     descriptions_paused: bool,
     progress: progress::Progress,
     previews: Previews,
@@ -342,6 +340,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             failure: None,
             flood: None,
             rich_paused: None,
+            listed_topics: None,
             descriptions_paused: false,
             progress: Default::default(),
             previews: Previews::history(),
@@ -349,6 +348,16 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     }
 
     async fn run(&mut self, archive: &Archive) -> std::result::Result<Report, CaptureError> {
+        let result = self.passes(archive).await;
+        // VERIFY_MEDIA checks and repairs every row, so it has nothing to add.
+        let met = archive.broken_links();
+        if met > 0 && !self.config.base.verify_media {
+            broken_links(met);
+        }
+        result
+    }
+
+    async fn passes(&mut self, archive: &Archive) -> std::result::Result<Report, CaptureError> {
         let wanted = migrations::additions(&self.config, &self.catalog.followed);
         let admitted = self.catalog.admit_followed(&self.source, &wanted).await?;
         self.report.unresolved += wanted.len() - admitted.len();
@@ -646,7 +655,9 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 .collect();
             let mut icons = std::collections::HashMap::new();
             if !ids.is_empty() {
-                let docs = self.source.icons(&ids).await.unwrap_or_else(|e| {
+                let docs = self.source.icons(&ids).await;
+                let resolved = docs.is_ok();
+                let docs = docs.unwrap_or_else(|e| {
                     ta_say::say!(
                         Warn,
                         "telegram_backup",
@@ -669,6 +680,14 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                     {
                         icons.insert(d.id, alt);
                     }
+                }
+                if resolved {
+                    ta_say::say!(
+                        Info,
+                        "telegram_backup",
+                        "  \u{2192} Resolved {} topic emojis",
+                        icons.len()
+                    );
                 }
             }
             for topic in page.raw {
@@ -701,12 +720,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 }
             }
         }
-        ta_say::say!(
-            Info,
-            "telegram_backup",
-            "  \u{2192} Backed up {} forum topics via API",
-            topics.len()
-        );
+        self.listed_topics = Some(topics.len());
         Ok(topics)
     }
 
@@ -781,6 +795,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             received: None,
             ready: VecDeque::new(),
             batch_len: 0,
+            processed: 0,
             maps: Vec::new(),
             current: None,
             metadata: None,
@@ -826,6 +841,28 @@ impl<S: Source> Client for TelegramClient<'_, S> {
 
     fn messages_inserted(&mut self, count: usize) {
         self.report.messages += count;
+        // As in 9.x, the last batch of a chat, if it is not full, has no line.
+        if let Some(h) = &mut self.history
+            && h.batch_len == self.batch.get()
+        {
+            h.processed += h.batch_len;
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "  \u{2192} Processed {} messages...",
+                h.processed
+            );
+        }
+    }
+
+    fn topics_stored(&mut self) {
+        if let Some(count) = self.listed_topics.take() {
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "  \u{2192} Backed up {count} forum topics via API"
+            );
+        }
     }
 
     fn history_observed_at(&self) -> chrono::NaiveDateTime {

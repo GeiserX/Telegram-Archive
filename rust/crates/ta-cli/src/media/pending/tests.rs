@@ -221,7 +221,13 @@ async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch
     let mut cfg = config(&dir);
     cfg.media.max_media_download_attempts = 1;
     let source = Missing(AtomicUsize::new(0));
+    let log = ta_say::capture();
     let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    let line = format!(
+        "WARNING - telegram_archive.telegram_backup - Cannot access chat for pending media retry: {}",
+        ta_capture::reason(&Error::Disconnected)
+    );
+    assert_eq!(log.take(), [line]);
     assert_eq!(
         (source.0.load(Ordering::Relaxed), r.skipped, r.failed),
         (2, 100, 1)
@@ -236,7 +242,9 @@ async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch
 
 enum Action<'a> {
     Save,
-    Fail,
+    /// This many first saves stop early.
+    Short(AtomicUsize),
+    TooBig,
     Stop,
     Edit(&'a Database),
     Unexpected,
@@ -258,7 +266,11 @@ impl Transfer for Fake<'_> {
         assert_eq!(file.expected_bytes, Some(3));
         match &self.1 {
             Action::Stop => return Err(Error::Cancelled),
-            Action::Fail => return Err(Error::Size),
+            Action::Short(left) if left.load(Ordering::Relaxed) > 0 => {
+                left.fetch_sub(1, Ordering::Relaxed);
+                return Err(Error::Short);
+            }
+            Action::TooBig => return Err(Error::Size),
             Action::Unexpected => panic!("unexpected transfer"),
             Action::Edit(db) => {
                 sql(db,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,telegram_file_id,
@@ -266,7 +278,7 @@ impl Transfer for Fake<'_> {
                     UPDATE media SET id='new',telegram_file_id='42',file_path=NULL,file_name=NULL
                     WHERE account_id=1 AND id='v';").await;
             }
-            Action::Save => {}
+            Action::Save | Action::Short(_) => {}
         }
         std::fs::write(path, b"abc").unwrap();
         Ok(FileOutcome::Saved { bytes: 3 })
@@ -448,20 +460,18 @@ async fn repeated_short_transfer_costs_one_attempt_and_success_retires_only_the_
     let p = pass(&db, &cfg);
     let log = ta_say::capture();
     let r = p
-        .drain(&Fake(document(41, 3), Action::Fail), 1)
+        .drain(&Fake(document(41, 3), Action::Short(3.into())), 1)
         .await
         .unwrap();
     assert_eq!(r.failed, 1);
-    let said = log.take();
-    let said: Vec<_> = said.iter().filter(|l| l.contains("retrying")).collect();
+    let early = "WARNING - telegram_archive.telegram_backup - Media download stopped early";
     assert_eq!(
-        said,
-        [1, 2]
-            .map(|n| format!(
-                "WARNING - telegram_archive.telegram_backup - Media download stopped early (attempt {n}/3); retrying"
-            ))
-            .iter()
-            .collect::<Vec<_>>()
+        log.take(),
+        [
+            format!("{early} (attempt 1/3); retrying"),
+            format!("{early} (attempt 2/3); retrying"),
+            format!("{early} on all 3 attempt(s); leaving it for a future backup run"),
+        ]
     );
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!(work[0].attempts, 1);
@@ -661,6 +671,13 @@ impl Transfer for Expiring {
     }
 }
 
+fn unavailable(tries: usize) -> String {
+    format!(
+        "WARNING - telegram_archive.telegram_backup - Media still unavailable after {tries} attempt(s) ({}); leaving it for a future backup run",
+        ta_capture::reason(&Error::RefreshFile)
+    )
+}
+
 fn refresh_policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
     RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
 }
@@ -686,6 +703,7 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
             lookups: AtomicUsize::new(0),
             stall: false,
         };
+        let log = ta_say::capture();
         let report = p.drain(&source, 1).await.unwrap();
         let seen = (
             source.saves.load(Ordering::Relaxed),
@@ -697,6 +715,13 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
             (saves, lookups, 1),
             "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}"
         );
+        let mut said: Vec<_> = (1..saves)
+            .map(|n| format!("INFO - telegram_archive.telegram_backup - Refreshed media reference after a transient error (attempt {n}/{saves}); retrying"))
+            .collect();
+        if saves > 0 {
+            said.push(unavailable(saves));
+        }
+        assert_eq!(log.take(), said, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
     }
@@ -858,8 +883,47 @@ impl Transfer for Slow {
     }
 }
 
+/// The pass takes a file that came whole on the last attempt.
 #[tokio::test]
-async fn a_timed_out_download_in_the_retry_pass_logs_each_attempt_but_the_last() {
+async fn a_short_transfer_is_tried_again_in_the_same_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let source = Fake(document(41, 3), Action::Short(2.into()));
+    let r = p.drain(&source, 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0));
+    assert!(p.queue(&mut Report::default()).await.unwrap().is_empty());
+}
+
+/// More bytes than Telegram declared is no download that stopped early.
+#[tokio::test]
+async fn a_transfer_of_the_wrong_size_is_not_called_short() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let log = ta_say::capture();
+    let source = Fake(document(41, 3), Action::TooBig);
+    let r = p.drain(&source, 1).await.unwrap();
+    assert_eq!(r.failed, 1);
+    assert_eq!(log.take(), Vec::<String>::new());
+}
+
+/// A look that fails only leaves the warning out.
+#[tokio::test]
+async fn a_failed_look_for_the_kept_version_is_silent() {
+    let (dir, db) = fixture().await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    db.close().await;
+    let log = ta_say::capture();
+    p.unkept("v").await;
+    assert_eq!(log.take(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_timed_out_download_in_the_retry_pass_logs_each_attempt() {
     let (dir, db) = fixture().await;
     pending(&db).await;
     let mut cfg = config(&dir);
@@ -875,12 +939,13 @@ async fn a_timed_out_download_in_the_retry_pass_logs_each_attempt_but_the_last()
         .transfer(&Slow, &scope, &row, &live, &dir.path().join("file"))
         .await;
     assert!(matches!(done, Err(Error::Size)), "{done:?}");
-    assert_eq!(
-        log.take(),
-        [1, 2].map(|n| format!(
+    let line = |n| {
+        format!(
             "WARNING - telegram_archive.telegram_backup - Media download timed out after 10s (attempt {n}/3); retrying"
-        ))
-    );
+        )
+    };
+    let last = "ERROR - telegram_archive.telegram_backup - Media download timed out after 10s on attempt 3/3; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
+    assert_eq!(log.take(), [line(1), line(2), last.into()]);
 }
 
 // What every refresh after the pass's first lookup returns.
@@ -947,6 +1012,7 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
             saves: AtomicUsize::new(0),
             lookups: AtomicUsize::new(0),
         };
+        let log = ta_say::capture();
         let report = p.drain(&source, 1).await.unwrap();
         let seen = (
             source.saves.load(Ordering::Relaxed),
@@ -955,6 +1021,12 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
             report.skipped,
         );
         assert_eq!(seen, (3, 3, 1, 0), "{name}");
+        let kept = |n| {
+            format!(
+                "INFO - telegram_archive.telegram_backup - Could not refresh media reference (attempt {n}/3); retrying anyway"
+            )
+        };
+        assert_eq!(log.take(), [kept(1), kept(2), unavailable(3)], "{name}");
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "{name}");
     }
