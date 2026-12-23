@@ -1,10 +1,12 @@
 use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, cache, retry::Call, tl};
 use grammers_session::types::PeerKind;
+use std::time::Duration;
 use tl::{
     enums::{Message, Peer, messages::Messages},
     functions::{channels, messages},
     types,
 };
+use tokio::time::Instant;
 
 pub(crate) fn origin(message: &Message) -> Option<&Peer> {
     match message {
@@ -270,14 +272,24 @@ impl Backup<'_> {
     }
 
     /// Expand a partial rich-message tree without dropping attached entities.
+    /// A FloodWait pauses this for all readers of the account. Until its end
+    /// the answer is `NotModified`, without a request
+    /// (telegram_backup.py:801-825).
     pub async fn rich_message(&self, peer: PeerRef, id: i32) -> Result<Messages> {
         check_ids(&[id])?;
-        let reply = self
-            .read(&messages::GetRichMessage {
-                peer: peer.into(),
-                id,
-            })
-            .await?;
+        let pause = self.account.map(|account| &account.rich_pause);
+        if pause.is_some_and(|end| Some(Instant::now()) < *end.lock().unwrap()) {
+            return Ok(types::messages::MessagesNotModified { count: 0 }.into());
+        }
+        let peer = peer.into();
+        let reply = self.read(&messages::GetRichMessage { peer, id }).await;
+        if let (Some(pause), Err(Error::Flood { seconds, .. })) = (pause, &reply) {
+            let end = Instant::now().checked_add(Duration::from_secs((*seconds).into()));
+            let mut pause = pause.lock().unwrap();
+            // A request in flight beside this one may have set a later end.
+            *pause = end.max(*pause);
+        }
+        let reply = reply?;
         self.remember(&reply).await?;
         Ok(reply)
     }

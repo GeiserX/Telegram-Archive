@@ -814,6 +814,56 @@ async fn replies_and_rich_messages_keep_companion_tables() {
     assert_eq!(mock.request::<messages::GetRichMessage>(1).id, 2);
 }
 
+/// Answers after the other tasks had a turn, as a network does.
+struct Slow(Mock);
+
+impl Wire for Slow {
+    fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, Response> {
+        let reply = self.0.send(dc, body);
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            reply.await
+        })
+    }
+}
+
+/// The listener and a sweep read through handles of one account
+/// (telegram_backup.py:801-825).
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
+    let account = crate::account::tests::offline();
+    let wires = [(); 2].map(|()| {
+        let flood = |s| rpc(420, &format!("FLOOD_WAIT_{s}"));
+        Slow(Mock::new([flood(60), flood(600), messages(vec![])]))
+    });
+    let ask = async |reader: usize| {
+        let backup = Backup {
+            wire: &wires[reader],
+            ..account.backup().with_retry(Retry::ONCE)
+        };
+        backup.rich_message(chat(), 2).await
+    };
+    let asked = || [0, 1].map(|i: usize| wires[i].0.sent.lock().unwrap().len());
+    let silent = |answer| matches!(answer, Ok(Messages::NotModified(_)));
+    for (first, second, sent) in [(0, 1, [1, 0]), (1, 0, [1, 1])] {
+        let answer = ask(first).await;
+        assert!(matches!(answer, Err(Error::Flood { seconds: 60, .. })));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(silent(ask(second).await) && silent(ask(first).await));
+        assert_eq!(asked(), sent);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    // Two requests at once: the later end counts, not the last answer.
+    *wires[1].0.replies.lock().unwrap() = [rpc(420, "FLOOD_WAIT_5")].into();
+    let (long, short) = tokio::join!(ask(0), ask(1));
+    assert!(matches!(long, Err(Error::Flood { seconds: 600, .. })));
+    assert!(matches!(short, Err(Error::Flood { seconds: 5, .. })));
+    tokio::time::advance(Duration::from_secs(599)).await;
+    assert!(silent(ask(1).await));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(ask(0).await, Ok(Messages::Messages(_))));
+}
+
 #[tokio::test]
 async fn inexact_or_incomplete_channel_reply_cannot_delete() {
     let peer = PeerId::channel(1).unwrap().to_ambient_ref();
