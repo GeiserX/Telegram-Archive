@@ -832,10 +832,7 @@ impl Wire for Slow {
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
     let account = crate::account::tests::offline();
-    let wires = [(); 2].map(|()| {
-        let flood = |s| rpc(420, &format!("FLOOD_WAIT_{s}"));
-        Slow(Mock::new([flood(60), flood(600), messages(vec![])]))
-    });
+    let wires = [(); 2].map(|()| Slow(Mock::new([rpc(420, "FLOOD_WAIT_60")])));
     let ask = async |reader: usize| {
         let backup = Backup {
             wire: &wires[reader],
@@ -853,15 +850,21 @@ async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
         assert_eq!(asked(), sent);
         tokio::time::advance(Duration::from_secs(1)).await;
     }
-    // Two requests at once: the later end counts, not the last answer.
-    *wires[1].0.replies.lock().unwrap() = [rpc(420, "FLOOD_WAIT_5")].into();
-    let (long, short) = tokio::join!(ask(0), ask(1));
-    assert!(matches!(long, Err(Error::Flood { seconds: 600, .. })));
-    assert!(matches!(short, Err(Error::Flood { seconds: 5, .. })));
-    tokio::time::advance(Duration::from_secs(599)).await;
-    assert!(silent(ask(1).await));
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(matches!(ask(0).await, Ok(Messages::Messages(_))));
+    // Two requests at once: the later end counts, in either order of answers.
+    for long in [0, 1] {
+        for (reader, wait) in [(long, "FLOOD_WAIT_600"), (1 - long, "FLOOD_WAIT_5")] {
+            *wires[reader].0.replies.lock().unwrap() = [rpc(420, wait), messages(vec![])].into();
+        }
+        let answers = tokio::join!(ask(0), ask(1));
+        assert!(matches!(
+            answers,
+            (Err(Error::Flood { .. }), Err(Error::Flood { .. }))
+        ));
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(silent(ask(0).await) && silent(ask(1).await));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(ask(long).await, Ok(Messages::Messages(_))));
+    }
 }
 
 #[tokio::test]
