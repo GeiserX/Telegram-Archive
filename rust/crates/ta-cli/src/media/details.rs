@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write, path::PathBuf, time::Duration};
 use ta_media::integrity::visible_media_root;
 use ta_messages::{MAP_PREVIEW_TYPES, is_map_preview_name, payload_has_point};
-use ta_telegram::{Backup, Retry};
+use ta_telegram::Backup;
 
 mod maps;
 mod payload;
@@ -259,7 +259,7 @@ impl Pass<'_> {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     self.requested = true;
-                    match source.lookup(chat, &ids).await {
+                    match super::pending::waited(0, || source.lookup(chat, &ids)).await {
                         Ok(found) => replies = found,
                         Err(Error::Flood { seconds, .. }) => {
                             self.report.flood = Some(seconds.max(1));
@@ -530,11 +530,7 @@ pub(super) async fn run(
     let skip = super::skipped(db, account, scope.account)
         .await
         .map_err(database_error)?;
-    let source = source.with_retry(Retry {
-        retries: 1,
-        max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
-        ..Retry::from_env()
-    });
+    let source = super::pending::reader(source, cfg);
     Pass {
         db,
         account,

@@ -2,7 +2,7 @@
 use super::{Database, Ids, rows};
 use futures_util::TryStreamExt;
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use ta_telegram::{Backup, Retry};
 
 #[derive(Default)]
@@ -98,11 +98,8 @@ pub(super) async fn drain(
     root: &Path,
     source: Backup<'_>,
 ) -> ta_backup::Result<Counts> {
-    let source = source.with_retry(Retry {
-        retries: 1,
-        max_wait: Duration::from_secs(60),
-        ..Retry::from_env()
-    });
+    // The same limits as in a backup run, as 9.x has (telegram_backup.py:1992, :2482).
+    let source = source.with_retry(Retry::from_env());
     let r = ta_assets::emoji::drain(db, root, source, ta_assets::emoji::Pass::Backup).await?;
     Ok(Counts {
         saved: r.saved + r.present,

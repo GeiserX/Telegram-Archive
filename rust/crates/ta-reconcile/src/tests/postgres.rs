@@ -59,6 +59,14 @@ async fn cluster() -> (Cluster, Database) {
     (cluster, db)
 }
 
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn only_a_readable_missing_message_is_deleted_on_postgres() {
+    let (_cluster, db) = cluster().await;
+    access::every_case(&db).await;
+    db.close().await;
+}
+
 /// A chat purge locks the chat row before it deletes children. A confirmed
 /// hard delete must queue behind that lock before it touches any child row
 /// or the message's observation key.

@@ -160,6 +160,16 @@ With [`SYNC_DELETIONS_EDITS=true`](../reference/environment-variables.md#sync_de
 
 A message counts as deleted only when Telegram's answer matches the requested ids one for one. If the answer does not match, no message from that request is marked deleted in this run. A deletion follows [`DELETION_MODE`](../reference/environment-variables.md#deletion_mode). The default, `soft`, marks the message deleted and keeps it. `hard` removes the row.
 
+A missing message also counts as deleted only when the account can read that part of the chat:
+
+- Telegram gives the id of the last message a group or channel hides from the account. Only missing messages above it are deletions. The sync trusts this id: if Telegram sends one that is too low, messages that the account may not read count as deleted.
+- In a group that hides its history from new members and gives no such id, the sync records no deletions, because it cannot tell them from messages the account may not read.
+- In a public group or channel that the account has not joined, deletions are recorded. The sync trusts the public name and the last message that Telegram returns, and does not prove that the account can read every older message. In a private channel that it left, they are not.
+- In a chat that Telegram restricts for the account, no deletions are recorded.
+
+!!! warning "Clear history looks like a deletion"
+    In a private chat or a basic group, Telegram does not tell "Clear history" from a deletion. When a new message arrives after you clear such a chat, the next sync marks all its cleared messages as deleted, or removes them with `DELETION_MODE=hard`. 9.x does the same.
+
 This sync fires no [event webhook](event-webhook.md).
 
 !!! danger "No mass-operation limit"
@@ -213,7 +223,7 @@ When a request failed, the line adds `N skipped after errors, re-checked next pa
 
 **How to size it.** Telegram takes about 100 seconds per 1000 messages, so 20,000 messages add about 35 minutes to a run for each account. Size it per account: to re-check an account's history once per period, divide its messages older than the window by the number of runs in that period, and use the largest result. `Total messages` at the end of a run counts every account together, so split it first. For example, an account with 1,500,000 older messages and one run a day re-checks every message once a month with about 50,000 per run, which adds about 85 minutes. With a run every 6 hours, 12,500 per run is enough, about 20 minutes each. Each account adds its own time, so two accounts that each use the whole budget take twice as long. An account with fewer older messages than the budget gets a full check on every run. Because a request counts as 100 (step 2), an archive with many small chats takes more runs per cycle than this division gives. The window's messages come on top of this.
 
-Deletions follow `DELETION_MODE`, the same as on a run with `SYNC_DELETIONS_EDITS_DAYS=0`. With `hard`, a message Telegram no longer returns is removed from the archive, and the rotation now reaches older messages on routine runs. A chat whose old history the account can no longer read, while the chat itself is still backed up, has those older messages marked deleted, or removed with `hard`. A group that hides its history from new members, left and joined again, is one example.
+Deletions follow `DELETION_MODE`, the same as on a run with `SYNC_DELETIONS_EDITS_DAYS=0`. With `hard`, a message Telegram no longer returns is removed from the archive, and the rotation now reaches older messages on routine runs. In a group or channel, messages that Telegram reports as hidden from the account are not deletions. See [what counts as a deletion](#sync_deletions_edits).
 
 Turning it off (`0`) stops the rotation and keeps the saved progress; turning it on again continues from there. With `SYNC_DELETIONS_EDITS_DAYS=0` every run already checks every message, so the rotation does not run.
 
