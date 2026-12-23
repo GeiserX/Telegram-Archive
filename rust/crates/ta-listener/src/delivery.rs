@@ -56,7 +56,7 @@ impl Pushes {
             ta_say::say!(
                 Warn,
                 "listener",
-                "WARNING: The viewer takes live updates too slowly. {PUSHES} are waiting, so new ones are skipped. The archive has them all: reload the viewer page to see them."
+                "The viewer takes live updates too slowly. {PUSHES} are waiting, so new ones are skipped. The archive has them all: reload the viewer page to see them."
             );
         }
     }
