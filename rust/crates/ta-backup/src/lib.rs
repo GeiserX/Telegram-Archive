@@ -12,7 +12,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use store::Tx;
 use ta_db::Database;
@@ -303,28 +306,40 @@ pub struct Archive {
 type Reset = tokio::sync::watch::Receiver<bool>;
 type Cut = Arc<Mutex<Option<Reset>>>;
 
+/// Set by the first one that reports a reset as failed or late.
+type Reported = Arc<AtomicBool>;
+
 /// Every reset that a drop started. See [resets].
-static RESETS: Mutex<Vec<Reset>> = Mutex::new(Vec::new());
+static RESETS: Mutex<Vec<(Reset, Reported)>> = Mutex::new(Vec::new());
 
 /// Docker kills a container 10 seconds after a stop. A lost database must not
 /// use up that time.
 const RESET_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Wait for the flag resets of all backups that panicked or were dropped, for
-/// at most 3 seconds. Call it before the process exits.
-pub async fn resets() {
+/// at most 3 seconds. Call it before the process exits. False if one still
+/// runs: it holds its connection, so a close of the database would wait for it.
+/// It goes on, but no later call waits for it.
+pub async fn resets() -> bool {
     let list = || RESETS.lock().unwrap_or_else(PoisonError::into_inner);
+    let runs = |reset: &Reset| reset.has_changed().is_ok() && !*reset.borrow();
     let started = list().clone();
-    let waited = tokio::time::timeout(RESET_LIMIT, async {
-        for mut reset in started {
+    let _ = tokio::time::timeout(RESET_LIMIT, async {
+        for (mut reset, _) in started.clone() {
             // An error means the runtime stopped and dropped the reset.
             let _ = reset.wait_for(|done| *done).await;
         }
-    });
-    if waited.await.is_err() {
-        still_busy("the database did not answer in time");
+    })
+    .await;
+    let mut ended = true;
+    for (_, reported) in started.iter().filter(|(reset, _)| runs(reset)) {
+        ended = false;
+        if !reported.swap(true, Relaxed) {
+            still_busy("the database did not answer in time");
+        }
     }
-    list().retain(|reset| reset.has_changed().is_ok() && !*reset.borrow());
+    list().retain(|(reset, reported)| runs(reset) && !reported.load(Relaxed));
+    ended
 }
 
 /// The flag stays until the next backup clears it.
@@ -382,8 +397,12 @@ impl Drop for Running {
         };
         let (db, account) = (self.db.clone(), self.account);
         let (done, cut) = tokio::sync::watch::channel(false);
+        let reported = Reported::default();
+        let late = reported.clone();
         runtime.spawn(async move {
-            if let Err(e) = Archive::clear_own(&db, account, &stamp).await {
+            if let Err(e) = Archive::clear_own(&db, account, &stamp).await
+                && !late.swap(true, Relaxed)
+            {
                 still_busy(e);
             }
             let _ = done.send(true);
@@ -391,7 +410,7 @@ impl Drop for Running {
         RESETS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(cut.clone());
+            .push((cut.clone(), reported));
         *self.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
     }
 }
