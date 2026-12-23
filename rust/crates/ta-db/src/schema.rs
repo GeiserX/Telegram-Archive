@@ -179,6 +179,7 @@ impl Session<'_> {
             }
             Self::Postgres(c) => {
                 sqlx::query_as(
+                    // A table of an extension is no part of the archive.
                     "SELECT t.relname::text, a.attname::text,
                         COALESCE(array_position(k.conkey, a.attnum), 0) AS pk
                  FROM pg_class t JOIN pg_attribute a ON a.attrelid = t.oid
@@ -186,6 +187,8 @@ impl Session<'_> {
                  WHERE t.relkind IN ('r','p') AND pg_table_is_visible(t.oid)
                    AND t.relnamespace <> 'pg_catalog'::regnamespace
                    AND a.attnum > 0 AND NOT a.attisdropped
+                   AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                       WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
                  ORDER BY t.relname, pk",
                 )
                 .fetch_all(&mut **c)

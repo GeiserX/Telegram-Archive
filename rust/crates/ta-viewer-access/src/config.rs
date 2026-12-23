@@ -40,9 +40,6 @@ impl Config {
             days.parse::<u64>().ok()?
         }
         .checked_mul(86400)?;
-        if lifetime == 0 {
-            return None;
-        }
         let display = get("DISPLAY_CHAT_IDS")
             .split(',')
             .map(str::trim)

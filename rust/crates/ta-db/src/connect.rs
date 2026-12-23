@@ -41,9 +41,13 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
         if opts.get_socket().is_none() {
             return Err(Error::InvalidUrl);
         }
-        return Ok(opts);
+        return Ok(opts.extra_float_digits(None));
     }
-    PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
+    // SQLx asks for extra_float_digits at the start of a connection. PgBouncer
+    // refuses that in its default configuration, and 9.x never asked.
+    PgConnectOptions::from_str(&format!("postgresql://{rest}"))
+        .map(|opts| opts.extra_float_digits(None))
+        .map_err(|_| Error::InvalidUrl)
 }
 
 /// Split the userinfo the way 9.x did, through SQLAlchemy 2.0's `make_url`
@@ -616,6 +620,20 @@ fn a_question_mark_in_a_word_password_keeps_the_9x_split() {
     assert!(format!("{opts:?}").contains(r#"password: Some("p?ss")"#));
 }
 
+/// PgBouncer refuses a connection that asks for extra_float_digits.
+#[test]
+fn no_postgres_url_asks_for_extra_float_digits() {
+    for url in [
+        "postgresql://user:pw@db.invalid:5432/archive",
+        "postgresql+asyncpg://user@db.invalid/archive?ssl=require",
+        "postgresql:///archive?host=/tmp/pg&user=test",
+        "postgresql+asyncpg://test:pw@/archive?host=%2Ftmp%2Fpg",
+    ] {
+        let opts = format!("{:?}", postgres_options(url).unwrap());
+        assert!(opts.contains("extra_float_digits: None"), "{url}: {opts}");
+    }
+}
+
 #[test]
 fn sqlalchemy_socket_url_preserves_role_and_socket() {
     let opts =
@@ -635,6 +653,19 @@ fn sqlalchemy_socket_url_preserves_role_and_socket() {
 pub async fn connect(url: &str) -> Result<Database> {
     let timeout = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
+}
+
+/// DB_ECHO=true logs the text of each statement, as in 9.x. Only LOG_LEVEL
+/// CRITICAL (or FATAL) hides these lines, which 9.x still prints there.
+/// SQLx never gives it the bound values. The logger prints these lines as INFO.
+fn echo<O: ConnectOptions>(options: O) -> O {
+    let echo = ta_config::environment::var("DB_ECHO").unwrap_or_default();
+    if !echo.eq_ignore_ascii_case("true") {
+        return options.disable_statement_logging();
+    }
+    options
+        .log_statements(log::LevelFilter::Error)
+        .log_slow_statements(log::LevelFilter::Off, Duration::MAX)
 }
 
 /// What [`with_timeout`] would open, parsed without opening anything.
@@ -668,12 +699,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     let db = match target(url)? {
         Target::Sqlite(target, options) => sqlite(target, *options, timeout, ACQUIRE).await,
         Target::Postgres(opts) => {
-            postgres(
-                opts.disable_statement_logging(),
-                ACQUIRE,
-                postgres_url_unambiguous(url),
-            )
-            .await
+            postgres(echo(*opts), ACQUIRE, postgres_url_unambiguous(url)).await
         }
     }?;
     match &db {
@@ -714,8 +740,7 @@ async fn sqlite(
     acquire: Duration,
 ) -> Result<Database> {
     let (_, params) = target.split_once('?').unwrap_or((target, ""));
-    let mut options = options
-        .disable_statement_logging()
+    let mut options = echo(options)
         .busy_timeout(busy_timeout(timeout))
         .pragma("cache_size", "-64000");
     let file = sqlite_file(&options)?;

@@ -3,23 +3,23 @@ use crate::storage::{db_error, rows, with_db};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
+use std::path::Path;
 use ta_command::{Context, Environment, Failure, HandlerResult};
 use ta_db::Database;
 use ta_export::backup;
 use ta_schedule::{
-    Tz, cron,
+    cron::Zone,
     status::{self, Backend, Media, StatusSource},
 };
 
-pub fn zone(env: &Environment) -> HandlerResult<Tz> {
-    match env.get("TZ").filter(|v| !v.is_empty()) {
-        Some(name) => name
-            .trim_start_matches(':')
-            .parse()
-            .map_err(|_| Failure::failed("Invalid TZ.")),
-        None => cron::local_timezone()
-            .map_err(|_| Failure::failed("Cannot determine local time zone. Set TZ.")),
-    }
+pub fn zone(env: &Environment) -> HandlerResult<Zone> {
+    let name = env.get("TZ").filter(|v| !v.is_empty());
+    Zone::local(name, Path::new("/etc/localtime")).map_err(|_| {
+        Failure::failed(match name {
+            Some(_) => "Invalid TZ.",
+            None => "Cannot determine local time zone. Set TZ.",
+        })
+    })
 }
 
 struct Archive<'a>(&'a Database);
@@ -129,13 +129,24 @@ pub async fn status(ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
         0
     };
     let local = zone(ctx.env)?;
-    let problems =
-        status::health_problems(&snapshot, &cfg.listener.schedule, now, local, listeners)
-            .map_err(|e| Failure::Failed(format!("Status failed: {e}")))?;
+    let problems = status::health_problems(
+        &snapshot,
+        &cfg.listener.schedule,
+        now,
+        local.clone(),
+        listeners,
+    )
+    .map_err(|e| Failure::Failed(format!("Status failed: {e}")))?;
     if json {
         let mut report = serde_json::to_value(status::Report::new(&snapshot, &problems))
             .map_err(|_| Failure::failed("Cannot serialize status."))?;
-        let outcome = ta_viewer_shape::route_in("GET", "/api/status", &mut report, &local);
+        let outcome = match &local {
+            Zone::Named(zone) => ta_viewer_shape::route_in("GET", "/api/status", &mut report, zone),
+            // It reads the same file.
+            Zone::File(_) => {
+                ta_viewer_shape::route_in("GET", "/api/status", &mut report, &chrono::Local)
+            }
+        };
         if let Some(problem) = outcome.problems.first() {
             writeln!(ctx.err, "warning: status value sent unchanged at {problem}")?;
         }

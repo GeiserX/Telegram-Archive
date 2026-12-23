@@ -59,9 +59,10 @@ impl Source for Backup<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Location {
     chat: i64,
-    id: i64,
+    pub id: i64,
     kind: &'static str,
     point: Option<t::GeoPoint>,
 }

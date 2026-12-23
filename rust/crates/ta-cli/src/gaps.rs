@@ -18,7 +18,7 @@ mod telegram;
 use telegram::{Entity, Source};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Default, Debug)]
 pub(super) struct Summary {
@@ -292,6 +292,7 @@ impl<S: Source> Scan<'_, S> {
                     signed_out = true;
                     break;
                 }
+                // `scan_chat` has logged it.
                 Err(_) => summary.errors += 1,
             }
         }
@@ -318,14 +319,21 @@ impl<S: Source> Scan<'_, S> {
         rich_paused: &mut Option<Instant>,
         previews: &mut Previews,
     ) -> Result<()> {
-        let Some(Entity { peer, name }) = self.source.resolve(chat).await? else {
+        let entity = self.source.resolve(chat).await.inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "telegram_backup",
+                "Gap-fill: failed to get entity for chat: {e}"
+            );
+        })?;
+        let Some(Entity { peer, name }) = entity else {
             return Ok(());
         };
         let account = self.archive.account_id();
         let threshold = self.config.base.gap_threshold;
         // Filter inside the window. Another account's copy must never supply
         // a predecessor or hide a hole in this account's history.
-        let gaps: Vec<(i64, i64)> = rows!(
+        let gaps: sqlx::Result<Vec<(i64, i64)>> = rows!(
             self.db,
             fetch_all,
             "SELECT lo,hi FROM (
@@ -335,7 +343,14 @@ impl<S: Source> Scan<'_, S> {
             account,
             chat,
             threshold
-        )?;
+        );
+        let gaps = gaps.map_err(Error::from).inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "telegram_backup",
+                "Gap-fill: failed to detect gaps for chat: {e}"
+            );
+        })?;
         let earliest: sqlx::Result<(Option<i64>,)> = rows!(
             self.db,
             fetch_one,
@@ -349,8 +364,14 @@ impl<S: Source> Scan<'_, S> {
                 Some(first)
             }
             Ok(_) => None,
-            Err(_) => {
+            Err(e) => {
                 summary.errors += 1;
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Gap-fill: could not probe the leading range: {}",
+                    Error::from(e)
+                );
                 None
             }
         };
@@ -389,7 +410,15 @@ impl<S: Source> Scan<'_, S> {
                     signed_out = true;
                     break;
                 }
-                Err(_) => summary.errors += 1,
+                Err(e) => {
+                    summary.errors += 1;
+                    ta_say::say!(
+                        Error,
+                        "telegram_backup",
+                        "    Error filling gap (size {}): {e}",
+                        hi - lo
+                    );
+                }
             }
         }
         // Ranges completed before a sign-out stay counted, so the caller
@@ -532,7 +561,7 @@ impl<S: Source> Scan<'_, S> {
                 .await?;
             batch.rows.clear();
             for location in batch.maps.drain(..) {
-                if previews
+                if let Err(e) = previews
                     .capture(
                         self.db,
                         self.archive.account_id(),
@@ -541,9 +570,14 @@ impl<S: Source> Scan<'_, S> {
                         location,
                     )
                     .await
-                    .is_err()
                 {
                     *errors += 1;
+                    ta_say::say!(
+                        Error,
+                        "telegram_backup",
+                        "Gap-fill: could not store a map preview: {}",
+                        Error::from(e)
+                    );
                     *map_preview_failed = true;
                 }
             }

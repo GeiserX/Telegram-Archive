@@ -12,6 +12,9 @@ use std::{
 /// `telegram_archive.*` is a target that already has its name of 9.x.
 const PRINTED: [&str; 4] = ["ta_db", "ta_notify", "ta_thumbnails", "telegram_archive"];
 
+/// The statements that DB_ECHO asks for. Their text holds no bound value.
+const ECHO: &str = "sqlx::query";
+
 struct Lines {
     /// The viewer's times carry milliseconds, as in 9.x.
     time: &'static str,
@@ -93,20 +96,6 @@ fn logged(level: Level, target: &'static str, text: fmt::Arguments<'_>) -> bool 
     logger
 }
 
-impl Lines {
-    fn print(&self, level: Level, name: &str, text: fmt::Arguments<'_>) {
-        if level > self.level {
-            return;
-        }
-        let time = chrono::Local::now().format(self.time);
-        let level = match level {
-            Level::Warn => "WARNING",
-            level => level.as_str(),
-        };
-        crate::err!("{time} - {name} - {level} - {text}");
-    }
-}
-
 /// Whether a line of this target is one of ours.
 fn ours(target: &str) -> bool {
     let part = target.split([':', '.']).next();
@@ -114,23 +103,37 @@ fn ours(target: &str) -> bool {
 }
 
 impl Log for Lines {
+    /// A line of ours counts as taken also when its level hides it.
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        ours(metadata.target())
-            || self.replays
-                && metadata.level() >= Level::Debug
-                && metadata.target() == replay::LIBRARY
+        match metadata.target() {
+            ECHO => metadata.level() <= self.level,
+            replay::LIBRARY => self.replays && metadata.level() >= Level::Debug,
+            target => ours(target),
+        }
     }
 
     fn log(&self, record: &Record<'_>) {
-        if ours(record.target()) {
-            let name = record.target().replace("::", ".");
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if record.target() == replay::LIBRARY {
+            replay::watch(record);
+        } else if record.level() <= self.level {
+            let time = chrono::Local::now().format(self.time);
+            let echo = record.target() == ECHO;
+            let name = if echo { "db.base" } else { record.target() };
+            let name = name.replace("::", ".");
             let name = ["telegram_archive.", "ta_", "notify."]
                 .iter()
                 .fold(&*name, |name, part| name.trim_start_matches(part));
-            let name = format!("telegram_archive.{name}");
-            self.print(record.level(), &name, *record.args());
-        } else if self.enabled(record.metadata()) {
-            replay::watch(record);
+            let level = match record.level() {
+                // They come as errors, so that no LOG_LEVEL but CRITICAL hides them.
+                Level::Error if echo => "INFO",
+                Level::Warn => "WARNING",
+                level => level.as_str(),
+            };
+            let text = record.args();
+            crate::err!("{time} - telegram_archive.{name} - {level} - {text}");
         }
     }
 
@@ -150,7 +153,7 @@ fn no_other_library_record_is_enabled() {
     let archive = || logger(LevelFilter::Info, true);
     for level in Level::iter() {
         for target in [
-            "sqlx::query",
+            "sqlx::query::other",
             "ta_export",
             "grammers_mtsender::sender",
             "grammers_session",
@@ -158,6 +161,7 @@ fn no_other_library_record_is_enabled() {
         ] {
             assert!(!enabled(archive(), level, target), "{target}");
         }
+        assert_eq!(enabled(archive(), level, ECHO), level <= Level::Info);
         let used = level >= Level::Debug;
         assert_eq!(enabled(archive(), level, replay::LIBRARY), used);
         let viewer = logger(LevelFilter::Info, false);

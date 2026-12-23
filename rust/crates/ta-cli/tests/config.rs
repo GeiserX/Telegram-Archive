@@ -175,8 +175,19 @@ fn image_marker_skips_dotenv_and_probe_ignores_unrelated_errors_after_separator(
             .output()
             .unwrap()
     };
+    let skipped = |result: &std::process::Output| {
+        let text = [&result.stdout[..], &result.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        text.matches(".env are not used in a container").count()
+    };
     let check = run(&["viewer", "config", "check"]);
     assert!(check.status.success(), "{check:?}");
+    assert_eq!(skipped(&check), 1, "{check:?}");
+    // A start says it too, here before it stops for the missing login.
+    let start = run(&["schedule"]);
+    assert_eq!(skipped(&start), 1, "{start:?}");
+    let chosen = run(&["--env-file", ".env", "config", "check"]);
+    assert_eq!(skipped(&chosen), 0, "{chosen:?}");
     assert!(
         !run(&["--env-file", ".env", "viewer", "config", "check"])
             .status

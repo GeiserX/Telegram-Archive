@@ -901,7 +901,7 @@ async fn entities(db: &mut SqliteConnection) -> Vec<PeerInfo> {
         ta_say::say!(
             Warn,
             "connection",
-            "WARNING: Could not read Telethon entities. Continuing without cached peers."
+            "Could not read Telethon entities. Continuing without cached peers."
         );
         Vec::new()
     })
