@@ -22,23 +22,13 @@ use tokio::sync::Mutex;
 const DATABASE: &str = "session.sqlite";
 const MARKER: &str = "ta-telegram-sqlx-v1";
 /// Every file a store can have. The database goes first, the marker last.
-pub(crate) const FILES: [&str; 5] = [
+const FILES: [&str; 5] = [
     DATABASE,
     "session.sqlite-wal",
     "session.sqlite-shm",
     "session.sqlite-journal",
     MARKER,
 ];
-
-pub(crate) fn remove_files(dir: &Path, files: &[&str]) -> std::io::Result<()> {
-    for file in files {
-        match fs::remove_file(dir.join(file)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
-}
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
     open_at(dir, fresh, dir).await
@@ -187,6 +177,7 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File, Option<NewS
         new = Some(NewStore {
             dir: dir.to_owned(),
             marker: None,
+            db: None,
             pending: AtomicBool::new(false),
         });
     } else {
@@ -220,9 +211,10 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File, Option<NewS
         use std::os::unix::fs::OpenOptionsExt;
         files.mode(0o600);
     }
-    let lock = files.open(&marker)?;
+    let mut lock = files.open(&marker)?;
     if let Some(new) = &mut new {
-        new.marker = Some(lock.try_clone()?);
+        // The guard owns the marker before anything else can fail.
+        lock = new.marker.insert(lock).try_clone()?;
     }
     match try_lock(&lock) {
         Ok(()) => {}
@@ -233,8 +225,8 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File, Option<NewS
         Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
     }
     still_at(&lock, &marker)?;
-    if fresh {
-        files.open(&db)?;
+    if let Some(new) = &mut new {
+        new.db = Some(files.open(&db)?.metadata()?);
     }
     // SQLite interprets relative names starting with "file:" as URIs.
     Ok((fs::canonicalize(dir)?.join(DATABASE), lock, new))
@@ -298,43 +290,62 @@ pub(crate) fn locking_unsupported(e: &std::io::Error) -> bool {
 // The store may have been moved away between the open and the lock. Only a
 // lock on the marker still at its path guards the database at that path.
 pub(crate) fn still_at(lock: &File, marker: &Path) -> crate::Result<()> {
+    if unmoved(&lock.metadata()?, marker)? {
+        Ok(())
+    } else {
+        Err(Error::Store)
+    }
+}
+
+/// Whether `path` still names the file that `made` describes.
+fn unmoved(made: &fs::Metadata, path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let (held, current) = (lock.metadata()?, marker.symlink_metadata()?);
-        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-            return Err(Error::Store);
-        }
+        let now = path.symlink_metadata()?;
+        Ok((made.dev(), made.ino()) == (now.dev(), now.ino()))
     }
     #[cfg(not(unix))]
-    let _ = (lock, marker);
-    Ok(())
+    {
+        let _ = (made, path);
+        Ok(true)
+    }
 }
 
 /// The folder a login has just created. Dropping it deletes the store files and
 /// then the folder if it is empty, unless `pending` says that Telegram may have
-/// accepted the login.
+/// accepted the login. If the marker or the database is not the file this login
+/// made, everything stays.
 pub(crate) struct NewStore {
     dir: PathBuf,
     /// None until the marker exists: then the folder is still empty.
     marker: Option<File>,
+    /// No open handle: closing one would release the locks SQLite holds.
+    db: Option<fs::Metadata>,
     pub(crate) pending: AtomicBool,
 }
 
 impl Drop for NewStore {
     fn drop(&mut self) {
-        // Never a folder that replaced ours. Windows keeps it: SQLite still
-        // has its files open.
+        // Windows keeps the folder: SQLite still has its files open.
         if cfg!(not(unix)) || *self.pending.get_mut() {
             return;
         }
-        let _ = match &self.marker {
-            None => fs::remove_dir(&self.dir),
-            Some(marker) if still_at(marker, &self.dir.join(MARKER)).is_ok() => {
-                remove_files(&self.dir, &FILES).and_then(|()| fs::remove_dir(&self.dir))
-            }
-            Some(_) => Ok(()),
+        let db = self.dir.join(DATABASE);
+        let files = match (&self.marker, &self.db) {
+            (None, _) => &[][..],
+            (Some(marker), _) if still_at(marker, &self.dir.join(MARKER)).is_err() => return,
+            (_, Some(made)) if unmoved(made, &db).unwrap_or(false) => &FILES[..],
+            (_, None) if db.symlink_metadata().is_err() => &[MARKER],
+            _ => return,
         };
+        for file in files {
+            match fs::remove_file(self.dir.join(file)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+                _ => {}
+            }
+        }
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
@@ -934,6 +945,69 @@ mod lock_tests {
         assert!(!dir.exists());
         drop(open(&dir, true).await.unwrap());
         assert!(dir.join(DATABASE).exists());
+    }
+
+    /// The marker takes the last file descriptor, so its lock handle fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_without_a_free_descriptor_leaves_its_name_free() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        const CHILD: &str = "TA_TEST_LAST_DESCRIPTOR";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "store::lock_tests::a_store_without_a_free_descriptor_leaves_its_name_free";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("full");
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(64);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        let mut taken: Vec<_> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        taken.pop();
+        let failed = prepare(&dir, true);
+        drop(taken);
+        let Err(Error::File(e)) = failed else {
+            panic!("the store was created")
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::EMFILE));
+        assert!(!dir.exists());
+    }
+
+    /// A store that is restored while a login waits is not the login's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_login_keeps_a_database_it_did_not_make() {
+        let root = tempfile::tempdir().unwrap();
+        let restored = |dir: &Path| {
+            fs::write(root.path().join("new"), "restored").unwrap();
+            fs::rename(root.path().join("new"), dir.join(DATABASE)).unwrap();
+            fs::write(dir.join(FILES[1]), "log").unwrap();
+        };
+        let kept = |dir: &Path| {
+            assert_eq!(fs::read(dir.join(DATABASE)).unwrap(), b"restored");
+            assert_eq!(fs::read(dir.join(FILES[1])).unwrap(), b"log");
+            assert!(dir.join(MARKER).exists());
+        };
+        // Over the finished database.
+        let dir = root.path().join("after");
+        let made = prepare(&dir, true).unwrap();
+        restored(&dir);
+        drop(made);
+        kept(&dir);
+        // Before this login could create its own.
+        let dir = root.path().join("before");
+        let (_, _lock, new) = prepare(&dir, true).unwrap();
+        let mut new = new.unwrap();
+        new.db = None;
+        restored(&dir);
+        drop(new);
+        kept(&dir);
     }
 
     #[cfg(unix)]
