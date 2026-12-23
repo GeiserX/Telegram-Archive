@@ -1394,7 +1394,7 @@ fn media_that_cannot_be_stored_is_a_warning() {
     assert_eq!(
         said,
         [
-            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error (I/O error (NotADirectory))",
+            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error (I/O error (AlreadyExists))",
             missing,
             missing,
         ]

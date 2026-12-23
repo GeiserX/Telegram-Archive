@@ -2078,36 +2078,34 @@ async fn a_failed_message_version_costs_only_itself_on_postgres() {
 #[tokio::test]
 async fn each_long_wait_of_the_retry_pass_has_one_line_with_the_name_of_9x() {
     const LOG: &str = "telegram_archive.telegram_backup";
+    let waited = |line: &str, name: &str| {
+        assert!(line.starts_with(&format!("WARNING - {LOG} - FloodWait: sleeping ")));
+        assert!(line.contains("(wait=61s, "), "{line}");
+        let last = format!("before retrying {name} (retry=1/5)");
+        assert!(line.ends_with(&last), "{line}");
+    };
     let end = |name| {
         format!(
             "ERROR - {LOG} - FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600 on {name}"
         )
     };
     let log = ta_say::capture();
-    let source = Scripted::new([
-        ("lookup", wait(61)),
-        ("lookup", None),
-        ("save", wait(61)),
-        ("save", wait(3601)),
-    ]);
-    let (r, _) = drained(&source, 60).await;
-    assert_eq!((source.done().len(), r.failed), (2, 1));
+    let source = Scripted::new([("lookup", wait(61)), ("lookup", wait(3601))]);
+    drained(&source, 60).await;
+    assert_eq!(source.done().len(), 1);
     let said = log.take();
     assert_eq!(said.len(), 4, "{said:?}");
     assert_eq!(said[0], retrying(1));
-    let download = "_fetch_media_bytes_bounded";
-    for (line, name) in [(&said[1], "get_messages"), (&said[2], download)] {
-        assert!(line.starts_with(&format!("WARNING - {LOG} - FloodWait: sleeping ")));
-        assert!(line.contains("(wait=61s, "), "{line}");
-        let last = format!("before retrying {name} (retry=1/5)");
-        assert!(line.ends_with(&last), "{line}");
-    }
-    assert_eq!(said[3], end(download));
+    waited(&said[1], "get_messages");
+    assert_eq!(said[2], end("get_messages"));
+    let chat = "Cannot access chat for pending media retry: FloodWait of 3601s";
+    assert_eq!(said[3], format!("WARNING - {LOG} - {chat}"));
 
-    let source = Scripted::new([("lookup", wait(3601))]);
-    drained(&source, 60).await;
-    source.done();
-    let chat =
-        format!("WARNING - {LOG} - Cannot access chat for pending media retry: FloodWait of 3601s");
-    assert_eq!(log.take(), [retrying(1), end("get_messages"), chat]);
+    let source = Scripted::new([("save", wait(61)), ("save", wait(3601))]);
+    assert!(transferred(&source, "3").await.is_err());
+    assert_eq!(source.done().len(), 1);
+    let said = log.take();
+    assert_eq!(said.len(), 2, "{said:?}");
+    waited(&said[0], "_fetch_media_bytes_bounded");
+    assert_eq!(said[1], end("_fetch_media_bytes_bounded"));
 }

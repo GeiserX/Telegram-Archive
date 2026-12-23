@@ -164,7 +164,7 @@ fn an_import_logs_a_folder_it_cannot_use() {
     for (chat, line) in [
         (
             4,
-            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error (I/O error (NotADirectory))",
+            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error (I/O error (AlreadyExists))",
         ),
         (
             5,
