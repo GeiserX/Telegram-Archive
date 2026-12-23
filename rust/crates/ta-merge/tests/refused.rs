@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A SQLite archive whose values PostgreSQL refuses, moved to PostgreSQL.
+//! A SQLite archive whose values PostgreSQL refuses, moved to PostgreSQL and to SQLite.
 #![cfg(unix)]
 use cluster::{Cluster, huge, list, run, texts};
 use std::path::Path;
@@ -49,6 +49,33 @@ async fn merge(source: String, target_url: String, dir: &Path) -> Result<(), Str
     };
     let merged = merge_archives(&options).await;
     merged.map(drop).map_err(|e| e.to_string())
+}
+
+/// SQLite holds a zero character, so a dry run finds the same ref there too.
+#[tokio::test]
+async fn a_dry_run_into_sqlite_finds_a_ref_with_a_zero_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let change = "UPDATE chats SET ref='A'||char(0)||'B' WHERE id=-9";
+    let source = source(dir.path(), change).await;
+    let folder = dir.path().join("target");
+    std::fs::create_dir(&folder).unwrap();
+    let target_url = format!("sqlite:///{}", folder.join("target.db").display());
+    let db = Database::connect(&target_url).await.unwrap();
+    db.migrate().await.unwrap();
+    target(&db).await;
+    let chat = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+                VALUES(1,-5,'A'||char(0)||'B','group',0)";
+    run(&db, chat).await;
+    db.close().await;
+    let options = MergeOptions {
+        source,
+        target_url,
+        target_media: folder.join("media"),
+        dry_run: true,
+        ..Default::default()
+    };
+    let error = merge_archives(&options).await.unwrap_err().to_string();
+    assert!(error.contains("1 chat ref(s) in the source"), "{error}");
 }
 
 /// Every text and number column of every copied table, at once.

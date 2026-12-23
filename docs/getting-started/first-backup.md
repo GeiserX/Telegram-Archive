@@ -62,7 +62,7 @@ Then the run goes through the chats. This example has two regular chats and one 
 2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO - Backing up chat folders...
 ```
 
-`[1/2]` is the position in the list. The line does not name the chat. A `Processed` line comes after each full batch of 100 messages. Archived chats come last and show as `[Archived 1/1]`. An archived chat without new messages has no `Backed up` line.
+`[1/2]` is the position in the list. The line does not name the chat. A `Processed` line comes after each full batch (`BATCH_SIZE`, 100 by default). Archived chats come last and show as `[Archived 1/1]`. An archived chat without new messages has no `Backed up` line.
 
 The end of the run gives the number of new messages and the totals of the whole archive:
 

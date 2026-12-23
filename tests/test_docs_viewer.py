@@ -13,7 +13,7 @@ API = ROOT / "docs" / "reference" / "api.md"
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"
 
 
-def test_oidc_signature_check_documented():
+def test_oidc_signature_check_documented() -> None:
     access = ACCESS.read_text(encoding="utf-8")
     assert "does not check its signature" not in access
     assert "jwks_uri" in access
@@ -24,7 +24,7 @@ def test_oidc_signature_check_documented():
     assert "id_token_signing_alg_values_supported" in upgrading
 
 
-def test_docs_and_redoc_are_working_and_assets_listed():
+def test_docs_and_redoc_are_working_and_assets_listed() -> None:
     exposing = EXPOSING.read_text(encoding="utf-8")
     api = API.read_text(encoding="utf-8")
     assert "render blank" not in exposing
@@ -32,21 +32,21 @@ def test_docs_and_redoc_are_working_and_assets_listed():
     assert "/docs/assets/*" in exposing
 
 
-def test_push_403_keeps_subscription():
+def test_push_403_keeps_subscription() -> None:
     text = LIVE_UPDATES.read_text(encoding="utf-8")
     assert "404, 410 or 403" not in text
     assert "404 or 410" in text
     assert "403" in text
 
 
-def test_inactive_viewer_sign_in_message_documented():
+def test_inactive_viewer_sign_in_message_documented() -> None:
     text = ACCESS.read_text(encoding="utf-8")
     active_rows = [line for line in text.splitlines() if line.startswith("| Active |")]
     assert active_rows, "Missing | Active | row in access.md"
     assert "Invalid username or password" in active_rows[0]
 
 
-def test_using_the_viewer_e2_addendum_documented():
+def test_using_the_viewer_e2_addendum_documented() -> None:
     text = USING.read_text(encoding="utf-8")
     assert "Copy chat link" in text
     assert "`?chat=<ref>`" in text
@@ -56,7 +56,7 @@ def test_using_the_viewer_e2_addendum_documented():
     assert "A round video tile opens in the lightbox like other videos" in text
 
 
-def test_the_timeline_filters_are_documented_where_the_changelog_links():
+def test_the_timeline_filters_are_documented_where_the_changelog_links() -> None:
     assert "viewer/using-the-viewer.md#filter-the-chat-timeline" in CHANGELOG.read_text(encoding="utf-8")
     text = USING.read_text(encoding="utf-8")
     assert "\n## Filter the chat timeline\n" in text

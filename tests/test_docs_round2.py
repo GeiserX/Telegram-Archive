@@ -1,4 +1,4 @@
-"""Red-first checks for G2 round 2 Codex review findings (items 1-3, 5-7, 9-12)."""
+"""The pages, the API reference and the command list say what 10.0 does."""
 
 import json
 import re
