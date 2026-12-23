@@ -242,7 +242,7 @@ fn protect(dir: &Path, destination: &Path) {
     }
 }
 
-fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
+fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, Lease)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
     if fresh {
@@ -294,7 +294,8 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => warn_unlocked(dir),
         Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
     }
-    still_at(&lock, &marker)?;
+    let lock = Lease(lock);
+    still_at(&lock.0, &marker)?;
     if fresh {
         files.open(&db)?;
     }
@@ -439,7 +440,7 @@ impl Store {
         Ok(())
     }
 
-    async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
+    async fn connect(path: &Path, lock: Lease, fresh: bool) -> Result<Self> {
         let mut db = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
@@ -551,7 +552,7 @@ impl Store {
             existing: !fresh,
             key_refused: AtomicBool::new(false),
             routing: RwLock::new(data),
-            _lock: Lease(lock),
+            _lock: lock,
         })
     }
 
@@ -1036,6 +1037,19 @@ mod lock_tests {
         LOCK_ERROR.with(|e| e.set(None));
         assert!(matches!(opened, Err(Error::Store)), "{:?}", opened.err());
         assert!(!unlocked(&dir));
+    }
+
+    /// [resume] takes the lock again at once, to put back a damaged session.
+    /// The second handle is what a child holds between fork and exec.
+    #[tokio::test]
+    async fn a_store_that_does_not_open_leaves_no_lock_to_a_child_process() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("damaged");
+        let (path, lock) = prepare(&dir, true).unwrap();
+        let _child = lock.0.try_clone().unwrap();
+        fs::write(&path, b"no database").unwrap();
+        assert!(Store::connect(&path, lock, false).await.is_err());
+        assert!(prepare(&dir, false).is_ok());
     }
 
     /// Control: a lock another handle holds still refuses.
