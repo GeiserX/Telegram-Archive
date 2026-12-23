@@ -46,10 +46,15 @@ impl Expansion {
             let reply = match source.rich(peer, m.id).await {
                 Ok(reply) => reply,
                 Err(ReadError::Flood { seconds, .. }) => {
+                    // The client has logged the pause.
                     self.paused_until = Some(Instant::now() + Duration::from_secs(seconds.into()));
                     break;
                 }
-                Err(_) => continue,
+                Err(ReadError::Stopped) => continue,
+                Err(e) => {
+                    ta_capture::rich_failed(&e);
+                    continue;
+                }
             };
             let fetched = wire::batch(peer, &[m.id], &reply);
             let [e::Message::Message(full)] = fetched.present.as_slice() else {
