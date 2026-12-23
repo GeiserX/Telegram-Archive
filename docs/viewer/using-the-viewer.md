@@ -2,6 +2,14 @@
 
 This page walks through the web viewer screen by screen. For signing in and sharing, see [Logins, viewer accounts and share links](access.md). For colours, see [Themes and wallpaper](themes.md). For notifications, see [Live updates and notifications](live-updates.md).
 
+## Filter the chat timeline
+
+Open **Main menu** and choose **Hide messages with pending media** or **Hide service messages**. Both switches start off. This browser remembers them. Changing either switch reloads the chat at the newest messages.
+
+The first switch hides a message while its attachment is waiting for another download attempt. Skipped files stay visible. A brief notice lets you show all messages again. The second switch hides events such as someone joining a group. It works on SQLite and PostgreSQL 16 or later. On earlier PostgreSQL releases, service events remain visible.
+
+Both switches apply to the timeline and searches inside a chat. A direct link can still open a hidden message. Global search, exports, folder membership and the backup keep all messages.
+
 ## Layout
 
 The viewer has three panes:
@@ -10,7 +18,7 @@ The viewer has three panes:
 - The **chat pane** in the middle shows the messages of the open chat.
 - The **info panel** on the right opens when you click the chat's name or the chat information button in the chat header.
 
-The viewer only reads the archive. It never contacts Telegram. The interface is in English only.
+The viewer only reads the archive. It never contacts Telegram. The interface is in English, Arabic, Spanish, Simplified Chinese and Traditional Chinese. See [Main menu](#main-menu).
 
 `VIEWER_TIMEZONE` sets the time zone for every time the viewer shows. It defaults to `Europe/Madrid`. If the zone name is unknown, the viewer logs a warning and uses UTC.
 
@@ -47,7 +55,7 @@ Chats load 50 at a time. Scroll down and the next 50 load. Each row shows the ch
 
 The preview shows only what you could open in the chat: a viewer limited to some accounts or chats, a share link and a login without downloads see the preview of the chats they can open. A chat with no message to show keeps the line it had before 9.0: a group or a channel shows what kind of chat it is and its member count, for example `group · 24 members`, and a private chat shows the person's username, or `private chat` when there is none. On every other row that line is the tooltip of the preview, and the info panel shows the member count or the kind of chat under the chat's name. A group's username and the chat's Telegram id are in the info panel.
 
-When you can see more than one Telegram account, each row carries a tag with the account's label, in the style of Telegram's folder tags: each account keeps its own colour. The chat header names the account after the member count. In a group or channel that more than one archived account holds or writes in, a message from one of those accounts names it before its time, in the colour of its tag. A private chat between two archived accounts is one row per account, each drawn from that account's side, as in the Telegram apps. See [Multiple accounts](../configuration/multiple-accounts.md).
+When you can see more than one Telegram account, each row carries a tag with the account's label, in the style of Telegram's folder tags: each account keeps its own colour. A chat held by several accounts shows the first account's badge plus a `+N` count; the other account names are in the tooltip. The chat header names the account after the member count. In a group or channel that more than one archived account holds or writes in, a message from one of those accounts names it before its time, in the colour of its tag. A private chat between two archived accounts is one row per account, each drawn from that account's side, as in the Telegram apps. See [Multiple accounts](../configuration/multiple-accounts.md).
 
 ![The chat list with a tag per account](../images/screenshots/chat-list-desktop.png)
 
@@ -133,7 +141,7 @@ Photos, videos and GIFs take the size Telegram Desktop gives them. The picture i
 
 The box comes from the size the archive stored with the file, so the chat does not move while pictures load. A picture that would lose more than a quarter of its height to fill its box, or any of its width, is drawn whole on a plain tint instead of cut: a panorama, or a small picture in a 200 px bubble. A photo stored without its size, which releases before 7.32.0 did for photos from the full pass, shows a 4:3 box until the file loads, and then takes its real shape; [`check-media --repair`](../reference/cli.md#check-media) stores the size from the file. An album is 400 px wide.
 
-- **Round videos** play in place as a circle, muted, while they are on screen. Click one to turn the sound on or off. They never open in the lightbox.
+- **Round videos** play in place in the chat as a circle, muted, while they are on screen. Click one to turn the sound on or off. From Shared media, a round video tile opens in the lightbox.
 - **GIFs** loop while they are on screen and pause when you scroll away.
 - **Stickers** show at Telegram's size, at most 200 px wide and 192 px tall, with no bubble. A `.webp` sticker is a picture. An animated sticker (`.tgs`) and a video sticker (`.webm`) loop while they are on screen and stop when you scroll away, as in the Telegram apps. At most four animated stickers play at once. The newest to come into view play first, and the others hold still until one stops. Click, tap or hover a sticker that holds still to play it, or focus it and press Enter. With reduced motion turned on in your system, stickers hold their first frame and a click plays one once. Safari and every browser on iPhone and iPad cannot draw the clear background of a video sticker, so there it shows the text "Video sticker". An animated sticker in a browser too old to unpack it shows "Animated sticker". When your login may download files, that text is a link that downloads the sticker.
 - **Polls and quizzes** show each answer with a percentage bar and the total votes, as the archive last saw them. A closed poll reads **Final results**. When the votes differ from the first capture, a quiet "updated" and the time the archive saw them follow the poll's kind; hover it for the full date. The first capture is kept.
@@ -297,9 +305,11 @@ At the top of the loaded history the pane says "Nothing older in the archive", a
 
 ### Links to a message
 
-Every message has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. The viewer takes the link out of the address bar as the page loads. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
+An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**.
 
-To get the link, select the message with the info panel open, or open the sender's details, and click **Copy message link**. A notice says "Link copied". On a plain `http` address the browser does not allow copying, so the link appears in the notice instead.
+Every message also has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
+
+To get a message link, select the message with the info panel open, or open the sender's details, and click **Copy message link**. A notice says "Link copied". On a plain `http` address the browser does not allow copying, so the link appears in the notice instead.
 
 The link names the chat by its chat ref, not its Telegram chat id. A chat ref is a random 22-character handle that never changes.
 
@@ -325,7 +335,7 @@ Items load 50 at a time, and the next 50 load as you reach the end. A **Load mor
 
 A photo or video whose message was deleted in Telegram carries a dark pill in its tile's bottom left corner, the same pill a photo's time uses in the chat, with a trash and the word "deleted". Small tiles show the trash alone. Hover the tile to see when it was deleted.
 
-Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile jumps to its message. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan, as far as its edges. While a picture is zoomed on a phone, a tap on its sides does not move to the next item. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
+Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile opens in the lightbox like other videos, so the counter matches the **Photos & Videos** tab total; **Show in chat** goes to its message. In the chat itself, round videos still play in place. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan, as far as its edges. While a picture is zoomed on a phone, a tap on its sides does not move to the next item. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
 
 How thumbnails are made and cached is on [Media downloads](../configuration/media.md).
 
@@ -523,6 +533,7 @@ Below 768 px wide, the layout changes:
 - The info panel covers the whole screen.
 - A long press opens the same message actions as the desktop right-click, as a bottom sheet.
 - Header buttons get 44 px touch targets, and the menus and dialogs open as bottom sheets.
+- The main menu adds an **Install app** row that opens the browser's install prompt, or shows the **Share -> Add to Home Screen** hint when the browser does not offer one.
 - The resize handles are hidden.
 
 === "Chat list"

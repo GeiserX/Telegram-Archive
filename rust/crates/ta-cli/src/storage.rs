@@ -148,7 +148,10 @@ pub async fn with_open_error<T>(
     let target = Target::resolve(env)?;
     let location = target.safe_location();
     let db = target.open(timeout).await.map_err(on_error)?;
-    ta_say::say!(Info, "db.base", "Database: {location}");
+    // ta_command raises LOG_LEVEL for a migration whose command names it again.
+    if env.get("LOG_LEVEL") != Some("WARNING") {
+        ta_say::say!(Info, "db.base", "Database: {location}");
+    }
     let result = f(&db).await;
     // A stop drops a running backup. Its flag is cleared before the close. If
     // that hangs, the close would hang with it. The process can end without

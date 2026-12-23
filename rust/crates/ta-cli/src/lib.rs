@@ -83,6 +83,7 @@ impl Handlers for Commands {
             Target::Url(_) => true,
         };
         let beat = container_migrate.then(|| migrate_heartbeat(heartbeat(env).to_owned()));
+        let location = target.safe_location();
         with_db(env, async |db| {
             let migrated = match beat {
                 Some(beat) => db.migrate_report_with_progress(beat).await,
@@ -95,11 +96,8 @@ impl Handlers for Commands {
             if db.record_migrated_database(&root).await.is_err() {
                 ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
             }
-            if container_migrate
-                && !existed
-                && let Target::File(path) = &target
-            {
-                ta_say::err!("Created a new, empty archive at {}.", path.display());
+            if container_migrate && !existed && matches!(target, Target::File(_)) {
+                ta_say::err!("Created a new, empty archive at {location}.");
             }
             Ok(migrated.warning().into_iter().collect())
         })
@@ -371,7 +369,7 @@ pub fn entry_point() -> Option<String> {
 }
 
 /// Execute the native command selected by this process's argument vector.
-pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
+pub async fn run(env: Environment, args: Vec<OsString>) -> ExitCode {
     // Validate the prefix with the real parser, without applying --data-dir
     // or loading dotenv for a probe.
     if let Some((i, "check-health", _)) = legacy_command(&args) {
@@ -382,7 +380,7 @@ pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
     let code = ta_command::run(
         entry.as_deref().unwrap_or("archive-tg"),
         args,
-        &mut env,
+        env,
         &mut Commands,
         &mut io::stdout(),
         &mut io::stderr(),
@@ -447,7 +445,7 @@ mod tests {
             "UPDATE accounts SET telegram_user_id=88 WHERE id=1",
         )
         .await;
-        let mut env = Environment::from_map([
+        let env = Environment::from_map([
             ("BACKUP_PATH", root.path().join("backups").to_str().unwrap()),
             ("SESSION_DIR", root.path().join("session").to_str().unwrap()),
         ]);
@@ -455,7 +453,7 @@ mod tests {
         let code = ta_command::run(
             "telegram-archive",
             ["merge", "--source", source.to_str().unwrap()],
-            &mut env,
+            env,
             &mut Commands,
             &mut Full,
             &mut err,

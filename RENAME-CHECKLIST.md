@@ -100,26 +100,84 @@ GitHub Pages does not redirect project sites after a repository rename.
 
 ### 5. Configure both PyPI trusted publishers
 
-- [ ] **Account owner** registers **a pending trusted publisher** for the new
-  `archive-tg` project and confirms the existing `telegram-archive` publisher.
-  Verify that both records specify `GeiserX/Archive-TG`, workflow `release.yml`
-  and environment `pypi`. **Lead** confirms the 9.14.2 in-place upgrade and
-  mixed-install recovery jobs passed on the release commit.
+`telegram-archive` stays the package with the program. `archive-tg` is an empty
+wheel that depends on the same version of it.
+
+- [ ] **Account owner** changes the trusted publisher of the existing
+  `telegram-archive` project to the repository name from step 1.
+- [ ] **Account owner** opens <https://pypi.org/manage/account/publishing/> and
+  adds a pending publisher, because the project `archive-tg` does not exist yet.
+  The first upload creates it. A pending publisher does not reserve the name:
+  open <https://pypi.org/project/archive-tg/> on release day and require a 404.
+- [ ] **Lead** checks that both records name owner `GeiserX`, repository
+  `Archive-TG`, workflow `release.yml` and environment `pypi`, and that the
+  pending one names the project `archive-tg`.
+- [ ] **Lead** confirms that both 9.14.2 upgrade jobs passed on the release
+  commit.
 
 ### 6. Push the release tag and verify the uploads
 
 - [ ] **Lead** checks the version and approved commit, then pushes the
   `v10.0.0` tag. Approve the `pypi` environment after the checks pass.
-  `release.yml` uploads full native wheels to both PyPI projects on every
-  stable 10.x release. The lead approves and verifies, never uploads by hand.
-- [ ] **Lead** compares both PyPI listings for the same version and five
-  platforms. Install each project in a separate clean environment. Run
+  On every stable release `release.yml` uploads `telegram-archive` first and
+  `archive-tg` second. The lead approves and verifies, never uploads by hand.
+  If only the `archive-tg` upload fails, correct its publisher and rerun the
+  job. It skips the files that PyPI already has.
+- [ ] **Lead** checks the PyPI listings: five platform wheels for
+  `telegram-archive`, one `py3-none-any` wheel for `archive-tg`, the same
+  version. Install each project in a separate clean environment. Run
   `pip check`, import `telegram_archive` and verify both `archive-tg --version`
   and `telegram-archive --version` print Archive-TG 10.0.0. Repeat with
   `pip install -U telegram-archive` over 9.14.2.
 - [ ] **Lead** checks both command names in each image. For each image,
-  `:10.0.0`, `:10.0`, `:10` and `:latest` must have one digest, and `:9` must
-  still have the digest from step 2.
+  `:10.0.0`, `:10.0` and `:10` must have one digest. `:9` and `:latest` must
+  still have the digests from step 2.
+
+## After the release: move `latest` to 10.x
+
+`latest` stays on 9.x until 10.0 has proved stable. `LATEST_MAJOR` in
+`.github/scripts/release_aliases.py` names the major that owns it. A release
+tag runs the script from its own commit, so the 9.x line and the 10.x line each
+need the right value.
+
+- [ ] **Lead** adds the script with `LATEST_MAJOR = 9` and its tests to the
+  branch of the 9.x line before the first 9.x release after `v10.0.0`. The
+  script in 9.16.2 gives `latest` only to the highest release of all, so a
+  9.x fix would not get it.
+
+When 10.0 is stable, complete these steps in order.
+
+- [ ] **Lead** sets `LATEST_MAJOR = 10` on the branch of the 9.x line first.
+  Otherwise the next 9.x fix takes `latest` back. The tests that came with the
+  script expect 9, so update that branch's `tests/test_image_tags.py` in the
+  same change.
+- [ ] **Lead** sets `LATEST_MAJOR = 10` on `main` and updates
+  `tests/test_image_tags.py`. In the same change, correct the `latest` texts in
+  `docs/operations/upgrading.md` and `docs/getting-started/unraid.md`.
+  This merge moves no published tag. The `promote` job runs only for a pushed
+  release tag, and the next stable 10.x release then gets `latest` by itself.
+- [ ] **Lead** moves the tag by hand if no 10.x release is due. A manual run of
+  the image workflows does not help: it rebuilds the image and skips `promote`.
+  Check that no release is running, log in to Docker Hub and run:
+
+  ```sh
+  set -eu
+  for image in drumsergio/telegram-archive drumsergio/telegram-archive-viewer; do
+    digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$image:10" |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
+    docker buildx imagetools create --tag "$image:latest" "$image@$digest"
+    docker buildx imagetools inspect --format '{{json .Manifest}}' "$image:latest" |
+      python3 .github/scripts/check_manifest_arches.py "$image:latest" "$digest"
+  done
+  ```
+
+- [ ] **Lead** checks for both images that `:latest` and `:10` have one digest
+  and that `:9` did not change.
+- [ ] After the switch, nobody reruns a publish or `promote` run that is older
+  than the switch. A rerun uses the script of its own old commit, so a 9.x run
+  can take `latest` back, for one image or for both. To publish a 9.x image
+  again, push a new 9.x tag. If an old run did move `latest`, move the tag by
+  hand as above and check both images again.
 
 ## MCP server (archive-tg-mcp)
 
@@ -166,5 +224,5 @@ GitHub Pages does not redirect project sites after a repository rename.
   and check the review status in Play Console.
 - [ ] **Lead** merges referrals #17 and updates the referrals hub and awesome lists. Follow links
   from those pages and the profile README to the project, sites and stores.
-- [ ] **Lead** at v11 stops publishing `telegram-archive` on PyPI and retires
-  the old CLI alias.
+- [ ] **Lead** at v11 retires the old CLI alias. The PyPI package
+  `telegram-archive` stays.

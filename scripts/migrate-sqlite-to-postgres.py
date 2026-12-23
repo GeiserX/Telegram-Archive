@@ -21,14 +21,14 @@ Usage:
         -e POSTGRES_USER=telegram \
         -e POSTGRES_PASSWORD=your-password \
         -e POSTGRES_DB=telegram_backup \
-        drumsergio/telegram-archive:9.14.2 \
+        drumsergio/telegram-archive:9.16.2 \
         python scripts/migrate-sqlite-to-postgres.py
 
     # Or with explicit paths
     docker run --rm -it \
         -v /path/to/sqlite/db:/data/db \
         -e DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/dbname \
-        drumsergio/telegram-archive:9.14.2 \
+        drumsergio/telegram-archive:9.16.2 \
         python scripts/migrate-sqlite-to-postgres.py --sqlite /data/db/telegram_backup.db
 
 Environment Variables:

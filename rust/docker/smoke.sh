@@ -12,6 +12,7 @@ trap 'echo "smoke.sh:$LINENO: check failed: $BASH_COMMAND" >&2' ERR
 volumes=()
 viewer=
 pulse=
+project=
 cleanup() {
     if [[ -n $viewer ]]; then
         docker logs "$viewer" || true
@@ -19,6 +20,7 @@ cleanup() {
     fi
     if [[ -n $pulse ]]; then docker rm -fv "$pulse" || true; fi
     if (( ${#volumes[@]} )); then docker volume rm "${volumes[@]}" >/dev/null; fi
+    if [[ -n $project ]]; then rm -rf "$project"; fi
 }
 trap cleanup EXIT
 
@@ -177,6 +179,8 @@ expect_exit 2 run "$BACKUP" --data-dir /data/ignored stats --invalid
 notice=$(expect_exit 2 run "$BACKUP" viewer 2>&1)
 [[ $notice == 'This image runs the backup.'* ]]
 expect_exit 2 run "$BACKUP" telegram-archive viewer config check
+notice=$(expect_exit 2 run "$BACKUP" --env-file absent viewer 2>&1)
+[[ $notice == 'This image runs the backup.'* ]]
 for command in schedule "telegram-archive schedule" "backup --help" "telegram-archive sh" \
         telegram-archive-viewer "telegram-archive uvicorn src.web.main:app"; do
     # shellcheck disable=SC2086 # Split each command into its arguments.
@@ -304,12 +308,14 @@ for test in image "python3 /app/scripts/healthcheck_backup.py"; do
     health=()
     if [[ $test != image ]]; then health=(--health-cmd "$test"); fi
     for beat in /data/beat /data/no-beat; do
+        # One failed check after the start period is final here. Give the first
+        # heartbeat time on a busy host.
+        expected=healthy grace=30s
+        if [[ $beat == /data/no-beat ]]; then expected=unhealthy grace=1s; fi
         pulse=$(docker run -d --network none --read-only --tmpfs /tmp -v "$data:/data" \
             -e DATABASE_URL=invalid://unused -e HEARTBEAT_FILE="$beat" --health-interval 1s \
-            --health-start-period 1s --health-retries 1 "${health[@]}" --entrypoint sh "$BACKUP" \
+            --health-start-period "$grace" --health-retries 1 "${health[@]}" --entrypoint sh "$BACKUP" \
             -ec 'while :; do touch /data/beat; sleep 1; done')
-        expected=unhealthy
-        if [[ $beat == /data/beat ]]; then expected=healthy; fi
         [[ $(wait_health "$pulse") == "$expected" ]]
         docker rm -fv "$pulse" >/dev/null
         pulse=
@@ -577,6 +583,103 @@ migrate_twice() {
     [[ $(run "$BACKUP" alembic upgrade head) == 'Database schema is up to date.' ]]
     compare_inventory "$1"
 }
+
+# What the backup sees when docker-compose.yml passes the login and a proxy
+# from the shell, .env or telegram.env. No network, no archive.
+project=$(mktemp -d)
+cp docker-compose.yml "$project/"
+cat > "$project/test.yml" <<YAML
+services:
+  telegram-backup:
+    image: $BACKUP
+    networks: !reset null
+    network_mode: none
+    volumes: !override
+      - type: tmpfs
+        target: /data
+YAML
+# login PLACE PROXY: synthetic settings that differ in every place.
+login() {
+    local n
+    case $1 in shell) n=1 ;; dotenv) n=2 ;; telegram) n=3 ;; esac
+    printf '%s\n' "TELEGRAM_API_ID=1$n" "TELEGRAM_API_HASH=canary-hash-$1" "TELEGRAM_PHONE=+1555555010$n" \
+        "TELEGRAM_PROXY_TYPE=$2" "TELEGRAM_PROXY_ADDR=$1.invalid" "TELEGRAM_PROXY_PORT=108$n"
+    if [[ $2 == socks5 ]]; then
+        printf '%s\n' "TELEGRAM_PROXY_USERNAME=user-$1" "TELEGRAM_PROXY_PASSWORD=canary-password-$1" TELEGRAM_PROXY_RDNS=true
+    else
+        printf "TELEGRAM_PROXY_SECRET=%032d\n" "$n"
+    fi
+}
+# compose_config [NAME=value ...]: the backup's own report, with these shell values
+# and no other setting of this host.
+compose_config() {
+    local name keep=()
+    for name in PATH HOME DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT; do
+        if [[ -n ${!name:-} ]]; then keep+=("$name=${!name}"); fi
+    done
+    (cd "$project" && env -i "${keep[@]}" "$@" docker compose -p "ta-smoke-$$" -f docker-compose.yml -f test.yml \
+        run --rm --no-deps -T telegram-backup config show --json 2>stderr)
+}
+# expect_login PLACE PROXY SOURCE: every setting has the value and the source of that place.
+expect_login() {
+    local names='API_HASH API_ID PHONE PROXY_ADDR PROXY_PORT PROXY_TYPE'
+    case $2 in
+        socks5) names+=' PROXY_PASSWORD PROXY_RDNS PROXY_USERNAME' ;;
+        mtproxy) names+=' PROXY_SECRET' ;;
+        *) return 1 ;;
+    esac
+    login "$1" "$2" | jq -Rne --arg source "$3" --arg names "$names" --slurpfile report "$project/report" '
+        [inputs | capture("^(?<name>[A-Z_]+)=(?<value>.*)$")] as $wanted
+        | ($report[0].settings | map({key: .name, value: .}) | from_entries) as $seen
+        | ($names / " " | map("TELEGRAM_" + .) | sort) as $names
+        | ($wanted | map(.name) | sort) == $names
+        and ([$report[0].settings[].name | select(startswith("TELEGRAM_"))] | sort) == $names
+        and all($wanted[]; .name as $name | $seen[$name] as $row
+            | $row.source == ($source | sub("NAME"; $name))
+            and $row.redacted == ($name | test("HASH|PHONE|PASSWORD|SECRET"))
+            and $row.value == (if $name | endswith("PHONE") then .value[:3] + "••••••" + .value[-3:]
+                elif $row.redacted then null else .value end))
+        ' >/dev/null
+    if grep -Eq 'canary|0{31}[123]|1555555010' "$project/report" "$project/stderr"; then return 1; fi
+}
+for proxy in socks5 mtproxy; do
+    mapfile -t shell < <(login shell "$proxy")
+    second='environment (COMPOSE_NAME)'
+    rm -f "$project/.env" "$project/telegram.env"
+    # Only the shell.
+    compose_config "${shell[@]}" > "$project/report"
+    expect_login shell "$proxy" "$second"
+    grep -Fq 'notice: Read from your shell, stack UI or .env through Compose: ' "$project/stderr"
+    # An empty line in telegram.env is not a value.
+    login telegram "$proxy" | sed 's/=.*/=/' > "$project/telegram.env"
+    compose_config "${shell[@]}" > "$project/report"
+    expect_login shell "$proxy" "$second"
+    # Only telegram.env, then telegram.env against the shell.
+    login telegram "$proxy" > "$project/telegram.env"
+    compose_config > "$project/report"
+    expect_login telegram "$proxy" environment
+    compose_config "${shell[@]}" > "$project/report"
+    expect_login telegram "$proxy" environment
+    grep -Fq 'notice: The value in telegram.env or .env is used' "$project/stderr"
+    # Only .env, where the same value arrives under both names.
+    rm "$project/telegram.env"
+    login dotenv "$proxy" > "$project/.env"
+    compose_config > "$project/report"
+    expect_login dotenv "$proxy" environment
+    if grep -F 'through Compose' "$project/stderr"; then exit 1; fi
+done
+# CHAT_TYPES: the shell wins over .env, as with the 9.x file.
+echo CHAT_TYPES=groups > "$project/.env"
+compose_config "${shell[@]}" CHAT_TYPES=private > "$project/report"
+jq -e '[.settings[] | select(.name == "CHAT_TYPES") | .value] == ["private"]' "$project/report"
+# Nothing set anywhere.
+rm "$project/.env"
+code=0
+compose_config > "$project/report" || code=$?
+[[ $code == 1 ]]
+jq -e '.valid == false and has("settings") == false and .errors ==
+    ["TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE: missing required Telegram credentials"]' "$project/report"
+if grep -F COMPOSE_ "$project/report" "$project/stderr"; then exit 1; fi
 
 new_volume
 run --entrypoint generate-dummy-db "$BACKUP" --data-dir /data

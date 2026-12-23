@@ -570,7 +570,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 1. Keep Unraid on 9.x until users choose v10
 
 - Today: The `:9` and `:9.14` tags point to 9.14.2 for both images. The [Unraid templates](../getting-started/unraid.md) use `9`. Existing installations can still use `latest`.
-- Change: publish `edge` from `main`. The highest stable release owns `latest`. Each major and minor tag follows the highest stable version in that line. A later 9.x patch can update `9` while `latest` stays on 10.x. Verify that both images under `9` include linux/amd64 and linux/arm64 before the switch lands.
+- Change: publish `edge` from `main`. The highest stable 9.x release owns `latest` until 10.0 has proved stable. Then `latest` moves to 10.x. Each major and minor tag follows the highest stable version in that line. A later 9.x patch updates `9`, and also `latest` until that move. Verify that both images under `9` include linux/amd64 and linux/arm64 before the switch lands.
 - Impact and migration: To stay on 9.x, pin both images to `9` before updating an installation that uses `latest`.
 
 ### 2. Add no schema revision in 10.0
@@ -607,7 +607,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 7. PyPI ships the binary, and the Python import API retires
 
 - Today: PyPI has shipped `telegram-archive` since 8.17.0 (#492). `run_backup(config, client=…)` takes a live Telethon client, which cannot cross into a Rust engine without keeping Telethon, and Python, in the process. One downstream user is known (#492).
-- Change: publish the same native wheels under `archive-tg` and `telegram-archive` throughout 10.x, so `pip install telegram-archive` still puts `telegram-archive` on the path, `viewer` included. A small Python package keeps `__version__` and `run_backup()` as a wrapper around the binary. Importing `Config`, `TelegramBackup` or `telegram_archive.web.main` raises `ImportError` with a link to the upgrade notes. Static binaries go on each GitHub release for people who run the viewer without Docker (#75).
+- Change: publish the native wheels as `telegram-archive`, and `archive-tg` as an empty package that depends on the same version, so `pip install telegram-archive` still puts `telegram-archive` on the path, `viewer` included. A small Python package keeps `__version__` and `run_backup()` as a wrapper around the binary. Importing `Config`, `TelegramBackup` or `telegram_archive.web.main` raises `ImportError` with a link to the upgrade notes. Static binaries go on each GitHub release for people who run the viewer without Docker (#75).
 - Impact: command-line users see no change. Library users pin `<10` or switch to the command line.
 
 ### 8. Port `copy-db` and retire the one-time scripts

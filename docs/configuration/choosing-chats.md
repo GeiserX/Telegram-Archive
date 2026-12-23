@@ -41,9 +41,9 @@ Every chat falls into one of four types:
 
 [CHAT_TYPES] takes a comma-separated list of the four types above, or `none`. An unknown type stops startup. Bots use the `PRIVATE_` include and exclude lists.
 
-In 10.0, `config check` and `config migrate` warn that a blank `CHAT_TYPES=` selects no types. Write `CHAT_TYPES=none` to make that choice explicit. A whitelist or an include list can still select chats.
+Without Compose, a blank `CHAT_TYPES=` selects no types, and `config check` and `config migrate` warn about it. Write `CHAT_TYPES=none` to make that choice explicit. A whitelist or an include list can still select chats.
 
-The 9.x Compose file substituted the default for a blank value. To keep that selection, write `CHAT_TYPES=private,groups,channels`. Add `,bots` to include all four types.
+The stock Compose file replaces a blank or missing value with `private,groups,channels`, as in 9.x. Only `CHAT_TYPES=none` selects no types there. Set `CHAT_TYPES` in `.env`: Compose hides a value in `telegram.env`. Add `,bots` to include all four types.
 
 ## Check each account
 
@@ -187,7 +187,7 @@ The backup first looks for a unique archived match for each missing id. For exam
 Repeating the same id in several lists still allows correction. The log gives counts without listing ids. When a global include list overrides per-type includes, the log counts the ignored ids. After looking up the active include lists, every backup, including scheduled runs, warns how many entries still match no chat. Those chats are not backed up. Enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group).
 
 !!! danger "A typo in an id list stops startup"
-    Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup with Python's generic `invalid literal for int()` error. The error does not say which variable is wrong, so check every id list when you see it.
+    Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup. In 10.0, the error names the variable (`error: <VAR>: expected an integer.`). In 9.x, Python stops with a generic `invalid literal for int()` error that does not name the variable, so check every id list when you see it.
 
 ## Archived chats
 

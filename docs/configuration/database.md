@@ -14,7 +14,7 @@ The archive uses SQLite by default. The database is one file, `/data/backups/tel
 | Viewer's `/data/backups` mount | Must be read-write | May be `:ro` |
 
 !!! warning "Both containers need the same database settings"
-    The stock Compose file passes `DATABASE_URL`, `DB_TYPE`, `DATABASE_PATH`, `DATABASE_DIR`, `DB_PATH` and the `POSTGRES_*` variables to both services. Check older files for missing viewer settings. If SQLite lives outside `/data/backups`, [mount its directory](../getting-started/docker.md#shared-settings) in the viewer too. A healthy viewer can be reading an empty database.
+    The stock Compose file passes `DATABASE_URL`, `DB_TYPE`, `DB_PATH` and the `POSTGRES_*` variables to both services. `DATABASE_PATH` and `DATABASE_DIR` in `.env` reach only the backup, so the viewer opens another database. Use `DB_PATH` with the full file name. Check older files for missing viewer settings. If SQLite lives outside `/data/backups`, [mount its directory](../getting-started/docker.md#shared-settings) in the viewer too. A healthy viewer can be reading an empty database.
 
 ## How the database location is resolved
 
@@ -129,7 +129,7 @@ If the SQLite build has no FTS5, the migration skips the index. Message search t
 
 ## Move an existing SQLite archive to PostgreSQL
 
-Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup image ships the mover script. The image entrypoint migrates the empty PostgreSQL database to the newest revision first. The script then copies every table except `avatar_history` and checks the counts.
+Complete this move on the 9.x release you ran before (9.14.2 or later) before upgrading to 10.0. Only the Python backup image ships the mover script. The image entrypoint migrates the empty PostgreSQL database to the newest revision first. The script then copies every table except `avatar_history` and checks the counts.
 
 1. Stop both containers:
 
@@ -151,14 +151,14 @@ Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup im
     docker network ls
     ```
 
-6. Run the mover from the 9.14.2 image. Supply your network name and password. Mount the folder, not only the file, and keep it writable. SQLite creates two helper files beside the database, even to read it.
+6. Run the mover from the 9.16.2 image, also when you run an older 9.x. Older movers stop at a value that only SQLite accepts. Supply your network name and password. Mount the folder, not only the file, and keep it writable. SQLite creates two helper files beside the database, even to read it.
 
     ```bash
     docker run --rm -it \
       --network telegram-archive_telegram-network \
       -v ./data/backups:/data/backups \
       -e DATABASE_URL=postgresql://telegram:change-me@postgres:5432/telegram_backup \
-      drumsergio/telegram-archive:9.14.2 \
+      drumsergio/telegram-archive:9.16.2 \
       python scripts/migrate-sqlite-to-postgres.py --sqlite /data/backups/telegram_backup.db
     ```
 

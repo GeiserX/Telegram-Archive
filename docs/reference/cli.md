@@ -115,7 +115,7 @@ Backs up every configured account once, then exits. It first moves the files in 
 
 It prints log lines only.
 
-It exits 0 on success. A configuration error, a session that is not authorized or any other error ends the command with a traceback and a non-zero exit code. With several accounts, the command logs a failing account and continues with the others. It fails only when every account failed.
+It exits 0 on success. A wrong setting, a session that is not signed in or any other error ends the command with an error line on stderr and exit code 1. With several accounts, the command logs a failing account and continues with the others. It fails only when every account failed.
 
 ## schedule { #schedule }
 
@@ -352,9 +352,11 @@ Media check (dry run, nothing changed; run with --repair to fix):
   Possibly damaged:          <n>  (no index, but the size does not match a download that stopped early; not marked)
   Photos without size:       <n>  (--repair reads it from the file header)
   Size not readable:         <n>  (left as it is)
+  Left alone:                <n>  (an entry this process cannot read)
+  Placeholders:              <n>  (locations, contacts and polls have no file; an old .bin path on them is left as it is)
 ```
 
-The last four lines appear only when their count is not zero. With `--repair`, `Photos without size` becomes `Photo sizes filled`, followed by `Could not store a size` when a row could not be written. With `--repair`, a file cut short and marked is also counted in `Marked to download again`.
+The last six lines appear only when their count is not zero. With `--repair`, `Photos without size` becomes `Photo sizes filled`, followed by `Could not store a size` when a row could not be written. With `--repair`, a file cut short and marked is also counted in `Marked to download again`.
 
 When the media folder is missing, unreadable or empty, it prints `Media check: the media folder is not visible here (missing, unreadable or empty).`, checks and changes nothing, and exits 1. A dry run exits 1 when it finds a broken link, a missing file, a file back at its path or a file cut short, and 0 otherwise. A possibly damaged file and the photo size lines do not change the exit code. A repair exits 0, or 1 when a copy could not be put back or a row could not be marked; the log says why. A row marked to download again keeps its path, so the download fills the target of the link it names, even when the current Telegram file name differs. When the configuration is invalid or the database cannot be reached, it prints `Media check failed: <error type>` on stderr and exits 1. It needs no Telegram session, so the backup service can keep running.
 
