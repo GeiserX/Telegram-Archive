@@ -705,6 +705,8 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     }
 
     async fn topics(&mut self, chat: i64) -> Result<Vec<ForumTopic>> {
+        // A failed write leaves the count of the listing before.
+        self.listed_topics = None;
         if self.progress.started(chat) {
             self.progress.topics();
         }

@@ -285,33 +285,46 @@ async fn each_full_batch_logs_the_running_count() {
     assert_eq!(said, [&line(2), &line(4)]);
 }
 
-/// Topics that the archive did not store are not said to be backed up.
+/// Topics that the archive did not store are not said to be backed up, also
+/// when the next listing of the same run fails.
 #[tokio::test]
 async fn topics_are_backed_up_only_when_the_archive_has_them() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = Database::connect("sqlite::memory:").await.unwrap();
-    db.migrate().await.unwrap();
-    let Database::Sqlite(pool) = &db else {
-        unreachable!()
-    };
-    sqlx::raw_sql(
-        "CREATE TRIGGER full BEFORE INSERT ON forum_topics BEGIN SELECT RAISE(ABORT,'full'); END;",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+    for rejected in [None, Some(("topics after the history", denied as Failure))] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(
+            "CREATE TRIGGER full BEFORE INSERT ON forum_topics BEGIN SELECT RAISE(ABORT,'full'); END;",
+        )
+        .execute(pool)
         .await
         .unwrap();
-    let config = Config::from_map(NONE).unwrap();
-    let mut client = client(Fake::default(), &db, archive.account_id(), &config);
-    let log = ta_say::capture();
-    client.run(&archive).await.unwrap();
-    let said = log.take();
-    let any = |text| said.iter().any(|l| l.contains(text));
-    assert!(any("Resolved 1"), "{said:?}");
-    assert!(any("Could not refresh forum topics: "), "{said:?}");
-    assert!(!any("forum topics via API"), "{said:?}");
+        let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let config = Config::from_map(NONE).unwrap();
+        let source = Fake {
+            rejected,
+            ..Default::default()
+        };
+        let mut client = client(source, &db, archive.account_id(), &config);
+        let log = ta_say::capture();
+        client.run(&archive).await.unwrap();
+        let said = log.take();
+        let count = |text| said.iter().filter(|l| l.contains(text)).count();
+        let failed = usize::from(rejected.is_some());
+        assert_eq!(count("Resolved 1"), 2 - failed, "{said:?}");
+        assert_eq!(
+            count("Could not refresh forum topics: "),
+            2 - failed,
+            "{said:?}"
+        );
+        assert_eq!(count("GetForumTopicsRequest failed "), failed, "{said:?}");
+        assert_eq!(count("forum topics via API"), 0, "{said:?}");
+    }
 }
 
 /// The second run meets a stored file whose link points at nothing.

@@ -141,8 +141,8 @@ struct Fake {
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
-    /// This step (topics, lookup, icons, pins, rich or description) fails with
-    /// this error.
+    /// This step (topics, topics after the history, lookup, icons, pins, rich
+    /// or description) fails with this error.
     rejected: Option<(&'static str, Failure)>,
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
@@ -331,6 +331,9 @@ impl Source for Fake {
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
         self.refusal("topics")?;
         self.step("topics")?;
+        if *self.pins_seen.lock().unwrap() {
+            self.step("topics after the history")?;
+        }
         // The single topics are asked for only when the list fails.
         self.step("lookup").map_err(|_| RpcError::Disconnected)?;
         let mut current = topic(2);
