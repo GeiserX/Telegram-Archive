@@ -147,7 +147,7 @@ impl Viewer {
         let port = timeout(Duration::from_secs(30), async {
             loop {
                 let line = log.next_line().await.unwrap().expect("viewer exited");
-                if let Some(address) = line.strip_prefix("Viewer listening on ") {
+                if let Some((_, address)) = line.split_once(" - Viewer listening on ") {
                     break address.rsplit(':').next().unwrap().parse().unwrap();
                 }
             }
