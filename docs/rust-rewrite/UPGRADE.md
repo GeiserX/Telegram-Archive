@@ -223,7 +223,8 @@ images already loaded for that platform. Allow only local container traffic
 and loopback for the published viewer port. Keep the same shell and synthetic
 files. The example uses the pinned images. For a checkout that includes
 `python-rollback` stages, repeat on fresh copies with the local tags built
-from `Dockerfile` and `Dockerfile.viewer` using `--target python-rollback`.
+from `Dockerfile` using `--target python-rollback` and
+`--target python-viewer-rollback`.
 Leave the backup entrypoint and the viewer command intact.
 
 ```bash

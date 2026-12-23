@@ -655,7 +655,7 @@ The iOS client at `0892e19a` accepts 9.x integer flags and 10.0 booleans. Its me
 
 ### 16. Refuse settings the new Telegram client cannot honour
 
-The Rust Telegram client has no separate remote DNS switch for SOCKS proxies, but 9.x accepts `TELEGRAM_PROXY_RDNS=true`. v10 stops at startup on any setting it cannot honour and names it. It never ignores one silently.
+The Rust Telegram client has no separate remote DNS switch for SOCKS proxies, but 9.x accepts `TELEGRAM_PROXY_RDNS=true`. v10 accepts the value and does not use it, because it gives the proxy the IP addresses of Telegram's servers and no names. A FakeTLS secret, which the client cannot honour, stops startup.
 
 ### 17. Retire the SpacetimeDB design note
 
