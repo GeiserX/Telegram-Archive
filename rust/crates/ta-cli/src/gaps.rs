@@ -15,7 +15,7 @@ use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 
 mod telegram;
-use telegram::{Entity, Source};
+use telegram::{Entity, Fault, Source};
 
 #[cfg(test)]
 mod tests;
@@ -81,15 +81,6 @@ impl Summary {
     }
 
     fn print(&self, out: &mut dyn Write, err: &mut dyn Write) -> HandlerResult {
-        if self.skipped_messages > 0 {
-            ta_say::say_to!(
-                err,
-                Warn,
-                "telegram_backup",
-                "Gap-fill skipped {} unprocessable message(s).",
-                self.skipped_messages
-            )?;
-        }
         if self.map_preview_failed {
             ta_say::say_to!(
                 err,
@@ -325,7 +316,8 @@ impl<S: Source> Scan<'_, S> {
                 Err(_) => ta_say::say!(
                     Warn,
                     "telegram_backup",
-                    "Failed to recalculate stats after gap-fill"
+                    "Failed to recalculate stats after gap-fill: {}",
+                    Error::Database
                 ),
             }
         }
@@ -342,20 +334,24 @@ impl<S: Source> Scan<'_, S> {
         rich_paused: &mut Option<Instant>,
         previews: &mut Previews,
     ) -> Result<()> {
-        let entity = self.source.resolve(chat).await.inspect_err(|e| {
-            ta_say::say!(
-                Error,
-                "telegram_backup",
-                "Gap-fill: failed to get entity for chat: {e}"
-            );
-        })?;
-        let Some(Entity { peer, name }) = entity else {
-            ta_say::say!(
-                Warn,
-                "telegram_backup",
-                "Gap-fill: skipping chat (no access)"
-            );
-            return Ok(());
+        let Entity { peer, name } = match self.source.resolve(chat).await {
+            Ok(entity) => entity,
+            Err(Fault::NoAccess(why)) => {
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Gap-fill: skipping chat (no access): {why}"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Gap-fill: failed to get entity for chat: {e}"
+                );
+                return Err(e.into());
+            }
         };
         let account = self.archive.account_id();
         let threshold = self.config.base.gap_threshold;
@@ -460,7 +456,7 @@ impl<S: Source> Scan<'_, S> {
                     detail.recovered += count;
                     ta_say::say!(Info, "telegram_backup", "    Recovered {count} messages");
                 }
-                Err(Error::Unauthorized) => {
+                Err(Fault::SignedOut) => {
                     signed_out = true;
                     break;
                 }
@@ -496,7 +492,7 @@ impl<S: Source> Scan<'_, S> {
         map_preview_failed: &mut bool,
         rich_paused: &mut Option<Instant>,
         previews: &mut Previews,
-    ) -> Result<usize> {
+    ) -> std::result::Result<usize, Fault> {
         let mut recovered = 0;
         let mut after = i32::try_from(lo).map_err(|_| Error::Invalid)?;
         let before = i32::try_from(hi).map_err(|_| Error::Invalid)?;
@@ -509,7 +505,7 @@ impl<S: Source> Scan<'_, S> {
             for mut raw in page.messages {
                 let id = raw.id();
                 if id <= last || id >= before {
-                    return Err(Error::Invalid);
+                    return Err(Error::Invalid.into());
                 }
                 last = id;
                 if self
@@ -528,7 +524,7 @@ impl<S: Source> Scan<'_, S> {
                     match self.source.rich(peer, m.id).await {
                         Ok(rows) => complete_rich(m, rows),
                         Err(ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
-                            return Err(Error::Unauthorized);
+                            return Err(Error::Unauthorized.into());
                         }
                         Err(ta_telegram::Error::Flood { seconds, .. }) => {
                             *rich_paused =
@@ -571,11 +567,11 @@ impl<S: Source> Scan<'_, S> {
                         batch.rows.push(row);
                         batch.maps.extend(location);
                     }
-                    Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                    Err(Error::Unauthorized) => return Err(Error::Unauthorized.into()),
                     // A FloodWait from a media refresh ends the range like a
                     // FloodWait on its history page: the uncommitted batch
                     // is dropped and no later message here is requested.
-                    Err(Error::Interrupted) => return Err(Error::Interrupted),
+                    Err(Error::Interrupted) => return Err(Error::Interrupted.into()),
                     Err(_) => {
                         *skipped += 1;
                         continue;
@@ -590,7 +586,7 @@ impl<S: Source> Scan<'_, S> {
             match page.next {
                 None => break,
                 Some(next) if next > after && next >= last && next < before => after = next,
-                _ => return Err(Error::Invalid),
+                _ => return Err(Error::Invalid.into()),
             }
         }
         Ok(recovered

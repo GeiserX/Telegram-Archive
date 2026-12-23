@@ -560,4 +560,32 @@ async fn a_failed_backup_logs_its_cause() {
             "ERROR - telegram_archive.telegram_backup - Backup failed: Telegram asked to wait, next attempt in 31 seconds"
         ]
     );
+    // The gap-fill of the same account gives its own cause.
+    assert!(jobs.fill_gaps(account).await.is_err());
+    assert_eq!(
+        log.take(),
+        ["ERROR - telegram_archive.scheduler - Gap-fill failed: not connected to Telegram"]
+    );
+    // An account row that could not be read is the cause of what needs it.
+    for (event, line) in [
+        (Event::SweepFailed(1), "Scheduled backup failed"),
+        (Event::ListenerFailed(1), "Failed to start listener"),
+    ] {
+        let _ = jobs.slot(1).fail(report::DATABASE);
+        jobs.event(Event::ResolutionFailed(1));
+        jobs.event(event);
+        assert_eq!(
+            log.take(),
+            [
+                "WARNING - telegram_archive.scheduler - Could not resolve account rows yet: archive database operation failed".to_owned(),
+                format!("ERROR - telegram_archive.scheduler - {line}: archive database operation failed"),
+            ]
+        );
+    }
+    // The next failure without a cause does not repeat it.
+    jobs.event(Event::SweepFailed(1));
+    assert_eq!(
+        log.take(),
+        ["ERROR - telegram_archive.scheduler - Scheduled backup failed: not connected to Telegram"]
+    );
 }

@@ -251,9 +251,7 @@ pub async fn sweep(
     cleanup(&db, cfg, &report, input, &skip).await?;
     if report.dialogs > 0 {
         let took = started.elapsed().as_secs_f64();
-        for line in finished(&db, took, report.messages).await {
-            ta_say::say!(Info, "telegram_backup", "{line}");
-        }
+        finished(&db, took, report.messages).await;
     }
     let source = client.backup().with_retry(Retry {
         retries: 3,
@@ -328,8 +326,8 @@ fn emoji_done(result: Result<ta_assets::emoji::Counts, sqlx::Error>) {
     }
 }
 
-/// The result of a backup and the totals its last step stored.
-async fn finished(db: &Database, seconds: f64, messages: usize) -> Vec<String> {
+/// Log the result of a backup and the totals its last step stored.
+async fn finished(db: &Database, seconds: f64, messages: usize) {
     let rule = "=".repeat(60);
     let mut lines = vec![
         rule.clone(),
@@ -356,7 +354,9 @@ async fn finished(db: &Database, seconds: f64, messages: usize) -> Vec<String> {
         ]);
     }
     lines.push(rule);
-    lines
+    for line in lines {
+        ta_say::say!(Info, "telegram_backup", "{line}");
+    }
 }
 
 /// Every backup retries the media rows still pending, once, after its walk,

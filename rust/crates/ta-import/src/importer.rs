@@ -150,6 +150,8 @@ struct Run<'a, S> {
     summary: Summary,
     // A finished chat whose rows were removed is waiting for a later run.
     deferred: bool,
+    // The line about the chats that the override leaves out was written.
+    limited: bool,
 }
 
 fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
@@ -167,6 +169,13 @@ impl<S: Storage> Run<'_, S> {
         if options.chat_id_override.is_some_and(|id| id != 0)
             && (!self.summary.details.is_empty() || self.summary.chats_skipped != 0)
         {
+            if !std::mem::replace(&mut self.limited, true) {
+                ta_say::say!(
+                    Info,
+                    "telegram_import",
+                    "--chat-id provided with multi-chat export; only importing first chat"
+                );
+            }
             return Ok(None);
         }
         let id = effective_id(&meta, options)?;
@@ -262,7 +271,9 @@ impl<S: Storage> Run<'_, S> {
         {
             return Ok(());
         }
-        let Some(msg) = convert_message(&raw, self.owner) else {
+        let far = crate::convert::out_of_range(&raw["id"]);
+        let msg = (!far).then(|| convert_message(&raw, self.owner)).flatten();
+        let Some(msg) = msg else {
             // An unknown ID could precede any proposed cursor. Telegram IDs
             // are positive, so a non-positive one (a Desktop HTML day
             // separator) cannot hide a reachable message.
@@ -275,7 +286,13 @@ impl<S: Storage> Run<'_, S> {
             }
             chat.stats.skipped_messages += 1;
             // Without an ID 9.x says nothing (telegram_import.py:1138).
-            if let Some(id) = id.filter(|&id| id > 0) {
+            if far {
+                ta_say::say!(
+                    Warn,
+                    "telegram_import",
+                    "Skipping a message whose id is out of range"
+                );
+            } else if let Some(id) = id.filter(|&id| id > 0) {
                 ta_say::say!(
                     Warn,
                     "telegram_import",
@@ -539,6 +556,7 @@ fn import_html(
         owner: None,
         summary: Summary::default(),
         deferred: false,
+        limited: false,
     };
     let mut parser = crate::html::Parser::default();
     let mut warnings = Vec::new();
@@ -710,6 +728,7 @@ pub fn import(
         owner: None,
         summary: Summary::default(),
         deferred: false,
+        limited: false,
     };
     let mut chat = None;
     stream_export(file, |event| {

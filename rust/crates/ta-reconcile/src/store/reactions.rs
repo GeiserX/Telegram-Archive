@@ -175,14 +175,22 @@ impl Tx {
                 }
                 .await;
                 if let Err(e) = &added
-                    && e.as_database_error()
-                        .is_some_and(|e| e.is_unique_violation())
+                    && let Some(e) = e.as_database_error()
+                    && e.is_unique_violation()
                 {
-                    ta_say::say!(
-                        Warn,
-                        "db.adapter",
-                        "Reactions sequence out of sync during reconcile; this batch is not stored. A restart repairs the counter"
-                    );
+                    if e.constraint() == Some("reactions_pkey") {
+                        ta_say::say!(
+                            Warn,
+                            "db.adapter",
+                            "Reactions sequence out of sync during reconcile; this batch is not stored. The next start checks the id counters"
+                        );
+                    } else {
+                        ta_say::say!(
+                            Warn,
+                            "db.adapter",
+                            "A reaction is already stored with the same key; this batch is not stored"
+                        );
+                    }
                 }
                 added?;
             }

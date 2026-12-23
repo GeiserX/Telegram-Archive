@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::telegram::Page;
+use super::telegram::{Fault, Page};
 use super::*;
 use std::{collections::VecDeque, sync::Mutex};
 use ta_config::{Config, MediaConfig};
@@ -21,7 +21,7 @@ fn message(id: i32) -> t::Message {
     t::Message::from_bytes(&bytes).unwrap()
 }
 
-fn page(ids: &[i32], next: Option<i32>) -> Result<Page> {
+fn page(ids: &[i32], next: Option<i32>) -> std::result::Result<Page, Fault> {
     Ok(Page {
         received: chrono::DateTime::from_timestamp(1735689600, 0)
             .unwrap()
@@ -33,7 +33,7 @@ fn page(ids: &[i32], next: Option<i32>) -> Result<Page> {
     })
 }
 
-type Request = (i32, i32, Result<Page>);
+type Request = (i32, i32, std::result::Result<Page, Fault>);
 
 #[derive(Default)]
 struct Fake {
@@ -65,20 +65,25 @@ impl Source for Fake {
     async fn rich(&self, _: PeerRef, _: i32) -> ta_telegram::Result<Vec<e::Message>> {
         Ok(vec![])
     }
-    async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
+    async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
         self.resolved.lock().unwrap().push(chat);
         match chat {
-            18 => Ok(None),
-            19 => Err(Error::Client),
-            _ => Ok(Some(Entity {
+            18 => Err(Fault::NoAccess("Telegram RPC 400: CHANNEL_PRIVATE".into())),
+            19 => Err(ta_telegram::Error::Disconnected.into()),
+            _ => Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Fixture".into(),
-            })),
+            }),
         }
     }
-    async fn page(&self, peer: PeerRef, after: i32, before: i32) -> Result<Page> {
+    async fn page(
+        &self,
+        peer: PeerRef,
+        after: i32,
+        before: i32,
+    ) -> std::result::Result<Page, Fault> {
         assert_eq!(peer.id, PeerId::user(CHAT).unwrap());
         let (lo, hi, result) = self
             .requests
@@ -197,7 +202,7 @@ async fn interrupted_page_keeps_committed_batch_and_rescans_only_remaining_holes
     f.seed(2, CHAT, &[2, 3, 4, 5, 6, 7, 9, 10]).await;
     let first = f.scan([
         (1, 8, page(&[2, 3, 4], Some(4))),
-        (4, 8, Err(Error::Interrupted)),
+        (4, 8, Err(Error::Interrupted.into())),
         (8, 11, page(&[9, 10], None)),
     ]);
     let log = ta_say::capture();
@@ -662,11 +667,11 @@ async fn a_chat_the_scan_cannot_read_is_logged() {
     f.scan([]).run(None).await.unwrap();
     let said = log.take();
     for expected in [
-        "WARNING - telegram_archive.telegram_backup - Gap-fill: skipping chat (no access)"
+        "WARNING - telegram_archive.telegram_backup - Gap-fill: skipping chat (no access): Telegram RPC 400: CHANNEL_PRIVATE"
             .to_owned(),
         format!(
             "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to get entity for chat: {}",
-            Error::Client
+            ta_capture::reason(&ta_telegram::Error::Disconnected)
         ),
     ] {
         let count = said.iter().filter(|l| **l == expected).count();
@@ -696,7 +701,7 @@ async fn a_gap_fill_names_what_the_archive_refuses() {
     for start in [
         "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to detect gaps for chat: ",
         "WARNING - telegram_archive.telegram_backup - Gap-fill: could not probe the leading range: ",
-        "WARNING - telegram_archive.telegram_backup - Failed to recalculate stats after gap-fill",
+        "WARNING - telegram_archive.telegram_backup - Failed to recalculate stats after gap-fill: archive database operation failed",
     ] {
         let count = said.iter().filter(|l| l.starts_with(start)).count();
         assert_eq!(count, 1, "{start}: {said:?}");
@@ -709,7 +714,7 @@ async fn a_gap_fill_names_what_the_archive_refuses() {
 #[tokio::test]
 async fn a_rejected_session_stops_the_scan_and_asks_nothing_more() {
     let f = Fixture::new(&[1, 8, 11]).await;
-    let scan = f.scan([(1, 8, Err(Error::Unauthorized))]);
+    let scan = f.scan([(1, 8, Err(Error::Unauthorized.into()))]);
     assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
     assert!(scan.source.requests.lock().unwrap().is_empty());
     assert_eq!(f.ids(1).await, [1, 8, 11]);
@@ -723,7 +728,7 @@ async fn a_rejected_session_still_refreshes_totals_for_what_it_recovered() {
     let f = Fixture::new(&[1, 8, 11]).await;
     let scan = f.scan([
         (1, 8, page(&[2, 3, 4, 5, 6, 7], None)),
-        (8, 11, Err(Error::Unauthorized)),
+        (8, 11, Err(Error::Unauthorized.into())),
     ]);
     assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
     assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6, 7, 8, 11]);
@@ -741,19 +746,33 @@ async fn a_rejected_session_still_refreshes_totals_for_what_it_recovered() {
 // the chat or range it hit, as in 9.14.2.
 #[test]
 fn only_auth_errors_read_as_a_rejected_session() {
-    use super::telegram::rejected;
-    assert!(matches!(
-        rejected(ta_telegram::Error::Unauthorized),
-        Error::Unauthorized
-    ));
-    assert!(matches!(
-        rejected(ta_telegram::Error::CodeExpired),
-        Error::Unauthorized
-    ));
-    assert!(matches!(
-        rejected(ta_telegram::Error::Stopped),
-        Error::Client
-    ));
+    use ta_telegram::Error::{CodeExpired, Stopped, Unauthorized};
+    for (error, signed_out) in [(Unauthorized, true), (CodeExpired, true), (Stopped, false)] {
+        let error = Error::from(Fault::from(error));
+        assert_eq!(matches!(error, Error::Unauthorized), signed_out);
+        assert_eq!(matches!(error, Error::Client), !signed_out);
+    }
+}
+
+/// A range that Telegram refuses names the code, and a skipped message is
+/// said once, not again at the end.
+#[tokio::test]
+async fn a_failed_range_names_the_code_of_telegram() {
+    let f = Fixture::new(&[1, 8]).await;
+    let refused = ta_telegram::Error::Rpc {
+        code: 400,
+        name: "MSG_ID_INVALID".into(),
+        value: None,
+    };
+    let scan = f.scan([(1, 8, Err(refused.into()))]);
+    let log = ta_say::capture();
+    let mut report = scan.run(None).await.unwrap();
+    let line = "ERROR - telegram_archive.telegram_backup -     Error filling gap (size 7): Telegram RPC 400: MSG_ID_INVALID";
+    assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
+    report.skipped_messages = 1;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    report.print(&mut out, &mut err).unwrap();
+    assert!(err.is_empty() && log.take().is_empty());
 }
 
 mod parity_1029 {
@@ -1312,15 +1331,20 @@ mod parity_1029 {
     }
 
     impl Source for GapSource {
-        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
-            Ok(Some(Entity {
+        async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
+            Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Test Group".into(),
-            }))
+            })
         }
-        async fn page(&self, _peer: PeerRef, _after: i32, _before: i32) -> Result<Page> {
+        async fn page(
+            &self,
+            _peer: PeerRef,
+            _after: i32,
+            _before: i32,
+        ) -> std::result::Result<Page, Fault> {
             let mut done = self.done.lock().unwrap();
             if *done {
                 return Ok(Page {
@@ -2044,15 +2068,20 @@ mod parity_1029 {
     }
 
     impl Source for RecordingSource {
-        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
-            Ok(Some(Entity {
+        async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
+            Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Test Group".into(),
-            }))
+            })
         }
-        async fn page(&self, _: PeerRef, after: i32, before: i32) -> Result<Page> {
+        async fn page(
+            &self,
+            _: PeerRef,
+            after: i32,
+            before: i32,
+        ) -> std::result::Result<Page, Fault> {
             Ok(Page {
                 received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
                     .unwrap()
@@ -2529,15 +2558,20 @@ mod parity_1029 {
     }
 
     impl Source for RichAuthSource {
-        async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
-            Ok(Some(Entity {
+        async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
+            Ok(Entity {
                 peer: PeerId::from_bot_api_dialog_id(chat)
                     .unwrap()
                     .to_ambient_ref(),
                 name: "Test Group".into(),
-            }))
+            })
         }
-        async fn page(&self, _: PeerRef, after: i32, before: i32) -> Result<Page> {
+        async fn page(
+            &self,
+            _: PeerRef,
+            after: i32,
+            before: i32,
+        ) -> std::result::Result<Page, Fault> {
             Ok(Page {
                 received: chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
                     .unwrap()

@@ -146,3 +146,35 @@ async fn hard_delete_waits_for_the_chat_lock_on_postgres() {
     assert_eq!(ids, [2]);
     db.close().await;
 }
+
+/// PostgreSQL hands out a used row id when its sequence is behind.
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_used_reaction_id_names_the_counter_on_postgres() {
+    let (_cluster, db) = cluster().await;
+    let Database::Postgres(pool) = db.clone() else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "UPDATE accounts SET telegram_user_id=10 WHERE id=1;
+        INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (1,42,'first','private',0);
+        INSERT INTO messages(account_id,id,chat_id,date,text,is_outgoing,is_pinned)
+          VALUES (1,1,42,CURRENT_TIMESTAMP,'one',0,0),(1,2,42,CURRENT_TIMESTAMP,'two',0,0);
+        INSERT INTO reactions(id,account_id,chat_id,message_id,emoji,count,created_at)
+          VALUES (1,1,42,1,'paid',1,CURRENT_TIMESTAMP);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let update = [(2, vec![("paid".to_owned(), 1)])].into();
+    let log = ta_say::capture();
+    assert!(store.refresh(42, update, crate::now()).await.is_err());
+    assert_eq!(
+        log.take(),
+        [
+            "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored. The next start checks the id counters"
+        ]
+    );
+    db.close().await;
+}

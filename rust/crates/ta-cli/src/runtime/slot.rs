@@ -94,6 +94,10 @@ impl<C> Slot<C> {
         JobError
     }
 
+    pub(super) fn reason(&self) -> Option<String> {
+        self.state().reason.clone()
+    }
+
     pub(super) fn take_reason(&self) -> Option<String> {
         self.state().reason.take()
     }

@@ -99,6 +99,57 @@ fn an_import_logs_what_it_leaves_out() {
     );
 }
 
+/// 9.x takes ids below 2^63 on both sides. The line does not hold the number.
+#[test]
+fn an_import_logs_an_id_out_of_range() {
+    let dir = tempdir().unwrap();
+    let line =
+        "WARNING - telegram_archive.telegram_import - Skipping a message whose id is out of range";
+    for (id, count) in [
+        ("9223372036854775808", 1),
+        ("-9223372036854775808", 1),
+        ("99999999999999999999999", 1),
+        ("9223372036854775807", 0),
+        ("-9223372036854775807", 0),
+        ("1.5", 0),
+    ] {
+        let export = format!(
+            r#"{{"id":4,"type":"personal_chat","messages":[{{"id":{id},"date_unixtime":0,"text":""}}]}}"#
+        );
+        let said = run(dir.path(), &export, &options());
+        let warned: Vec<_> = said.iter().filter(|l| l.contains("range")).collect();
+        assert_eq!(warned, vec![line; count], "{id}: {said:?}");
+        let digits = id.trim_start_matches('-');
+        assert!(
+            count == 0 || !said.iter().any(|l| l.contains(digits)),
+            "{said:?}"
+        );
+    }
+}
+
+/// The override takes the first chat. The others are said once.
+#[test]
+fn an_import_logs_that_the_override_takes_one_chat() {
+    let dir = tempdir().unwrap();
+    let line = "INFO - telegram_archive.telegram_import - --chat-id provided with multi-chat export; only importing first chat";
+    let options = Options {
+        chat_id_override: Some(4),
+        ..options()
+    };
+    for (chats, count) in [(1, 0), (3, 1)] {
+        let list: Vec<_> = (0..chats)
+            .map(|n| json!({"id":n + 5,"type":"personal_chat","messages":[message(1)]}))
+            .collect();
+        let export = json!({"chats":{"list":list}}).to_string();
+        let said = run(dir.path(), &export, &options);
+        assert_eq!(
+            said.iter().filter(|l| *l == line).count(),
+            count,
+            "{said:?}"
+        );
+    }
+}
+
 /// The folder of a chat that is a file or leads elsewhere takes no media.
 #[cfg(unix)]
 #[test]

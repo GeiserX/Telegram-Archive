@@ -1161,7 +1161,7 @@ async fn an_unreadable_reaction_cycle_is_logged() {
     );
 }
 
-/// PostgreSQL can hand out a used row id when its sequence is behind.
+/// Any key but the row id says nothing about the counter of PostgreSQL.
 #[tokio::test]
 async fn a_reaction_row_that_collides_is_logged() {
     let (db, p) = fixture().await;
@@ -1196,6 +1196,6 @@ async fn a_reaction_row_that_collides_is_logged() {
     let log = ta_say::capture();
     let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
     assert_eq!(r.failed_batches, 1);
-    let line = "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored. A restart repairs the counter";
+    let line = "WARNING - telegram_archive.db.adapter - A reaction is already stored with the same key; this batch is not stored";
     assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
 }

@@ -668,10 +668,11 @@ impl Jobs<'_> {
 impl BackupJobs for Jobs<'_> {
     fn event(&self, event: Event) {
         let reason = match event {
-            Event::ResolutionFailed(i)
-            | Event::SweepFailed(i)
-            | Event::ListenerFailed(i)
-            | Event::CloseListenerFailed(i) => self.slot(i).take_reason(),
+            // The backup or listener that needs the row fails with it too.
+            Event::ResolutionFailed(i) => self.slot(i).reason(),
+            Event::SweepFailed(i) | Event::ListenerFailed(i) | Event::CloseListenerFailed(i) => {
+                self.slot(i).take_reason()
+            }
             _ => None,
         };
         self.report.event(&event, reason);
@@ -724,6 +725,7 @@ impl BackupJobs for Jobs<'_> {
     async fn resolve_row(&self, i: usize) -> JobResult<i64> {
         let slot = self.slot(i);
         let client = slot.client.lock().await;
+        slot.take_reason();
         let owner = client
             .as_ref()
             .ok_or_else(|| slot.fail(report::OFFLINE))?

@@ -683,33 +683,36 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
 async fn a_finished_backup_logs_its_duration_and_totals() {
     let (_dir, db) = fixture().await;
     let rule = "=".repeat(60);
+    let log = ta_say::capture();
+    let said = async || {
+        finished(&db, 1.5, 4).await;
+        log.take()
+    };
+    let lines = |parts: &[&[&str]]| {
+        parts
+            .concat()
+            .iter()
+            .map(|l| format!("INFO - telegram_archive.telegram_backup - {l}"))
+            .collect::<Vec<_>>()
+    };
     let start = [
         &*rule,
         "Backup completed successfully!",
         "Duration: 1.50 seconds",
         "New messages: 4",
     ];
-    assert_eq!(
-        finished(&db, 1.5, 4).await,
-        [&start[..], &[&*rule]].concat()
-    );
+    assert_eq!(said().await, lines(&[&start, &[&*rule]]));
     ta_viewer_stats::calculate_and_store_statistics(&db, None)
         .await
         .unwrap();
-    assert_eq!(
-        finished(&db, 1.5, 4).await,
-        [
-            &start[..],
-            &[
-                "Total chats: 3",
-                "Total messages: 3",
-                "Total media files: 3",
-                "Total storage: 0.0 MB",
-                &*rule
-            ]
-        ]
-        .concat()
-    );
+    let totals = [
+        "Total chats: 3",
+        "Total messages: 3",
+        "Total media files: 3",
+        "Total storage: 0.0 MB",
+        &*rule,
+    ];
+    assert_eq!(said().await, lines(&[&start, &totals]));
 }
 
 /// 9.16.0 counts the custom emoji of a run, says a flood wait and why a pass

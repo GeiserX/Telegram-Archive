@@ -809,10 +809,11 @@ async fn an_idle_drain_logs_only_a_debug_line() {
     drain_transcriptions(&Memory::default(), 1, &mut c, &DrainSettings::default())
         .await
         .unwrap();
-    let said = said(&log);
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(
-        said[0].starts_with("DEBUG - telegram_archive.transcription - Transcription drain: 0 done")
+    assert_eq!(
+        said(&log),
+        [
+            "DEBUG - telegram_archive.transcription - Transcription drain: 0 done, 0 copied, 0 failed, 0 skipped, 0 submitted, 0 refused, 0 unreachable, 0 sent back to download of 0 media; 0 filled from the event feed, 0 from the poll"
+        ]
     );
 }
 
