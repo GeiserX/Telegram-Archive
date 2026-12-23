@@ -14,8 +14,8 @@ pub(crate) const LIBRARY: &str = "grammers_session::message_box";
 pub struct Dropped {
     /// The bare ID of the channel, or `None` for the account.
     pub channel: Option<i64>,
-    /// The state after the gap.
-    pub pts: i64,
+    /// The state after the gap, or `None` if the record does not tell it.
+    pub pts: Option<i64>,
 }
 
 thread_local! {
@@ -35,10 +35,12 @@ pub(crate) fn watch(record: &Record<'_>) {
     }
 }
 
-// `#` is a number, and `*` skips to the words after it. The state of a channel
-// comes before its messages.
+// `#` is a number, and `*` skips to the first copy of the words up to `?`. The
+// state of a channel comes before its messages.
 const ACCOUNT: &str = "handling too-long difference (pts = #); no longer getting diff";
-const CHANNEL: &str = "applying channel difference channel_id=# difference=TooLong(* pts: Some(#)";
+const CHANNEL: &str =
+    "applying channel difference channel_id=# difference=TooLong(* dialog: ?Dialog(* pts: ?Some(#)";
+const CHANNEL_PTS: &str = "Some(#)";
 
 fn dropped(record: &Record<'_>) -> Option<Dropped> {
     let mut start = match record.level() {
@@ -48,12 +50,15 @@ fn dropped(record: &Record<'_>) -> Option<Dropped> {
     };
     // It stops with an error, because it never reads a record to its end.
     let _ = write!(start, "{}", record.args());
-    let (channel, pts) = match start.numbers[..] {
-        [pts] => (None, pts),
-        [id, pts] => (Some(id), pts),
+    let whole = start.rest.is_empty() && !start.other;
+    let (channel, pts) = match (record.level(), &start.numbers[..]) {
+        (Level::Debug, &[pts]) if whole => (None, Some(pts)),
+        (Level::Trace, &[id, ref pts @ ..]) if start.rest.len() <= CHANNEL_PTS.len() => {
+            (Some(id), pts.first().copied().filter(|_| whole))
+        }
         _ => return None,
     };
-    (start.rest.is_empty() && !start.other).then_some(Dropped { channel, pts })
+    Some(Dropped { channel, pts })
 }
 
 /// Reads the numbers at the start of a record. The rest of it holds messages
@@ -99,8 +104,9 @@ impl Write for Start {
         if let Some(words) = self.rest.strip_prefix('*') {
             let next = self.seek.strip_prefix(c).or(words.strip_prefix(c));
             self.seek = next.unwrap_or(words);
-            if self.seek.starts_with('#') {
-                self.rest = self.seek;
+            if let Some(rest) = self.seek.strip_prefix('?') {
+                self.rest = rest;
+                self.seek = "";
             }
             return Ok(());
         }
@@ -123,20 +129,33 @@ mod tests {
     #[test]
     fn only_the_start_of_a_record_counts() {
         let channel = "applying channel difference channel_id=7 difference=";
-        let long = "TooLong(D { peer: 9, pts: 81, dialog: X { pts: Some(815), draft";
-        let dropped = Dropped {
-            channel: Some(7),
-            pts: 815,
+        let long =
+            "TooLong(D { timeout: Some(3), dialog: Dialog(D { peer: 9, pts: Some(815), draft";
+        let dropped = |pts| {
+            let channel = Some(7);
+            Some(Dropped { channel, pts })
         };
         assert_eq!(
             read(Level::Trace, format_args!("{channel}{long}")),
-            Some(dropped)
+            dropped(Some(815))
         );
+        // Without a number, nothing after the first `pts` counts.
+        for pts in ["None", "Some(x)", "Some(8x)", "Some(8"] {
+            let text = format!(
+                "TooLong(D {{ dialog: Dialog(D {{ pts: {pts}, a: \" dialog: Dialog( pts: Some(314159)"
+            );
+            assert_eq!(
+                read(Level::Trace, format_args!("{channel}{text}")),
+                dropped(None),
+                "{pts}"
+            );
+        }
         for text in [
             "Empty(",
             "Difference(\" difference=TooLong(\")",
             "TooLong",
-            "TooLong(D { pts: Some(x)",
+            "TooLong(D { pts: Some(3)",
+            "TooLong(D { dialog: Folder(D { a: \" dialog: Dialog( pts: Some(314159)",
             "",
         ] {
             assert_eq!(read(Level::Trace, format_args!("{channel}{text}")), None);
@@ -153,7 +172,10 @@ mod tests {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let _ = f.write_str(self.0);
             let messages = [(); 100].map(|()| Message(self.1));
-            let _ = write!(f, "TooLong(D {{ pts: Some(3), messages: {messages:?} }})");
+            let _ = write!(
+                f,
+                "TooLong(D {{ dialog: Dialog(D {{ pts: Some(3), messages: {messages:?} }}) }})"
+            );
             write!(f, " more={messages:?}")
         }
     }

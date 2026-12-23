@@ -1113,13 +1113,13 @@ impl Listener<'_> {
                 (whose, saved.map(|c| c.pts))
             }
         };
-        let before = before.filter(|&pts| pts != 0);
-        let before = before.map_or("?".into(), |pts| pts.to_string());
+        let number = |pts: Option<i64>| pts.map_or("?".into(), |pts| pts.to_string());
+        let before = number(before.filter(|&pts| pts != 0).map(i64::from));
         ta_say::say!(
             Warn,
             "update_state",
             "Telegram dropped {whose} (pts {before}→{}); new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost",
-            dropped.pts
+            number(dropped.pts)
         );
     }
 
@@ -2501,7 +2501,7 @@ mod tests {
         .into()];
         let replay = |id| ta_say::Dropped {
             channel: Some(id),
-            pts: 400,
+            pts: (id == 7).then_some(400),
         };
         listener.log_dropped(replay(7), &chats).await;
         listener.titles = true;
@@ -2512,7 +2512,7 @@ mod tests {
             line(
                 "a channel's replay as too long: \"Demo 'News'\" (id -1000000000007) (pts 40→400)",
             ),
-            line("a channel's replay as too long: untitled chat (id -1000000000008) (pts ?→400)"),
+            line("a channel's replay as too long: untitled chat (id -1000000000008) (pts ?→?)"),
         ];
         assert_eq!(log.take(), expected);
     }

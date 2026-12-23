@@ -8,7 +8,7 @@ use grammers_session::{
 use ta_say::{Dropped, dropped_replay};
 use ta_telegram::tl::{enums, types};
 
-const MARKER: &str = "MARKER difference=TooLong(";
+const MARKER: &str = "MARKER difference=TooLong( dialog: Dialog( pts: Some(314159)";
 
 fn boxes(pts: i32, channels: Vec<ChannelState>) -> MessageBoxes {
     MessageBoxes::load(UpdatesState {
@@ -69,7 +69,7 @@ fn the_library_still_tells_which_replay_it_dropped() {
     }));
     let account = Dropped {
         channel: None,
-        pts: 900,
+        pts: Some(900),
     };
     assert_eq!(dropped_replay(), Some(account));
     boxes(815, vec![]).apply_difference(Difference::Empty(types::updates::DifferenceEmpty {
@@ -77,7 +77,7 @@ fn the_library_still_tells_which_replay_it_dropped() {
         seq: 1,
     }));
     assert_eq!(dropped_replay(), None);
-    let dialog = types::Dialog {
+    let dialog = |pts| types::Dialog {
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -103,26 +103,54 @@ fn the_library_still_tells_which_replay_it_dropped() {
             stories_other_sound: None,
         }
         .into(),
-        pts: Some(815),
+        pts,
         draft: None,
         folder_id: None,
         ttl_period: None,
     };
-    channel().apply_channel_difference(ChannelDifference::TooLong(
-        types::updates::ChannelDifferenceTooLong {
-            r#final: true,
-            timeout: None,
-            dialog: dialog.into(),
-            messages: vec![message()],
-            chats: chats(),
-            users: vec![],
-        },
-    ));
-    let dropped = Dropped {
-        channel: Some(4711),
-        pts: 815,
+    let apply = |dialog: enums::Dialog| {
+        channel().apply_channel_difference(ChannelDifference::TooLong(
+            types::updates::ChannelDifferenceTooLong {
+                r#final: true,
+                timeout: None,
+                dialog,
+                messages: vec![message()],
+                chats: chats(),
+                users: vec![],
+            },
+        ));
     };
-    assert_eq!(dropped_replay(), Some(dropped));
+    let dropped = |pts| {
+        let channel = Some(4711);
+        Some(Dropped { channel, pts })
+    };
+    apply(dialog(Some(815)).into());
+    assert_eq!(dropped_replay(), dropped(Some(815)));
+    // The library stops at a dialog without a state, after its record. The
+    // number in the text of the message must not take that place.
+    let folder = types::DialogFolder {
+        pinned: false,
+        folder: types::Folder {
+            autofill_new_broadcasts: false,
+            autofill_public_groups: false,
+            autofill_new_correspondents: false,
+            id: 1,
+            title: MARKER.into(),
+            photo: None,
+        }
+        .into(),
+        peer: types::PeerChannel { channel_id: 4711 }.into(),
+        top_message: 9,
+        unread_muted_peers_count: 0,
+        unread_unmuted_peers_count: 0,
+        unread_muted_messages_count: 0,
+        unread_unmuted_messages_count: 0,
+    };
+    for (dialog, expected) in [(dialog(None).into(), dropped(None)), (folder.into(), None)] {
+        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(dialog)));
+        assert!(applied.is_err());
+        assert_eq!(dropped_replay(), expected);
+    }
     channel().apply_channel_difference(ChannelDifference::Difference(
         types::updates::ChannelDifference {
             r#final: true,
