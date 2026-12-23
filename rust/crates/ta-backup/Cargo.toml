@@ -29,3 +29,4 @@ tokio = { version = "1", features = ["macros", "rt", "fs", "sync", "time"] }
 [dev-dependencies]
 ta-files = { path = "../ta-files", features = ["test-hooks"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }

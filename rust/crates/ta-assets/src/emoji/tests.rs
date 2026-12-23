@@ -456,3 +456,39 @@ async fn download_date_keeps_six_fractional_digits() {
         .unwrap();
     assert_eq!(stored, "2025-01-01 00:00:00.123456");
 }
+
+/// custom_emoji.py: what stops a pass, a request or a file.
+#[tokio::test]
+async fn a_failed_custom_emoji_is_in_the_log() {
+    const START: &str = "WARNING - telegram_archive.custom_emoji - ";
+    let (db, _pool, root) = fixture([1]).await;
+    let log = ta_say::capture();
+    let refused = async |_: Vec<i64>| Err(ta_telegram::Error::Disconnected);
+    fetch(&db, root.path(), Pass::Backup, refused, unexpected)
+        .await
+        .unwrap();
+    let lines = log.take();
+    let start = format!("{START}Could not ask for custom emoji (");
+    assert!(
+        lines.len() == 1 && lines[0].starts_with(&start),
+        "{lines:?}"
+    );
+
+    let one = async |_: Vec<i64>| Ok(vec![document(1, "image/webp", 5)]);
+    async fn failed(_: Download, _: PathBuf) -> Rpc<FileOutcome> {
+        Err(ta_telegram::Error::Disconnected)
+    }
+    fetch(&db, root.path(), Pass::Backup, one, failed)
+        .await
+        .unwrap();
+    let lines = log.take();
+    let start = format!("{START}Could not download a custom emoji (");
+    assert!(
+        lines.len() == 1 && lines[0].starts_with(&start),
+        "{lines:?}"
+    );
+
+    log_stop("database error");
+    let stopped = "Custom emoji fetch stopped (database error); the rest wait for the next run";
+    assert_eq!(log.take(), [format!("{START}{stopped}")]);
+}

@@ -124,7 +124,11 @@ async fn transfer(
     let time = download_limit(policy);
     let inside = policy.media_flood_sleep_threshold;
     for attempt in 0..refresh.max_attempts {
-        let read = waited(0, || {
+        let name = match current {
+            None => "get_messages",
+            Some(_) => "_get_messages_once",
+        };
+        let read = waited(0, name, || {
             timed(Some(refresh.timeout), reader.lookup(row.chat_id, &ids))
         })
         .await;
@@ -176,7 +180,7 @@ async fn transfer(
             parallel: parallel(policy),
             ..Default::default()
         };
-        match waited(inside, || {
+        match waited(inside, "_fetch_media_bytes_bounded", || {
             timed(time, reader.save(download, &path, &options))
         })
         .await
@@ -247,7 +251,8 @@ impl Fetcher for Telegram<'_> {
                 ta_say::say!(
                     Warn,
                     "telegram_backup",
-                    "Cannot access chat for media verification: {e}"
+                    "Cannot access chat for media verification: {}",
+                    ta_capture::reason(&e)
                 );
                 self.flooded.insert(row.chat_id);
                 Err(Fetch::Unavailable)

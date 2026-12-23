@@ -25,14 +25,16 @@ pub(super) async fn run(
     listened: Arc<AtomicBool>,
 ) -> Outcome {
     let setup = async {
-        let scope = cfg.for_account(account.index).ok_or(Failure::Other)?;
+        let scope = cfg
+            .for_account(account.index)
+            .ok_or_else(|| other("the account is not configured"))?;
         let listener = ta_listener::Listener::open(db.clone(), scope, client.me().id())
             .await
-            .map_err(|_| Failure::Other)?;
+            .map_err(other)?;
         if i64::from(listener.account_id()) != account.id {
-            return Err(Failure::Other);
+            return Err(other("account identity did not match"));
         }
-        let listener = listener.with_delivery(viewer).map_err(|_| Failure::Other)?;
+        let listener = listener.with_delivery(viewer).map_err(other)?;
         // Optional delivery never blocks capture. Name only the settings.
         for part in listener.disabled_delivery() {
             ta_say::say!(Warn, "listener", "{part}. Archive capture continues.");
@@ -42,10 +44,11 @@ pub(super) async fn run(
             let mut next = Some(DialogCursor::first(folder));
             while let Some(cursor) = next {
                 // Keep a flood wait so the watchdog defers the next restart.
-                let page = client.backup().dialogs(cursor).await.map_err(|e| match e {
-                    ta_telegram::Error::Flood { seconds, .. } => Failure::Flood(seconds),
-                    _ => Failure::Other,
-                })?;
+                let page = client
+                    .backup()
+                    .dialogs(cursor)
+                    .await
+                    .map_err(|e| stopped_listening(e.into()))?;
                 channels.extend(page.channel_states());
                 next = page.next;
             }
@@ -76,8 +79,13 @@ fn stopped_listening(e: ta_listener::Error) -> Failure {
         ta_listener::Error::Telegram(ta_telegram::Error::Flood { seconds, .. }) => {
             Failure::Flood(seconds)
         }
-        _ => Failure::Other,
+        ta_listener::Error::Telegram(e) => other(ta_capture::reason(&e)),
+        e => other(e),
     }
+}
+
+fn other(reason: impl std::fmt::Display) -> Failure {
+    Failure::Other(reason.to_string())
 }
 
 // Listener::run performs live downloads and rich-message lookups on its
@@ -124,9 +132,15 @@ mod tests {
             stopped_listening(ta_listener::Error::Telegram(flood)),
             Failure::Flood(120)
         ));
-        assert!(matches!(
-            stopped_listening(ta_listener::Error::Invalid),
-            Failure::Other
-        ));
+        assert_eq!(
+            stopped_listening(ta_listener::Error::Invalid).to_string(),
+            "invalid listener account or update"
+        );
+        // An I/O error can carry a path with a name in it.
+        let file = std::io::Error::other("/home/someone/session");
+        assert_eq!(
+            stopped_listening(ta_listener::Error::Telegram(file.into())).to_string(),
+            "I/O error (Other)"
+        );
     }
 }

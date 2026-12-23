@@ -317,7 +317,14 @@ fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
         report.deferred += flat.len();
     }
     if report.deferred == 0 {
-        marker(&seal, b"sharding migration complete\n")?;
+        marker(&seal, b"sharding migration complete\n").inspect_err(|e| {
+            ta_say::say!(
+                Error,
+                "migrate_shared_media",
+                "Failed to write migration marker: I/O error ({:?})",
+                e.kind()
+            );
+        })?;
         report.marker_written = true;
     }
     Ok(())

@@ -16,6 +16,7 @@ ta-scope = { path = "../ta-scope" }
 tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
+ta-db = { path = "../ta-db", features = ["test-log"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }

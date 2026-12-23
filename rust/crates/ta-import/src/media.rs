@@ -219,12 +219,20 @@ pub(crate) fn open_export(root: &Path, path: &str) -> io::Result<File> {
     Ok(file)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Saved,
     Skipped,
-    /// Not stored, and why. A later run can still store it.
-    Retry(String),
+    Retry,
+}
+
+fn broken(error: &io::Error) {
+    ta_say::say!(
+        Warn,
+        "telegram_import",
+        "Skipping imported media after a filesystem error (I/O error ({:?}))",
+        error.kind()
+    );
 }
 
 fn directory(key: ChatKey) -> String {
@@ -321,6 +329,11 @@ impl Pending {
                 // Desktop emits parenthesized notices for omitted files.
                 // Unsafe references and notices are not missing attachments.
                 let notice = self.source.starts_with("(File ") && self.source.ends_with(')');
+                ta_say::say!(
+                    Warn,
+                    "telegram_import",
+                    "Skipping imported media outside the export root or missing from the export"
+                );
                 let retry = matches!(
                     err.kind(),
                     io::ErrorKind::NotFound
@@ -328,7 +341,7 @@ impl Pending {
                         | io::ErrorKind::Interrupted
                 );
                 return Ok(if retry && !notice {
-                    Outcome::Retry("missing from the export or unreadable".into())
+                    Outcome::Retry
                 } else {
                     Outcome::Skipped
                 });
@@ -336,11 +349,19 @@ impl Pending {
         };
         let metadata = match input.metadata() {
             Ok(metadata) => metadata,
-            Err(e) => return Ok(Outcome::Retry(e.kind().to_string())),
+            Err(e) => {
+                broken(&e);
+                return Ok(Outcome::Retry);
+            }
         };
         self.row.file_size = metadata.len();
         let dir = root.join(directory(key));
         if dir.is_symlink() || dir.join(&self.row.file_name).is_symlink() {
+            ta_say::say!(
+                Warn,
+                "telegram_import",
+                "Skipping imported media with an unsafe destination"
+            );
             return Ok(Outcome::Skipped);
         }
         if dry_run {
@@ -368,7 +389,10 @@ impl Pending {
                 }
                 created
             }
-            Err(e) => return Ok(Outcome::Retry(e.kind().to_string())),
+            Err(e) => {
+                broken(&e);
+                return Ok(Outcome::Retry);
+            }
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
         self.publish(db, key, root, &dir, seen, created)

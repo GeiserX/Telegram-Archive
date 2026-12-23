@@ -240,6 +240,8 @@ pub(crate) struct Catalog {
     // even when archived. A regular peer must pass the normal filters.
     direct_admissions: Ids,
     primary: Ids,
+    /// Chats that Telegram lists as regular and as archived. Regular wins.
+    pub in_both_lists: Ids,
 }
 
 impl Catalog {
@@ -278,6 +280,21 @@ impl Catalog {
         Ok(catalog)
     }
 
+    fn add_contacts(&mut self, answer: ta_telegram::Result<e::contacts::Contacts>) {
+        match answer {
+            Ok(e::contacts::Contacts::Contacts(c)) => {
+                self.contacts.extend(c.users.iter().map(e::User::id));
+            }
+            Ok(_) => {}
+            Err(e) => ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not fetch contacts for folder resolution: {}",
+                crate::reason(&e)
+            ),
+        }
+    }
+
     fn resolve(&mut self, config: &AccountScopedConfig<'_>) {
         if config.whitelist_mode() {
             self.excluded_alternates = config.account.filters.exclude_ids();
@@ -286,6 +303,26 @@ impl Catalog {
         }
         if self.folder_lookup_failed {
             return;
+        }
+        let configured: Ids = [
+            &config.global,
+            &config.private,
+            &config.groups,
+            &config.channels,
+        ]
+        .into_iter()
+        .flat_map(|scope| scope.include_folder_ids.iter().copied())
+        .collect();
+        let missing = configured
+            .iter()
+            .filter(|&&id| !self.rules.iter().any(|r| i64::from(r.id) == id))
+            .count();
+        if missing > 0 {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "{missing} configured include folder id(s) are not among this account's Telegram folders; no chats are admitted through them"
+            );
         }
         let union = |set: &Ids| {
             self.rules
@@ -400,8 +437,12 @@ impl Catalog {
                 Err(e @ (ta_telegram::Error::Unauthorized | ta_telegram::Error::Stopped)) => {
                     return Err(e.into());
                 }
-                Err(e @ ta_telegram::Error::Flood { .. }) => migrations::not_captured(&e.into()),
-                Err(_) => (),
+                Err(e) => ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Followed supergroup is inaccessible this run: {}",
+                    crate::reason(&e)
+                ),
             }
         }
         Ok(())
@@ -730,6 +771,11 @@ impl Catalog {
                     _ => None,
                 })
                 .unwrap_or_default();
+            // A direct lookup in whitelist mode reads no list of chats.
+            if tab.is_some() && entity.archived && self.peers.get(&id).is_some_and(|d| !d.archived)
+            {
+                self.in_both_lists.insert(id);
+            }
             self.insert(id, entity);
         }
         Ok(())
@@ -767,7 +813,9 @@ impl<'a> DialogPage<'a> {
                 users: &r.users,
                 chats: &r.chats,
             },
-            e::messages::Dialogs::NotModified(_) => return Err(CaptureError::Telegram),
+            e::messages::Dialogs::NotModified(_) => {
+                return Err(CaptureError::Telegram("uncached dialogs".into()));
+            }
         })
     }
 }
@@ -913,11 +961,20 @@ async fn direct(
         match source.hidden_chat(*peer).await {
             Ok(Some(d)) => catalog.insert(id, d),
             Ok(None) => {}
-            Err(e) if peer_error(&e) => {}
+            Err(e) if peer_error(&e) => not_fetched(&e),
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
+}
+
+fn not_fetched(error: &ta_telegram::Error) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "  \u{2192} Could not fetch included chat: {}",
+        crate::reason(error)
+    );
 }
 
 // One bad peer fails its whole chunk. Ask for each peer alone then, as
@@ -935,14 +992,20 @@ where
     match fetch(chunk).await {
         Ok(r) => return Ok((vec![r], vec![])),
         Err(e) if !peer_error(&e) => return Err(e),
-        Err(_) if chunk.len() == 1 => return Ok((vec![], chunk.iter().collect())),
+        Err(e) if chunk.len() == 1 => {
+            not_fetched(&e);
+            return Ok((vec![], chunk.iter().collect()));
+        }
         Err(_) => {}
     }
     let (mut found, mut failed) = (vec![], vec![]);
     for one in chunk {
         match fetch(std::slice::from_ref(one)).await {
             Ok(r) => found.push(r),
-            Err(e) if peer_error(&e) => failed.push(one),
+            Err(e) if peer_error(&e) => {
+                not_fetched(&e);
+                failed.push(one);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -966,13 +1029,17 @@ pub(crate) async fn discover(
     store: &Store,
 ) -> std::result::Result<Catalog, CaptureError> {
     let mut catalog = Catalog::with_folders(source.dialog_filters().await, owner, followed)?;
-    if catalog.rules.iter().any(|f| f.contacts || f.others)
-        && let Ok(e::contacts::Contacts::Contacts(c)) = source.contacts().await
-    {
-        catalog.contacts.extend(c.users.iter().map(e::User::id));
+    if catalog.rules.iter().any(|f| f.contacts || f.others) {
+        catalog.add_contacts(source.contacts().await);
     }
     catalog.resolve(config);
     if config.whitelist_mode() {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Whitelist mode: fetching {} chat(s) directly",
+            config.chat_ids.len()
+        );
         let additions = migrations::additions(config, &catalog.followed);
         let limit = config.base.whitelist_resolve_dialog_limit;
         direct(&source, &mut catalog, &config.chat_ids).await?;
@@ -987,6 +1054,18 @@ pub(crate) async fn discover(
     } else {
         let mut budget = usize::MAX;
         for tab in [Tab::Main, Tab::Archived] {
+            let archived = tab == Tab::Archived;
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "Fetching {}...",
+                if archived {
+                    "archived dialogs"
+                } else {
+                    "dialog list"
+                }
+            );
+            let mut found = 0;
             let mut cursor = Some(DialogCursor::first(tab));
             while let Some(c) = cursor {
                 let page = source
@@ -994,13 +1073,16 @@ pub(crate) async fn discover(
                     .dialogs(c)
                     .await?;
                 cursor = page.next;
-                catalog.collect(
-                    DialogPage::from_raw(&page.raw)?,
-                    Some((tab, config)),
-                    None,
-                    &mut budget,
-                )?;
+                let rows = DialogPage::from_raw(&page.raw)?;
+                found += rows.dialogs.len();
+                catalog.collect(rows, Some((tab, config)), None, &mut budget)?;
             }
+            ta_say::say!(
+                Info,
+                "telegram_backup",
+                "Found {found} {} dialogs",
+                if archived { "archived" } else { "total" }
+            );
         }
         admit_includes(&source, &mut catalog, config).await?;
     }
@@ -1246,6 +1328,64 @@ mod tests {
         assert_eq!(source.batches.take(), [4, 1, 1, 1, 1]);
         // Only the accessible peer missing from the dialogs gets a full lookup.
         assert_eq!(source.lookups.take(), [-4]);
+    }
+
+    /// A chat of CHAT_IDS that Telegram refuses is said once each, by its
+    /// error and never by its id.
+    #[tokio::test]
+    async fn a_refused_included_chat_is_logged_with_its_error() {
+        let source = Direct {
+            bad: HashMap::from([
+                (-2, (400, "PEER_ID_INVALID")),
+                (-3, (406, "CHANNEL_PRIVATE")),
+            ]),
+            ..Default::default()
+        };
+        let log = ta_say::capture();
+        direct(&source, &mut Catalog::default(), &Ids::from([-1, -2, -3]))
+            .await
+            .unwrap();
+        let mut said = log.take();
+        said.sort();
+        assert_eq!(
+            said,
+            [
+                "WARNING - telegram_archive.telegram_backup -   \u{2192} Could not fetch included chat: Telegram RPC 400: PEER_ID_INVALID",
+                "WARNING - telegram_archive.telegram_backup -   \u{2192} Could not fetch included chat: Telegram RPC 406: CHANNEL_PRIVATE",
+            ]
+        );
+        direct(&source, &mut Catalog::default(), &Ids::from([-2]))
+            .await
+            .unwrap();
+        assert_eq!(log.take().len(), 1, "a chunk of one");
+    }
+
+    #[test]
+    fn a_missing_include_folder_and_failed_contacts_are_logged() {
+        let cfg = Config::from_map([
+            ("INCLUDE_FOLDER_IDS", "2,3"),
+            ("GROUPS_INCLUDE_FOLDER_IDS", "3"),
+        ])
+        .unwrap();
+        let mut catalog = Catalog::default();
+        let log = ta_say::capture();
+        catalog.resolve(&cfg.for_account(1).unwrap());
+        catalog.add_contacts(Err(ta_telegram::Error::Disconnected));
+        let failed = format!(
+            "WARNING - telegram_archive.telegram_backup - Could not fetch contacts for folder resolution: {}",
+            ta_telegram::Error::Disconnected
+        );
+        assert_eq!(
+            log.take(),
+            [
+                "WARNING - telegram_archive.telegram_backup - 2 configured include folder id(s) are not among this account's Telegram folders; no chats are admitted through them",
+                &failed,
+            ]
+        );
+        // Without a folder setting nothing is missing.
+        let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+        Catalog::default().resolve(&cfg.for_account(1).unwrap());
+        assert!(log.take().is_empty());
     }
 
     #[tokio::test]
@@ -2641,8 +2781,27 @@ mod tests {
                     &mut budget,
                 )
                 .unwrap();
+            // The regular list alone puts no chat in both.
+            assert_eq!(catalog.in_both_lists.is_empty(), tab == Tab::Main);
         }
         assert_eq!(budget, 0);
+        // An excluded chat is in neither list.
+        assert_eq!(catalog.in_both_lists, Ids::from([-1, -2, -4]));
+        let mut whitelist = Catalog::default();
+        for folder in [None, Some(1)] {
+            let mut found = dialog(1);
+            if let e::Dialog::Dialog(d) = &mut found {
+                d.folder_id = folder;
+            }
+            let page = DialogPage {
+                dialogs: &[found],
+                messages: &[],
+                users: &[],
+                chats: &chats,
+            };
+            whitelist.collect(page, None, None, &mut 1).unwrap();
+        }
+        assert!(whitelist.in_both_lists.is_empty());
         assert_eq!(
             catalog
                 .list(false, &config)

@@ -234,10 +234,18 @@ impl Listener<'_> {
                 "SELECT value FROM metadata WHERE key=$1 AND value IS NOT NULL",
                 key("followed_migrations", a)
             );
-            if let Some((raw,)) = row
-                && let Ok(Value::Array(list)) = serde_json::from_str(&raw)
-            {
-                followed.extend(list.iter().filter_map(Value::as_i64));
+            if let Some((raw,)) = row.filter(|(raw,)| !raw.is_empty()) {
+                match serde_json::from_str(&raw) {
+                    Ok(Value::Array(list)) => {
+                        followed.extend(list.iter().filter_map(Value::as_i64));
+                    }
+                    Ok(_) => {}
+                    Err(_) => ta_say::say!(
+                        Warn,
+                        "listener",
+                        "Malformed followed_migrations metadata; ignoring"
+                    ),
+                }
             }
         }
         let mut tracked: Ids = chats.iter().map(|c| c.0).collect();
@@ -308,13 +316,22 @@ impl Listener<'_> {
         let rows: Vec<(i64,)> = read!(
             self.db,
             fetch_all,
-            "SELECT chat_id FROM messages WHERE account_id=$1 AND id=$2 AND chat_id > -1000000000000 LIMIT 2",
+            "SELECT chat_id FROM messages WHERE account_id=$1 AND id=$2 AND chat_id > -1000000000000",
             self.account_id(),
             id
         );
         Ok(match rows.as_slice() {
             [(c,)] => Some(*c),
-            _ => None,
+            [] => None,
+            found => {
+                ta_say::say!(
+                    Warn,
+                    "db.adapter",
+                    "Message {id} found in {} chats, skipping ambiguous deletion",
+                    found.len()
+                );
+                None
+            }
         })
     }
     pub(super) async fn pin(&self, chat: i64, id: i64, pinned: bool) -> Result<()> {
@@ -429,14 +446,14 @@ impl Listener<'_> {
         // Counted only once the decision commits: a rolled-back trip is
         // decided again on redelivery.
         let mut decided = crate::Stats::default();
-        let (allowed, charged) = match window.decided(id, now, seconds) {
-            Some(allowed) => (allowed, false),
-            None => match window.allow(id, now, seconds, threshold, &mut decided) {
-                Verdict::Allowed => (true, true),
-                Verdict::Tripped => (false, true),
-                Verdict::Blocked => (false, false),
-            },
+        let earlier = window.decided(id, now, seconds);
+        let verdict = match earlier {
+            Some(true) => Verdict::Allowed,
+            Some(false) => Verdict::Blocked,
+            None => window.allow(id, now, seconds, threshold, &mut decided),
         };
+        let allowed = matches!(verdict, Verdict::Allowed);
+        let charged = earlier.is_none() && !matches!(verdict, Verdict::Blocked);
         if charged {
             write!(
                 &mut tx,
@@ -448,6 +465,10 @@ impl Listener<'_> {
         if !allowed {
             tx.commit().await?;
             self.stats.add_limiter(&decided);
+            // A repeated envelope meets its stored decision, already logged.
+            if earlier.is_none() {
+                self.refuse(c, id, &window, matches!(verdict, Verdict::Tripped));
+            }
             return Ok(None);
         }
         let now = now.naive_utc();

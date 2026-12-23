@@ -1338,6 +1338,82 @@ async fn a_flood_after_a_failed_batch_resumes_at_the_failed_batch() {
     assert_eq!(data["partial"], serde_json::json!({"42": 0}));
 }
 
+/// An unreadable cycle starts again from its first chat and says so. The end
+/// of a cycle and a cycle of other settings are no failure.
+#[tokio::test]
+async fn an_unreadable_reaction_cycle_is_logged() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 2, 20).await.unwrap();
+    let mut cfg = config();
+    cfg.listener.reaction_resweep_days = 1.;
+    let key = "reaction_resweep_cycle_done_account_2";
+    let log = ta_say::capture();
+    let line = "WARNING - telegram_archive.telegram_backup - Could not load reaction resweep cycle state: ";
+    for (value, expected) in [
+        ("not json", vec![format!("{line}it is not valid JSON")]),
+        ("{}", vec![]),
+        (r#"{"days":9,"saved_at":"2026-01-01T00:00:00"}"#, vec![]),
+        (r#"{"days":1,"saved_at":"2026-01-01T00:00:00"}"#, vec![]),
+        (
+            r#"{"days":1,"saved_at":"yesterday"}"#,
+            vec![format!("{line}it has no valid time")],
+        ),
+        (
+            r#"{"days":1,"saved_at":"9999-01-01T00:00:00","done":"all"}"#,
+            vec![format!("{line}its list of chats is not valid")],
+        ),
+    ] {
+        store.save_meta(key, value.into()).await.unwrap();
+        cycle::Cycle::load(&store, &cfg.listener).await;
+        assert_eq!(log.take(), expected, "{value}");
+    }
+    p.close().await;
+    cycle::Cycle::load(&store, &cfg.listener).await;
+    assert_eq!(
+        log.take(),
+        [format!("{line}{}", ta_backup::Error::Disconnected)]
+    );
+}
+
+/// Any key but the row id says nothing about the counter of PostgreSQL.
+#[tokio::test]
+async fn a_reaction_row_that_collides_is_logged() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    // The fixture's reaction to message 1 has the count 2.
+    sqlx::raw_sql("CREATE UNIQUE INDEX used ON reactions(account_id,chat_id,count)")
+        .execute(&p)
+        .await
+        .unwrap();
+    s.updates.borrow_mut().push_back(Ok(t::Updates {
+        updates: vec![
+            t::UpdateMessageReactions {
+                peer: PeerId::user(42).unwrap().into(),
+                msg_id: 2,
+                top_msg_id: None,
+                saved_peer_id: None,
+                reactions: reactions(false, &[2]),
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 0,
+        seq: 0,
+    }
+    .into()));
+    let log = ta_say::capture();
+    let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
+    assert_eq!(r.failed_batches, 1);
+    let line = "WARNING - telegram_archive.db.adapter - A reaction is already stored with the same key; this batch is not stored";
+    assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
+}
+
 /// Two chats with one recent and one old message each. In the first chat one
 /// stored value cannot be read, so its check fails with a database error.
 async fn first_chat_unreadable(sql: &'static str) -> (Database, SqlitePool) {

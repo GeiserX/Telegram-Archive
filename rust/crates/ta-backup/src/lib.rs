@@ -240,6 +240,8 @@ pub trait Client {
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
     /// Called only after a history batch commits. Excludes rows already present.
     fn messages_inserted(&mut self, _count: usize) {}
+    /// Called only after the topics of the last listing commit.
+    fn topics_stored(&mut self) {}
     /// UTC receipt time of the current history result, sampled before any
     /// enrichment or download. Return the original page stamp for every
     /// buffered row, or the result's receipt time for an unbuffered read.
@@ -296,6 +298,8 @@ pub struct Archive {
     owner: i64,
     deduplicate: bool,
     thumbnail_cache: Option<PathBuf>,
+    /// The messages of this run whose stored file sits behind a broken link.
+    broken_links: Mutex<std::collections::HashSet<(i64, i64)>>,
     /// Turns true when the flag reset of a sweep that panicked or was
     /// dropped has finished. A receiver can be cloned, so a dropped wait
     /// leaves it for the next one.
@@ -465,6 +469,7 @@ impl Archive {
             account,
             deduplicate: true,
             thumbnail_cache: None,
+            broken_links: Mutex::default(),
             cut: Default::default(),
         })
     }
@@ -474,6 +479,12 @@ impl Archive {
     pub fn deduplicate_media(mut self, on: bool) -> Self {
         self.deduplicate = on;
         self
+    }
+
+    /// How many downloaded media rows this run met whose link into
+    /// `_shared` points at nothing.
+    pub fn broken_links(&self) -> usize {
+        self.broken_links.lock().unwrap().len()
     }
 
     /// THUMBNAIL_CACHE_DIR as the viewer reads it, where a stored file's
@@ -618,11 +629,12 @@ impl Archive {
             }
         }
         let folders = match client.folders().await {
-            Ok(folders) => self.folders(&folders, now).await,
+            Ok(folders) => self.folders(&folders, now).await.map(|()| folders.len()),
             Err(error) => Err(error),
         };
         match folders {
-            Ok(()) => {}
+            Ok(0) => {}
+            Ok(count) => ta_say::say!(Info, "telegram_backup", "Backed up {count} chat folders"),
             Err(e) if !e.ends_the_run() => {
                 ta_say::say!(
                     Warn,
@@ -768,6 +780,10 @@ impl Archive {
                     "telegram_backup",
                     "Could not refresh forum topics: {e}. Continuing history capture."
                 );
+                Ok(())
+            }
+            Ok(()) => {
+                client.topics_stored();
                 Ok(())
             }
             result => result,

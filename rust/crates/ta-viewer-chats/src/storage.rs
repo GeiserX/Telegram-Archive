@@ -400,7 +400,7 @@ pub(crate) async fn holders(
 pub(crate) async fn removals(
     db: &Database,
     pairs: &[(i32, i64)],
-) -> Result<HashSet<(i32, i64)>, Error> {
+) -> sqlx::Result<HashSet<(i32, i64)>> {
     if pairs.is_empty() {
         return Ok(HashSet::new());
     }

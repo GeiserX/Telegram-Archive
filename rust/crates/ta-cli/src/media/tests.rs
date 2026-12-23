@@ -229,7 +229,16 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
     fs::create_dir(root.join("7")).unwrap();
     fs::write(root.join("7/example.jpg.21.4567"), b"photo").unwrap();
     fs::write(root.join("_shared/blob"), b"blob").unwrap();
-    for _ in 0..2 {
+    for expected in [
+        // The first pass repairs one name and says so. The second one finds
+        // the marker and is silent. Without the marker the third looks again.
+        "Media extension repair (#175): 1 repaired, 0 deferred for retry\n",
+        "",
+        "Media extension repair (#175): nothing to repair\n",
+    ] {
+        if expected.contains("nothing") {
+            fs::remove_file(root.join("_shared/.repaired-175-v2")).unwrap();
+        }
         maintenance(Context {
             config: &config,
             env: &env,
@@ -238,8 +247,11 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
         })
         .await
         .unwrap();
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut err)).unwrap(),
+            expected
+        );
     }
-    assert!(err.is_empty());
     assert!(root.join("_shared/.sharded").is_file());
     assert!(root.join("_shared/.repaired-175-v2").is_file());
     assert!(!root.join("_shared/blob").exists());
@@ -831,6 +843,78 @@ pub(super) fn strict(attempts: &'static str) -> ta_capture::RefreshPolicy {
         };
         Some(value.into())
     })
+}
+
+/// The end of a backup in 9.16.0's words: how long it took, what is new and
+/// the stored totals. A run before the first totals leaves only those out.
+#[tokio::test]
+async fn a_finished_backup_logs_its_duration_and_totals() {
+    let (_dir, db) = fixture().await;
+    let rule = "=".repeat(60);
+    let log = ta_say::capture();
+    let said = async || {
+        finished(&db, 1.5, 4).await;
+        log.take()
+    };
+    let lines = |parts: &[&[&str]]| {
+        parts
+            .concat()
+            .iter()
+            .map(|l| format!("INFO - telegram_archive.telegram_backup - {l}"))
+            .collect::<Vec<_>>()
+    };
+    let start = [
+        &*rule,
+        "Backup completed successfully!",
+        "Duration: 1.50 seconds",
+        "New messages: 4",
+    ];
+    assert_eq!(said().await, lines(&[&start, &[&*rule]]));
+    ta_viewer_stats::calculate_and_store_statistics(&db, None)
+        .await
+        .unwrap();
+    let totals = [
+        "Total chats: 3",
+        "Total messages: 3",
+        "Total media files: 3",
+        "Total storage: 0.0 MB",
+        &*rule,
+    ];
+    assert_eq!(said().await, lines(&[&start, &totals]));
+}
+
+/// 9.16.0 counts the custom emoji of a run, says a flood wait and why a pass
+/// failed, and is silent when no emoji waited.
+#[test]
+fn the_custom_emoji_pass_logs_its_counts() {
+    use ta_assets::emoji::Counts;
+    let log = ta_say::capture();
+    emoji_done(Ok(Counts::default()));
+    assert!(log.take().is_empty());
+    emoji_done(Ok(Counts {
+        asked: 9,
+        saved: 1,
+        present: 2,
+        unavailable: 1,
+        unsupported: 1,
+        oversize: 1,
+        failed: 3,
+        deferred: 4,
+        flood: Some(30),
+    }));
+    emoji_done(Err(sqlx::Error::PoolClosed));
+    let failed = format!(
+        "WARNING - telegram_archive.telegram_backup - Custom emoji fetch failed: {}",
+        ta_backup::Error::from(sqlx::Error::PoolClosed)
+    );
+    assert_eq!(
+        log.take(),
+        [
+            "INFO - telegram_archive.telegram_backup - Custom emoji: 1 saved, 2 already there, 1 unavailable, 2 skipped, 3 failed, 4 deferred",
+            "WARNING - telegram_archive.telegram_backup - Custom emoji paused for 30s after a FloodWait; next run",
+            &failed,
+        ]
+    );
 }
 
 // As in 9.x (telegram_backup.py:4759, :4930), a failed clean-up costs only

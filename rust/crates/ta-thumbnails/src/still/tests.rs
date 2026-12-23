@@ -308,7 +308,7 @@ async fn b_generates_the_local_320px_still() {
     let source = tmp.path().join("chat1/video.mp4");
     write(&source, b"video");
     let calls = Cell::new(0);
-    let webp = render(&jpeg(640, 360));
+    let webp = render(&jpeg(640, 360)).ok();
     pregenerate_with(tmp.path(), None, &source, none(), frame(&calls, webp)).await;
     assert_eq!(calls.get(), 1);
     let (w, h) = size(&still(tmp.path(), "chat1/video.mp4"));
@@ -394,4 +394,27 @@ async fn a_video_frame_holds_one_of_the_shared_video_decodes() {
     };
     pregenerate_with(tmp.path(), None, &source, none(), frame).await;
     assert!(held.get().is_some_and(|free| free < 2), "{:?}", held.get());
+}
+
+/// A cache that cannot be written: a file stands where its folder goes.
+async fn unwritable(name: &str) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("chat1").join(name);
+    write(&source, &jpeg(300, 300));
+    write(&tmp.path().join(".thumbs/320"), b"");
+    let log = ta_say::capture();
+    let still = render(&jpeg(300, 300)).ok();
+    pregenerate_with(tmp.path(), None, &source, none(), |_| ready(still)).await;
+    log.take()
+}
+
+#[tokio::test]
+async fn only_a_video_logs_that_its_still_was_not_written() {
+    assert_eq!(
+        unwritable("clip.mp4").await,
+        [
+            "WARNING - telegram_archive.web.thumbnails - Video thumbnail generation failed: the cache folder cannot be used"
+        ]
+    );
+    assert!(unwritable("photo.jpg").await.is_empty());
 }

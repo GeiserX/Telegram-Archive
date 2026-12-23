@@ -43,6 +43,8 @@ pub struct ChatMeta {
 #[derive(Debug)]
 pub enum Event {
     Owner(i64),
+    /// The chats come without the owner of the export before them.
+    NoOwner,
     Begin(ChatMeta),
     Message(Value),
     End(ChatMeta),
@@ -133,6 +135,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         let mut meta = ChatMeta::default();
         let mut started = false;
         let mut full = false;
+        let mut owner_seen = false;
         let mut deferred = None;
         while let Some(key) = map.next_key::<String>()? {
             if kind == Kind::Chats {
@@ -145,6 +148,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
             }
             match key.as_str() {
                 "personal_information" if kind == Kind::Root && !started && !full => {
+                    owner_seen = true;
                     let info = map.next_value::<Value>()?;
                     if let Some(owner) = integer(&info["user_id"]).filter(|id| *id > 0) {
                         sink.send(Event::Owner(owner))?;
@@ -152,6 +156,9 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
                 }
                 "chats" if kind == Kind::Root && !started && !full => {
                     full = true;
+                    if !owner_seen {
+                        sink.send(Event::NoOwner)?;
+                    }
                     map.next_value_seed(Node(sink, Kind::Chats))?;
                 }
                 "id" | "type" if started => return Err(sink.fail(Error::LateIdentity)),

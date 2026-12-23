@@ -508,6 +508,7 @@ fn nested_arrays_and_missing_or_late_owner() {
             Event::Begin(_) => '[',
             Event::End(_) => ']',
             Event::Owner(_) => 'o',
+            Event::NoOwner => 'n',
             Event::Message(_) => 'm',
         });
         Ok(())
@@ -1384,19 +1385,18 @@ fn media_that_cannot_be_stored_is_a_warning() {
     )
     .unwrap();
     let mut db = MemoryStore::default();
+    let log = ta_say::capture();
     let summary = import(&mut db, &export, &media, &Options::default()).unwrap();
     assert_eq!((summary.total_messages, summary.total_media), (3, 0));
-    let warnings = &summary.warnings;
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(
-        warnings
-            .iter()
-            .all(|w| w.starts_with("media files not imported: "))
-    );
-    assert!(
-        warnings.contains(
-            &"media files not imported: 2 (missing from the export or unreadable)".to_owned()
-        ),
-        "{warnings:?}"
+    let said = log.take();
+    let said: Vec<_> = said.iter().filter(|l| l.contains("Skipping")).collect();
+    let missing = "WARNING - telegram_archive.telegram_import - Skipping imported media outside the export root or missing from the export";
+    assert_eq!(
+        said,
+        [
+            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error (I/O error (NotADirectory))",
+            missing,
+            missing,
+        ]
     );
 }

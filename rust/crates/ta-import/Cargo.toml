@@ -24,3 +24,4 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 ta-files = { path = "../ta-files", features = ["test-hooks"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }

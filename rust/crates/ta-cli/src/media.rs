@@ -112,13 +112,22 @@ pub(crate) async fn maintain(
             migration.deferred
         )?;
     }
-    if extensions.deferred != 0 {
+    if extensions.repaired + extensions.deferred != 0 {
         ta_say::say_to!(
             err,
             Warn,
             "repair_media_extensions",
-            "Media extension repair deferred {} item(s).",
+            "Media extension repair (#175): {} repaired, {} deferred for retry",
+            extensions.repaired,
             extensions.deferred
+        )?;
+    } else if extensions.marker_written {
+        // As in 9.16.0: without a line the repair looks like it never ran.
+        ta_say::say_to!(
+            err,
+            Warn,
+            "repair_media_extensions",
+            "Media extension repair (#175): nothing to repair"
         )?;
     }
     Ok(())
@@ -307,11 +316,13 @@ pub async fn sweep(
     scope: AccountScopedConfig<'_>,
     held: &mut ta_capture::Held,
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+    let started = std::time::Instant::now();
+    ta_say::say!(Info, "telegram_backup", "Starting backup process...");
     let cfg = scope.base;
     let input = scope.account;
     clean_first(&db, cfg, input, client.me().id()).await;
     let mut report = ta_reconcile::sweep(db.clone(), client, scope, held).await?;
-    match follow_up(&db, client, cfg, input, &mut report).await {
+    match follow_up(&db, client, cfg, input, &mut report, started).await {
         Ok(()) => Ok(report),
         Err(e) => {
             report.end().await;
@@ -328,6 +339,7 @@ async fn follow_up(
     cfg: &ta_config::Config,
     input: &ta_config::AccountConfig,
     report: &mut ta_capture::Report,
+    started: std::time::Instant,
 ) -> Result<(), ta_capture::CaptureError> {
     let (index, root) = (input.index, &cfg.media_path);
     // Never go on with IDs that are not corrected: a skipped chat would get
@@ -351,6 +363,10 @@ async fn follow_up(
             .statistics(|| chrono::Utc::now().naive_utc())
             .await?;
     }
+    if report.dialogs > 0 {
+        let took = started.elapsed().as_secs_f64();
+        finished(db, took, report.messages).await;
+    }
     let source = pending::reader(client.backup(), cfg);
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     let emoji = match &skip {
@@ -358,8 +374,10 @@ async fn follow_up(
         None => report.dialogs > 0,
     };
     if emoji {
-        let _ = ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
-            .await;
+        emoji_done(
+            ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
+                .await,
+        );
     }
     if cfg.verify_media
         && let Some(skip) = skip
@@ -386,6 +404,75 @@ async fn follow_up(
         }
     }
     Ok(())
+}
+
+/// What the custom emoji pass of a backup did. A pass without work is silent.
+fn emoji_done(result: Result<ta_assets::emoji::Counts, sqlx::Error>) {
+    let counts = match result {
+        Ok(counts) => counts,
+        Err(e) => {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Custom emoji fetch failed: {}",
+                ta_backup::Error::from(e)
+            );
+            return;
+        }
+    };
+    if counts.asked > 0 {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Custom emoji: {} saved, {} already there, {} unavailable, {} skipped, {} failed, {} deferred",
+            counts.saved,
+            counts.present,
+            counts.unavailable,
+            counts.unsupported + counts.oversize,
+            counts.failed,
+            counts.deferred
+        );
+    }
+    if let Some(seconds) = counts.flood {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Custom emoji paused for {seconds}s after a FloodWait; next run"
+        );
+    }
+}
+
+/// Log the result of a backup and the totals its last step stored.
+async fn finished(db: &Database, seconds: f64, messages: usize) {
+    let rule = "=".repeat(60);
+    let mut lines = vec![
+        rule.clone(),
+        "Backup completed successfully!".to_owned(),
+        format!("Duration: {seconds:.2} seconds"),
+        format!("New messages: {messages}"),
+    ];
+    let stored: Result<Option<(String,)>, sqlx::Error> = async {
+        Ok(rows!(
+            db,
+            fetch_optional,
+            "SELECT value FROM metadata WHERE key='cached_stats'"
+        )?)
+    }
+    .await;
+    if let Ok(Some((raw,))) = stored
+        && let Ok(stats) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        lines.extend([
+            format!("Total chats: {}", stats["chats"]),
+            format!("Total messages: {}", stats["messages"]),
+            format!("Total media files: {}", stats["media_files"]),
+            format!("Total storage: {} MB", stats["total_size_mb"]),
+        ]);
+    }
+    lines.push(rule);
+    for line in lines {
+        ta_say::say!(Info, "telegram_backup", "{line}");
+    }
 }
 
 /// Every backup retries the media rows still pending, once, after its walk,

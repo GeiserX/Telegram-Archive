@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use ta_db::Database;
@@ -197,23 +197,6 @@ impl IntoResponse for Error {
 
 fn private(body: Value) -> Response {
     ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
-}
-
-fn parse_date(s: &str) -> Option<NaiveDateTime> {
-    let s = s.replace(' ', "T");
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
-        return Some(dt.naive_utc());
-    }
-    for format in ["%FT%H:%M%:z", "%FT%T%.f%z", "%FT%H:%M%z"] {
-        if let Ok(dt) = DateTime::parse_from_str(&s, format) {
-            return Some(dt.naive_utc());
-        }
-    }
-    let s = s.strip_suffix('Z').unwrap_or(&s);
-    NaiveDateTime::parse_from_str(s, "%FT%T%.f")
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%FT%H:%M"))
-        .or_else(|_| NaiveDate::parse_from_str(s, "%F").map(|date| date.into()))
-        .ok()
 }
 
 fn iso(date: NaiveDateTime) -> String {

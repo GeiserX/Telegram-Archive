@@ -1294,6 +1294,9 @@ impl Archive {
         let Some((id, name, Some(path), hash, recorded, downloaded)) = row else {
             return Ok(None);
         };
+        if downloaded != 0 {
+            self.note_broken_link(chat, message, &path);
+        }
         let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
         let hash = hash.filter(|_| whole);
         let file = file.to_string();

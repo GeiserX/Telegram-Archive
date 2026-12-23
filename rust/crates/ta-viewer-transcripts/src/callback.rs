@@ -45,6 +45,7 @@ fn rejected(error: WebhookError) -> Error {
         }
         WebhookError::TooLarge => too_large(),
         WebhookError::BadSignature | WebhookError::Stale => {
+            ta_db::viewer_log::warn(format_args!("Rejected transcription callback: {error}"));
             Error::new(StatusCode::UNAUTHORIZED, "Invalid signature")
         }
         WebhookError::InvalidJson => Error::new(StatusCode::BAD_REQUEST, "Invalid JSON"),

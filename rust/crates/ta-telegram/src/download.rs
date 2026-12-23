@@ -1,4 +1,4 @@
-use crate::{Backup, Error, Options, Result, Retry, tl};
+use crate::{Backup, Error, Options, Result, Retry, retry::together, tl};
 use futures_util::{StreamExt, stream};
 use std::{
     io::{ErrorKind, SeekFrom},
@@ -191,10 +191,8 @@ impl Backup<'_> {
         if let (Some(p), Some(size)) = (options.parallel, source.expected_bytes)
             && size >= p.min_bytes.max(MIB)
         {
-            if self
-                .parallel(source, dc, size, p, options.cdn.is_some(), &mut file)
-                .await?
-            {
+            let parts = self.parallel(source, dc, size, p, options.cdn.is_some(), &mut file);
+            if together(parts).await? {
                 complete = Some(size);
             } else {
                 // Never let preallocation or out-of-order writes count as serial coverage.

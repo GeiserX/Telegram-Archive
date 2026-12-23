@@ -50,6 +50,7 @@ url = "2"
 
 [dev-dependencies]
 jiff-tzdb = "1.0"
+ta-say = { path = "../ta-say", features = ["test-log"] }
 ta-telegram = { path = "../ta-telegram", features = ["mock"] }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"

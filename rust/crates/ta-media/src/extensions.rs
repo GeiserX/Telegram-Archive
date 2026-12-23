@@ -346,7 +346,15 @@ pub fn repair_media_extensions<E>(
     if report.deferred == 0 {
         match marker(&seal, b"media extension repair (#175) complete\n") {
             Ok(()) => report.marker_written = true,
-            Err(_) => report.deferred += 1,
+            Err(e) => {
+                ta_say::say!(
+                    Error,
+                    "repair_media_extensions",
+                    "Failed to write repair marker (I/O error ({:?}))",
+                    e.kind()
+                );
+                report.deferred += 1;
+            }
         }
     }
     report

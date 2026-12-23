@@ -339,6 +339,8 @@ pub struct Account {
     needs_baseline: bool,
     retry: Retry,
     me: tl::enums::User,
+    /// When Telegram takes requests for whole rich messages again.
+    pub(crate) rich_pause: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Account {
@@ -555,16 +557,12 @@ impl Account {
             needs_baseline,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
+            rich_pause: Default::default(),
         })
     }
 
     async fn verify(&mut self, phone: &str) -> Result<()> {
-        let users = self
-            .backup()
-            .read(&tl::functions::users::GetUsers {
-                id: vec![tl::enums::InputUser::UserSelf],
-            })
-            .await?;
+        let users = self.backup().get_me().await?;
         let [tl::enums::User::User(user)] = users.as_slice() else {
             return Err(Error::Unauthorized);
         };
@@ -710,7 +708,7 @@ impl Drop for Account {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::tests::{home, logged_in};
     use std::{future::ready, sync::atomic::Ordering};
@@ -845,13 +843,13 @@ mod tests {
         crate::store::open(&dir, false).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn listener_slot_is_exclusive_only_after_success() {
+    /// An account without a connection.
+    pub(crate) fn offline() -> Account {
         let pool = SenderPool::new(
             Arc::new(grammers_session::storages::MemorySession::default()),
             1,
         );
-        let account = Account {
+        Account {
             client: Client::new(pool.handle.clone()),
             handle: pool.handle,
             runner: None,
@@ -861,7 +859,13 @@ mod tests {
             needs_baseline: false,
             retry: Retry::ONCE,
             me: tl::types::UserEmpty { id: 0 }.into(),
-        };
+            rich_pause: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_slot_is_exclusive_only_after_success() {
+        let account = offline();
         assert!(matches!(
             account.listen(&[ChannelState { id: 1, pts: 0 }]).await,
             Err(Error::Invalid("channel state"))

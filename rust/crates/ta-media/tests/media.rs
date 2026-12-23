@@ -2125,3 +2125,30 @@ fn a_finished_file_moves_to_the_shared_store_and_reuses_an_equal_one() {
         assert_eq!(root.join(chat).read_dir().unwrap().count(), 1);
     }
 }
+
+// The line gives the kind of the error and no path.
+#[test]
+fn a_failed_restore_is_logged_and_a_good_one_is_not() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let copied = put(root, "-7/doc.bin", b"abcdef");
+    let mut item = row("7/doc.bin");
+    item.file_size = Some(6);
+    // Without a digest only a file-id name proves a copy.
+    item.content_hash = Some(compute_file_hash(&copied).unwrap());
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
+        panic!("not restorable")
+    };
+    fs::rename(&copied, root.join("away")).unwrap();
+    let log = ta_say::capture();
+    restore_from_copy(root, &copy).unwrap_err();
+    assert_eq!(
+        log.take(),
+        [
+            "WARNING - telegram_archive.media_integrity - Could not restore a media file from its copy: I/O error (NotFound)"
+        ]
+    );
+    fs::rename(root.join("away"), &copied).unwrap();
+    restore_from_copy(root, &copy).unwrap();
+    assert!(log.take().is_empty());
+}

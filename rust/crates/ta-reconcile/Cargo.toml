@@ -21,5 +21,6 @@ ta-telegram = { path = "../ta-telegram" }
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
+ta-say = { path = "../ta-say", features = ["test-log"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 tempfile = "3"

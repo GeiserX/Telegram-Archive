@@ -1601,8 +1601,18 @@ async fn vapid_key_load_retries_after_a_database_error() {
     .execute(&pool)
     .await
     .unwrap();
-    assert!(app.keys().await.is_none());
-    assert!(app.keys().await.is_none());
+    // web/push.py:193, once and without a part of a key.
+    let lines = ta_db::viewer_log::capture(async || {
+        assert!(app.keys().await.is_none());
+        assert!(app.keys().await.is_none());
+    })
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "ERROR - Failed to initialize VAPID: the private key is not readable or does not belong to the public key"
+        ]
+    );
 }
 
 // A stored private key in any form `Keys::parse` accepts, here base64 of
@@ -3028,4 +3038,134 @@ async fn subscription_deleted_during_lookup_sends_no_post() {
         0,
         "subscription ended during DNS lookup must never receive a POST"
     );
+}
+
+/// web/main.py:4836
+#[tokio::test]
+async fn a_refused_push_endpoint_is_one_line_without_the_endpoint() {
+    let (app, _pool) = fixture().await;
+    let mut data = body();
+    data["endpoint"] = "https://127.0.0.1/secret".into();
+    let lines = crate::log::capture(|| async {
+        let refused = request(&app, Some(user("reader")), SUB, &data.to_string()).await;
+        assert_eq!(refused.0, 400);
+        let taken = request(&app, Some(user("reader")), SUB, &body().to_string()).await;
+        assert_eq!(taken.0, 200, "{taken:?}");
+    })
+    .await;
+    assert_eq!(
+        lines,
+        ["WARNING - Rejected push subscription with invalid endpoint"]
+    );
+}
+
+/// web/main.py:393 and the check of the open sessions. An outage meets every
+/// socket every two seconds, and is one line in ten seconds.
+#[tokio::test]
+async fn an_outage_is_one_line_for_all_sockets() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let identity = access::Identity::new(&app, user("reader"), &HeaderMap::new());
+    let both = async || {
+        crate::log::capture(|| async {
+            for _ in 0..3 {
+                let access = socket::check(&app, &identity).await;
+                assert_eq!(access.is_some(), !pool.is_closed());
+                let read = socket::current(&app, &chat).await;
+                assert_eq!(read.is_some(), !pool.is_closed());
+            }
+        })
+        .await
+    };
+    assert_eq!(both().await, Vec::<String>::new());
+    pool.close().await;
+    let lines = both().await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let sweep = "WARNING - Session revalidation sweep failed (";
+    assert!(lines[0].starts_with(sweep), "{lines:?}");
+    let read = "WARNING - Realtime chat resolution failed (";
+    assert!(lines[1].starts_with(read), "{lines:?}");
+    assert!(lines[1].ends_with("); dropping event"), "{lines:?}");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    assert_eq!(both().await.len(), 2);
+}
+
+/// web/main.py:261 and :276. The sockets run in tasks of their own, so this
+/// test reads the lines of a child process.
+#[tokio::test]
+async fn a_refused_and_a_broken_socket_are_one_line_each() {
+    const NAME: &str = "tests::a_refused_and_a_broken_socket_are_one_line_each";
+    const CHILD: &str = "TA_TEST_VIEWER_SOCKETS";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(child.stderr).unwrap();
+        assert!(child.status.success(), "{err}");
+        let lines: Vec<_> = err
+            .lines()
+            .filter(|l| l.contains("ebSocket") || l.contains("websocket"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "WARNING - WebSocket refused: connection cap reached (1)",
+                "WARNING - Failed to send to websocket: the connection is closed",
+                "ERROR - WebSocket error: expected ident at line 1 column 2",
+                "ERROR - WebSocket error: the message is not a JSON object",
+                "ERROR - WebSocket error: the message is not text",
+            ]
+        );
+        return;
+    }
+    let (app, pool) = fixture().await;
+    let origin = "https://viewer.invalid";
+    let free = async || {
+        while app.connections.available_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut closed = open_socket(&app, origin).await.unwrap();
+    let sub = json!({"action":"subscribe","chat_ref":"one"});
+    assert_eq!(
+        exchange(&mut closed, sub.clone()).await["type"],
+        "subscribed"
+    );
+    let mut extra = open_socket(&app, origin).await.unwrap();
+    assert!(matches!(receive(&mut extra).await, Message::Close(_)));
+    // A closed browser tab is no failed message.
+    closed.close(None).await.unwrap();
+    drop(closed);
+    free().await;
+    let mut gone = open_socket(&app, origin).await.unwrap();
+    assert_eq!(exchange(&mut gone, sub).await["type"], "subscribed");
+    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE messages SET text=$1")
+        .bind("a".repeat(256 * 1024))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The message is larger than the connection holds, so it is half sent.
+    let mut start = [0; 2];
+    tokio::io::AsyncReadExt::read_exact(gone.get_mut(), &mut start)
+        .await
+        .unwrap();
+    drop(gone);
+    free().await;
+    // web/main.py:6017.
+    for wrong in [
+        Message::text("no json"),
+        Message::text("[]"),
+        Message::binary(&b"{}"[..]),
+    ] {
+        let mut socket = open_socket(&app, origin).await.unwrap();
+        socket.send(wrong).await.unwrap();
+        let _ = socket.next().await;
+        drop(socket);
+        free().await;
+    }
 }

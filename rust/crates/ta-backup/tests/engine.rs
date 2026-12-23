@@ -3439,6 +3439,8 @@ async fn a_dangling_link_is_restored_without_deduplication() {
             .unwrap();
         let case = format!("shared {shared}, recorded {recorded}");
         assert_eq!(client.transfers, 1, "{case}");
+        // The warning at the end of a run counts recorded files only.
+        assert_eq!(a.broken_links(), usize::from(recorded), "{case}");
         assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
         assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{case}");
         let row: (Option<String>, i32) =
@@ -4028,6 +4030,32 @@ async fn statistics_are_dated_when_counted() {
         counted.timestamp_micros() >= before,
         "stale statistics: {stamps:?}"
     );
+}
+
+/// The folders are counted after they are stored, and a failed write is not.
+#[tokio::test]
+async fn a_backup_logs_how_many_folders_it_stored() {
+    for (refuse, count) in [(false, 1), (true, 0)] {
+        let (_, pool, _dir, a) = setup().await;
+        if refuse {
+            sqlx::raw_sql("CREATE TRIGGER full BEFORE INSERT ON chat_folders BEGIN SELECT RAISE(ABORT,'full'); END;")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut client = Transport::new(vec![message(1)]);
+        let log = ta_say::capture();
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let said = log.take();
+        let line = "INFO - telegram_archive.telegram_backup - Backed up 1 chat folders";
+        assert_eq!(
+            said.iter().filter(|l| *l == line).count(),
+            count,
+            "{said:?}"
+        );
+    }
 }
 
 /// The count of a large archive takes long. Stop it in the middle: another

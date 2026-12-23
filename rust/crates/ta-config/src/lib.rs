@@ -638,7 +638,7 @@ impl Config {
         if self.log_chat_titles {
             lines.push((
                 LogLevel::Warning,
-                "LOG_CHAT_TITLES exposes chat titles and replay identifiers in logs".into(),
+                "LOG_CHAT_TITLES enabled - chat titles will appear in the backup progress log, and a channel's title and id in the listener's too-long replay warning".into(),
             ));
         }
         if self.verify_media {

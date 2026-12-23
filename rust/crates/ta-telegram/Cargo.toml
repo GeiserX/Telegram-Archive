@@ -26,7 +26,9 @@ base64 = "0.23"
 grammers-client = { version = "0.12", default-features = false, features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+serde_json = "1"
 ta-config = { path = "../ta-config" }
+ta-messages = { path = "../ta-messages" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
@@ -40,4 +42,5 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 ta-files = { path = "../ta-files", features = ["test-hooks"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }
 tokio = { version = "1", features = ["macros", "test-util"] }
