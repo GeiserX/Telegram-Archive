@@ -4,7 +4,10 @@
 use super::delivery::{bodies, endpoints, viewer};
 use super::files::{Slow, rich};
 use super::*;
-use std::time::{Duration, Instant};
+use std::{
+    io::{Read, Seek, SeekFrom},
+    time::{Duration, Instant},
+};
 use tokio::sync::{Notify, mpsc, watch};
 
 /// An open connection. It makes `TRIES` new tries, each after `MS`.
@@ -214,20 +217,45 @@ async fn an_error_that_stays_ends_the_listener_after_the_last_try() {
         refuse(&p, "text", 2).await;
         let (_tx, mut wire) = Wire::<3, 400>::new(vec![edit(msg(7, 2, "second"), 52)]);
         let start = Instant::now();
-        let end = l.drive(&mut wire, &mut Offline, pending()).await;
+        let mut client = Offline;
+        let end = l.drive(&mut wire, &mut client, pending());
+        let end = tokio::time::timeout(Duration::from_secs(60), end).await;
+        let end = end.expect("the listener ends after the last try");
         assert!(matches!(end, Err(ta_listener::Error::Database)), "{end:?}");
         assert!(start.elapsed() >= Duration::from_millis(1200));
         assert_eq!((wire.acks, l.stats().errors), (0, 1));
         return;
     }
     let name = "retry::an_error_that_stays_ends_the_listener_after_the_last_try";
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut log = tempfile::tempfile().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, "1")
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(log.try_clone().unwrap())
+        .spawn()
         .unwrap();
-    let log = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{log}");
+    // Longer than the limit inside the child, whose message says more.
+    let limit = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > limit {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut text = String::new();
+    log.seek(SeekFrom::Start(0)).unwrap();
+    log.read_to_string(&mut text).unwrap();
+    let log = text;
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "{status:?} {log}"
+    );
     assert_eq!(
         log.matches("Error storing a live update").count(),
         1,
