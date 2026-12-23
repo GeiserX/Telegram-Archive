@@ -327,6 +327,46 @@ async fn a_new_supergroup_that_fails_costs_only_itself() {
     }
 }
 
+// One failed chat costs only itself here too. A lost database ends the run.
+#[tokio::test]
+async fn a_lost_database_ends_the_replay_of_a_migration() {
+    let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    const REFUSED: &str = "CREATE TRIGGER refused BEFORE INSERT ON messages
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END;";
+    const UNREADABLE: &str = "CREATE TRIGGER refused BEFORE INSERT ON messages
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END;
+        ALTER TABLE accounts RENAME TO gone";
+    for (sql, expected) in [
+        (REFUSED, None),
+        (UNREADABLE, Some(Error::Database)),
+        ("", Some(Error::Disconnected)),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let source = Fake {
+            breaks: Some((db.clone(), sql)),
+            ..Default::default()
+        };
+        let result = moved(source, &db, &archive, &cfg).run(&archive).await;
+        match (result, expected) {
+            (Ok(report), None) => {
+                assert_eq!(
+                    (report.completed, report.unfinished),
+                    (vec![-3], vec![CHAT])
+                )
+            }
+            (Err(CaptureError::Archive(e)), Some(expected)) => {
+                assert_eq!(e.to_string(), expected.to_string())
+            }
+            (result, _) => panic!("{sql:?}: {result:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_second_pass_belongs_to_the_same_backup() {
     let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();

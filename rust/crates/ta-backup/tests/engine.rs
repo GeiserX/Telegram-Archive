@@ -4484,6 +4484,24 @@ async fn the_next_backup_clears_the_flag_of_a_killed_one() {
     }
 }
 
+/// As 9.x, whose `finally` covers the start too. The mark of a newer backup stays.
+#[tokio::test]
+async fn a_failed_start_clears_the_flag_of_a_killed_backup() {
+    let (db, pool, _dir, a) = setup().await;
+    let killed = a.begin(time()).await.unwrap();
+    std::mem::forget(killed);
+    assert_eq!(flag(&db).await, "1");
+    sqlx::query(
+        "CREATE TRIGGER no_start BEFORE UPDATE ON metadata WHEN NEW.key='owner_id'
+         BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    a.begin(time()).await.unwrap_err();
+    assert_eq!(flag(&db).await, "0");
+}
+
 /// A database that does not answer holds up the exit for 3 seconds only.
 #[tokio::test]
 async fn a_blocked_reset_does_not_hold_up_the_exit() {

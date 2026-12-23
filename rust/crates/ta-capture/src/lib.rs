@@ -318,6 +318,8 @@ struct History {
     /// Rows of this chat in the full batches stored so far.
     processed: usize,
     maps: Vec<Location>,
+    /// The second try of the chat. There is no third.
+    again: bool,
     current: Option<(i64, Attachment)>,
     metadata: Option<HistoryMetadata>,
     progress: failures::Progress,
@@ -437,9 +439,12 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         if ready > 0
             && let Err(e) = self.capture(archive).await
         {
-            // The primary chats are saved. The next run captures these.
+            // The primary chats are saved. The next run captures these. An error
+            // of the database gets here only when it answers no more.
             if let CaptureError::Unauthorized
-            | CaptureError::Archive(Error::Interrupted | Error::Unauthorized) = e
+            | CaptureError::Archive(
+                Error::Interrupted | Error::Unauthorized | Error::Database | Error::Disconnected,
+            ) = e
             {
                 return Err(e);
             }
@@ -819,7 +824,8 @@ impl<S: Source> Client for TelegramClient<'_, S> {
 
     async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
         // A second try is not another chat.
-        if !self.report.unfinished.contains(&chat) && !self.report.completed.contains(&chat) {
+        let again = self.report.unfinished.contains(&chat);
+        if !again && !self.report.completed.contains(&chat) {
             self.report.unfinished.push(chat);
             self.report.dialogs += 1;
         }
@@ -903,6 +909,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             batch_len: 0,
             processed: 0,
             maps,
+            again,
             current: None,
             metadata: None,
             progress: failures::Progress::new(i64::from(after)),
@@ -1089,12 +1096,13 @@ impl<S: Source> Client for TelegramClient<'_, S> {
 
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
         // The batch before these is stored, so the chat itself cannot fail.
-        self.finish_maps().await.inspect_err(|e| {
-            // The writer names a lost connection and tries the chat again.
-            if !matches!(e, Error::Disconnected) {
-                ta_say::say!(Error, "telegram_backup", "Error backing up chat: {e}.")
-            }
-        })?;
+        let maps = self.finish_maps().await;
+        // The writer names a lost connection and tries the chat once more.
+        if let Err(Error::Disconnected) = maps
+            && self.history.as_ref().is_some_and(|h| !h.again)
+        {
+            return Err(Error::Disconnected);
+        }
         let h = self.history.take().ok_or(Error::Invalid)?;
         if h.chat != chat {
             return Err(Error::Invalid);
@@ -1107,6 +1115,12 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         self.report.unfinished.retain(|&id| id != chat);
         if h.complete && !self.report.completed.contains(&chat) {
             self.report.completed.push(chat);
+        }
+        if let Err(e) = maps {
+            if !matches!(e, Error::Disconnected) {
+                ta_say::say!(Error, "telegram_backup", "Error backing up chat: {e}.")
+            }
+            return Err(e);
         }
         match self.source.pins(h.peer).await {
             Ok(mut ids) => {

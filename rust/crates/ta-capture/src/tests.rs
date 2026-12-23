@@ -155,6 +155,8 @@ struct Fake {
     refused: Option<Failure>,
     /// The people that page carries.
     users: Vec<e::User>,
+    /// This SQL runs when the supergroup is read. An empty one closes the archive.
+    breaks: Option<(Database, &'static str)>,
     flood: bool,
     refresh: Option<i64>,
     /// This many first saves fail with an expired reference.
@@ -280,6 +282,13 @@ impl Source for Fake {
         }
         assert_eq!(p, peer());
         self.starts.lock().unwrap().push(after);
+        match &self.breaks {
+            Some((db, "")) => db.close().await,
+            Some((Database::Sqlite(pool), sql)) => {
+                sqlx::raw_sql(*sql).execute(pool).await.unwrap();
+            }
+            _ => {}
+        }
         if let Some(rows) = &self.script {
             return Ok(HistoryPage {
                 received: chrono::DateTime::from_timestamp(1735689600, 0)
@@ -2137,6 +2146,8 @@ async fn a_failed_map_preview_of_the_last_batch_is_reported() {
     let mut c = client(rows, &db, archive.account_id(), &config);
     let report = c.run(&archive).await.unwrap();
     assert_eq!((report.messages, report.downloads), (1, 0));
+    // Its messages are stored, so the later checks include the chat.
+    assert_eq!((report.completed, report.unfinished), (vec![CHAT], vec![]));
 }
 
 #[tokio::test]

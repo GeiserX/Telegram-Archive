@@ -201,7 +201,9 @@ COPY --chmod=755 rust/docker/start-viewer.sh /usr/local/bin/start-viewer
 COPY --chmod=755 <<'EOF' /usr/local/bin/check-viewer
 #!/bin/sh
 set -eu
-url=${HEALTHCHECK_URL:-http://127.0.0.1:${VIEWER_PORT:-8000}/api/health}
+# As the viewer reads it: blanks do not count, and nothing means 8000.
+port=$(printf %s "${VIEWER_PORT:-}" | tr -d '[:space:]')
+url=${HEALTHCHECK_URL:-http://127.0.0.1:${port:-8000}/api/health}
 response=$(curl -sS --max-time 5 --write-out '\n%{http_code}' "$url") || exit 1
 printf '%s\n' "$response" | jq -es 'length == 2 and .[0].status == "ok" and .[1] == 200' >/dev/null || exit 1
 EOF
