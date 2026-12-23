@@ -42,7 +42,7 @@ With several accounts, append `--account N` for the matching `TG_ACCOUNT_<N>_*` 
 
 Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `archive-tg auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
 
-At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr` and the same session name. Without a login, `auth` deletes the store files it has just created. It keeps them when Telegram may have accepted the login, for example after Ctrl+C while a QR code is on the screen or when the connection is lost after you enter the code. It also keeps them on Windows and after a forced stop. The message then names the folder. A forced stop shows no message.
+At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr` and the same session name. Without a login, `auth` deletes the store files it has just created. It keeps them when Telegram may have accepted the login, for example after Ctrl+C while a QR code is on the screen or when the connection is lost after you enter the code. It also keeps them on Windows, after a forced stop, and when the store files were replaced meanwhile. A message about a login that Telegram may have accepted names the folder.
 
 A kept store can hold a working login, so do not delete it at once. Run `backup` with it first. Delete the folder only if `backup` asks for a login.
 

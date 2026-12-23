@@ -84,6 +84,6 @@ If either command fails, leave both containers stopped. After a successful check
 
 **`Session not authorized`, over and over.** Step 3 has not been done, or it wrote the session somewhere else. The paths in the `docker run` command above must be exactly the paths in the template.
 
-**`Cannot create the folder …: permission denied`.** The container runs as UID 1000 and cannot write there. Run the `chown` from step 1 again, and check that the template's paths match the folders you chowned. If the owner is already right, the owner has no write permission: run `chmod u+rwx` on the folder.
+**`Cannot create the folder …: permission denied`.** The container runs as UID 1000 and cannot write there. Run the `chown` from step 1 again, and check that the template's paths match the folders you chowned. If the owner is already right, check the permissions of the folders that already exist on that path. UID 1000 needs search permission (`x`) on each of them, and write permission (`w`) on the last one.
 
 **The viewer shows no chats.** It is reading a different database. Both containers must map the same host folder at `/data/backups`.

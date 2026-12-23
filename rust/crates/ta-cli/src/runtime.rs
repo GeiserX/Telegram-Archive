@@ -956,13 +956,17 @@ fn login_failure(
         error => format!("{error}."),
     };
     let kept = if kept && !matches!(error, Error::WrongAccount) {
-        format!(
-            " Telegram may have accepted this login, so {store} was kept. Try backup. If it asks for a login, delete that folder and run auth again."
-        )
+        kept_store(store)
     } else {
         String::new()
     };
     format!("Authorization failed for account {index}: {cause}{kept}")
+}
+
+fn kept_store(store: &dyn std::fmt::Display) -> String {
+    format!(
+        " Telegram may have accepted this login, so {store} was kept. Try backup. If it asks for a login, delete that folder and run auth again."
+    )
 }
 
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
@@ -1025,7 +1029,10 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
         }
         result
             .map_err(|e| Failure::Failed(reason(&e)))?
-            .map_err(|_| Failure::failed("Telegram shutdown failed."))?;
+            .map_err(|_| {
+                let kept = kept_store(&store.display());
+                Failure::Failed(format!("Telegram shutdown failed.{kept}"))
+            })?;
         writeln!(ctx.out, "Account {index} authorized.")?;
     }
     Ok(())
