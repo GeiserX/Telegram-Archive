@@ -329,7 +329,7 @@ impl Report {
                 let problem = if value.is_empty() {
                     "missing required setting"
                 } else if field == "API_ID" && crate::env::integer(&key, value).is_err() {
-                    "expected an integer"
+                    crate::env::not_a_number(&key)
                 } else {
                     continue;
                 };

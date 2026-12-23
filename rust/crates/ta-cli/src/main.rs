@@ -163,6 +163,7 @@ fn main() -> ExitCode {
         && ((args.is_empty() && ta_cli::entry_point().is_none())
             || (reads_argv && ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0))
             || health.is_some());
+    let mut cleans = false;
     let env = if early {
         let settings = if let Some((_, _, options)) = health {
             // The probe reads the heartbeat path the scheduler writes.
@@ -218,6 +219,21 @@ fn main() -> ExitCode {
         if role == Role::Viewer {
             return ta_viewer::serve();
         }
+        // Services shut down cleanly on Ctrl+C. A login deletes its new store.
+        use ta_command::Command::{Auth, BackfillTopics, Backup, ExportChat, FillGaps, Schedule};
+        let module = ta_cli::entry_point().unwrap_or_default();
+        let handled = matches!(command, Some(Schedule | Auth { action: None, .. }))
+            || module.ends_with(".scheduler")
+            || module.ends_with(".listener")
+            || module.ends_with(".setup_auth");
+        // Ctrl+C lets a sweep close first and drops the work with its files.
+        cleans = matches!(
+            command,
+            Some(Backup | BackfillTopics { .. } | FillGaps { .. } | ExportChat(_))
+        ) || module.ends_with(".telegram_backup");
+        if !handled {
+            end_on_interrupt(cleans);
+        }
         ta_command::Environment::from_map(loaded.effective())
     };
     ta_say::log_archive(env.get("LOG_LEVEL").unwrap_or_default());
@@ -228,7 +244,53 @@ fn main() -> ExitCode {
         ta_say::err!("Cannot start the backup runtime.");
         return ExitCode::FAILURE;
     };
-    runtime.block_on(ta_cli::run(env, args))
+    let code = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = ta_cli::interrupted(), if cleans => None,
+            code = ta_cli::run(env, args) => Some(code),
+        }
+    });
+    code.unwrap_or_else(|| {
+        // A blocking thread can still hold a temporary file.
+        runtime.shutdown_timeout(CLEAN_UP);
+        ExitCode::from(130)
+    })
+}
+
+/// How long Ctrl+C waits for the temporary files of a command.
+const CLEAN_UP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Linux drops a signal that process 1 does not handle, so without this Ctrl+C
+/// does nothing to a one-shot command in a container. End inside the handler:
+/// the main thread can be busy, and the sign-in prompt raises SIGINT and then
+/// reports a failed login. Any other process keeps the default action.
+///
+/// With `cleans`, in any process, only the second Ctrl+C ends there. The first
+/// one drops the work in `main`, and a thread ends the wait even if `main` is
+/// blocked on a full pipe.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn end_on_interrupt(cleans: bool) {
+    #[cfg(unix)]
+    if cleans && let Ok((mut signal, sender)) = std::os::unix::net::UnixStream::pair() {
+        use signal_hook::{consts::SIGINT, flag, low_level::pipe};
+        let again = std::sync::Arc::new(false.into());
+        let _ = flag::register_conditional_shutdown(SIGINT, 130, std::sync::Arc::clone(&again));
+        let _ = flag::register(SIGINT, again);
+        let _ = pipe::register(SIGINT, sender);
+        std::thread::spawn(move || {
+            if io::Read::read_exact(&mut signal, &mut [0]).is_ok() {
+                std::thread::sleep(CLEAN_UP);
+                std::process::exit(130);
+            }
+        });
+    } else if std::process::id() == 1 {
+        let _ = signal_hook::flag::register_conditional_shutdown(
+            signal_hook::consts::SIGINT,
+            130,
+            std::sync::Arc::new(true.into()),
+        );
+    }
 }
 
 /// --data-dir selects the folders before the settings load, so a

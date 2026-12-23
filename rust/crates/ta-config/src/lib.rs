@@ -67,6 +67,27 @@ pub enum ConfigError {
     Invalid { name: String, reason: &'static str },
     #[error("Configuration filesystem error ({0})")]
     Io(io::ErrorKind),
+    #[error("Cannot create the folder {}: {kind}.{}", .path.display(), owner_hint(.kind))]
+    Folder { path: PathBuf, kind: io::ErrorKind },
+}
+
+/// The user that needs access to the folders of the archive.
+pub fn process_user() -> String {
+    #[cfg(unix)]
+    return format!(
+        " This process runs as UID {}. The backup container expects UID 1000.",
+        rustix::process::geteuid().as_raw()
+    );
+    #[cfg(not(unix))]
+    String::new()
+}
+
+fn owner_hint(kind: &io::ErrorKind) -> String {
+    if *kind != io::ErrorKind::PermissionDenied {
+        return String::new();
+    }
+    process_user()
+        + " For a folder mounted in the container, run on the host: sudo chown -R 1000:1000 <folder>"
 }
 
 impl ConfigError {
@@ -321,13 +342,19 @@ fn create_dirs(
     media: &Path,
     download: bool,
 ) -> Result<()> {
-    fs::create_dir_all(backup)?;
-    fs::create_dir_all(session)?;
+    let create = |path: &Path| {
+        fs::create_dir_all(path).map_err(|e| ConfigError::Folder {
+            path: path.to_owned(),
+            kind: e.kind(),
+        })
+    };
+    create(backup)?;
+    create(session)?;
     if let Some(parent) = database.parent() {
-        fs::create_dir_all(parent)?;
+        create(parent)?;
     }
     if download {
-        fs::create_dir_all(media)?;
+        create(media)?;
     }
     Ok(())
 }

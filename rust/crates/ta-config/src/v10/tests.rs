@@ -170,6 +170,15 @@ fn every_index_reports_its_own_missing_credentials() {
     ] {
         assert!(messages.contains(key), "{key} missing in {messages}");
     }
+    let broken = "expected the numeric API ID from https://my.telegram.org/apps.";
+    assert!(messages.contains(&format!("TG_ACCOUNT_1_API_ID: {broken}")));
+    assert!(messages.contains("BATCH_SIZE: expected an integer."));
+    let single = read(Role::Backup, &[("TELEGRAM_API_ID", "your_api_id")]);
+    let messages = single.report.errors.join("\n");
+    assert!(
+        messages.contains(&format!("TELEGRAM_API_ID: {broken}")),
+        "{messages}"
+    );
 }
 #[test]
 fn migration_keeps_viewer_settings_without_reading_its_files() {

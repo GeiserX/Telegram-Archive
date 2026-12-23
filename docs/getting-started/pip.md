@@ -17,7 +17,7 @@ Put `ffmpeg` and `ffprobe` on your `PATH`. The backup and the viewer use them fo
 
 Without them, no command fails. Videos get no thumbnail, and transcription sends the whole stored file instead of its audio track.
 
-`DOWNLOAD_DOCUMENT_MIME_TYPES` uses the system's list of file types, such as `/etc/mime.types`, to also match documents by file extension. For a type missing from that list, it matches only documents that declare that type, and the backup logs a warning. See [Media downloads](../configuration/media.md).
+`DOWNLOAD_DOCUMENT_MIME_TYPES` also matches documents by file extension. 10.0 has its own list of file types for this and does not read `/etc/mime.types`. For a type missing from that list, it matches only documents that declare that type, and the backup logs a warning. See [Media downloads](../configuration/media.md).
 
 ## Install
 
@@ -36,7 +36,7 @@ The native program reads environment variables and a local `.env` (or, when abse
 
 ## Data directory
 
-Set `BACKUP_PATH` to a writable, absolute archive path in both files. The backup also needs a private `SESSION_DIR`. The viewer needs no Telegram credentials.
+Set `BACKUP_PATH` to a writable, absolute archive path in both files. The backup also needs a private `SESSION_DIR`. The viewer needs no Telegram credentials. Without `BACKUP_PATH`, the backup uses `/data/backups`. To choose the folder for one command instead, put `--data-dir PATH` before the command. It then uses `PATH/backups` and `PATH/session`.
 
 ## First run
 

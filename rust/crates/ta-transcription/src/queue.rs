@@ -266,6 +266,33 @@ impl DrainStats {
         };
         *n += 1;
     }
+
+    /// One info line for a drain that did something, a debug line for one
+    /// that only looked: the timer runs one every few minutes.
+    fn log_summary(&self, media: usize) {
+        let idle = Self {
+            noop: self.noop,
+            ..Self::default()
+        };
+        let line = format!(
+            "Transcription drain: {} done, {} copied, {} failed, {} skipped, {} submitted, {} refused, {} unreachable, {} sent back to download of {media} media; {} filled from the event feed, {} from the poll",
+            self.done,
+            self.copied,
+            self.failed + self.stalled,
+            self.skipped,
+            self.submitted,
+            self.refused,
+            self.unreachable,
+            self.refetch,
+            self.reconciled,
+            self.polled
+        );
+        if *self == idle {
+            ta_say::say!(Debug, "transcription", "{line}");
+        } else {
+            ta_say::say!(Info, "transcription", "{line}");
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -273,6 +300,8 @@ pub struct RunState {
     pub answered: bool,
     pub file_refusals: usize,
 }
+
+const NOT_AKOU: &str = "Transcription: TRANSCRIPTION_PROVIDER=akou but the server did not answer as akou with jobs; nothing sent, the media stays queued";
 
 type FlightKey = (i64, String);
 static IN_FLIGHT: LazyLock<Mutex<HashSet<FlightKey>>> = LazyLock::new(Mutex::default);
@@ -317,8 +346,12 @@ pub async fn transcribe_download<Q: Queue>(
     {
         return Ok(Disposition::Noop);
     }
-    let Ok(server) = client.detect_server().await else {
-        return Ok(Disposition::Unreachable);
+    let server = match client.detect_server().await {
+        Ok(server) => server,
+        Err(e) => {
+            unreachable_server(&e);
+            return Ok(Disposition::Unreachable);
+        }
     };
     Worker {
         queue,
@@ -330,6 +363,44 @@ pub async fn transcribe_download<Q: Queue>(
     }
     .process(media, false)
     .await
+}
+
+fn unreachable_server(e: &TranscriptionError) {
+    ta_say::say!(
+        Warn,
+        "transcription",
+        "Transcription server unreachable ({e}); the media stays queued"
+    );
+}
+
+/// The error's reason is one of our own codes or a checked code of the server.
+fn refused_server(e: &TranscriptionError, job: bool) {
+    if job && e.reason == "callback_not_allowed" {
+        ta_say::say!(
+            Warn,
+            "transcription",
+            "Transcription: akou refused TRANSCRIPTION_CALLBACK_URL (callback_not_allowed); add its host to the key's callback-host allowlist or unset it. Ending this run"
+        );
+        return;
+    }
+    let what = if job { "job" } else { "request" };
+    ta_say::say!(
+        Warn,
+        "transcription",
+        "Transcription server refused the {what} ({e}); the media stays queued"
+    );
+}
+
+fn failed_file(e: &TranscriptionError, job: bool) {
+    match e.reason.as_str() {
+        "options_mismatch" if job => ta_say::say!(
+            Warn,
+            "transcription",
+            "Transcription job answered with other options than asked; stored as failed"
+        ),
+        _ if job => ta_say::say!(Warn, "transcription", "Transcription job refused ({e})"),
+        _ => ta_say::say!(Warn, "transcription", "Transcription failed ({e})"),
+    }
 }
 
 pub struct Worker<'a, Q> {
@@ -435,10 +506,14 @@ impl<Q: Queue> Worker<'_, Q> {
                     Failed
                 })
             }
-            Err(e) if e.transient && (job || !e.stalled) => Ok(Unreachable),
+            Err(e) if e.transient && (job || !e.stalled) => {
+                unreachable_server(&e);
+                Ok(Unreachable)
+            }
             Err(e)
                 if e.refused() || (job && e.server_failed()) || (!job && e.status == Some(404)) =>
             {
+                refused_server(&e, job);
                 Ok(Refused)
             }
             Err(e) => {
@@ -449,6 +524,7 @@ impl<Q: Queue> Worker<'_, Q> {
                     self.state.file_refusals += 1
                 }
                 self.record_failure(row, &e.reason, !job).await?;
+                failed_file(&e, job);
                 Ok(if e.stalled || e.server_failed() {
                     Stalled
                 } else {
@@ -477,6 +553,7 @@ impl<Q: Queue> Worker<'_, Q> {
     async fn process(&mut self, mut media: Media, refetch: bool) -> Result<Disposition, Q::Error> {
         use Disposition::*;
         if self.client.options.provider == Provider::Akou && !self.server.job_path() {
+            ta_say::say!(Warn, "transcription", "{NOT_AKOU}");
             return Ok(Refused);
         }
         let identity = self.client.identity(self.server);
@@ -604,6 +681,12 @@ impl<Q: Queue> Worker<'_, Q> {
                 }
             }
             self.state.file_refusals += 1;
+            let cap = limit.map_or("no limit".into(), |n| format!("{} MB", n / (1024 * 1024)));
+            ta_say::say!(
+                Warn,
+                "transcription",
+                "Transcription server refused a file as too large (HTTP 413) even as its audio track; skipped. Its limit, or a proxy's, is below TRANSCRIPTION_MAX_UPLOAD_MB ({cap}): lower the setting so such files are skipped before they are sent"
+            );
             return self.skip(media, "too_large").await;
         }
     }
@@ -647,6 +730,11 @@ pub async fn drain_if_waiting<Q: Queue>(
     settings: &DrainSettings,
 ) -> Result<Option<DrainStats>, Q::Error> {
     let Ok(_guard) = DRAIN.try_lock() else {
+        ta_say::say!(
+            Debug,
+            "transcription",
+            "Transcription: a drain is already running; the timer skips this tick"
+        );
         return Ok(None);
     };
     if !settings.enabled || !transcription_waiting(queue, account, settings).await? {
@@ -681,10 +769,22 @@ async fn drain<Q: Queue>(
         return Ok(stats);
     }
     client.verbose = true;
-    let Ok(server) = client.detect_server().await else {
-        return Ok(stats);
+    let skipped = |what: &str, e: &TranscriptionError| {
+        ta_say::say!(
+            Warn,
+            "transcription",
+            "Transcription server {what} ({e}); skipping this run"
+        );
+    };
+    let server = match client.detect_server().await {
+        Ok(server) => server,
+        Err(e) => {
+            skipped("unreachable", &e);
+            return Ok(stats);
+        }
     };
     if client.options.provider == Provider::Akou && !server.job_path() {
+        ta_say::say!(Warn, "transcription", "{NOT_AKOU}");
         return Ok(stats);
     }
     let _ = queue.record_server(&server).await;
@@ -698,11 +798,24 @@ async fn drain<Q: Queue>(
         .await;
         match collected {
             Err(ReconcileError::Store(e)) => return Err(e),
-            Err(ReconcileError::Request(e)) if e.stops_reconciliation() => return Ok(stats),
-            _ => {}
+            Err(ReconcileError::Request(e)) if e.stops_reconciliation() => {
+                let refused = "refused the feed or the poll";
+                skipped(if e.transient { "unreachable" } else { refused }, &e);
+                return Ok(stats);
+            }
+            // An answer this client cannot use; the submit step still runs.
+            Err(ReconcileError::Request(e)) => {
+                ta_say::say!(
+                    Warn,
+                    "transcription",
+                    "Transcription reconcile stopped ({e})"
+                );
+            }
+            Ok(()) => {}
         }
         limit = limit.saturating_sub(queue.open_jobs(account).await?.len());
         if limit == 0 {
+            stats.log_summary(0);
             return Ok(stats);
         }
     }
@@ -717,19 +830,27 @@ async fn drain<Q: Queue>(
         settings,
         state: RunState::default(),
     };
+    let found = rows.len();
     for media in rows {
         let disposition = worker.transcribe_media(media, refetch).await?;
         stats.count(disposition);
         if disposition != Disposition::Noop {
             limit -= 1
         }
-        if limit == 0
-            || disposition.stops_run()
-            || (!worker.state.answered && worker.state.file_refusals >= 2)
-        {
+        let refusals = worker.state.file_refusals;
+        if !worker.state.answered && refusals >= 2 {
+            ta_say::say!(
+                Warn,
+                "transcription",
+                "Transcription server refused {refusals} files and answered none this run; ending the run. Check TRANSCRIPTION_MODEL and TRANSCRIPTION_LANGUAGE"
+            );
+            break;
+        }
+        if limit == 0 || disposition.stops_run() {
             break;
         }
     }
+    stats.log_summary(found);
     stats.file_refusals = worker.state.file_refusals;
     Ok(stats)
 }

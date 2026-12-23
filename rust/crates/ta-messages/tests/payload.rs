@@ -65,9 +65,16 @@ fn tallies_require_nonnegative_integer_counts_and_an_optional_total() {
             None
         );
     }
-    for bad in [json!({"option":[0]}), json!({"option":[0],"voters":null})] {
-        assert_eq!(extract_poll_results(&json!({"results":[bad]})), None);
-    }
+    assert_eq!(
+        extract_poll_results(&json!({"results":[{"option":[0]}]})),
+        None
+    );
+    // An option whose count Telegram left out keeps the total and the answer.
+    let hidden = json!({"option":[49],"voters":null,"correct":true});
+    assert_eq!(
+        extract_poll_results(&json!({"total_voters":7,"results":[hidden]})),
+        Some(json!({"total_voters":7,"results":[{"option":"MQ==","voters":null,"correct":true}]}))
+    );
     assert_eq!(
         extract_poll_results(&json!({"total_voters":null,"results":[]})),
         Some(json!({"total_voters":null,"results":[]}))

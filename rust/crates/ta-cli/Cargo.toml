@@ -49,6 +49,7 @@ tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync"
 url = "2"
 
 [dev-dependencies]
+grammers-session = { version = "0.12", default-features = false }
 jiff-tzdb = "1.0"
 ta-say = { path = "../ta-say", features = ["test-log"] }
 ta-telegram = { path = "../ta-telegram", features = ["mock"] }
@@ -57,4 +58,4 @@ wiremock = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+signal-hook = { version = "0.4", default-features = false }

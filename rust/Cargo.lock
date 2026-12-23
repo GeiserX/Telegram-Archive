@@ -3784,6 +3784,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4260,14 +4270,15 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "grammers-session",
  "hex",
  "jiff 1.1.1",
  "jiff-tzdb 1.0.0",
  "qrcode",
  "rpassword",
- "rustix",
  "serde_json",
  "sha2 0.11.3",
+ "signal-hook",
  "sqlx",
  "ta-assets",
  "ta-backup",
@@ -4329,6 +4340,7 @@ dependencies = [
  "chrono-tz",
  "mime_guess",
  "regex",
+ "rustix",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -4709,6 +4721,7 @@ dependencies = [
  "log",
  "sha2 0.11.3",
  "ta-export",
+ "ta-say",
  "tempfile",
  "tokio",
  "turbojpeg",
@@ -4731,6 +4744,7 @@ dependencies = [
  "sha2 0.11.3",
  "ta-config",
  "ta-http",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4908,6 +4922,7 @@ dependencies = [
  "ta-config",
  "ta-db",
  "ta-export",
+ "ta-say",
  "ta-scope",
  "ta-thumbnails",
  "tempfile",
@@ -5006,6 +5021,7 @@ dependencies = [
  "ta-db",
  "ta-scope",
  "ta-transcription",
+ "tempfile",
  "tokio",
  "tower",
  "url",

@@ -773,7 +773,8 @@ fn auth_refuses_redirected_qr_and_existing_store_without_opening_transport() {
             1,
         );
         assert!(!err.contains("test-value"));
-        assert!(err.contains("QR authorization") || err.contains("Authorization failed"));
+        assert!(err.contains("Authorization failed"));
+        assert!(err.contains("terminal for interactive QR") || err.contains("SESSION_NAME"));
     }
     assert_eq!(
         fs::read_dir(f.0.path().join("session/existing"))
@@ -1148,6 +1149,281 @@ async fn html_import_warns_on_stderr_about_a_missing_page() {
         err.contains("\nwarning: messages2.html is missing from the export\n"),
         "{err}"
     );
+}
+
+/// A first `auth` that fails or gets Ctrl+C must not block the next one with
+/// the same name. Every connection goes to a local listener, never to Telegram.
+#[cfg(unix)]
+#[test]
+fn a_failed_or_interrupted_auth_leaves_its_session_name_free() {
+    let f = Fixture::new();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy.local_addr().unwrap().port().to_string();
+    let store = f.0.path().join("session/synthetic");
+    let auth = |port: &str| {
+        let mut command = f.command();
+        command
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .env("SESSION_NAME", "synthetic")
+            .env("TELEGRAM_PROXY_TYPE", "socks5")
+            .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+            .env("TELEGRAM_PROXY_PORT", port)
+            .arg("auth");
+        command
+    };
+    for _ in 0..2 {
+        let mut child = auth(&port)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The login waits for this silent proxy, so its store exists.
+        let _connection = proxy.accept().unwrap();
+        assert!(store.join("session.sqlite").exists());
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(!store.exists());
+    }
+    drop(proxy);
+    for _ in 0..2 {
+        let (_, err) = invoke(&mut auth(&port), 1);
+        assert!(
+            err.contains("Authorization failed for account 1: ") && !err.contains("SESSION_NAME"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("test-value") && !err.contains("00001"),
+            "{err}"
+        );
+        assert!(!store.exists());
+    }
+}
+
+/// The exit status of a child that must end by itself.
+#[cfg(unix)]
+fn ended(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("still running after a minute");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Ctrl+C the moment the store folder appears, so while SQLite still creates
+/// the store. Each try uses the same name, so the one before left nothing.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_while_the_login_store_is_created_leaves_its_name_free() {
+    let f = Fixture::new();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let store = f.0.path().join("session/synthetic");
+    for attempt in 0..10 {
+        let mut child = session_command(&f, "auth")
+            .env("SESSION_NAME", "synthetic")
+            .env("TELEGRAM_PROXY_TYPE", "socks5")
+            .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+            .env(
+                "TELEGRAM_PROXY_PORT",
+                proxy.local_addr().unwrap().port().to_string(),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Shell built-ins only: they are fast enough to hit the creation.
+        let mut sent = Command::new("sh")
+            .args([
+                "-c",
+                "while [ ! -d \"$1\" ]; do kill -0 $2 || exit 1; done; kill -INT $2",
+                "sh",
+            ])
+            .arg(&store)
+            .arg(child.id().to_string())
+            .spawn()
+            .unwrap();
+        assert!(ended(&mut sent).success(), "attempt {attempt}");
+        assert_eq!(ended(&mut child).code(), Some(130), "attempt {attempt}");
+        assert!(!store.exists(), "attempt {attempt}");
+    }
+}
+
+/// Ctrl+C during a large export deletes the unfinished file, as 9.x does. A
+/// second one, or five seconds, ends a command that is blocked on a full pipe.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
+    use std::{process::Stdio, time::Instant};
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,title,last_synced_message_id)
+         VALUES (1,7,'room','private','synthetic',0);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60000)
+         INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         SELECT 1,7,i,7,'2024-01-02 12:00:00',printf('%0500d',i),0,0 FROM n;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let folder = f.0.path().join("out");
+    fs::create_dir(&folder).unwrap();
+    let target = folder.join("chat.json").display().to_string();
+    let files = || -> Vec<String> {
+        fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let spawn = |output: &str| {
+        let mut command = f.command();
+        command
+            .args([
+                "export-chat",
+                "--chat",
+                "room",
+                "--format",
+                "json",
+                "--output",
+                output,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command.spawn().unwrap()
+    };
+    let interrupt = |child: &std::process::Child| {
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let mut child = spawn(&target);
+    // Until the first rows are written, one long read can outlast the limit
+    // on a slow disk.
+    let written = || {
+        let entries = fs::read_dir(&folder).unwrap();
+        entries
+            .map(|entry| entry.unwrap().metadata().map_or(0, |m| m.len()))
+            .sum::<u64>()
+    };
+    let began = Instant::now();
+    while written() == 0 {
+        assert!(child.try_wait().unwrap().is_none());
+        if began.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            panic!("no row was written");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let unfinished = files();
+    assert!(
+        unfinished.len() == 1
+            && unfinished[0].starts_with(".export-")
+            && unfinished[0].ends_with(".part"),
+        "{unfinished:?}"
+    );
+    interrupt(&child);
+    assert_eq!(ended(&mut child).code(), Some(130));
+    assert_eq!(files(), [""; 0], "the unfinished export stayed");
+    // Nobody reads this pipe, so the command blocks once it is full.
+    for twice in [true, false] {
+        let mut child = spawn("-");
+        // The first byte shows that rows arrive. Then the pipe fills up.
+        let mut pipe = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::io::Read::read_exact(&mut pipe, &mut [0]).unwrap();
+            tx.send(pipe)
+        });
+        let Ok(_unread) = rx.recv_timeout(Duration::from_secs(60)) else {
+            child.kill().unwrap();
+            panic!("no byte arrived");
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_none());
+        let began = Instant::now();
+        interrupt(&child);
+        if twice {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(child.try_wait().unwrap().is_none());
+            interrupt(&child);
+        }
+        assert_eq!(ended(&mut child).code(), Some(130));
+        let took = began.elapsed();
+        if twice {
+            assert!(took < Duration::from_secs(4), "second Ctrl+C: {took:?}");
+        } else {
+            assert!(took > Duration::from_secs(4), "too early: {took:?}");
+            assert!(took < Duration::from_secs(9), "no limit: {took:?}");
+        }
+    }
+}
+
+/// A `backup` that gets Ctrl+C while it works deletes its private copies.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_a_backup_without_its_temporary_files() {
+    let f = Fixture::new();
+    f.migrate();
+    let folder = f.0.path().join("session");
+    fs::create_dir_all(&folder).unwrap();
+    telethon_file(&folder.join("synthetic.session")).await;
+    let staged = || {
+        fs::read_dir(&folder)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".ta-telethon-import-")
+            })
+            .count()
+    };
+    // A silent local proxy holds the work. Nothing reaches Telegram.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = session_command(&f, "backup")
+        .env("SESSION_NAME", "synthetic")
+        .env("TELEGRAM_PROXY_TYPE", "socks5")
+        .env("TELEGRAM_PROXY_ADDR", "127.0.0.1")
+        .env(
+            "TELEGRAM_PROXY_PORT",
+            proxy.local_addr().unwrap().port().to_string(),
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _connection = proxy.accept().unwrap();
+    assert_eq!(staged(), 1);
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(staged(), 0);
 }
 
 /// A reader that goes away, as with `| head`, ends the command quietly with
@@ -1791,16 +2067,25 @@ fn log_level_selects_the_start_lines_and_each_comes_once() {
                 line.to_owned()
             })
             .collect();
-        let count = |text| lines.iter().filter(|line| line.starts_with(text)).count();
+        let count = |text: &str| lines.iter().filter(|line| line.starts_with(text)).count();
+        let settings = [
+            "Telegram Backup Automation",
+            "Backup path: ",
+            "Download media: ",
+            "Chat types: ",
+            "Capture scope [account 1]: ",
+        ]
+        .map(|text| count(&format!("scheduler - INFO - {text}")));
         [
+            settings.iter().sum(),
             count("config - INFO - Configuration loaded successfully"),
             count("scheduler - INFO - Capture mode: "),
             count("config - WARNING - EXCLUDE_DELETE_EXISTING deletes"),
         ]
     };
-    assert_eq!(shown("INFO"), [1, 1, 1]);
-    assert_eq!(shown("WARNING"), [0, 0, 1]);
-    assert_eq!(shown("ERROR"), [0, 0, 0]);
+    assert_eq!(shown("INFO"), [5, 1, 1, 1]);
+    assert_eq!(shown("WARNING"), [0, 0, 0, 1]);
+    assert_eq!(shown("ERROR"), [0, 0, 0, 0]);
 }
 
 /// F6 (#960): when PYTHON_DOTENV_DISABLED is truthy (9.x parity), the venv

@@ -150,9 +150,12 @@ pub async fn with_open_error<T>(
     let db = target.open(timeout).await.map_err(on_error)?;
     ta_say::say!(Info, "db.base", "Database: {location}");
     let result = f(&db).await;
-    // A stop drops a running backup. Its flag is cleared before the close.
-    ta_backup::resets().await;
-    db.close().await;
+    // A stop drops a running backup. Its flag is cleared before the close. If
+    // that hangs, the close would hang with it. The process can end without
+    // the close: all other work is over, and what it committed is saved.
+    if ta_backup::resets().await {
+        db.close().await;
+    }
     result
 }
 
@@ -229,6 +232,139 @@ pub async fn require_chat(db: &Database, chat: Option<i64>, scope: ChatScope) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STUCK: &str = "TA_STUCK_RESET_CHILD";
+
+    /// What `schedule` does on a stop: it drops a running backup, closes the
+    /// database and ends. Another connection holds the archive locked.
+    /// With `goes_on` the process runs until the reset has failed.
+    fn stop_while_locked(url: &str, goes_on: bool) {
+        use std::time::{Duration, Instant};
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(40));
+            println!("the child hangs");
+            std::process::exit(1);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let timeout = if goes_on { "7" } else { "20" };
+        let env = Environment::from_map([("DATABASE_URL", url), ("DATABASE_TIMEOUT", timeout)]);
+        let root = tempfile::tempdir().unwrap();
+        let (mut lite, mut postgres, mut stopped) = (None, None, None);
+        let closed = runtime.block_on(with_db(&env, async |db| {
+            db.migrate().await.unwrap();
+            let archive =
+                ta_backup::Archive::open(db.clone(), root.path().into(), 33, 1, "Synthetic");
+            let now = chrono::Utc::now().naive_utc();
+            let running = archive.await.unwrap().begin(now).await.unwrap();
+            // Taken out of the pool, so that its close does not wait for them.
+            match db {
+                Database::Sqlite(pool) => {
+                    let mut other = pool.acquire().await.unwrap().detach();
+                    let begin = sqlx::query("BEGIN IMMEDIATE");
+                    begin.execute(&mut other).await.unwrap();
+                    lite = Some(other);
+                }
+                Database::Postgres(pool) => {
+                    let mut other = pool.acquire().await.unwrap().detach();
+                    let lock = sqlx::raw_sql("BEGIN; SELECT id FROM accounts FOR UPDATE");
+                    lock.execute(&mut other).await.unwrap();
+                    postgres = Some(other);
+                }
+            }
+            ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
+            stopped = Some(Instant::now());
+            drop(running);
+            Ok(())
+        }));
+        assert!(closed.is_ok());
+        let stopped = stopped.unwrap();
+        println!("closed after {:.1}", stopped.elapsed().as_secs_f64());
+        if goes_on {
+            let begun = Instant::now();
+            let next = runtime.block_on(with_db(&env, async |_| Ok(())));
+            assert!(next.is_ok());
+            assert!(begun.elapsed() < Duration::from_millis(2900));
+            let failed = Duration::from_secs(9).saturating_sub(stopped.elapsed());
+            runtime.block_on(async { tokio::time::sleep(failed).await });
+            // From then on a command closes its database again.
+            let last = runtime.block_on(with_db(&env, async |db| Ok(db.clone())));
+            assert!(matches!(last, Ok(Database::Sqlite(pool)) if pool.is_closed()));
+        }
+        drop(runtime);
+        println!("\nended after {:.1}", stopped.elapsed().as_secs_f64());
+    }
+
+    /// The seconds until the child ended, and its output.
+    fn stuck(test: &str, url: &str, goes_on: bool) -> (f64, String) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("storage::tests::{test}"), "--exact"])
+            .args(["--nocapture", "--include-ignored"])
+            .env(STUCK, format!("{} {url}", u8::from(goes_on)))
+            .output()
+            .unwrap();
+        let said = [child.stdout, child.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        assert!(child.status.success(), "{said}");
+        let end = said.lines().find_map(|l| l.strip_prefix("ended after "));
+        (end.unwrap().parse().unwrap(), said)
+    }
+
+    /// True in the child of `stuck`, after its work.
+    fn is_child() -> bool {
+        let Ok(child) = std::env::var(STUCK) else {
+            return false;
+        };
+        let (goes_on, url) = child.split_once(' ').unwrap();
+        stop_while_locked(url, goes_on == "1");
+        true
+    }
+
+    const FAILED: &str = "Failed to clear backup_in_progress flag: ";
+
+    /// Docker kills a container 10 seconds after a stop.
+    #[test]
+    fn a_stop_waits_three_seconds_for_a_locked_archive_and_says_so_once() {
+        if is_child() {
+            return;
+        }
+        let test = "a_stop_waits_three_seconds_for_a_locked_archive_and_says_so_once";
+        let run = |goes_on| {
+            let dir = tempfile::tempdir().unwrap();
+            let url = format!("sqlite:///{}", dir.path().join("archive.db").display());
+            stuck(test, &url, goes_on)
+        };
+        let ((seconds, ended), (_, went_on)) = std::thread::scope(|s| {
+            let ended = s.spawn(|| run(false));
+            let went_on = run(true);
+            (ended.join().unwrap(), went_on)
+        });
+        assert!((2.9..10.0).contains(&seconds), "{ended}");
+        assert_eq!(ended.matches(FAILED).count(), 1, "{ended}");
+        // Neither the late failure nor the next command says it again.
+        assert_eq!(went_on.matches(FAILED).count(), 1, "{went_on}");
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn a_stop_waits_three_seconds_for_a_locked_postgres_archive() {
+        if is_child() {
+            return;
+        }
+        let test = "a_stop_waits_three_seconds_for_a_locked_postgres_archive";
+        let socket = std::env::var("TA_CLI_IDENTITY_TEST_SOCKET").unwrap();
+        let url = |name| format!("postgresql://fixture@localhost/{name}?host={socket}");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let pool = sqlx::PgPool::connect(&url("postgres")).await.unwrap();
+            let create = sqlx::query("CREATE DATABASE stuck_reset");
+            create.execute(&pool).await.unwrap();
+        });
+        let (seconds, said) = stuck(test, &url("stuck_reset"), false);
+        assert!((2.9..10.0).contains(&seconds), "{said}");
+        assert_eq!(said.matches(FAILED).count(), 1, "{said}");
+    }
 
     #[tokio::test]
     async fn retained_chat_probes_use_indexes_even_without_an_account_row() {

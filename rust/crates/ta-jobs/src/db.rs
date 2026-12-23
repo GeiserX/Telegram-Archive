@@ -12,10 +12,16 @@ macro_rules! read {
     }};
 }
 
+// One write of the worker. It waits for a locked SQLite file as Tx::begin does.
 macro_rules! run {
     ($db:expr, $sql:literal $(, $arg:expr)* $(,)?) => {{
         match &$db {
-            ta_db::Database::Sqlite(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await?.rows_affected(),
+            ta_db::Database::Sqlite(pool) => {
+                let mut tx = ta_db::begin_write(pool).await?;
+                let done = sqlx::query($sql)$(.bind($arg))*.execute(&mut *tx).await?.rows_affected();
+                tx.commit().await?;
+                done
+            }
             ta_db::Database::Postgres(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await?.rows_affected(),
         }
     }};
@@ -38,9 +44,11 @@ pub(crate) enum Tx {
 }
 
 impl Tx {
+    /// Wait up to six times for a locked SQLite file, as 9.x does. An answer
+    /// that is not stored is paid for again: its audio is sent a second time.
     pub async fn begin(db: &Database) -> Result<Self> {
         Ok(match db {
-            Database::Sqlite(pool) => Self::Lite(pool.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Sqlite(pool) => Self::Lite(ta_db::begin_write(pool).await?),
             Database::Postgres(pool) => Self::Pg(pool.begin().await?),
         })
     }

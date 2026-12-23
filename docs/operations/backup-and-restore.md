@@ -16,6 +16,7 @@ The 10.0 `docker-compose.yml` mounts `./data` at `/data` for backup and shares o
 data/
 ├── session/                                  # Telegram logins, one set per account
 │   ├── telegram_backup/session.sqlite        # 10.0 store, keep its whole directory
+│   ├── telegram_backup/session.sqlite.authenticated # copy of that store after each successful start
 │   ├── telegram_backup.session               # account 1, or the single account
 │   ├── telegram_backup_account2.session      # accounts 2 and up: telegram_backup_account<N>
 │   ├── telegram_backup.session.authenticated # copy written after each successful login
@@ -38,7 +39,7 @@ data/
         └── .thumbs/200/<chat_id>/            # thumbnail cache
 ```
 
-Two file suffixes are temporary. A download in progress ends in `.part`. While media verification replaces a file, the backup container renames the old copy with a `.verify-bak` suffix. If the new download fails, it puts the old copy back. Neither needs to be in a backup.
+Two kinds of names are temporary. A download in progress is a file that ends in `.part` or a folder such as `.download-….part/` or `.history-….part/`. While media verification replaces a file, the backup container renames the old copy with a `.verify-bak` suffix. If the new download fails, it puts the old copy back. Neither needs to be in a backup.
 
 With PostgreSQL there is no `.db`, `-wal`, `-shm` or `.push-secret` file. The bundled server stores the database in its project’s `postgres_data` volume.
 
