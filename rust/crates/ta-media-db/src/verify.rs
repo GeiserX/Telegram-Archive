@@ -389,10 +389,9 @@ fn stage(
     }
     match replace_committed(dest, tmp, &before, || wait(save(db, row, size, &hash)))? {
         Replaced::Committed => Ok(Fetch::Complete),
-        Replaced::RolledBack(e) => Err(e),
         // A missed CAS can mean another writer replaced the row and its
         // file. Its file stays; the old bytes never go over it.
-        Replaced::NotRestored(_) => Ok(Fetch::Failed),
+        Replaced::RolledBack(e) | Replaced::NotRestored(e) => Err(e),
         Replaced::Changed | Replaced::BackupKept => Err(Error::Storage),
     }
 }

@@ -971,7 +971,8 @@ async fn a_disk_that_refuses_a_retried_file_is_one_line_with_its_kind() {
     for blocked in [false, true] {
         let (dir, db) = fixture().await;
         pending(&db).await;
-        let cfg = config(&dir);
+        let mut cfg = config(&dir);
+        cfg.deduplicate_media = false;
         let source = if blocked {
             std::fs::create_dir_all(&cfg.media_path).unwrap();
             std::fs::write(Path::new(&cfg.media_path).join("7"), b"").unwrap();
@@ -983,10 +984,10 @@ async fn a_disk_that_refuses_a_retried_file_is_one_line_with_its_kind() {
         let log = ta_say::capture();
         let r = p.drain(&source, 1).await.unwrap();
         assert_eq!((r.downloaded, r.failed), (0, 1));
-        let kind = if blocked {
-            "NotADirectory"
-        } else {
-            "StorageFull"
+        let kind = match blocked {
+            false => "StorageFull",
+            true if cfg!(windows) => "AlreadyExists",
+            true => "NotADirectory",
         };
         assert_eq!(
             log.take(),
