@@ -182,7 +182,7 @@ impl Tx {
                         ta_say::say!(
                             Warn,
                             "db.adapter",
-                            "Reactions sequence out of sync during reconcile; this batch is not stored. The next start checks the id counters"
+                            "Reactions sequence out of sync during reconcile; this batch is not stored. Run archive-tg migrate to check the id counters"
                         );
                     } else {
                         ta_say::say!(

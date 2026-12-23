@@ -1022,7 +1022,9 @@ impl Pass<'_> {
     async fn drain(&self, source: &impl Transfer, index: usize) -> Result<Report, CaptureError> {
         let mut report = Report::default();
         let mut chats = BTreeMap::<i64, BTreeMap<i32, Vec<Item>>>::new();
-        for row in self.queue(&mut report).await? {
+        let rows = self.queue(&mut report).await?;
+        let pending = rows.len();
+        for row in rows {
             chats
                 .entry(row.chat)
                 .or_default()
@@ -1042,6 +1044,11 @@ impl Pass<'_> {
         if chats.is_empty() {
             return Ok(report);
         }
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Retrying {pending} pending media downloads..."
+        );
         // DOWNLOAD_MEDIA controls new capture. Existing failures have their
         // own retry gate, including the account's normalized skip list.
         let mut mapping = self.cfg.clone();
@@ -1056,17 +1063,20 @@ impl Pass<'_> {
                 continue;
             }
             let ids: Vec<_> = items.keys().copied().collect();
+            let mut warned = false;
             for batch in ids.chunks(100) {
                 let replies = match source.lookup(chat, batch).await {
                     Ok(replies) => replies,
                     Err(err) if stop(&err) => return Err(err.into()),
                     Err(err) => {
-                        ta_say::say!(
-                            Warn,
-                            "telegram_backup",
-                            "Cannot access chat for pending media retry: {}",
-                            ta_capture::reason(&err)
-                        );
+                        if !std::mem::replace(&mut warned, true) {
+                            ta_say::say!(
+                                Warn,
+                                "telegram_backup",
+                                "Cannot access chat for pending media retry: {}",
+                                ta_capture::reason(&err)
+                            );
+                        }
                         report.failed += batch.iter().map(|id| items[id].len()).sum::<usize>();
                         continue;
                     }

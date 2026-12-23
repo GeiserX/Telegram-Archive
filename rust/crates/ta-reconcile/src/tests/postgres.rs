@@ -173,7 +173,7 @@ async fn a_used_reaction_id_names_the_counter_on_postgres() {
     assert_eq!(
         log.take(),
         [
-            "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored. The next start checks the id counters"
+            "WARNING - telegram_archive.db.adapter - Reactions sequence out of sync during reconcile; this batch is not stored. Run archive-tg migrate to check the id counters"
         ]
     );
     db.close().await;
