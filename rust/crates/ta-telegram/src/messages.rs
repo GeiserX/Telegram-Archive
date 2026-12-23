@@ -273,8 +273,8 @@ impl Backup<'_> {
 
     /// Expand a partial rich-message tree without dropping attached entities.
     /// A FloodWait pauses this for all readers of the account. Until its end
-    /// the answer is `NotModified`, without a request
-    /// (telegram_backup.py:801-825).
+    /// the answer is `NotModified`, without a request. Each FloodWait has its
+    /// line here, for the caller too (telegram_backup.py:801-826).
     pub async fn rich_message(&self, peer: PeerRef, id: i32) -> Result<Messages> {
         check_ids(&[id])?;
         let pause = self.account.map(|account| &account.rich_pause);
@@ -284,10 +284,21 @@ impl Backup<'_> {
         let peer = peer.into();
         let reply = self.read(&messages::GetRichMessage { peer, id }).await;
         if let (Some(pause), Err(Error::Flood { seconds, .. })) = (pause, &reply) {
-            let end = Instant::now().checked_add(Duration::from_secs((*seconds).into()));
-            let mut pause = pause.lock().unwrap();
+            let now = Instant::now();
+            let end = now + Duration::from_secs((*seconds).into());
             // A request in flight beside this one may have set a later end.
-            *pause = end.max(*pause);
+            let end = {
+                let mut pause = pause.lock().unwrap();
+                let end = pause.map_or(end, |until| until.max(end));
+                *pause = Some(end);
+                end
+            };
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Partial rich messages stay partial for {:.0}s after a FloodWait",
+                (end - now).as_secs_f64()
+            );
         }
         let reply = reply?;
         self.remember(&reply).await?;

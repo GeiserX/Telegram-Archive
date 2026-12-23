@@ -841,6 +841,16 @@ async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
         backup.rich_message(chat(), 2).await
     };
     let asked = || [0, 1].map(|i: usize| wires[i].0.sent.lock().unwrap().len());
+    let log = ta_say::capture();
+    let lines = |seconds: &[u32]| {
+        let line = |s| {
+            format!(
+                "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for {s}s after a FloodWait"
+            )
+        };
+        let expected: Vec<String> = seconds.iter().map(line).collect();
+        assert_eq!(log.take(), expected);
+    };
     let silent = |answer| matches!(answer, Ok(Messages::NotModified(_)));
     for (first, second, sent) in [(0, 1, [1, 0]), (1, 0, [1, 1])] {
         let answer = ask(first).await;
@@ -848,9 +858,12 @@ async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
         tokio::time::advance(Duration::from_secs(59)).await;
         assert!(silent(ask(second).await) && silent(ask(first).await));
         assert_eq!(asked(), sent);
+        // One line for the answer, and none for a request that was not sent.
+        lines(&[60]);
         tokio::time::advance(Duration::from_secs(1)).await;
     }
     // Two requests at once: the later end counts, in either order of answers.
+    let mut order = vec![];
     for long in [0, 1] {
         for (reader, wait) in [(long, "FLOOD_WAIT_600"), (1 - long, "FLOOD_WAIT_5")] {
             *wires[reader].0.replies.lock().unwrap() = [rpc(420, wait), messages(vec![])].into();
@@ -860,11 +873,18 @@ async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
             answers,
             (Err(Error::Flood { .. }), Err(Error::Flood { .. }))
         ));
+        // Each line has the time until the later end.
+        order.push(log.take());
         tokio::time::advance(Duration::from_secs(599)).await;
         assert!(silent(ask(0).await) && silent(ask(1).await));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(matches!(ask(long).await, Ok(Messages::Messages(_))));
+        lines(&[]);
     }
+    order.sort();
+    let seconds = order.concat();
+    let seconds: Vec<_> = seconds.iter().map(|l| l.split(' ').nth(10)).collect();
+    assert_eq!(seconds, ["5s", "600s", "600s", "600s"].map(Some));
 }
 
 #[tokio::test]

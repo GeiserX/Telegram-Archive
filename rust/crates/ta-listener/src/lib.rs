@@ -123,8 +123,6 @@ pub struct Listener<'a> {
     replacing: HashSet<String>,
     // A failed standalone envelope: its digest, receipt time and replacements.
     standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
-    // Partial rich messages: the end of the wait that the log names.
-    partial_until: Option<tokio::time::Instant>,
     // The deletions of one event that the limiter refused.
     refused: Vec<i64>,
     // The chats that the limiter blocked, for the line at the end.
@@ -185,7 +183,6 @@ impl<'a> Listener<'a> {
             receipt: None,
             replacing: HashSet::new(),
             standalone: None,
-            partial_until: None,
             refused: Vec::new(),
             blocked: IndexMap::new(),
         };

@@ -361,16 +361,29 @@ use ta_telegram::{
     },
 };
 
+/// `rich_message` has the line of a FloodWait.
+fn log_partial(error: &ta_telegram::Error) {
+    if !matches!(error, ta_telegram::Error::Flood { .. }) {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Could not fetch the rest of a partial rich message: {}",
+            error.describe()
+        );
+    }
+}
+
 impl Listener<'_> {
     pub(super) async fn complete(&mut self, msg: Message<'_>) -> Option<types::Message> {
         let tg = self.telegram?;
         let peer = PeerId::from_bot_api_dialog_id(msg.chat())?;
         let id = msg.id().try_into().ok()?;
-        let fetch = async || match tg.peer(peer).await? {
-            Some(peer) => tg.rich_message(peer, id).await,
-            None => Err(ta_telegram::Error::Invalid("unknown peer")),
+        let fetched = match tg.peer(peer).await {
+            Ok(Some(peer)) => tg.rich_message(peer, id).await,
+            Ok(None) => Err(ta_telegram::Error::Invalid("unknown peer")),
+            Err(e) => Err(e),
         };
-        let messages = match self.unless_paused(fetch).await? {
+        let messages = match fetched.inspect_err(log_partial).ok()? {
             Messages::Messages(v) => v.messages,
             Messages::Slice(v) => v.messages,
             Messages::ChannelMessages(v) => v.messages,
@@ -382,40 +395,6 @@ impl Listener<'_> {
             };
             whole(&m, msg).then_some(m)
         })
-    }
-
-    /// The rest of a rich message, or `None` without a request while Telegram
-    /// makes this listener wait (telegram_backup.py:812-829).
-    async fn unless_paused<T>(
-        &mut self,
-        fetch: impl AsyncFnOnce() -> ta_telegram::Result<T>,
-    ) -> Option<T> {
-        let paused = |end| tokio::time::Instant::now() < end;
-        if self.partial_until.is_some_and(paused) {
-            return None;
-        }
-        let result = fetch().await;
-        result.inspect_err(|e| self.log_partial(e)).ok()
-    }
-
-    fn log_partial(&mut self, error: &ta_telegram::Error) {
-        let ta_telegram::Error::Flood { seconds, .. } = *error else {
-            ta_say::say!(
-                Warn,
-                "telegram_backup",
-                "Could not fetch the rest of a partial rich message: {}",
-                error.describe()
-            );
-            return;
-        };
-        let wait = Duration::from_secs(seconds.into());
-        // No request runs during a wait, so this end is later than the last one.
-        self.partial_until = tokio::time::Instant::now().checked_add(wait);
-        ta_say::say!(
-            Warn,
-            "telegram_backup",
-            "Partial rich messages stay partial for {seconds}s after a FloodWait"
-        );
     }
 
     /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
@@ -662,50 +641,16 @@ mod tests {
         assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
     }
 
-    /// telegram_backup.py:812-829. No request runs during a wait.
-    #[tokio::test]
-    async fn a_partial_rich_message_asks_telegram_nothing_during_a_wait() {
-        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
-        db.migrate().await.unwrap();
-        let cfg = ta_config::Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
-        let scope = cfg.for_account(1).unwrap();
-        let mut listener = super::Listener::open(db, scope, 100).await.unwrap();
-        tokio::time::pause();
+    /// telegram_backup.py:819-829. The fetch itself logs a FloodWait.
+    #[test]
+    fn a_failed_fetch_of_a_partial_rich_message_is_one_line_unless_it_was_a_wait() {
         let log = ta_say::capture();
-        let asked = std::cell::Cell::new(0);
-        let mut ask = async |answer: ta_telegram::Result<()>| {
-            let fetch = async || {
-                asked.set(asked.get() + 1);
-                answer
-            };
-            listener.unless_paused(fetch).await
-        };
-        let flood = |seconds| {
-            Err(ta_telegram::Error::Flood {
-                seconds,
-                premium: false,
-            })
-        };
-        let line = |seconds| {
-            format!(
-                "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for {seconds}s after a FloodWait"
-            )
-        };
-        assert_eq!(ask(flood(60)).await, None);
-        assert_eq!(ask(Ok(())).await, None);
-        tokio::time::advance(Duration::from_secs(59)).await;
-        assert_eq!(ask(flood(600)).await, None);
-        assert_eq!((asked.get(), log.take()), (1, vec![line(60)]));
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(ask(flood(90)).await, None);
-        tokio::time::advance(Duration::from_secs(61)).await;
-        assert_eq!(ask(Ok(())).await, None);
-        assert_eq!((asked.get(), log.take()), (2, vec![line(90)]));
-        tokio::time::advance(Duration::from_secs(29)).await;
-        assert_eq!(ask(Ok(())).await, Some(()));
-        let unknown = ta_telegram::Error::Invalid("unknown peer");
-        assert_eq!(ask(Err(unknown)).await, None);
-        assert_eq!(asked.get(), 4);
+        super::log_partial(&ta_telegram::Error::Flood {
+            seconds: 60,
+            premium: false,
+        });
+        assert_eq!(log.take(), Vec::<String>::new());
+        super::log_partial(&ta_telegram::Error::Invalid("unknown peer"));
         let lines = log.take();
         let start = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: ";
         assert!(lines.len() == 1 && lines[0].starts_with(start), "{lines:?}");
