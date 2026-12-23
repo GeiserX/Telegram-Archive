@@ -18,6 +18,18 @@ from rust.parity.bench import common, replay, viewer
 
 
 class BenchmarkTests(unittest.TestCase):
+    def require_tools(self, *, children=False):
+        """Fail, not skip, so that a box without them does not look green."""
+        if not sys.platform.startswith("linux"):
+            return
+        missing = []
+        if not Path(common.GNU_TIME).exists():
+            missing.append(f"needs {common.GNU_TIME}")
+        if children and not Path(f"/proc/self/task/{os.getpid()}/children").exists():
+            missing.append("needs /proc/<pid>/task/<pid>/children (kernel option CONFIG_PROC_CHILDREN)")
+        if missing:
+            self.fail("; ".join(missing))
+
     def test_nearest_rank(self):
         self.assertEqual(common.stats(range(20, 0, -1)), {"n": 20, "median": 10.5, "p95": 19})
         self.assertEqual(common.stats([5, 1, 2]), {"n": 3, "median": 2, "p95": 5})
@@ -99,6 +111,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["summary"]["rust"]["startup_ms"]["median"], 4)
 
     def test_replay_rejects_different_checkpoint(self):
+        self.require_tools()
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
             fixture = home / "fixtures/history.json"
@@ -109,6 +122,7 @@ class BenchmarkTests(unittest.TestCase):
             backup.snapshot.assert_called_once_with(home / "archive", [], {})
 
     def test_reap_and_cleanup(self):
+        self.require_tools(children=True)
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
             with common.launch([sys.executable, "-c", "pass"], home, common.environment(home)) as (child, _):
@@ -125,6 +139,7 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIsNotNone(child.returncode)
 
     def test_reap_excludes_parent_memory_after_large_allocation(self):
+        self.require_tools()
         true_bin = shutil.which("true") or "/usr/bin/true"
         probe = (
             "from pathlib import Path; "
@@ -148,6 +163,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertLess(peak, 20 * 1024 * 1024, f"peak={peak} bytes after 500 MiB parent alloc")
 
     def test_reap_reports_fast_target_memory_spike(self):
+        self.require_tools()
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
             spike = "b = bytearray(64 * 1024 * 1024); b[::4096] = b'\\x01' * (len(b) // 4096)"

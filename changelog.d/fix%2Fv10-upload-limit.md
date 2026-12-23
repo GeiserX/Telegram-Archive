@@ -1,0 +1,1 @@
+- A large file on a slow line reaches the transcription server again, as in 9.x. 10.0 stopped each upload after 120 seconds, and with an akou server the files behind it then never had their turn. The limit now counts the time without progress.

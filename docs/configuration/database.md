@@ -138,7 +138,7 @@ Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup im
     ```
 
 2. Back up `data/`. See [Backing up the archive](../operations/backup-and-restore.md).
-3. Check that `data/backups/telegram_backup.db-wal` is missing or empty. SQLite writes that file into the database when the last connection closes. The mover reads only the database file, so anything still in the `-wal` file would be lost.
+3. Check that `data/backups/telegram_backup.db-wal` is missing or empty. SQLite writes that file into the database when the last connection closes. If it holds data, a program still uses the archive or did not stop cleanly.
 4. Turn on PostgreSQL as in [PostgreSQL with the stock compose file](#postgresql-with-the-stock-compose-file), but start only the database. It must be empty.
 
     ```bash
@@ -151,15 +151,15 @@ Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup im
     docker network ls
     ```
 
-6. Run the mover from the 9.14.2 image. Supply your network name and password.
+6. Run the mover from the 9.14.2 image. Supply your network name and password. Mount the folder, not only the file, and keep it writable. SQLite creates two helper files beside the database, even to read it.
 
     ```bash
     docker run --rm -it \
       --network telegram-archive_telegram-network \
-      -v ./data/backups/telegram_backup.db:/sqlite.db:ro \
+      -v ./data/backups:/data/backups \
       -e DATABASE_URL=postgresql://telegram:change-me@postgres:5432/telegram_backup \
       drumsergio/telegram-archive:9.14.2 \
-      python scripts/migrate-sqlite-to-postgres.py --sqlite /sqlite.db
+      python scripts/migrate-sqlite-to-postgres.py --sqlite /data/backups/telegram_backup.db
     ```
 
 7. Switch both containers to PostgreSQL. With the stock compose file that means `DB_TYPE=postgresql`, `POSTGRES_HOST=postgres` and `POSTGRES_PASSWORD` in `.env`, and `depends_on` uncommented. Then start them:
@@ -167,6 +167,8 @@ Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup im
     ```bash
     docker compose up -d
     ```
+
+    After the upgrade to 10.0, let the backup container start once before you create viewer accounts or share links. That start moves the id sequences that the mover left behind.
 
 8. Check the counts and open sample chats and messages in the viewer. Verify [live updates](../viewer/live-updates.md) if you use the listener. Take another backup before [upgrading to 10.0](../operations/upgrading.md#moving-to-rust).
 
@@ -182,7 +184,7 @@ Mover options:
 
 Without `--sqlite`, the mover takes the first existing file from `SQLITE_PATH`, `DATABASE_PATH`, `DATABASE_DIR/telegram_backup.db` and `DB_PATH`. Then it tries `/data/db/telegram_backup.db`, `/data/backups/telegram_backup.db` and `./telegram_backup.db`. Without `--postgres`, it uses `DATABASE_URL` when that contains `postgresql`, otherwise the `POSTGRES_*` variables, where `POSTGRES_HOST` is required.
 
-It copies each table in primary-key order and merges rows, so a row that already exists in the target is overwritten. Afterwards it resets the `media_transcripts`, `media_versions`, `reaction_history` and `message_snapshots` id sequences and compares row counts table by table. The `reactions` sequence is not reset. The first new reaction after the move triggers the automatic recovery described in [Duplicate key errors on reactions](#duplicate-key-errors-on-reactions).
+It copies each table in primary-key order and merges rows, so a row that already exists in the target is overwritten. Afterwards it resets the `media_transcripts`, `media_versions`, `reaction_history` and `message_snapshots` id sequences and compares row counts table by table. It leaves the sequences of the other tables at the start. The first start of the 10.0 backup moves them, see [Duplicate key errors on PostgreSQL](#duplicate-key-errors-on-reactions).
 
 !!! warning "Before you run the mover"
     - Point it only at an empty database.
@@ -196,11 +198,15 @@ To combine two archives, SQLite or PostgreSQL in any mix, use `archive-tg merge`
 
 Back up a PostgreSQL archive with `pg_dump`, together with the media and session folders. [Backing up the archive](../operations/backup-and-restore.md) has the commands and the restore steps.
 
-## Duplicate key errors on reactions
+## Duplicate key errors on PostgreSQL { #duplicate-key-errors-on-reactions }
 
-On PostgreSQL the `reactions` id sequence can fall behind the rows in the table, for example after a restore. Inserts then fail with `duplicate key value violates unique constraint "reactions_pkey"`. The backup detects this, resets the sequence and retries. You do not need to do anything.
+On PostgreSQL an id sequence can fall behind the rows in its table, for example after a move from SQLite or a manual import. Inserts then fail with `duplicate key value violates unique constraint`, for example `"reactions_pkey"`.
 
-To fix it by hand, run the same statement, which is also in `scripts/fix_reactions_sequence.sql`:
+The backup checks the id sequences of all tables each time it migrates the database, so also at every start of the backup container. It moves a sequence that is behind and leaves the others alone. If rows with their own ids arrive while the backup runs, restart the backup. With a native install, run `archive-tg migrate`. The viewer never moves a sequence, so start the backup before the viewer.
+
+The database user needs `SELECT` and `UPDATE` on the sequences and `UPDATE` on the tables. The user that created the tables has all of these. If a right is missing, or if another program uses a table for more than 10 seconds, the start continues. A warning then names the tables and the cause. A table with an id above 2,000,000,000 also gets a warning: its sequence ignores that id, because it ends at 2,147,483,647.
+
+To fix `reactions` by hand, run this statement, which is also in `scripts/fix_reactions_sequence.sql`:
 
 ```bash
 docker exec telegram-postgres psql -U telegram -d telegram_backup \

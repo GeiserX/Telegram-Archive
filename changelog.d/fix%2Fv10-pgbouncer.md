@@ -1,0 +1,1 @@
+- The backup and the viewer connect to PostgreSQL through PgBouncer in its default configuration again, as in 9.x. They stopped with `unsupported startup parameter: extra_float_digits`.

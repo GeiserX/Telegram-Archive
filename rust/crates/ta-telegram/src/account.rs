@@ -332,7 +332,9 @@ fn report_import(session_path: &Path, imported: crate::telethon::Imported) {
     } else {
         "without saved update state"
     };
-    ta_say::err!(
+    ta_say::say!(
+        Info,
+        "connection",
         "Imported the 9.x Telethon session of {name} (data center {}, {state}). The Telethon file is unchanged.",
         imported.dc_id
     );

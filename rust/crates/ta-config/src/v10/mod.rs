@@ -326,6 +326,7 @@ impl Loaded {
         }
         report.resolve(input);
         report.translate();
+        report.ports();
         let config = report.validate();
         Self {
             report,
@@ -377,15 +378,23 @@ impl Loaded {
         let env = Env(vars);
         let mut input = Values::new();
         let mut implicit_env: Option<std::path::PathBuf> = None;
+        let dotenv_disabled = env
+            .0
+            .get("PYTHON_DOTENV_DISABLED")
+            .is_some_and(|v| crate::env::dotenv_disabled(v));
+        if container && file.is_none() && !dotenv_disabled && Path::new(".env").is_file() {
+            // 9.x reads it here too.
+            let path = std::env::current_dir().unwrap_or_default().join(".env");
+            report.warnings.push(format!(
+                "The settings in {} are not used in a container. Pass the file with env_file in compose or --env-file in docker run.",
+                path.display()
+            ));
+        }
         if !container && file.is_none() {
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_owned));
             let dirs = std::env::current_dir().into_iter().chain(exe_dir.clone());
-            let dotenv_disabled = env
-                .0
-                .get("PYTHON_DOTENV_DISABLED")
-                .is_some_and(|v| crate::env::dotenv_disabled(v));
             if !dotenv_disabled
                 && !Path::new(".env").exists()
                 && let Some(venv_env) = venv_dotenv(exe_dir, Path::new(".env"))
@@ -625,6 +634,19 @@ impl Report {
             }
         }
         self.sources.retain(|k, _| self.values.contains_key(k));
+    }
+
+    /// 9.x takes blanks around a port, and an empty VIEWER_PORT does no harm.
+    fn ports(&mut self) {
+        for name in ["VIEWER_PORT", "POSTGRES_PORT"] {
+            if let Some(port) = self.values.get_mut(name) {
+                *port = port.trim().to_owned();
+            }
+        }
+        if self.values.get("VIEWER_PORT").is_some_and(String::is_empty) {
+            self.values.remove("VIEWER_PORT");
+            self.sources.remove("VIEWER_PORT");
+        }
     }
 
     fn translate(&mut self) {

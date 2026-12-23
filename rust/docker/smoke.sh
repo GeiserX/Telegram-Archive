@@ -395,6 +395,21 @@ report=$(expect_exit 1 run "${telegram[@]}" "$BACKUP" python -m telegram_archive
 report=$(expect_exit 1 run "${telegram[@]}" --entrypoint python3 "$BACKUP" -m src.listener 2>&1)
 [[ $report == *'No configured listener started.'* ]]
 
+# The host's zone file, mounted over the target of the link, and TZ as a path:
+# the schedule and the dates of the log lines both follow the file.
+zone=$(mktemp)
+run --entrypoint cat "$BACKUP" /usr/share/zoneinfo/Asia/Kolkata >"$zone"
+chmod 644 "$zone"
+for option in "-v $zone:/etc/localtime:ro" "-e TZ=/usr/share/zoneinfo/Asia/Kolkata"; do
+    start=$(TZ=IST-5:30 date '+%F %T')
+    # shellcheck disable=SC2086
+    report=$(expect_exit 1 run $option "${telegram[@]}" "$BACKUP" 2>&1)
+    end=$(TZ=IST-5:30 date '+%F %T')
+    line=$(grep -F "SCHEDULE uses the system's local time, now UTC+05:30." <<<"$report")
+    [[ ! ${line:0:19} < $start && ! ${line:0:19} > $end ]]
+done
+rm "$zone"
+
 # Generators randomize chat refs. Look them up in the expected database,
 # independently of the viewer. Inventory comparisons pin them across copies.
 archive() {

@@ -16,6 +16,7 @@ ta-capture = { path = "../ta-capture" }
 ta-config = { path = "../ta-config" }
 ta-db = { path = "../ta-db" }
 ta-messages = { path = "../ta-messages" }
+ta-say = { path = "../ta-say" }
 ta-telegram = { path = "../ta-telegram" }
 tokio = { version = "1", features = ["time"] }
 

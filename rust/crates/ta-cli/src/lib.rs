@@ -33,6 +33,7 @@ static SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// run beside it, and can be dropped after it.
 pub async fn interrupted() {
     ctrl_c().await;
+    ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = STOP.set(());
     drop(SWEEP.lock().await);
 }
@@ -245,6 +246,8 @@ impl Handlers for Commands {
                 .config
                 .media
                 .max_filename_bytes
+                // As in 9.x, no room leaves the id as the name.
+                .max(0)
                 .try_into()
                 .map_err(|_| Failure::failed("Invalid filename length."))?,
             ..Default::default()

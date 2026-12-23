@@ -6,9 +6,9 @@ use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot};
 pub fn serve() -> ExitCode {
     ta_db::viewer_log::install();
     // CatchPanicLayer protects the response, but the default hook prints the payload first.
-    std::panic::set_hook(Box::new(|_| eprintln!("Viewer panicked")));
+    std::panic::set_hook(Box::new(|_| ta_db::viewer_log::error("Viewer panicked")));
     let Ok(runtime) = Runtime::new() else {
-        eprintln!("Cannot start viewer runtime");
+        ta_db::viewer_log::error("Cannot start viewer runtime");
         return ExitCode::FAILURE;
     };
     let result = runtime.block_on(run());
@@ -17,7 +17,7 @@ pub fn serve() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            ta_db::viewer_log::error(message);
             ExitCode::FAILURE
         }
     }
@@ -34,7 +34,7 @@ async fn run() -> Result<(), String> {
     let address = listener
         .local_addr()
         .map_err(|_| "Cannot determine viewer address")?;
-    eprintln!("Viewer listening on {address}");
+    ta_db::viewer_log::info(format_args!("Viewer listening on {address}"));
     let (stop, stopped) = oneshot::channel::<()>();
     let server = axum::serve(
         listener,
@@ -54,7 +54,7 @@ async fn run() -> Result<(), String> {
     match tokio::time::timeout(Duration::from_secs(3), server).await {
         Ok(result) => result.map_err(|_| "Viewer server failed".to_owned())?,
         Err(_) => {
-            eprintln!("Viewer shutdown timed out while draining requests");
+            ta_db::viewer_log::warn("Viewer shutdown timed out while draining requests");
         }
     }
     // A download that is still open does not make the stop unclean. If its
@@ -77,7 +77,7 @@ impl Stopping {
         const NOT_RECORDED: &str =
             "Clean stop not recorded: stored push subscriptions will be cleared at the next start";
         if !self.delivery.stop(Duration::from_millis(500)).await {
-            eprintln!("{NOT_RECORDED}");
+            ta_db::viewer_log::warn(NOT_RECORDED);
             return;
         }
         let record = ta_viewer_events::clean_stop::record(&self.db);
@@ -85,7 +85,7 @@ impl Stopping {
             tokio::time::timeout(Duration::from_millis(500), record).await,
             Ok(Ok(()))
         ) {
-            eprintln!("{NOT_RECORDED}");
+            ta_db::viewer_log::warn(NOT_RECORDED);
         }
     }
 }
@@ -132,11 +132,12 @@ async fn shutdown_signal() -> Result<(), &'static str> {
 async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     ta_config::environment::load().map_err(|_| "Invalid archive settings")?;
     let host = ta_config::environment::var("VIEWER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = ta_config::environment::var("VIEWER_PORT")
-        .unwrap_or_else(|_| "8000".into())
-        .trim()
-        .parse()
-        .map_err(|_| "Invalid VIEWER_PORT")?;
+    // An empty or blank VIEWER_PORT means not set, as through archive-tg.
+    let port = ta_config::environment::var("VIEWER_PORT").unwrap_or_default();
+    let port: u16 = match port.trim() {
+        "" => 8000,
+        port => port.parse().map_err(|_| "Invalid VIEWER_PORT")?,
+    };
     let mut config = ViewerConfig::from_env()?;
     let settings = ta_config::Config::viewer_from_env().map_err(|_| "Invalid archive settings")?;
     let db = viewer_startup("Cannot open archive database", || {
@@ -156,11 +157,11 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     {
         match matched {
             Some(true) => (),
-            Some(false) => eprintln!(
-                "warning: Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount."
+            Some(false) => ta_db::viewer_log::warn(
+                "Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount.",
             ),
-            None => eprintln!(
-                "warning: The backup database location could not be verified. Check the viewer and backup select the same archive."
+            None => ta_db::viewer_log::warn(
+                "The backup database location could not be verified. Check the viewer and backup select the same archive.",
             ),
         }
     }
@@ -179,10 +180,10 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     })
     .await?;
     if cleared > 0 {
-        eprintln!(
+        ta_db::viewer_log::info(format_args!(
             "Cleared {cleared} stored push subscriptions at start. \
              Browsers subscribe again when the app is opened."
-        );
+        ));
     }
     config.database = Some(match &db {
         ta_db::Database::Sqlite(pool) => crate::DatabaseProbe::Sqlite(pool.clone()),
@@ -208,10 +209,10 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
                         .await
                         .is_err()
                     {
-                        eprintln!("Transcript update unavailable");
+                        ta_db::viewer_log::warn("Transcript update unavailable");
                     }
                 }
-                Err(RecvError::Lagged(_)) => eprintln!("Missed transcript updates"),
+                Err(RecvError::Lagged(_)) => ta_db::viewer_log::warn("Missed transcript updates"),
                 Err(RecvError::Closed) => return,
             }
         }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Only a message's local conversion can spend a retry. A history page can
 //! contain several failures, but only the first unresolved one owns the cursor.
-use crate::Store;
+use crate::{Held, Store};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use ta_backup::{Error, Result};
-use ta_db::Database;
+use ta_db::{Database, begin_write};
 
 const RECORD_LIMIT: usize = 500;
 
@@ -93,7 +93,7 @@ impl Store {
         let key = self.failure_key(chat);
         with_pool!(self.db, pool, {
             // Serialize the read/modify/write. No lock spans a Telegram call.
-            let mut tx = pool.begin().await?;
+            let mut tx = begin_write(pool).await?;
             let raw: Option<String> = sqlx::query_scalar(
                 "INSERT INTO metadata(key,value) VALUES($1,'{}')
                  ON CONFLICT(key) DO UPDATE SET value=metadata.value RETURNING value",
@@ -144,12 +144,14 @@ impl Store {
             if record.frozen_id > 0 && record.frozen_id <= through {
                 record.clear();
                 // Don't replace a newer freeze or give-up recorded since the read.
+                let mut tx = begin_write(pool).await?;
                 sqlx::query("UPDATE metadata SET value=$1 WHERE key=$2 AND value=$3")
                     .bind(record.encode())
                     .bind(&key)
                     .bind(raw)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
             }
         });
         Ok(())
@@ -179,8 +181,10 @@ impl Progress {
         }
     }
 
-    pub async fn failed(&mut self, store: &Store, chat: i64, id: i64) {
-        if self.retry == 0 {
+    /// Only a failure in a later run lets the cursor pass a message. A second
+    /// try in the same run (`held`) is no new evidence.
+    pub async fn failed(&mut self, store: &Store, chat: i64, id: i64, held: &mut Held) {
+        if self.retry == 0 && !held.contains(&(chat, id)) {
             match store.record_failure(chat, id).await {
                 Ok(true) => {
                     self.passed += 1;
@@ -189,10 +193,15 @@ impl Progress {
                 }
                 Ok(false) => {}
                 Err(_) => {
-                    eprintln!("Could not confirm the message failure record. Holding the cursor.")
+                    ta_say::say!(
+                        Debug,
+                        "telegram_backup",
+                        "Could not confirm the message failure record. Holding the cursor."
+                    )
                 }
             }
         }
+        held.insert((chat, id));
         self.retry += 1;
     }
 
@@ -207,7 +216,9 @@ impl Progress {
     // The writer asks for pins only after all rows and the suffix are durable.
     pub async fn finish(self, store: &Store, chat: i64) {
         if self.retry > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "{} message(s) could not be processed and will be retried next run.",
                 self.retry
             );
@@ -215,10 +226,16 @@ impl Progress {
             && self.through > self.start
             && store.clear_recovered(chat, self.through).await.is_err()
         {
-            eprintln!("Could not clear the previous message failure.");
+            ta_say::say!(
+                Debug,
+                "telegram_backup",
+                "Could not clear the previous message failure."
+            );
         }
         if self.passed > 0 {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "{} message(s) passed over after repeated failures. IDs recorded in backup metadata.",
                 self.passed
             );
@@ -256,5 +273,43 @@ mod tests {
         assert_eq!(loaded.given_up_ids, (101..=600).collect());
         assert!(loaded.failed(600).unwrap());
         assert_eq!(loaded.given_up_total, 600);
+    }
+
+    /// Another program holds the write lock longer than one wait.
+    #[tokio::test]
+    async fn a_long_lock_does_not_keep_an_old_failure_mark() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:///{}/archive.db", dir.path().display());
+        let db = Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(other) = db else {
+            unreachable!()
+        };
+        let options = other.connect_options().as_ref().clone();
+        let pool = sqlx::SqlitePool::connect_with(options.busy_timeout(Duration::from_millis(100)))
+            .await
+            .unwrap();
+        let store = Store {
+            db: Database::Sqlite(pool),
+            account: 1,
+        };
+        assert!(!store.record_failure(7, 5).await.unwrap());
+        let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        // Nothing to clear: no lock and no wait.
+        let start = Instant::now();
+        store.clear_recovered(7, 4).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(90));
+        let (cleared, ()) = tokio::join!(store.clear_recovered(7, 5), async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            held.rollback().await.unwrap();
+        });
+        cleared.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT value FROM metadata WHERE key LIKE 'message_failures_%'")
+                .fetch_one(&other)
+                .await
+                .unwrap();
+        assert_eq!(Record::load(Some(&raw)).frozen_id, 0);
     }
 }

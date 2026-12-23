@@ -730,6 +730,25 @@ async fn import_and_merge_persist_only_on_apply() {
 }
 
 #[test]
+fn import_with_no_room_for_a_file_name_keeps_the_id() {
+    let f = Fixture::new();
+    f.migrate();
+    fs::write(f.0.path().join("note.txt"), "sample").unwrap();
+    fs::write(
+        f.0.path().join("result.json"),
+        r#"{"id":4,"name":"Synthetic","type":"personal_chat",
+        "messages":[{"id":1,"date_unixtime":"0","text":"","file":"note.txt"}]}"#,
+    )
+    .unwrap();
+    let mut import = f.command();
+    import.env("MEDIA_MAX_FILENAME_BYTES", "-1");
+    let (out, _) = invoke(import.args(["import", "-p", "."]), 0);
+    assert!(out.contains("Media files: 1"), "{out}");
+    let copy = f.0.path().join("backups/media/4/import_4_1");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "sample");
+}
+
+#[test]
 fn unsupported_operations_and_invalid_arguments_fail() {
     let f = Fixture::new();
     f.run(&["status", "--bad-flag"], 2);
@@ -1503,7 +1522,15 @@ fn a_legacy_listener_entry_point_ignores_help() {
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
+            // Two runs differ in the time of their log lines.
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .map(|line| {
+                    line.find(" - telegram_archive.")
+                        .map_or(line, |at| &line[at..])
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
         )
     };
     let plain = run(&[]);
@@ -2001,7 +2028,10 @@ async fn native_stats_logs_database_location_unless_log_level_error() {
     let err = String::from_utf8_lossy(&output.stderr);
     let expected = Path::new("backups").join("telegram_backup.db");
     assert!(
-        err.contains("Database:") && err.contains(&expected.display().to_string()),
+        err.matches(" - telegram_archive.db.base - INFO - Database: ")
+            .count()
+            == 1
+            && err.contains(&expected.display().to_string()),
         "native stats did not log database location {}: {err}",
         expected.display()
     );
@@ -2015,6 +2045,38 @@ async fn native_stats_logs_database_location_unless_log_level_error() {
         !quiet_err.contains("Database:"),
         "LOG_LEVEL=ERROR should suppress Database location line: {quiet_err}"
     );
+}
+
+/// As in 9.16.0, each start line has its own level.
+#[test]
+fn log_level_selects_the_start_lines_and_each_comes_once() {
+    let f = Fixture::new();
+    f.migrate();
+    let shown = |level: &str| {
+        let (_, err) = invoke(
+            session_command(&f, "schedule")
+                .env("LOG_LEVEL", level)
+                .env("EXCLUDE_DELETE_EXISTING", "true"),
+            1,
+        );
+        let lines: Vec<_> = err
+            .lines()
+            .filter_map(|line| line.split_once(" - telegram_archive."))
+            .map(|(time, line)| {
+                assert_eq!(time.len(), "2026-01-01 00:00:00".len(), "{err}");
+                line.to_owned()
+            })
+            .collect();
+        let count = |text| lines.iter().filter(|line| line.starts_with(text)).count();
+        [
+            count("config - INFO - Configuration loaded successfully"),
+            count("scheduler - INFO - Capture mode: "),
+            count("config - WARNING - EXCLUDE_DELETE_EXISTING deletes"),
+        ]
+    };
+    assert_eq!(shown("INFO"), [1, 1, 1]);
+    assert_eq!(shown("WARNING"), [0, 0, 1]);
+    assert_eq!(shown("ERROR"), [0, 0, 0]);
 }
 
 /// F6 (#960): when PYTHON_DOTENV_DISABLED is truthy (9.x parity), the venv
@@ -2083,6 +2145,47 @@ fn session_command(f: &Fixture, command: &str) -> Command {
     cmd
 }
 
+/// The date of a log line, `schedule` and `status` follow one zone file. The
+/// image test does the same with a file mounted over /etc/localtime.
+#[cfg(unix)]
+#[tokio::test]
+async fn log_dates_schedule_and_status_agree_with_a_zone_file() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO metadata(key,value) VALUES
+         ('last_backup_time','2026-01-01T00:00:00'),('stats_calculated_at','2026-01-01T00:01:00')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let file = f.0.path().join("zone");
+    fs::write(&file, jiff_tzdb::get("Asia/Kolkata").unwrap().1).unwrap();
+    let file = file.to_str().unwrap();
+    for tz in [file.to_owned(), format!(":{file}")] {
+        // A log line has no part of a second.
+        let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let (_, err) = invoke(session_command(&f, "schedule").env("TZ", &tz), 1);
+        let end = chrono::Utc::now();
+        let line = " - telegram_archive.scheduler - INFO - SCHEDULE uses the system's local time, now UTC+05:30.";
+        let time = err.lines().find_map(|text| text.strip_suffix(line));
+        let time = time.unwrap_or_else(|| panic!("{err}"));
+        let local = chrono::NaiveDateTime::parse_from_str(time, "%F %T").unwrap();
+        let time = (local - chrono::Duration::minutes(330)).and_utc();
+        assert!(start <= time && time <= end, "{start} {time} {end}");
+
+        let mut status = f.command();
+        status.env("TZ", &tz).env("SCHEDULE", "30 2 * * *");
+        let (out, _) = invoke(status.args(["status", "--json"]), 1);
+        assert!(
+            out.contains("expected at") && out.contains("T21:00:00+00:00"),
+            "{out}"
+        );
+    }
+}
+
 #[test]
 fn missing_session_points_to_login() {
     let f = Fixture::new();
@@ -2131,11 +2234,7 @@ fn loose_store_modes_are_tightened_before_resume() {
     let (_, err) = invoke(&mut session_command(&f, "backup"), 1);
     // This empty synthetic store has no login. Opening it still repairs its mode.
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(
-        err.matches("INFO: Tightened session store").count(),
-        1,
-        "{err}"
-    );
+    assert_eq!(err.matches("Tightened session store").count(), 1, "{err}");
     assert!(
         err.contains("session/telegram_backup") && err.contains("from 0755 to 0700"),
         "{err}"
@@ -2893,7 +2992,9 @@ async fn status_reports_a_missing_table_once() {
     ] {
         let (out, err) = invoke(f.native().args(options).args(["status", "--json"]), 1);
         assert!(out.is_empty());
-        let mut locations = err.lines().filter(|line| line.starts_with("Database: "));
+        let mut locations = err
+            .lines()
+            .filter(|line| line.contains(" - telegram_archive.db.base - INFO - Database: "));
         assert!(locations.next().unwrap().ends_with("telegram_backup.db"));
         assert!(locations.next().is_none());
         assert_eq!(err.matches("Status failed").count(), 1);

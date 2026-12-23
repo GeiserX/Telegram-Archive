@@ -49,7 +49,9 @@ pub fn route_in<Z: chrono::TimeZone>(
 
 pub(crate) fn report(place: &str, outcome: &Outcome) {
     if let Some(first) = outcome.problems.first() {
-        eprintln!(
+        ta_say::say!(
+            Warn,
+            "web.main",
             "v10 shape: {} value(s) in a {place} sent unchanged; first at {first}",
             outcome.problems.len()
         );

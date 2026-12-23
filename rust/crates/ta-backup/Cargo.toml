@@ -19,10 +19,11 @@ ta-messages = { path = "../ta-messages" }
 ta-clock = { path = "../ta-clock" }
 ta-db = { path = "../ta-db" }
 ta-media = { path = "../ta-media" }
+ta-say = { path = "../ta-say" }
 ta-thumbnails = { path = "../ta-thumbnails" }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "fs", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "fs", "sync", "time"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }

@@ -359,7 +359,9 @@ async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<
         Ok(()) => Some(Lock(file)),
         Err(fs::TryLockError::WouldBlock) => return Err(Error::SessionInUse(LOCK_HELD)),
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
-            ta_say::err!(
+            ta_say::say!(
+                Warn,
+                "session_lock",
                 "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
             );
             None
@@ -403,7 +405,9 @@ async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Opt
             Ok(()) => return Ok(Some(Lock(file))),
             Err(fs::TryLockError::WouldBlock) => {
                 if !announced {
-                    ta_say::err!(
+                    ta_say::say!(
+                        Info,
+                        "connection",
                         "Waiting for another Telegram Archive start to finish importing the session ({IMPORT_LOCK_FILE})…"
                     );
                     announced = true;
@@ -894,7 +898,11 @@ fn entity(marked: i64, hash: i64) -> Option<PeerInfo> {
 // the damaged-file path, which can select an older backup instead.
 async fn entities(db: &mut SqliteConnection) -> Vec<PeerInfo> {
     read_entities(db).await.unwrap_or_else(|_| {
-        ta_say::err!("WARNING: Could not read Telethon entities. Continuing without cached peers.");
+        ta_say::say!(
+            Warn,
+            "connection",
+            "Could not read Telethon entities. Continuing without cached peers."
+        );
         Vec::new()
     })
 }
@@ -921,7 +929,11 @@ async fn read_entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
         }
     }
     if skipped > 0 {
-        ta_say::err!("Skipped {skipped} unusable Telethon entity rows.");
+        ta_say::say!(
+            Warn,
+            "connection",
+            "Skipped {skipped} unusable Telethon entity rows."
+        );
     }
     Ok(peers.into_values().collect())
 }

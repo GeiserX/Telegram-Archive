@@ -1,8 +1,7 @@
 //! Shared viewer snapshot and CLI health checks. No raw update data is returned.
-use crate::cron::{Cron, CronError};
+use crate::cron::{Cron, CronError, Zone};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
-use chrono_tz::Tz;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -191,7 +190,7 @@ pub fn health_problems(
     status: &Status,
     schedule: &str,
     now: DateTime<Utc>,
-    zone: Tz,
+    zone: impl Into<Zone>,
     listener_accounts: usize,
 ) -> Result<Vec<String>, HealthError> {
     let trigger = Cron::parse(schedule, zone)?;

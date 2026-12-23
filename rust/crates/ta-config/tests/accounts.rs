@@ -554,7 +554,7 @@ fn account_path_aliases_and_whitelist_overrides() {
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
     env.insert("CHAT_IDS", "7");
     env.insert("TG_ACCOUNT_1_CHAT_IDS", "none");
-    let summary = Config::from_map(env).unwrap().summary().join(" ");
+    let summary = format!("{:?}", Config::from_map(env).unwrap().summary());
     assert!(summary.contains("restricts account 2"));
     assert!(!summary.contains("restricts account 1"));
 }

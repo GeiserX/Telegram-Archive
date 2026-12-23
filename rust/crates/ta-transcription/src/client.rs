@@ -10,9 +10,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
-use tokio::fs::File;
-use tokio_util::io::ReaderStream;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{fs::File, sync::Notify, time::timeout};
+use tokio_util::io::{InspectReader, ReaderStream};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInfo {
@@ -114,13 +114,16 @@ pub enum Upload {
     File(PathBuf),
 }
 impl Upload {
-    async fn body(&self) -> Result<(Body, u64), TranscriptionError> {
+    /// `progress` hears of each piece of a file that goes out.
+    async fn body(&self, progress: &Arc<Notify>) -> Result<(Body, u64), TranscriptionError> {
         match self {
             Self::Bytes(b) => Ok((Body::from(b.clone()), b.len() as u64)),
             Self::File(path) => {
                 let unreadable = |_| TranscriptionError::new("file_unreadable");
                 let file = File::open(path).await.map_err(unreadable)?;
                 let len = file.metadata().await.map_err(unreadable)?.len();
+                let progress = progress.clone();
+                let file = InspectReader::new(file, move |_| progress.notify_one());
                 Ok((Body::wrap_stream(ReaderStream::new(file)), len))
             }
         }
@@ -138,12 +141,16 @@ pub(crate) enum Payload<'a> {
     },
 }
 impl Payload<'_> {
-    async fn attach(&self, request: RequestBuilder) -> Result<RequestBuilder, TranscriptionError> {
+    async fn attach(
+        &self,
+        request: RequestBuilder,
+        progress: &Arc<Notify>,
+    ) -> Result<RequestBuilder, TranscriptionError> {
         Ok(match self {
             Self::Get => request,
             Self::Json(data) => request.json(data),
             Self::Raw(upload, mime) => {
-                let (body, len) = upload.body().await?;
+                let (body, len) = upload.body(progress).await?;
                 request
                     .header(CONTENT_TYPE, mime)
                     .header(CONTENT_LENGTH, len)
@@ -154,7 +161,7 @@ impl Payload<'_> {
                 filename,
                 fields,
             } => {
-                let (body, len) = upload.body().await?;
+                let (body, len) = upload.body(progress).await?;
                 let file = Part::stream_with_length(body, len)
                     .file_name(filename.to_string())
                     .mime_str("application/octet-stream")
@@ -201,8 +208,11 @@ impl TranscriptionClient {
         base.set_query(None);
         base.set_fragment(None);
         let options = options.normalize()?;
+        // As in 9.x, a file that cannot be used is an error, for a plain http URL too.
+        let ca = ta_config::environment::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty());
+        let tls = ta_http::tls_config(ca.as_deref().map(std::path::Path::new));
         let http = Client::builder()
-            .tls_backend_preconfigured(ta_http::tls_config(None).ok_or(ConfigError::Client)?)
+            .tls_backend_preconfigured(tls.ok_or(ConfigError::Certificates)?)
             .user_agent(ta_http::USER_AGENT)
             .default_headers(options.provider.headers(key)?)
             .connect_timeout(timing.connect)
@@ -307,11 +317,13 @@ impl TranscriptionClient {
         })
     }
 
+    /// `limit` is the time without progress, as in 9.x: a large file on a slow
+    /// line can take longer.
     pub(crate) async fn request(
         &self,
         url: Url,
         payload: Payload<'_>,
-        timeout: Duration,
+        limit: Duration,
         key: Option<&str>,
     ) -> Result<Value, TranscriptionError> {
         let get = matches!(payload, Payload::Get);
@@ -327,14 +339,21 @@ impl TranscriptionClient {
             }
             // A consumed multipart body cannot be reused. Rebuild from the
             // original bytes or reopen the file, including after HTTP 429.
-            let request = payload.attach(request.timeout(timeout)).await?;
-            let result = async {
+            let progress = Arc::new(Notify::new());
+            let request = payload.attach(request, &progress).await?;
+            let answer = async {
                 let response = request.send().await?;
+                progress.notify_one();
                 Ok::<_, reqwest::Error>((response.status().as_u16(), response.bytes().await?))
-            }
-            .await;
+            };
+            let stalled = async { while timeout(limit, progress.notified()).await.is_ok() {} };
+            let result = tokio::select! {
+                biased;
+                answer = answer => answer.map_err(TranscriptionError::transport),
+                () = stalled => Err(TranscriptionError::timeout()),
+            };
             let error = match result {
-                Err(e) => TranscriptionError::transport(e),
+                Err(e) => e,
                 Ok((status, body)) => {
                     let data: Value = serde_json::from_slice(&body).unwrap_or_default();
                     if status < 300 {

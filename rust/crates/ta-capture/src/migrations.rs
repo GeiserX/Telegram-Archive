@@ -79,12 +79,26 @@ fn candidates(
         .collect()
 }
 
+/// As in 9.x, this costs only that supergroup. It is saved as followed, so
+/// the next run captures it.
+pub(crate) fn not_captured(e: &CaptureError) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Could not capture a followed supergroup: {e}"
+    );
+}
+
 impl<S: Source> TelegramClient<'_, S> {
     // Run after the writer commits the last partial batch. That makes a service
     // action first observed in this sweep as useful as a previously stored one.
     pub(crate) async fn reconcile_migrations(&mut self) -> Result<(usize, usize), CaptureError> {
         let stored = self.store.migration_markers().await.unwrap_or_else(|_| {
-            eprintln!("Could not read stored group migration markers.");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not read stored group migration markers."
+            );
             Vec::new()
         });
         let new = candidates(
@@ -98,7 +112,9 @@ impl<S: Source> TelegramClient<'_, S> {
             return Ok((0, 0));
         }
         if !self.config.base.follow_chat_migrations {
-            eprintln!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "{} tracked group(s) migrated to a supergroup not in scope. Add the new ID to GROUPS_INCLUDE_CHAT_IDS or enable FOLLOW_CHAT_MIGRATIONS.",
                 new.len()
             );
@@ -108,7 +124,11 @@ impl<S: Source> TelegramClient<'_, S> {
         // Save before the first network request, even if no target is accessible.
         self.catalog.followed.extend(&new);
         if self.store.save_followed(&new).await.is_err() {
-            eprintln!("Could not persist followed migrations. Attempting capture this run.");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not persist followed migrations. Attempting capture this run."
+            );
         }
         let admitted = self.catalog.admit_followed(&self.source, &new).await?;
         self.report.unresolved += new.len() - admitted.len();

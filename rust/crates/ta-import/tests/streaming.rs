@@ -623,6 +623,35 @@ fn overlap_recounts_rows_and_invalid_middle_message_keeps_previous_cursor() {
     }
 }
 
+// As in 9.x (telegram_import.py:980), with the validation of a merge as well.
+#[test]
+fn an_entry_without_an_id_costs_only_itself() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let one = |id: i64| json!({"id": id, "type": "personal_chat", "messages": [message(1)]});
+    fs::write(
+        root.join("result.json"),
+        json!({"chats": {"list": [
+            one(4),
+            {"type": "private_supergroup", "messages": [message(1)]},
+            one(0),
+            one(6)
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    for merge in [false, true] {
+        let mut db = MemoryStore::default();
+        let opts = Options {
+            merge,
+            ..Default::default()
+        };
+        let summary = import(&mut db, root, root, &opts).unwrap();
+        assert_eq!((summary.total_messages, summary.details.len()), (2, 2));
+        assert_eq!(db.chats.len(), 2);
+    }
+}
+
 #[test]
 fn omitted_and_late_names_and_missing_chat_id() {
     let tmp = tempdir().unwrap();

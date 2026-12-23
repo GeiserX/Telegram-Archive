@@ -1,7 +1,9 @@
 //! SQLx access to Python Archive-TG databases. Opening and schema
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
+mod begin;
 mod connect;
+mod counters;
 mod identity;
 mod legacy;
 mod migrate;
@@ -15,6 +17,7 @@ mod viewer;
 #[doc(hidden)]
 pub mod viewer_log;
 
+pub use begin::{STOPPING, begin_write};
 pub use connect::safe_database_location;
 pub use connect::{
     MigrationStatus, connect, postgres_options, read_migration_status, read_stamp, sqlite_in_memory,
@@ -169,6 +172,11 @@ pub enum Error {
         "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
     )]
     OtherSchemas(String),
+    /// Tables or views of the user, none of an extension.
+    #[error(
+        "the PostgreSQL database also holds {0}. For a new archive, use an empty database. If these are tables of an archive, restore a complete backup of it. Upgrade an 8.x archive with Telegram Archive 9.14.2 first, then start v10"
+    )]
+    Foreign(String),
 }
 
 fn describe_revisions(stamps: &[String]) -> String {
@@ -224,8 +232,9 @@ impl Error {
     }
 }
 
-/// The SQLite result code of a SQLite error. A PostgreSQL SQLSTATE is not one.
-pub(crate) fn sqlite_code(error: &sqlx::Error) -> Option<i32> {
+/// The SQLite result code of a SQLite error, with its extended bits. A
+/// PostgreSQL SQLSTATE is not one.
+pub fn sqlite_code(error: &sqlx::Error) -> Option<i32> {
     let sqlx::Error::Database(error) = error else {
         return None;
     };

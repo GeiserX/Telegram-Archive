@@ -307,9 +307,9 @@ fn protect_covers_existing_sidecars_and_names_each_change() {
     assert!(output.status.success(), "{err}");
     let line = err
         .lines()
-        .find(|s| s.contains("INFO: Tightened session store"))
+        .find(|s| s.contains("Tightened session store"))
         .unwrap();
-    assert_eq!(err.matches("INFO: Tightened").count(), 1, "{err}");
+    assert_eq!(err.matches("Tightened").count(), 1, "{err}");
     assert!(
         line.contains(&format!("{} from 0755 to 0700", dir.display())),
         "{err}"

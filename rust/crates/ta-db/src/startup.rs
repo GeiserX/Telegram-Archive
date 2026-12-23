@@ -63,6 +63,7 @@ impl Error {
             }
             Self::Postgres(code) => format!("PostgreSQL {code}"),
             Self::OtherSchemas(_) => "OtherSchemas".into(),
+            Self::Foreign(_) => "Foreign".into(),
             Self::OpenAt { .. } => "OpenAt".into(),
             error => format!("{error:?}"),
         }
@@ -89,7 +90,7 @@ pub async fn optional_viewer_startup<T, E: Into<Error>>(
         Ok(value) => Ok(Some(value)),
         Err(error) if error.permissions() => Err(error.failure(step)),
         Err(error) => {
-            eprintln!("warning: {}", error.failure(step));
+            crate::viewer_log::warn(error.failure(step));
             Ok(None)
         }
     }
@@ -103,10 +104,10 @@ async fn run_step<T, E: Into<Error>>(
     let mut delay = Duration::from_millis(250);
     let mut pending = None::<String>;
     let report = |kind: &str| {
-        eprintln!(
+        crate::viewer_log::info(format_args!(
             "Waiting for the backup to finish the database migration… ({}s elapsed, {kind})",
             start.elapsed().as_secs()
-        );
+        ));
     };
     loop {
         let result = {
@@ -117,10 +118,10 @@ async fn run_step<T, E: Into<Error>>(
                     Ok(result) => break result,
                     Err(_) => match &pending {
                         Some(kind) => report(kind),
-                        None => eprintln!(
+                        None => crate::viewer_log::info(format_args!(
                             "Viewer startup pending ({}s elapsed, database operation in progress)",
                             start.elapsed().as_secs()
-                        ),
+                        )),
                     },
                 }
             }

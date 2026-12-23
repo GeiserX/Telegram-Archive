@@ -244,24 +244,21 @@ fn config_message(error: &ConfigError) -> String {
 
 fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
     for warning in &config.warnings {
-        writeln!(err, "{warning}")?;
-    }
-    if !matches!(
-        config.log_level,
-        LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
-    ) {
-        return Ok(());
+        ta_say::say_to!(err, Warn, "config", "{warning}")?;
     }
     match cmd {
         Command::Merge(_) => (),
+        Command::Config if config.log_level > LogLevel::Info => (),
         Command::Config => {
-            writeln!(err, "Configuration test successful")?;
+            ta_say::say_to!(err, Info, "config", "Configuration test successful")?;
             match config.api_id {
-                Some(id) => writeln!(err, "API ID: {id}")?,
-                None => writeln!(err, "API ID: None")?,
+                Some(id) => ta_say::say_to!(err, Info, "config", "API ID: {id}")?,
+                None => ta_say::say_to!(err, Info, "config", "API ID: None")?,
             }
-            writeln!(
+            ta_say::say_to!(
                 err,
+                Info,
+                "config",
                 "Phone configured: {}",
                 if config.phone.as_ref().is_some_and(|v| !v.is_empty()) {
                     "True"
@@ -269,7 +266,13 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
                     "False"
                 }
             )?;
-            writeln!(err, "Schedule: {}", config.listener.schedule)?;
+            ta_say::say_to!(
+                err,
+                Info,
+                "config",
+                "Schedule: {}",
+                config.listener.schedule
+            )?;
             let types = config
                 .filters
                 .chat_types
@@ -281,15 +284,21 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
                     ChatType::Bots => "'bots'",
                 })
                 .collect::<Vec<_>>();
-            writeln!(err, "Chat types: [{}]", types.join(", "))?;
+            ta_say::say_to!(err, Info, "config", "Chat types: [{}]", types.join(", "))?;
         }
         _ => {
-            for line in config.summary() {
-                writeln!(err, "{line}")?;
-            }
+            let mut lines = config.summary();
             if matches!(cmd, Command::Schedule | Command::Listener) {
-                for line in config.listener_summary() {
-                    writeln!(err, "{line}")?;
+                lines.extend(config.listener_summary());
+            }
+            for (level, line) in lines {
+                if level < config.log_level {
+                    continue;
+                }
+                if level == LogLevel::Warning {
+                    ta_say::say_to!(err, Warn, "config", "{line}")?;
+                } else {
+                    ta_say::say_to!(err, Info, "config", "{line}")?;
                 }
             }
         }
@@ -313,7 +322,7 @@ async fn dispatch(
         }
         Command::Migrate { status: false } => {
             for warning in handlers.migrate(env).await? {
-                writeln!(err, "{warning}")?;
+                ta_say::say_to!(err, Warn, "db.base", "{warning}")?;
             }
             writeln!(out, "Database schema is up to date.")?;
             return Ok(());
@@ -328,7 +337,7 @@ async fn dispatch(
         && !matches!(cmd, Command::Auth { .. } | Command::Config)
     {
         for warning in handlers.migrate(env).await? {
-            writeln!(err, "{warning}")?;
+            ta_say::say_to!(err, Warn, "db.base", "{warning}")?;
         }
         writeln!(err, "Database schema is up to date.")?;
     }

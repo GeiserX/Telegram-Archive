@@ -3,13 +3,7 @@ use crate::{
     dialogs::Dialog,
     mapping::{self, Attachment, Names},
 };
-use std::{
-    collections::HashMap,
-    io::{self, Write},
-    path::Path,
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::HashMap, path::Path, sync::OnceLock, time::Duration};
 use ta_config::{AccountScopedConfig, MediaConfig};
 use ta_telegram::{
     Backup, Download, Error, FileOutcome, Observation, Page, PeerId, PeerRef, Result, TopicCursor,
@@ -91,9 +85,12 @@ impl RefreshPolicy {
             match raw.trim().parse::<i64>() {
                 Ok(value) => value.max(0) as u64,
                 Err(_) => {
-                    // Never print the raw value. A closed or full stderr
-                    // must not panic the run, as eprintln! would.
-                    let _ = writeln!(io::stderr(), "Invalid {key}, using default={default}");
+                    // Never print the raw value.
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Invalid {key}, using default={default}"
+                    );
                     default
                 }
             }
@@ -107,7 +104,11 @@ impl RefreshPolicy {
             match raw.trim().parse::<f64>() {
                 Ok(value) if !value.is_nan() => value,
                 _ => {
-                    let _ = writeln!(io::stderr(), "Invalid {key}, using default={default:.1}");
+                    ta_say::say!(
+                        Warn,
+                        "telegram_backup",
+                        "Invalid {key}, using default={default:.1}"
+                    );
                     default
                 }
             }
@@ -305,8 +306,7 @@ pub(crate) fn cdn_options(config: &AccountScopedConfig<'_>) -> Option<Options> {
     Some(opts)
 }
 
-/// Tests only. Every production caller passes a live `stop` to
-/// [transfer_with_stop], so no path can drop a refresh FloodWait.
+/// Tests only.
 #[cfg(test)]
 pub(crate) async fn transfer(
     source: &impl Source,
@@ -324,11 +324,10 @@ pub(crate) async fn transfer(
 }
 
 /// Transfer one attachment, and set `stop` when it ends on a FloodWait from
-/// the message refresh. The caller must then make no further request for
-/// this pass: the sweep stops the account, and gap fill ends the range, as a
-/// FloodWait on a history page does there (9x-port-ledger row 16). A
-/// FloodWait from the download itself costs only the file, as 9.x records
-/// any failed download (telegram_backup.py:5604-5606).
+/// the message refresh. Gap fill then ends the range, as a FloodWait on a
+/// history page does there (9x-port-ledger row 16). In the sweep it costs
+/// only the file, as a FloodWait from the download itself does everywhere and
+/// as 9.x records any failed download (telegram_backup.py:5604-5606).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn transfer_with_stop(
     source: &impl Source,
@@ -430,9 +429,10 @@ pub(crate) async fn transfer_with_stop(
                         Ok(fresh) => fresh,
                         Err(Error::RefreshFile) => break 'refresh None,
                         // A FloodWait ends the transfer and sets `stop` on
-                        // every path. The sweep, the retry pass and
-                        // verification (ta-cli media.rs refresh_passes) then
-                        // stop the account; gap fill ends the range.
+                        // every path. The sweep leaves the file pending. The
+                        // retry pass and verification (ta-cli media.rs
+                        // refresh_passes) stop the account. Gap fill ends
+                        // the range.
                         // Swallowing it here would let the location wait
                         // start another download.
                         Err(e @ Error::Flood { .. }) => {

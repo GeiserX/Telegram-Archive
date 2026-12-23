@@ -125,17 +125,6 @@ impl Target {
     }
 }
 
-fn logs_info(env: &Environment) -> bool {
-    let level = env
-        .get("LOG_LEVEL")
-        .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    !matches!(
-        level.as_str(),
-        "warn" | "warning" | "error" | "critical" | "fatal"
-    )
-}
-
 pub fn db_error(e: ta_db::Error) -> Failure {
     Failure::Failed(format!("Database error: {e}"))
 }
@@ -159,12 +148,10 @@ pub async fn with_open_error<T>(
     let target = Target::resolve(env)?;
     let location = target.safe_location();
     let db = target.open(timeout).await.map_err(on_error)?;
-    if logs_info(env) {
-        ta_say::err!("Database: {location}");
-    }
+    ta_say::say!(Info, "db.base", "Database: {location}");
     let result = f(&db).await;
-    // As 9.x does in `finally`: a stopped sweep clears its busy flag first.
-    ta_backup::settled().await;
+    // A stop drops a running backup. Its flag is cleared before the close.
+    ta_backup::resets().await;
     db.close().await;
     result
 }
@@ -331,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_location_redacts_postgres_password_and_respects_log_level() {
+    fn safe_location_redacts_postgres_password() {
         let pg = Target::Url(
             "postgresql://alice:s3cr3t@db.internal:5432/archive?sslmode=require&password=qpass"
                 .into(),
@@ -346,15 +333,6 @@ mod tests {
 
         let sqlite = Target::File(PathBuf::from("/data/backups/telegram_backup.db"));
         assert_eq!(sqlite.safe_location(), "/data/backups/telegram_backup.db");
-
-        assert!(logs_info(&Environment::from_map([("", "")])));
-        assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "INFO")])));
-        assert!(logs_info(&Environment::from_map([("LOG_LEVEL", "debug")])));
-        assert!(!logs_info(&Environment::from_map([(
-            "LOG_LEVEL",
-            "WARNING"
-        )])));
-        assert!(!logs_info(&Environment::from_map([("LOG_LEVEL", "ERROR")])));
     }
 
     #[test]
