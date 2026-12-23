@@ -25,7 +25,12 @@ fn photo(id: i64, size: i32) -> e::Photo {
     .into()
 }
 
-fn preview(id: i32, photo: Option<e::Photo>, document: Option<i64>, url: &str) -> t::Message {
+pub(super) fn preview(
+    id: i32,
+    photo: Option<e::Photo>,
+    document: Option<i64>,
+    url: &str,
+) -> t::Message {
     use ta_telegram::tl::{Deserializable, Serializable};
     let mut bytes = vec![0; 12];
     bytes.extend(url.to_string().to_bytes());
@@ -314,8 +319,12 @@ async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
     let refused = "Error downloading media: ";
     let unstored = "Error storing a downloaded file: archive operation failed";
     type Fails = Option<fn() -> ta_telegram::Error>;
-    let cases: [(Fails, Option<&str>); 4] = [
+    let cases: [(Fails, Option<&str>); 6] = [
         (Some(|| rpc(400, "FILE_REFERENCE_EXPIRED")), Some(refused)),
+        // Another data center can refuse one file while the updates go on, so
+        // nothing else reports these two.
+        (Some(|| ta_telegram::Error::Unauthorized), Some(refused)),
+        (Some(|| ta_telegram::Error::Store), Some(refused)),
         (None, Some(unstored)),
         // The request itself has the line of a FloodWait.
         (Some(flood), None),
@@ -349,6 +358,31 @@ async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
         }
         assert_eq!(scalar(&p, DONE).await, 0);
     }
+}
+
+#[tokio::test]
+async fn a_map_picture_that_the_archive_refuses_is_one_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT,'secret'); END",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let files = Slow::new(1);
+    let log = ta_say::capture();
+    let said = beside(&mut l, &files, [vec![place(2, 1.0)]], async {
+        files.starts(1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        log::problems(&log)
+    })
+    .await;
+    assert_eq!(said.len(), 1, "{said:?}");
+    let start = "WARNING - telegram_archive.listener - Could not store a map picture (";
+    assert!(said[0].starts_with(start), "{said:?}");
+    assert!(!said[0].contains("secret"), "{said:?}");
 }
 
 const DONE: &str = "SELECT count(*) FROM media WHERE downloaded=1";

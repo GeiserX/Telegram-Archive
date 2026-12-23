@@ -35,8 +35,8 @@ pub trait Source {
 
 impl Source for ta_telegram::Listener<'_> {
     const TIMED_REACTIONS: bool = true;
-    // A new receiver would miss the reactions that come meanwhile. 25 seconds in
-    // all: a deletion keeps its place in the limiter's window (30 seconds).
+    // A new receiver would miss the reactions that come meanwhile. The pauses
+    // are 25 seconds in all, and each try can wait for the database too.
     const PAUSES: &'static [f64] = &[1., 2., 4., 8., 10.];
 
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
@@ -157,7 +157,8 @@ impl<'a> Listener<'a> {
                     self.fill_text(message, &cut, None, &none).await?;
                     continue;
                 }
-                self.files.push(message, cut.name(message), Work::Rich(cut));
+                self.files
+                    .push(message, cut.request(message), Work::Rich(cut));
             }
             let cfg = &self.config.base.listener;
             let timed = S::TIMED_REACTIONS && cfg.listen_reactions;
@@ -573,9 +574,20 @@ impl Cut {
         }
     }
 
-    /// The name of one edit of one message. A later edit has its own.
+    /// The journal row of one edit of one message. A later edit has its own.
     pub fn name(&self, (chat, id): (i64, i64)) -> String {
         format!("{chat}:{id}:{}", self.at.unwrap_or_default())
+    }
+
+    /// The name of one request. Two edits of the same second share the journal
+    /// row, which holds the later one, but not the answer.
+    pub fn request(&self, message: (i64, i64)) -> String {
+        format!("{}:{}", self.name(message), self.digest)
+    }
+
+    /// Whether the journal row still holds this cut.
+    pub fn holds(&self, value: &str) -> bool {
+        value.ends_with(&self.digest)
     }
 
     pub fn encode(&self) -> String {

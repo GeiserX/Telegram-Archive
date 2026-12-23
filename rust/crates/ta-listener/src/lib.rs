@@ -138,6 +138,8 @@ pub struct Listener<'a> {
 #[derive(Default)]
 struct Applied {
     updates: usize,
+    /// The messages of the next update that are deleted already.
+    deleted: usize,
     pending: Pending,
     stats: Option<Stats>,
 }
@@ -532,7 +534,7 @@ impl<'a> Listener<'a> {
                     outgoing: row["is_outgoing"] == 1,
                     date: Some(msg.date().format("%FT%T+00:00").to_string()),
                     unnamed: !waits.is_empty(),
-                    cut: cut.as_ref().map(|cut| cut.name((chat, id))),
+                    cut: cut.as_ref().map(|cut| cut.request((chat, id))),
                 };
                 let held = self
                     .webhook(Hook::MessageNew, (chat, id), message, None)
@@ -579,9 +581,10 @@ impl<'a> Listener<'a> {
         }
         // A file not fetched now: the frame shows the row the archive holds,
         // so subscribers drop the attachment that an edit replaced, as in 9.x.
+        // As there, an edit whose row cannot be read goes out without it.
         if let Some(storage) = &shown
             && row.get("media").is_none()
-            && let Some(media) = self.media_row(storage).await?
+            && let Ok(Some(media)) = self.media_row(storage).await
         {
             row["media"] = media;
         }
@@ -609,7 +612,12 @@ impl<'a> Listener<'a> {
         }
         let states = ta_messages::observed_snapshot_states(&row["raw_data"]);
         if states != json!({}) {
-            self.stats.snapshots_kept += self.snapshots(chat, id, &states).await?;
+            match self.snapshots(chat, id, &states).await {
+                Ok(kept) => self.stats.snapshots_kept += kept,
+                // The edit is committed here too.
+                Err(e) if edit => failure = Some(e),
+                Err(e) => return Err(e),
+            }
         }
         match outcome {
             _ if service => {
@@ -646,7 +654,7 @@ impl<'a> Listener<'a> {
                 preserved,
                 mut prior,
             } => {
-                prior.cut = cut.as_ref().map(|cut| cut.name((chat, id)));
+                prior.cut = cut.as_ref().map(|cut| cut.request((chat, id)));
                 let kind = kind.or_else(|| msg.metadata_kind());
                 self.edited(msg, &mut row, kind, preserved, Some(prior))
                     .await;
@@ -655,7 +663,7 @@ impl<'a> Listener<'a> {
         }
         // Only now, so that the message's own event waits for its text.
         if let Some(cut) = cut {
-            let name = cut.name((chat, id));
+            let name = cut.request((chat, id));
             if !self.files.push((chat, id), name.clone(), Work::Rich(cut)) {
                 self.outlet().completed((chat, id), Some(&name), None);
             }
@@ -714,7 +722,7 @@ impl<'a> Listener<'a> {
         };
         let text = full.iter().flatten().next().map(|m| driver::plain(m));
         self.outlet()
-            .completed(message, Some(&cut.name(message)), text.as_deref());
+            .completed(message, Some(&cut.request(message)), text.as_deref());
         // The journal row stays while a later try can bring the text.
         let Some(full) = full else { return Ok(()) };
         let kept = !self.excluded.contains(&message.0);
@@ -915,13 +923,24 @@ impl<'a> Listener<'a> {
                                 .ok_or(Error::Invalid)
                         })
                         .transpose()?;
-                    // A hard delete also removed the message's journaled snapshot.
-                    for key in self.delete(chat, ids).await? {
-                        pending.shift_remove(&key);
-                        if let Some(window) = window.as_deref_mut() {
-                            window.shift_remove(&key);
+                    // One at a time: a new try goes on after the last deleted
+                    // one, whose decision the limiter can have forgotten by then.
+                    for &id in ids.iter().skip(done.deleted) {
+                        let removed = self.delete_each(chat, &[id]).await;
+                        if removed.is_err() {
+                            self.log_refused();
                         }
+                        // A hard delete also removed the message's journaled snapshot.
+                        for key in removed? {
+                            pending.shift_remove(&key);
+                            if let Some(window) = window.as_deref_mut() {
+                                window.shift_remove(&key);
+                            }
+                        }
+                        done.deleted += 1;
+                        done.stats = Some(self.stats.clone());
                     }
+                    self.log_refused();
                 }
                 Event::Pins { peer, pinned, ids } => {
                     let chat = peer.bot_api_dialog_id().ok_or(Error::Invalid)?;
@@ -951,6 +970,7 @@ impl<'a> Listener<'a> {
                 _ => {}
             }
             done.updates += 1;
+            done.deleted = 0;
             done.stats = Some(self.stats.clone());
         }
         if let Some(window) = window {

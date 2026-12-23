@@ -895,6 +895,16 @@ impl Listener<'_> {
                 self.cut_prefix() + &cut.name((c, id)),
                 cut.encode()
             );
+        } else if edit
+            && row["text_may_be_truncated"] != true
+            && let Message::Regular(m) = msg
+        {
+            // A cut one of the same second is out of date.
+            write!(
+                &mut tx,
+                "DELETE FROM metadata WHERE key=$1",
+                self.cut_prefix() + &Cut::new(m, edit).name((c, id))
+            );
         }
         tx.commit().await?;
         Ok((outcome, storage, stored))
@@ -904,7 +914,8 @@ impl Listener<'_> {
         key("listener_rich", self.account_id()) + ":"
     }
 
-    /// The cut texts that an earlier run left.
+    /// The cut texts that an earlier run left, as many as the queue takes. The
+    /// others wait for the next start.
     pub(super) async fn restore_cuts(&self) -> Result<Vec<((i64, i64), Cut)>> {
         let prefix = self.cut_prefix();
         let rows: Vec<(String, String)> = read!(
@@ -920,7 +931,8 @@ impl Listener<'_> {
 
     /// Put the whole text in place of the cut one, or of the text before that
     /// edit, and forget the journal row. A message that is gone or that has a
-    /// later edit stays as it is.
+    /// later edit stays as it is. So does all of it once another edit of the
+    /// same second took the row over or removed it.
     pub(super) async fn fill_text(
         &self,
         (c, id): (i64, i64),
@@ -929,8 +941,18 @@ impl Listener<'_> {
         row: &Value,
     ) -> Result<Outcome> {
         let a = self.account_id();
+        let key = self.cut_prefix() + &cut.name((c, id));
         let mut tx = self.writer().await?;
+        let held: Option<(String,)> = rows!(
+            &mut tx,
+            fetch_optional,
+            "SELECT value FROM metadata WHERE key=$1",
+            &key
+        );
         let mut outcome = Outcome::Missing;
+        if !held.is_some_and(|(value,)| cut.holds(&value)) {
+            return Ok(outcome);
+        }
         if let Some(msg) = full
             && let Some(prior) = tx.prior(a, (c, id)).await?
         {
@@ -940,11 +962,7 @@ impl Listener<'_> {
                 tx.emoji(doc).await?
             }
         }
-        write!(
-            &mut tx,
-            "DELETE FROM metadata WHERE key=$1",
-            self.cut_prefix() + &cut.name((c, id))
-        );
+        write!(&mut tx, "DELETE FROM metadata WHERE key=$1", &key);
         tx.commit().await?;
         Ok(outcome)
     }

@@ -5,13 +5,16 @@
 //!
 //! The message and its pending media row are stored first, in one transaction.
 //! The row is what counts: a full queue, a failure, a stop or a crash leaves it
-//! pending, and the retry pass of the next backup fetches the file.
+//! pending, and the retry pass of a later backup fetches the file, within its
+//! limits and filters. A file that an edit replaced while it loaded has only the
+//! running download: Telegram no longer gives it, so a stop loses it, as in 9.x.
 //!
 //! Map pictures and the refresh of a chat's title and photo take the same
 //! queue, one of each at a time. The next backup makes up for lost ones too.
 //!
 //! So does the rest of a long rich message that arrived cut. No backup fills in
-//! a cut text, so a journal row in the archive keeps it for the next start.
+//! a cut text, so a journal row in the archive keeps it for the next start,
+//! which asks for at most `LIMIT` of them.
 use crate::{
     driver::{Cut, log_partial},
     media::{Attachment, Failure, check},
@@ -311,9 +314,17 @@ impl<'a> FileDownloads<'a> {
                             let mut maps = maps.lock().await;
                             let (db, config) = (&place.db, &place.config);
                             // It writes only to a message that still shows this place.
-                            let _ = maps
+                            let saved = maps
                                 .capture(db, place.account, config, files.maps(), point.clone())
                                 .await;
+                            if let Err(e) = saved {
+                                ta_say::say!(
+                                    Warn,
+                                    "listener",
+                                    "Could not store a map picture ({})",
+                                    ta_db::describe_sqlx_error(&e)
+                                );
+                            }
                         }
                         Work::Chat(event) => {
                             let _turn = chats.lock().await;

@@ -2,7 +2,7 @@
 //! A write that the archive refuses for a moment. The receiver stays open, so
 //! what Telegram sends meanwhile waits in it. A reaction comes only once.
 use super::delivery::{bodies, endpoints, viewer};
-use super::files::{Slow, rich};
+use super::files::{Slow, preview, rich};
 use super::*;
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -351,6 +351,166 @@ async fn a_half_done_deletion_is_not_charged_twice() {
     assert_eq!(l.stats().operations_discarded, 1);
 }
 
+// The first try outlives the limiter's window. The message that is gone already
+// must not take a second place in the next one: its limit of one is for the other.
+#[tokio::test]
+async fn a_half_done_deletion_goes_on_after_the_window() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+        ("MASS_OPERATION_THRESHOLD", "1"),
+        ("MASS_OPERATION_WINDOW_SECONDS", "1"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let rows = (2..=3).map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+    let mut frames = l.subscribe();
+    sqlx::raw_sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE ON metadata WHEN NEW.value LIKE '%[3,%'
+         BEGIN SELECT RAISE(ABORT,'retry'); END",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let (tx, mut wire) = Wire::<2000, 50>::new(vec![delete(&[9]), delete(&[2, 3])]);
+    through(&mut l, &mut wire, async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        allow(&p).await;
+        drop(tx);
+    })
+    .await;
+    let left = "SELECT count(*) FROM messages";
+    assert_eq!(scalar(&p, left).await, 0);
+    let stats = l.stats();
+    assert_eq!((stats.deletions_received, stats.deletions_applied), (3, 2));
+    assert_eq!(stats.operations_discarded, 0);
+    // Nothing is told twice.
+    let ids = std::iter::from_fn(|| frames.try_recv().ok());
+    let ids: Vec<_> = ids.map(|f| f["data"]["message_id"].clone()).collect();
+    assert_eq!(ids, [2, 3]);
+}
+
+// The limiter blocks messages 3 and 4, and then the archive refuses the write for
+// message 5 in another chat. No new try counts the two again.
+#[tokio::test]
+async fn a_new_try_counts_no_blocked_deletion_twice() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "1"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut rows: Vec<_> = (2..=4).map(|id| new(msg(7, id, "row"))).collect();
+    rows.push(new(msg(8, 5, "row")));
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER refuse BEFORE INSERT ON metadata WHEN NEW.key LIKE 'listener:deletion:%:8'
+         BEGIN SELECT RAISE(ABORT,'retry'); END",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let (tx, mut wire) = Wire::<2000, 50>::new(vec![delete(&[2, 3, 4, 5])]);
+    through(&mut l, &mut wire, async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        allow(&p).await;
+        drop(tx);
+    })
+    .await;
+    const GONE: &str = "SELECT count(*) FROM messages WHERE is_deleted=1";
+    assert_eq!(scalar(&p, GONE).await, 2);
+    let stats = l.stats();
+    assert_eq!(
+        (stats.deletions_applied, stats.operations_discarded),
+        (2, 2)
+    );
+}
+
+// The edit is stored, and then the archive fails once more before the edit is
+// told. A new try finds nothing to change, so the edit goes out at once.
+#[tokio::test]
+async fn an_edit_is_told_when_the_archive_fails_right_after_it() {
+    let link = |url| {
+        let mut m = preview(2, None, None, url);
+        m.message = "second".into();
+        m
+    };
+    let file = |id| {
+        let mut m = doc(id);
+        m.message = "old".into();
+        m
+    };
+    let mut other = file(777);
+    other.message = "second".into();
+    let mut before = link("https://example.org/a");
+    before.message = "old".into();
+    let cases = [
+        // The new file's row cannot be read.
+        (
+            file(12345),
+            other,
+            "CREATE TRIGGER refuse AFTER UPDATE OF telegram_file_id ON media WHEN NEW.telegram_file_id='777'
+             BEGIN UPDATE media SET width='none' WHERE id=NEW.id; END",
+            "UPDATE media SET width=NULL",
+        ),
+        // The new state of the link preview cannot be stored.
+        (
+            before,
+            link("https://example.org/b"),
+            "CREATE TRIGGER refuse BEFORE INSERT ON message_snapshots
+             BEGIN SELECT RAISE(ABORT,'retry'); END",
+            "SELECT 1",
+        ),
+    ];
+    for (n, (old, edited, refuse, repair)) in cases.into_iter().enumerate() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = endpoints(200).await;
+        let cfg = config(&[
+            ("BACKUP_PATH", temp.path().to_str().unwrap()),
+            ("LISTEN_DELETIONS", "true"),
+            ("EVENT_WEBHOOK_ENABLED", "true"),
+            ("EVENT_WEBHOOK_METHOD", "PUT"),
+            ("EVENT_WEBHOOK_URL", &format!("{}/events", server.uri())),
+            ("EVENT_WEBHOOK_EVENTS", "message_edited,message_deleted"),
+        ]);
+        let (l, p) = setup(&cfg).await;
+        let mut l = l.with_delivery(viewer(&server)).unwrap();
+        // Somebody runs the queue, so the file is not fetched in turn.
+        let _downloads = l.file_downloads().unwrap();
+        l.apply(&mut Offline, &batch(vec![new(old)])).await.unwrap();
+        sqlx::raw_sql(refuse).execute(&p).await.unwrap();
+        let mut frames = l.subscribe();
+        let (tx, mut wire) = Wire::<2000, 50>::new(vec![edit(edited, 60)]);
+        through(&mut l, &mut wire, async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            allow(&p).await;
+            sqlx::raw_sql(repair).execute(&p).await.unwrap();
+            tx.send(batch(vec![delete(&[2])])).unwrap();
+            drop(tx);
+        })
+        .await;
+        let told = std::iter::from_fn(|| frames.try_recv().ok());
+        let told: Vec<_> = told.map(|f| f["type"].clone()).collect();
+        assert_eq!(told, ["edit", "delete"], "{n}");
+        let mut events = bodies(&server, "/events").await;
+        events.sort_by_key(|e| e["event"] != "message_edited");
+        let kinds: Vec<_> = events.iter().map(|e| e["event"].clone()).collect();
+        assert_eq!(kinds, ["message_edited", "message_deleted"], "{n}");
+        assert_eq!(events[0]["old_text"], "old", "{n}");
+        assert_eq!(events[0]["new_text"], "second", "{n}");
+        if n == 1 {
+            // The new try stored it.
+            assert_eq!(
+                scalar(
+                    &p,
+                    "SELECT count(*) FROM message_snapshots WHERE payload LIKE '%/b%'"
+                )
+                .await,
+                1
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_late_text_is_tried_again_and_shown_once() {
     let cfg = config(&[]);
@@ -387,12 +547,8 @@ async fn a_late_text_is_tried_again_and_shown_once() {
     assert_eq!(types, ["edit", "edit", "new_message"]);
 }
 
-// A charge of the deletion limiter lasts for its window. A new try after that
-// would charge the same deletion again.
 #[test]
-fn the_real_pauses_end_inside_the_deletion_window() {
+fn the_real_pauses_are_25_seconds() {
     let pauses = <ta_telegram::Listener<'_> as Source>::PAUSES;
     assert_eq!(pauses, [1., 2., 4., 8., 10.]);
-    let window = config(&[]).listener.mass_operation_window_seconds;
-    assert!(pauses.iter().sum::<f64>() < window as f64);
 }

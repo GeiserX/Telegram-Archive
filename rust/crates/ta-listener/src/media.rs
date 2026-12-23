@@ -289,17 +289,10 @@ impl Attachment {
                 ta_say::say!(Warn, "listener", "{}", Failure::NoFile);
                 return None;
             }
-            // A FloodWait has its line already, and the errors that end the
-            // listener are reported there, as with `ta_capture::download_failed`.
-            Err(Failure::Telegram(
-                Error::Flood { .. }
-                | Error::Stopped
-                | Error::Cancelled
-                | Error::WrongAccount
-                | Error::Unauthorized
-                | Error::CodeExpired
-                | Error::Store,
-            )) => return None,
+            // A FloodWait has its line already, and a closed connection is
+            // reported where the listener ends. Any other error can hit one
+            // file while the updates go on, so this is its only line.
+            Err(Failure::Telegram(Error::Flood { .. } | Error::Stopped)) => return None,
             Err(e) => {
                 ta_say::say!(Error, "listener", "Error downloading media: {e}");
                 return None;

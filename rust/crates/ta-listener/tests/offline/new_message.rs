@@ -1077,6 +1077,105 @@ async fn a_cut_edit_goes_out_whole() {
     assert_eq!(sent[1]["new_text"], "The north lot");
 }
 
+/// The requests for long texts, in the order they come. Each ends when the test
+/// says so.
+struct Turns {
+    replies: [t::Message; 2],
+    ends: [tokio::sync::Notify; 2],
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl ta_listener::Files for Turns {
+    async fn file(
+        &self,
+        _: (i64, i64),
+        _: &ta_telegram::Download,
+        _: Option<&Document>,
+        _: &std::path::Path,
+    ) -> std::result::Result<(), ta_listener::DownloadFailure> {
+        unreachable!()
+    }
+    async fn still(
+        &self,
+        _: (i64, i64),
+        _: &ta_telegram::Download,
+        _: Option<&Document>,
+    ) -> Option<Vec<u8>> {
+        None
+    }
+    async fn whole(&self, _: (i64, i64)) -> ta_telegram::Result<Option<t::Message>> {
+        let turn = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ends[turn].notified().await;
+        Ok(Some(self.replies[turn].clone()))
+    }
+}
+
+/// Telegram dates an edit to the second, so a second edit can carry the same
+/// time. The answer for the first one belongs to its own event only, whichever
+/// answer comes first, and also when the second edit came whole.
+#[tokio::test]
+async fn a_late_text_never_replaces_another_edit_of_the_same_second() {
+    for (part, order) in [(true, vec![0, 1]), (true, vec![1, 0]), (false, vec![0])] {
+        let server = hook(204).await;
+        let cfg = settings(&server, ALL, &[]);
+        let db = sqlite().await;
+        let Database::Sqlite(pool) = db.clone() else {
+            unreachable!()
+        };
+        let mut l = live(&db, &cfg).await;
+        let downloads = l.file_downloads().unwrap();
+        let named = envelope(vec![new(hello(2, USER))], vec![user(USER, "Test User")]);
+        l.apply(&mut Offline, &named).await.unwrap();
+        let place = |text, part| {
+            let (mut m, peer) = (rich(2, text, part, Some(60)), hello(2, USER));
+            (m.peer_id, m.from_id) = (peer.peer_id, peer.from_id);
+            m
+        };
+        let files = Turns {
+            replies: [place("The north lot", false), place("The south lot", false)],
+            ends: Default::default(),
+            asked: Default::default(),
+        };
+        let second = if part { "The south" } else { "The south lot" };
+        let mut feed = Open::new([
+            vec![edit(place("The north", true), 60)],
+            vec![edit(place(second, part), 60)],
+            vec![new(hello(3, USER))],
+        ]);
+        let checks = async {
+            // The updates are all stored before the first answer comes. The last
+            // one has no name, so its own event waits.
+            while scalar(&pool, "SELECT count(*) FROM messages").await < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for &turn in &order {
+                files.ends[turn].notify_one();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let row = "SELECT text FROM messages WHERE id=2";
+            let text: String = sqlx::query_scalar(row).fetch_one(&pool).await.unwrap();
+            assert_eq!(text, "The south lot", "{part} {order:?}");
+            events(&server, 3).await
+        };
+        let mut client = Offline;
+        let sent = tokio::select! {
+            r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+            () = downloads.run(&files) => unreachable!(),
+            sent = checks => sent,
+        };
+        let edits = sent.iter().filter(|e| e["event"] == "message_edited");
+        let edits: Vec<_> = edits
+            .map(|e| [&e["old_text"], &e["new_text"]].map(|t| t.as_str().unwrap()))
+            .collect();
+        let edited = [["hello", "The north lot"], ["The north", "The south lot"]];
+        assert_eq!(edits, edited, "{part} {order:?}");
+        let cuts = "SELECT count(*) FROM metadata WHERE key LIKE 'listener_rich:%'";
+        assert_eq!(scalar(&pool, cuts).await, 0);
+        let versions = "SELECT count(*) FROM message_versions WHERE message_id=2";
+        assert_eq!(scalar(&pool, versions).await, 2);
+    }
+}
+
 /// Two requests for one person: each ends when the test says so, one
 /// without a name and the other with one.
 struct Pair {
