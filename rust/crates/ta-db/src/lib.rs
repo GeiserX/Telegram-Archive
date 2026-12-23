@@ -232,8 +232,8 @@ impl Error {
     }
 }
 
-/// The SQLite result code of a SQLite error. A PostgreSQL SQLSTATE is not one.
-/// The SQLite result code, with its extended bits.
+/// The SQLite result code of a SQLite error, with its extended bits. A
+/// PostgreSQL SQLSTATE is not one.
 pub fn sqlite_code(error: &sqlx::Error) -> Option<i32> {
     let sqlx::Error::Database(error) = error else {
         return None;
