@@ -7,6 +7,9 @@ use ta_telegram::{
     tl::{Deserializable, Serializable},
 };
 
+#[cfg(unix)]
+mod refused;
+
 fn document(id: i64, mime: &str, size: i64) -> e::Document {
     t::Document {
         id,

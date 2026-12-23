@@ -131,7 +131,8 @@ pub trait Storage {
     fn set_first_name(&mut self, id: i64, name: &str) -> Result<()>;
     /// Upsert by (account, chat, id), using [`Message::merge_into`] on
     /// conflict. Skip unchanged rows. Keep any unrelated archive columns.
-    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()>;
+    /// Return the IDs the database refused for their value.
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<Vec<i64>>;
     /// Return all rows for this message, irrespective of id or type.
     fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>>;
     /// Upsert by (account, opaque media id), retaining unrelated columns.
@@ -237,7 +238,7 @@ impl Storage for MemoryStore {
         Ok(())
     }
 
-    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()> {
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<Vec<i64>> {
         let rows = self.messages.entry(key).or_default();
         for message in messages {
             if let Some(old) = rows.get_mut(&message.id) {
@@ -246,7 +247,7 @@ impl Storage for MemoryStore {
                 rows.insert(message.id, message);
             }
         }
-        Ok(())
+        Ok(vec![])
     }
 
     fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>> {

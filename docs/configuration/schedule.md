@@ -81,11 +81,13 @@ The listener does not see everything, so the full pass is still needed:
 !!! tip "Use day names"
     In the day-of-week field, `0` means Monday, not Sunday as in crontab. Names such as `mon`, `sun` or `mon-fri` avoid the confusion.
 
-The schedule uses the local time of the backup process. The images run in UTC unless you set `TZ` on the backup service. [`VIEWER_TIMEZONE`](../reference/environment-variables.md#viewer_timezone) does not change it. The stock compose file passes the whole `.env` to the backup service, so one line there is enough:
+The schedule uses the local time of the backup process. `TZ` is a zone name, such as `Europe/Berlin`, or the full path of a zone file. Without `TZ`, the schedule follows `/etc/localtime`. The images run in UTC unless you set `TZ` on the backup service or mount your own `/etc/localtime`. [`VIEWER_TIMEZONE`](../reference/environment-variables.md#viewer_timezone) does not change it. The stock compose file passes the whole `.env` to the backup service, so one line there is enough:
 
 ```bash
 TZ=Europe/Berlin
 ```
+
+With the stock Compose file, a `TZ` exported in your shell wins over `.env` for the viewer only, so keep both equal. Otherwise the viewer converts the backup's local times with the wrong zone.
 
 A run that starts late, for example after the machine was asleep, still runs if it is less than 3600 seconds late. Several missed runs collapse into one. With the daily default, a pass missed by more than an hour waits for the next day. When a tick arrives while a backup is still running, the scheduler skips that tick and logs a warning.
 
@@ -98,7 +100,7 @@ Check these settings before you start the backup. At `LOG_LEVEL=INFO`, `DEBUG` o
 | Setting | What it can remove |
 | --- | --- |
 | `DELETION_MODE=hard` | Messages that Telegram reports as deleted, including their history and media. Use `soft` to keep and mark them. |
-| `EXCLUDE_DELETE_EXISTING=true` | Archived data for [excluded chats](choosing-chats.md). |
+| `EXCLUDE_DELETE_EXISTING=true` | Archived data for the chats whose exact ID is in an [exclude list](choosing-chats.md). |
 | `SKIP_MEDIA_DELETE_EXISTING=true` | Previously downloaded media for chats in `SKIP_MEDIA_CHAT_IDS`. |
 | `YOUTUBE_VIDEOS_DELETE_EXISTING=true` | Saved YouTube previews when `DOWNLOAD_YOUTUBE_VIDEOS=false`. |
 
@@ -211,15 +213,37 @@ Each run still checks the window of every chat. After all chats are backed up, t
 
 Only the chats that this run backed up take part. A chat that leaves `CHAT_IDS` or is excluded keeps its place, and continues from there if it comes back. A chat added to the selection has never finished a check, so it goes first. Each account keeps its own progress per chat.
 
-The progress is saved after every request. If the run stops, for example after a crash, at most 100 messages are checked again. If Telegram asks for a longer wait than the [retry](#rate-limits-and-retries) allows, the rotation stops for this run, and the next run continues from the same message. Any other error skips that request's 100 messages, the same way the window pass does: the check carries on below them, the run log counts them, and the next pass of that chat tries them again. A database error for one chat keeps its progress, and the other chats still get the rest of the budget.
+The progress is saved after every request. If the run stops, for example after a crash, at most 100 messages are checked again. If Telegram asks for a longer wait than the [retry](#rate-limits-and-retries) allows, the rotation stops for this run, and the next run continues from the same message. Any other error skips that request's 100 messages, the same way the window pass does: the check carries on below them, the run log counts the failed request, and the next pass of that chat tries them again. A database error for one chat keeps its progress, and the other chats still get the rest of the budget.
 
-The run log ends the step with one line, for example:
+The run log ends the step with one line for each account. It counts the window check and the rotation together, for example:
 
 ```text
-Older-message rotation: re-checked 20000 older messages in 3 chat(s), 2 deleted, 5 updated; 1 chat(s) finished a pass, 40 of 120 have not finished one yet
+Message reconciliation checked 23500, edited 5, deleted 2, unknown 0, skipped chats 0, failed batches 0, deferred 0, rotation flood false.
 ```
 
-When a request failed, the line adds `N skipped after errors, re-checked next pass`. The count "have not finished one yet" covers only the chats this run backs up. When it reaches 0, each of those chats has finished one check. Messages of a skipped request, and ids that a misaligned answer from Telegram left out, wait for that chat's next check. A message that leaves the window while its chat's check is under way, above the point the check has reached, waits for the next check of that chat. The window pass checked it until then.
+| Count | Meaning |
+|---|---|
+| `checked` | Messages the run asked Telegram about, failed requests included. |
+| `unknown` | Messages with no clear answer. They stay as they are. |
+| `skipped chats` | Chats that this run did not back up in full or could not find again, so it did not check them. |
+| `failed batches` | Steps that failed. Most are requests of up to 100 messages. |
+| `deferred` | Chats whose reaction check waits for a later run. |
+| `rotation flood` | `true` when Telegram asked for a longer wait and the rotation stopped for this run. |
+
+The line does not say how many chats have finished a full check. Most failures have their own line above it, with the cause:
+
+| Line in the log | What it means |
+|---|---|
+| `Error syncing batch for chat:` | The window check skipped a request. |
+| `Older-message rotation: skipped a batch after an error:` | The rotation skipped a request. |
+| `Older-message rotation stopped for this run:` | Telegram asked for a longer wait. The next run continues from the same message. |
+| `Error checking the reactions of a chat:` | New reactions of this chat could not be stored. |
+| `Error checking a chat:` | The rest of this chat's check was skipped. |
+| `Error checking older messages of a chat:` | The rotation ended early in this chat. Its progress is kept. |
+
+Some failures show only in the counts: a reaction request that Telegram refused, deletions that the run could not confirm, and a chat that it could not find again. If the whole step fails, `Error checking for deleted and edited messages:` with the cause takes the place of the line with the counts.
+
+Messages of a skipped request, and ids that a misaligned answer from Telegram left out, wait for that chat's next check. A message that leaves the window while its chat's check is under way, above the point the check has reached, waits for the next check of that chat. The window pass checked it until then.
 
 **How to size it.** Telegram takes about 100 seconds per 1000 messages, so 20,000 messages add about 35 minutes to a run for each account. Size it per account: to re-check an account's history once per period, divide its messages older than the window by the number of runs in that period, and use the largest result. `Total messages` at the end of a run counts every account together, so split it first. For example, an account with 1,500,000 older messages and one run a day re-checks every message once a month with about 50,000 per run, which adds about 85 minutes. With a run every 6 hours, 12,500 per run is enough, about 20 minutes each. Each account adds its own time, so two accounts that each use the whole budget take twice as long. An account with fewer older messages than the budget gets a full check on every run. Because a request counts as 100 (step 2), an archive with many small chats takes more runs per cycle than this division gives. The window's messages come on top of this.
 

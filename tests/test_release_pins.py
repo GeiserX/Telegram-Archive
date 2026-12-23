@@ -60,7 +60,7 @@ def test_shipped_image_pins_match_the_released_version():
 def test_legacy_migration_script_stays_on_a_python_image():
     pins = _pins("scripts/migrate-sqlite-to-postgres.py")
     assert len(pins) == 2
-    assert {tag for _, _, tag in pins} == {"9.14.2"}
+    assert {tag for _, _, tag in pins} == {"9.16.2"}
 
 
 def test_pins_name_only_the_two_image_repositories():

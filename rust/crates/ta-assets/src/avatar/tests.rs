@@ -4,6 +4,9 @@ use crate::tests::{archive, unexpected, write};
 use ta_config::Config;
 use ta_telegram::tl::{Deserializable, Serializable};
 
+#[cfg(unix)]
+mod refused;
+
 async fn fixture(root: &Path) -> (Database, sqlx::SqlitePool, Config) {
     let (db, pool) = archive().await;
     sqlx::raw_sql(

@@ -349,10 +349,16 @@ impl<S: Storage> Run<'_, S> {
     fn flush(&mut self, chat: &mut Chat) -> Result<()> {
         let batch = std::mem::take(&mut chat.messages);
         let full = batch.len() >= self.options.batch_size.max(1);
+        let mut refused = vec![];
         if !self.options.dry_run && !batch.is_empty() {
-            self.db.upsert_messages(chat.key, batch)?;
+            refused = self.db.upsert_messages(chat.key, batch)?;
+            chat.stats.messages -= refused.len();
         }
         for (position, pending) in chat.media.drain(..) {
+            // As in 9.x, the file of a refused message stays out with it.
+            if refused.contains(&pending.row.message_id) {
+                continue;
+            }
             let outcome = pending.save(
                 self.db,
                 chat.key,
@@ -413,7 +419,8 @@ impl<S: Storage> Run<'_, S> {
                 }
                 // Never cross a rejected ID. A trailing rejection is still
                 // reachable from the last successfully imported message.
-                if chat.minimum == Some(1)
+                if stats.messages > 0
+                    && chat.minimum == Some(1)
                     && chat
                         .first_rejected
                         .is_none_or(|id| id > stats.max_message_id)

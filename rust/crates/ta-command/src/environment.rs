@@ -7,22 +7,42 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
+use ta_config::v10::{Loaded, Role};
 
+use crate::{Command, HandlerResult};
+
+/// The settings of one invocation: [crate::run] consumes them. Build a new
+/// one for the next command.
 #[derive(Default)]
 pub struct Environment {
     values: BTreeMap<String, String>,
-    discover_from: Option<PathBuf>,
+    source: Source,
+}
+
+/// Where the values came from. A loaded configuration is final, so it never
+/// takes a .env file on top.
+#[derive(Default)]
+enum Source {
+    #[default]
+    Given,
+    /// Look for a .env file from this folder upwards at startup.
+    Dotenv(PathBuf),
+    /// The loader has read every source. These are its warnings.
+    Loaded {
+        all: Vec<String>,
+        database: Vec<String>,
+    },
 }
 
 impl Environment {
     /// Use the process environment and defer dotenv discovery until startup.
     pub fn process() -> Self {
-        Self::from_map(
+        Self::with_dotenv(
             env::vars_os().filter_map(|(k, v)| {
                 Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))
             }),
+            ".",
         )
-        .with_dotenv_from(".")
     }
 
     /// An isolated invocation. No implicit environment reads or file discovery.
@@ -34,13 +54,51 @@ impl Environment {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
-            discover_from: None,
+            source: Source::Given,
         }
     }
 
-    pub fn with_dotenv_from(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.discover_from = Some(directory.into());
-        self
+    /// The given values, and the nearest .env file from `directory` upwards
+    /// for the names they leave out.
+    pub fn with_dotenv(
+        values: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+        directory: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            source: Source::Dotenv(directory.into()),
+            ..Self::from_map(values)
+        }
+    }
+
+    /// The settings and the warnings of a loaded configuration. [crate::run]
+    /// prints those warnings, so the caller must not.
+    pub fn from_loaded(loaded: &Loaded) -> Self {
+        Self {
+            source: Source::Loaded {
+                all: loaded.report.warnings.clone(),
+                database: loaded.database_warnings(),
+            },
+            ..Self::from_map(loaded.effective())
+        }
+    }
+
+    /// The loader's warnings that apply to this command: none for help, and
+    /// only those about the database for a migration. Given values go through
+    /// the loader's own validation here, so both ways to start report the same.
+    pub(crate) fn warnings(&self, command: &HandlerResult<Option<Command>>) -> Vec<String> {
+        if matches!(command, Ok(None)) {
+            return vec![];
+        }
+        let database_only = matches!(command, Ok(Some(Command::Migrate { .. })));
+        match &self.source {
+            Source::Loaded { database, .. } if database_only => database.clone(),
+            Source::Loaded { all, .. } => all.clone(),
+            Source::Given | Source::Dotenv(_) => {
+                Loaded::from_values(Role::Backup, self.values.clone(), database_only)
+                    .report
+                    .warnings
+            }
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -51,6 +109,7 @@ impl Environment {
         &self.values
     }
 
+    /// Select and create the folders of `--data-dir`.
     pub(crate) fn data_dir(&mut self, path: &str) -> Result<(), (PathBuf, io::Error)> {
         let (backup, session) =
             data_dir_paths(path).map_err(|error| (PathBuf::from(path), error))?;
@@ -62,32 +121,20 @@ impl Environment {
         fs::create_dir_all(&session).map_err(|error| (session, error))
     }
 
-    /// An invocation-local copy for backfill-topics. Both the cursor reset
-    /// and its follow-up backup see these overrides; later commands on the
-    /// caller's Environment do not.
-    pub(crate) fn topics(&self, chat_id: String) -> Self {
-        let mut values = self.values.clone();
+    /// The settings of backfill-topics: only this chat, and only its history.
+    pub(crate) fn topics(&mut self, chat_id: String) {
         for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
-            values.insert(key.into(), "false".into());
+            self.values.insert(key.into(), "false".into());
         }
-        values.insert("CHAT_IDS".into(), chat_id);
-        Self {
-            values,
-            discover_from: None,
-        }
+        self.values.insert("CHAT_IDS".into(), chat_id);
     }
 
-    // Keep discovery pending until it succeeds or is disabled, so a failed
-    // startup (unreadable or invalid UTF-8 .env) is retried by the next run.
     pub(crate) fn load_defaults(&mut self, err: &mut dyn io::Write) -> io::Result<()> {
-        let Some(start) = self.discover_from.clone() else {
+        let Source::Dotenv(start) = &self.source else {
             return Ok(());
         };
-        let result = self.discover(start, err);
-        if result.is_ok() {
-            self.discover_from = None;
-        }
-        result
+        let start = start.clone();
+        self.discover(start, err)
     }
 
     fn discover(&mut self, start: PathBuf, err: &mut dyn io::Write) -> io::Result<()> {

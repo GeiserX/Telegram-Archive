@@ -200,7 +200,7 @@ impl Storage for HtmlStore {
     fn set_first_name(&mut self, _: i64, _: &str) -> Result<()> {
         panic!("HTML cannot supply user identities")
     }
-    fn upsert_messages(&mut self, key: ChatKey, rows: Vec<Message>) -> Result<()> {
+    fn upsert_messages(&mut self, key: ChatKey, rows: Vec<Message>) -> Result<Vec<i64>> {
         self.batches.push(rows.iter().map(|row| row.id).collect());
         if self.fail_batch == Some(self.batches.len()) {
             return Err(Error::Storage("interrupted batch".into()));

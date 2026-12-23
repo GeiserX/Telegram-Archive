@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use ta_db::Database;
+use ta_db::{Database, clean};
 use ta_messages::{CUSTOM_EMOJI_DIR, custom_emoji_file_name};
 use ta_telegram::{
     Backup, Download, Error, FileOutcome, Result as Rpc,
@@ -236,7 +236,9 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
     counts: &mut Counts,
     below: i32,
 ) -> Result<(), sqlx::Error> {
-    let mime = doc.mime_type.to_ascii_lowercase();
+    let pg = db.is_postgres();
+    let mut mime = doc.mime_type.to_ascii_lowercase();
+    clean::fix(pg, &mut mime, 100);
     let name = custom_emoji_file_name(doc.id, &mime);
     let mut dimensions = (None, None);
     let mut alt = None;
@@ -245,7 +247,8 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
         match attr {
             e::DocumentAttribute::CustomEmoji(a) => {
                 if !a.alt.is_empty() {
-                    alt = Some(a.alt.chars().take(64).collect::<String>());
+                    let short: String = a.alt.chars().take(64).collect();
+                    alt = Some(clean::text(pg, &short, 64).into_owned());
                 }
                 color = a.text_color;
             }

@@ -3,7 +3,7 @@ use chrono::{NaiveDateTime, Utc};
 use jiff::civil::DateTime;
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::time::Duration;
-use ta_db::Database;
+use ta_db::{Database, clean};
 use ta_import::{Error, Result};
 
 pub(crate) type Sql<T> = sqlx::Result<T>;
@@ -15,6 +15,20 @@ pub(crate) fn storage_error() -> Error {
 
 pub(crate) fn checked<T, U: TryFrom<T>>(value: T) -> Sql<U> {
     U::try_from(value).map_err(|_| sqlx::Error::Protocol("archive number out of range".into()))
+}
+
+/// As 9.x, a row that PostgreSQL refuses is left out and the import goes on.
+/// Only for a transaction with no other write: PostgreSQL then ends it empty.
+pub(crate) fn unless_refused<T>(result: Sql<T>, left_out: T, what: &str) -> Sql<T> {
+    let Some(code) = result.as_ref().err().and_then(clean::refusal) else {
+        return result;
+    };
+    ta_say::say!(
+        Warn,
+        "telegram_import",
+        "The database refused {what}: {code}"
+    );
+    Ok(left_out)
 }
 
 // SQLite DATETIME text as 9.x writes it; PostgreSQL uses native timestamps.
@@ -43,6 +57,12 @@ pub(crate) fn civil(value: NaiveDateTime) -> Sql<DateTime> {
 pub(crate) enum Tx {
     Lite(Transaction<'static, Sqlite>),
     Pg(Transaction<'static, Postgres>),
+}
+
+impl Tx {
+    pub(crate) fn pg(&self) -> bool {
+        matches!(self, Self::Pg(_))
+    }
 }
 
 // Both drivers understand numbered parameters. Keep all SQL static.

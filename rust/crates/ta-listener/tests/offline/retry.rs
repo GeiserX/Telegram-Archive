@@ -2,7 +2,7 @@
 //! A write that the archive refuses for a moment. The receiver stays open, so
 //! what Telegram sends meanwhile waits in it. A reaction comes only once.
 use super::delivery::{bodies, endpoints, viewer};
-use super::files::{Slow, preview, rich};
+use super::files::{Open, Slow, preview, rich};
 use super::*;
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -546,6 +546,141 @@ async fn a_late_text_is_tried_again_and_shown_once() {
     };
     // The edit with the cut text, then the whole text.
     assert_eq!(types, ["edit", "edit", "new_message"]);
+}
+
+/// The webhook of a cut text waits until the archive has the whole one.
+/// A chat excluded since then gets nothing new, so its event has the cut text.
+#[tokio::test]
+async fn a_late_text_reaches_the_webhook_after_a_failed_write() {
+    for (exclude, text) in [("", "The north lot"), ("-7", "The north")] {
+        let server = endpoints(200).await;
+        let cfg = config(&[
+            ("EVENT_WEBHOOK_ENABLED", "true"),
+            ("EVENT_WEBHOOK_METHOD", "PUT"),
+            ("EVENT_WEBHOOK_URL", &format!("{}/events", server.uri())),
+            ("EVENT_WEBHOOK_EVENTS", "message_new"),
+            // It means chat 7 once the archive has that chat and reads it again.
+            ("GLOBAL_EXCLUDE_CHAT_IDS", exclude),
+        ]);
+        let (l, p) = setup(&cfg).await;
+        // With a name for the sender, the event waits for the text alone.
+        sqlx::query(
+            "INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+         VALUES(1,7,'7','private','Test User',0)",
+        )
+        .execute(&p)
+        .await
+        .unwrap();
+        let mut l = l.with_delivery(viewer(&server)).unwrap();
+        let reload = l.scope_reload();
+        let mut files = Slow::new(0);
+        files.texts = vec![rich(2, "The north lot", false, None)];
+        let downloads = l.file_downloads().unwrap();
+        let (_tx, mut wire) = Wire::<2000, 50>::new(vec![new(rich(2, "The north", true, None))]);
+        let checks = async {
+            files.starts(1).await;
+            if exclude.is_empty() {
+                let mut failed = refuse(&p, "text", 2).await;
+                files.permits.add_permits(1);
+                fails_again(&mut failed).await;
+                assert!(bodies(&server, "/events").await.is_empty());
+                allow(&p).await;
+            } else {
+                assert!(bodies(&server, "/events").await.is_empty());
+                reload.request();
+                files.permits.add_permits(1);
+            }
+            loop {
+                let events = bodies(&server, "/events").await;
+                if !events.is_empty() {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let mut client = Offline;
+        let events = tokio::select! {
+            end = l.drive(&mut wire, &mut client, pending()) => panic!("the listener ended: {end:?}"),
+            () = downloads.run(&files) => unreachable!(),
+            done = tokio::time::timeout(Duration::from_secs(120), checks) => done.unwrap(),
+        };
+        assert_eq!(events[0]["text"], text);
+    }
+}
+
+/// An edit removes the text before the rest of it comes, also in the same
+/// second. The rest then goes neither into the archive nor into an event.
+#[tokio::test]
+async fn the_rest_of_a_removed_text_goes_nowhere() {
+    for (at, removed) in [(None, 70), (Some(60), 70), (Some(60), 60)] {
+        let case = format!("{at:?} {removed}");
+        let server = endpoints(200).await;
+        let cfg = config(&[
+            ("EVENT_WEBHOOK_ENABLED", "true"),
+            ("EVENT_WEBHOOK_METHOD", "PUT"),
+            ("EVENT_WEBHOOK_URL", &format!("{}/events", server.uri())),
+            ("EVENT_WEBHOOK_EVENTS", "message_new,message_edited"),
+        ]);
+        let (l, p) = setup(&cfg).await;
+        // With a name for the sender, the events wait for the text alone.
+        sqlx::query(
+            "INSERT INTO chats(account_id,id,ref,type,first_name,last_synced_message_id)
+             VALUES(1,7,'7','private','Test User',0)",
+        )
+        .execute(&p)
+        .await
+        .unwrap();
+        let mut l = l.with_delivery(viewer(&server)).unwrap();
+        let mut files = Slow::new(0);
+        files.texts = vec![rich(2, "The north lot", false, at)];
+        let downloads = l.file_downloads().unwrap();
+        let cut = rich(2, "The north", true, at);
+        let first = match at {
+            None => vec![new(cut)],
+            Some(at) => vec![new(msg(7, 2, "old")), edit(cut, at)],
+        };
+        let gone = edit(msg(7, 2, ""), removed);
+        let mut feed = Open::new([first, vec![gone], vec![new(msg(7, 3, "later"))]]);
+        // The events of message 2 in order, once `count` have come.
+        let told = async |count: usize| {
+            loop {
+                let mut events = bodies(&server, "/events").await;
+                if events.len() >= count {
+                    events.retain(|e| e["message_id"] == 2);
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let before = usize::from(at.is_some());
+        let checks = async {
+            files.starts(1).await;
+            // Message 3 waits for nothing, so its event shows that all is stored.
+            assert_eq!(told(before + 1).await.len(), before, "{case}");
+            files.permits.add_permits(1);
+            told(before + 3).await
+        };
+        let mut client = Offline;
+        let sent = tokio::select! {
+            end = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {end:?}"),
+            () = downloads.run(&files) => unreachable!(),
+            done = tokio::time::timeout(Duration::from_secs(120), checks) => done.unwrap(),
+        };
+        // The first event has the text that arrived.
+        let arrived = if at.is_none() { "text" } else { "new_text" };
+        let [first, second] = &sent[before..] else {
+            panic!("{case}: {sent:?}")
+        };
+        assert_eq!(first[arrived], "The north", "{case}");
+        assert_eq!(second["event"], "message_edited", "{case}");
+        assert_eq!(second["old_text"], "The north", "{case}");
+        assert_eq!(second["new_text"], "", "{case}");
+        let row = "SELECT text FROM messages WHERE id=2";
+        let text: String = sqlx::query_scalar(row).fetch_one(&p).await.unwrap();
+        assert_eq!(text, "", "{case}");
+        let cuts = "SELECT count(*) FROM metadata WHERE key LIKE 'listener_rich:%'";
+        assert_eq!(scalar(&p, cuts).await, 0, "{case}");
+    }
 }
 
 #[test]

@@ -10,9 +10,11 @@ See [Upgrading](operations/upgrading.md) for the steps for each release.
 
 [Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)
 
-Archive-TG runs the backup and viewer as one native program. The images keep their names, `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer`. SQLite and PostgreSQL stay at archive revision 044.
+Archive-TG runs the backup and viewer as one native program. The Docker images keep their names, `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer`. SQLite and PostgreSQL stay at archive revision 044.
 
-**Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`. An install on `:latest` moves to 10.0 on its next update.
+**Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`.
+
+**Image tags:** `latest` stays on 9.x at first and moves to 10.x in a later step. To get 10.0, use the `10` or `10.0.0` tag.
 
 The Community Applications templates now pin `:9`, but Unraid keeps each installed container's saved template, so that change only affects new installs. See [Unraid](operations/upgrading.md#unraid-100).
 
@@ -21,9 +23,51 @@ The Community Applications templates now pin `:9`, but Unraid keeps each install
 - Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. It takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
 - Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
 - Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
-- The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
+- The viewer returns UTC timestamps and JSON booleans (`edit_hide` stays `0`, `1` or `null` on message routes and is a boolean in the `/ws/updates` `edit` frame). Update API clients before switching the server.
+- `POST /api/push/subscribe` now refuses subscription keys that cannot encrypt with HTTP 400 `Invalid subscription keys`. Scripts that previously sent placeholder keys must send real browser keys.
 - Requests to an event webhook, a transcription server, a single sign-on provider or a push service carry `User-Agent: Archive-TG/<version>`. 9.x sent the name of its Python library, so change any firewall rule that allows only that name.
-- PyPI publishes the same native CLI and viewer as `archive-tg` and `telegram-archive` throughout 10.x. Upgrade an existing installation under its current name. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
+- The PyPI package `telegram-archive` now holds the native CLI and viewer, with both command names. Upgrade it in place. The new package `archive-tg` has no files of its own and installs the same version of `telegram-archive`. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
+
+## [9.16.2] - 2026-12-22
+
+A backup to PostgreSQL no longer stops at a single message it cannot store. No database migration is needed.
+
+### Fixed
+
+- **One message no longer holds up a chat.** Text and numbers from Telegram are now fitted to the database before they are saved, in backups, live capture, gap filling and imports. If the database still refuses a message, only that message is left out. The log then shows its number and the kind of error, and never its text.
+- **A chat that had stopped catches up by itself.** The next backup goes on where the chat stopped. A message that an older version had already passed over stays missing. To look for it, run `fill-gaps -t 1` for that chat, which can take long in a chat with many deleted messages.
+- **Moving an archive from SQLite to PostgreSQL, and `merge`, copy every row.** Before, one value that only SQLite accepts could stop the copy.
+- **A very long imported text is stored on PostgreSQL.** When it is too long for the search index, its first 100,000 characters are kept and the log says so.
+- **Error lines about a refused value show the kind of error only.** They could quote a part of the message before.
+- No migration, no new setting and no new dependency. SQLite archives store what they stored before.
+
+## [9.16.1] - 2026-12-22
+
+### Security
+
+- **Sender details follow the account.** In an archive with several accounts, a login limited to some accounts or chats, and a share link, now see a sender's name, username, "deleted account" date and photo only as the message's own account stored them. The name stored with the message comes first, then the private chat that account has with the sender. A sender it stored nothing about shows as `User <id>` in the viewer and "Unknown" in an export, with initials in place of a photo. This covers the chat, the search inside a chat, the jump to a date, the pinned list, reply quotes, the media gallery, the chat list, both exports, push notifications and every photo link.
+- **Names written by a backup follow the account too.** "Forwarded from X" and "X was added to the group" use a name the backing-up account knows, with no extra request to Telegram. If it knows none, the forward has no name and the line says "Someone". Lines stored earlier keep their text, because the archive did not record where their names came from.
+- A photo that can differ between logins is now confirmed only by its ETag, never by its date.
+- Logins without a limit, and archives with one account, see exactly what they saw before.
+- **The logs no longer show parts of the database password.** When the password in `DATABASE_URL` holds a character that must be percent-encoded, such as `/`, `?`, `#` or `@`, a part of it can be read as the host, the port or the database name. The container start, the viewer's live updates, the database health check, `migrate`, `scripts/migrate-sqlite-to-postgres.py` and `scripts/migrate_media_paths.py` could then print that part in an error. They now print the kind of error and what to do: percent-encode the password, or use the `POSTGRES_*` settings. When the address is clear, the reason still shows, for example a wrong password or a refused connection.
+- An `EVENT_WEBHOOK_URL` that cannot be read now switches the webhook off with a warning. Before, the start stopped with an error that could quote the user name and password in it.
+- No migration, no new setting and no new dependency. Some older messages can lose a name for limited logins, because versions before 7.28 stored no name with the message.
+
+### Changed
+
+- **The start line can leave out the server.** With an unencoded `@` in the password of `DATABASE_URL`, the container still connects as before. Its log now says "Connecting to PostgreSQL at the server in DATABASE_URL..." and does not name the host and port. Percent-encode the `@` as `%40` to see them again.
+
+## [9.16.0] - 2026-12-22
+
+An automation can start when a message arrives: the event webhook can now fire for new messages. No database migration is needed.
+
+### Added
+- **The event webhook can fire for new messages.** Add `message_new` to `EVENT_WEBHOOK_EVENTS`, and it fires when the listener archives a new message. It is off by default: a webhook that names no events still fires only for edits and deletions. The list replaces the default, so name every event you want. Delivery is best effort (3 attempts, no redelivery), and messages that only the scheduled backup stored do not fire it. See [Act on new messages in one chat](configuration/event-webhook.md#act-on-new-messages-in-one-chat). (#1040)
+- **Webhook bodies can tell your own messages apart.** The new `{is_outgoing}` placeholder is `1` for a message the archive's own account sent and `0` otherwise, for all three events. (#1040)
+
+### Changed
+- **The default webhook body has one new field.** It carries `is_outgoing` as a number. (#1040)
+- Update FastAPI, qrcode, ruff and Uvicorn. (#1019)
 
 ## [9.15.1] - 2026-12-19
 

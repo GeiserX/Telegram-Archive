@@ -9,6 +9,9 @@ use super::super::{
 use super::*;
 #[path = "killed.rs"]
 mod killed;
+#[cfg(unix)]
+#[path = "refused.rs"]
+mod refused;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use ta_telegram::{mock::Mock, tl::Deserializable};
 
@@ -2144,6 +2147,71 @@ async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
     // A queue that can not be read still ends the run.
     sql(&db, "ALTER TABLE media RENAME TO held").await;
     assert!(p.drain(&Chats(None), 1).await.is_err());
+}
+
+/// Another program holds the write lock for all of chat 7. As in 9.16.2
+/// (telegram_backup.py:3105-3107), chat 8 still gets its file.
+#[tokio::test]
+async fn a_lock_that_outlasts_one_chat_leaves_the_next_to_the_retry_pass() {
+    struct Busy {
+        other: sqlx::SqlitePool,
+        held: tokio::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Sqlite>>>,
+    }
+    impl Source for Busy {
+        async fn lookup(&self, chat: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let mut held = self.held.lock().await;
+            if chat == 7 {
+                *held = Some(self.other.begin_with("BEGIN IMMEDIATE").await.unwrap());
+            } else {
+                held.take().unwrap().rollback().await.unwrap();
+            }
+            let mut m = document(41, 3);
+            m.peer_id = PeerId::user(chat).unwrap().into();
+            Ok([(1, Some(m))].into())
+        }
+    }
+    impl Transfer for Busy {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.db", dir.path().display());
+    let own = archive(&url).await;
+    sql(
+        &own,
+        "UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='document',file_size=NULL
+           WHERE account_id=1;",
+    )
+    .await;
+    let db = Database::connect_with_timeout(&url, 0.01).await.unwrap();
+    let Database::Sqlite(other) = &own else {
+        unreachable!()
+    };
+    let source = Busy {
+        other: other.clone(),
+        held: Default::default(),
+    };
+    let cfg = config(&dir);
+    let log = ta_say::capture();
+    let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 1));
+    assert_eq!(
+        attempts(&db).await,
+        [("v".into(), 0, 0), ("w".into(), 1, 0)]
+    );
+    let line = "ERROR - telegram_archive.telegram_backup - Error retrying pending media for chat: \
+        the archive database is locked by another program";
+    let said = log.take();
+    assert!(said.iter().any(|l| l == line), "{said:?}");
+    db.close().await;
+    own.close().await;
 }
 
 /// The old caption can not be stored as a version, so it stays in the message.

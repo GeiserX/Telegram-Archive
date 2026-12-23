@@ -1779,6 +1779,156 @@ async fn a_container_migrate_stuck_on_a_lock_writes_no_heartbeat() {
     assert!(beat.exists(), "the migrate never wrote the heartbeat");
 }
 
+const URL_WARNINGS: [&str; 2] = [
+    "EVENT_WEBHOOK_URL requires an HTTP(S) hostname - event webhook disabled",
+    "TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled",
+];
+
+fn bad_urls(cmd: &mut Command) -> &mut Command {
+    cmd.env("EVENT_WEBHOOK_ENABLED", "true")
+        .env("EVENT_WEBHOOK_URL", "notaurl")
+        .env("TRANSCRIPTION_ENABLED", "true")
+        .env("TRANSCRIPTION_URL", "notaurl")
+}
+
+#[track_caller]
+fn assert_warned_once(output: &str) {
+    let counts = URL_WARNINGS.map(|warning| output.matches(warning).count());
+    assert_eq!(counts, [1, 1], "{output}");
+}
+
+#[test]
+fn a_command_prints_each_config_warning_once() {
+    let f = Fixture::new();
+    f.migrate();
+    let (stdout, stderr) = invoke(bad_urls(&mut f.command()).arg("stats"), 0);
+    assert!(stdout.contains("Chats (per account): "), "{stdout}");
+    assert_warned_once(&format!("{stdout}{stderr}"));
+    // As in 9.x, each is a line of the log, and LOG_LEVEL can hide it.
+    for warning in URL_WARNINGS {
+        let line = format!(" - telegram_archive.config - WARNING - {warning}");
+        assert!(stderr.contains(&line), "{stderr}");
+    }
+    let mut quiet = f.command();
+    bad_urls(&mut quiet).env("LOG_LEVEL", "ERROR").arg("stats");
+    let (_, stderr) = invoke(&mut quiet, 0);
+    assert!(!stderr.contains("requires an HTTP(S)"), "{stderr}");
+}
+
+/// The settings load once more for the database warnings of `migrate`. That
+/// must not repeat the warning about a .env that a container does not read.
+#[test]
+fn a_container_names_its_unused_dotenv_once() {
+    let f = Fixture::new();
+    fs::write(f.0.path().join(".env"), "DB_TYPE=sqlite\n").unwrap();
+    for command in ["migrate", "stats"] {
+        let mut cmd = f.command();
+        cmd.env_remove("PYTHON_DOTENV_DISABLED")
+            .env("TA_CONTAINER", "1");
+        let (_, err) = invoke(cmd.arg(command), 0);
+        let count = err.matches("are not used in a container.").count();
+        assert_eq!(count, 1, "{command}: {err}");
+    }
+}
+
+#[test]
+fn a_backup_without_credentials_prints_each_config_warning_once() {
+    let f = Fixture::new();
+    let (stdout, stderr) = invoke(bad_urls(&mut f.command()).arg("backup"), 1);
+    let output = format!("{stdout}{stderr}");
+    assert_warned_once(&output);
+    let error = output
+        .find("missing required Telegram credentials")
+        .unwrap_or_else(|| panic!("{output}"));
+    for warning in URL_WARNINGS {
+        assert!(output.find(warning).unwrap() < error, "{output}");
+    }
+}
+
+// The config commands take no --data-dir, so the folders come from the
+// environment. The exit code and the command's own output prove that it ran.
+fn config_command(args: &[&str]) -> (String, String) {
+    let f = Fixture::new();
+    let backups = f.0.path().join("backups");
+    fs::create_dir(&backups).unwrap();
+    invoke(
+        bad_urls(&mut f.base_command())
+            .env("BACKUP_PATH", &backups)
+            .env("SESSION_DIR", f.0.path().join("session"))
+            .env("TELEGRAM_API_ID", "123456789")
+            .env("TELEGRAM_API_HASH", "fixture")
+            .env("TELEGRAM_PHONE", "+10000000000")
+            .arg("config")
+            .args(args),
+        0,
+    )
+}
+
+#[test]
+fn config_check_prints_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["check"]);
+    assert!(
+        stdout.contains("config check (backup): valid (0 errors, "),
+        "{stdout}{stderr}"
+    );
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn config_show_prints_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["show"]);
+    // The table, not the settings that `migrate` and `show --json` print.
+    let rows: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows[0], ["SETTING", "VALUE", "SOURCE"], "{stdout}{stderr}");
+    assert!(
+        rows.contains(&vec!["TELEGRAM_API_ID", "123456789", "environment"]),
+        "{stdout}{stderr}"
+    );
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn config_migrate_prints_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["migrate"]);
+    assert!(
+        stdout.contains("# Printed by `archive-tg config migrate` from the backup settings."),
+        "{stdout}{stderr}"
+    );
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+#[test]
+fn config_show_json_lists_each_config_warning_once() {
+    let (stdout, stderr) = config_command(&["show", "--json"]);
+    let shown: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(shown["errors"], serde_json::json!([]), "{stdout}");
+    let listed = shown["warnings"].as_array().unwrap();
+    let counts = URL_WARNINGS.map(|warning| listed.iter().filter(|w| *w == warning).count());
+    assert_eq!(counts, [1, 1], "{stdout}");
+    // The array is the only place: nothing repeats them on stderr.
+    assert_warned_once(&format!("{stdout}{stderr}"));
+}
+
+/// As in 9.15.1, `--data-dir` without a command creates the folders and prints
+/// the help. The settings are not read, so a bad one does not matter.
+#[test]
+fn help_for_a_missing_command_ignores_the_settings() {
+    let f = Fixture::new();
+    let mut cmd = f.base_command();
+    bad_urls(&mut cmd)
+        .env("TELEGRAM_API_ID", "bad")
+        .args(["--data-dir", "selected"]);
+    let (stdout, stderr) = invoke(&mut cmd, 0);
+    assert!(stdout.starts_with("usage: archive-tg"), "{stdout}");
+    assert_eq!(stderr, "");
+    for folder in ["backups", "session"] {
+        assert!(f.0.path().join("selected").join(folder).is_dir());
+    }
+}
+
 /// #983: a --data-dir typo in a container prints "Created a new, empty archive
 /// at <path>." exactly once on first creation, prints neither "Building index "
 /// nor "Built index " on a brand-new empty archive, and does not repeat the
@@ -1822,6 +1972,59 @@ async fn data_dir_typo_in_container_names_database_and_skips_index_noise() {
         !second_err.contains("Created a new, empty archive"),
         "second run on existing archive repeated creation line: {second_err}"
     );
+}
+
+/// The migration before a command and the command itself open the same
+/// database. One line names it. An explicit migration names it too.
+#[test]
+fn the_container_names_the_database_once() {
+    let f = Fixture::new();
+    for command in ["stats", "stats", "migrate"] {
+        let (_, err) = invoke(f.command().env("TA_CONTAINER_MIGRATE", "1").arg(command), 0);
+        let lines = err.lines().filter(|line| line.contains("Database: "));
+        assert_eq!(lines.count(), 1, "{command}: {err}");
+    }
+}
+
+/// A path is untrusted text: a line break in it must not start a new log line.
+#[cfg(unix)]
+#[test]
+fn a_new_archive_line_holds_no_control_characters() {
+    let f = Fixture::new();
+    let (_, err) = invoke(
+        f.command()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .env("DATABASE_PATH", f.0.path().join("a\nforged\u{1b}[31m.db"))
+            .arg("stats"),
+        0,
+    );
+    let created = err
+        .lines()
+        .find(|line| line.contains("Created a new, empty archive at "))
+        .unwrap();
+    assert!(created.ends_with("a forged [31m.db."), "{err:?}");
+    assert!(!err.contains('\u{1b}'), "{err:?}");
+}
+
+/// As in 9.15.1, the folders of `--data-dir` exist before the search for .env,
+/// so a .env that is a link through them is read on the first run.
+#[cfg(unix)]
+#[test]
+fn a_dotenv_link_through_a_new_data_dir_is_read() {
+    let f = Fixture::new();
+    let root = f.0.path();
+    fs::write(root.join("settings"), "DATABASE_PATH=linked.db\n").unwrap();
+    std::os::unix::fs::symlink("new/backups/../../settings", root.join(".env")).unwrap();
+    invoke(
+        f.base_command().env_remove("PYTHON_DOTENV_DISABLED").args([
+            "--data-dir",
+            "new",
+            "migrate",
+        ]),
+        0,
+    );
+    assert!(root.join("linked.db").is_file());
+    assert!(root.join("new/session").is_dir());
 }
 
 /// #984: config show --json must report the same validity verdict as config check

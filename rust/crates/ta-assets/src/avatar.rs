@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use ta_config::AccountScopedConfig;
-use ta_db::Database;
+use ta_db::{Database, clean};
 use ta_telegram::{
     Backup, Download, FileOutcome, PeerId, PeerRef, Result as Rpc,
     tl::{enums as e, types as t},
@@ -312,6 +312,8 @@ impl Capture<'_> {
             return Ok(false);
         }
         let photo = photo.map(|p| p.id).filter(|&id| id != 0);
+        let pg = self.db.is_postgres();
+        let stored = |name| clean::text(pg, name, 255);
         // Serialize comparison and append on the chat, never across network I/O.
         macro_rules! record {
             ($tx:expr, $lock:literal, $now:expr) => {{
@@ -325,7 +327,7 @@ impl Capture<'_> {
                 if let Some(m) = meta {
                     sqlx::query("UPDATE chats SET type=$3,title=$4,username=$5,updated_at=$6
                         WHERE account_id=$1 AND id=$2")
-                        .bind(self.account).bind(chat).bind(m.kind).bind(m.title).bind(m.username)
+                        .bind(self.account).bind(chat).bind(m.kind).bind(stored(m.title)).bind(m.username.map(stored))
                         .bind(&now).execute(&mut *tx).await?;
                 }
                 if old != photo {

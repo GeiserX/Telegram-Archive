@@ -24,13 +24,14 @@ While a listener runs, it stamps a heartbeat in the database every 30 seconds. T
 
 Telegram keeps the updates a client missed for a while and hands them over when the client asks for them. The official apps ask on every new connection, and the listener does the same. Each time a listener starts or restarts, it first attaches its handlers and only then reconnects and asks Telegram for what it missed. New messages and edits from the outage, and whatever else Telegram replays, are then saved as if they had just happened.
 
-A process restart is covered the same way. The Telegram library keeps its update state in the session file, and on its first start the listener asks Telegram for everything since that state, after its handlers are attached. The startup log shows one line for it:
+A process restart is covered the same way. The Telegram library keeps its update state in the session file, and on its first start the listener asks Telegram for everything since that state, after its handlers are attached. The log does not say how much it asks for. It shows that the listener starts and that it runs:
 
 ```text
-Catch-up: resuming from update state dated 5m ago, account gap 8 pts, 12 channels (0 without access hash)
+Starting real-time listener...
+Real-time listener started successfully
 ```
 
-The account gap counts the missed updates in private chats and basic groups. Supergroups and channels have their own counters, which Telegram reports only when it sends their updates, within 15 minutes of the start at most. `No saved update state, nothing to replay` means a fresh session.
+If the start fails, the log shows `Failed to start listener:` or `Cannot start listener:` with the cause, and the watchdog tries again. A new login has no saved state, so there is nothing to replay. The first start after 9.x copies the update state from the Telethon session. That line ends its brackets with `with its update state`, or with `without saved update state` when there was none to copy.
 
 A replay is handled exactly like live updates:
 

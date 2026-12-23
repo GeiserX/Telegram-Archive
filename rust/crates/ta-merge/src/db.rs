@@ -12,6 +12,7 @@ use sqlx::{
 };
 
 use crate::{MergeError, Result, refused};
+use ta_db::clean;
 
 pub(crate) type Record = serde_json::Map<String, Value>;
 pub(crate) const BATCH: usize = 1000;
@@ -201,6 +202,75 @@ fn pg_record(row: PgRow) -> Result<Record> {
     Ok(fields)
 }
 
+fn rejected(table: &str) -> MergeError {
+    refused(format!(
+        "the target database rejected a {table} row. Nothing was written to the target database"
+    ))
+}
+
+/// The rows as a PostgreSQL table can hold them, by its own column types.
+async fn storable(c: &mut PgConnection, table: &str, rows: &[Record]) -> Result<Vec<Record>> {
+    let columns: Vec<(String, String, Option<i32>, bool)> = sqlx::query_as(
+        "SELECT column_name::text,data_type::text,character_maximum_length::int4,is_nullable='YES'
+         FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1",
+    )
+    .bind(table)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut rows = rows.to_vec();
+    for row in &mut rows {
+        for (column, kind, limit, nullable) in &columns {
+            let limit = limit.map_or(usize::MAX, |n| n as usize);
+            match row.get_mut(column) {
+                // These say WHAT a row is, and a grant names chats and folders by
+                // their ref: never changed. PostgreSQL refuses a value that does
+                // not fit, but cuts spaces at its end without an error.
+                Some(value)
+                    if matches!(column.as_str(), "id" | "ref" | "key")
+                        || column.ends_with("_id") =>
+                {
+                    if value.as_str().is_some_and(|s| s.chars().count() > limit) {
+                        return Err(rejected(table));
+                    }
+                }
+                Some(Value::String(s))
+                    if ["raw_data", "entities", "rich_message", "payload"]
+                        .contains(&column.as_str()) =>
+                {
+                    *s = clean::json_text(true, s).into_owned();
+                }
+                Some(Value::String(s)) if kind.starts_with("char") || kind == "text" => {
+                    clean::fix(true, s, limit);
+                }
+                Some(value) if !value.is_null() && ["integer", "bigint"].contains(&&**kind) => {
+                    let highest = if kind == "integer" {
+                        i32::MAX.into()
+                    } else {
+                        i64::MAX
+                    };
+                    let highest = i128::from(highest);
+                    let float = |v: &Value| v.as_f64().map(|n| n.round_ties_even() as i128);
+                    let number = value.as_i64().map(i128::from).or(float(value));
+                    let held = number.unwrap_or(0).clamp(-highest - 1, highest);
+                    // Unknown rather than a false number, where the column allows it.
+                    *value = match number == Some(held) || !nullable {
+                        true => (held as i64).into(),
+                        false => Value::Null,
+                    };
+                }
+                _ => {}
+            }
+        }
+        // Only these two tables have a search column.
+        if matches!(table, "messages" | "media_transcripts")
+            && let Some(Value::String(text)) = row.get_mut("text")
+        {
+            clean::fit(c, text).await?;
+        }
+    }
+    Ok(rows)
+}
+
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -347,7 +417,8 @@ impl Db {
                 let sql = format!(
                     "{prefix}SELECT {columns} FROM json_populate_recordset(NULL::{table}, $1::json)"
                 );
-                let json = serde_json::to_string(rows).map_err(|_| MergeError::Database)?;
+                let rows = storable(c, table, rows).await?;
+                let json = serde_json::to_string(&rows).map_err(|_| MergeError::Database)?;
                 if returning {
                     sqlx::query_scalar(AssertSqlSafe(format!("{sql} RETURNING id::bigint")))
                         .bind(json)
@@ -365,7 +436,7 @@ impl Db {
         };
         result.map_err(|err| {
             if matches!(err, sqlx::Error::Database(_)) {
-                refused(format!("the target database rejected a {table} row. Nothing was written to the target database"))
+                rejected(table)
             } else {
                 MergeError::Database
             }

@@ -48,14 +48,17 @@ impl Tx {
         };
         let mut raw = match stored.as_deref() {
             None | Some("") => json!({}),
-            Some(s) => serde_json::from_str::<Value>(s).map_err(|_| Error::Invalid)?,
+            Some(s) => clean::read_json(s).map_err(|_| Error::Invalid)?,
         };
         if !raw.is_object() {
             return Err(Error::Invalid);
         }
+        let pg = self.pg();
+        clean::json(pg, &mut raw);
         let mut dirty = false;
         let mut applied = false;
-        let snapshot = wire::snapshot(m, expanded);
+        let mut snapshot = wire::snapshot(m, expanded);
+        clean::json(pg, &mut snapshot);
         let incoming = &snapshot["raw_data"];
         // Read everything stored before the first write. The caller then leaves
         // out a damaged row (Error::Invalid) without undoing a half-made edit.
@@ -69,7 +72,8 @@ impl Tx {
                 "SELECT payload FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND kind=$4
                  ORDER BY observed_at DESC,id DESC LIMIT 1",a,c,i,kind);
             if let Some((payload,)) = latest {
-                newest[kind] = serde_json::from_str(&payload).map_err(|_| Error::Invalid)?;
+                newest[kind] = clean::read_json(&payload).map_err(|_| Error::Invalid)?;
+                clean::json(pg, &mut newest[kind]);
             }
         }
         if let Some(remote) = edit_date {

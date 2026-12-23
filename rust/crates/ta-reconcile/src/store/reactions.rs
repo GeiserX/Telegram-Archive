@@ -18,10 +18,9 @@ fn newer(stamp: &str, micros: i64) -> bool {
     i128::from(whole) * 1000 + sign * fraction > i128::from(micros) * 1000
 }
 
-fn total(mut counts: impl Iterator<Item = i32>) -> Result<i32> {
-    counts
-        .try_fold(0i32, i32::checked_add)
-        .ok_or(Error::Invalid)
+/// The highest count a column holds stands for any higher one.
+fn total(counts: impl Iterator<Item = i32>) -> i32 {
+    counts.fold(0, i32::saturating_add)
 }
 
 impl Tx {
@@ -98,12 +97,12 @@ impl Tx {
                 .0
                 .push((row, n, created, removed, user));
         }
-        for (name, n) in counts {
+        for (name, n) in clean::reactions(self.pg(), &counts) {
             if let Some(id) = ta_messages::custom_emoji_reaction_id(&name) {
                 emoji.insert(id);
             }
             let count = &mut groups.entry(name).or_default().1;
-            *count = count.checked_add(n).ok_or(Error::Invalid)?;
+            *count = count.saturating_add(n);
         }
         let time = observed;
         let mut history = false;
@@ -116,9 +115,9 @@ impl Tx {
                 if previous.is_none() {
                     let live = rows.iter().any(|r| r.3.is_none());
                     let baseline = if live {
-                        total(rows.iter().filter(|r| r.3.is_none()).map(|r| r.1))?.max(1)
+                        total(rows.iter().filter(|r| r.3.is_none()).map(|r| r.1)).max(1)
                     } else {
-                        total(rows.iter().map(|r| r.1.max(1)))?
+                        total(rows.iter().map(|r| r.1.max(1)))
                     };
                     self.history(key, &name, baseline, None, created, "baseline")
                         .await?;
@@ -131,7 +130,7 @@ impl Tx {
                     }
                 }
                 let retained = if n == 0 {
-                    total(rows.iter().map(|r| r.1))?
+                    total(rows.iter().map(|r| r.1))
                 } else {
                     n
                 };

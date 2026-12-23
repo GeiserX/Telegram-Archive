@@ -149,7 +149,9 @@ impl<'a> Listener<'a> {
             };
             // Finish any previously checkpointed work before taking new input,
             // even if the operator has since disabled new observations.
-            self.drain_reactions(client, &mut window).await?;
+            // An entry that fails stays stored for the next tick, and does not
+            // keep this account from listening.
+            let _ = self.drain_reactions(client, &mut window).await;
             for (message, cut) in self.restore_cuts().await? {
                 if !self.allows(message.0, None) {
                     // Only the journal row goes.
@@ -497,7 +499,7 @@ impl Listener<'_> {
             match observation {
                 Observation::Present(enums::Message::Message(m)) => {
                     let receipt = crate::Receipt::new(Utc::now().naive_utc());
-                    self.message(
+                    let result = self.message(
                         client,
                         Message::Regular(m),
                         true,
@@ -509,8 +511,9 @@ impl Listener<'_> {
                             place: 0,
                         },
                         receipt,
-                    )
-                    .await?
+                    );
+                    let result = result.await;
+                    self.unless_refused(result, "message", id.into())?;
                 }
                 Observation::Deleted => {
                     for key in self.delete(Some(chat), &[id]).await? {
@@ -520,7 +523,7 @@ impl Listener<'_> {
                 _ => {}
             }
         }
-        self.flush(client, pending.iter()).await
+        self.settle(client, &pending).await
     }
 }
 

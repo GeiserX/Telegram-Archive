@@ -4,7 +4,7 @@ use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use ta_backup::{Error, Result};
 use ta_config::DeletionMode;
-use ta_db::{Database, Stamp, begin_write};
+use ta_db::{Database, Stamp, begin_write, clean};
 use ta_telegram::tl::enums as e;
 
 pub(super) enum Tx {
@@ -300,6 +300,10 @@ impl<'a> Store<'a> {
 }
 
 impl Tx {
+    fn pg(&self) -> bool {
+        matches!(self, Self::Pg(_))
+    }
+
     async fn commit(self) -> Result<()> {
         match self {
             Self::Lite(t) => t.commit().await?,

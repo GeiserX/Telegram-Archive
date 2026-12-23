@@ -2,6 +2,7 @@ use crate::db::{Sql, Stamp, Tx, civil, execute, from_civil, now, rows};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use ta_db::clean;
 use ta_import::{Message, archive_json};
 
 type Object = Map<String, Value>;
@@ -17,7 +18,21 @@ type Archived = (
     Option<String>,
 );
 
-pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) -> Sql<()> {
+pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, mut m: Message) -> Sql<()> {
+    let pg = tx.pg();
+    clean::fix(pg, &mut m.text, usize::MAX);
+    if let Some(name) = &mut m.sender_name {
+        clean::fix(pg, name, usize::MAX);
+    }
+    let mut raw = Value::Object(std::mem::take(&mut m.raw_data));
+    clean::json(pg, &mut raw);
+    if let Value::Object(raw) = raw {
+        m.raw_data = raw;
+    }
+    if let Tx::Pg(t) = tx {
+        clean::fit(t, &mut m.text).await?;
+    }
+    let m = &m;
     let sender = m
         .sender_name
         .as_deref()
@@ -93,7 +108,7 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
     let new_outgoing = i32::from(merged.is_outgoing.unwrap_or(false));
     let old = match raw.as_deref() {
         None | Some("") => Some(Object::new()),
-        Some(s) => serde_json::from_str::<Object>(s).ok(),
+        Some(s) => serde_json::from_str::<Object>(&clean::json_text(pg, s)).ok(),
     };
     let mut fill_poll = false;
     if old.as_ref().is_some_and(|o| !o.contains_key("poll"))
