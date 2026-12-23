@@ -28,7 +28,7 @@ def test_documentation_publishing_and_package_links_agree():
     assert SITE in read("CITATION.cff")
     assert SITE in read(".github/ISSUE_TEMPLATE/config.yml")
     package = tomllib.loads(read("pyproject.toml"))["project"]
-    assert package["name"] == "archive-tg"
+    assert package["name"] == "telegram-archive"
     assert package["urls"]["Repository"] == docs["repo_url"]
     assert package["scripts"]["archive-tg"] == package["scripts"]["telegram-archive"]
 
@@ -44,15 +44,17 @@ def test_installed_viewer_keeps_identity_and_uses_new_label_in_every_locale():
         assert json.loads(read(web / f"static/i18n/{locale}.json"))[PRODUCT] == PRODUCT
 
 
-def test_pypi_release_ships_both_checked_wheel_sets_through_10x():
+def test_pypi_release_ships_the_program_and_the_archive_tg_wrapper():
     release = read(".github/workflows/release.yml")
     wheels = read(".github/workflows/wheels.yml")
     assert "pattern: wheel-*" in release and "check --all-targets dist/*.whl" in release
-    assert "python rust/packaging/test_publish.py dist/*.whl" in wheels
+    assert "python rust/packaging/wheel.py wrapper --out dist" in wheels
+    assert "name: wheel-archive-tg" in wheels
     assert "pip install telegram-archive==9.14.2" in wheels
     assert "pip install -U --find-links dist telegram-archive" in wheels
+    assert "pip install --find-links dist archive-tg" in wheels
     assert set(re.findall(r"packages-dir: dist/([a-z-]+)", release)) == {"archive-tg", "telegram-archive"}
     for name in ("archive-tg", "telegram-archive"):
         dist = name.replace("-", "_")
         assert f"mv dist/{dist}-*.whl dist/{name}/" in release
-    assert "startsWith(github.ref_name, 'v10.')" in release
+    assert "startsWith(github.ref_name" not in release

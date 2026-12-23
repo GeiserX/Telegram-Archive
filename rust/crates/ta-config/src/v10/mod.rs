@@ -28,6 +28,73 @@ pub enum Role {
 
 type Values = BTreeMap<String, String>;
 
+/// The Compose file passes these from the shell, a stack UI or the project's
+/// .env as COMPOSE_<NAME>. Under their own names they would replace the values
+/// of telegram.env, because `environment:` always wins over `env_file:`.
+const COMPOSE_NAMES: [&str; 10] = [
+    "TELEGRAM_API_HASH",
+    "TELEGRAM_API_ID",
+    "TELEGRAM_PHONE",
+    "TELEGRAM_PROXY_ADDR",
+    "TELEGRAM_PROXY_PASSWORD",
+    "TELEGRAM_PROXY_PORT",
+    "TELEGRAM_PROXY_RDNS",
+    "TELEGRAM_PROXY_SECRET",
+    "TELEGRAM_PROXY_TYPE",
+    "TELEGRAM_PROXY_USERNAME",
+];
+
+/// Give a setting its COMPOSE_<NAME> value when neither the name nor its
+/// NAME_FILE has one. Only the process environment counts: a settings file
+/// uses the real names. The notices name settings and never print a value.
+fn compose_names(input: &mut Values, report: &mut Report) {
+    let blank = |value: Option<&String>| value.is_none_or(|v| v.trim().is_empty());
+    let (mut used, mut unused) = (vec![], vec![]);
+    for name in COMPOSE_NAMES {
+        let second = format!("COMPOSE_{name}");
+        let Some(value) = input.remove(&second).filter(|v| !blank(Some(v))) else {
+            continue;
+        };
+        if report
+            .sources
+            .get(&second)
+            .is_none_or(|s| s != "environment")
+        {
+            continue;
+        }
+        if !blank(input.get(&format!("{name}_FILE"))) {
+            continue;
+        }
+        match input.get(name) {
+            own if blank(own) => {
+                input.insert(name.into(), value);
+                report
+                    .sources
+                    .insert(name.into(), format!("environment ({second})"));
+                used.push(name);
+            }
+            own if own != Some(&value) => unused.push(name),
+            _ => (),
+        }
+    }
+    if !used.is_empty() {
+        report.notices.push(format!(
+            "Read from your shell, stack UI or .env through Compose: {}.",
+            used.join(", ")
+        ));
+        report.rollback.push(format!(
+            "9.x reads these only through its own docker-compose.yml. Restore that file before rollback: {}.",
+            used.join(", ")
+        ));
+    }
+    if !unused.is_empty() {
+        report.notices.push(format!(
+            "The value in telegram.env or .env is used, not the different one in your shell, stack UI or .env: {}.",
+            unused.join(", ")
+        ));
+    }
+}
+
 // Deliberately no Debug or Serialize. Only commands can render effective values.
 pub struct Report {
     pub role: Role,
@@ -53,6 +120,10 @@ pub struct Loaded {
     // Transport names read from the settings file, with that source. The
     // report drops sources without a value, so keep them for migrate.
     transport_files: Values,
+    // For database_warnings: what the settings file search reported, and the
+    // database settings as loaded, with the content of each NAME_FILE input.
+    discovery: Vec<String>,
+    database: Values,
 }
 
 static STARTUP: OnceLock<Loaded> = OnceLock::new();
@@ -146,6 +217,14 @@ impl Loaded {
         self.report.values.extend(viewer.values);
         self.report
     }
+    /// The warnings for a command that uses only the database, as if the
+    /// settings had been loaded for it.
+    pub fn database_warnings(&self) -> Vec<String> {
+        let database = Self::from_values(self.report.role, self.database.clone(), true);
+        let mut warnings = self.discovery.clone();
+        warnings.extend(database.report.warnings);
+        warnings
+    }
     pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
     }
@@ -229,6 +308,15 @@ impl Loaded {
         Self::resolve(role, vars, file, container, false)
     }
 
+    /// Validate exactly these settings, without looking for a settings file.
+    pub fn from_values(role: Role, vars: Values, database_only: bool) -> Self {
+        // Discovery is what a container skips; nothing else depends on it.
+        let mut loaded = Self::resolve(role, vars, None, true, database_only);
+        // The container's warning about a .env it skips is for the first load.
+        loaded.report.warnings.drain(..loaded.discovery.len());
+        loaded
+    }
+
     fn resolve(
         role: Role,
         vars: Values,
@@ -248,6 +336,7 @@ impl Loaded {
             container,
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
+        let discovery = report.warnings.clone();
         // Private launcher controls come only from the process, never dotenv.
         let from_process = |key: &str| report.sources.get(key).is_some_and(|s| s == "environment");
         let mut controls = [
@@ -291,13 +380,16 @@ impl Loaded {
                 }
             }
         }
+        let is_database = |name: &str| {
+            name == "BACKUP_PATH"
+                || name.starts_with("DB_")
+                || name.starts_with("DATABASE_")
+                || name.starts_with("POSTGRES_")
+        };
+        let mut database = input.clone();
+        database.retain(|name, _| is_database(name));
         if database_only {
-            input.retain(|name, _| {
-                name == "BACKUP_PATH"
-                    || name.starts_with("DB_")
-                    || name.starts_with("DATABASE_")
-                    || name.starts_with("POSTGRES_")
-            });
+            input = database.clone();
         }
         let mut migration: Values = input
             .iter()
@@ -325,6 +417,15 @@ impl Loaded {
             migration.insert("CHAT_TYPES".into(), "none".into());
         }
         report.resolve(input);
+        // Keep what was read, never the path: a file can change or go away.
+        database.retain(|key, _| setting(key).is_some() || !key.ends_with("_FILE"));
+        for name in &report.from_file {
+            if is_database(name)
+                && let Some(value) = report.values.get(name)
+            {
+                database.insert(name.clone(), value.clone());
+            }
+        }
         report.translate();
         report.ports();
         let config = report.validate();
@@ -334,6 +435,8 @@ impl Loaded {
             controls,
             migration,
             transport_files,
+            discovery,
+            database,
         }
     }
 
@@ -460,6 +563,7 @@ impl Loaded {
             report.sources.insert(key.clone(), "environment".into());
             input.insert(key, value);
         }
+        compose_names(&mut input, report);
         input
     }
 }

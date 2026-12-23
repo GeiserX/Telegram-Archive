@@ -6,7 +6,6 @@ import contextlib
 import os
 import subprocess
 import sys
-from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 _PACKAGE = Path(__file__).resolve().parent
@@ -14,18 +13,6 @@ _PACKAGE = Path(__file__).resolve().parent
 
 def binary_path():
     """The program inside this installed package."""
-    # Both distributions own these files. Removing either would break the other.
-    try:
-        distribution("archive-tg")
-        distribution("telegram-archive")
-    except PackageNotFoundError:
-        pass
-    else:
-        raise RuntimeError(
-            "archive-tg and telegram-archive are both installed and share files. "
-            "Run 'python -m pip uninstall archive-tg telegram-archive' "
-            "then 'python -m pip install archive-tg' before continuing."
-        )
     name = "telegram-archive.exe" if os.name == "nt" else "telegram-archive"
     path = _PACKAGE / "_bin" / name
     if not path.is_file():
@@ -43,11 +30,7 @@ def web_dir():
 def main(argv=None):
     """Console script ``archive-tg``: run the program with these arguments."""
     args = sys.argv[1:] if argv is None else list(argv)
-    try:
-        path = str(binary_path())
-    except RuntimeError as error:
-        print(error, file=sys.stderr)
-        return 1
+    path = str(binary_path())
     env = dict(os.environ)
     if os.name != "nt":
         # Replace this process, so signals, exit codes and the terminal belong

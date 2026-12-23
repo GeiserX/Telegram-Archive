@@ -53,7 +53,7 @@ def fake_repo(root, version=VERSION):
         textwrap.dedent(
             f"""\
             [project]
-            name = "archive-tg"
+            name = "telegram-archive"
             version = "{version}"
             description = "Synthetic description."
             readme = "README.md"
@@ -206,7 +206,7 @@ class BuildAndCheck(Fixture):
         for target, (tag, kind, _, _) in W.TARGETS.items():
             with self.subTest(target=target):
                 wheel = self.build(target, out=target)
-                self.assertEqual(wheel.name, f"archive_tg-{VERSION}-py3-none-{tag}.whl")
+                self.assertEqual(wheel.name, f"telegram_archive-{VERSION}-py3-none-{tag}.whl")
                 self.assertEqual(W.check(wheel, self.repo, unchecked=True), target)
                 exe = "telegram-archive.exe" if kind == "pe" else "telegram-archive"
                 with zipfile.ZipFile(wheel) as z:
@@ -218,23 +218,43 @@ class BuildAndCheck(Fixture):
         with self.assertRaisesRegex(W.PackagingError, "differs from the release source"):
             W.check(wheel, self.repo, unchecked=True)
 
-    def test_both_projects_ship_the_same_program_and_assets(self):
-        self.assertEqual(W.distributions("10.8.1"), ("archive-tg", "telegram-archive"))
-        self.assertEqual(W.distributions("11.0.0"), ("archive-tg",))
-        for target in W.TARGETS:
-            with self.subTest(target=target):
-                wheels = [self.build(target, name=name) for name in W.distributions(VERSION)]
-                W.check_set(wheels, self.repo, unchecked=True)
-                with zipfile.ZipFile(wheels[0]) as new, zipfile.ZipFile(wheels[1]) as old:
-                    for path in new.namelist():
-                        if path.startswith("telegram_archive/"):
-                            self.assertEqual(new.read(path), old.read(path))
+    def test_the_wrapper_holds_only_metadata_and_one_exact_dependency(self):
+        wheel = W.build_wrapper(self.repo, self.tmp / "dist")
+        self.assertEqual(wheel.name, f"archive_tg-{VERSION}-py3-none-any.whl")
+        W.check_wrapper(wheel, self.repo)
+        info = f"archive_tg-{VERSION}.dist-info"
+        with zipfile.ZipFile(wheel) as z:
+            self.assertEqual(
+                sorted(z.namelist()), [f"{info}/{n}" for n in ("METADATA", "RECORD", "WHEEL", "licenses/LICENSE")]
+            )
+            meta = z.read(f"{info}/METADATA").decode()
+            self.assertIn("Name: archive-tg\n", meta)
+            requires = [line for line in meta.splitlines() if line.startswith("Requires-Dist: ")]
+            self.assertEqual(requires, [f"Requires-Dist: telegram-archive=={VERSION}"])
+            self.assertIn("Root-Is-Purelib: true\nTag: py3-none-any\n", z.read(f"{info}/WHEEL").decode())
+
+    def test_check_refuses_a_wrapper_with_files_or_another_dependency(self):
+        for label, name, change in (
+            ("module", "telegram_archive/__init__.py", None),
+            ("command", f"archive_tg-{VERSION}.dist-info/entry_points.txt", None),
+            ("loose dependency", None, lambda content: content.replace(b"telegram-archive==", b"telegram-archive>=")),
+        ):
+            with self.subTest(label=label):
+                version, info, files = W.wrapper_entries(self.repo)
+                if change:
+                    files = [(n, change(content), mode) for n, content, mode in files]
+                else:
+                    files.append((name, b"", False))
+                # RECORD is right, so only the contents rule can refuse it.
+                wheel = W._write(self.tmp / label / f"archive_tg-{version}-py3-none-any.whl", info, files)
+                with self.assertRaisesRegex(W.PackagingError, "must hold only its metadata"):
+                    W.check_wrapper(wheel, self.repo)
 
     def test_contents(self):
         wheel = self.build()
         with zipfile.ZipFile(wheel) as z:
             names = z.namelist()
-            info = f"archive_tg-{VERSION}.dist-info"
+            info = f"telegram_archive-{VERSION}.dist-info"
             self.assertEqual(names[-1], f"{info}/RECORD")
             self.assertIn("telegram_archive/web/templates/index.html", names)
             self.assertIn("telegram_archive/web/static/i18n/en.json", names)
@@ -248,7 +268,7 @@ class BuildAndCheck(Fixture):
             self.assertIn("Requires-Python: >=3.10\n", meta)
             self.assertIn("License-Expression: GPL-3.0-or-later\n", meta)
             self.assertNotIn("Requires-Dist", meta)
-            self.assertIn("Name: archive-tg\n", meta)
+            self.assertIn("Name: telegram-archive\n", meta)
             self.assertEqual(
                 z.read(f"{info}/entry_points.txt").decode().splitlines(),
                 [
@@ -301,13 +321,14 @@ class BuildAndCheck(Fixture):
             W.check(wheel, fake_repo(self.tmp / "other", "10.0.1"), unchecked=True)
 
     def test_all_targets_flag(self):
-        wheel = self.build("x86_64-unknown-linux-musl")
-        other = self.build("x86_64-unknown-linux-musl", name="telegram-archive")
-        with self.assertRaises(W.PackagingError):
-            W.check_set([wheel], self.repo, unchecked=True)
-        args = ["check", str(wheel), str(other), "--repo-root", str(self.repo), "--unchecked-binary"]
-        self.assertEqual(W.main(args), 0)
-        self.assertEqual(W.main([*args, "--all-targets"]), 1)
+        wheels = [str(self.build(target)) for target in W.TARGETS]
+        wrapper = str(W.build_wrapper(self.repo, self.tmp / "dist"))
+        options = ["--repo-root", str(self.repo), "--unchecked-binary"]
+        self.assertEqual(W.main(["check", wheels[0], *options]), 0)
+        self.assertEqual(W.main(["check", wheels[0], wheels[0], *options]), 1)
+        self.assertEqual(W.main(["check", *wheels, wrapper, *options, "--all-targets"]), 0)
+        self.assertEqual(W.main(["check", *wheels, *options, "--all-targets"]), 1)
+        self.assertEqual(W.main(["check", *wheels[1:], wrapper, *options, "--all-targets"]), 1)
 
 
 @unittest.skipUnless(os.name == "posix" and host_target(), "the synthetic program is a POSIX shell script")
@@ -325,6 +346,19 @@ class Installed(Fixture):
         W.smoke(self.wheel, self.repo)
         with self.assertRaisesRegex(W.PackagingError, "expected 'Archive-TG 10.0.1'"):
             W.smoke(self.wheel, fake_repo(self.tmp / "newer", "10.0.1"))
+
+    def test_installing_the_wrapper_gives_both_working_commands(self):
+        W.build_wrapper(self.repo, self.wheel.parent)
+        venv = self.tmp / "wrapper"
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+        python, cli = W.venv_paths(venv)
+        pip = [str(python), "-m", "pip", "--disable-pip-version-check"]
+        subprocess.run(
+            [*pip, "install", "-q", "--no-index", "--find-links", str(self.wheel.parent), "archive-tg"], check=True
+        )
+        subprocess.run([*pip, "check"], check=True, stdout=subprocess.DEVNULL)
+        for command in (cli, W.venv_paths(venv, "telegram-archive")[1]):
+            self.assertEqual(W._run([command, "--version"], self.work, W.clean_env()), f"Archive-TG {VERSION}\n")
 
     def run_backup(self, body, **env):
         log = self.tmp / "backup.log"

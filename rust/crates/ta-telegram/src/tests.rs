@@ -1441,6 +1441,36 @@ async fn parts_that_wait_together_log_one_wait() {
     assert_eq!(waits, 1, "{lines:?}");
 }
 
+// A wait without a line, or with one of another kind, hides no lost connection.
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_of_one_part_hides_no_lost_connection_of_another() {
+    let answer = || {
+        let filters = t::messages::DialogFilters {
+            tags_enabled: false,
+            filters: vec![],
+        };
+        Ok(enums::messages::DialogFilters::from(filters).to_bytes())
+    };
+    for (flood, own_line) in [("FLOOD_WAIT_5", 0), ("FLOOD_WAIT_30", 1)] {
+        let log = ta_say::capture();
+        let mock = Mock::new([rpc(420, flood), lost(), answer(), answer()]);
+        let backup = mock.backup().with_short_floods(10);
+        let read = || backup.dialog_filters();
+        let (a, b) = crate::retry::together(async { tokio::join!(read(), read()) }).await;
+        assert!(a.is_ok() && b.is_ok());
+        let mut lines = log.take();
+        let floods = lines.iter().filter(|l| l.contains("FloodWait")).count();
+        assert_eq!(floods, own_line, "{lines:?}");
+        lines.retain(|l| !l.contains("FloodWait"));
+        let expected = [
+            "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 2.00s before retrying get_dialog_filters (retry=1/5): Telegram connection interrupted",
+            "WARNING - telegram_archive.telegram_backup - Connection is down — reconnecting before retrying get_dialog_filters",
+            "INFO - telegram_archive.telegram_backup - Reconnected to Telegram before retrying get_dialog_filters",
+        ];
+        assert_eq!(lines, expected, "{flood}");
+    }
+}
+
 /// The text for a log names no path and no words that Telegram chose.
 #[test]
 fn a_described_error_holds_no_path_and_no_text_of_telegram() {

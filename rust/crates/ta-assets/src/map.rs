@@ -291,7 +291,7 @@ impl Previews {
                         ta_say::say!(
                             Warn,
                             "telegram_backup",
-                            "Map pictures paused for this run after a FloodWait of {seconds}s; a later run or backfill-details fetches the rest"
+                            "Map pictures paused for this run after a FloodWait of {seconds}s; backfill-details fetches the rest"
                         );
                     }
                     Mode::Listener { until } => {
