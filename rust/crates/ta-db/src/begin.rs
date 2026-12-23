@@ -34,6 +34,9 @@ pub async fn begin_write<D: Database>(db: &Pool<D>) -> Result<Transaction<'stati
             pause.as_secs_f64()
         );
         tokio::time::sleep(pause).await;
+        if STOPPING.load(Relaxed) {
+            return started;
+        }
     }
 }
 

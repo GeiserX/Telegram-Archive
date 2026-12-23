@@ -252,18 +252,29 @@ async fn a_user_that_may_not_move_a_counter_gets_a_warning_and_a_start() {
     .await;
     let mut writer = PgConnection::connect(&url("fixture")).await.unwrap();
     let mut open = writer.begin().await.unwrap();
-    sqlx::raw_sql("LOCK TABLE reactions IN ROW EXCLUSIVE MODE")
-        .execute(&mut *open)
+    // The second lock already keeps back the reading of the highest id.
+    sqlx::raw_sql(
+        "LOCK TABLE reactions IN ROW EXCLUSIVE MODE;
+         LOCK TABLE media_versions IN ACCESS EXCLUSIVE MODE",
+    )
+    .execute(&mut *open)
+    .await
+    .unwrap();
+    let limit = std::time::Duration::from_secs(60);
+    tokio::time::timeout(limit, start(&url("counters_reader")))
         .await
-        .unwrap();
-    start(&url("counters_reader")).await;
+        .expect("a locked table holds up the start");
     open.rollback().await.unwrap();
     let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap());
     let [_, used, right] = &warnings[..] else {
         panic!("{warnings:?}");
     };
     for (line, table, cause) in [
-        (used, "of reactions (55P03).", "Another program used"),
+        (
+            used,
+            "of media_versions (55P03), reactions (55P03).",
+            "Another program used",
+        ),
         (right, "of viewer_tokens (42501).", "UPDATE on these tables"),
     ] {
         assert!(line.contains(table) && line.contains(cause), "{line}");

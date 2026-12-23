@@ -14,9 +14,14 @@ const LIMIT: i64 = 2_000_000_000;
 /// table lock that conflicts with this one, so no id is taken between the
 /// reading and the move, and the counter never goes back.
 async fn advance(conn: &mut PgConnection, table: &str) -> sqlx::Result<bool> {
+    // Another program can lock the whole table, so the reads have a limit too.
+    // Their transaction ends before the move, which then sees all new rows.
+    const WAIT: &str = "SET LOCAL lock_timeout='10s'";
+    let mut tx = conn.begin().await?;
+    sqlx::raw_sql(WAIT).execute(&mut *tx).await?;
     let sequence: Option<String> = sqlx::query_scalar("SELECT pg_get_serial_sequence($1,'id')")
         .bind(table)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await?;
     // PostgreSQL returns the name qualified and quoted.
     let Some(sequence) = sequence else {
@@ -30,13 +35,14 @@ async fn advance(conn: &mut PgConnection, table: &str) -> sqlx::Result<bool> {
     let (move_it, above): (bool, bool) = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT EXISTS(SELECT 1 {behind}), EXISTS(SELECT 1 FROM {table} WHERE id>{LIMIT})"
     )))
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     if move_it {
         let name = sequence.replace('\'', "''");
         let mut tx = conn.begin().await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
-            "SET LOCAL lock_timeout='10s'; LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE;
+            "{WAIT}; LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE;
              SELECT setval('{name}',top) {behind}"
         )))
         .execute(&mut *tx)
