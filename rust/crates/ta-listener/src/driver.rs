@@ -505,6 +505,7 @@ impl Listener<'_> {
                             pending: &mut pending,
                             own: Some(&mut own),
                             batch: None,
+                            place: 0,
                         },
                         at,
                     )
@@ -561,6 +562,9 @@ pub(crate) struct Cut {
     at: Option<i32>,
     len: usize,
     digest: String,
+    /// Which update brought it: another edit of the same second can look the
+    /// same. Empty in a journal row from before this field.
+    update: String,
 }
 
 impl Cut {
@@ -571,7 +575,15 @@ impl Cut {
             at: m.edit_date,
             len: text.len(),
             digest: hex::encode(Sha256::digest(&text)),
+            update: String::new(),
         }
+    }
+
+    /// Name the update by its receipt time and place in the envelope. A new try
+    /// keeps both.
+    pub fn of(mut self, at: chrono::NaiveDateTime, place: usize) -> Self {
+        self.update = format!("{}.{place}", at.and_utc().timestamp_micros());
+        self
     }
 
     /// The journal row of one edit of one message. A later edit has its own.
@@ -582,16 +594,15 @@ impl Cut {
     /// The name of one request. Two edits of the same second share the journal
     /// row, which holds the later one, but not the answer.
     pub fn request(&self, message: (i64, i64)) -> String {
-        format!("{}:{}", self.name(message), self.digest)
-    }
-
-    /// Whether the journal row still holds this cut.
-    pub fn holds(&self, value: &str) -> bool {
-        value.ends_with(&self.digest)
+        format!("{}:{}", self.name(message), self.update)
     }
 
     pub fn encode(&self) -> String {
-        format!("{}:{}:{}", u8::from(self.edit), self.len, self.digest)
+        let value = format!("{}:{}:{}", u8::from(self.edit), self.len, self.digest);
+        match self.update.as_str() {
+            "" => value,
+            update => format!("{value}:{update}"),
+        }
     }
 
     pub fn decode(name: &str, value: &str) -> Option<((i64, i64), Self)> {
@@ -604,6 +615,7 @@ impl Cut {
             at: (at != 0).then_some(at),
             len: value.next()?.parse().ok()?,
             digest: value.next()?.to_owned(),
+            update: value.next().unwrap_or_default().to_owned(),
         };
         Some((message, cut))
     }
@@ -770,6 +782,12 @@ mod tests {
         let queued = text_message(50, true, "", "The north");
         let cut = Cut::new(&queued, true);
         assert!(cut.completes(&text_message(50, false, "", "The north lot."), (7, 2)));
+        // The journal gives back the same cut, also from a row without its update.
+        for cut in [cut.clone(), cut.clone().of(chrono::NaiveDateTime::MIN, 3)] {
+            let (message, read) = Cut::decode(&cut.name((7, 2)), &cut.encode()).unwrap();
+            assert_eq!((message, read.encode()), ((7, 2), cut.encode()));
+            assert_eq!(read.request((7, 2)), cut.request((7, 2)));
+        }
         assert!(!cut.completes(&text_message(50, false, "", "The south lot."), (7, 2)));
     }
 

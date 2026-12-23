@@ -357,7 +357,8 @@ async fn a_half_done_deletion_is_not_charged_twice() {
 async fn a_half_done_deletion_goes_on_after_the_window() {
     let cfg = config(&[
         ("LISTEN_DELETIONS", "true"),
-        ("DELETION_MODE", "hard"),
+        // The archive still finds the chat of a message that is only marked.
+        ("DELETION_MODE", "soft"),
         ("MASS_OPERATION_THRESHOLD", "1"),
         ("MASS_OPERATION_WINDOW_SECONDS", "1"),
     ]);
@@ -379,8 +380,8 @@ async fn a_half_done_deletion_goes_on_after_the_window() {
         drop(tx);
     })
     .await;
-    let left = "SELECT count(*) FROM messages";
-    assert_eq!(scalar(&p, left).await, 0);
+    let gone = "SELECT count(*) FROM messages WHERE is_deleted=1";
+    assert_eq!(scalar(&p, gone).await, 2);
     let stats = l.stats();
     assert_eq!((stats.deletions_received, stats.deletions_applied), (3, 2));
     assert_eq!(stats.operations_discarded, 0);

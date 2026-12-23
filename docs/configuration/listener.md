@@ -34,10 +34,10 @@ The account gap counts the missed updates in private chats and basic groups. Sup
 
 A replay is handled exactly like live updates:
 
-- Replayed deletions are applied only with `LISTEN_DELETIONS=true`, and they count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default).
+- Replayed deletions are applied only with `LISTEN_DELETIONS=true`, and they count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default), or in the [one exception](#mass-operation-protection) of an update that arrives twice.
 - A replayed deletion is dated when the listener applies it, not when it happened. The soft-delete time and the webhook `date` are the replay time.
 - Replayed new messages notify the viewer and Web Push like live ones.
-- A crash can replay up to a minute of updates twice. Edits and deletions are idempotent, so the archive does not change.
+- A crash can replay up to a minute of updates twice. Edits and applied deletions are idempotent. A deletion that the limit blocked is decided again.
 
 A short network blip that the Telegram library reconnects by itself is covered too. The handlers stay attached, and the missed updates arrive once the library notices the gap, within 15 minutes at most.
 
@@ -95,7 +95,7 @@ One request serves all messages of a person that wait at that time. When Telegra
 
 The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md). A wait that Telegram asks for pauses files only, and the [retry limits](schedule.md) of the backup apply. A file that still fails stays pending, and a later backup tries it again within its [retry limits](media.md#across-runs) and filters.
 
-Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, or Telegram asks for a flood wait, it asks again at the next start, for at most 512 texts at each start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived.
+Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, or Telegram asks for a flood wait, it asks again at the next start, for at most 512 texts at each start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived. When the message is edited again before the rest arrives, the saved earlier version and the old text in the webhook of the new edit keep only the start.
 
 ## Edits
 
@@ -163,13 +163,15 @@ Each chat has one sliding window, and only deletions count against it, so edits 
 
 The listener does not apply a blocked deletion: the message stays in the archive as it was, and the listener does not queue the deletion, update the viewer or fire a webhook. It keeps every deletion it applied before the chat went over the limit.
 
+There is one exception. If the listener stops or loses the database before it has confirmed that update to Telegram, the next start gets the update again and decides again. When the window has ended by then, a deletion that was blocked can be applied, also with `SYNC_DELETIONS_EDITS=false`.
+
 Every deletion event that had deletions blocked logs one warning with their message ids (never the chat id), and says how to record them:
 
 ```text
 🛡️ Rate limiter blocked 3 deletion(s), not applied, message ids: 5011, 5012, 5013. SYNC_DELETIONS_EDITS is off, so they stay unrecorded; enable it for a backup run to record them
 ```
 
-The `SYNC_DELETIONS_EDITS` pass of the scheduled backup re-reads every archived message and records the deletions the listener blocked. With it off, nothing else records them. With [`SYNC_DELETIONS_EDITS_DAYS`](schedule.md#sync-window) above 0, the pass reads only messages posted in the last N days. A blocked deletion of an older post is recorded by a run with `SYNC_DELETIONS_EDITS_DAYS=0`, or, with [`SYNC_DELETIONS_EDITS_OLDER_PER_RUN`](schedule.md#sync-rotation) set, when the rotation of older messages reaches it. The warning says which.
+The `SYNC_DELETIONS_EDITS` pass of the scheduled backup re-reads every archived message and records the deletions the listener blocked. With it off, nothing else records them, except the second decision above. With [`SYNC_DELETIONS_EDITS_DAYS`](schedule.md#sync-window) above 0, the pass reads only messages posted in the last N days. A blocked deletion of an older post is recorded by a run with `SYNC_DELETIONS_EDITS_DAYS=0`, or, with [`SYNC_DELETIONS_EDITS_OLDER_PER_RUN`](schedule.md#sync-rotation) set, when the rotation of older messages reaches it. The warning says which.
 
 `archive-tg status --json` and `GET /api/status` show, per account, `deletions_blocked`, the deletions blocked since the listener last started, and `last_rate_limit_at`, when the limiter last tripped. The count starts again at 0 each time the listener starts, a watchdog restart included; `last_rate_limit_at` is kept across restarts. The shutdown summary logs the same count as **Deletions blocked (not applied)**.
 

@@ -151,6 +151,8 @@ struct Envelope<'a> {
     own: Option<&'a mut HashSet<String>>,
     /// The updates that came together, if any.
     batch: Option<&'a UpdateAndPeers>,
+    /// The place of this update among them.
+    place: usize,
 }
 
 impl<'a> Listener<'a> {
@@ -479,7 +481,7 @@ impl<'a> Listener<'a> {
             Message::Regular(m)
                 if row["text_may_be_truncated"] == true && self.files.worker.is_none() =>
             {
-                Some(driver::Cut::new(m, edit))
+                Some(driver::Cut::new(m, edit).of(at, envelope.place))
             }
             _ => None,
         };
@@ -880,6 +882,7 @@ impl<'a> Listener<'a> {
                             pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
+                            place: done.updates,
                         },
                         at,
                     )
@@ -895,6 +898,7 @@ impl<'a> Listener<'a> {
                             pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
+                            place: done.updates,
                         },
                         at,
                     )
@@ -910,6 +914,7 @@ impl<'a> Listener<'a> {
                             pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
+                            place: done.updates,
                         },
                         at,
                     )

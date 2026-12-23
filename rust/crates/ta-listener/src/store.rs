@@ -836,7 +836,7 @@ impl Listener<'_> {
             }),
         };
         let outcome = if let Some(prior) = prior {
-            let update = self.update_text(&mut tx, msg, row, prior, edit, replaced);
+            let update = self.update_text(&mut tx, msg, row, prior, edit, Some(replaced));
             let Some(outcome) = update.await? else {
                 return Ok((Outcome::Unchanged, None, None));
             };
@@ -950,13 +950,13 @@ impl Listener<'_> {
             &key
         );
         let mut outcome = Outcome::Missing;
-        if !held.is_some_and(|(value,)| cut.holds(&value)) {
+        if held.is_none_or(|(value,)| value != cut.encode()) {
             return Ok(outcome);
         }
         if let Some(msg) = full
             && let Some(prior) = tx.prior(a, (c, id)).await?
         {
-            let update = self.update_text(&mut tx, &msg, row, prior, cut.edit, false);
+            let update = self.update_text(&mut tx, &msg, row, prior, cut.edit, None);
             outcome = update.await?.unwrap_or(Outcome::Unchanged);
             for doc in ta_messages::custom_emoji_ids_from_entities(&row["raw_data"]["entities"]) {
                 tx.emoji(doc).await?
@@ -968,7 +968,8 @@ impl Listener<'_> {
     }
 
     /// None when a service message meets a row that is not about the same
-    /// action. Then nothing of it is stored.
+    /// action. Then nothing of it is stored. `replaced` says whether an update
+    /// replaced the file. Without it, the text is the fetched rest of a cut one.
     async fn update_text(
         &self,
         tx: &mut Tx,
@@ -976,7 +977,7 @@ impl Listener<'_> {
         row: &Value,
         prior: Prior,
         edit: bool,
-        replaced: bool,
+        replaced: Option<bool>,
     ) -> Result<Option<Outcome>> {
         let (old, date, edited, hidden, raw, sender_id, sender_name, _, out) = prior;
         let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
@@ -1015,9 +1016,11 @@ impl Listener<'_> {
             && incoming["rich_message"].is_object()
             && incoming["rich_message"]["part"] != true
             && stamp == edited
-            && text.starts_with(old_text);
+            && text.starts_with(old_text)
+            // An update with more text or another format is an edit of its own.
+            && (replaced.is_none() || (text == old_text && !entities_changed));
         let apply = completed
-            || (replaced && stamp > edited && text == old_text)
+            || (replaced == Some(true) && stamp > edited && text == old_text)
             || !partial
                 && if text != old_text {
                     (!edit && old_text.is_empty()) || (stamp >= edited && (edit || stamp.is_some()))

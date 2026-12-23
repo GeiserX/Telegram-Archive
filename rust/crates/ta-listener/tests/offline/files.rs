@@ -667,6 +667,11 @@ async fn the_rest_of_a_long_text_comes_late_and_never_wins_over_newer_updates() 
             row(9, "later", 0),
         ]
     );
+    // The edit at 70 came before the rest of the text from 60, so the version
+    // keeps the text that was stored then.
+    let kept = "SELECT text FROM message_versions WHERE message_id=3 ORDER BY id";
+    let kept: Vec<String> = sqlx::query_scalar(kept).fetch_all(&p).await.unwrap();
+    assert_eq!(kept, ["old", "The south"]);
 }
 
 // No backup fills in the text of a message that nobody edited.

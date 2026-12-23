@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The `message_new` webhook (#1040). The expected bodies are those that the
 //! 9.x listener sent for the same updates, with Telethon's own dispatch.
-use super::files::{Open, Slow as Files, rich};
+use super::files::{Open, Slow as Files, preview, rich};
 use super::names::{from, joined, user};
 use super::*;
 use serde_json::json;
@@ -1112,10 +1112,24 @@ impl ta_listener::Files for Turns {
 
 /// Telegram dates an edit to the second, so a second edit can carry the same
 /// time. The answer for the first one belongs to its own event only, whichever
-/// answer comes first, and also when the second edit came whole.
+/// answer comes first, and also when the second edit came whole. Both edits can
+/// even start with the same words, so that they look the same when they are cut.
 #[tokio::test]
 async fn a_late_text_never_replaces_another_edit_of_the_same_second() {
-    for (part, order) in [(true, vec![0, 1]), (true, vec![1, 0]), (false, vec![0])] {
+    let (south, gate) = ("The south lot", "The north gate");
+    let cases = [
+        ("The south", south, vec![0, 1], false),
+        ("The south", south, vec![1, 0], false),
+        (south, south, vec![0], false),
+        ("The north", gate, vec![0, 1], false),
+        ("The north", gate, vec![1, 0], false),
+        // The first answer waits in the channel when the second edit comes.
+        ("The north", gate, vec![0, 1], true),
+        (gate, gate, vec![0], false),
+    ];
+    for (second, whole, order, together) in cases {
+        let case = format!("{second} {order:?} {together}");
+        let part = second != whole;
         let server = hook(204).await;
         let cfg = settings(&server, ALL, &[]);
         let db = sqlite().await;
@@ -1132,20 +1146,32 @@ async fn a_late_text_never_replaces_another_edit_of_the_same_second() {
             m
         };
         let files = Turns {
-            replies: [place("The north lot", false), place("The south lot", false)],
+            replies: [place("The north lot", false), place(whole, false)],
             ends: Default::default(),
             asked: Default::default(),
         };
-        let second = if part { "The south" } else { "The south lot" };
-        let mut feed = Open::new([
-            vec![edit(place("The north", true), 60)],
-            vec![edit(place(second, part), 60)],
-            vec![new(hello(3, USER))],
-        ]);
+        let first = edit(place("The north", true), 60);
+        let next = edit(place(second, part), 60);
+        // These have no name, so their own events wait.
+        let mut between: Vec<_> = (10..60).map(|id| new(hello(id, USER))).collect();
+        let mut feed = Open::new(if together {
+            files.ends[0].notify_one();
+            between.insert(0, first);
+            between.push(next);
+            vec![between, vec![new(hello(3, USER))]]
+        } else {
+            // A whole edit comes once more, as after a restart.
+            let again = (!part).then(|| next.clone());
+            let next = std::iter::once(next).chain(again).collect();
+            vec![vec![first], next, vec![new(hello(3, USER))]]
+        });
+        let mut viewer = l.subscribe();
         let checks = async {
-            // The updates are all stored before the first answer comes. The last
-            // one has no name, so its own event waits.
-            while scalar(&pool, "SELECT count(*) FROM messages").await < 2 {
+            // The updates are all stored before the other answers come.
+            let last = "SELECT count(*) FROM messages WHERE id=3";
+            let limit = Instant::now() + Duration::from_secs(60);
+            while scalar(&pool, last).await < 1 {
+                assert!(Instant::now() < limit, "{case}: the updates are not stored");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             for &turn in &order {
@@ -1154,8 +1180,8 @@ async fn a_late_text_never_replaces_another_edit_of_the_same_second() {
             }
             let row = "SELECT text FROM messages WHERE id=2";
             let text: String = sqlx::query_scalar(row).fetch_one(&pool).await.unwrap();
-            assert_eq!(text, "The south lot", "{part} {order:?}");
-            events(&server, 3).await
+            assert_eq!(text, whole, "{case}");
+            events(&server, if second == "The north" { 2 } else { 3 }).await
         };
         let mut client = Offline;
         let sent = tokio::select! {
@@ -1167,13 +1193,68 @@ async fn a_late_text_never_replaces_another_edit_of_the_same_second() {
         let edits: Vec<_> = edits
             .map(|e| [&e["old_text"], &e["new_text"]].map(|t| t.as_str().unwrap()))
             .collect();
-        let edited = [["hello", "The north lot"], ["The north", "The south lot"]];
-        assert_eq!(edits, edited, "{part} {order:?}");
+        // The second event has the text that was stored before it, here a cut one.
+        // A second edit that looks like the first has no event of its own.
+        let edited = [["hello", "The north lot"], ["The north", whole]];
+        let edited = &edited[..if second == "The north" { 1 } else { 2 }];
+        assert_eq!(edits, edited, "{case}");
+        let mut shown = vec![];
+        while let Ok(frame) = viewer.try_recv() {
+            if frame["type"] == "edit" {
+                shown.push(frame["data"]["new_text"].clone());
+            }
+        }
+        assert_eq!(shown.first(), Some(&json!("The north")), "{case}");
+        assert_eq!(shown.last(), Some(&json!(whole)), "{case}");
         let cuts = "SELECT count(*) FROM metadata WHERE key LIKE 'listener_rich:%'";
         assert_eq!(scalar(&pool, cuts).await, 0);
         let versions = "SELECT count(*) FROM message_versions WHERE message_id=2";
-        assert_eq!(scalar(&pool, versions).await, 2);
+        assert_eq!(scalar(&pool, versions).await, edited.len() as i64, "{case}");
     }
+}
+
+/// The archive fails after the event of a cut text waits for the rest. The new
+/// try asks for the same text, so its answer releases that event.
+#[tokio::test]
+async fn a_new_try_of_a_cut_text_releases_the_event_that_waits() {
+    let server = hook(204).await;
+    let cfg = settings(&server, ALL, &[]);
+    let db = sqlite().await;
+    let mut l = live(&db, &cfg).await;
+    let downloads = l.file_downloads().unwrap();
+    let peer = hello(2, USER);
+    let place = |text, part| {
+        let mut m = preview(2, None, None, "https://example.org/");
+        (m.message, m.rich_message) = (String::new(), rich(2, text, part, None).rich_message);
+        (m.peer_id, m.from_id) = (peer.peer_id.clone(), peer.from_id.clone());
+        m
+    };
+    let update = envelope(
+        vec![new(place("The north", true))],
+        vec![user(USER, "Test User")],
+    );
+    // The state of the link preview cannot be read.
+    const REFUSE: &str = "CREATE TRIGGER refuse AFTER INSERT ON messages BEGIN
+        INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
+        VALUES(NEW.account_id,NEW.chat_id,NEW.id,'preview',x'ff','2026-01-01 00:00:00','test'); END";
+    execute(&db, REFUSE, "").await;
+    assert!(l.apply(&mut Offline, &update).await.is_err());
+    execute(
+        &db,
+        "DROP TRIGGER refuse; DELETE FROM message_snapshots",
+        "",
+    )
+    .await;
+    l.apply(&mut Offline, &update).await.unwrap();
+    let mut files = Files::new(9);
+    files.texts = vec![place("The north lot", false)];
+    let (mut feed, mut client) = (Open::new([]), Offline);
+    let sent = tokio::select! {
+        r = l.drive(&mut feed, &mut client, pending()) => panic!("the listener ended: {r:?}"),
+        () = downloads.run(&files) => unreachable!(),
+        sent = events(&server, 1) => sent,
+    };
+    assert_eq!(sent[0]["text"], "The north lot");
 }
 
 /// Two requests for one person: each ends when the test says so, one
