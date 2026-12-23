@@ -5,9 +5,14 @@
 Standard library only, no network. Run from anywhere; paths are arguments.
 
   wheel.py build --binary PATH --target TRIPLE [--repo-root DIR] [--out DIR]
+  wheel.py wrapper [--repo-root DIR] [--out DIR]
   wheel.py check WHEEL... [--repo-root DIR] [--all-targets]
   wheel.py smoke WHEEL [--repo-root DIR] [--real]
   wheel.py gate --tag vX.Y.Z [--repo-root DIR]
+
+``build`` writes the ``telegram-archive`` wheel, which holds the program and both
+commands. ``wrapper`` writes the ``archive-tg`` wheel, which holds no files of its
+own and depends on the same version of ``telegram-archive``.
 
 The version has one source: ``[project].version`` in the repository's
 ``pyproject.toml``, the same file ``ta-export/build.rs`` compiles into
@@ -42,8 +47,10 @@ HERE = Path(__file__).resolve().parent
 SHIM = HERE / "python" / "telegram_archive"
 DEFAULT_REPO = HERE.parent.parent
 
-NAME = "archive-tg"
+NAME = "telegram-archive"
+WRAPPER = "archive-tg"
 PACKAGE = "telegram_archive"
+COMMAND = "archive-tg"
 PROGRAM = "telegram-archive"
 ENTRY_POINTS = (
     b"[console_scripts]\narchive-tg = telegram_archive._binary:main\ntelegram-archive = telegram_archive._binary:main\n"
@@ -95,11 +102,6 @@ class PackagingError(Exception):
 
 
 # --- version -------------------------------------------------------------
-
-
-def distributions(version):
-    """Keep in-place upgrades under the original PyPI name throughout 10.x."""
-    return (NAME, PROGRAM) if version.startswith("10.") else (NAME,)
 
 
 def project(repo):
@@ -211,7 +213,7 @@ def _files_under(root):
     return out
 
 
-def metadata(data, *, name, version, summary, readme, classifiers=()):
+def metadata(data, *, name, version, summary, readme, classifiers=(), requires=()):
     """Core metadata 2.4 from the root pyproject's shared fields."""
     lines = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}", f"Summary: {summary}"]
     for author in data.get("authors", []):
@@ -225,15 +227,16 @@ def metadata(data, *, name, version, summary, readme, classifiers=()):
     shared = [c for c in data.get("classifiers", []) if not c.startswith("Programming Language :: Python :: 3.")]
     lines += [f"Classifier: {c}" for c in sorted(set(shared + list(classifiers)))]
     lines.append(f"Requires-Python: {REQUIRES_PYTHON}")
+    lines += [f"Requires-Dist: {requirement}" for requirement in requires]
     for label, url in data.get("urls", {}).items():
         lines.append(f"Project-URL: {label}, {url}")
     lines.append("Description-Content-Type: text/markdown")
     return ("\n".join(lines) + "\n\n" + readme).encode()
 
 
-def _wheel_file(tags):
+def _wheel_file(tags, pure=False):
     lines = ["Wheel-Version: 1.0", "Generator: archive-tg rust/packaging/wheel.py"]
-    lines.append("Root-Is-Purelib: false")
+    lines.append(f"Root-Is-Purelib: {str(pure).lower()}")
     lines += [f"Tag: {tag}" for tag in tags]
     return ("\n".join(lines) + "\n").encode()
 
@@ -266,18 +269,18 @@ def _write(path, info, files):
     return path
 
 
-# --- archive-tg wheel ----------------------------------------------------
+# --- telegram-archive wheel ----------------------------------------------------
 
 
-def wheel_name(version, target, name=NAME):
-    return f"{name.replace('-', '_')}-{version}-py3-none-{TARGETS[target][0]}.whl"
+def wheel_name(version, target):
+    return f"{PACKAGE}-{version}-py3-none-{TARGETS[target][0]}.whl"
 
 
 def _exe(target):
     return f"{PROGRAM}.exe" if TARGETS[target][1] == "pe" else PROGRAM
 
 
-def entries(repo, binary, target, unchecked=False, *, name=NAME):
+def entries(repo, binary, target, unchecked=False):
     """Every (path in the wheel, bytes, executable) in wheel order, RECORD excluded."""
     if target not in TARGETS:
         raise PackagingError(f"unknown target {target!r}; known: {', '.join(TARGETS)}")
@@ -302,11 +305,11 @@ def entries(repo, binary, target, unchecked=False, *, name=NAME):
         for rel, path in _files_under(web / sub):
             out.append((f"{PACKAGE}/web/{sub}/{rel}", path.read_bytes(), False))
 
-    info = f"{name.replace('-', '_')}-{version}.dist-info"
+    info = f"{PACKAGE}-{version}.dist-info"
     readme = (Path(repo) / data.get("readme", "README.md")).read_text(encoding="utf-8")
     meta = metadata(
         data,
-        name=name,
+        name=NAME,
         version=version,
         summary=data["description"],
         readme=readme,
@@ -320,14 +323,52 @@ def entries(repo, binary, target, unchecked=False, *, name=NAME):
     return version, info, out
 
 
-def build(repo, binary, target, out_dir, unchecked=False, *, name=NAME):
-    version, info, files = entries(repo, binary, target, unchecked, name=name)
-    return _write(Path(out_dir) / wheel_name(version, target, name), info, files)
+def build(repo, binary, target, out_dir, unchecked=False):
+    version, info, files = entries(repo, binary, target, unchecked)
+    return _write(Path(out_dir) / wheel_name(version, target), info, files)
+
+
+# --- archive-tg wheel ----------------------------------------------------
+
+WRAPPER_README = """\
+# archive-tg
+
+This package installs [telegram-archive](https://pypi.org/project/telegram-archive/),
+which holds Archive-TG and the `archive-tg` command. It has no files of its own.
+
+Install `telegram-archive` directly:
+
+```bash
+python -m pip install telegram-archive
+```
+"""
+
+
+def wrapper_entries(repo):
+    """The archive-tg wheel: metadata and the license, no module and no command."""
+    data = project(repo)
+    version = data["version"]
+    info = f"{WRAPPER.replace('-', '_')}-{version}.dist-info"
+    meta = metadata(
+        data,
+        name=WRAPPER,
+        version=version,
+        summary="Installs Archive-TG, which is published as telegram-archive.",
+        readme=WRAPPER_README,
+        requires=[f"{NAME}=={version}"],
+    )
+    out = [(f"{info}/METADATA", meta, False), (f"{info}/WHEEL", _wheel_file(["py3-none-any"], pure=True), False)]
+    return version, info, out + _license_entries(repo, data, info)
+
+
+def build_wrapper(repo, out_dir):
+    version, info, files = wrapper_entries(repo)
+    return _write(Path(out_dir) / f"{WRAPPER.replace('-', '_')}-{version}-py3-none-any.whl", info, files)
 
 
 # --- check ---------------------------------------------------------------
 
-WHEEL_FILE = re.compile(r"^(?P<dist>archive_tg|telegram_archive)-(?P<version>[^-]+)-py3-none-(?P<platform>[^-]+)\.whl$")
+WHEEL_FILE = re.compile(r"^telegram_archive-(?P<version>[^-]+)-py3-none-(?P<platform>[^-]+)\.whl$")
 
 
 def _verify_record(z, label, info):
@@ -354,6 +395,18 @@ def _headers(meta):
     return meta.split("\n\n", 1)[0].splitlines()
 
 
+def check_wrapper(path, repo):
+    """The archive-tg wheel must hold exactly what this checkout builds."""
+    path = Path(path)
+    version, info, files = wrapper_entries(repo)
+    if path.name != f"{WRAPPER.replace('-', '_')}-{version}-py3-none-any.whl":
+        raise PackagingError(f"{path.name}: not the {WRAPPER} wheel of {version}")
+    with zipfile.ZipFile(path) as z:
+        names = _verify_record(z, path.name, info)
+        if {name: z.read(name) for name in names[:-1]} != {name: content for name, content, _ in files}:
+            raise PackagingError(f"{path.name}: must hold only its metadata and depend on {NAME}=={version}")
+
+
 def check(path, repo, unchecked=False):
     """Inspect a native wheel the way an installer would, plus our own rules. Returns its target."""
     path = Path(path)
@@ -367,10 +420,7 @@ def check(path, repo, unchecked=False):
     target = next((t for t, spec in TARGETS.items() if spec[0] == match["platform"]), None)
     if target is None:
         raise PackagingError(f"{path.name}: platform {match['platform']} is not one we build")
-    distribution = match["dist"].replace("_", "-")
-    if distribution not in distributions(version):
-        raise PackagingError(f"{path.name}: unexpected distribution for {version}")
-    info = f"{match['dist']}-{version}.dist-info"
+    info = f"{PACKAGE}-{version}.dist-info"
     exe = f"{PACKAGE}/_bin/{_exe(target)}"
 
     with zipfile.ZipFile(path) as z:
@@ -394,7 +444,7 @@ def check(path, repo, unchecked=False):
         if z.read(f"{PACKAGE}/_version.py").decode() != f'__version__ = "{version}"\n':
             raise PackagingError(f"{path.name}: _version.py does not say {version}")
         head = _headers(z.read(f"{info}/METADATA").decode())
-        if f"Version: {version}" not in head or f"Name: {distribution}" not in head:
+        if f"Version: {version}" not in head or f"Name: {NAME}" not in head:
             raise PackagingError(f"{path.name}: METADATA name or version is wrong")
         if any(line.startswith("Requires-Dist:") for line in head):
             raise PackagingError(f"{path.name}: the binary wheel must not depend on other packages")
@@ -415,17 +465,18 @@ def check(path, repo, unchecked=False):
 
 
 def check_set(paths, repo, unchecked=False, all_targets=False):
-    """Require a complete set of distributions for each requested target."""
+    """Check every wheel. A release needs one per target and the archive-tg wheel."""
     seen = []
-    for path in paths:
-        target = check(path, repo, unchecked)
-        seen.append((target, path.name.split("-", 1)[0].replace("_", "-")))
-        print(f"{path.name}: ok ({target})")
-    targets = TARGETS if all_targets else {target for target, _ in seen}
-    names = distributions(project(repo)["version"])
-    expected = [(target, name) for target in targets for name in names]
+    for path in map(Path, paths):
+        if path.name.startswith(f"{WRAPPER.replace('-', '_')}-"):
+            check_wrapper(path, repo)
+            seen.append(WRAPPER)
+        else:
+            seen.append(check(path, repo, unchecked))
+        print(f"{path.name}: ok ({seen[-1]})")
+    expected = [*TARGETS, WRAPPER] if all_targets else set(seen)
     if sorted(seen) != sorted(expected):
-        raise PackagingError(f"expected one wheel per project and target: {sorted(expected)}, got {sorted(seen)}")
+        raise PackagingError(f"expected one wheel for each of {sorted(expected)}, got {sorted(seen)}")
 
 
 API_CHECK = r"""
@@ -473,7 +524,7 @@ def clean_env(**extra):
     return env
 
 
-def venv_paths(venv, command=NAME):
+def venv_paths(venv, command=COMMAND):
     bindir = Path(venv) / ("Scripts" if os.name == "nt" else "bin")
     suffix = ".exe" if os.name == "nt" else ""
     return bindir / f"python{suffix}", bindir / f"{command}{suffix}"
@@ -798,17 +849,18 @@ def smoke(wheel, repo, real=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    commands = ("build", "check", "smoke", "gate")
+    commands = ("build", "wrapper", "check", "smoke", "gate")
     for name in commands:
         p = sub.add_parser(name)
         p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
         if name == "build":
             p.add_argument("--binary", type=Path, required=True)
             p.add_argument("--target", required=True, choices=sorted(TARGETS))
+        if name in ("build", "wrapper"):
             p.add_argument("--out", type=Path, default=Path("dist"))
         if name == "check":
             p.add_argument("wheels", nargs="+", type=Path)
-            p.add_argument("--all-targets", action="store_true", help="require one wheel per project on every target")
+            p.add_argument("--all-targets", action="store_true", help="require every target and the archive-tg wheel")
         if name == "smoke":
             p.add_argument("wheel", type=Path)
             p.add_argument("--real", action="store_true", help="also migrate a SQLite archive and start the viewer")
@@ -820,8 +872,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
-            for name in distributions(project(args.repo_root)["version"]):
-                print(build(args.repo_root, args.binary, args.target, args.out, args.unchecked_binary, name=name))
+            print(build(args.repo_root, args.binary, args.target, args.out, args.unchecked_binary))
+        elif args.command == "wrapper":
+            print(build_wrapper(args.repo_root, args.out))
         elif args.command == "check":
             check_set(args.wheels, args.repo_root, args.unchecked_binary, args.all_targets)
         elif args.command == "smoke":

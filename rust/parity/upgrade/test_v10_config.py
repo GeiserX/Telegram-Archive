@@ -503,7 +503,7 @@ class Renames(Case):
         env = self.backup_env(INCLUDE_CHAT_IDS="1", DATABASE_DIR=str(self.root / "work"))
         result = self.config(["check", "--for", "9"], env)
         self.assertEqual(result.code, 0, result.text)
-        self.assertIn("rollback: 9.14.2 reads every setting here", result.out)
+        self.assertIn("rollback: 9.14.2 and later 9.x (including 9.15.x) read every setting here", result.out)
 
     def test_old_names_through_files(self):
         ids = self.write("secrets/include", "5\n6\n")
@@ -1305,6 +1305,11 @@ class LegacyCommands(Case):
 
 class ArchiveDiagnostics(Case):
     def check_bad_backend(self, options, *, binary=None, notice=False):
+        # As in 9.x, --data-dir creates its two folders before the settings are read, and nothing else.
+        folders = {"work/sample", "work/sample/backups", "work/sample/session"}
+        before = set(snapshot(self.root))
+        self.run_cli([*options, "stats"], self.base, container=False, binary=binary, unchanged=False)
+        self.assertEqual(set(snapshot(self.root)), before | folders)
         for cmd, prefix in (
             (["stats"], "Stats failed: DB_TYPE: unsupported value 'unknown_backend'."),
             (["check-media"], "Media check failed: ValueError"),

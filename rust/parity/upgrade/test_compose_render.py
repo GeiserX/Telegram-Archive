@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 COMPOSE = (REPO / "docker-compose.yml").read_text(encoding="utf-8")
+EXAMPLES = [(REPO / name).read_text(encoding="utf-8") for name in (".env.example", "telegram.env.example")]
 POSTGRES = {
     "POSTGRES_HOST": "postgres",
     "POSTGRES_PORT": "5432",
@@ -23,17 +25,123 @@ VIEWER = {
     "AUTH_SESSION_DAYS": "30",
     "CORS_ORIGINS": "*",
     "LOG_LEVEL": "INFO",
-    "MAX_WS_CONNECTIONS": "200",
-    "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION": "16",
     "PUSH_NOTIFICATIONS": "basic",
     "SHOW_STATS": "true",
-    "STATS_CALCULATION_HOUR": "3",
     "TRANSCRIPTION_ASK_MAX_OPEN": "50",
     "TRANSCRIPTION_ASK_RATE_LIMIT": "30",
     "TRANSCRIPTION_ENABLED": "true",
     "TRUST_PROXY_HEADERS": "false",
     "VAPID_CONTACT": "mailto:admin@example.com",
     "VIEWER_TIMEZONE": "Europe/Madrid",
+}
+
+# The names whose values the Compose file of 9.16.1 took from the shell, a stack UI or .env.
+SHARED_9X = [
+    "DATABASE_URL",
+    "DB_PATH",
+    "DB_TYPE",
+    "INTERNAL_PUSH_SECRET",
+    "LOG_LEVEL",
+    "POSTGRES_DB",
+    "POSTGRES_HOST",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_PORT",
+    "POSTGRES_USER",
+    "TRANSCRIPTION_ENABLED",
+    "TRANSCRIPTION_URL",
+]
+BACKUP_9X = [
+    "BATCH_SIZE",
+    "CHANNELS_EXCLUDE_CHAT_IDS",
+    "CHANNELS_INCLUDE_CHAT_IDS",
+    "CHAT_IDS",
+    "CHAT_TYPES",
+    "CHECKPOINT_INTERVAL",
+    "DELETION_MODE",
+    "DOWNLOAD_CHAT_DESCRIPTION",
+    "DOWNLOAD_MEDIA",
+    "ENABLE_LISTENER",
+    "EVENT_WEBHOOK_ENABLED",
+    "GLOBAL_EXCLUDE_CHAT_IDS",
+    "GLOBAL_INCLUDE_CHAT_IDS",
+    "GROUPS_EXCLUDE_CHAT_IDS",
+    "GROUPS_INCLUDE_CHAT_IDS",
+    "LOG_CHAT_TITLES",
+    "MAX_MEDIA_SIZE_MB",
+    "PRIVATE_EXCLUDE_CHAT_IDS",
+    "PRIVATE_INCLUDE_CHAT_IDS",
+    "SCHEDULE",
+    "SESSION_NAME",
+    "SKIP_TOPIC_IDS",
+    "SYNC_DELETIONS_EDITS",
+    "SYNC_DELETIONS_EDITS_DAYS",
+    "SYNC_DELETIONS_EDITS_OLDER_PER_RUN",
+    "TELEGRAM_API_HASH",
+    "TELEGRAM_API_ID",
+    "TELEGRAM_PHONE",
+    "TELEGRAM_PROXY_ADDR",
+    "TELEGRAM_PROXY_PASSWORD",
+    "TELEGRAM_PROXY_PORT",
+    "TELEGRAM_PROXY_RDNS",
+    "TELEGRAM_PROXY_SECRET",
+    "TELEGRAM_PROXY_TYPE",
+    "TELEGRAM_PROXY_USERNAME",
+    "VERIFY_MEDIA",
+    "VIEWER_HOST",
+    "VIEWER_PORT",
+]
+VIEWER_9X = [
+    "ALLOW_ANONYMOUS_VIEWER",
+    "AUTH_PROXY_ADMIN_USERS",
+    "AUTH_PROXY_DEFAULT_ACCESS",
+    "AUTH_PROXY_HEADER",
+    "AUTH_SESSION_DAYS",
+    "CORS_ORIGINS",
+    "DISPLAY_CHAT_IDS",
+    "OIDC_ADMIN_USERS",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_DEFAULT_ACCESS",
+    "OIDC_ISSUER",
+    "OIDC_REDIRECT_URI",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
+    "OIDC_USER_MAP",
+    "PUSH_NOTIFICATIONS",
+    "SECURE_COOKIES",
+    "SHOW_STATS",
+    "TRANSCRIPTION_ASK_MAX_OPEN",
+    "TRANSCRIPTION_ASK_RATE_LIMIT",
+    "TRUST_PROXY_HEADERS",
+    "VAPID_CONTACT",
+    "VAPID_PRIVATE_KEY",
+    "VAPID_PUBLIC_KEY",
+    "VIEWER_CHAT_BACKGROUND",
+    "VIEWER_DEFAULT_THEME",
+    "VIEWER_PASSWORD",
+    "VIEWER_TIMEZONE",
+    "VIEWER_USERNAME",
+]
+# telegram.env can hold these, and a line under environment: would hide its value.
+SECOND_NAMES = {name for name in BACKUP_9X if name.startswith("TELEGRAM_")}
+# Names that the 9.16.1 file did not pass, so a shell value can newly change them.
+# Each one needs a reason. Every other setting keeps its 9.16.1 source.
+NEW_SHARED = {
+    # Both services must agree. A file that is not in the container stops the start.
+    "DATABASE_URL_FILE",
+    "INTERNAL_PUSH_SECRET_FILE",
+    "POSTGRES_PASSWORD_FILE",
+}
+NEW_VIEWER = {
+    # 9.x cannot read a setting from a file. A missing file stops the start.
+    "DISPLAY_CHAT_IDS_FILE",
+    "OIDC_CLIENT_SECRET_FILE",
+    "VAPID_PRIVATE_KEY_FILE",
+    "VIEWER_PASSWORD_FILE",
+    # 9.x has no such setting. It changes only the form of the log lines.
+    "LOG_FORMAT",
+    # The 10.0 viewer converts the backup's local times, so it needs the backup's zone.
+    "TZ",
 }
 
 
@@ -98,19 +206,33 @@ class ComposeUpgradeTest(unittest.TestCase):
         self.assertFalse(services["telegram-backup"].get("DATABASE_URL"))
         self.assertEqual(services["telegram-backup"].get("CHAT_IDS"), "17")
 
-    def test_alternate_file_replaces_legacy_paths_and_file_secrets(self):
+    def test_a_shell_value_cannot_move_the_archive_with_an_older_name(self):
+        other = {"DATABASE_PATH": "/data/backups/shadow.db", "DATABASE_DIR": "/data/shadow"}
+        alternate = "".join(f"{name}={value}\n" for name, value in other.items())
+        for source, own in (
+            ({"shell": other}, "/data/a.db"),
+            ({"alternate": f"DB_PATH=/data/a.db\n{alternate}"}, "/data/a.db"),
+        ):
+            services = render(f"DB_PATH={own}\n", **source)
+            self.assert_database(services, {"DB_PATH": own})
+            for role, settings in services.items():
+                for name in other:
+                    with self.subTest(source=[*source], role=role, setting=name):
+                        self.assertIsNone(settings.get(name))
+        # In .env an older name reaches the backup alone, as in 9.16.1.
+        services = render("DATABASE_PATH=/data/backups/old.db\n", shell=other)
+        self.assertEqual(services["telegram-backup"].get("DATABASE_PATH"), "/data/backups/old.db")
+        self.assertIsNone(services["telegram-viewer"].get("DATABASE_PATH"))
+
+    def test_alternate_file_replaces_file_secrets(self):
         services = render(
-            "DATABASE_PATH=/data/backups/old.db\nDATABASE_DIR=/data/old\n"
             "DATABASE_URL_FILE=/run/secrets/url\nPOSTGRES_PASSWORD_FILE=/run/secrets/db\n"
             "INTERNAL_PUSH_SECRET_FILE=/run/secrets/push\n",
             alternate="DB_PATH=/data/backups/new.db\nPOSTGRES_PASSWORD=example\nINTERNAL_PUSH_SECRET=example\n",
         )
         self.assert_database(services, {"DB_PATH": "/data/backups/new.db", "POSTGRES_PASSWORD": "example"})
         for role, settings in services.items():
-            # Even empty aliases would trigger warnings from the v10 config loader.
             with self.subTest(role=role):
-                self.assertIsNone(settings.get("DATABASE_PATH"))
-                self.assertIsNone(settings.get("DATABASE_DIR"))
                 self.assertEqual(settings.get("INTERNAL_PUSH_SECRET"), "example")
             for key in ("DATABASE_URL_FILE", "POSTGRES_PASSWORD_FILE", "INTERNAL_PUSH_SECRET_FILE"):
                 with self.subTest(role=role, setting=key):
@@ -132,6 +254,38 @@ class ComposeUpgradeTest(unittest.TestCase):
         self.assertEqual(backup.get("CHAT_IDS"), "42")
         self.assertEqual(backup["GLOBAL_EXCLUDE_CHAT_IDS"], "42")
         self.assertEqual(backup["EXCLUDE_DELETE_EXISTING"], "true")
+
+    def test_only_dotenv_turns_on_a_switch_that_deletes(self):
+        switches = ("EXCLUDE_DELETE_EXISTING", "SKIP_MEDIA_DELETE_EXISTING", "YOUTUBE_VIDEOS_DELETE_EXISTING")
+        for own, other in (("false", "true"), ("true", "false")):
+            dotenv = "".join(f"{name}={own}\n" for name in switches)
+            values = dict.fromkeys(switches, other)
+            alternate = "".join(f"{name}={other}\n" for name in switches)
+            for source, services in (
+                ("shell", render(dotenv, shell=values)),
+                ("--env-file", render(dotenv, alternate=alternate)),
+            ):
+                for name in switches:
+                    with self.subTest(setting=name, own=own, source=source):
+                        self.assertEqual(services["telegram-backup"].get(name), own)
+        for name in switches:
+            with self.subTest(setting=name, own=None):
+                self.assertIsNone(render(shell=dict.fromkeys(switches, "true"))["telegram-backup"].get(name))
+
+    def test_a_shell_value_changes_no_other_setting_than_in_9x(self):
+        """Give every name in the shipped files a shell value and see which ones the containers take."""
+        words = re.findall(r"\b[A-Z][A-Z0-9_]+\b", "\n".join([COMPOSE, *EXAMPLES]))
+        names = {word for word in words if word not in ("PATH", "HOME") and not word.startswith("COMPOSE_")}
+        self.assertGreater(len(names), 100)
+        before, after = render(), render(shell={name: f"shell-{name}" for name in names})
+        old = {
+            "telegram-backup": {f"COMPOSE_{n}" if n in SECOND_NAMES else n for n in SHARED_9X + BACKUP_9X} | NEW_SHARED,
+            "telegram-viewer": {*SHARED_9X, *VIEWER_9X} | NEW_SHARED | NEW_VIEWER,
+        }
+        for service, allowed in old.items():
+            with self.subTest(service=service):
+                now, base = after[service], before[service]
+                self.assertEqual({name for name in now if now[name] != base.get(name)}, allowed)
 
     def test_capture_overrides(self):
         settings = {
@@ -229,8 +383,38 @@ class ComposeUpgradeTest(unittest.TestCase):
                 self.assertIsNone(restricted.get(key), key)
         self.assertEqual(restricted.get("DB_PATH"), main["DB_PATH"])
 
-    def test_blank_chat_types_stays_blank(self):
-        self.assertEqual(render("CHAT_TYPES=\n")["telegram-backup"].get("CHAT_TYPES"), "")
+    def test_every_shell_value_of_9x_still_arrives(self):
+        names = {"telegram-backup": SHARED_9X + BACKUP_9X, "telegram-viewer": SHARED_9X + VIEWER_9X}
+        values = {name: f"shell-{name}" for name in SHARED_9X + BACKUP_9X + VIEWER_9X}
+        for dotenv in ("", "".join(f"{name}=\n" for name in values)):
+            for service, settings in render(dotenv, shell=values).items():
+                for name in names[service]:
+                    with self.subTest(service=service, setting=name, blank_dotenv=bool(dotenv)):
+                        key = f"COMPOSE_{name}" if name in SECOND_NAMES else name
+                        self.assertEqual(settings.get(key), values[name])
+
+    def test_no_second_name_hides_telegram_env_or_reaches_the_viewer(self):
+        self.assertEqual(len(SECOND_NAMES), 10)
+        login = "".join(f"{name}=file-{name}\n" for name in sorted(SECOND_NAMES))
+        services = render(telegram=login, shell={name: "shell" for name in SECOND_NAMES})
+        for name in sorted(SECOND_NAMES):
+            with self.subTest(setting=name):
+                self.assertEqual(services["telegram-backup"][name], f"file-{name}")
+                self.assertEqual(services["telegram-backup"][f"COMPOSE_{name}"], "shell")
+                self.assertNotIn(name, services["telegram-viewer"])
+        self.assertEqual([name for name in services["telegram-viewer"] if name.startswith("COMPOSE_")], [])
+
+    def test_chat_types_follow_the_9x_file(self):
+        # The shell wins over .env, and an unset or blank value is the default.
+        default = "private,groups,channels"
+        for dotenv, shell, wanted in (
+            ("", {}, default),
+            ("CHAT_TYPES=\n", {}, default),
+            ("CHAT_TYPES=groups\n", {}, "groups"),
+            ("CHAT_TYPES=groups\n", {"CHAT_TYPES": "private"}, "private"),
+        ):
+            with self.subTest(dotenv=dotenv, shell=shell):
+                self.assertEqual(render(dotenv, shell=shell)["telegram-backup"]["CHAT_TYPES"], wanted)
 
 
 if __name__ == "__main__":

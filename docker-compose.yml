@@ -14,15 +14,11 @@
 # `config show` prints what each container will use.
 
 # Read database settings from the same Compose project environment for both
-# services, including shell overrides, --env-file and legacy SQLite aliases.
+# services, including shell overrides and --env-file. The older names
+# DATABASE_PATH and DATABASE_DIR in .env reach only the backup, as in 9.x: use DB_PATH with the full file name.
 x-database: &database
-  # Leave absent legacy aliases unset. Even an empty value triggers a migration warning.
-  DATABASE_DIR:
-  DATABASE_PATH:
-  DATABASE_TIMEOUT:
   DATABASE_URL: ${DATABASE_URL:-}
   DATABASE_URL_FILE: ${DATABASE_URL_FILE:-}
-  DB_ECHO:
   DB_PATH: ${DB_PATH:-/data/backups/telegram_backup.db}
   DB_TYPE: ${DB_TYPE:-sqlite}
   POSTGRES_DB: ${POSTGRES_DB:-telegram_backup}
@@ -39,12 +35,9 @@ x-viewer-defaults: &viewer-defaults
   AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
   CORS_ORIGINS: ${CORS_ORIGINS:-*}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
-  MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
-  MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
   PUSH_NOTIFICATIONS: ${PUSH_NOTIFICATIONS:-basic}
   SECURE_COOKIES:
   SHOW_STATS: ${SHOW_STATS:-true}
-  STATS_CALCULATION_HOUR: ${STATS_CALCULATION_HOUR:-3}
   TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
   VAPID_CONTACT: ${VAPID_CONTACT:-mailto:admin@example.com}
   VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
@@ -88,6 +81,21 @@ services:
       # CHAT_IDS must reach the backup even when exclusion cleanup is enabled.
       SESSION_NAME: ${SESSION_NAME:-telegram_backup}
       SCHEDULE: ${SCHEDULE:-}
+      CHAT_TYPES: ${CHAT_TYPES:-private,groups,channels}
+      # Your shell, stack UI or .env still supplies the login, as in 9.x. Keep the
+      # COMPOSE_ prefix: under its own name a line here would replace the value
+      # of telegram.env, even with an empty one. The backup reads a COMPOSE_
+      # value only when the name itself is missing or empty.
+      COMPOSE_TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      COMPOSE_TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      COMPOSE_TELEGRAM_PHONE: ${TELEGRAM_PHONE:-}
+      COMPOSE_TELEGRAM_PROXY_ADDR: ${TELEGRAM_PROXY_ADDR:-}
+      COMPOSE_TELEGRAM_PROXY_PASSWORD: ${TELEGRAM_PROXY_PASSWORD:-}
+      COMPOSE_TELEGRAM_PROXY_PORT: ${TELEGRAM_PROXY_PORT:-}
+      COMPOSE_TELEGRAM_PROXY_RDNS: ${TELEGRAM_PROXY_RDNS:-}
+      COMPOSE_TELEGRAM_PROXY_SECRET: ${TELEGRAM_PROXY_SECRET:-}
+      COMPOSE_TELEGRAM_PROXY_TYPE: ${TELEGRAM_PROXY_TYPE:-}
+      COMPOSE_TELEGRAM_PROXY_USERNAME: ${TELEGRAM_PROXY_USERNAME:-}
       DOWNLOAD_MEDIA: ${DOWNLOAD_MEDIA:-true}
       MAX_MEDIA_SIZE_MB: ${MAX_MEDIA_SIZE_MB:-100}
       DOWNLOAD_CHAT_DESCRIPTION: ${DOWNLOAD_CHAT_DESCRIPTION:-false}
@@ -103,7 +111,8 @@ services:
       GROUPS_EXCLUDE_CHAT_IDS: ${GROUPS_EXCLUDE_CHAT_IDS:-}
       CHANNELS_INCLUDE_CHAT_IDS: ${CHANNELS_INCLUDE_CHAT_IDS:-}
       CHANNELS_EXCLUDE_CHAT_IDS: ${CHANNELS_EXCLUDE_CHAT_IDS:-}
-      EXCLUDE_DELETE_EXISTING: ${EXCLUDE_DELETE_EXISTING:-false}
+      # EXCLUDE_DELETE_EXISTING and the other names that are not here come from
+      # .env or telegram.env. A value in your shell cannot turn deletion on.
       ENABLE_LISTENER: ${ENABLE_LISTENER:-true}
       DELETION_MODE: ${DELETION_MODE:-soft}
       EVENT_WEBHOOK_ENABLED: ${EVENT_WEBHOOK_ENABLED:-false}
@@ -153,7 +162,7 @@ services:
       # Bind to localhost by default. Put this behind a reverse proxy with auth
       # configured before exposing it publicly.
       - "127.0.0.1:8000:8000"
-    # Only viewer and shared settings pass through from the project environment.
+    # Only the names listed here reach the viewer. Add a line for any other one.
     # A 9.x .env may still contain backup credentials.
     environment:
       <<: *viewer-defaults
@@ -168,12 +177,9 @@ services:
       AUTH_PROXY_HEADER:
       DISPLAY_CHAT_IDS:
       DISPLAY_CHAT_IDS_FILE:
-      ENABLE_NOTIFICATIONS:
-      HEALTHCHECK_URL:
       INTERNAL_PUSH_SECRET:
       INTERNAL_PUSH_SECRET_FILE: ${INTERNAL_PUSH_SECRET_FILE:-}
       LOG_FORMAT:
-      MEDIA_MAX_DOWNLOAD_ATTEMPTS:
       OIDC_ADMIN_USERS:
       OIDC_CLIENT_ID:
       OIDC_CLIENT_SECRET:
@@ -184,7 +190,6 @@ services:
       OIDC_SCOPES:
       OIDC_USERNAME_CLAIM:
       OIDC_USER_MAP:
-      THUMBNAIL_CACHE_DIR:
       TRANSCRIPTION_ASK_MAX_OPEN: ${TRANSCRIPTION_ASK_MAX_OPEN:-50}
       TRANSCRIPTION_ASK_RATE_LIMIT: ${TRANSCRIPTION_ASK_RATE_LIMIT:-30}
       TRANSCRIPTION_ENABLED: ${TRANSCRIPTION_ENABLED:-true}

@@ -13,20 +13,20 @@
 
 Archive-TG (formerly Telegram Archive) backs up one or more Telegram accounts to a machine you host. It saves messages, media, edits and deletions to SQLite or PostgreSQL on your own disk. A web viewer, which never talks to Telegram, lets you read and search what it saved.
 
-Telegram Desktop's own export is a one-off file with no earlier versions and no deleted messages; this runs on a schedule, keeps earlier versions and deleted messages, and can import that export too.
+Telegram Desktop's own export is a one-off file with no earlier versions and no deleted messages; this runs on a schedule, keeps earlier versions and can import that export too. With `LISTEN_DELETIONS=true` and the real-time listener running, it also marks deleted messages and keeps them.
 
 <p align="center"><img src="https://raw.githubusercontent.com/GeiserX/Archive-TG/main/docs/images/screenshots/chat-desktop.png" alt="A group chat in the viewer, with a pinned message, a four-photo album, replies and reactions" width="880"></p>
 
-In 10.0 the backup and viewer share one native Rust program. Run `archive-tg schedule` to archive messages or `archive-tg viewer` to browse them. Each [Docker image](docs/getting-started/docker.md) starts its own command. You can also [install the native program from PyPI](docs/getting-started/pip.md).
+In 10.0 the backup and viewer share one native Rust program. Run `archive-tg schedule` to archive messages or `archive-tg viewer` to browse them. Each [Docker image](https://geiserx.github.io/Archive-TG/getting-started/docker/) starts its own command. You can also [install the native program from PyPI](https://geiserx.github.io/Archive-TG/getting-started/pip/).
 
-For a new pip install, use `archive-tg`. To upgrade 9.x in place, run `python -m pip install -U "telegram-archive<11"`. Both projects ship the same files throughout 10.x. To switch to `archive-tg`, uninstall `telegram-archive` first.
+With pip, install `telegram-archive`. To upgrade 9.x in place, run `python -m pip install -U "telegram-archive<11"`. The PyPI package `archive-tg` has no files of its own: it installs the same version of `telegram-archive`.
 
-To stay on Python 9.x, pin both images to `:9`. Read [Upgrading to 10.0](docs/operations/upgrading.md#upgrading-to-100) before switching.
+To stay on Python 9.x, pin both images to `:9` (see the [9.x README](https://github.com/GeiserX/Telegram-Archive/blob/v9.16.2/README.md) and [9.x Compose file](https://github.com/GeiserX/Telegram-Archive/blob/v9.16.2/docker-compose.yml)). Read [Upgrading to 10.0](https://geiserx.github.io/Archive-TG/operations/upgrading/#upgrading-to-100) before switching.
 
 ## Features
 
 - Saves new messages, their media, edits and reactions the moment they happen, and runs a daily full pass that fetches only what is new to fill in anything the live connection missed.
-- Keeps every edit with its earlier text, and keeps every deleted message, marked as deleted, with its text and media.
+- Keeps the earlier text of every edit it sees. With `LISTEN_DELETIONS=true` and the real-time listener running, it also marks deleted messages and keeps their text and media. That is the default `DELETION_MODE=soft`. `DELETION_MODE=hard` removes them from the archive instead.
 - Saves photos, videos, voice notes, stickers, documents and link previews once each, however many chats share them, and skips files over a size you set.
 - Reads like Telegram: chats, forum topics, folders, archived chats, reactions, pinned messages, polls and shared media, with search across every chat.
 - Shows what Telegram no longer does: a What changed feed of deletions, edits and new transcripts, and the earlier profile photos of every chat.
@@ -50,7 +50,7 @@ docker run --rm --read-only --tmpfs /tmp -p 127.0.0.1:8000:8000 -v "$demo:/data"
 
 Open [the demo](http://127.0.0.1:8000). Anonymous access is for this disposable volume only. Stop the viewer with Ctrl+C, then remove the demo with `docker volume rm "$demo"`.
 
-For your own archive you need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps). [Configure the two services](docs/getting-started/docker.md#rust-services) with separate settings and pin both images to `10.0.0`. Each account owner approves the Telegram login. Run one backup and check its result before starting the scheduler. [Run with Docker](https://geiserx.github.io/Archive-TG/getting-started/docker/) has every step, and [Run on Unraid](https://geiserx.github.io/Archive-TG/getting-started/unraid/) covers Unraid.
+For your own archive you need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps). [Configure the two services](https://geiserx.github.io/Archive-TG/getting-started/docker/#rust-services) with separate settings and pin both images to `10.0.0`. Each account owner approves the Telegram login. Run one backup and check its result before starting the scheduler. [Run with Docker](https://geiserx.github.io/Archive-TG/getting-started/docker/) has every step, and [Run on Unraid](https://geiserx.github.io/Archive-TG/getting-started/unraid/) covers Unraid.
 
 ## Documentation
 

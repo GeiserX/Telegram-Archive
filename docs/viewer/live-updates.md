@@ -171,7 +171,7 @@ A newer push for the same chat replaces the older one. Clicking a notification o
 
 - A subscription endpoint must be a public https push service. The viewer refuses endpoints on private, loopback and reserved addresses.
 - The viewer sends pushes 8 at a time, each with a 10-second timeout.
-- When a push service answers 404, 410 or 403, the viewer deletes that subscription.
+- When a push service answers 404 or 410, the viewer deletes that subscription. A 403 keeps it, because it usually points to our own VAPID key or clock, not to a dead subscription.
 - Each subscription keeps a snapshot of its owner's account and chat grants, and gets pushes only for those chats. It is skipped when its owner is disabled, or when the share token behind it is revoked or expired.
 - Logging out removes every subscription of that username. Other browsers of the same user subscribe again the next time they load the viewer.
 - When a browser has blocked notifications, the main menu's **Notifications** row says so. Turning the switch off removes that browser's subscription.

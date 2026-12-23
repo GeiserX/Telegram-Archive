@@ -105,17 +105,19 @@ def test_the_workflows_name_only_the_two_image_repositories():
     ("ref", "extra", "aliases"),
     [
         ("refs/tags/v9.9.1", [], ["9.9"]),
-        ("refs/tags/v9.10.0", None, ["9", "9.10"]),
+        ("refs/tags/v9.10.0", None, ["latest", "9", "9.10"]),
         ("refs/tags/v9.14.4", [], ["9.14"]),
-        ("refs/tags/v9.15.0", [], ["9", "9.15"]),
+        ("refs/tags/v9.15.0", [], ["latest", "9", "9.15"]),
         ("refs/tags/v9.14.2", [], []),
         ("refs/tags/v10.0.0-rc.1", [], []),
-        ("refs/tags/v10.0.0", [], ["latest", "10", "10.0"]),
+        # latest stays on 9.x while 10.0 is new.
+        ("refs/tags/v10.0.0", [], ["10", "10.0"]),
         ("refs/tags/v10.0.1", ["10.0.1", "10.1.0"], ["10.0"]),
-        # A 9.x fix after 10.0 moves only the 9 lines, never latest.
-        ("refs/tags/v9.15.1", ["9.15.1", "10.1.0"], ["9", "9.15"]),
-        ("refs/tags/v11.0.0", ["11.0.0"], ["latest", "11", "11.0"]),
-        # A 10.x fix after v11 moves 10 and 10.1, never latest.
+        # A 9.x fix after 10.0 still gets latest.
+        ("refs/tags/v9.15.1", ["9.15.1", "10.1.0"], ["latest", "9", "9.15"]),
+        # A fix for an older 9.x line does not.
+        ("refs/tags/v9.14.5", ["9.14.5", "10.1.0"], ["9.14"]),
+        ("refs/tags/v11.0.0", ["11.0.0"], ["11", "11.0"]),
         ("refs/tags/v10.1.1", ["10.1.0", "10.1.1", "11.0.0"], ["10", "10.1"]),
         ("refs/tags/v10.0.2", ["10.0.2", "10.1.0", "11.0.0"], ["10.0"]),
     ],
@@ -156,13 +158,42 @@ def test_release_aliases(publish, ref, extra, aliases, tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("tag", "aliases"),
+    [
+        ("10.0.1", ["latest", "10", "10.0"]),
+        ("10.0.0", []),
+        ("9.16.3", ["9", "9.16"]),
+        ("11.0.0", ["11", "11.0"]),
+    ],
+)
+def test_changing_one_constant_moves_latest_to_10x(tag, aliases, tmp_path):
+    fake_git(tmp_path, ["9.16.3", "10.0.0", "10.0.1", "11.0.0"])
+    source = ALIASES.read_text(encoding="utf-8")
+    assert source.count("LATEST_MAJOR = 9\n") == 1
+    script = tmp_path / ALIASES.name
+    script.write_text(source.replace("LATEST_MAJOR = 9\n", "LATEST_MAJOR = 10\n"), encoding="utf-8")
+    result = subprocess.run(
+        ["python3", script],
+        env={
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": f"refs/tags/v{tag}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == aliases
+
+
+@pytest.mark.parametrize(
     ("bad", "platforms", "moved"),
     [
         # The repository lacks the built digest: nothing moves.
         ("{image}@", PLATFORMS, 0),
         # An alias that reads back as another digest stops the run at once.
         ("{image}:latest", PLATFORMS, 1),
-        ("{image}:10", PLATFORMS, 2),
+        ("{image}:9", PLATFORMS, 2),
         # A single-architecture index never becomes an alias.
         (NEVER, PLATFORMS[:1], 0),
     ],
@@ -178,7 +209,7 @@ def test_promotion_stops_on_digest_or_architecture_drift(publish, bad, platforms
         env={
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
             "GITHUB_EVENT_NAME": "push",
-            "GITHUB_REF": "refs/tags/v10.0.0",
+            "GITHUB_REF": "refs/tags/v9.15.0",
             "DIGEST": DIGEST,
             **workflow_env(workflow),
             "CALLS": str(calls),
