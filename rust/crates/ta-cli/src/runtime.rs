@@ -1069,9 +1069,10 @@ pub async fn import_telethon(
 /// The setting that holds the phone number of account `index`.
 fn phone_setting(env: &Environment, index: usize) -> String {
     let indexed = format!("TG_ACCOUNT_{index}_PHONE_NUMBER");
+    // As in ta-config, an empty value is no setting.
     match env.get(&indexed) {
-        Some(_) => indexed,
-        None => "TELEGRAM_PHONE".into(),
+        Some(phone) if !phone.trim().is_empty() => indexed,
+        _ => "TELEGRAM_PHONE".into(),
     }
 }
 
@@ -1356,6 +1357,18 @@ mod sweep_tests;
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn an_empty_indexed_phone_is_not_the_setting_of_the_login() {
+        for (value, name) in [
+            ("", "TELEGRAM_PHONE"),
+            (" ", "TELEGRAM_PHONE"),
+            ("+10000000001", "TG_ACCOUNT_1_PHONE_NUMBER"),
+        ] {
+            let env = Environment::from_map([("TG_ACCOUNT_1_PHONE_NUMBER", value)]);
+            assert_eq!(phone_setting(&env, 1), name, "{value:?}");
+        }
+    }
 
     /// Fails on the first client, and notes the client and the messages held.
     struct Fake<'a> {

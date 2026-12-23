@@ -375,7 +375,9 @@ fn replace_by<E>(
         // Known limit: a real attachment named `<x>.verify-bak` that is a
         // hard link to `<x>` is taken for such a leftover. 9.x uses the
         // same backup name.
-        // Where the disk has no hard links it is a copy with the same bytes.
+        // Where the disk has no hard links it is a copy with the same bytes. So
+        // another file of that name goes only when dest holds the same bytes;
+        // 9.x replaces it whatever it holds.
         Some(old)
             if identity(&old).is_some() && same_file(&old, &current)?
                 || old.is_file()

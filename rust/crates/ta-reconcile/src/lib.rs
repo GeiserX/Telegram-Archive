@@ -669,7 +669,7 @@ mod log_tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_flood_wait_of_the_reaction_check_is_logged() {
         let paused = |request| {
             format!(
@@ -695,7 +695,10 @@ mod log_tests {
                 .refresh(&store, &source, peer, &mut changes)
                 .await
                 .unwrap();
+            // The database needs the real clock, so only the pause is skipped.
+            tokio::time::pause();
             tokio::time::advance(std::time::Duration::from_secs(3)).await;
+            tokio::time::resume();
         }
         assert_eq!(
             log.take(),

@@ -168,6 +168,8 @@ struct Fake {
     breaks: Option<(Database, &'static str)>,
     flood: bool,
     refresh: Option<i64>,
+    /// The refreshed file is the video of a preview with this cover photo.
+    cover: Option<i64>,
     /// This many first saves fail with an expired reference.
     expired: usize,
     /// The refresh never answers.
@@ -505,6 +507,14 @@ impl Source for Fake {
         if self.refresh_empty {
             return Ok(t::MessageEmpty { id, peer_id: None }.into());
         }
+        if self.cover.is_some() {
+            return Ok(preview(
+                id,
+                self.cover,
+                self.refresh,
+                "https://example.invalid/clip",
+            ));
+        }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
         Ok(m.into())
@@ -756,6 +766,31 @@ async fn changed_reference_and_filtered_files_are_not_published() {
     ] {
         let config = Config::from_map([(key, value)]).unwrap();
         assert!(mapping::attachment(Some(&media(12)), &config.media).is_none());
+    }
+}
+
+// The video of a preview has the id of its cover photo. A refresh must still
+// find the same video, not only the same cover.
+#[tokio::test]
+async fn a_refreshed_preview_must_hold_the_same_video() {
+    let config = Config::from_map([] as [(&str, &str); 0]).unwrap();
+    let e::Message::Message(m) = preview(4, Some(30), Some(40), "https://example.invalid/clip")
+    else {
+        unreachable!()
+    };
+    let (_, file) = mapping::attachment(m.media.as_ref(), &config.media).unwrap();
+    for (video, saves) in [(40, 2), (41, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            refresh: Some(video),
+            cover: Some(30),
+            ..Default::default()
+        };
+        let done = transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert_eq!(done.is_ok(), saves == 2, "{video}: {done:?}");
+        assert_eq!(*source.saves.lock().unwrap(), saves, "{video}");
+        assert_eq!(path.exists(), saves == 2, "{video}");
     }
 }
 
