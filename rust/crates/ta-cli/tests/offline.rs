@@ -1283,7 +1283,15 @@ async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
         );
     };
     let mut child = spawn(&target);
-    while files().is_empty() {
+    // Until the first rows are written, one long read can outlast the limit
+    // on a slow disk.
+    let written = || {
+        let entries = fs::read_dir(&folder).unwrap();
+        entries
+            .map(|entry| entry.unwrap().metadata().map_or(0, |m| m.len()))
+            .sum::<u64>()
+    };
+    while written() == 0 {
         assert!(child.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(5));
     }
