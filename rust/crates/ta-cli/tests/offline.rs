@@ -1189,6 +1189,23 @@ fn a_failed_or_interrupted_auth_leaves_its_session_name_free() {
     }
 }
 
+/// The exit status of a child that must end by itself.
+#[cfg(unix)]
+fn ended(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("still running after a minute");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Ctrl+C the moment the store folder appears, so while SQLite still creates
 /// the store. Each try uses the same name, so the one before left nothing.
 #[cfg(unix)]
@@ -1211,7 +1228,7 @@ fn ctrl_c_while_the_login_store_is_created_leaves_its_name_free() {
             .spawn()
             .unwrap();
         // Shell built-ins only: they are fast enough to hit the creation.
-        let sent = Command::new("sh")
+        let mut sent = Command::new("sh")
             .args([
                 "-c",
                 "while [ ! -d \"$1\" ]; do kill -0 $2 || exit 1; done; kill -INT $2",
@@ -1219,10 +1236,10 @@ fn ctrl_c_while_the_login_store_is_created_leaves_its_name_free() {
             ])
             .arg(&store)
             .arg(child.id().to_string())
-            .status()
+            .spawn()
             .unwrap();
-        assert!(sent.success(), "attempt {attempt}");
-        assert_eq!(child.wait().unwrap().code(), Some(130), "attempt {attempt}");
+        assert!(ended(&mut sent).success(), "attempt {attempt}");
+        assert_eq!(ended(&mut child).code(), Some(130), "attempt {attempt}");
         assert!(!store.exists(), "attempt {attempt}");
     }
 }
@@ -1291,8 +1308,13 @@ async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
             .map(|entry| entry.unwrap().metadata().map_or(0, |m| m.len()))
             .sum::<u64>()
     };
+    let began = Instant::now();
     while written() == 0 {
         assert!(child.try_wait().unwrap().is_none());
+        if began.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            panic!("no row was written");
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     let unfinished = files();
@@ -1303,14 +1325,22 @@ async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
         "{unfinished:?}"
     );
     interrupt(&child);
-    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(ended(&mut child).code(), Some(130));
     assert_eq!(files(), [""; 0], "the unfinished export stayed");
     // Nobody reads this pipe, so the command blocks once it is full.
     for twice in [true, false] {
         let mut child = spawn("-");
         // The first byte shows that rows arrive. Then the pipe fills up.
-        let pipe = child.stdout.as_mut().unwrap();
-        std::io::Read::read_exact(pipe, &mut [0]).unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::io::Read::read_exact(&mut pipe, &mut [0]).unwrap();
+            tx.send(pipe)
+        });
+        let Ok(_unread) = rx.recv_timeout(Duration::from_secs(60)) else {
+            child.kill().unwrap();
+            panic!("no byte arrived");
+        };
         std::thread::sleep(Duration::from_secs(2));
         assert!(child.try_wait().unwrap().is_none());
         let began = Instant::now();
@@ -1320,7 +1350,7 @@ async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
             assert!(child.try_wait().unwrap().is_none());
             interrupt(&child);
         }
-        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert_eq!(ended(&mut child).code(), Some(130));
         let took = began.elapsed();
         if twice {
             assert!(took < Duration::from_secs(4), "second Ctrl+C: {took:?}");
