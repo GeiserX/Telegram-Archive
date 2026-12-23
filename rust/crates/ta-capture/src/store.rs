@@ -4,7 +4,7 @@ use crate::{dialogs::Dialog, migrations};
 use sqlx::Acquire;
 use ta_backup::Result;
 use ta_config::Ids;
-use ta_db::{Database, SenderProfile, Stamp, begin_write, fill, update};
+use ta_db::{Database, SenderProfile, Stamp, begin_write, clean, fill, update};
 
 pub(crate) struct Store {
     pub db: Database,
@@ -139,7 +139,11 @@ impl Store {
     ) -> Result<()> {
         let private = d.category() == "private";
         let known = details.is_some();
-        let (description, count) = details.unwrap_or_default();
+        let (mut description, count) = details.unwrap_or_default();
+        let pg = self.db.is_postgres();
+        if let Some(text) = &mut description {
+            clean::fix(pg, text, usize::MAX);
+        }
         let deleted = d.deleted.then(|| ta_clock::now().naive_utc());
         // Any other chat has no person, and its row keeps these fields.
         let person = if private {
@@ -155,7 +159,7 @@ impl Store {
         } else {
             SenderProfile::default()
         };
-        let ([first, last, username], mode) = person.stored();
+        let ([first, last, username, phone], mode) = person.stored(pg);
         with_pool!(self.db, p, {
             let mut tx = begin_write(p).await?;
             sqlx::query(concat!(
@@ -182,7 +186,7 @@ impl Store {
             .bind(mode)
             .bind(username)
             .bind(last)
-            .bind(&person.phone)
+            .bind(&phone)
             .bind(deleted.map(Stamp))
             .bind(count)
             .bind(i32::from(d.archived))

@@ -86,7 +86,7 @@ impl Storage for Faults {
     fn set_first_name(&mut self, id: i64, n: &str) -> Result<()> {
         self.db.set_first_name(id, n)
     }
-    fn upsert_messages(&mut self, k: ChatKey, m: Vec<Message>) -> Result<()> {
+    fn upsert_messages(&mut self, k: ChatKey, m: Vec<Message>) -> Result<Vec<i64>> {
         self.batches += 1;
         if self.batches == self.fail_batch {
             return Err(Error::Storage("interrupted batch".into()));

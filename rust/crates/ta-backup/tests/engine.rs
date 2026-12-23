@@ -1742,7 +1742,14 @@ async fn only_committed_complete_snapshots_advance_reaction_time() {
         .await
         .unwrap();
 
-    // Roll back the first watermark when the second snapshot overflows.
+    // Roll back the first watermark when the second snapshot cannot be written.
+    sqlx::raw_sql(
+        "CREATE TRIGGER full BEFORE INSERT ON reactions WHEN NEW.message_id=8 AND NEW.count>2
+         BEGIN SELECT RAISE(ABORT,'disk full'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     for event in [
         Update::Reactions(9, vec![]),
         Update::Reactions(8, vec![("x".into(), i32::MAX), ("x".into(), 1)]),
@@ -1751,17 +1758,39 @@ async fn only_committed_complete_snapshots_advance_reaction_time() {
             .await
             .unwrap();
     }
-    assert!(matches!(new.flush(later).await, Err(Error::Invalid)));
+    assert!(matches!(new.flush(later).await, Err(Error::Database)));
     old.flush(later).await.unwrap();
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT message_id FROM reactions WHERE removed_at IS NULL ORDER BY message_id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let live = async || -> Vec<(i64, i64)> {
+        sqlx::query_as(
+            "SELECT message_id,count FROM reactions WHERE removed_at IS NULL ORDER BY message_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
     // As in 9.x, message 7's empty backup page left no stamp, so the older
     // listener confirmation still applies there.
-    assert_eq!(ids, [7, 8, 9]);
+    assert_eq!(live().await, [(7, 2), (8, 2), (9, 2)]);
+
+    // The queue is intact. Committed, it advances the time, and the older
+    // snapshot no longer counts. As in 9.x, equal emoji are added, and a sum
+    // above 32 bits is no error. The limit on SQLite is v10's own: 9.16.2
+    // limits the sum on PostgreSQL alone and stores all of it here.
+    sqlx::raw_sql("DROP TRIGGER full")
+        .execute(&pool)
+        .await
+        .unwrap();
+    new.flush(later).await.unwrap();
+    let committed = [(7, 2), (8, i64::from(i32::MAX))];
+    assert_eq!(live().await, committed);
+    for id in [8, 9] {
+        let event = Update::Reactions(id, vec![("x".into(), 2)]);
+        old.dispatch(&mut client, &chat, event, time())
+            .await
+            .unwrap();
+    }
+    old.flush(later).await.unwrap();
+    assert_eq!(live().await, committed);
 }
 
 #[tokio::test]

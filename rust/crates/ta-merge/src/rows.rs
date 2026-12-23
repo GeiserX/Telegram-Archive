@@ -191,7 +191,9 @@ pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
 }
 
 async fn clashes(target: &mut Db, table: &str, field: &str, rows: &[Record]) -> Result<usize> {
-    let args: Vec<_> = rows.iter().filter_map(|r| r[field].as_str()).collect();
+    // PostgreSQL has no value with a zero to compare, and refuses the row itself.
+    let args = rows.iter().filter_map(|r| r[field].as_str());
+    let args: Vec<_> = args.filter(|s| !s.contains('\0')).collect();
     if args.is_empty() {
         return Ok(0);
     }

@@ -254,7 +254,7 @@ fn stored(value: &Value) -> Option<u64> {
 pub(crate) struct Pending {
     max: usize,
     source: String,
-    row: Media,
+    pub(crate) row: Media,
 }
 
 impl Pending {

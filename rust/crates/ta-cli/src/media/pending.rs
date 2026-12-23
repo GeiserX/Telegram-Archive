@@ -11,6 +11,7 @@ use std::{io, path::Path, time::Duration};
 use ta_backup::Error as ArchiveError;
 use ta_capture::{Attachment, CaptureError, RefreshPolicy};
 use ta_config::{Config, MediaConfig};
+use ta_db::clean;
 use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
 use ta_telegram::{Backup, Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
 use tokio::sync::oneshot;
@@ -478,7 +479,9 @@ fn observe(
                 e::DocumentAttribute::Audio(a) => duration = Some(a.duration),
                 e::DocumentAttribute::Video(v) => {
                     dimensions = Some((v.w, v.h));
-                    duration = Some(v.duration.round_ties_even() as i32);
+                    // Unknown, as in 9.x, rather than a false length.
+                    let seconds = v.duration.round_ties_even();
+                    duration = (seconds.abs() < 2_147_483_648.0).then_some(seconds as i32);
                 }
                 e::DocumentAttribute::ImageSize(i) => dimensions = Some((i.w, i.h)),
                 _ => {}
@@ -558,6 +561,7 @@ impl Pass<'_> {
         let (a, c, i) = (self.account, row.chat, i64::from(row.message));
         let next_file = live.file.id.to_string();
         let kind = live.file.kind;
+        let pg = self.db.is_postgres();
         macro_rules! apply {
             ($tx:ident) => {{
                 let current: Option<Caption> = sqlx::query_as(
@@ -669,9 +673,11 @@ impl Pass<'_> {
                         Some(m.message.as_str())
                     }
                 };
+                clean::json(pg, &mut data);
+                let caption = caption.map(|s| clean::text(pg, s, usize::MAX));
                 sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
                              WHERE account_id=$1 AND chat_id=$2 AND id=$3")
-                    .bind(a).bind(c).bind(i).bind(caption).bind(edit).bind(i32::from(m.edit_hide))
+                    .bind(a).bind(c).bind(i).bind(caption.as_deref()).bind(edit).bind(i32::from(m.edit_hide))
                     .bind(data.to_string()).execute(&mut *$tx).await?;
                 $tx.commit().await?;
                 row.id = new_id;
@@ -1037,11 +1043,14 @@ impl Pass<'_> {
             report.skipped += 1;
             return Ok(());
         }
-        let Some(live) = observe(scope, policy, row, m) else {
+        let Some(mut live) = observe(scope, policy, row, m) else {
             self.charge(row).await?;
             report.skipped += 1;
             return Ok(());
         };
+        let pg = self.db.is_postgres();
+        clean::fix(pg, &mut live.name, 255);
+        clean::fix(pg, &mut live.mime, 100);
         let file = live.file.id.to_string();
         let message = i64::from(row.message);
         type Canonical = (String, i32, Option<String>, Option<String>);

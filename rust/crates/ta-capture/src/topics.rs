@@ -46,7 +46,7 @@ impl Store {
                 .bind(self.account)
                 .bind(chat)
                 .bind(id)
-                .bind(title)
+                .bind(ta_db::clean::text(self.db.is_postgres(), title, 500))
                 .bind(Stamp(date))
                 .bind(Stamp(now))
                 .execute(&mut *tx)

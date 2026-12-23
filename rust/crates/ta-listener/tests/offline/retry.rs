@@ -548,6 +548,46 @@ async fn a_late_text_is_tried_again_and_shown_once() {
     assert_eq!(types, ["edit", "edit", "new_message"]);
 }
 
+/// The webhook of a cut text waits until the archive has the whole one.
+#[tokio::test]
+async fn a_late_text_reaches_the_webhook_after_a_failed_write() {
+    let server = endpoints(200).await;
+    let cfg = config(&[
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_METHOD", "PUT"),
+        ("EVENT_WEBHOOK_URL", &format!("{}/events", server.uri())),
+        ("EVENT_WEBHOOK_EVENTS", "message_new"),
+    ]);
+    let (l, p) = setup(&cfg).await;
+    let mut l = l.with_delivery(viewer(&server)).unwrap();
+    let mut files = Slow::new(0);
+    files.texts = vec![rich(2, "The north lot", false, None)];
+    let downloads = l.file_downloads().unwrap();
+    let (_tx, mut wire) = Wire::<2000, 50>::new(vec![new(rich(2, "The north", true, None))]);
+    let checks = async {
+        files.starts(1).await;
+        let mut failed = refuse(&p, "text", 2).await;
+        files.permits.add_permits(1);
+        fails_again(&mut failed).await;
+        assert!(bodies(&server, "/events").await.is_empty());
+        allow(&p).await;
+        loop {
+            let events = bodies(&server, "/events").await;
+            if !events.is_empty() {
+                break events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mut client = Offline;
+    let events = tokio::select! {
+        end = l.drive(&mut wire, &mut client, pending()) => panic!("the listener ended: {end:?}"),
+        () = downloads.run(&files) => unreachable!(),
+        done = tokio::time::timeout(Duration::from_secs(120), checks) => done.unwrap(),
+    };
+    assert_eq!(events[0]["text"], "The north lot");
+}
+
 #[test]
 fn the_real_pauses_are_25_seconds() {
     let pauses = <ta_telegram::Listener<'_> as Source>::PAUSES;

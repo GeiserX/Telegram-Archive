@@ -8,9 +8,9 @@ mod media;
 mod messages;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use db::{Sql, Tx, checked, execute, now, rows, storage_error, transaction};
-use std::path::Path;
-use ta_db::{Database, SenderProfile};
+use db::{Sql, Tx, checked, execute, now, rows, storage_error, transaction, unless_refused};
+use std::{borrow::Cow, path::Path};
+use ta_db::{Database, SenderProfile, clean};
 use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, media::Media};
 pub use ta_import::{Options, Summary};
 use tokio::runtime::Handle;
@@ -52,6 +52,11 @@ pub struct ImportStore {
 impl ImportStore {
     pub fn new(db: Database, runtime: Handle) -> Self {
         Self { db, runtime }
+    }
+
+    /// A name or a title, as its column holds it.
+    fn text<'t>(&self, value: &'t str) -> Cow<'t, str> {
+        clean::text(self.db.is_postgres(), value, 255)
     }
 
     fn read<T>(&self, op: impl AsyncFn(&mut Tx) -> Sql<T>) -> Result<T> {
@@ -253,6 +258,8 @@ impl Storage for ImportStore {
 
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()> {
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+        let first_name = patch.first_name.as_deref().map(|s| self.text(s));
+        let title = patch.title.as_deref().map(|s| self.text(s));
         self.write(async |tx| {
             execute!(tx, "INSERT INTO chats(account_id,id,ref,type,first_name,title,last_synced_message_id,created_at,updated_at)
                 VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,0,$7,$7)
@@ -260,7 +267,7 @@ impl Storage for ImportStore {
                 first_name=COALESCE(excluded.first_name,chats.first_name),
                 title=COALESCE(excluded.title,chats.title),updated_at=excluded.updated_at",
                 checked::<_, i32>(key.account_id)?, key.chat_id, &token, patch.kind,
-                &patch.first_name, &patch.title, now());
+                first_name.as_deref(), title.as_deref(), now());
             Ok(())
         })
     }
@@ -271,6 +278,7 @@ impl Storage for ImportStore {
         placeholder: &str,
         title: &str,
     ) -> Result<()> {
+        let (placeholder, title) = (&*self.text(placeholder), &*self.text(title));
         self.write(async |tx| {
             execute!(
                 tx,
@@ -314,14 +322,29 @@ impl Storage for ImportStore {
         })
     }
 
-    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()> {
-        self.write(async |tx| {
-            let account = checked(key.account_id)?;
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<Vec<i64>> {
+        let save = |messages: &[Message], what: &str| {
+            self.write(async |tx| {
+                let saved = async {
+                    let account = checked(key.account_id)?;
+                    for message in messages {
+                        messages::upsert(tx, account, key.chat_id, message.clone()).await?;
+                    }
+                    Ok(true)
+                };
+                unless_refused(saved.await, false, what)
+            })
+        };
+        let mut refused = vec![];
+        if !save(&messages, "a message, trying each of its batch alone")? {
             for message in &messages {
-                messages::upsert(tx, account, key.chat_id, message).await?;
+                let what = format!("a message, set aside: message {}", message.id);
+                if !save(std::slice::from_ref(message), &what)? {
+                    refused.push(message.id);
+                }
             }
-            Ok(())
-        })
+        }
+        Ok(refused)
     }
 
     fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>> {

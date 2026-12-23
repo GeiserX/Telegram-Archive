@@ -1,5 +1,6 @@
 use crate::db::{Sql, Tx, checked, civil, execute, from_civil, rows};
 use chrono::NaiveDateTime;
+use ta_db::clean;
 use ta_import::{ChatKey, media::Media};
 
 // Pending backup rows can have no path, filename, type or size. They must
@@ -142,6 +143,11 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) ->
     let size: Option<i64> = (row.file_size != 0 || row.downloaded)
         .then(|| checked(row.file_size))
         .transpose()?;
+    // Unknown, as in 9.x, rather than a false number.
+    let number = |n: Option<u64>| n.and_then(|n| i32::try_from(n).ok());
+    let text = |s, limit| clean::text(tx.pg(), s, limit);
+    let mime = row.mime_type.as_deref().map(|s| text(s, 100));
+    let name = text(&row.file_name, 255);
     execute!(
         tx,
         "INSERT INTO media(account_id,id,chat_id,message_id,type,file_name,file_path,file_size,
@@ -175,13 +181,13 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) ->
         key.chat_id,
         row.message_id,
         &row.kind,
-        (!row.file_name.is_empty()).then_some(&row.file_name),
+        (!name.is_empty()).then_some(&*name),
         (!row.file_path.is_empty()).then_some(&row.file_path),
         size,
-        &row.mime_type,
-        row.width.map(checked::<_, i32>).transpose()?,
-        row.height.map(checked::<_, i32>).transpose()?,
-        row.duration.map(checked::<_, i32>).transpose()?,
+        mime.as_deref(),
+        number(row.width),
+        number(row.height),
+        number(row.duration),
         i32::from(row.downloaded),
         row.download_date.map(from_civil).transpose()?,
         matches!(mode, Write::Replacement)

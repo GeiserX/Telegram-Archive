@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
-use ta_db::{Stamp, begin_write};
+use ta_db::{Stamp, begin_write, clean};
 
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
@@ -82,6 +82,14 @@ impl CurrentMedia {
     }
 }
 
+fn chat_kind(shared: Option<SharedDialog<'_>>) -> &'static str {
+    match shared.map(|d| d.kind) {
+        None => "private",
+        Some(SharedKind::Group) => "group",
+        Some(SharedKind::Channel) => "channel",
+    }
+}
+
 pub(super) enum Origin {
     Live,
     New,
@@ -119,12 +127,16 @@ impl Tx {
         }
         Ok(())
     }
-    pub(super) async fn enrich(
+    fn pg(&self) -> bool {
+        matches!(self, Self::Pg(_))
+    }
+    pub(super) async fn enrich<'e>(
         &mut self,
         account: i32,
         chat: i64,
-        rows: &[crate::Extra],
+        rows: impl Iterator<Item = &'e crate::Extra>,
     ) -> Result<()> {
+        let pg = self.pg();
         for r in rows {
             if r.top.is_some() || r.quote.is_some() || r.hidden {
                 run!(
@@ -137,7 +149,7 @@ impl Tx {
                     chat,
                     r.id,
                     r.top,
-                    &r.quote,
+                    r.quote.as_deref().map(|q| clean::text(pg, q, usize::MAX)),
                     i32::from(r.hidden)
                 );
             }
@@ -219,11 +231,10 @@ impl Tx {
         now: Time,
     ) -> Result<()> {
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+        let pg = self.pg();
+        let name = |s| clean::text(pg, s, 255);
+        let kind = chat_kind(shared);
         if let Some(d) = shared {
-            let kind = match d.kind {
-                SharedKind::Group => "group",
-                SharedKind::Channel => "channel",
-            };
             // Listener observations only carry basic identity. Leave sweep
             // fields and the stable opaque reference untouched on conflict.
             run!(self,"INSERT INTO chats(account_id,id,ref,type,title,username,participants_count,is_forum,
@@ -234,7 +245,7 @@ impl Tx {
                 participants_count=COALESCE(excluded.participants_count,chats.participants_count),
                 is_forum=COALESCE($8,chats.is_forum),is_archived=COALESCE($9,chats.is_archived),
                 updated_at=excluded.updated_at",
-                a,peer.id,token,kind,d.title,d.username,archived.and(d.participants),
+                a,peer.id,token,kind,name(d.title),d.username.map(name),archived.and(d.participants),
                 archived.map(|_| i32::from(d.forum)),archived.map(i32::from),Stamp(now));
             return Ok(());
         }
@@ -242,7 +253,21 @@ impl Tx {
             VALUES($1,$2,$3,'private',$4,COALESCE($5,0),0,$6,$6)
             ON CONFLICT(account_id,id) DO UPDATE SET first_name=COALESCE(NULLIF(excluded.first_name,''),chats.first_name),
             updated_at=excluded.updated_at,is_archived=COALESCE($5,chats.is_archived)",
-            a,peer.id,token,&peer.first_name,archived.map(i32::from),Stamp(now));
+            a,peer.id,token,name(&peer.first_name),archived.map(i32::from),Stamp(now));
+        Ok(())
+    }
+    /// The chat with its ID and type alone. A stored row keeps its details.
+    pub(super) async fn bare_chat(
+        &mut self,
+        a: i32,
+        chat: i64,
+        shared: Option<SharedDialog<'_>>,
+        now: Time,
+    ) -> Result<()> {
+        let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+        run!(self,"INSERT INTO chats(account_id,id,ref,type,last_synced_message_id,created_at,updated_at)
+            VALUES($1,$2,$3,$4,0,$5,$5) ON CONFLICT(account_id,id) DO UPDATE SET type=$4,updated_at=$5",
+            a,chat,token,chat_kind(shared),Stamp(now));
         Ok(())
     }
     pub(super) async fn topic(
@@ -252,6 +277,7 @@ impl Tx {
         t: &ForumTopic,
         now: Time,
     ) -> Result<()> {
+        let pg = self.pg();
         run!(self,"INSERT INTO forum_topics(account_id,chat_id,id,title,icon_color,icon_emoji_id,
             is_closed,is_pinned,is_hidden,date,icon_emoji,created_at,updated_at)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12)
@@ -260,14 +286,15 @@ impl Tx {
             THEN COALESCE(excluded.icon_emoji,forum_topics.icon_emoji) ELSE excluded.icon_emoji END,
             icon_emoji_id=excluded.icon_emoji_id,is_closed=excluded.is_closed,
             is_pinned=excluded.is_pinned,is_hidden=excluded.is_hidden,date=excluded.date,updated_at=excluded.updated_at",
-            a,chat,t.id,&t.title,t.icon_color,t.icon_emoji_id,i32::from(t.closed),i32::from(t.pinned),
-            i32::from(t.hidden),Stamp(t.date),&t.icon_emoji,Stamp(now));
+            a,chat,t.id,clean::text(pg,&t.title,500),t.icon_color,t.icon_emoji_id,i32::from(t.closed),i32::from(t.pinned),
+            i32::from(t.hidden),Stamp(t.date),t.icon_emoji.as_deref().map(|s|clean::text(pg,s,32)),Stamp(now));
         Ok(())
     }
     pub(super) async fn sender(&mut self, user: &User, now: Time) -> Result<()> {
+        let pg = self.pg();
         run!(self,"INSERT INTO users(id,first_name,is_bot,created_at,updated_at) VALUES($1,$2,0,$3,$3)
             ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,updated_at=excluded.updated_at",
-            user.id,&user.first_name,Stamp(now));
+            user.id,clean::text(pg,&user.first_name,255),Stamp(now));
         Ok(())
     }
     pub(super) async fn profile(&mut self, id: i64, p: &SenderProfile, now: Time) -> Result<()> {
@@ -371,7 +398,6 @@ impl Tx {
                 );
             }
         }
-        self.save_media(a, chat, item, now).await?;
         Ok(inserted != 0)
     }
 
@@ -658,6 +684,7 @@ impl Tx {
         previous: &mut Value,
         raw: &Value,
     ) -> Result<()> {
+        let pg = self.pg();
         let mut observed = ta_messages::observed_snapshot_states(raw);
         let mut newest = json!({});
         for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
@@ -677,7 +704,8 @@ impl Tx {
                         .shift_remove(kind);
                     continue;
                 }
-                newest[kind] = serde_json::from_str(&value).map_err(|_| Error::Invalid)?;
+                newest[kind] = clean::read_json(&value).map_err(|_| Error::Invalid)?;
+                clean::json(pg, &mut newest[kind]);
             }
         }
         let plan = ta_messages::snapshot_plan(previous, &newest, &observed);
@@ -737,8 +765,9 @@ impl Tx {
         // object is kept as it is: the edit merges nothing into it.
         let mut previous: Value = match stored.as_deref() {
             None | Some("") => json!({}),
-            Some(s) => serde_json::from_str(s).map_err(|_| Error::Invalid)?,
+            Some(s) => clean::read_json(s).map_err(|_| Error::Invalid)?,
         };
+        clean::json(self.pg(), &mut previous);
         let mergeable = previous.is_object();
         let live = matches!(origin, Origin::Live);
         let backup = matches!(origin, Origin::Backup);
@@ -968,11 +997,12 @@ impl Tx {
         let prior:Vec<Prior>=rows!(self,fetch_all,
             "SELECT id,emoji,count,removed_at,created_at FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
             ORDER BY created_at,id",a,chat,id);
+        let counts = clean::reactions(self.pg(), counts);
         let mut desired = BTreeMap::<&str, i32>::new();
-        for (emoji, n) in counts {
+        for (emoji, n) in &counts {
             if *n > 0 && !emoji.is_empty() {
                 let total = desired.entry(emoji).or_default();
-                *total = total.checked_add(*n).ok_or(Error::Invalid)?;
+                *total = total.saturating_add(*n);
             }
         }
         let mut seen = BTreeSet::new();
@@ -996,8 +1026,7 @@ impl Tx {
                 let total = prior
                     .iter()
                     .filter(|r| r.1 == emoji)
-                    .try_fold(0i32, |s, r| s.checked_add(r.2))
-                    .ok_or(Error::Invalid)?;
+                    .fold(0i32, |s, r| s.saturating_add(r.2));
                 run!(self,"UPDATE reactions SET user_id=NULL,count=$5,removed_at=CASE WHEN $6=0 THEN COALESCE(removed_at,$7) ELSE NULL END
                     WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4",a,chat,id,*row,if n==0{total}else{n},n,Stamp(now));
             } else {
@@ -1024,10 +1053,9 @@ impl Tx {
                     let live = matching().any(|r| r.3.is_none());
                     let count = matching()
                         .filter(|r| !live || r.3.is_none())
-                        .try_fold(0i32, |total, r| {
-                            total.checked_add(if live { r.2 } else { r.2.max(1) })
+                        .fold(0i32, |total, r| {
+                            total.saturating_add(if live { r.2 } else { r.2.max(1) })
                         })
-                        .ok_or(Error::Invalid)?
                         .max(1);
                     run!(self,"INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
                         VALUES($1,$2,$3,$4,$5,NULL,$6,'baseline')",a,chat,id,emoji,count,Stamp(first));
@@ -1225,6 +1253,7 @@ impl Archive {
 
     pub(super) async fn folders(&self, folders: &[Folder], now: Time) -> Result<()> {
         let mut t = self.writer().await?;
+        let pg = t.pg();
         let a = self.account;
         let existing: Vec<(i32,)> = rows!(
             &mut t,
@@ -1245,13 +1274,10 @@ impl Archive {
         for (order, f) in folders.iter().enumerate() {
             let reference = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
             // The column holds 50 characters; PostgreSQL refuses a longer value.
-            let emoticon = f
-                .emoticon
-                .as_ref()
-                .map(|s| s.chars().take(50).collect::<String>());
+            let emoticon = f.emoticon.as_deref().map(|s| clean::text(pg, s, 50));
             run!(&mut t,"INSERT INTO chat_folders(account_id,id,ref,title,sort_order,created_at,updated_at,emoticon)
                 VALUES($1,$2,$3,$4,$5,$6,$6,$7) ON CONFLICT(account_id,id) DO UPDATE SET ref=COALESCE(chat_folders.ref,$3),title=$4,sort_order=$5,updated_at=$6,emoticon=$7",
-                a,f.id,&reference,&f.title,order as i32,Stamp(now),emoticon.as_deref());
+                a,f.id,&reference,clean::text(pg,&f.title,255),order as i32,Stamp(now),emoticon);
             run!(
                 &mut t,
                 "DELETE FROM chat_folder_members WHERE account_id=$1 AND folder_id=$2",

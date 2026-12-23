@@ -298,11 +298,14 @@ impl<'a> FileDownloads<'a> {
                                 .fetch(place, files, message, Some(key.as_str()))
                                 .await?;
                             let row = place.record(message, file, key, &saved).await;
-                            let row = row.inspect_err(|error| {
+                            // The row stays pending for the next backup, unless the
+                            // commit worked and only its answer was lost.
+                            let row = row.inspect_err(|e| {
+                                let (id, why) = (message.1, ta_db::describe_sqlx_error(e));
                                 ta_say::say!(
-                                    Error,
+                                    Warn,
                                     "listener",
-                                    "Error storing a downloaded file: {error}"
+                                    "Could not confirm recording the downloaded file for message {id}, {why}"
                                 );
                             });
                             if let Some(row) = row.ok()? {

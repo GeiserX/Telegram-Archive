@@ -22,9 +22,9 @@ use std::{
     collections::HashSet,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use ta_backup::{Archive, Client, Update, User};
+use ta_backup::{Archive, Client, Update, User, set_aside};
 use ta_config::{AccountScopedConfig, CaptureDecision, ChatKind, DeletionMode, Ids, LogLevel};
-use ta_db::Database;
+use ta_db::{Database, clean};
 use ta_notify::{event_webhook::Event as Hook, realtime::NotificationType};
 use ta_telegram::{Event, PeerId, UpdateAndPeers, classify, tl::enums as tl};
 use tokio::time::{Duration, Instant};
@@ -56,6 +56,9 @@ pub enum Error {
     Delivery,
     #[error("archive operation failed")]
     Database,
+    /// See [ta_backup::Error::Refused].
+    #[error("the archive database refused a value ({0})")]
+    Refused(String),
     #[error("invalid listener account or update")]
     Invalid,
     #[error(transparent)]
@@ -65,8 +68,19 @@ pub enum Error {
 }
 
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Database
+    fn from(e: sqlx::Error) -> Self {
+        clean::refusal(&e).map_or(Self::Database, Self::Refused)
+    }
+}
+
+impl Error {
+    /// The code of a refused value. A repeat of the update fails too, so only
+    /// this error sets the update aside. Any other one keeps it.
+    fn refused(&self) -> Option<&str> {
+        match self {
+            Self::Refused(code) | Self::Writer(ta_backup::Error::Refused(code)) => Some(code),
+            _ => None,
+        }
     }
 }
 
@@ -481,7 +495,9 @@ impl<'a> Listener<'a> {
             }
         }
         let id = msg.id();
+        let pg = self.db.is_postgres();
         let mut row = msg.snapshot(peers, self.owner);
+        clean::json(pg, &mut row);
         if !service
             && cfg.listen_reactions
             && let Some(counts) = msg.reactions()
@@ -503,22 +519,38 @@ impl<'a> Listener<'a> {
             }
             _ => None,
         };
-        let file = media::Attachment::from_message(
+        let mut file = media::Attachment::from_message(
             msg,
             self.config.base.media.max_filename_bytes.max(1) as usize,
         );
         let kind = file.as_ref().map(|f| f.kind);
+        if let Some(file) = &mut file {
+            clean::fix(pg, &mut file.name, 255);
+            if let Value::String(mime) = &mut file.attrs["mime_type"] {
+                clean::fix(pg, mime, 100);
+            }
+        }
         let replacing = own.as_deref().unwrap_or(&self.replacing);
-        let (outcome, storage, stored) = self
-            .save(
-                client,
-                &msg,
-                peers,
-                &row,
-                (edit, cut.as_ref()),
-                file.as_ref().map(|f| (f, replacing)),
-            )
-            .await?;
+        let mut lost = None;
+        let (outcome, storage, stored) = loop {
+            let media = file.as_ref().map(|f| (f, replacing));
+            let how = (edit, cut.as_ref(), lost.is_some());
+            match self.save(client, &msg, peers, &row, how, media).await {
+                // The message is worth more than its file row and the names in it.
+                Err(error) if lost.is_none() && error.refused().is_some() => {
+                    lost = error.refused().map(str::to_owned);
+                    file = None;
+                }
+                result => break result?,
+            }
+        };
+        if let Some(code) = lost {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "The database refused a detail ({code}). Retried message {id} without the attachment or sender and chat profiles."
+            );
+        }
         if let Some(name) = stored.as_ref().and_then(|s| s.sender_name.as_ref()) {
             row["sender_name"] = json!(name);
         }
@@ -590,8 +622,8 @@ impl<'a> Listener<'a> {
                     Ok(None) => {}
                     // The edit is committed. Deliver it now: the retry for the
                     // media row finds the text unchanged and would deliver nothing.
-                    Err(e) if edit => failure = Some(e),
-                    Err(e) => return Err(e),
+                    Err(e) if edit && e.refused().is_none() => failure = Some(e),
+                    Err(e) => self.unless_refused(Err(e), "file row", id)?,
                 }
             }
         }
@@ -635,8 +667,8 @@ impl<'a> Listener<'a> {
             match self.snapshots(chat, id, &states).await {
                 Ok(kept) => self.stats.snapshots_kept += kept,
                 // The edit is committed here too.
-                Err(e) if edit => failure = Some(e),
-                Err(e) => return Err(e),
+                Err(e) if edit && e.refused().is_none() => failure = Some(e),
+                Err(e) => self.unless_refused(Err(e), "snapshot", id)?,
             }
         }
         match outcome {
@@ -657,7 +689,7 @@ impl<'a> Listener<'a> {
                 let sender = row["sender_id"]
                     .as_i64()
                     .filter(|id| *id > 0)
-                    .map(|id| peers.identity(id))
+                    .map(|id| store::identity(pg, peers, id))
                     .unwrap_or_default();
                 for field in ["first_name", "last_name", "username"] {
                     row[field] = sender[field].clone();
@@ -740,18 +772,37 @@ impl<'a> Listener<'a> {
             }
             Done::Rich(message, cut, full) => (*message, cut, full),
         };
-        let text = full.iter().flatten().next().map(|m| driver::plain(m));
-        self.outlet()
-            .completed(message, Some(&cut.request(message)), text.as_deref());
+        let name = cut.request(message);
         // The journal row stays while a later try can bring the text.
-        let Some(full) = full else { return Ok(()) };
+        let Some(full) = full else {
+            self.outlet().completed(message, Some(&name), None);
+            return Ok(());
+        };
         let kept = !self.excluded.contains(&message.0);
         let full = full.as_ref().filter(|_| kept);
         let msg = full.map(|m| Message::Regular(m));
         let mut row = msg.map_or(Value::Null, |m| {
             m.snapshot(&Peers::new(&[], &[]), self.owner)
         });
-        let outcome = self.fill_text(message, cut, msg, &row).await?;
+        clean::json(self.db.is_postgres(), &mut row);
+        let mut filled = self.fill_text(message, cut, msg, &row).await;
+        let refused = filled.as_ref().err().and_then(Error::refused);
+        let refused = refused.map(str::to_owned);
+        if refused.is_some() {
+            // The cut text stays. Only its journal row goes.
+            filled = self.fill_text(message, cut, None, &Value::Null).await;
+        }
+        // After any other error the held webhook waits for the next try.
+        let outcome = filled?;
+        if let Some(code) = refused {
+            set_aside("telegram_archive.listener", "text", message.1, &code);
+        }
+        // It gets the text only as the archive has it now.
+        let text = match &outcome {
+            store::Outcome::Missing => None,
+            _ => row["text"].as_str(),
+        };
+        self.outlet().completed(message, Some(&name), text);
         let Some(msg) = msg else { return Ok(()) };
         let (preserved, prior) = match outcome {
             store::Outcome::Applied { preserved, prior } => (preserved, Some(prior)),
@@ -889,121 +940,159 @@ impl<'a> Listener<'a> {
         for (update, _) in batch.0.iter().skip(done.updates) {
             self.stats.last_update = Some(Utc::now());
             let cfg = &self.config.base.listener;
-            match classify(update) {
-                Event::New(tl::Message::Message(m)) => {
-                    self.message(
-                        client,
-                        Message::Regular(m),
-                        false,
-                        &peers,
-                        Envelope {
-                            pending: &mut *pending,
-                            own: own.as_deref_mut(),
-                            batch: Some(batch),
-                            place: done.updates,
-                        },
-                        receipt,
-                    )
-                    .await?
-                }
-                Event::Edit(tl::Message::Message(m)) => {
-                    self.message(
-                        client,
-                        Message::Regular(m),
-                        true,
-                        &peers,
-                        Envelope {
-                            pending: &mut *pending,
-                            own: own.as_deref_mut(),
-                            batch: Some(batch),
-                            place: done.updates,
-                        },
-                        receipt,
-                    )
-                    .await?
-                }
-                Event::Service(m) => {
-                    self.message(
-                        client,
-                        Message::Service(m),
-                        false,
-                        &peers,
-                        Envelope {
-                            pending: &mut *pending,
-                            own: own.as_deref_mut(),
-                            batch: Some(batch),
-                            place: done.updates,
-                        },
-                        receipt,
-                    )
-                    .await?
-                }
-                Event::Delete { channel, ids } => {
-                    let chat = channel
-                        .map(|c| {
-                            PeerId::channel(c)
-                                .and_then(PeerId::bot_api_dialog_id)
-                                .ok_or(Error::Invalid)
-                        })
-                        .transpose()?;
-                    // One at a time: a new try goes on after the last deleted
-                    // one, whose decision the limiter can have forgotten by then.
-                    for &id in ids.iter().skip(done.deleted) {
-                        let removed = self.delete_each(chat, &[id]).await;
-                        if removed.is_err() {
-                            self.log_refused();
-                        }
-                        // A hard delete also removed the message's journaled snapshot.
-                        for key in removed? {
-                            pending.shift_remove(&key);
-                            if let Some(window) = window.as_deref_mut() {
-                                window.shift_remove(&key);
+            let outcome: Result<()> = async {
+                match classify(update) {
+                    Event::New(tl::Message::Message(m)) => {
+                        self.message(
+                            client,
+                            Message::Regular(m),
+                            false,
+                            &peers,
+                            Envelope {
+                                pending: &mut *pending,
+                                own: own.as_deref_mut(),
+                                batch: Some(batch),
+                                place: done.updates,
+                            },
+                            receipt,
+                        )
+                        .await?
+                    }
+                    Event::Edit(tl::Message::Message(m)) => {
+                        self.message(
+                            client,
+                            Message::Regular(m),
+                            true,
+                            &peers,
+                            Envelope {
+                                pending: &mut *pending,
+                                own: own.as_deref_mut(),
+                                batch: Some(batch),
+                                place: done.updates,
+                            },
+                            receipt,
+                        )
+                        .await?
+                    }
+                    Event::Service(m) => {
+                        self.message(
+                            client,
+                            Message::Service(m),
+                            false,
+                            &peers,
+                            Envelope {
+                                pending: &mut *pending,
+                                own: own.as_deref_mut(),
+                                batch: Some(batch),
+                                place: done.updates,
+                            },
+                            receipt,
+                        )
+                        .await?
+                    }
+                    Event::Delete { channel, ids } => {
+                        let chat = channel
+                            .map(|c| {
+                                PeerId::channel(c)
+                                    .and_then(PeerId::bot_api_dialog_id)
+                                    .ok_or(Error::Invalid)
+                            })
+                            .transpose()?;
+                        // One at a time: a new try goes on after the last deleted
+                        // one, whose decision the limiter can have forgotten by then.
+                        for &id in ids.iter().skip(done.deleted) {
+                            let removed = self.delete_each(chat, &[id]).await;
+                            if removed.is_err() {
+                                self.log_refused();
                             }
+                            // A hard delete also removed the message's journaled snapshot.
+                            for key in removed? {
+                                pending.shift_remove(&key);
+                                if let Some(window) = window.as_deref_mut() {
+                                    window.shift_remove(&key);
+                                }
+                            }
+                            done.deleted += 1;
+                            done.stats = Some(self.stats.clone());
                         }
-                        done.deleted += 1;
-                        done.stats = Some(self.stats.clone());
+                        self.log_refused();
                     }
-                    self.log_refused();
-                }
-                Event::Pins { peer, pinned, ids } => {
-                    let chat = peer.bot_api_dialog_id().ok_or(Error::Invalid)?;
-                    if self.allows(chat, None) {
-                        self.stats.pins += ids.len() as u64;
-                        for &id in ids {
-                            self.pin(chat, id.into(), pinned).await?
+                    Event::Pins { peer, pinned, ids } => {
+                        let chat = peer.bot_api_dialog_id().ok_or(Error::Invalid)?;
+                        if self.allows(chat, None) {
+                            self.stats.pins += ids.len() as u64;
+                            for &id in ids {
+                                self.pin(chat, id.into(), pinned).await?
+                            }
+                            self.emit(
+                                NotificationType::Pin,
+                                chat,
+                                json!({"chat_id":chat,"message_ids":ids,"pinned":pinned}),
+                            );
                         }
-                        self.emit(
-                            NotificationType::Pin,
-                            chat,
-                            json!({"chat_id":chat,"message_ids":ids,"pinned":pinned}),
-                        );
                     }
-                }
-                Event::Reactions(r) if cfg.listen_reactions => {
-                    let chat = marked(&r.peer);
-                    if self.allows(chat, None)
-                        && !self.skip(chat, r.top_msg_id.map(i64::from))
-                        && let Some(counts) = wire::counts(&r.reactions)
-                    {
-                        self.stats.reactions_received += 1;
-                        pending.insert(
-                            (chat, r.msg_id.into()),
-                            Snapshot::new(counts, true, receipt.at),
-                        );
+                    Event::Reactions(r) if cfg.listen_reactions => {
+                        let chat = marked(&r.peer);
+                        if self.allows(chat, None)
+                            && !self.skip(chat, r.top_msg_id.map(i64::from))
+                            && let Some(counts) = wire::counts(&r.reactions)
+                        {
+                            self.stats.reactions_received += 1;
+                            pending.insert(
+                                (chat, r.msg_id.into()),
+                                Snapshot::new(counts, true, receipt.at),
+                            );
+                        }
                     }
+                    Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,
+                    _ => {}
                 }
-                Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,
-                _ => {}
+                Ok(())
             }
+            .await;
+            let id = match classify(update) {
+                Event::New(m) | Event::Edit(m) => m.id(),
+                Event::Service(m) => m.id,
+                _ => 0,
+            };
+            // A refused update is done too: a new try must not meet it again.
+            self.unless_refused(outcome, "message", id.into())?;
             done.updates += 1;
             done.deleted = 0;
             done.stats = Some(self.stats.clone());
         }
+        for snapshot in pending.values_mut() {
+            snapshot.counts = clean::reactions(self.db.is_postgres(), &snapshot.counts);
+        }
         if let Some(window) = window {
             self.stage_reactions(client, window, pending.clone()).await
         } else {
-            self.flush(client, pending.iter()).await
+            self.settle(client, pending).await
         }
+    }
+
+    /// Write these reactions together, or one message at a time when the
+    /// database refuses a value, so that only the refused one is set aside.
+    async fn settle(&mut self, client: &mut impl Client, pending: &Pending) -> Result<()> {
+        match self.flush(client, pending.iter()).await {
+            Err(error) if error.refused().is_some() => {}
+            result => return result,
+        }
+        for entry in pending {
+            let result = self.flush(client, std::iter::once(entry)).await;
+            self.unless_refused(result, "reaction", entry.0.1)?;
+        }
+        Ok(())
+    }
+
+    /// Log and count a refused value. Every other error stays one.
+    fn unless_refused(&mut self, result: Result<()>, what: &str, message: i64) -> Result<()> {
+        let Some(code) = result.as_ref().err().and_then(Error::refused) else {
+            return result;
+        };
+        set_aside("telegram_archive.listener", what, message, code);
+        self.stats.errors += 1;
+        Ok(())
     }
 
     async fn flush<'s>(
@@ -1013,6 +1102,7 @@ impl<'a> Listener<'a> {
     ) -> Result<()> {
         let mut writer = self.archive.listener();
         let mut snapshots = IndexMap::new();
+        let pg = self.db.is_postgres();
         for (&(chat, id), snapshot) in pending {
             // A journaled reaction may predate a restart or scope reload.
             if self.excluded.contains(&chat) {
@@ -1026,11 +1116,11 @@ impl<'a> Listener<'a> {
                     snapshot.at,
                 )
                 .await?;
-            snapshots.insert((chat, id), &snapshot.counts);
+            snapshots.insert((chat, id), clean::reactions(pg, &snapshot.counts));
         }
         // The writer decides under its lock, as 9.x frames its in-lock outcome.
         for (chat, id) in writer.flush(ta_clock::now().naive_utc()).await? {
-            let Some(&counts) = snapshots.get(&(chat, id)) else {
+            let Some(counts) = snapshots.get(&(chat, id)) else {
                 continue;
             };
             // A newer backup observation can supersede a snapshot, and the

@@ -2,6 +2,7 @@
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod begin;
+pub mod clean;
 mod connect;
 mod counters;
 mod identity;
@@ -73,6 +74,10 @@ impl Database {
         progress: impl FnMut() + Send + 'static,
     ) -> Result<Migrated> {
         migrate_report_with_progress(self, Some(Box::new(progress))).await
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        matches!(self, Self::Postgres(_))
     }
 
     pub async fn close(&self) {

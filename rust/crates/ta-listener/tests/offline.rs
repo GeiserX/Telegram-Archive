@@ -1188,6 +1188,9 @@ mod new_message;
 mod postgres;
 #[path = "offline/reactions.rs"]
 mod reactions;
+#[cfg(unix)]
+#[path = "offline/refused.rs"]
+mod refused;
 #[path = "offline/retry.rs"]
 mod retry;
 

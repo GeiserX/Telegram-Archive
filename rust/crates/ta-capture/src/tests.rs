@@ -13,6 +13,8 @@ mod forwards;
 mod log_lines;
 mod migration;
 mod receipt;
+#[cfg(unix)]
+mod refused;
 mod staging;
 
 const CHAT: i64 = -1_000_000_000_007;

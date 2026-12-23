@@ -19,7 +19,7 @@ use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::HashSet;
 use ta_backup::{Client, Update, User, archive_json};
 use ta_config::{CaptureDecision, ChatKind};
-use ta_db::{Database, SenderProfile, Stamp, fill};
+use ta_db::{Database, SenderProfile, Stamp, clean, fill};
 
 pub(super) enum Outcome {
     Missing,
@@ -83,12 +83,11 @@ pub(super) struct Stored {
 }
 
 impl Tx {
-    async fn commit(self) -> Result<()> {
+    async fn commit(self) -> sqlx::Result<()> {
         match self {
-            Self::Lite(t) => t.commit().await?,
-            Self::Pg(t) => t.commit().await?,
+            Self::Lite(t) => t.commit().await,
+            Self::Pg(t) => t.commit().await,
         }
-        Ok(())
     }
     async fn profile(&mut self, user: &Value, profile: &SenderProfile, now: Time) -> Result<()> {
         let id = user["id"].as_i64().unwrap_or_default();
@@ -119,7 +118,7 @@ impl Tx {
     }
 }
 
-async fn writer(db: &Database, account: i32) -> Result<Tx> {
+async fn writer(db: &Database, account: i32) -> sqlx::Result<Tx> {
     Ok(match db {
         Database::Sqlite(p) => Tx::Lite(ta_db::begin_write(p).await?),
         Database::Postgres(p) => {
@@ -141,7 +140,7 @@ pub(super) async fn fill_user(db: &Database, account: i32, user: &Value) -> Resu
     profile.partial = true;
     tx.profile(user, &profile, ta_clock::now().naive_utc())
         .await?;
-    tx.commit().await
+    Ok(tx.commit().await?)
 }
 
 fn profile(user: &Value) -> SenderProfile {
@@ -169,8 +168,11 @@ pub(super) async fn name_rows(
 ) -> Result<Vec<bool>> {
     let name = ta_messages::sender_display_name(&crate::wire::user(user));
     let user = [user.clone().into()];
+    let pg = db.is_postgres();
+    let name = name.map(|n| clean::text(pg, &n, usize::MAX).into_owned());
     let line = |m, users| {
-        let row = Message::Service(m).snapshot(&Peers::new(users, &[]), owner);
+        let mut row = Message::Service(m).snapshot(&Peers::new(users, &[]), owner);
+        clean::json(pg, &mut row);
         row["text"].as_str().map(str::to_owned)
     };
     let mut tx = writer(db, account).await?;
@@ -228,7 +230,7 @@ pub(super) async fn name_event(db: &Database, account: i32, r: &Unnamed) -> Resu
 
 impl Listener<'_> {
     async fn writer(&self) -> Result<Tx> {
-        writer(&self.db, self.account_id()).await
+        Ok(writer(&self.db, self.account_id()).await?)
     }
 
     /// Publish the complete scope only after both reads succeed.
@@ -358,7 +360,7 @@ impl Listener<'_> {
             id,
             i32::from(pinned)
         );
-        tx.commit().await
+        Ok(tx.commit().await?)
     }
     pub(super) async fn chat_title(&self, chat: i64) -> Result<String> {
         type Title = (
@@ -577,6 +579,9 @@ impl Listener<'_> {
 
     pub(super) async fn snapshots(&self, c: i64, id: i64, states: &Value) -> Result<u64> {
         let a = self.account_id();
+        let pg = self.db.is_postgres();
+        let mut states = states.clone();
+        clean::json(pg, &mut states);
         let mut tx = self.writer().await?;
         let row: Option<(Option<String>,)> = rows!(
             &mut tx,
@@ -589,10 +594,9 @@ impl Listener<'_> {
         let Some((original,)) = row else { return Ok(0) };
         let mut raw = match original.as_deref() {
             None | Some("") => json!({}),
-            Some(text) => {
-                serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
-            }
+            Some(text) => clean::read_json(text).unwrap_or_else(|_| Value::String(text.to_owned())),
         };
+        clean::json(pg, &mut raw);
         let mut latest = json!({});
         for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
             if states[kind].is_null() {
@@ -607,15 +611,16 @@ impl Listener<'_> {
                 id,
                 kind
             );
-            if let Some(v) = history
+            if let Some(mut v) = history
                 .iter()
-                .filter_map(|(s,)| serde_json::from_str::<Value>(s).ok())
+                .filter_map(|(s,)| clean::read_json(s).ok())
                 .find(Value::is_object)
             {
+                clean::json(pg, &mut v);
                 latest[kind] = v;
             }
         }
-        let plan = ta_messages::snapshot_plan(&raw, &latest, states);
+        let plan = ta_messages::snapshot_plan(&raw, &latest, &states);
         if plan.fills != json!({})
             && let Some(fields) = raw.as_object_mut()
         {
@@ -657,7 +662,7 @@ impl Listener<'_> {
         msg: &Message<'_>,
         peers: &Peers<'_>,
         row: &Value,
-        (edit, cut): (bool, Option<&Cut>),
+        (edit, cut, bare): (bool, Option<&Cut>, bool),
         file: Option<(&Attachment, &HashSet<String>)>,
     ) -> Result<(Outcome, Option<String>, Option<Stored>)> {
         let a = self.account_id();
@@ -673,8 +678,13 @@ impl Listener<'_> {
         let text = row["text"].as_str().unwrap_or_default();
         let hidden = i32::from(row["edit_hide"] == 1);
         let sender = row["sender_id"].as_i64();
-        let identity = peers.identity(c);
-        let user = sender.map(|id| peers.identity(id)).unwrap_or_default();
+        let pg = self.db.is_postgres();
+        let known = |id| match bare {
+            true => Value::Null,
+            false => identity(pg, peers, id),
+        };
+        let identity = known(c);
+        let user = sender.map(known).unwrap_or_default();
         let reply = row["reply_to_msg_id"].as_i64();
         let service = matches!(msg, Message::Service(_));
         let outgoing = i32::from(row["is_outgoing"] == 1);
@@ -791,6 +801,8 @@ impl Listener<'_> {
                 }
                 _ => identity["title"].as_str(),
             };
+            let title = title.filter(|_| !bare);
+            let title = title.map(|s| clean::text(pg, s, 255));
             let deleted = (identity["deleted"] == true).then_some(now);
             // As 9.x does, the chat's identity replaces the stored one, and a
             // removed name is cleared. With no identity in the envelope, or for
@@ -986,10 +998,12 @@ impl Listener<'_> {
         let incoming = &row["raw_data"];
         let mut archived: Option<Value> = match raw.as_deref() {
             None | Some("") => Some(json!({})),
-            Some(s) => serde_json::from_str::<Value>(s)
-                .ok()
-                .filter(Value::is_object),
+            Some(s) => clean::read_json(s).ok().filter(Value::is_object),
         };
+        let pg = self.db.is_postgres();
+        if let Some(raw) = &mut archived {
+            clean::json(pg, raw);
+        }
         let previous = archived.clone().unwrap_or_default();
         let same = |key| previous[key] == incoming[key];
         // An import stores no action, and a migration must still reach its row.
@@ -1142,6 +1156,21 @@ impl Listener<'_> {
             },
         }))
     }
+}
+
+/// What the update says of this person or chat, as the archive stores it.
+pub(super) fn identity(pg: bool, peers: &Peers<'_>, id: i64) -> Value {
+    let mut fields = peers.identity(id);
+    for value in fields
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|f| f.values_mut())
+    {
+        if let Value::String(s) = value {
+            clean::fix(pg, s, 255);
+        }
+    }
+    fields
 }
 
 fn name<'a>(user: &'a Value, field: &str) -> Option<&'a str> {
@@ -1297,7 +1326,7 @@ impl Place<'_> {
         file: &Attachment,
         storage: &str,
         saved: &File,
-    ) -> Result<Option<Value>> {
+    ) -> sqlx::Result<Option<Value>> {
         let a = self.account;
         let mut tx = writer(&self.db, a).await?;
         let current: Option<(String, Option<String>)> = rows!(
@@ -1361,31 +1390,43 @@ impl Listener<'_> {
                 snapshot.encode()?
             );
         }
-        tx.commit().await
+        Ok(tx.commit().await?)
     }
 
     pub(super) async fn restore_reactions(&self) -> Result<crate::Pending> {
-        use crate::reactions::MAX_PENDING;
         let prefix = self.reaction_prefix();
-        let rows: Vec<(String, String)> = read!(
+        let rows: Vec<(String, Option<String>)> = read!(
             self.db,
             fetch_all,
-            "SELECT key,value FROM metadata WHERE key LIKE $1 ORDER BY key LIMIT $2",
-            format!("{prefix}%"),
-            (MAX_PENDING + 1) as i64
+            "SELECT key,value FROM metadata WHERE key LIKE $1 ORDER BY key",
+            format!("{prefix}%")
         );
-        if rows.len() > MAX_PENDING {
-            return Err(crate::Error::Invalid);
-        }
+        let read = |key: &str, value: Option<String>| {
+            let (chat, id) = key.strip_prefix(&prefix)?.split_once(':')?;
+            let snapshot = crate::Snapshot::decode(&value?).ok()?;
+            Some(((chat.parse().ok()?, id.parse().ok()?), snapshot))
+        };
         let mut pending = crate::Pending::new();
+        let mut damaged = Vec::new();
         for (key, value) in rows {
-            let (chat, id) = key
-                .strip_prefix(&prefix)
-                .and_then(|key| key.split_once(':'))
-                .ok_or(crate::Error::Invalid)?;
-            let chat = chat.parse().map_err(|_| crate::Error::Invalid)?;
-            let id = id.parse().map_err(|_| crate::Error::Invalid)?;
-            pending.insert((chat, id), crate::Snapshot::decode(&value)?);
+            match read(&key, value) {
+                Some((message, snapshot)) => drop(pending.insert(message, snapshot)),
+                None => damaged.push(key),
+            }
+        }
+        // No later start could read them either.
+        if !damaged.is_empty() {
+            let mut tx = self.writer().await?;
+            for key in &damaged {
+                write!(&mut tx, "DELETE FROM metadata WHERE key=$1", key);
+            }
+            tx.commit().await?;
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Removed {} stored reaction update(s) that cannot be read.",
+                damaged.len()
+            );
         }
         Ok(pending)
     }
@@ -1402,6 +1443,6 @@ impl Listener<'_> {
             format!("{}{chat}:{id}", self.reaction_prefix()),
             snapshot.encode()?
         );
-        tx.commit().await
+        Ok(tx.commit().await?)
     }
 }

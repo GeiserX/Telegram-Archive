@@ -16,7 +16,7 @@ use std::{
     collections::HashSet,
     sync::{Arc, Mutex, PoisonError},
 };
-use ta_db::Database;
+use ta_db::{Database, clean};
 use ta_telegram::{Backup, Error, PeerId, Result, Retry, tl::types};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -284,6 +284,8 @@ impl SenderLookup {
         let named = profile.filter(|u| !u.deleted);
         let name = named.as_ref().map(wire::user);
         let name = name.and_then(|user| ta_messages::sender_display_name(&user));
+        let pg = self.db.is_postgres();
+        let name = name.map(|n| clean::text(pg, &n, usize::MAX).into_owned());
         let held: Vec<_> = rows.extract_if(.., |r| r.held).collect();
         // A media download can still hold back the row's other entry, whose own
         // lookup may find no name. So this one is stored now.

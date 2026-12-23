@@ -9,6 +9,9 @@ use super::super::{
 use super::*;
 #[path = "killed.rs"]
 mod killed;
+#[cfg(unix)]
+#[path = "refused.rs"]
+mod refused;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use ta_telegram::{mock::Mock, tl::Deserializable};
 

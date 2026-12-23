@@ -186,7 +186,9 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
                 A::Video(v) => {
                     meta.width = Some(v.w);
                     meta.height = Some(v.h);
-                    meta.duration = Some(v.duration.round_ties_even() as i32);
+                    // Unknown, as in 9.x, rather than a false length.
+                    let seconds = v.duration.round_ties_even();
+                    meta.duration = (seconds.abs() < 2_147_483_648.0).then_some(seconds as i32);
                 }
                 A::ImageSize(v) => {
                     meta.width = Some(v.w);

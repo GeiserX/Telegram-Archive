@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The one statement that stores a person, for the backup, gap-fill, the live
 //! listener and the import.
-use crate::Stamp;
+use crate::{Stamp, clean};
 use sqlx::{Database, Encode, Executor, IntoArguments, Type};
 
 /// A person as one source shows them.
@@ -53,12 +53,12 @@ const SAVE: &str = concat!(
 );
 
 impl SenderProfile {
-    /// The first name, last name and username to store, and what happens to a stored
-    /// field. 0: the new value replaces it, so a name or username that the person
+    /// The first name, last name, username and phone to store, cleaned when `pg` is
+    /// true, and what happens to a stored field. 0: the new value replaces it, so a name or username that the person
     /// removed is cleared. 1, for a partial profile: it changes only when it is
     /// blank. 2, as in 9.15.1 for a deleted or completely unnamed one: it stays,
     /// except for a phone that is sent. A deleted account brings no name.
-    pub fn stored(&self) -> ([Option<String>; 3], i32) {
+    pub fn stored(&self, pg: bool) -> ([Option<String>; 4], i32) {
         let names =
             [&self.first, &self.last, &self.username].map(|n| n.clone().filter(|_| !self.deleted));
         let unnamed = names.iter().all(|n| n.as_deref().is_none_or(str::is_empty));
@@ -67,7 +67,12 @@ impl SenderProfile {
         } else {
             2 * i32::from(unnamed)
         };
-        (names, mode)
+        let [first, last, username] = names;
+        let mut fields = [first, last, username, self.phone.clone()];
+        for (field, limit) in fields.iter_mut().zip([255, 255, 255, 50]) {
+            field.iter_mut().for_each(|s| clean::fix(pg, s, limit));
+        }
+        (fields, mode)
     }
 
     /// Add the person, or bring the stored row up to date. All accounts share this
@@ -88,13 +93,13 @@ impl SenderProfile {
         for<'q> Option<String>: Encode<'q, DB>,
         String: Type<DB>,
     {
-        let ([first, last, username], mode) = self.stored();
+        let ([first, last, username, phone], mode) = self.stored(DB::NAME == "PostgreSQL");
         sqlx::query(SAVE)
             .bind(id)
             .bind(first)
             .bind(last)
             .bind(username)
-            .bind(self.phone.clone())
+            .bind(phone)
             .bind(i32::from(self.bot))
             .bind(self.deleted.then_some(now))
             .bind(now)

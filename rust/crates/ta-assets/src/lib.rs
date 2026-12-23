@@ -139,3 +139,7 @@ mod tests {
         Ok(FileOutcome::Saved { bytes: 4 })
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "../../ta-backup/tests/refused/cluster.rs"]
+mod cluster;

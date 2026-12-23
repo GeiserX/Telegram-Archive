@@ -254,7 +254,7 @@ impl Storage for Interrupted<'_> {
     fn set_first_name(&mut self, id: i64, n: &str) -> Result<()> {
         self.0.set_first_name(id, n)
     }
-    fn upsert_messages(&mut self, k: ChatKey, m: Vec<Message>) -> Result<()> {
+    fn upsert_messages(&mut self, k: ChatKey, m: Vec<Message>) -> Result<Vec<i64>> {
         if self.0.messages.len() == 1 {
             return Err(Error::Storage("interrupted batch".into()));
         }

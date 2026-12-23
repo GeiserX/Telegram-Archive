@@ -15,6 +15,8 @@ mod access;
 mod edits;
 #[cfg(unix)]
 mod postgres;
+#[cfg(unix)]
+mod refused;
 
 #[derive(Default)]
 struct Synthetic {

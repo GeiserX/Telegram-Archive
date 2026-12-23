@@ -617,9 +617,10 @@ impl<S: Source> Scan<'_, S> {
         errors: &mut usize,
         map_preview_failed: &mut bool,
     ) -> Result<usize> {
-        let count = batch.rows.len();
+        let mut count = batch.rows.len();
         if count > 0 {
-            self.archive
+            count -= self
+                .archive
                 .recover(chat, &batch.rows, Utc::now().naive_utc())
                 .await?;
             batch.rows.clear();
@@ -677,3 +678,6 @@ struct Batch {
     rows: Vec<Prepared>,
     maps: Vec<Location>,
 }
+
+#[cfg(all(test, unix))]
+pub(crate) mod refused;

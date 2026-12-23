@@ -232,7 +232,7 @@ fn stored(root: &std::path::Path) -> usize {
 }
 
 /// Runs the listener and its downloads beside `checks`.
-async fn beside<T>(
+pub(super) async fn beside<T>(
     l: &mut Listener<'_>,
     files: &Slow,
     feed: impl IntoIterator<Item = Vec<e::Update>>,
@@ -316,8 +316,8 @@ async fn a_stop_does_not_wait_for_a_file() {
 /// The row stays pending for the backup, and the log says why, once.
 #[tokio::test]
 async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
-    let refused = "Error downloading media: ";
-    let unstored = "Error storing a downloaded file: archive operation failed";
+    let refused = "ERROR - telegram_archive.listener - Error downloading media: ";
+    let unstored = "WARNING - telegram_archive.listener - Could not confirm recording the downloaded file for message 2, DatabaseError";
     type Fails = Option<fn() -> ta_telegram::Error>;
     let cases: [(Fails, Option<&str>); 6] = [
         (Some(|| rpc(400, "FILE_REFERENCE_EXPIRED")), Some(refused)),
@@ -352,8 +352,7 @@ async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
         .await;
         assert_eq!(said.len(), usize::from(start.is_some()), "{said:?}");
         for (line, start) in said.iter().zip(start) {
-            let start = format!("ERROR - telegram_archive.listener - {start}");
-            assert!(line.starts_with(&start), "{line}");
+            assert!(line.starts_with(start), "{line}");
             assert!(!line.contains("secret"), "{line}");
         }
         assert_eq!(scalar(&p, DONE).await, 0);

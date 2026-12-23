@@ -872,7 +872,7 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             None
         };
         let d = self.dialog(chat)?;
-        self.store.describe(chat, d, details).await?;
+        ta_backup::details_stored(self.store.describe(chat, d, details).await)?;
         if let Some(avatar) = d.avatar {
             let capture = ta_assets::avatar::Capture {
                 db: &self.store.db,
