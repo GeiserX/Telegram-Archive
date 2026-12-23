@@ -115,7 +115,7 @@ Backs up every configured account once, then exits. It first moves the files in 
 
 It prints log lines only.
 
-It exits 0 on success. A configuration error, a session that is not authorized or any other error ends the command with a traceback and a non-zero exit code. With several accounts, the command logs a failing account and continues with the others. It fails only when every account failed.
+It exits 0 on success. A wrong setting, a session that is not signed in or any other error ends the command with an error line on stderr and exit code 1. With several accounts, the command logs a failing account and continues with the others. It fails only when every account failed.
 
 ## schedule { #schedule }
 

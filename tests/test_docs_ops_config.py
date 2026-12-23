@@ -254,3 +254,7 @@ def test_each_quoted_line_is_in_the_code(page, line, source):
 @pytest.mark.parametrize("line", ["Catch-up: resuming", "No saved update state", "Older-message rotation: re-checked"])
 def test_the_pages_quote_no_line_that_only_9x_wrote(line):
     assert line not in LISTENER.read_text(encoding="utf-8") + SCHEDULE.read_text(encoding="utf-8")
+
+
+def test_no_command_page_promises_a_python_traceback():
+    assert "traceback" not in CLI.read_text(encoding="utf-8").lower()

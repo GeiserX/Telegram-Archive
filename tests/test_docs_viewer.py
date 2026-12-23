@@ -6,6 +6,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ACCESS = ROOT / "docs" / "viewer" / "access.md"
 EXPOSING = ROOT / "docs" / "viewer" / "exposing.md"
 LIVE_UPDATES = ROOT / "docs" / "viewer" / "live-updates.md"
+CHANGELOG = ROOT / "docs" / "CHANGELOG.md"
+TEMPLATE = ROOT / "telegram_archive" / "web" / "templates" / "index.html"
 USING = ROOT / "docs" / "viewer" / "using-the-viewer.md"
 API = ROOT / "docs" / "reference" / "api.md"
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"
@@ -52,3 +54,15 @@ def test_using_the_viewer_e2_addendum_documented():
     assert "Install app" in text
     assert "A round video tile jumps to its message." not in text
     assert "A round video tile opens in the lightbox like other videos" in text
+
+
+def test_the_timeline_filters_are_documented_where_the_changelog_links():
+    assert "viewer/using-the-viewer.md#filter-the-chat-timeline" in CHANGELOG.read_text(encoding="utf-8")
+    text = USING.read_text(encoding="utf-8")
+    assert "\n## Filter the chat timeline\n" in text
+    section = text.split("\n## Filter the chat timeline\n", 1)[1].split("\n## ", 1)[0]
+    template = TEMPLATE.read_text(encoding="utf-8")
+    for label in ("Hide messages with pending media", "Hide service messages"):
+        assert f"**{label}**" in section
+        assert f"t('{label}')" in template
+    assert "PostgreSQL 16 or later" in section

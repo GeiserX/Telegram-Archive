@@ -148,7 +148,9 @@ need the right value.
 When 10.0 is stable, complete these steps in order.
 
 - [ ] **Lead** sets `LATEST_MAJOR = 10` on the branch of the 9.x line first.
-  Otherwise the next 9.x fix takes `latest` back.
+  Otherwise the next 9.x fix takes `latest` back. The tests that came with the
+  script expect 9, so update that branch's `tests/test_image_tags.py` in the
+  same change.
 - [ ] **Lead** sets `LATEST_MAJOR = 10` on `main` and updates
   `tests/test_image_tags.py`. In the same change, correct the `latest` texts in
   `docs/operations/upgrading.md` and `docs/getting-started/unraid.md`.
@@ -171,6 +173,11 @@ When 10.0 is stable, complete these steps in order.
 
 - [ ] **Lead** checks for both images that `:latest` and `:10` have one digest
   and that `:9` did not change.
+- [ ] After the switch, nobody reruns a publish or `promote` run that is older
+  than the switch. A rerun uses the script of its own old commit, so a 9.x run
+  can take `latest` back, for one image or for both. To publish a 9.x image
+  again, push a new 9.x tag. If an old run did move `latest`, move the tag by
+  hand as above and check both images again.
 
 ## MCP server (archive-tg-mcp)
 
