@@ -98,8 +98,8 @@ History and gap recovery ask a client for a file up to
 `MEDIA_REFRESH_MAX_ATTEMPTS`. The Telegram client returns one, because its
 transport already runs the 9.x loop of `MEDIA_REFRESH_MAX_ATTEMPTS` for RPC
 errors, reference refreshes, timeouts and short files. Live updates allow
-one. During a history sweep, a download reporting `Error::Client` or
-`Error::Storage`, an exhausted size retry or a file publication failure
+one. During a history sweep, a download reporting `Error::Client`,
+`Error::Storage` or `Error::Io`, an exhausted size retry or a file publication failure
 leaves a pending row. The message and history cursor can still commit.
 For a new live message the listener records the attachment only after
 publication. If the transfer fails, the next overlapping history sweep

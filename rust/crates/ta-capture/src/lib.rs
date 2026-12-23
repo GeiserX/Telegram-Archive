@@ -35,8 +35,8 @@ use ta_telegram::{Account, PeerRef, tl::enums as e};
 use tokio::time::Instant;
 use transport::Source;
 pub use transport::{
-    RefreshPolicy, passing as refresh_failure_passes, refreshable, refreshed, stopped_early,
-    timed_out, unavailable,
+    RefreshPolicy, download_failed, passing as refresh_failure_passes, refreshable, refreshed,
+    stopped_early, timed_out, unavailable,
 };
 
 #[derive(Debug, thiserror::Error)]

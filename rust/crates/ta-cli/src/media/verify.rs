@@ -105,15 +105,9 @@ fn failed(state: Fetch) -> Fetch {
     state
 }
 
-/// A download that failed for a cause no other line gives
-/// (telegram_backup.py:5730 and :2878).
+/// A download that failed for a cause no other line gives.
 fn broken(error: &Error) -> Fetch {
-    ta_say::say!(
-        Error,
-        "telegram_backup",
-        "Error downloading media: {}",
-        ta_capture::reason(error)
-    );
+    ta_capture::download_failed(error);
     failed(match error {
         Error::Rpc { .. } | Error::Invalid(_) => Fetch::Unavailable,
         _ => Fetch::Failed,
@@ -1231,7 +1225,14 @@ mod tests {
         assert!(matches!(done, Ok(Some(Fetch::Failed))), "{done:?}");
         let last = "Media download timed out after 1s on attempt 2/2; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
         let first = "Media download timed out after 1s (attempt 1/2); retrying";
-        let expected = [("WARNING", first), ("ERROR", last), ("WARNING", FAILED)];
+        let failed = |e| format!("Error downloading media: {}", ta_capture::reason(&e));
+        let cause = failed(Error::File(std::io::ErrorKind::TimedOut.into()));
+        let expected = [
+            ("WARNING", first),
+            ("ERROR", last),
+            ("ERROR", &cause),
+            ("WARNING", FAILED),
+        ];
         assert_eq!(seen, expected.map(|(level, line)| said(level, line)));
 
         let short = || Fails(Error::Short);
@@ -1240,7 +1241,14 @@ mod tests {
         let last =
             "Media download stopped early on all 2 attempt(s); leaving it for a future backup run";
         let first = "Media download stopped early (attempt 1/2); retrying";
-        assert_eq!(seen, [first, last, FAILED].map(|l| said("WARNING", l)));
+        let cause = failed(Error::Short);
+        let expected = [
+            ("WARNING", first),
+            ("WARNING", last),
+            ("ERROR", &cause),
+            ("WARNING", FAILED),
+        ];
+        assert_eq!(seen, expected.map(|(level, line)| said(level, line)));
 
         let steps = vec![good(), expired(), Finds(None), expired(), good(), expired()];
         let (seen, done) = lines(&[], "3", 1, steps).await;
@@ -1248,10 +1256,12 @@ mod tests {
         let kept = "Could not refresh media reference (attempt 1/3); retrying anyway";
         let fresh = "Refreshed media reference after a transient error (attempt 2/3); retrying";
         let last = "Media still unavailable after 3 attempt(s) (file reference expired, refresh the source message); leaving it for a future backup run";
+        let cause = failed(Error::RefreshFile);
         let expected = [
             ("INFO", kept),
             ("INFO", fresh),
             ("WARNING", last),
+            ("ERROR", &cause),
             ("WARNING", FAILED),
         ];
         assert_eq!(seen, expected.map(|(level, line)| said(level, line)));

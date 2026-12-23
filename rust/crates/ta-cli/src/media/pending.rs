@@ -729,6 +729,27 @@ impl Pass<'_> {
         live: &Live,
         path: &Path,
     ) -> ta_telegram::Result<()> {
+        let mut said = false;
+        let done = self
+            .attempts(source, scope, row, live, path, &mut said)
+            .await;
+        done.inspect_err(|e| {
+            if !said {
+                ta_capture::download_failed(e);
+            }
+        })
+    }
+
+    /// `said`: the last attempt has its lines.
+    async fn attempts(
+        &self,
+        source: &impl Transfer,
+        scope: &AccountScopedConfig<'_>,
+        row: &Item,
+        live: &Live,
+        path: &Path,
+        said: &mut bool,
+    ) -> ta_telegram::Result<()> {
         let policy = &self.cfg.media;
         let cdn = cdn(scope);
         let options = DownloadOptions {
@@ -742,6 +763,7 @@ impl Pass<'_> {
         let ids = [row.message];
         let inside = policy.media_flood_sleep_threshold;
         for attempt in 1..=tries {
+            *said = false;
             let save = || timed(limit, source.save(request, path, &options));
             match waited(inside, "_fetch_media_bytes_bounded", save).await {
                 Ok(Some(FileOutcome::Saved { bytes })) if bytes == live.size as u64 => {
@@ -749,8 +771,12 @@ impl Pass<'_> {
                 }
                 Ok(None) => {
                     ta_capture::timed_out(policy.download_timeout_seconds, attempt, tries);
+                    *said = true;
                 }
-                Err(Error::Short) => ta_capture::stopped_early(attempt, tries),
+                Err(Error::Short) => {
+                    ta_capture::stopped_early(attempt, tries);
+                    *said = true;
+                }
                 Err(Error::Size) => {}
                 Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
@@ -801,6 +827,7 @@ impl Pass<'_> {
                 // above is not.
                 Err(error) if ta_capture::refreshable(&error) => {
                     ta_capture::unavailable(&error, tries);
+                    *said = true;
                     return Err(Error::Size);
                 }
                 Err(err) => return Err(err),
@@ -823,7 +850,9 @@ impl Pass<'_> {
         let (finish, completion) = oneshot::channel();
         let db = self.db.clone();
         let (account, chat) = (i64::from(self.account), row.chat);
-        let root = std::path::absolute(&self.cfg.media_path)?;
+        let root = std::path::absolute(&self.cfg.media_path)
+            .map_err(Error::from)
+            .inspect_err(ta_capture::download_failed)?;
         let deduplicate = self.cfg.deduplicate_media;
         let mut name = live.name.clone();
         let size = live.size as u64;
@@ -906,6 +935,7 @@ impl Pass<'_> {
                 {
                     Ok(file)
                 }
+                Err(download::DownloadError::Io(kind)) => Err(Error::File(kind.into())),
                 _ => Err(Error::Size),
             }
         });
@@ -928,6 +958,7 @@ impl Pass<'_> {
                 "telegram_backup",
                 "Replaced a media file whose earlier download had stopped early"
             ),
+            Err(e) => ta_capture::download_failed(e),
             _ => {}
         }
         published
@@ -1197,7 +1228,9 @@ impl Pass<'_> {
                         // costs the rest of this chat, never the next one. Each
                         // row counts once, so the finished ones stay as they are.
                         if let Err(CaptureError::Archive(
-                            e @ (ArchiveError::Database | ArchiveError::Storage),
+                            e @ (ArchiveError::Database
+                            | ArchiveError::Storage
+                            | ArchiveError::Io(_)),
                         )) = done
                         {
                             ta_say::say!(

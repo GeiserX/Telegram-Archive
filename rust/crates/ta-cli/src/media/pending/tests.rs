@@ -243,6 +243,10 @@ async fn a_missing_message_or_attachment_costs_one_attempt_and_a_failed_batch_no
     assert_eq!(untouched, [(1, 101), (2, 1)]);
 }
 
+fn failed(cause: &str) -> String {
+    format!("ERROR - telegram_archive.telegram_backup - Error downloading media: {cause}")
+}
+
 fn retrying(rows: usize) -> String {
     format!("INFO - telegram_archive.telegram_backup - Retrying {rows} pending media downloads...")
 }
@@ -302,6 +306,7 @@ enum Action<'a> {
     Short(AtomicUsize),
     TooBig,
     Stop,
+    Full,
     Edit(&'a Database),
     Unexpected,
 }
@@ -322,6 +327,7 @@ impl Transfer for Fake<'_> {
         assert_eq!(file.expected_bytes, Some(3));
         match &self.1 {
             Action::Stop => return Err(Error::Cancelled),
+            Action::Full => return Err(Error::File(io::ErrorKind::StorageFull.into())),
             Action::Short(left) if left.load(Ordering::Relaxed) > 0 => {
                 left.fetch_sub(1, Ordering::Relaxed);
                 return Err(Error::Short);
@@ -528,6 +534,7 @@ async fn repeated_short_transfer_costs_one_attempt_and_success_retires_only_the_
             format!("{early} (attempt 1/3); retrying"),
             format!("{early} (attempt 2/3); retrying"),
             format!("{early} on all 3 attempt(s); leaving it for a future backup run"),
+            failed(&ta_capture::reason(&Error::Short)),
         ]
     );
     let work = p.queue(&mut Report::default()).await.unwrap();
@@ -759,6 +766,12 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
         if saves > 0 {
             said.push(unavailable(saves));
         }
+        let cause = if saves > 0 {
+            Error::RefreshFile
+        } else {
+            Error::Size
+        };
+        said.push(failed(&ta_capture::reason(&cause)));
         assert_eq!(log.take(), said, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
@@ -945,7 +958,45 @@ async fn a_transfer_of_the_wrong_size_is_not_called_short() {
     let source = Fake(document(41, 3), Action::TooBig);
     let r = p.drain(&source, 1).await.unwrap();
     assert_eq!(r.failed, 1);
-    assert_eq!(log.take(), [retrying(1)]);
+    assert_eq!(
+        log.take(),
+        [retrying(1), failed(&ta_capture::reason(&Error::Size))]
+    );
+}
+
+/// A full disk, and a file in the place of the chat folder, have one line with
+/// the kind of the error. The file costs one attempt, as before.
+#[tokio::test]
+async fn a_disk_that_refuses_a_retried_file_is_one_line_with_its_kind() {
+    for blocked in [false, true] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let source = if blocked {
+            std::fs::create_dir_all(&cfg.media_path).unwrap();
+            std::fs::write(Path::new(&cfg.media_path).join("7"), b"").unwrap();
+            Fake(document(41, 3), Action::Unexpected)
+        } else {
+            Fake(document(41, 3), Action::Full)
+        };
+        let p = pass(&db, &cfg);
+        let log = ta_say::capture();
+        let r = p.drain(&source, 1).await.unwrap();
+        assert_eq!((r.downloaded, r.failed), (0, 1));
+        let kind = if blocked {
+            "NotADirectory"
+        } else {
+            "StorageFull"
+        };
+        assert_eq!(
+            log.take(),
+            [retrying(1), failed(&format!("I/O error ({kind})"))]
+        );
+        assert_eq!(
+            p.queue(&mut Report::default()).await.unwrap()[0].attempts,
+            1
+        );
+    }
 }
 
 /// A look that fails only leaves the warning out.
@@ -983,7 +1034,15 @@ async fn a_timed_out_download_in_the_retry_pass_logs_each_attempt() {
         )
     };
     let last = "ERROR - telegram_archive.telegram_backup - Media download timed out after 10s on attempt 3/3; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
-    assert_eq!(log.take(), [line(1), line(2), last.into()]);
+    assert_eq!(
+        log.take(),
+        [
+            line(1),
+            line(2),
+            last.into(),
+            failed("I/O error (TimedOut)")
+        ]
+    );
 }
 
 // What every refresh after the pass's first lookup returns.
@@ -1066,7 +1125,13 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
         };
         assert_eq!(
             log.take(),
-            [retrying(1), kept(1), kept(2), unavailable(3)],
+            [
+                retrying(1),
+                kept(1),
+                kept(2),
+                unavailable(3),
+                failed(&ta_capture::reason(&Error::RefreshFile))
+            ],
             "{name}"
         );
         let work = p.queue(&mut Report::default()).await.unwrap();

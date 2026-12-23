@@ -379,7 +379,7 @@ fn stage(
         return Ok(Fetch::Failed);
     }
     let Some((before, _)) = before else {
-        publish_new(tmp, dest).map_err(|_| Error::Storage)?;
+        publish_new(tmp, dest)?;
         wait(save(db, row, size, &hash))?;
         return Ok(Fetch::Complete);
     };

@@ -509,7 +509,8 @@ async fn a_download_that_is_not_kept_has_one_line() {
     f.sql(
         "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
             (1,'a',1,8,'8/a',4,1),(1,'b',1,8,'8/b',4,1),(1,'c',1,8,'8/c',4,1),
-            (1,'d',1,8,'8/d',4,1),(1,'e',1,8,'8/e',4,1),(1,'f',1,8,'8/f',4,1);
+            (1,'d',1,8,'8/d',4,1),(1,'e',1,8,'8/e',4,1),(1,'f',1,8,'8/f',4,1),
+            (1,'taken',1,8,'8/taken',4,1);
         CREATE TRIGGER deny_save BEFORE UPDATE ON media WHEN old.id='c'
         BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
     )
@@ -519,6 +520,7 @@ async fn a_download_that_is_not_kept_has_one_line() {
     }
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let lines = seen.clone();
+    let taken = f.root().join("8/taken");
     let report = verify_media(
         &f.db,
         f.root(),
@@ -526,10 +528,14 @@ async fn a_download_that_is_not_kept_has_one_line() {
         Default::default(),
         move |row, _, file| {
             let id = row.key.id.clone();
+            if id == "taken" {
+                // The disk refuses the save: the name is no longer free.
+                fs::write(&taken, b"new").unwrap();
+            }
             let new = LOG.with(|log| log.take());
             lines.lock().unwrap().push((id.clone(), new));
             let (bytes, state): (&[u8], _) = match id.as_str() {
-                "a" => (b"good", Fetch::Complete),
+                "a" | "taken" => (b"good", Fetch::Complete),
                 "b" => (b"x", Fetch::Complete),
                 "c" => (b"good", Fetch::Complete),
                 "d" => (b"", Fetch::Failed),
@@ -541,7 +547,7 @@ async fn a_download_that_is_not_kept_has_one_line() {
     )
     .await
     .unwrap();
-    assert_eq!((report.redownloaded, report.failed), (1, 5));
+    assert_eq!((report.redownloaded, report.failed), (1, 6));
     let line = |level: &str, text: &str| {
         vec![format!(
             "{level} - telegram_archive.telegram_backup - {text}"
@@ -549,7 +555,14 @@ async fn a_download_that_is_not_kept_has_one_line() {
     };
     // Each entry holds the lines of the row before it.
     let expected = [
-        ("a", vec![]),
+        ("taken", vec![]),
+        (
+            "a",
+            line(
+                "ERROR",
+                "Error re-downloading media for message: I/O error (AlreadyExists)",
+            ),
+        ),
         ("b", vec![]),
         (
             "c",

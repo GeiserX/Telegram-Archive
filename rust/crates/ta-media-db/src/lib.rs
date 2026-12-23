@@ -40,6 +40,9 @@ pub enum Error {
     Database,
     #[error("media filesystem operation failed")]
     Storage,
+    /// Only the kind: the text of the system can hold a path.
+    #[error("I/O error ({0:?})")]
+    Io(std::io::ErrorKind),
     #[error("media worker stopped")]
     Worker,
 }
@@ -51,8 +54,8 @@ impl From<sqlx::Error> for Error {
 }
 
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::Storage
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.kind())
     }
 }
 
