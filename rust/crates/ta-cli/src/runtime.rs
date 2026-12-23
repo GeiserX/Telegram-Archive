@@ -6,6 +6,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::FutureExt;
 use std::{
     num::NonZeroUsize,
     sync::{Arc, atomic::AtomicBool},
@@ -20,7 +21,7 @@ use ta_schedule::{
         Settings, Tick,
     },
 };
-use ta_telegram::{Account as Client, Options};
+use ta_telegram::{Account as Client, Error, Options};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 mod handoff;
@@ -901,7 +902,9 @@ impl Repeat for Tries<'_> {
     ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
         let scope = self.jobs.cfg.for_account(self.index);
         let (Some(client), Some(scope)) = (self.client.as_deref(), scope) else {
-            return Err(ta_capture::CaptureError::Telegram);
+            return Err(ta_capture::CaptureError::Telegram(
+                "not connected to Telegram".into(),
+            ));
         };
         crate::media::sweep(self.jobs.db.clone(), client, scope, held).await
     }
@@ -922,7 +925,7 @@ async fn twice<R: Repeat>(mut tries: R) -> Result<R::Report, ta_capture::Capture
     use ta_capture::CaptureError::{Archive, Telegram};
     let mut held = ta_capture::Held::new();
     let first = tries.sweep(&mut held).await;
-    if let Err(Telegram | Archive(ta_backup::Error::Interrupted)) = first
+    if let Err(Telegram(_) | Archive(ta_backup::Error::Interrupted)) = first
         && tries.heal().await.is_ok()
     {
         return tries.sweep(&mut held).await;
@@ -1019,14 +1022,60 @@ pub async fn import_telethon(
     }
 }
 
+/// The setting that holds the phone number of account `index`.
+fn phone_setting(env: &Environment, index: usize) -> String {
+    let indexed = format!("TG_ACCOUNT_{index}_PHONE_NUMBER");
+    // As in ta-config, an empty value is no setting.
+    match env.get(&indexed) {
+        Some(phone) if !phone.trim().is_empty() => indexed,
+        _ => "TELEGRAM_PHONE".into(),
+    }
+}
+
+/// The real cause and what to do next. No phone number, code or password.
+fn login_failure(
+    index: usize,
+    error: &Error,
+    store: &dyn std::fmt::Display,
+    phone: &str,
+    kept: bool,
+) -> String {
+    let cause = match error {
+        Error::File(e) if e.kind() == std::io::ErrorKind::AlreadyExists => format!(
+            "{store} already exists and was not changed. Set SESSION_NAME (TG_ACCOUNT_<N>_SESSION_NAME with several accounts) to an unused name, or delete that folder if its login never worked."
+        ),
+        Error::File(e) => format!(
+            "the session folder cannot be used (I/O error ({:?})). Check that it is writable.",
+            e.kind()
+        ),
+        Error::Disconnected | Error::Stopped => "no connection to Telegram.".into(),
+        Error::Attempts => "three wrong codes or passwords.".into(),
+        Error::WrongAccount => format!(
+            "this login does not have the configured phone number. Check {phone}. To go on with the same session name, delete {store} and run auth again."
+        ),
+        error => format!("{}.", ta_capture::reason(error)),
+    };
+    let kept = if kept && !matches!(error, Error::WrongAccount) {
+        kept_store(store)
+    } else {
+        String::new()
+    };
+    format!("Authorization failed for account {index}: {cause}{kept}")
+}
+
+fn kept_store(store: &dyn std::fmt::Display) -> String {
+    format!(
+        " Telegram may have accepted this login, so {store} was kept. Try backup. If it asks for a login, delete that folder and run auth again."
+    )
+}
+
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
+    let stop = crate::ctrl_c().shared();
+    // Listen before the first store is created.
+    let _ = stop.clone().now_or_never();
     for account in &ctx.config.accounts {
         let index = account.index;
-        let failed = || {
-            Failure::Failed(format!(
-                "Authorization failed for account {index}. Check settings and use a new session directory."
-            ))
-        };
+        let failed = || Failure::Failed(format!("Check the settings of account {index}."));
         let opts = options(ctx.config, index).map_err(|_| failed())?;
         let phone = account.phone.as_deref().ok_or_else(failed)?;
         let hash = account.api_hash.as_deref().ok_or_else(failed)?;
@@ -1036,35 +1085,54 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
                 ta_telegram::Prompt::Code => "Login code: ",
                 ta_telegram::Prompt::Password => "Two-step password: ",
             };
-            tokio::task::spawn_blocking(move || rpassword::prompt_password(label))
+            let answer = tokio::task::spawn_blocking(move || rpassword::prompt_password(label))
                 .await
-                .ok()?
-                .ok()
-                .filter(|v| !v.is_empty())
+                .ok()?;
+            // A prompt turns Ctrl+C into the signal that ends the login below.
+            if matches!(&answer, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                std::future::pending::<()>().await;
+            }
+            answer.ok().filter(|v| !v.is_empty())
         };
-        let client = if qr {
+        if qr {
             writeln!(
                 ctx.err,
                 "Scan the QR code in Telegram under Settings > Devices."
             )?;
-            Client::authorize_new_qr(&account.session_path, opts, phone, hash, show_qr, prompt)
-                .await
-        } else {
-            Client::authorize_new(&account.session_path, opts, phone, hash, prompt).await
         }
-        .map_err(|error| match error {
-            ta_telegram::Error::CodeExpired => {
-                Failure::failed("Login code expired. Retry auth with just this account and an unused session name.")
+        let dir = &account.session_path;
+        let store = ta_telegram::telethon::store_dir(dir);
+        let existed = store.exists();
+        let login = async {
+            let end = stop.clone();
+            let client = if qr {
+                Client::authorize_new_qr(dir, opts, phone, hash, end, show_qr, prompt).await
+            } else {
+                Client::authorize_new(dir, opts, phone, hash, end, prompt).await
+            }?;
+            tokio::select! {
+                biased;
+                () = stop.clone() => Err(Error::Cancelled),
+                closed = client.shutdown() => Ok(closed),
             }
-            ta_telegram::Error::QrExpired => {
-                Failure::failed("QR code expired. Retry auth --qr with just this account and an unused session name.")
+        };
+        let result = login.await;
+        // Leaving the login above has deleted a store that cannot be signed in.
+        let kept = !existed && store.exists();
+        let phone = phone_setting(ctx.env, index);
+        let reason = |error: &_| login_failure(index, error, &store.display(), &phone, kept);
+        if stop.peek().is_some() {
+            if kept {
+                ta_say::err!("{}", reason(&Error::Cancelled));
             }
-            _ => failed(),
-        })?;
-        client
-            .shutdown()
-            .await
-            .map_err(|_| Failure::failed("Telegram shutdown failed."))?;
+            std::process::exit(130);
+        }
+        result
+            .map_err(|e| Failure::Failed(reason(&e)))?
+            .map_err(|_| {
+                let kept = kept_store(&store.display());
+                Failure::Failed(format!("Telegram shutdown failed.{kept}"))
+            })?;
         writeln!(ctx.out, "Account {index} authorized.")?;
     }
     Ok(())
@@ -1240,6 +1308,18 @@ mod sweep_tests;
 mod probe_tests {
     use super::*;
 
+    #[test]
+    fn an_empty_indexed_phone_is_not_the_setting_of_the_login() {
+        for (value, name) in [
+            ("", "TELEGRAM_PHONE"),
+            (" ", "TELEGRAM_PHONE"),
+            ("+10000000001", "TG_ACCOUNT_1_PHONE_NUMBER"),
+        ] {
+            let env = Environment::from_map([("TG_ACCOUNT_1_PHONE_NUMBER", value)]);
+            assert_eq!(phone_setting(&env, 1), name, "{value:?}");
+        }
+    }
+
     /// Fails on the first client, and notes the client and the messages held.
     struct Fake<'a> {
         client: usize,
@@ -1277,9 +1357,9 @@ mod probe_tests {
         use ta_capture::CaptureError::{self, Archive, Telegram};
         type Case = (fn() -> CaptureError, bool, usize);
         let cases: [Case; 5] = [
-            (|| Telegram, true, 2),
+            (|| Telegram("synthetic".into()), true, 2),
             (|| Archive(ta_backup::Error::Interrupted), true, 2),
-            (|| Telegram, false, 1),
+            (|| Telegram("synthetic".into()), false, 1),
             (|| CaptureError::Unauthorized, true, 1),
             (|| CaptureError::Flood { seconds: 9 }, true, 1),
         ];

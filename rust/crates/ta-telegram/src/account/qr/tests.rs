@@ -94,6 +94,15 @@ async fn run(
     updates: impl IntoIterator<Item = UpdatesLike>,
     show: impl FnMut(&str) -> bool,
 ) -> Result<Finish> {
+    run_pending(replies, updates, show).await.0
+}
+
+/// Also tells whether Telegram may have accepted a login.
+async fn run_pending(
+    replies: impl IntoIterator<Item = Reply>,
+    updates: impl IntoIterator<Item = UpdatesLike>,
+    show: impl FnMut(&str) -> bool,
+) -> (Result<Finish>, bool) {
     let wire = Mock {
         replies: Mutex::new(replies.into_iter().collect()),
         calls: Mutex::default(),
@@ -111,7 +120,8 @@ async fn run(
     for update in updates {
         tx.try_send(update).unwrap();
     }
-    let result = scan(backup, 1, "synthetic", &mut rx, show).await;
+    let pending = AtomicBool::new(false);
+    let result = scan(backup, 1, "synthetic", &mut rx, show, &pending).await;
     assert!(wire.replies.lock().unwrap().is_empty());
     for (dc, body) in wire.calls.lock().unwrap().iter() {
         if *dc == home {
@@ -129,7 +139,50 @@ async fn run(
             assert!(ImportLoginToken::from_bytes(&body[4..]).unwrap().token == [9]);
         }
     }
-    result
+    (result, pending.into_inner())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_code_without_a_clear_answer_can_leave_a_login_behind() {
+    let lost = || Err(InvocationError::Dropped("synthetic"));
+    let closed = || UpdatesLike::ConnectionClosed;
+    let flood = || {
+        Err(InvocationError::Rpc(
+            types::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_40".into(),
+            }
+            .into(),
+        ))
+    };
+    let expired = (0..=MAX_CODES).map(|_| code()).collect();
+    for (name, replies, updates, pending) in [
+        ("no network", vec![lost()], vec![], false),
+        ("expired", expired, vec![], false),
+        ("password", vec![code(), password()], vec![scanned()], false),
+        ("closed", vec![code()], vec![closed()], true),
+        ("lost", vec![code(), lost()], vec![scanned()], true),
+        ("wait before a code", vec![flood()], vec![], false),
+        (
+            "wait after a code",
+            vec![code(), flood()],
+            vec![scanned()],
+            true,
+        ),
+        (
+            "lost in the other DC",
+            vec![code(), migration(), lost()],
+            vec![scanned()],
+            true,
+        ),
+        ("approved", vec![code(), success()], vec![scanned()], true),
+        ("unprompted", vec![success()], vec![], true),
+    ] {
+        let (_, left) = run_pending(replies, updates, |_| true).await;
+        assert_eq!(left, pending, "{name}");
+    }
+    let (_, left) = run_pending([code()], [], |_| false).await;
+    assert!(!left, "not shown");
 }
 
 #[tokio::test(start_paused = true)]

@@ -226,6 +226,15 @@ pub(crate) enum Outcome {
     Retry,
 }
 
+fn broken(error: &io::Error) {
+    ta_say::say!(
+        Warn,
+        "telegram_import",
+        "Skipping imported media after a filesystem error (I/O error ({:?}))",
+        error.kind()
+    );
+}
+
 fn directory(key: ChatKey) -> String {
     // Keep a single component so publication can open it without following
     // any intermediate symlinks. Opaque IDs and display names stay stable.
@@ -320,6 +329,11 @@ impl Pending {
                 // Desktop emits parenthesized notices for omitted files.
                 // Unsafe references and notices are not missing attachments.
                 let notice = self.source.starts_with("(File ") && self.source.ends_with(')');
+                ta_say::say!(
+                    Warn,
+                    "telegram_import",
+                    "Skipping imported media outside the export root or missing from the export"
+                );
                 let retry = matches!(
                     err.kind(),
                     io::ErrorKind::NotFound
@@ -333,12 +347,21 @@ impl Pending {
                 });
             }
         };
-        let Ok(metadata) = input.metadata() else {
-            return Ok(Outcome::Retry);
+        let metadata = match input.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                broken(&e);
+                return Ok(Outcome::Retry);
+            }
         };
         self.row.file_size = metadata.len();
         let dir = root.join(directory(key));
         if dir.is_symlink() || dir.join(&self.row.file_name).is_symlink() {
+            ta_say::say!(
+                Warn,
+                "telegram_import",
+                "Skipping imported media with an unsafe destination"
+            );
             return Ok(Outcome::Skipped);
         }
         if dry_run {
@@ -358,8 +381,18 @@ impl Pending {
         if unclaimed && interrupted_copy(&mut input, root, &self.row) {
             (self.row.file_name, self.row.file_path) = self.recovered(key);
         }
-        let Ok(created) = copy_media(&mut input, root, &dir, &self.row) else {
-            return Ok(Outcome::Retry);
+        let created = match copy_media(&mut input, root, &dir, &self.row) {
+            Ok(created) => {
+                // Only now: a staged file with an old date looks abandoned.
+                if let (Some(file), Ok(date)) = (&created, metadata.modified()) {
+                    let _ = file.set_modified(date);
+                }
+                created
+            }
+            Err(e) => {
+                broken(&e);
+                return Ok(Outcome::Retry);
+            }
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
         self.publish(db, key, root, &dir, seen, created)
@@ -492,7 +525,7 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let mut tmp = tempfile::Builder::new()
+    let mut tmp = ta_files::builder()
         .prefix(STAGING_PREFIX)
         .rand_bytes(RANDOM_BYTES)
         .suffix(".part")
@@ -504,21 +537,48 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
     }
     tmp.as_file().sync_all()?;
     #[cfg(unix)]
-    let result: io::Result<()> = {
+    let folder = open_child(&File::open(root)?, dir.file_name().unwrap())?;
+    #[cfg(unix)]
+    let linked: io::Result<()> = {
         use rustix::fs::{AtFlags, CWD, linkat};
-        let folder = open_child(&File::open(root)?, dir.file_name().unwrap())?;
         linkat(CWD, tmp.path(), &folder, &row.file_name, AtFlags::empty()).map_err(Into::into)
     };
     #[cfg(not(unix))]
-    let result = fs::hard_link(tmp.path(), dir.join(&row.file_name));
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = open_export(root, &row.file_path)?;
-            tmp.rewind()?;
-            verify_media(tmp.as_file_mut(), existing, row.file_size).map(|()| None)
+    let to = dir.join(&row.file_name);
+    #[cfg(not(unix))]
+    let linked = fs::hard_link(tmp.path(), &to);
+    match linked {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if ta_files::refused(&e) => {
+            // Windows and some network shares do not rename an open file. Its
+            // lock ends here too: a collector leaves a file of today alone.
+            let staged = tmp.into_temp_path();
+            #[cfg(unix)]
+            let moved =
+                ta_files::rename_new_at(rustix::fs::CWD, &staged, &folder, row.file_name.as_ref());
+            #[cfg(not(unix))]
+            let moved = ta_files::rename_new(&staged, &to);
+            return match moved {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = open_export(root, &row.file_path)?;
+                    verify_media(File::open(&staged)?, existing, row.file_size).map(|()| None)
+                }
+                moved => {
+                    moved?;
+                    #[cfg(unix)]
+                    let created = open_export(root, &row.file_path);
+                    // Windows sets a date only through a writable handle.
+                    #[cfg(not(unix))]
+                    let created = File::options().read(true).write(true).open(&to);
+                    created.map(Some)
+                }
+            };
         }
-        result => result.map(|()| Some(tmp.into_file())),
+        linked => return linked.map(|()| Some(tmp.into_file())),
     }
+    let existing = open_export(root, &row.file_path)?;
+    tmp.rewind()?;
+    verify_media(tmp.as_file_mut(), existing, row.file_size).map(|()| None)
 }
 
 #[cfg(unix)]

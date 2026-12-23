@@ -9,6 +9,7 @@ use ta_telegram::{
 use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
+mod log_lines;
 mod migration;
 mod receipt;
 mod staging;
@@ -140,8 +141,8 @@ struct Fake {
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
-    /// This step (topics, lookup, icons, pins, rich or description) fails with
-    /// this error.
+    /// This step (topics, topics after the history, lookup, icons, pins, rich
+    /// or description) fails with this error.
     rejected: Option<(&'static str, Failure)>,
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
@@ -158,6 +159,8 @@ struct Fake {
     breaks: Option<(Database, &'static str)>,
     flood: bool,
     refresh: Option<i64>,
+    /// The refreshed file is the video of a preview with this cover photo.
+    cover: Option<i64>,
     /// This many first saves fail with an expired reference.
     expired: usize,
     /// The refresh never answers.
@@ -190,6 +193,17 @@ struct Fake {
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
+    /// These requests fail with these errors.
+    refuses: Vec<(&'static str, Failure)>,
+}
+
+impl Fake {
+    fn refusal(&self, request: &str) -> Rpc<()> {
+        match self.refuses.iter().find(|(name, _)| *name == request) {
+            Some((_, error)) => Err(error()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Fake {
@@ -230,6 +244,7 @@ impl Source for Fake {
     }
 
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
+        self.refusal("page")?;
         if let Some(target) = self.sweep_target {
             if p.id == PeerId::chat(8).unwrap()
                 && let Some(error) = self.refused
@@ -325,7 +340,11 @@ impl Source for Fake {
         Ok(None)
     }
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
+        self.refusal("topics")?;
         self.step("topics")?;
+        if *self.pins_seen.lock().unwrap() {
+            self.step("topics after the history")?;
+        }
         // The single topics are asked for only when the list fails.
         self.step("lookup").map_err(|_| RpcError::Disconnected)?;
         let mut current = topic(2);
@@ -350,16 +369,19 @@ impl Source for Fake {
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
+        self.refusal("rich")?;
         self.step("rich")?;
         Ok(self.whole.clone())
     }
     async fn description(&self, _: PeerRef) -> Rpc<(Option<String>, Option<i32>)> {
+        self.refusal("description")?;
         self.step("description")?;
         Ok((Some("Example forum".into()), Some(13)))
     }
     async fn icons(&self, ids: &[i64]) -> Rpc<Vec<e::Document>> {
         self.step("icons")?;
         assert!(ids.contains(&55));
+        self.refusal("icons")?;
         let e::MessageMedia::Document(d) = media(55) else {
             unreachable!()
         };
@@ -456,6 +478,14 @@ impl Source for Fake {
         }
         if self.refresh_empty {
             return Ok(t::MessageEmpty { id, peer_id: None }.into());
+        }
+        if self.cover.is_some() {
+            return Ok(preview(
+                id,
+                self.cover,
+                self.refresh,
+                "https://example.invalid/clip",
+            ));
         }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
@@ -708,6 +738,31 @@ async fn changed_reference_and_filtered_files_are_not_published() {
     ] {
         let config = Config::from_map([(key, value)]).unwrap();
         assert!(mapping::attachment(Some(&media(12)), &config.media).is_none());
+    }
+}
+
+// The video of a preview has the id of its cover photo. A refresh must still
+// find the same video, not only the same cover.
+#[tokio::test]
+async fn a_refreshed_preview_must_hold_the_same_video() {
+    let config = Config::from_map([] as [(&str, &str); 0]).unwrap();
+    let e::Message::Message(m) = preview(4, Some(30), Some(40), "https://example.invalid/clip")
+    else {
+        unreachable!()
+    };
+    let (_, file) = mapping::attachment(m.media.as_ref(), &config.media).unwrap();
+    for (video, saves) in [(40, 2), (41, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            refresh: Some(video),
+            cover: Some(30),
+            ..Default::default()
+        };
+        let done = transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert_eq!(done.is_ok(), saves == 2, "{video}: {done:?}");
+        assert_eq!(*source.saves.lock().unwrap(), saves, "{video}");
+        assert_eq!(path.exists(), saves == 2, "{video}");
     }
 }
 
@@ -2327,7 +2382,7 @@ async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
         &config,
     );
     // An earlier pass recorded a failure that the archive then swallowed.
-    capture.failure = Some(CaptureError::Telegram);
+    capture.failure = Some(CaptureError::Telegram("synthetic".into()));
     capture.capture(&archive).await.unwrap();
     assert!(capture.failure.is_none());
 }
@@ -3178,4 +3233,372 @@ async fn a_backup_empties_no_field_that_a_partial_user_lacks() {
 async fn a_backup_empties_no_field_that_a_partial_user_lacks_on_postgres() {
     let (_cluster, db) = people::postgres().await;
     people_of_a_backup(db).await;
+}
+
+fn preview(id: i32, photo: Option<i64>, document: Option<i64>, url: &str) -> e::Message {
+    let document = document.map(|id| {
+        let e::MessageMedia::Document(d) = media(id) else {
+            unreachable!()
+        };
+        let Some(e::Document::Document(mut d)) = d.document else {
+            unreachable!()
+        };
+        d.mime_type = "video/mp4".into();
+        let mut video = t::DocumentAttributeVideo::from_bytes(&[0; 20]).unwrap();
+        (video.w, video.h, video.duration) = (640, 360, 9.0);
+        d.attributes = vec![video.into()];
+        d.into()
+    });
+    let mut media = webpage(url, "Clip", document);
+    let e::MessageMedia::WebPage(w) = &mut media else {
+        unreachable!()
+    };
+    let e::WebPage::Page(page) = &mut w.webpage else {
+        unreachable!()
+    };
+    page.photo = photo.map(|id| {
+        t::Photo {
+            id,
+            has_stickers: false,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            dc_id: 1,
+            video_sizes: None,
+            sizes: vec![
+                t::PhotoSize {
+                    r#type: "x".into(),
+                    w: 4,
+                    h: 2,
+                    // Another size than the video, which has 3 bytes.
+                    size: if page.document.is_some() { 2 } else { 3 },
+                }
+                .into(),
+            ],
+        }
+        .into()
+    });
+    let mut m = raw(id);
+    m.media = Some(media);
+    m.into()
+}
+
+type Preview = (
+    i64,
+    String,
+    Option<String>,
+    i64,
+    Option<i32>,
+    Option<i32>,
+    i32,
+    String,
+);
+const PREVIEWS: &str =
+    "SELECT message_id,telegram_file_id,mime_type,file_size,width,duration,downloaded,file_name
+     FROM media WHERE type='webpage' ORDER BY message_id";
+
+// 9.x takes the video of a link preview that also has a cover photo, and
+// stores it under the photo's id (telegram_backup.py:5464-5477 through
+// Telethon's `document or photo`, message_utils.py:1081-1094 and :2611-2614).
+#[tokio::test]
+async fn a_preview_with_a_cover_photo_and_a_video_stores_the_video() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let cfg = Config::from_map([("DOWNLOAD_YOUTUBE_VIDEOS", "false")]).unwrap();
+    let url = "https://example.invalid/clip";
+    let rows = vec![
+        preview(8, Some(30), Some(40), url),
+        preview(9, Some(31), None, url),
+        preview(10, None, Some(42), url),
+        // Declined: a YouTube video, with or without a cover photo.
+        preview(11, Some(33), Some(43), "https://youtu.be/sample"),
+    ];
+    let mut sweep = client(scripted(rows), &db, archive.account_id(), &cfg);
+    assert_eq!(sweep.run(&archive).await.unwrap().downloads, 3);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let found: Vec<Preview> = sqlx::query_as(PREVIEWS).fetch_all(pool).await.unwrap();
+    let video = |message, id: &str| {
+        let name = format!("{id}.mp4");
+        let mime = Some("video/mp4".to_owned());
+        (message, id.to_owned(), mime, 3, Some(640), Some(9), 1, name)
+    };
+    let photo = (9, "31".into(), None, 3, Some(4), None, 1, "31.jpg".into());
+    assert_eq!(found, [video(8, "30"), photo, video(10, "42")]);
+}
+
+// A file stored under the photo's id stays as it is when the message is read
+// again: the video, as 9.x stores it, and the cover photo, as a preview had it
+// before its video came. As in 9.x (telegram_backup.py:5343-5371), there is no
+// second download and no second row. A photo that is gone becomes the video,
+// from its shared copy if there is one.
+#[tokio::test]
+async fn a_stored_file_of_a_covered_preview_is_not_downloaded_again() {
+    for shared in [true, false] {
+        covered_preview(shared).await;
+    }
+}
+
+async fn covered_preview(shared: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let media = root.path().join("media");
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), media.clone(), OWNER, 1, "A")
+        .await
+        .unwrap()
+        .deduplicate_media(shared);
+    let cfg = Config::from_map([] as [(&str, &str); 0]).unwrap();
+    let url = "https://example.invalid/clip";
+    let sweep = async || {
+        let rows = vec![
+            preview(8, Some(30), Some(40), url),
+            preview(9, Some(31), Some(41), url),
+        ];
+        let mut client = client(scripted(rows), &db, archive.account_id(), &cfg);
+        client.run(&archive).await.unwrap().downloads
+    };
+    assert_eq!(sweep().await, 2);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let cover = media.join(CHAT.to_string()).join("30.jpg");
+    std::fs::write(&cover, b"ab").unwrap();
+    sqlx::query(
+        "UPDATE media SET file_name='30.jpg',file_path=$1,file_size=2,content_hash=NULL,mime_type=NULL,
+            width=4,height=2,duration=NULL WHERE message_id=8",
+    )
+    .bind(cover.to_str())
+    .execute(pool)
+    .await
+    .unwrap();
+    let state = async || {
+        sqlx::query("DELETE FROM sync_status")
+            .execute(pool)
+            .await
+            .unwrap();
+        let rows: Vec<Preview> = sqlx::query_as(PREVIEWS).fetch_all(pool).await.unwrap();
+        rows
+    };
+    let before = state().await;
+    assert_eq!(sweep().await, 0);
+    assert_eq!(state().await, before);
+    assert_eq!(std::fs::read(&cover).unwrap(), b"ab");
+    std::fs::remove_file(&cover).unwrap();
+    // The first run stored the video. An older archive does not have it.
+    std::fs::remove_file(cover.with_file_name("30.mp4")).unwrap();
+    assert_eq!(sweep().await, usize::from(!shared));
+    let after = state().await;
+    assert_eq!(after.len(), 2);
+    assert_eq!((after[0].3, &*after[0].7), (3, "30.mp4"));
+    let video = std::fs::read(cover.with_file_name("30.mp4")).unwrap();
+    assert_eq!(video.len(), 3);
+}
+
+// 9.x keeps a row for a photo that Telegram no longer gives
+// (telegram_backup.py:5483-5491), so the viewer shows that there was one.
+#[tokio::test]
+async fn a_photo_that_is_gone_keeps_its_marker() {
+    for (setting, value, expected) in [
+        ("DOWNLOAD_MEDIA", "true", Some(None)),
+        ("DOWNLOAD_MEDIA_TYPES", "video", Some(Some("filtered"))),
+        ("DOWNLOAD_MEDIA", "false", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let cfg = Config::from_map([(setting, value)]).unwrap();
+        let mut m = raw(8);
+        m.media = Some(
+            t::MessageMediaPhoto {
+                spoiler: false,
+                live_photo: false,
+                photo: None,
+                ttl_seconds: Some(60),
+                video: None,
+            }
+            .into(),
+        );
+        let mut sweep = client(scripted(vec![m.into()]), &db, archive.account_id(), &cfg);
+        assert_eq!(sweep.run(&archive).await.unwrap().downloads, 0);
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        type Row = (String, i32, Option<String>, Option<String>);
+        let found: Vec<Row> = sqlx::query_as(
+            "SELECT type,downloaded,file_path,skip_reason FROM media WHERE message_id=8",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let row = |skip: Option<&str>| ("photo".to_owned(), 0, None, skip.map(str::to_owned));
+        assert_eq!(
+            found,
+            Vec::from_iter(expected.map(row)),
+            "{setting}={value}"
+        );
+    }
+}
+
+fn not_downloaded(cause: &str) -> String {
+    format!("ERROR - telegram_archive.telegram_backup - Error downloading media: {cause}")
+}
+
+/// A disk error has one line with its kind, in the sweep and in the gap fill.
+/// A FloodWait has its own line, and the end of the run is reported there.
+#[tokio::test]
+async fn a_file_that_fails_for_another_cause_is_one_line() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let full = || RpcError::File(std::io::ErrorKind::StorageFull.into());
+    let cases: [(Failure, Option<&str>); 6] = [
+        (full, Some("I/O error (StorageFull)")),
+        (
+            || RpcError::Flood {
+                seconds: 900,
+                premium: false,
+            },
+            None,
+        ),
+        (|| RpcError::Unauthorized, None),
+        (|| RpcError::CodeExpired, None),
+        (|| RpcError::Stopped, None),
+        (|| RpcError::Store, None),
+    ];
+    for (error, cause) in cases {
+        for gap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            let source = Fake {
+                save_error: Some(error),
+                ..Default::default()
+            };
+            let log = ta_say::capture();
+            if gap {
+                gap_transfer(&source, peer(), 4, &file, &config.media, &path)
+                    .await
+                    .unwrap_err();
+            } else {
+                transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+                    .await
+                    .unwrap_err();
+            }
+            let expected: Vec<_> = cause.map(not_downloaded).into_iter().collect();
+            assert_eq!(log.take(), expected);
+        }
+    }
+}
+
+/// Each failed attempt has its line, and the last one says that it was the last.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_is_tried_again_logs_each_failed_attempt() {
+    let config = Config::from_map([
+        ("DOWNLOAD_MEDIA_TYPES", "document"),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "10"),
+    ])
+    .unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let short = "WARNING - telegram_archive.telegram_backup - Media download stopped early on all 3 attempt(s); leaving it for a future backup run";
+    let late = "ERROR - telegram_archive.telegram_backup - Media download timed out after 10s on attempt 3/3; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
+    for (source, expected, last) in [
+        (
+            Fake {
+                short: usize::MAX,
+                ..Default::default()
+            },
+            "Media download stopped early",
+            short,
+        ),
+        (
+            Fake {
+                truncated: true,
+                ..Default::default()
+            },
+            "Media download stopped early",
+            short,
+        ),
+        (
+            Fake {
+                slow: usize::MAX,
+                ..Default::default()
+            },
+            "Media download timed out after 10s",
+            late,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("3"))),
+            ..source
+        };
+        let log = ta_say::capture();
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .unwrap_err();
+        let line = |n| {
+            format!(
+                "WARNING - telegram_archive.telegram_backup - {expected} (attempt {n}/3); retrying"
+            )
+        };
+        let cause = if last == late {
+            "I/O error (TimedOut)".into()
+        } else {
+            reason(&RpcError::Short)
+        };
+        assert_eq!(
+            log.take(),
+            [line(1), line(2), last.into(), not_downloaded(&cause)]
+        );
+    }
+}
+
+/// A new reference, or the old one again, and the end with its cause.
+#[tokio::test(start_paused = true)]
+async fn a_download_with_an_expired_reference_logs_each_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for (refresh_empty, outcome) in [
+        (
+            false,
+            "Refreshed media reference after a transient error (attempt 1/2); retrying",
+        ),
+        (
+            true,
+            "Could not refresh media reference (attempt 1/2); retrying anyway",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Fake {
+            expired: usize::MAX,
+            refresh: Some(12),
+            refresh_empty,
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("2"))),
+            ..Default::default()
+        };
+        let path = dir.path().join("file");
+        let log = ta_say::capture();
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            log.take(),
+            [
+                format!("INFO - telegram_archive.telegram_backup - {outcome}"),
+                format!(
+                    "WARNING - telegram_archive.telegram_backup - Media still unavailable after 2 attempt(s) ({}); leaving it for a future backup run",
+                    reason(&RpcError::RefreshFile)
+                ),
+                not_downloaded(&reason(&RpcError::RefreshFile)),
+            ]
+        );
+    }
 }

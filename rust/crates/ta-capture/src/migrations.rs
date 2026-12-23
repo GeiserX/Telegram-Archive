@@ -17,8 +17,17 @@ pub(crate) fn channel(id: i64) -> Option<PeerId> {
 }
 
 pub(crate) fn parse_followed(raw: &str) -> Ids {
-    let Ok(Value::Array(ids)) = serde_json::from_str(raw) else {
-        return Ids::new();
+    let ids = match serde_json::from_str(raw) {
+        Ok(Value::Array(ids)) => ids,
+        Ok(_) => return Ids::new(),
+        Err(_) => {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Malformed followed_migrations metadata; ignoring"
+            );
+            return Ids::new();
+        }
     };
     ids.iter()
         .filter_map(Value::as_i64)
@@ -147,8 +156,16 @@ mod tests {
 
     #[test]
     fn migration_json_requires_a_forward_action_and_marked_peers() {
+        let log = ta_say::capture();
         assert!(parse_followed("not json").is_empty());
+        assert_eq!(
+            log.take(),
+            [
+                "WARNING - telegram_archive.telegram_backup - Malformed followed_migrations metadata; ignoring"
+            ]
+        );
         assert!(parse_followed("{}").is_empty());
+        assert!(log.take().is_empty());
         assert_eq!(
             parse_followed(&format!(r#"[null,true,1,-3,"{A}",{A},{A}]"#)),
             Ids::from([A])

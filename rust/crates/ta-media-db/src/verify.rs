@@ -9,13 +9,15 @@ use std::{
 use ta_db::Database;
 use ta_media::{
     MediaKey, MediaRow, WriteOutcome,
-    atomic::{Replaced, compute_file_hash, ensure_dir, publish_new, replace_committed, sync_dir},
+    atomic::{
+        Replaced, compute_file_hash, ensure_dir, publish_new, replace_committed, staged_in,
+        sync_dir,
+    },
     integrity::{RepairOutcome, missing_under_root, repair_media_row, visible_media_root},
     layout::{
         SHARED, broken_shared_link_target, chat_folder_alternates, resolve_stored_media_path,
     },
 };
-use tempfile::Builder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
@@ -134,9 +136,28 @@ pub async fn verify_media(
                 continue;
             }
             let dest = broken.as_deref().unwrap_or(&path);
+            let mut fetched = false;
             let result = replace_file(db, &visible, row, dest, replace, |file| {
-                fetch(row, message, file)
+                let state = fetch(row, message, file);
+                fetched = state == Fetch::Complete;
+                state
             });
+            // The callback logs its own failures. These are the ones of a
+            // complete download, at the levels of 9.16.2
+            // (telegram_backup.py:2878-2883).
+            match &result {
+                Ok(Fetch::Failed) if fetched => ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Failed to re-download media for message"
+                ),
+                Err(e) => ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Error re-downloading media for message: {e}"
+                ),
+                Ok(_) => {}
+            }
             match result {
                 Ok(Fetch::Complete) => {
                     report.redownloaded += 1;
@@ -164,6 +185,21 @@ pub async fn verify_media(
             }
         }
         Ok(report)
+    })
+    .await
+}
+
+/// Give a repaired file its shared copy, as DEDUPLICATE_MEDIA does for every
+/// other download. On an error the file stays as it is.
+pub async fn share_repaired(db: &Database, root: &Path, row: &MediaRow) -> Result<()> {
+    let row = row.clone();
+    worker(db, root, move |db, root| {
+        let Some(path) = resolve_stored_media_path(root, Path::new(stored_path(&row)?)) else {
+            return Ok(());
+        };
+        let account = row.key.account_id;
+        ta_media::download::share(root, &path, |hash| rows::names(db, account, hash))
+            .map_err(|_| Error::Storage)
     })
     .await
 }
@@ -318,7 +354,7 @@ fn stage(
     } else {
         None
     };
-    let mut tmp = Builder::new().suffix(".part").tempfile_in(parent)?;
+    let mut tmp = staged_in(parent)?;
     let status = fetch(tmp.as_file_mut());
     if status != Fetch::Complete {
         return Ok(status);
@@ -343,7 +379,7 @@ fn stage(
         return Ok(Fetch::Failed);
     }
     let Some((before, _)) = before else {
-        publish_new(tmp, dest).map_err(|_| Error::Storage)?;
+        publish_new(tmp, dest)?;
         wait(save(db, row, size, &hash))?;
         return Ok(Fetch::Complete);
     };
@@ -353,10 +389,9 @@ fn stage(
     }
     match replace_committed(dest, tmp, &before, || wait(save(db, row, size, &hash)))? {
         Replaced::Committed => Ok(Fetch::Complete),
-        Replaced::RolledBack(e) => Err(e),
         // A missed CAS can mean another writer replaced the row and its
         // file. Its file stays; the old bytes never go over it.
-        Replaced::NotRestored(_) => Ok(Fetch::Failed),
+        Replaced::RolledBack(e) | Replaced::NotRestored(e) => Err(e),
         Replaced::Changed | Replaced::BackupKept => Err(Error::Storage),
     }
 }

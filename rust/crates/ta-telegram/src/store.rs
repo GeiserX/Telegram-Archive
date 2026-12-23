@@ -21,6 +21,18 @@ use tokio::sync::Mutex;
 
 const DATABASE: &str = "session.sqlite";
 const MARKER: &str = "ta-telegram-sqlx-v1";
+/// Every file a store can have. The database goes first, the marker last.
+const FILES: [&str; 5] = [
+    DATABASE,
+    "session.sqlite-wal",
+    "session.sqlite-shm",
+    "session.sqlite-journal",
+    MARKER,
+];
+/// The copy of the last logged-in session, beside it as in 9.x.
+const COPY: &str = "session.sqlite.authenticated";
+/// Where a session file that cannot be read goes when the copy replaces it.
+const DAMAGED: &str = "session.sqlite.damaged";
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
     open_at(dir, fresh, dir).await
@@ -28,11 +40,30 @@ pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
 
 /// During import the login is tried in a temporary directory. Report the
 /// permanent path so the operator can act on a single warning for that store.
-pub(crate) async fn open_at(dir: &Path, fresh: bool, _destination: &Path) -> crate::Result<Store> {
+pub(crate) async fn open_at(dir: &Path, fresh: bool, destination: &Path) -> crate::Result<Store> {
+    let (store, new) = open_owned(dir, fresh, destination).await?;
+    if let Some(new) = new {
+        new.pending.store(true, Ordering::Relaxed);
+    }
+    Ok(store)
+}
+
+/// Create the store of a new login, which the returned guard owns.
+pub(crate) async fn create(dir: &Path) -> crate::Result<(NewStore, Store)> {
+    let (store, new) = open_owned(dir, true, dir).await?;
+    Ok((new.ok_or(Error::Store)?, store))
+}
+
+/// A failure or a dropped call deletes the files of a new store.
+async fn open_owned(
+    dir: &Path,
+    fresh: bool,
+    _destination: &Path,
+) -> crate::Result<(Store, Option<NewStore>)> {
     let dir = dir.to_owned();
     #[cfg(unix)]
     let destination = _destination.to_owned();
-    let (path, lock) = tokio::task::spawn_blocking(move || {
+    let (path, lock, new) = tokio::task::spawn_blocking(move || {
         let prepared = prepare(&dir, fresh)?;
         #[cfg(unix)]
         protect(&dir, &destination);
@@ -40,9 +71,107 @@ pub(crate) async fn open_at(dir: &Path, fresh: bool, _destination: &Path) -> cra
     })
     .await
     .map_err(|_| Error::Store)??;
-    Store::connect(&path, lock, fresh)
+    let store = Store::connect(&path, lock, fresh)
         .await
-        .map_err(|_| Error::Store)
+        .map_err(|_| Error::Store)?;
+    Ok((store, new))
+}
+
+/// [`open`] an existing store. When its session file is missing or damaged,
+/// first put back the copy of the last login, if it belongs to `phone`.
+pub(crate) async fn resume(dir: &Path, phone: &str) -> crate::Result<Store> {
+    match open(dir, false).await {
+        Err(e @ (Error::Store | Error::File(_))) => match restore(dir, phone).await {
+            Ok(true) => open(dir, false).await,
+            _ => Err(e),
+        },
+        opened => opened,
+    }
+}
+
+async fn restore(dir: &Path, phone: &str) -> crate::Result<bool> {
+    // Never while another process holds the store.
+    let marker = dir.join(MARKER);
+    let lock = OpenOptions::new().read(true).write(true).open(&marker)?;
+    match try_lock(&lock) {
+        Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {}
+        result => result.map_err(|_| Error::Store)?,
+    }
+    let _lock = Lease(lock);
+    still_at(&_lock.0, &marker)?;
+    let dir = fs::canonicalize(dir)?;
+    let (db, copy) = (dir.join(DATABASE), dir.join(COPY));
+    if !unusable(&db).await || !copy.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut saved = read_only(&copy).await.map_err(|_| Error::Store)?;
+    let owner: sqlx::Result<String> =
+        sqlx::query_scalar("SELECT login.phone FROM login, ta_session WHERE version = 1")
+            .fetch_one(&mut saved)
+            .await;
+    let _ = saved.close().await;
+    if !owner.is_ok_and(|owner| crate::account::matches_phone(phone, Some(&owner))) {
+        return Ok(false);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    std::io::copy(&mut File::open(&copy)?, &mut file)?;
+    file.as_file().sync_all()?;
+    // A journal of the old file must never be replayed into the copy.
+    for part in ["-journal", "-wal", "-shm", ""] {
+        match fs::rename(
+            dir.join(format!("{DATABASE}{part}")),
+            dir.join(format!("{DAMAGED}{part}")),
+        ) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    file.persist(&db).map_err(|e| e.error)?;
+    ta_say::say!(
+        Warn,
+        "connection",
+        "The session file {} was missing or damaged. Restored it from the copy of the last login.",
+        db.display()
+    );
+    Ok(true)
+}
+
+async fn read_only(path: &Path) -> sqlx::Result<SqliteConnection> {
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    options.disable_statement_logging().connect().await
+}
+
+/// True only for a session file that is gone or that SQLite calls damaged. A
+/// missing permission, a busy file or a full disk says nothing about it.
+async fn unusable(db: &Path) -> bool {
+    match db.symlink_metadata() {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) if !m.is_file() => return false,
+        Ok(_) => {}
+    }
+    // Not read-only: SQLite must be able to finish an interrupted write first.
+    let options = SqliteConnectOptions::new().filename(db);
+    let read = async {
+        let mut db = options.disable_statement_logging().connect().await?;
+        let read = async {
+            sqlx::query("SELECT version FROM ta_session")
+                .fetch_optional(&mut db)
+                .await?;
+            sqlx::query_scalar::<_, String>("PRAGMA quick_check(1)")
+                .fetch_one(&mut db)
+                .await
+        }
+        .await;
+        let _ = db.close().await;
+        read
+    };
+    let e = match read.await {
+        Err(sqlx::Error::Database(e)) => e,
+        read => return read.is_ok_and(|found| found != "ok"),
+    };
+    let code = e.code().and_then(|c| c.parse::<i32>().ok()).unwrap_or(0) & 0xff;
+    // SQLITE_CORRUPT, SQLITE_NOTADB, or an emptied file.
+    matches!(code, 11 | 26) || code == 1 && e.message() == "no such table: ta_session"
 }
 
 #[cfg(unix)]
@@ -97,6 +226,7 @@ fn protect(dir: &Path, destination: &Path) {
         ("session.sqlite-wal", 0o600, true),
         ("session.sqlite-shm", 0o600, true),
         ("session.sqlite-journal", 0o600, true),
+        (COPY, 0o600, true),
     ] {
         let entry = |root: &Path| {
             if name.is_empty() {
@@ -140,9 +270,10 @@ fn protect(dir: &Path, destination: &Path) {
     }
 }
 
-fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
+fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, Lease, Option<NewStore>)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
+    let mut new = None;
     if fresh {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
@@ -152,6 +283,12 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
             builder.mode(0o700);
         }
         builder.create(dir)?;
+        new = Some(NewStore {
+            dir: dir.to_owned(),
+            marker: None,
+            db: None,
+            pending: AtomicBool::new(false),
+        });
     } else {
         // Only a missing directory means no login. A missing file inside
         // an existing store must still be reported as a file error.
@@ -183,7 +320,11 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         files.mode(0o600);
     }
-    let lock = files.open(&marker)?;
+    let mut lock = files.open(&marker)?;
+    if let Some(new) = &mut new {
+        // The guard owns the marker before anything else can fail.
+        lock = new.marker.insert(lock).try_clone()?;
+    }
     match try_lock(&lock) {
         Ok(()) => {}
         // Name the database itself: that is the file operators know.
@@ -192,12 +333,13 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => warn_unlocked(dir),
         Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
     }
-    still_at(&lock, &marker)?;
-    if fresh {
-        files.open(&db)?;
+    let lock = Lease(lock);
+    still_at(&lock.0, &marker)?;
+    if let Some(new) = &mut new {
+        new.db = Some(files.open(&db)?.metadata()?);
     }
     // SQLite interprets relative names starting with "file:" as URIs.
-    Ok((fs::canonicalize(dir)?.join(DATABASE), lock))
+    Ok((fs::canonicalize(dir)?.join(DATABASE), lock, new))
 }
 
 #[cfg(test)]
@@ -260,17 +402,63 @@ pub(crate) fn locking_unsupported(e: &std::io::Error) -> bool {
 // The store may have been moved away between the open and the lock. Only a
 // lock on the marker still at its path guards the database at that path.
 pub(crate) fn still_at(lock: &File, marker: &Path) -> crate::Result<()> {
+    if unmoved(&lock.metadata()?, marker)? {
+        Ok(())
+    } else {
+        Err(Error::Store)
+    }
+}
+
+/// Whether `path` still names the file that `made` describes.
+fn unmoved(made: &fs::Metadata, path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let (held, current) = (lock.metadata()?, marker.symlink_metadata()?);
-        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-            return Err(Error::Store);
-        }
+        let now = path.symlink_metadata()?;
+        Ok((made.dev(), made.ino()) == (now.dev(), now.ino()))
     }
     #[cfg(not(unix))]
-    let _ = (lock, marker);
-    Ok(())
+    {
+        let _ = (made, path);
+        Ok(true)
+    }
+}
+
+/// The folder a login has just created. Dropping it deletes the store files and
+/// then the folder if it is empty, unless `pending` says that Telegram may have
+/// accepted the login. If the marker or the database is not the file this login
+/// made, everything stays.
+pub(crate) struct NewStore {
+    dir: PathBuf,
+    /// None until the marker exists: then the folder is still empty.
+    marker: Option<File>,
+    /// No open handle: closing one would release the locks SQLite holds.
+    db: Option<fs::Metadata>,
+    pub(crate) pending: AtomicBool,
+}
+
+impl Drop for NewStore {
+    fn drop(&mut self) {
+        // Windows keeps the folder: SQLite still has its files open.
+        if cfg!(not(unix)) || *self.pending.get_mut() {
+            return;
+        }
+        let db = self.dir.join(DATABASE);
+        let files = match (&self.marker, &self.db) {
+            (None, _) => &[][..],
+            (Some(marker), _) if still_at(marker, &self.dir.join(MARKER)).is_err() => return,
+            (_, Some(made)) if unmoved(made, &db).unwrap_or(false) => &FILES[..],
+            (_, None) if db.symlink_metadata().is_err() => &[MARKER],
+            _ => return,
+        };
+        for file in files {
+            match fs::remove_file(self.dir.join(file)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+                _ => {}
+            }
+        }
+        let _ = fs::remove_dir(&self.dir);
+    }
 }
 
 // Keep diagnostics opaque even when grammers wraps the storage error.
@@ -300,6 +488,11 @@ impl Drop for Lease {
 pub(crate) struct Store {
     db: Mutex<SqliteConnection>,
     defer_login: AtomicBool,
+    /// Opened, not created: its key may be the only one of a login, also when
+    /// no start has checked it yet, as after an import.
+    existing: bool,
+    /// This store refused to replace the key of its login.
+    pub(crate) key_refused: AtomicBool,
     // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
     routing: RwLock<SessionData>,
     // Held until the last grammers handle (including the runner) releases the store.
@@ -332,7 +525,7 @@ impl Store {
         Ok(())
     }
 
-    async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
+    async fn connect(path: &Path, lock: Lease, fresh: bool) -> Result<Self> {
         let mut db = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
@@ -441,9 +634,33 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             defer_login: AtomicBool::new(false),
+            existing: !fresh,
+            key_refused: AtomicBool::new(false),
             routing: RwLock::new(data),
-            _lock: Lease(lock),
+            _lock: lock,
         })
+    }
+
+    /// Copy this logged-in store beside it. SQLite writes the copy, so it
+    /// holds every committed change.
+    pub(crate) async fn keep_copy(&self, dir: &Path, phone: &str) -> crate::Result<()> {
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        let path = file.path().to_str().ok_or(Error::Store)?;
+        {
+            let mut db = self.db.lock().await;
+            for query in [
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS login (id INTEGER PRIMARY KEY, phone TEXT NOT NULL)",
+                ),
+                sqlx::query("INSERT OR REPLACE INTO login VALUES (1, ?)").bind(phone),
+                sqlx::query("VACUUM INTO ?").bind(path),
+            ] {
+                query.execute(&mut *db).await.map_err(|_| Error::Store)?;
+            }
+        }
+        file.as_file().sync_all()?;
+        file.persist(dir.join(COPY)).map_err(|e| e.error)?;
+        Ok(())
     }
 
     pub(crate) fn defer_login_checkpoint(&self) {
@@ -674,6 +891,31 @@ impl Session for Store {
         let dc = option.clone();
         Box::pin(async move {
             let mut db = self.db.lock().await;
+            // After a transport error 404 grammers makes a new key, which is
+            // not logged in. Keep the key of the login: this connection ends
+            // and the next one tries that key again. A new login always
+            // starts in a new store, so it can still replace its key.
+            let replaced = {
+                let data = self.routing.read().map_err(|_| StoreError)?;
+                let saved = data.dc_options.get(&dc.id).and_then(|dc| dc.auth_key);
+                data.home_dc == dc.id && saved.is_some() && saved != dc.auth_key
+            };
+            if replaced
+                && (self.existing
+                    || sqlx::query("SELECT 1 FROM peer WHERE is_self = 1")
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .is_some())
+            {
+                if !self.key_refused.swap(true, Ordering::AcqRel) {
+                    ta_say::say!(
+                        Warn,
+                        "connection",
+                        "Telegram did not accept the saved login key. The saved login is kept and tried again. If this message comes back at every start, log in again."
+                    );
+                }
+                return Err(StoreError);
+            }
             sqlx::query("INSERT OR REPLACE INTO dc (id, ipv4, ipv6, auth_key) VALUES (?, ?, ?, ?)")
                 .bind(dc.id)
                 .bind(dc.ipv4.to_string())
@@ -830,7 +1072,7 @@ impl Session for Store {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod lock_tests {
@@ -844,12 +1086,102 @@ mod lock_tests {
             .any(|d| d == dir)
     }
 
+    /// A new store that its login keeps, and its lock.
+    fn prepare_kept(dir: &Path) -> Lease {
+        let (_, lock, new) = prepare(dir, true).unwrap();
+        new.unwrap().pending.store(true, Ordering::Relaxed);
+        lock
+    }
+
+    /// A failure between the folder and the finished store frees the name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_that_cannot_be_created_leaves_its_name_free() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("half");
+        LOCK_ERROR.with(|e| e.set(Some(libc::EIO)));
+        let failed = prepare(&dir, true);
+        LOCK_ERROR.with(|e| e.set(None));
+        assert!(failed.is_err());
+        assert!(!dir.exists());
+        // Dropped after the database file exists, before the store is ready.
+        drop(prepare(&dir, true).unwrap());
+        assert!(!dir.exists());
+        drop(create(&dir).await.unwrap());
+        assert!(!dir.exists());
+        drop(open(&dir, true).await.unwrap());
+        assert!(dir.join(DATABASE).exists());
+    }
+
+    /// The marker takes the last file descriptor, so its lock handle fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_without_a_free_descriptor_leaves_its_name_free() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        const CHILD: &str = "TA_TEST_LAST_DESCRIPTOR";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "store::lock_tests::a_store_without_a_free_descriptor_leaves_its_name_free";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("full");
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(64);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        let mut taken: Vec<_> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        taken.pop();
+        let failed = prepare(&dir, true);
+        drop(taken);
+        let Err(Error::File(e)) = failed else {
+            panic!("the store was created")
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::EMFILE));
+        assert!(!dir.exists());
+    }
+
+    /// A store that is restored while a login waits is not the login's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_login_keeps_a_database_it_did_not_make() {
+        let root = tempfile::tempdir().unwrap();
+        let restored = |dir: &Path| {
+            fs::write(root.path().join("new"), "restored").unwrap();
+            fs::rename(root.path().join("new"), dir.join(DATABASE)).unwrap();
+            fs::write(dir.join(FILES[1]), "log").unwrap();
+        };
+        let kept = |dir: &Path| {
+            assert_eq!(fs::read(dir.join(DATABASE)).unwrap(), b"restored");
+            assert_eq!(fs::read(dir.join(FILES[1])).unwrap(), b"log");
+            assert!(dir.join(MARKER).exists());
+        };
+        // Over the finished database.
+        let dir = root.path().join("after");
+        let made = prepare(&dir, true).unwrap();
+        restored(&dir);
+        drop(made);
+        kept(&dir);
+        // Before this login could create its own.
+        let dir = root.path().join("before");
+        let (_, _lock, new) = prepare(&dir, true).unwrap();
+        let mut new = new.unwrap();
+        new.db = None;
+        restored(&dir);
+        drop(new);
+        kept(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_lock_opens_with_one_warning() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("nolock");
-        drop(prepare(&dir, true).unwrap());
+        drop(prepare_kept(&dir));
         assert!(!unlocked(&dir));
         LOCK_ERROR.with(|e| e.set(Some(libc::ENOLCK)));
         let opened = prepare(&dir, false);
@@ -874,7 +1206,7 @@ mod lock_tests {
     fn any_other_lock_error_still_refuses() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("denied");
-        drop(prepare(&dir, true).unwrap());
+        drop(prepare_kept(&dir));
         LOCK_ERROR.with(|e| e.set(Some(libc::EACCES)));
         let opened = prepare(&dir, false);
         LOCK_ERROR.with(|e| e.set(None));
@@ -882,12 +1214,25 @@ mod lock_tests {
         assert!(!unlocked(&dir));
     }
 
+    /// [resume] takes the lock again at once, to put back a damaged session.
+    /// The second handle is what a child holds between fork and exec.
+    #[tokio::test]
+    async fn a_store_that_does_not_open_leaves_no_lock_to_a_child_process() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("damaged");
+        let (path, lock, _new) = prepare(&dir, true).unwrap();
+        let _child = lock.0.try_clone().unwrap();
+        fs::write(&path, b"no database").unwrap();
+        assert!(Store::connect(&path, lock, false).await.is_err());
+        assert!(prepare(&dir, false).is_ok());
+    }
+
     /// Control: a lock another handle holds still refuses.
     #[test]
     fn a_held_lock_still_refuses() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("held");
-        let (_, held) = prepare(&dir, true).unwrap();
+        let held = prepare_kept(&dir);
         let opened = prepare(&dir, false);
         assert!(
             matches!(&opened, Err(Error::StoreHeld(db)) if db.ends_with(DATABASE)),

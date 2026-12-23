@@ -229,7 +229,16 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
     fs::create_dir(root.join("7")).unwrap();
     fs::write(root.join("7/example.jpg.21.4567"), b"photo").unwrap();
     fs::write(root.join("_shared/blob"), b"blob").unwrap();
-    for _ in 0..2 {
+    for expected in [
+        // The first pass repairs one name and says so. The second one finds
+        // the marker and is silent. Without the marker the third looks again.
+        "Media extension repair (#175): 1 repaired, 0 deferred for retry\n",
+        "",
+        "Media extension repair (#175): nothing to repair\n",
+    ] {
+        if expected.contains("nothing") {
+            fs::remove_file(root.join("_shared/.repaired-175-v2")).unwrap();
+        }
         maintenance(Context {
             config: &config,
             env: &env,
@@ -238,8 +247,11 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
         })
         .await
         .unwrap();
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut err)).unwrap(),
+            expected
+        );
     }
-    assert!(err.is_empty());
     assert!(root.join("_shared/.sharded").is_file());
     assert!(root.join("_shared/.repaired-175-v2").is_file());
     assert!(!root.join("_shared/blob").exists());
@@ -422,10 +434,82 @@ pub(super) fn document(id: i64, size: i64) -> t::Message {
     m
 }
 
+/// A link preview with a cover photo of 2 bytes and a video of 3 bytes.
+pub(super) fn covered(photo: i64, video: i64) -> t::Message {
+    let mut m = document(video, 3);
+    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
+        unreachable!()
+    };
+    let mut bytes = vec![0; 12];
+    bytes.extend("https://example.invalid/clip".to_string().to_bytes());
+    bytes.extend(String::new().to_bytes());
+    bytes.extend(0_i32.to_bytes());
+    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
+    page.document = d.document;
+    page.photo = Some(
+        t::Photo {
+            id: photo,
+            has_stickers: false,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            dc_id: 1,
+            video_sizes: None,
+            sizes: vec![
+                t::PhotoSize {
+                    r#type: "x".into(),
+                    w: 4,
+                    h: 2,
+                    size: 2,
+                }
+                .into(),
+            ],
+        }
+        .into(),
+    );
+    m.media = Some(
+        t::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: page.into(),
+        }
+        .into(),
+    );
+    m
+}
+
+/// A YouTube link whose preview carries the document.
+pub(super) fn youtube_page(id: i64, size: i64) -> t::Message {
+    let mut m = document(id, size);
+    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
+        unreachable!()
+    };
+    let mut bytes = vec![0; 12];
+    bytes.extend("https://youtu.be/sample".to_string().to_bytes());
+    bytes.extend(String::new().to_bytes());
+    bytes.extend(0_i32.to_bytes());
+    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
+    page.document = d.document;
+    m.media = Some(
+        t::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: page.into(),
+        }
+        .into(),
+    );
+    m
+}
+
 #[derive(Default)]
 struct MissingChannels {
     requests: std::cell::RefCell<Vec<usize>>,
     fail: bool,
+    flood: std::cell::Cell<bool>,
 }
 
 impl Directory for MissingChannels {
@@ -440,6 +524,9 @@ impl Directory for MissingChannels {
     ) -> ta_telegram::Result<(usize, Option<DialogCursor>)> {
         let mut requests = self.requests.borrow_mut();
         requests.push(remaining.min(100));
+        if self.flood.take() {
+            return Err(wait(5).unwrap());
+        }
         if self.fail {
             return Err(Error::Disconnected);
         }
@@ -474,6 +561,20 @@ async fn a_failed_dialog_refresh_is_not_retried() {
         assert!(reader.resolve(chat).await.is_err());
     }
     assert_eq!(*reader.source.requests.borrow(), [100]);
+}
+
+// The wait is outside the lookup, so the repeated lookup must go on with the
+// page that was refused.
+#[tokio::test]
+async fn a_dialog_refresh_goes_on_after_a_flood_wait() {
+    let source = MissingChannels::default();
+    source.flood.set(true);
+    let reader = MediaReader::new(source, 105);
+    let first = reader.resolve(-1_000_000_000_007).await;
+    assert!(matches!(first, Err(Error::Flood { .. })));
+    let second = reader.resolve(-1_000_000_000_007).await;
+    assert!(matches!(second, Err(Error::Invalid(_))));
+    assert_eq!(*reader.source.requests.borrow(), [100, 100, 5]);
 }
 
 #[path = "../../../../ci/delete_fixture.rs"]
@@ -664,6 +765,201 @@ async fn protection_warning_counts_only_completed_chats_with_media() {
         err.matches("kept media for 1 ").count(),
         1,
         "overstated protected media: {err}"
+    );
+}
+
+/// Telegram's answers in the order the pass must ask for them. After a
+/// FloodWait the clock stops until the next request, so a test never sleeps
+/// for real and `waits` holds how long the pass kept quiet.
+pub(super) struct Scripted {
+    steps: std::sync::Mutex<std::collections::VecDeque<(&'static str, Option<Error>)>>,
+    flooded: std::sync::Mutex<Option<tokio::time::Instant>>,
+    pub waits: std::sync::Mutex<Vec<u64>>,
+}
+
+pub(super) fn wait(seconds: u32) -> Option<Error> {
+    Some(Error::Flood {
+        seconds,
+        premium: false,
+    })
+}
+
+impl Scripted {
+    pub fn new(steps: impl IntoIterator<Item = (&'static str, Option<Error>)>) -> Self {
+        Self {
+            steps: std::sync::Mutex::new(steps.into_iter().collect()),
+            flooded: Default::default(),
+            waits: Default::default(),
+        }
+    }
+
+    fn step(&self, call: &str) -> ta_telegram::Result<()> {
+        if let Some(at) = self.flooded.lock().unwrap().take() {
+            self.waits.lock().unwrap().push(at.elapsed().as_secs());
+            tokio::time::resume();
+        }
+        let (expected, error) = self.steps.lock().unwrap().pop_front().expect(call);
+        assert_eq!(call, expected);
+        // A stopped clock would also end the next database call.
+        let last = self.steps.lock().unwrap().is_empty();
+        if matches!(error, Some(Error::Flood { .. })) && !last {
+            tokio::time::pause();
+            *self.flooded.lock().unwrap() = Some(tokio::time::Instant::now());
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    /// The same answers on the wire, below the real reader and its waits.
+    pub fn answer(&self, request: &[u8]) -> Result<Vec<u8>, (i32, String)> {
+        use ta_telegram::tl::{Identifiable, functions::upload::GetFile};
+        let file = request[..4] == GetFile::CONSTRUCTOR_ID.to_le_bytes();
+        match self.step(if file { "save" } else { "lookup" }) {
+            Err(Error::Flood { seconds, .. }) => Err((420, format!("FLOOD_WAIT_{seconds}"))),
+            Err(Error::RefreshFile) => Err((400, "FILE_REFERENCE_EXPIRED".into())),
+            // Telegram stops before the declared 3 bytes.
+            Err(Error::Short) if file => Ok(chunk(b"a".to_vec())),
+            Err(e) => panic!("{e}"),
+            Ok(()) if file => Ok(chunk(b"abc".to_vec())),
+            Ok(()) => Ok(found(document(41, 3))),
+        }
+    }
+
+    /// Every answer was asked for. Returns the waits and starts the clock.
+    pub fn done(&self) -> Vec<u64> {
+        assert!(self.steps.lock().unwrap().is_empty());
+        if self.flooded.lock().unwrap().take().is_some() {
+            tokio::time::resume();
+        }
+        self.waits.lock().unwrap().clone()
+    }
+}
+
+pub(super) fn chunk(bytes: Vec<u8>) -> Vec<u8> {
+    e::upload::File::File(t::upload::File {
+        r#type: e::storage::FileType::FileUnknown,
+        mtime: 0,
+        bytes,
+    })
+    .to_bytes()
+}
+
+pub(super) fn found(message: impl Into<e::Message>) -> Vec<u8> {
+    e::messages::Messages::Messages(t::messages::Messages {
+        messages: vec![message.into()],
+        topics: vec![],
+        chats: vec![],
+        users: vec![],
+    })
+    .to_bytes()
+}
+
+/// The reader of the media passes, on `source` instead of a network.
+pub(super) fn wired<'a>(source: Backup<'a>, cfg: &Config) -> Reader<'a> {
+    Reader::new(pending::reader(source, cfg), 0)
+}
+
+impl Source for Scripted {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        self.step("lookup")?;
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+
+impl pending::Transfer for Scripted {
+    async fn save(
+        &self,
+        _: &ta_telegram::Download,
+        path: &std::path::Path,
+        _: &ta_telegram::DownloadOptions<'_>,
+    ) -> ta_telegram::Result<ta_telegram::FileOutcome> {
+        self.step("save")?;
+        std::fs::write(path, b"abc")?;
+        Ok(ta_telegram::FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+/// One attempt per file, and limits far below the waits: a wait that spends
+/// an attempt or runs inside a limit fails the file.
+pub(super) fn strict(attempts: &'static str) -> ta_capture::RefreshPolicy {
+    ta_capture::RefreshPolicy::from_lookup(|name| {
+        let value = match name {
+            "MEDIA_REFRESH_MAX_ATTEMPTS" => attempts,
+            "MEDIA_REFRESH_TIMEOUT_SECONDS" => "30",
+            _ => return None,
+        };
+        Some(value.into())
+    })
+}
+
+/// The end of a backup in 9.16.0's words: how long it took, what is new and
+/// the stored totals. A run before the first totals leaves only those out.
+#[tokio::test]
+async fn a_finished_backup_logs_its_duration_and_totals() {
+    let (_dir, db) = fixture().await;
+    let rule = "=".repeat(60);
+    let log = ta_say::capture();
+    let said = async || {
+        finished(&db, 1.5, 4).await;
+        log.take()
+    };
+    let lines = |parts: &[&[&str]]| {
+        parts
+            .concat()
+            .iter()
+            .map(|l| format!("INFO - telegram_archive.telegram_backup - {l}"))
+            .collect::<Vec<_>>()
+    };
+    let start = [
+        &*rule,
+        "Backup completed successfully!",
+        "Duration: 1.50 seconds",
+        "New messages: 4",
+    ];
+    assert_eq!(said().await, lines(&[&start, &[&*rule]]));
+    ta_viewer_stats::calculate_and_store_statistics(&db, None)
+        .await
+        .unwrap();
+    let totals = [
+        "Total chats: 3",
+        "Total messages: 3",
+        "Total media files: 3",
+        "Total storage: 0.0 MB",
+        &*rule,
+    ];
+    assert_eq!(said().await, lines(&[&start, &totals]));
+}
+
+/// 9.16.0 counts the custom emoji of a run, says a flood wait and why a pass
+/// failed, and is silent when no emoji waited.
+#[test]
+fn the_custom_emoji_pass_logs_its_counts() {
+    use ta_assets::emoji::Counts;
+    let log = ta_say::capture();
+    emoji_done(Ok(Counts::default()));
+    assert!(log.take().is_empty());
+    emoji_done(Ok(Counts {
+        asked: 9,
+        saved: 1,
+        present: 2,
+        unavailable: 1,
+        unsupported: 1,
+        oversize: 1,
+        failed: 3,
+        deferred: 4,
+        flood: Some(30),
+    }));
+    emoji_done(Err(sqlx::Error::PoolClosed));
+    let failed = format!(
+        "WARNING - telegram_archive.telegram_backup - Custom emoji fetch failed: {}",
+        ta_backup::Error::from(sqlx::Error::PoolClosed)
+    );
+    assert_eq!(
+        log.take(),
+        [
+            "INFO - telegram_archive.telegram_backup - Custom emoji: 1 saved, 2 already there, 1 unavailable, 2 skipped, 3 failed, 4 deferred",
+            "WARNING - telegram_archive.telegram_backup - Custom emoji paused for 30s after a FloodWait; next run",
+            &failed,
+        ]
     );
 }
 

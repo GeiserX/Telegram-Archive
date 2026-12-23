@@ -22,21 +22,24 @@ pub(crate) struct Batch<'a> {
 
 pub(crate) fn present(peer: PeerRef, message: &e::Message) -> bool {
     let origin = match message {
-        e::Message::Message(m) if m.restriction_reason.is_none() => &m.peer_id,
+        e::Message::Message(m) => &m.peer_id,
         e::Message::Service(m) => &m.peer_id,
-        e::Message::Empty(_) | e::Message::Message(_) => return false,
+        e::Message::Empty(_) => return false,
     };
     PeerId::from(origin) == peer.id && message.id() > 0
 }
 
 fn page(peer: PeerRef, reply: &Messages, pins: bool) -> (&[e::Message], bool) {
+    // Only a search tells how much it found. For a lookup by ids, `batch` asks
+    // for one row per id, and Telegram documents no meaning for its `count`.
+    let counted = |count: i32, rows| !pins || count.min(100) as usize == rows;
     let (rows, exact, users, chats) = match reply {
         Messages::Messages(r) => (&r.messages, true, &r.users, &r.chats),
         Messages::ChannelMessages(r) => (
             &r.messages,
             !r.inexact
                 && r.offset_id_offset.unwrap_or(0) == 0
-                && r.count.min(if pins { 100 } else { i32::MAX }) == r.messages.len() as i32,
+                && counted(r.count, r.messages.len()),
             &r.users,
             &r.chats,
         ),
@@ -46,7 +49,7 @@ fn page(peer: PeerRef, reply: &Messages, pins: bool) -> (&[e::Message], bool) {
                 && r.next_rate.is_none()
                 && r.search_flood.is_none()
                 && r.offset_id_offset.unwrap_or(0) == 0
-                && r.count.min(if pins { 100 } else { i32::MAX }) == r.messages.len() as i32,
+                && counted(r.count, r.messages.len()),
             &r.users,
             &r.chats,
         ),

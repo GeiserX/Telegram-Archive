@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use ta_backup::{Document, Error, Message, Result, User};
 use ta_backup::{HistoryMetadata, MediaMetadata, SenderProfile};
 use ta_config::{AccountScopedConfig, MediaConfig};
-use ta_telegram::{Download, PeerId, tl::enums as e};
+use ta_telegram::{
+    Download, PeerId,
+    tl::{self, enums as e},
+};
 
 pub type Names = HashMap<i64, String>;
 
@@ -81,6 +84,20 @@ pub struct Attachment {
     pub thumb: Option<Download>,
 }
 
+impl Attachment {
+    /// The other one is this file, perhaps with a new reference. `id` alone
+    /// does not tell: a preview's video has the id of the cover photo.
+    pub fn same_file(&self, other: &Self) -> bool {
+        use e::InputFileLocation as L;
+        let source = |file: &Self| match &file.download.location {
+            L::InputDocumentFileLocation(l) => Some(l.id),
+            L::InputPhotoFileLocation(l) => Some(l.id),
+            _ => None,
+        };
+        (self.id, self.kind, source(self)) == (other.id, other.kind, source(other))
+    }
+}
+
 fn category(attrs: &[e::DocumentAttribute]) -> &'static str {
     use e::DocumentAttribute as A;
     if attrs.iter().any(|a| matches!(a, A::Sticker(_))) {
@@ -109,14 +126,27 @@ pub(crate) fn attachment(
 
 type Observation = (MediaMetadata, Option<(Document, Attachment)>);
 
+/// The photo or the document that a link preview stores. A video can come with
+/// a cover photo. The file is then the video, stored under the photo's id, as
+/// in 9.x (message_utils.py:1081-1094 and :2611-2614).
+pub fn preview_file(
+    page: &tl::types::WebPage,
+) -> (Option<&e::Photo>, Option<&e::Document>, Option<i64>) {
+    match (page.photo.as_ref(), page.document.as_ref()) {
+        (Some(e::Photo::Photo(p)), doc @ Some(e::Document::Document(_))) => (None, doc, Some(p.id)),
+        (photo, doc) => (photo, doc, None),
+    }
+}
+
 fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation> {
     if !config.download_media {
         return None;
     }
     let max = config.get_max_media_size_bytes() as u64;
-    let (photo, doc, web) = match media {
-        e::MessageMedia::Document(m) => (None, m.document.as_ref(), false),
-        e::MessageMedia::Photo(m) => (m.photo.as_ref(), None, false),
+    let mut web = false;
+    let (photo, doc, cover) = match media {
+        e::MessageMedia::Document(m) => (None, m.document.as_ref(), None),
+        e::MessageMedia::Photo(m) => (m.photo.as_ref(), None, None),
         e::MessageMedia::WebPage(m) => {
             let e::WebPage::Page(w) = &m.webpage else {
                 return None;
@@ -127,7 +157,8 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
             {
                 return None;
             }
-            (w.photo.as_ref(), w.document.as_ref(), true)
+            web = true;
+            preview_file(w)
         }
         _ => return None,
     };
@@ -179,7 +210,17 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
         if matches!(meta.kind, "video" | "animation" | "video_note") {
             thumb = Download::video_thumb(d);
         }
-        (d.id, name, Download::document(d, max).ok()?)
+        let id = cover.unwrap_or(d.id);
+        (id, name, Download::document(d, max).ok()?)
+    } else if let e::MessageMedia::Photo(_) = media {
+        // Telegram no longer gives the photo, for example after its timer. As
+        // in 9.x, its row tells the viewer that there was one.
+        meta.kind = "photo";
+        meta.file_id = photo.map(e::Photo::id);
+        if !config.should_download_media_type(Some(meta.kind)) {
+            meta.skip_reason = Some("filtered");
+        }
+        return Some((meta, None));
     } else {
         return None;
     };

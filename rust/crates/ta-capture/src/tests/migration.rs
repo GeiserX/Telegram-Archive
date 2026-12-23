@@ -414,7 +414,11 @@ async fn a_failed_chat_list_clears_the_mark_of_a_killed_backup() {
             .fetch_one(pool)
     };
     assert_eq!(mark().await.unwrap(), "1");
-    let result = listed(running, std::future::ready(Err(CaptureError::Telegram))).await;
-    assert!(matches!(result, Err(CaptureError::Telegram)));
+    let result = listed(
+        running,
+        std::future::ready(Err(CaptureError::Telegram("synthetic".into()))),
+    )
+    .await;
+    assert!(matches!(result, Err(CaptureError::Telegram(_))));
     assert_eq!(mark().await.unwrap(), "0");
 }

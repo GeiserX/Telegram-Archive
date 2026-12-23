@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{archive, document, fixture, message, sql},
+    tests::{
+        Scripted, archive, chunk, document, fixture, found, message, sql, strict, wait, wired,
+        youtube_page,
+    },
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ta_telegram::tl::{Deserializable, Serializable};
+use ta_telegram::{mock::Mock, tl::Deserializable};
 
 fn config(dir: &tempfile::TempDir) -> Config {
     Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap()
@@ -205,7 +208,7 @@ async fn skipped_topic_rows_leave_room_for_eligible_ones() {
 }
 
 #[tokio::test]
-async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch_errors_do_not() {
+async fn a_missing_message_or_attachment_costs_one_attempt_and_a_failed_batch_none() {
     let (dir, db) = fixture().await;
     sql(
         &db,
@@ -221,23 +224,89 @@ async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch
     let mut cfg = config(&dir);
     cfg.media.max_media_download_attempts = 1;
     let source = Missing(AtomicUsize::new(0));
+    let log = ta_say::capture();
     let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    let line = format!(
+        "WARNING - telegram_archive.telegram_backup - Cannot access chat for pending media retry: {}",
+        ta_capture::reason(&Error::Disconnected)
+    );
+    assert_eq!(log.take(), [retrying(102), line]);
     assert_eq!(
         (source.0.load(Ordering::Relaxed), r.skipped, r.failed),
-        (2, 100, 1)
+        (2, 101, 1)
     );
     let mut r = Report::default();
     let pending = pass(&db, &cfg).queue(&mut r).await.unwrap();
-    assert_eq!((r.capped, pending.len()), (100, 2));
+    assert_eq!((r.capped, pending.len()), (101, 1));
     let untouched: Vec<(i32,i64)> = rows!(&db,fetch_all,
        "SELECT account_id,message_id FROM media WHERE downloaded=0 AND download_attempts=0 ORDER BY account_id,message_id").unwrap();
-    assert_eq!(untouched, [(1, 2), (1, 101), (2, 1)]);
+    assert_eq!(untouched, [(1, 101), (2, 1)]);
+}
+
+fn failed(cause: &str) -> String {
+    format!("ERROR - telegram_archive.telegram_backup - Error downloading media: {cause}")
+}
+
+fn retrying(rows: usize) -> String {
+    format!("INFO - telegram_archive.telegram_backup - Retrying {rows} pending media downloads...")
+}
+
+/// Every lookup fails.
+struct Closed(AtomicUsize);
+impl Source for Closed {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Err(Error::Disconnected)
+    }
+}
+impl Transfer for Closed {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        panic!("unexpected transfer")
+    }
+}
+
+/// 250 messages of one chat are three lookups. The first one that fails ends
+/// the chat with one warning. The other chat has its own, and every row counts
+/// as failed.
+#[tokio::test]
+async fn a_chat_that_cannot_be_looked_up_is_one_warning_in_a_pass() {
+    let (dir, db) = fixture().await;
+    let cfg = config(&dir);
+    let source = Closed(AtomicUsize::new(0));
+    let log = ta_say::capture();
+    pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!(log.take(), Vec::<String>::new(), "nothing is pending");
+    sql(
+        &db,
+        "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<250)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,i,CURRENT_TIMESTAMP,0,0 FROM n;
+        UPDATE media SET downloaded=0 WHERE account_id=1;
+        INSERT INTO media(chat_id,message_id,id,type,downloaded)
+        SELECT 7,id,'v'||id,'video',0 FROM messages WHERE chat_id=7 AND account_id=1 AND id>1;",
+    )
+    .await;
+    let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((source.0.load(Ordering::Relaxed), r.failed), (2, 251));
+    let line = format!(
+        "WARNING - telegram_archive.telegram_backup - Cannot access chat for pending media retry: {}",
+        ta_capture::reason(&Error::Disconnected)
+    );
+    assert_eq!(log.take(), [retrying(251), line.clone(), line]);
 }
 
 enum Action<'a> {
     Save,
-    Fail,
+    /// This many first saves stop early.
+    Short(AtomicUsize),
+    TooBig,
     Stop,
+    Full,
     Edit(&'a Database),
     Unexpected,
 }
@@ -258,7 +327,12 @@ impl Transfer for Fake<'_> {
         assert_eq!(file.expected_bytes, Some(3));
         match &self.1 {
             Action::Stop => return Err(Error::Cancelled),
-            Action::Fail => return Err(Error::Size),
+            Action::Full => return Err(Error::File(io::ErrorKind::StorageFull.into())),
+            Action::Short(left) if left.load(Ordering::Relaxed) > 0 => {
+                left.fetch_sub(1, Ordering::Relaxed);
+                return Err(Error::Short);
+            }
+            Action::TooBig => return Err(Error::Size),
             Action::Unexpected => panic!("unexpected transfer"),
             Action::Edit(db) => {
                 sql(db,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,telegram_file_id,
@@ -266,7 +340,7 @@ impl Transfer for Fake<'_> {
                     UPDATE media SET id='new',telegram_file_id='42',file_path=NULL,file_name=NULL
                     WHERE account_id=1 AND id='v';").await;
             }
-            Action::Save => {}
+            Action::Save | Action::Short(_) => {}
         }
         std::fs::write(path, b"abc").unwrap();
         Ok(FileOutcome::Saved { bytes: 3 })
@@ -373,7 +447,7 @@ async fn cancelled_replacement_is_durable_and_restart_does_not_version_twice() {
     let p = pass(&db, &cfg);
     assert!(matches!(
         p.drain(&Fake(m.clone(), Action::Stop), 1).await,
-        Err(CaptureError::Telegram)
+        Err(CaptureError::Telegram(_))
     ));
     let state: (String,String,i32,i32,String,String) = rows!(&db,fetch_one,
         "SELECT a.id,a.telegram_file_id,a.downloaded,a.download_attempts,m.text,v.text
@@ -446,11 +520,23 @@ async fn repeated_short_transfer_costs_one_attempt_and_success_retires_only_the_
     pending(&db).await;
     let cfg = config(&dir);
     let p = pass(&db, &cfg);
+    let log = ta_say::capture();
     let r = p
-        .drain(&Fake(document(41, 3), Action::Fail), 1)
+        .drain(&Fake(document(41, 3), Action::Short(3.into())), 1)
         .await
         .unwrap();
     assert_eq!(r.failed, 1);
+    let early = "WARNING - telegram_archive.telegram_backup - Media download stopped early";
+    assert_eq!(
+        log.take(),
+        [
+            retrying(1),
+            format!("{early} (attempt 1/3); retrying"),
+            format!("{early} (attempt 2/3); retrying"),
+            format!("{early} on all 3 attempt(s); leaving it for a future backup run"),
+            failed(&ta_capture::reason(&Error::Short)),
+        ]
+    );
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!(work[0].attempts, 1);
     sql(
@@ -483,26 +569,7 @@ async fn disabled_youtube_video_stays_pending_without_an_attempt() {
     let (dir, db) = fixture().await;
     pending(&db).await;
     let cfg = config(&dir);
-    let mut m = document(41, 3);
-    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
-        unreachable!()
-    };
-    let mut bytes = vec![0; 12];
-    bytes.extend("https://youtu.be/sample".to_string().to_bytes());
-    bytes.extend(String::new().to_bytes());
-    bytes.extend(0_i32.to_bytes());
-    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
-    page.document = d.document;
-    m.media = Some(
-        t::MessageMediaWebPage {
-            force_large_media: false,
-            force_small_media: false,
-            manual: false,
-            safe: false,
-            webpage: page.into(),
-        }
-        .into(),
-    );
+    let m = youtube_page(41, 3);
     let p = pass(&db, &cfg);
     let r = p.drain(&Fake(m, Action::Unexpected), 1).await.unwrap();
     assert_eq!(r.skipped, 1);
@@ -572,7 +639,10 @@ async fn hidden_same_second_edit_and_conflicting_version_leave_old_file_alone() 
     sql(&db,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,telegram_file_id,
         type,downloaded,date,captured_at) VALUES(1,7,1,'v','43','document',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await;
     m.edit_hide = false;
+    let log = ta_say::capture();
     p.drain(&Fake(m, Action::Unexpected), 1).await.unwrap();
+    let line = "WARNING - telegram_archive.db.adapter - Could not keep replaced media as a version; the row is unchanged";
+    assert_eq!(log.take().iter().filter(|l| *l == line).count(), 1);
     let state: (String, i32, i64) = rows!(
         &db,
         fetch_one,
@@ -646,6 +716,13 @@ impl Transfer for Expiring {
     }
 }
 
+fn unavailable(tries: usize) -> String {
+    format!(
+        "WARNING - telegram_archive.telegram_backup - Media still unavailable after {tries} attempt(s) ({}); leaving it for a future backup run",
+        ta_capture::reason(&Error::RefreshFile)
+    )
+}
+
 fn refresh_policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
     RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
 }
@@ -671,6 +748,7 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
             lookups: AtomicUsize::new(0),
             stall: false,
         };
+        let log = ta_say::capture();
         let report = p.drain(&source, 1).await.unwrap();
         let seen = (
             source.saves.load(Ordering::Relaxed),
@@ -682,6 +760,19 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
             (saves, lookups, 1),
             "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}"
         );
+        let mut said: Vec<_> = std::iter::once(retrying(1))
+            .chain((1..saves).map(|n| format!("INFO - telegram_archive.telegram_backup - Refreshed media reference after a transient error (attempt {n}/{saves}); retrying")))
+            .collect();
+        if saves > 0 {
+            said.push(unavailable(saves));
+        }
+        let cause = if saves > 0 {
+            Error::RefreshFile
+        } else {
+            Error::Size
+        };
+        said.push(failed(&ta_capture::reason(&cause)));
+        assert_eq!(log.take(), said, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
     }
@@ -825,6 +916,136 @@ async fn a_stalled_refresh_in_the_retry_pass_stops_at_media_refresh_timeout_seco
     assert_eq!(source.saves.load(Ordering::Relaxed), 3);
 }
 
+/// A download that never ends.
+struct Slow;
+impl Source for Slow {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        panic!("a timeout needs no refresh")
+    }
+}
+impl Transfer for Slow {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        std::future::pending().await
+    }
+}
+
+/// The pass takes a file that came whole on the last attempt.
+#[tokio::test]
+async fn a_short_transfer_is_tried_again_in_the_same_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let source = Fake(document(41, 3), Action::Short(2.into()));
+    let r = p.drain(&source, 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0));
+    assert!(p.queue(&mut Report::default()).await.unwrap().is_empty());
+}
+
+/// More bytes than Telegram declared is no download that stopped early.
+#[tokio::test]
+async fn a_transfer_of_the_wrong_size_is_not_called_short() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let log = ta_say::capture();
+    let source = Fake(document(41, 3), Action::TooBig);
+    let r = p.drain(&source, 1).await.unwrap();
+    assert_eq!(r.failed, 1);
+    assert_eq!(
+        log.take(),
+        [retrying(1), failed(&ta_capture::reason(&Error::Size))]
+    );
+}
+
+/// A full disk, and a file in the place of the chat folder, have one line with
+/// the kind of the error. The file costs one attempt, as before.
+#[tokio::test]
+async fn a_disk_that_refuses_a_retried_file_is_one_line_with_its_kind() {
+    for blocked in [false, true] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let mut cfg = config(&dir);
+        cfg.deduplicate_media = false;
+        let source = if blocked {
+            std::fs::create_dir_all(&cfg.media_path).unwrap();
+            std::fs::write(Path::new(&cfg.media_path).join("7"), b"").unwrap();
+            Fake(document(41, 3), Action::Unexpected)
+        } else {
+            Fake(document(41, 3), Action::Full)
+        };
+        let p = pass(&db, &cfg);
+        let log = ta_say::capture();
+        let r = p.drain(&source, 1).await.unwrap();
+        assert_eq!((r.downloaded, r.failed), (0, 1));
+        let kind = match blocked {
+            false => "StorageFull",
+            true if cfg!(windows) => "AlreadyExists",
+            true => "NotADirectory",
+        };
+        assert_eq!(
+            log.take(),
+            [retrying(1), failed(&format!("I/O error ({kind})"))]
+        );
+        assert_eq!(
+            p.queue(&mut Report::default()).await.unwrap()[0].attempts,
+            1
+        );
+    }
+}
+
+/// A look that fails only leaves the warning out.
+#[tokio::test]
+async fn a_failed_look_for_the_kept_version_is_silent() {
+    let (dir, db) = fixture().await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    db.close().await;
+    let log = ta_say::capture();
+    p.unkept("v").await;
+    assert_eq!(log.take(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_timed_out_download_in_the_retry_pass_logs_each_attempt() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.download_timeout_seconds = 10;
+    let p = pass(&db, &cfg);
+    let row = p.queue(&mut Report::default()).await.unwrap().remove(0);
+    let scope = cfg.for_account(1).unwrap();
+    let live = observe(&scope, &cfg.media, &row, &document(41, 3)).unwrap();
+    // Only the transfer runs on the paused clock. The database is not used.
+    tokio::time::pause();
+    let log = ta_say::capture();
+    let done = p
+        .transfer(&Slow, &scope, &row, &live, &dir.path().join("file"))
+        .await;
+    assert!(matches!(done, Err(Error::Size)), "{done:?}");
+    let line = |n| {
+        format!(
+            "WARNING - telegram_archive.telegram_backup - Media download timed out after 10s (attempt {n}/3); retrying"
+        )
+    };
+    let last = "ERROR - telegram_archive.telegram_backup - Media download timed out after 10s on attempt 3/3; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
+    assert_eq!(
+        log.take(),
+        [
+            line(1),
+            line(2),
+            last.into(),
+            failed("I/O error (TimedOut)")
+        ]
+    );
+}
+
 // What every refresh after the pass's first lookup returns.
 enum Refresh {
     Missing,
@@ -889,6 +1110,7 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
             saves: AtomicUsize::new(0),
             lookups: AtomicUsize::new(0),
         };
+        let log = ta_say::capture();
         let report = p.drain(&source, 1).await.unwrap();
         let seen = (
             source.saves.load(Ordering::Relaxed),
@@ -897,16 +1119,31 @@ async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
             report.skipped,
         );
         assert_eq!(seen, (3, 3, 1, 0), "{name}");
+        let kept = |n| {
+            format!(
+                "INFO - telegram_archive.telegram_backup - Could not refresh media reference (attempt {n}/3); retrying anyway"
+            )
+        };
+        assert_eq!(
+            log.take(),
+            [
+                retrying(1),
+                kept(1),
+                kept(2),
+                unavailable(3),
+                failed(&ta_capture::reason(&Error::RefreshFile))
+            ],
+            "{name}"
+        );
         let work = p.queue(&mut Report::default()).await.unwrap();
         assert_eq!(work[0].attempts, 1, "{name}");
     }
 }
 
-// A FloodWait is an account-level stop on every other path (`stop`). A
-// refresh that meets one stops the pass too, before another save, and the
-// file keeps its attempts.
+// A refresh that meets a long FloodWait ends this file's transfer before
+// another save. It costs the file an attempt, never the run.
 #[tokio::test]
-async fn a_flood_during_a_refresh_stops_the_retry_pass() {
+async fn a_flood_during_a_refresh_costs_the_file() {
     let (dir, db) = fixture().await;
     pending(&db).await;
     let cfg = config(&dir);
@@ -919,14 +1156,15 @@ async fn a_flood_during_a_refresh_stops_the_retry_pass() {
         saves: AtomicUsize::new(0),
         lookups: AtomicUsize::new(0),
     };
-    assert!(p.drain(&source, 1).await.is_err());
+    let r = p.drain(&source, 1).await.unwrap();
+    assert_eq!((r.failed, r.skipped), (1, 0));
     let seen = (
         source.saves.load(Ordering::Relaxed),
         source.lookups.load(Ordering::Relaxed),
     );
     assert_eq!(seen, (1, 2));
     let work = p.queue(&mut Report::default()).await.unwrap();
-    assert_eq!(work[0].attempts, 0);
+    assert_eq!(work[0].attempts, 1);
 }
 
 // Any other refresh failure still ends the transfer at once.
@@ -1015,7 +1253,21 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
         };
         let first = check_media(&db, root, options(true)).await.unwrap();
         assert_eq!((first.truncated, first.refetch), (1, 1));
+        let log = ta_say::capture();
         let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+        let said = log.take();
+        let said: Vec<_> = said
+            .iter()
+            .filter(|l| l.contains(" media file wh"))
+            .collect();
+        assert_eq!(
+            said,
+            [if matches {
+                "INFO - telegram_archive.telegram_backup - Replaced a media file whose earlier download had stopped early"
+            } else {
+                "WARNING - telegram_archive.telegram_backup - Kept a new download beside a cut-short media file whose bytes differ from it"
+            }]
+        );
         if !matches {
             assert_eq!(fs::read(&chat).unwrap(), cut);
             assert_eq!(fs::read(&alias).unwrap(), cut);
@@ -1414,4 +1666,577 @@ async fn the_backup_retries_pending_media_only_after_backing_up_a_dialog() {
     let (saved, path): (i32, Option<String>) = rows!(&db, fetch_one, state).unwrap();
     assert_eq!(saved, 1);
     assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
+}
+
+// 9.x's retry pass takes the video of a preview that also has a cover photo,
+// under the photo's id, as its capture does.
+#[tokio::test]
+async fn a_pending_preview_with_a_cover_photo_and_a_video_gets_the_video() {
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        "UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='webpage',file_size=NULL
+         WHERE account_id=1 AND id='v';",
+    )
+    .await;
+    let cfg = config(&dir);
+    let source = Fake(super::super::tests::covered(41, 90), Action::Save);
+    let report = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((report.downloaded, report.failed), (1, 0));
+    let row: (String, String, i64, i32, String) = rows!(
+        &db,
+        fetch_one,
+        "SELECT telegram_file_id,mime_type,file_size,downloaded,file_path FROM media WHERE account_id=1 AND id='v'"
+    )
+    .unwrap();
+    assert_eq!((&*row.0, &*row.1, row.2, row.3), ("41", "text/plain", 3, 1));
+    assert_eq!(std::fs::read(row.4).unwrap(), b"abc");
+}
+
+// The new reference must be for the same video. Another video under the same
+// cover photo is not the file that this row asks for.
+#[tokio::test]
+async fn a_refresh_of_a_covered_preview_accepts_only_the_same_video() {
+    struct Renewed(i64, AtomicUsize, AtomicUsize);
+    impl Source for Renewed {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let first = self.1.fetch_add(1, Ordering::Relaxed) == 0;
+            let video = if first { 90 } else { self.0 };
+            Ok([(1, Some(super::super::tests::covered(41, video)))].into())
+        }
+    }
+    impl Transfer for Renewed {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            if self.2.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(Error::RefreshFile);
+            }
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+    for (video, saves, downloaded) in [(90, 2, 1), (91, 1, 0)] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let kind = "UPDATE media SET type='webpage' WHERE account_id=1 AND id='v'";
+        sql(&db, kind).await;
+        let cfg = config(&dir);
+        let source = Renewed(video, AtomicUsize::new(0), AtomicUsize::new(0));
+        let report = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+        assert_eq!(report.downloaded, downloaded, "{video}");
+        assert_eq!(source.2.into_inner(), saves, "{video}");
+    }
+}
+
+/// One file through the real reader, with limits of 30 seconds.
+async fn transferred(source: &Scripted, attempts: &'static str) -> ta_telegram::Result<()> {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.download_timeout_seconds = 30;
+    let refresh = strict(attempts);
+    let p = refreshing(&db, &cfg, &refresh);
+    let row = p.queue(&mut Report::default()).await.unwrap().remove(0);
+    let scope = cfg.for_account(1).unwrap();
+    let live = observe(&scope, &cfg.media, &row, &document(41, 3)).unwrap();
+    let mock = Mock::new(|request: &[u8]| source.answer(request));
+    let reader = wired(mock.backup(), &cfg);
+    p.transfer(&reader, &scope, &row, &live, &dir.path().join("file"))
+        .await
+}
+
+// 9.x waits as long as MAX_FLOOD_WAIT_SECONDS allows, outside the limits of
+// one download and one refresh (telegram_backup.py:4947-4963, :4973-4992).
+#[tokio::test]
+async fn a_long_wait_in_the_retry_pass_costs_no_attempt_and_sends_nothing() {
+    // A download waits 50 seconds inside its own limit, as in 9.x, so its
+    // long wait starts above MEDIA_FLOOD_SLEEP_THRESHOLD.
+    for seconds in [61, 3600] {
+        let source = Scripted::new([("save", wait(seconds)), ("save", None)]);
+        let done = transferred(&source, "1").await;
+        let waits = source.done();
+        assert!(done.is_ok(), "{seconds}: {done:?}");
+        assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
+    }
+    for seconds in [50, 61, 3600] {
+        let source = Scripted::new([
+            ("save", Some(Error::RefreshFile)),
+            ("lookup", wait(seconds)),
+            ("lookup", None),
+            ("save", None),
+        ]);
+        let done = transferred(&source, "2").await;
+        let waits = source.done();
+        assert!(done.is_ok(), "{seconds}: {done:?}");
+        assert!(waits.len() == 1 && waits[0] >= seconds.into(), "{waits:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_above_the_ceiling_or_a_sixth_one_ends_the_transfer() {
+    let source = Scripted::new([("save", wait(3601))]);
+    let done = transferred(&source, "3").await;
+    assert!(source.done().is_empty());
+    assert!(matches!(done, Err(Error::Flood { seconds: 3601, .. })));
+
+    // 61 is waited out around the download, 1 and 0 inside it: never both.
+    for seconds in [61, 1, 0] {
+        let source = Scripted::new((0..6).map(|_| ("save", wait(seconds))));
+        let done = transferred(&source, "3").await;
+        assert_eq!(source.done().len(), 5, "{seconds}");
+        assert!(matches!(done, Err(Error::Flood { .. })));
+    }
+}
+
+async fn drained(source: &Scripted, threshold: i64) -> (Report, i32) {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.media_flood_sleep_threshold = threshold;
+    let mock = Mock::new(|request: &[u8]| source.answer(request));
+    let report = pass(&db, &cfg)
+        .drain(&wired(mock.backup(), &cfg), 1)
+        .await
+        .unwrap();
+    let (attempts,): (i32,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT download_attempts FROM media WHERE account_id=1 AND id='v'"
+    )
+    .unwrap();
+    (report, attempts)
+}
+
+#[tokio::test]
+async fn repeated_short_waits_for_the_messages_end_after_max_flood_retries() {
+    for (seconds, threshold) in [(5, 60), (0, 60), (0, 0)] {
+        let source = Scripted::new((0..6).map(|_| ("lookup", wait(seconds))));
+        let (r, attempts) = drained(&source, threshold).await;
+        assert_eq!(source.done().len(), 5, "{seconds} {threshold}");
+        assert_eq!((r.downloaded, r.failed, attempts), (0, 1, 0));
+    }
+}
+
+// Telegram answers for a deleted message of a private chat without the chat.
+// The file is asked for until MEDIA_MAX_DOWNLOAD_ATTEMPTS, not in every run.
+#[tokio::test]
+async fn a_message_deleted_in_a_private_chat_is_given_up_after_the_attempts() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = config(&dir);
+    cfg.media.max_media_download_attempts = 2;
+    let requests = AtomicUsize::new(0);
+    let mock = Mock::new(|_: &[u8]| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        Ok(found(t::MessageEmpty {
+            id: 1,
+            peer_id: None,
+        }))
+    });
+    let reader = wired(mock.backup(), &cfg);
+    for (skipped, capped, asked) in [(1, 0, 1), (1, 0, 2), (0, 1, 2)] {
+        let r = pass(&db, &cfg).drain(&reader, 1).await.unwrap();
+        assert_eq!((r.skipped, r.capped, r.failed), (skipped, capped, 0));
+        assert_eq!(requests.load(Ordering::Relaxed), asked);
+    }
+}
+
+// A stop drops the pass while it waits. Nothing more is asked or charged.
+#[tokio::test]
+async fn a_stop_ends_a_long_wait_and_costs_no_attempt() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let (asked, requests) = (tokio::sync::Notify::new(), AtomicUsize::new(0));
+    let mock = Mock::new(|_: &[u8]| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        asked.notify_one();
+        Err((420, "FLOOD_WAIT_3600".into()))
+    });
+    let reader = wired(mock.backup(), &cfg);
+    tokio::select! {
+        _ = p.drain(&reader, 1) => panic!("the pass did not wait"),
+        _ = asked.notified() => {}
+    }
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!((work.len(), work[0].attempts), (1, 0));
+}
+
+// MAX_FLOOD_WAIT_SECONDS is for the messages. As in 9.x, a download follows
+// MEDIA_FLOOD_SLEEP_THRESHOLD alone inside its request.
+#[tokio::test]
+async fn max_flood_wait_seconds_holds_below_the_media_threshold() {
+    const CHILD: &str = "TA_TEST_SHORT_CEILING";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::pending::tests::max_flood_wait_seconds_holds_below_the_media_threshold",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("MAX_FLOOD_WAIT_SECONDS", "10")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    let source = Scripted::new([("lookup", wait(50))]);
+    let start = std::time::Instant::now();
+    let (r, attempts) = drained(&source, 60).await;
+    assert!(source.done().is_empty());
+    assert!(start.elapsed() < Duration::from_secs(40));
+    assert_eq!((r.failed, attempts), (1, 0));
+
+    let source = Scripted::new([("save", wait(20)), ("save", None)]);
+    let done = transferred(&source, "1").await;
+    assert_eq!(source.done().len(), 1);
+    assert!(done.is_ok(), "{done:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_wait_inside_a_download_goes_on_at_its_offset() {
+    use ta_telegram::tl::functions::upload::GetFile;
+    const PART: usize = 512 * 1024;
+    let offsets = std::sync::Mutex::new(Vec::new());
+    let mock = Mock::new(|request: &[u8]| {
+        let mut offsets = offsets.lock().unwrap();
+        offsets.push(GetFile::from_bytes(&request[4..]).unwrap().offset);
+        match offsets.len() {
+            1 => Ok(chunk(vec![1; PART])),
+            2 => Err((420, "FLOOD_WAIT_5".into())),
+            _ => Ok(chunk(vec![2; 3])),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let Some(e::MessageMedia::Document(m)) = document(41, PART as i64 + 3).media else {
+        unreachable!()
+    };
+    let Some(e::Document::Document(d)) = m.document else {
+        unreachable!()
+    };
+    let file = Download::document(&d, 1 << 30).unwrap();
+    let path = dir.path().join("file");
+    let reader = wired(mock.backup(), &cfg);
+    let start = tokio::time::Instant::now();
+    let options = DownloadOptions::default();
+    let done = waited(60, "download", || reader.save(&file, &path, &options)).await;
+    assert!(matches!(done, Ok(FileOutcome::Saved { .. })), "{done:?}");
+    assert_eq!(start.elapsed().as_secs(), 5);
+    assert_eq!(*offsets.lock().unwrap(), [0, PART as i64, PART as i64]);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() == PART + 3 && bytes[PART - 1..PART + 1] == [1, 2]);
+}
+
+/// Three rows in chat 7 and one in chat 8, all pending.
+async fn two_chats() -> (tempfile::TempDir, Database) {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    sql(
+        &db,
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
+           (1,7,2,CURRENT_TIMESTAMP,0,0),(1,7,3,CURRENT_TIMESTAMP,0,0);
+         INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,telegram_file_id) VALUES
+           (1,7,2,'v2','document',0,'42'),(1,7,3,'v3','document',0,'43');
+         UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='document',file_size=NULL
+           WHERE account_id=1;",
+    )
+    .await;
+    (dir, db)
+}
+
+/// Chat 7 answers with `seven`. Chat 8 has its file.
+struct Seven {
+    seven: fn(&[i32]) -> ta_telegram::Result<Replies>,
+    saves: AtomicUsize,
+}
+impl Seven {
+    fn new(seven: fn(&[i32]) -> ta_telegram::Result<Replies>) -> Self {
+        Self {
+            seven,
+            saves: AtomicUsize::new(0),
+        }
+    }
+}
+impl Source for Seven {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+        if chat == 7 {
+            return (self.seven)(ids);
+        }
+        let mut m = document(41, 3);
+        m.peer_id = PeerId::user(chat).unwrap().into();
+        Ok([(1, Some(m))].into())
+    }
+}
+impl Transfer for Seven {
+    // Message 1 of chat 7 comes first.
+    async fn save(
+        &self,
+        _: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        if self.saves.fetch_add(1, Ordering::Relaxed) == 0 && (self.seven)(&[1]).is_ok() {
+            return Err(wait(4000).unwrap());
+        }
+        std::fs::write(path, b"abc")?;
+        Ok(FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+async fn attempts(db: &Database) -> Vec<(String, i32, i32)> {
+    rows!(
+        db,
+        fetch_all,
+        "SELECT id,downloaded,download_attempts FROM media WHERE account_id=1 ORDER BY id"
+    )
+    .unwrap()
+}
+
+// As in 9.x (telegram_backup.py:3011-3017).
+#[tokio::test]
+async fn a_long_wait_for_the_messages_costs_only_that_chat() {
+    let (dir, db) = two_chats().await;
+    let cfg = config(&dir);
+    let source = Seven::new(|_| Err(wait(4000).unwrap()));
+    let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((r.downloaded, r.skipped, r.failed), (1, 0, 3));
+    let row = |id: &str, saved| (id.to_owned(), saved, 0);
+    assert_eq!(
+        attempts(&db).await,
+        [row("v", 0), row("v2", 0), row("v3", 0), row("w", 1)]
+    );
+}
+
+#[tokio::test]
+async fn a_long_wait_for_a_file_costs_only_that_file() {
+    let (dir, db) = two_chats().await;
+    let cfg = config(&dir);
+    let source = Seven::new(|ids| {
+        let file = |&id: &i32| {
+            let mut m = document(40 + i64::from(id), 3);
+            m.id = id;
+            (id, Some(m))
+        };
+        Ok(ids.iter().map(file).collect())
+    });
+    let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((r.downloaded, r.skipped, r.failed), (3, 0, 1));
+    let row = |id: &str, saved, tried| (id.to_owned(), saved, tried);
+    assert_eq!(
+        attempts(&db).await,
+        [
+            row("v", 0, 1),
+            row("v2", 1, 0),
+            row("v3", 1, 0),
+            row("w", 1, 0)
+        ]
+    );
+}
+
+// The messages are gone. The attempt of message 2 can not be stored.
+#[tokio::test]
+async fn an_attempt_that_can_not_be_stored_counts_each_row_once() {
+    let (dir, db) = two_chats().await;
+    sql(
+        &db,
+        "CREATE TRIGGER held BEFORE UPDATE ON media WHEN OLD.message_id=2
+           BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
+    )
+    .await;
+    let cfg = config(&dir);
+    let source = Seven::new(|ids| Ok(ids.iter().map(|&id| (id, None)).collect()));
+    source.saves.store(1, Ordering::Relaxed);
+    let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!((r.downloaded, r.skipped, r.failed), (1, 1, 2));
+}
+
+#[tokio::test]
+async fn a_wait_for_the_messages_does_not_end_the_retry_pass() {
+    let source = Scripted::new([("lookup", wait(61)), ("lookup", None), ("save", None)]);
+    let (r, attempts) = drained(&source, 60).await;
+    let waits = source.done();
+    assert_eq!((r.downloaded, attempts), (1, 0));
+    assert!(waits.len() == 1 && waits[0] >= 61, "{waits:?}");
+}
+
+// 9.x tries a cut download again within the same attempts
+// (telegram_backup.py:4994-5009).
+#[tokio::test]
+async fn a_short_file_in_the_retry_pass_is_tried_again() {
+    let short = || ("save", Some(Error::Short));
+    let source = Scripted::new([short(), short(), ("save", None)]);
+    let done = transferred(&source, "3").await;
+    assert!(done.is_ok(), "{done:?}");
+    source.done();
+
+    let source = Scripted::new([short(), short()]);
+    assert!(transferred(&source, "2").await.is_err());
+    source.done();
+}
+
+// Chat 7 sorts first and its rows can not be written. Chat 8 still gets its
+// file. A refused session ends the pass at once.
+#[tokio::test]
+async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
+    struct Chats(Option<fn() -> Error>);
+    impl Source for Chats {
+        async fn lookup(&self, chat: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let mut m = document(41, 3);
+            m.peer_id = PeerId::user(chat).unwrap().into();
+            Ok([(1, Some(m))].into())
+        }
+    }
+    impl Transfer for Chats {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            if let Some(error) = self.0 {
+                return Err(error());
+            }
+            std::fs::write(path, b"abc")?;
+            Ok(FileOutcome::Saved { bytes: 3 })
+        }
+    }
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    sql(
+        &db,
+        "UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='document',file_size=NULL
+           WHERE account_id=1;
+         CREATE TRIGGER held BEFORE UPDATE ON media WHEN OLD.chat_id=7
+           BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
+    )
+    .await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let r = p.drain(&Chats(None), 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 1));
+    let left: Vec<(i64, i32)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT chat_id,downloaded FROM media WHERE account_id=1 ORDER BY chat_id"
+    )
+    .unwrap();
+    assert_eq!(left, [(7, 0), (8, 1)]);
+    // The next run repairs it.
+    sql(&db, "DROP TRIGGER held;").await;
+    let ends: [fn() -> Error; 3] = [|| Error::Unauthorized, || Error::Stopped, || Error::Store];
+    for error in ends {
+        assert!(p.drain(&Chats(Some(error)), 1).await.is_err());
+    }
+    let r = p.drain(&Chats(None), 1).await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0));
+    // A queue that can not be read still ends the run.
+    sql(&db, "ALTER TABLE media RENAME TO held").await;
+    assert!(p.drain(&Chats(None), 1).await.is_err());
+}
+
+/// The old caption can not be stored as a version, so it stays in the message.
+/// The new file is stored, and the edit date leaves the edit to the next check.
+async fn a_version_that_fails_costs_only_itself(db: Database, refuse: &'static str) {
+    let run = async |statement: &'static str| {
+        match &db {
+            Database::Sqlite(p) => sqlx::raw_sql(statement).execute(p).await.map(drop),
+            Database::Postgres(p) => sqlx::raw_sql(statement).execute(p).await.map(drop),
+        }
+        .unwrap()
+    };
+    run("UPDATE accounts SET telegram_user_id=22 WHERE id=1;
+         INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'a','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,raw_data,is_outgoing,is_pinned)
+           VALUES (1,7,1,CURRENT_TIMESTAMP,'prior','{}',0,0);
+         INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,telegram_file_id)
+           VALUES (1,7,1,'v','document',0,'41');")
+    .await;
+    run(refuse).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let mut m = document(42, 3);
+    m.edit_date = Some(120);
+    m.message = "next".into();
+    let r = pass(&db, &cfg)
+        .drain(&Fake(m, Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0));
+    let state: (String, i64, i64, i64) = rows!(
+        &db,
+        fetch_one,
+        "SELECT (SELECT text FROM messages WHERE chat_id=7 AND edit_date IS NULL AND raw_data='{}'),
+            (SELECT COUNT(*) FROM message_versions),(SELECT COUNT(*) FROM media_versions),
+            (SELECT COUNT(*) FROM media WHERE downloaded=1 AND telegram_file_id='42')"
+    )
+    .unwrap();
+    assert_eq!(state, ("prior".into(), 0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let refuse = "CREATE TRIGGER no_version BEFORE INSERT ON message_versions
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    a_version_that_fails_costs_only_itself(db, refuse).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_message_version_costs_only_itself_on_postgres() {
+    let (_cluster, db) = crate::gaps::tests::people::postgres().await;
+    let refuse = "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+        EXECUTE FUNCTION no_version()";
+    a_version_that_fails_costs_only_itself(db.clone(), refuse).await;
+    db.close().await;
+}
+
+/// The pass waits for these, so its reader must not say that a later run does.
+#[tokio::test]
+async fn each_long_wait_of_the_retry_pass_has_one_line_with_the_name_of_9x() {
+    const LOG: &str = "telegram_archive.telegram_backup";
+    let waited = |line: &str, name: &str| {
+        assert!(line.starts_with(&format!("WARNING - {LOG} - FloodWait: sleeping ")));
+        assert!(line.contains("(wait=61s, "), "{line}");
+        let last = format!("before retrying {name} (retry=1/5)");
+        assert!(line.ends_with(&last), "{line}");
+    };
+    let end = |name| {
+        format!(
+            "ERROR - {LOG} - FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600 on {name}"
+        )
+    };
+    let log = ta_say::capture();
+    let source = Scripted::new([("lookup", wait(61)), ("lookup", wait(3601))]);
+    drained(&source, 60).await;
+    assert_eq!(source.done().len(), 1);
+    let said = log.take();
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert_eq!(said[0], retrying(1));
+    waited(&said[1], "get_messages");
+    assert_eq!(said[2], end("get_messages"));
+    let chat = "Cannot access chat for pending media retry: FloodWait of 3601s";
+    assert_eq!(said[3], format!("WARNING - {LOG} - {chat}"));
+
+    let source = Scripted::new([("save", wait(61)), ("save", wait(3601))]);
+    assert!(transferred(&source, "3").await.is_err());
+    assert_eq!(source.done().len(), 1);
+    let said = log.take();
+    assert_eq!(said.len(), 2, "{said:?}");
+    waited(&said[0], "_fetch_media_bytes_bounded");
+    assert_eq!(said[1], end("_fetch_media_bytes_bounded"));
 }

@@ -98,8 +98,8 @@ fn copy_new_file(source: &Path, dest: &Path) -> Result<()> {
     let meta = file.metadata()?;
     tmp.as_file().set_modified(meta.modified()?)?;
     tmp.as_file().set_permissions(meta.permissions())?;
-    tmp.persist_noclobber(dest).map_err(|err| {
-        if err.error.kind() == io::ErrorKind::AlreadyExists {
+    ta_files::publish(tmp.into_temp_path(), dest).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
             refused("a media file appeared in the target while the merge was copying it")
         } else {
             MergeError::File

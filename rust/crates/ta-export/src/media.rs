@@ -310,7 +310,7 @@ impl StillCache {
         }
         let published = tempfile::NamedTempFile::new_in(&dir).and_then(|mut temp| {
             temp.write_all(bytes)?;
-            temp.persist_noclobber(&dest).map(drop).map_err(|e| e.error)
+            ta_files::publish(temp.into_temp_path(), &dest)
         });
         match published {
             Ok(()) => Ok(true),

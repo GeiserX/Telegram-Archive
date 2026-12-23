@@ -12,7 +12,7 @@ use ta_backup::Error as ArchiveError;
 use ta_capture::{Attachment, CaptureError, RefreshPolicy};
 use ta_config::{Config, MediaConfig};
 use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
-use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel};
+use ta_telegram::{Backup, Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
 use tokio::sync::oneshot;
 
 /// Whether a record of another attachment names this row's stored path, or
@@ -108,7 +108,12 @@ type Fields = (
     Option<i64>,
 );
 
-fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
+pub(super) fn filtered(
+    cfg: &MediaConfig,
+    kind: &str,
+    mime: Option<&str>,
+    name: Option<&str>,
+) -> bool {
     !cfg.should_download_media_type(Some(kind))
         || (kind == "document" && !document_kept(cfg, mime, name))
 }
@@ -252,6 +257,28 @@ impl Pass<'_> {
         Ok(work.into_values().collect())
     }
 
+    /// Nothing was replaced: the row changed meanwhile, or its key is already
+    /// a version. Only the second one has a line, and a failed look has none.
+    async fn unkept(&self, id: &str) {
+        let taken: sqlx::Result<Option<(i32,)>> = async {
+            Ok(rows!(
+                self.db,
+                fetch_optional,
+                "SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id=$2",
+                self.account,
+                id
+            )?)
+        }
+        .await;
+        if matches!(taken, Ok(Some(_))) {
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not keep replaced media as a version; the row is unchanged"
+            );
+        }
+    }
+
     async fn charge(&self, row: &Item) -> ta_backup::Result<()> {
         execute!(
             self.db,
@@ -275,11 +302,72 @@ fn stop(error: &Error) -> bool {
         error,
         Error::Stopped
             | Error::Cancelled
-            | Error::Flood { .. }
             | Error::WrongAccount
             | Error::Unauthorized
             | Error::Store
     )
+}
+
+/// The media passes' reader. No request sleeps for a FloodWait: [waited] does.
+/// Only a transfer waits inside its request, up to MEDIA_FLOOD_SLEEP_THRESHOLD,
+/// so that it goes on at its offset, as in 9.x (telegram_backup.py:609-662).
+pub(super) fn reader<'a>(source: Backup<'a>, cfg: &Config) -> Backup<'a> {
+    source
+        .with_retry(Retry {
+            max_wait: Duration::ZERO,
+            ..Retry::from_env()
+        })
+        .hand_back_floods(true)
+        .with_short_floods(cfg.media.media_flood_sleep_threshold)
+}
+
+/// Repeats `call` after a FloodWait within MAX_FLOOD_RETRIES and
+/// MAX_FLOOD_WAIT_SECONDS. The wait is outside `call` and its own [timed]
+/// limit, as in 9.x (telegram_backup.py:4947-4963, :4973-4992). A wait of up to
+/// `inside` seconds was already repeated inside the request, so it ends here.
+/// The log lines give the call its `name` in 9.x.
+pub(super) async fn waited<T, F: Future<Output = ta_telegram::Result<T>>>(
+    inside: i64,
+    name: &'static str,
+    call: impl Fn() -> F,
+) -> ta_telegram::Result<T> {
+    let mut failure = 0;
+    loop {
+        let result = call().await;
+        let Err(Error::Flood { seconds, .. }) = result else {
+            return result;
+        };
+        let retry = Retry::from_env();
+        // A wait of 0 counts as 1, as in 9.x's Telethon.
+        let least = seconds.max(1);
+        if i64::from(least) <= inside {
+            return result;
+        }
+        let pause = retry.after_flood(failure, least);
+        retry.log_flood(name, failure, least, pause);
+        if failure >= retry.retries || Duration::from_secs(least.into()) > retry.max_wait {
+            return result;
+        }
+        tokio::time::sleep(pause).await;
+        failure += 1;
+    }
+}
+
+/// Ok(None) is a call that ran out of its limit.
+pub(super) async fn timed<T>(
+    limit: Option<Duration>,
+    call: impl Future<Output = ta_telegram::Result<T>>,
+) -> ta_telegram::Result<Option<T>> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, call).await.ok().transpose(),
+        None => call.await.map(Some),
+    }
+}
+
+/// DOWNLOAD_TIMEOUT_SECONDS. 0 or less turns it off.
+pub(super) fn download_limit(policy: &MediaConfig) -> Option<Duration> {
+    let seconds = policy.download_timeout_seconds;
+    (seconds > 0).then(|| Duration::from_secs(seconds as u64))
 }
 
 pub(super) trait Transfer: Source {
@@ -298,7 +386,8 @@ impl Transfer for Reader<'_> {
         path: &Path,
         options: &DownloadOptions<'_>,
     ) -> ta_telegram::Result<FileOutcome> {
-        self.source.download_with(file, path, options).await
+        let source = self.source.only_short_floods();
+        source.download_with(file, path, options).await
     }
 }
 
@@ -313,7 +402,7 @@ struct Live {
     reason: Option<&'static str>,
 }
 
-fn youtube(media: &e::MessageMedia) -> bool {
+pub(super) fn youtube(media: &e::MessageMedia) -> bool {
     matches!(media, e::MessageMedia::WebPage(w) if matches!(&w.webpage, e::WebPage::Page(p)
         if p.document.is_some() && ta_messages::is_youtube_url(&p.url)))
 }
@@ -368,7 +457,8 @@ fn observe(
             let e::WebPage::Page(p) = &w.webpage else {
                 return None;
             };
-            (p.photo.as_ref(), p.document.as_ref())
+            let (photo, document, _) = ta_capture::preview_file(p);
+            (photo, document)
         }
         _ => return None,
     };
@@ -506,7 +596,11 @@ impl Pass<'_> {
                      ON CONFLICT(account_id,media_id) DO NOTHING")
                     .bind(a).bind(c).bind(i).bind(&row.id).bind(stored).bind(since)
                     .bind(&row.file).bind(&row.name).bind(row.attempts).execute(&mut *$tx).await?;
-                if kept.rows_affected() != 1 { return Ok(false); }
+                if kept.rows_affected() != 1 {
+                    let _ = $tx.rollback().await;
+                    self.unkept(&row.id).await;
+                    return Ok(false);
+                }
                 let changed = sqlx::query(
                     "UPDATE media SET id=$5,type=$6,telegram_file_id=$7,file_name=NULL,file_path=NULL,
                      file_size=NULL,mime_type=NULL,width=NULL,height=NULL,duration=NULL,content_hash=NULL,
@@ -521,48 +615,67 @@ impl Pass<'_> {
                 let rich = data.get("rich_message").filter(|v| v.is_object());
                 let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),
                     "message_id":i,"text":text});
-                for salted in [false, true] {
-                    if salted { payload["entities"] = json!(spans); }
-                    payload.sort_all_objects();
-                    let hash = hex::encode(Sha256::digest(payload.to_string()));
-                    let inserted = sqlx::query(
-                        "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
-                         source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
-                         ON CONFLICT(account_id,change_hash) DO NOTHING")
-                        .bind(a).bind(c).bind(i).bind(&text).bind(since).bind(&hash)
-                        .bind(spans.map(Value::to_string)).bind(rich.map(Value::to_string))
-                        .execute(&mut *$tx).await?;
-                    if inserted.rows_affected() != 0 || salted { break; }
-                    let (prior, source): (Option<String>, Option<String>) = sqlx::query_as(
-                        "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2")
-                        .bind(a).bind(&hash).fetch_one(&mut *$tx).await?;
-                    if source.is_none() || prior.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref() == spans {
-                        break;
+                // A version that cannot be stored does not stop the new file.
+                // The message then keeps its text: that is the only copy. Its
+                // edit date stays too, so the next check for edits sees the edit.
+                sqlx::query("SAVEPOINT message_version").execute(&mut *$tx).await?;
+                let stored: ta_backup::Result<()> = async {
+                    for salted in [false, true] {
+                        if salted { payload["entities"] = json!(spans); }
+                        payload.sort_all_objects();
+                        let hash = hex::encode(Sha256::digest(payload.to_string()));
+                        let inserted = sqlx::query(
+                            "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
+                             source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
+                             ON CONFLICT(account_id,change_hash) DO NOTHING")
+                            .bind(a).bind(c).bind(i).bind(&text).bind(since).bind(&hash)
+                            .bind(spans.map(Value::to_string)).bind(rich.map(Value::to_string))
+                            .execute(&mut *$tx).await?;
+                        if inserted.rows_affected() != 0 || salted { break; }
+                        let (prior, source): (Option<String>, Option<String>) = sqlx::query_as(
+                            "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2")
+                            .bind(a).bind(&hash).fetch_one(&mut *$tx).await?;
+                        if source.is_none() || prior.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref() == spans {
+                            break;
+                        }
                     }
+                    Ok(())
                 }
-                // A partial rich tree must never erase the archived caption. A
-                // complete one is the caption, as 9.14.2's _apply_edit takes it.
-                let rendered;
-                let caption = match &m.rich_message {
-                    Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
-                        let tree = ta_capture::rich_message(tree);
-                        let (whole, spans) = ta_messages::render_rich_message(&tree);
-                        data["entities"] = spans.into();
-                        data["rich_message"] = tree;
-                        rendered = whole;
-                        Some(rendered.as_str())
-                    }
-                    Some(_) if m.message.is_empty() => text.as_deref(),
-                    _ => {
-                        data["entities"] = entities(m);
-                        data.as_object_mut().unwrap().remove("rich_message");
-                        Some(m.message.as_str())
-                    }
-                };
-                sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
-                             WHERE account_id=$1 AND chat_id=$2 AND id=$3")
-                    .bind(a).bind(c).bind(i).bind(caption).bind(edit).bind(i32::from(m.edit_hide))
-                    .bind(data.to_string()).execute(&mut *$tx).await?;
+                .await;
+                if let Err(e) = &stored {
+                    sqlx::query("ROLLBACK TO SAVEPOINT message_version").execute(&mut *$tx).await?;
+                    ta_say::say!(
+                        Warn,
+                        "db.adapter",
+                        "Could not record a message version ({e}); the message keeps its old text"
+                    );
+                }
+                sqlx::query("RELEASE SAVEPOINT message_version").execute(&mut *$tx).await?;
+                if stored.is_ok() {
+                    // A partial rich tree must never erase the archived caption. A
+                    // complete one is the caption, as 9.14.2's _apply_edit takes it.
+                    let rendered;
+                    let caption = match &m.rich_message {
+                        Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
+                            let tree = ta_capture::rich_message(tree);
+                            let (whole, spans) = ta_messages::render_rich_message(&tree);
+                            data["entities"] = spans.into();
+                            data["rich_message"] = tree;
+                            rendered = whole;
+                            Some(rendered.as_str())
+                        }
+                        Some(_) if m.message.is_empty() => text.as_deref(),
+                        _ => {
+                            data["entities"] = entities(m);
+                            data.as_object_mut().unwrap().remove("rich_message");
+                            Some(m.message.as_str())
+                        }
+                    };
+                    sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
+                                 WHERE account_id=$1 AND chat_id=$2 AND id=$3")
+                        .bind(a).bind(c).bind(i).bind(caption).bind(edit).bind(i32::from(m.edit_hide))
+                        .bind(data.to_string()).execute(&mut *$tx).await?;
+                }
                 $tx.commit().await?;
                 row.id = new_id;
             }};
@@ -603,6 +716,14 @@ fn cdn(scope: &AccountScopedConfig<'_>) -> Option<Options> {
     Some(opts)
 }
 
+pub(super) fn parallel(cfg: &MediaConfig) -> Option<Parallel> {
+    cfg.parallel_download_enabled.then(|| Parallel {
+        min_bytes: cfg.get_parallel_download_min_size_bytes() as u64,
+        requests: cfg.parallel_download_connections as usize,
+        part_bytes: cfg.get_parallel_download_part_size_bytes() as i32,
+    })
+}
+
 impl Pass<'_> {
     async fn transfer(
         &self,
@@ -612,49 +733,69 @@ impl Pass<'_> {
         live: &Live,
         path: &Path,
     ) -> ta_telegram::Result<()> {
+        let mut said = false;
+        let done = self
+            .attempts(source, scope, row, live, path, &mut said)
+            .await;
+        done.inspect_err(|e| {
+            if !said {
+                ta_capture::download_failed(e);
+            }
+        })
+    }
+
+    /// `said`: the last attempt has its lines.
+    async fn attempts(
+        &self,
+        source: &impl Transfer,
+        scope: &AccountScopedConfig<'_>,
+        row: &Item,
+        live: &Live,
+        path: &Path,
+        said: &mut bool,
+    ) -> ta_telegram::Result<()> {
         let policy = &self.cfg.media;
         let cdn = cdn(scope);
         let options = DownloadOptions {
             cdn: cdn.as_ref(),
-            parallel: policy.parallel_download_enabled.then(|| Parallel {
-                min_bytes: policy.get_parallel_download_min_size_bytes() as u64,
-                requests: policy.parallel_download_connections as usize,
-                part_bytes: policy.get_parallel_download_part_size_bytes() as i32,
-            }),
+            parallel: parallel(policy),
         };
         let mut fresh;
         let mut request = &live.file.download;
         let tries = self.refresh.max_attempts;
+        let limit = download_limit(policy);
+        let ids = [row.message];
+        let inside = policy.media_flood_sleep_threshold;
         for attempt in 1..=tries {
-            let save = source.save(request, path, &options);
-            let result = if policy.download_timeout_seconds > 0 {
-                let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
-                let Ok(result) = tokio::time::timeout(limit, save).await else {
-                    continue;
-                };
-                result
-            } else {
-                save.await
-            };
-            match result {
-                Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
-                Err(Error::Size) => continue,
+            *said = false;
+            let save = || timed(limit, source.save(request, path, &options));
+            match waited(inside, "_fetch_media_bytes_bounded", save).await {
+                Ok(Some(FileOutcome::Saved { bytes })) if bytes == live.size as u64 => {
+                    return Ok(());
+                }
+                Ok(None) => {
+                    ta_capture::timed_out(policy.download_timeout_seconds, attempt, tries);
+                    *said = true;
+                }
+                Err(Error::Short) => {
+                    ta_capture::stopped_early(attempt, tries);
+                    *said = true;
+                }
+                Err(Error::Size) => {}
                 Err(error) if attempt < tries && ta_capture::refreshable(&error) => {
                     // A refresh that misses its deadline, fails on Telegram's
                     // side or finds no message keeps the current reference,
                     // and the file is tried again within the same attempts,
                     // as 9.x does (telegram_backup.py:4913-4918, :5004-5019).
                     let refreshed = 'refresh: {
-                        let Ok(reply) = tokio::time::timeout(
-                            self.refresh.timeout,
-                            source.lookup(row.chat, &[row.message]),
-                        )
-                        .await
-                        else {
-                            break 'refresh None;
-                        };
+                        let lookup = || source.lookup(row.chat, &ids);
+                        let reply = waited(0, "_get_messages_once", || {
+                            timed(Some(self.refresh.timeout), lookup())
+                        })
+                        .await;
                         let mut reply = match reply {
-                            Ok(reply) => reply,
+                            Ok(Some(reply)) => reply,
+                            Ok(None) => break 'refresh None,
                             Err(e) if super::refresh_passes(&e) => {
                                 break 'refresh None;
                             }
@@ -665,8 +806,7 @@ impl Pass<'_> {
                         };
                         let next = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
                         if m.id != row.message
-                            || next.file.id != live.file.id
-                            || next.file.kind != live.file.kind
+                            || !next.file.same_file(&live.file)
                             || next.size != live.size
                             || next.reason.is_some()
                         {
@@ -674,6 +814,7 @@ impl Pass<'_> {
                         }
                         Some(next)
                     };
+                    ta_capture::refreshed(refreshed.is_some(), attempt, tries);
                     if let Some(next) = refreshed {
                         fresh = next;
                         request = &fresh.file.download;
@@ -687,9 +828,13 @@ impl Pass<'_> {
                 // Exhausted retries are a transfer failure, as in 9.x, also
                 // when no refresh found the message. A changed attachment
                 // above is not.
-                Err(error) if ta_capture::refreshable(&error) => return Err(Error::Size),
+                Err(error) if ta_capture::refreshable(&error) => {
+                    ta_capture::unavailable(&error, tries);
+                    *said = true;
+                    return Err(Error::Size);
+                }
                 Err(err) => return Err(err),
-                Ok(_) => return Err(Error::Size),
+                Ok(Some(_)) => return Err(Error::Size),
             }
         }
         Err(Error::Size)
@@ -708,7 +853,9 @@ impl Pass<'_> {
         let (finish, completion) = oneshot::channel();
         let db = self.db.clone();
         let (account, chat) = (i64::from(self.account), row.chat);
-        let root = std::path::absolute(&self.cfg.media_path)?;
+        let root = std::path::absolute(&self.cfg.media_path)
+            .map_err(Error::from)
+            .inspect_err(ta_capture::download_failed)?;
         let deduplicate = self.cfg.deduplicate_media;
         let mut name = live.name.clone();
         let size = live.size as u64;
@@ -791,6 +938,7 @@ impl Pass<'_> {
                 {
                     Ok(file)
                 }
+                Err(download::DownloadError::Io(kind)) => Err(Error::File(kind.into())),
                 _ => Err(Error::Size),
             }
         });
@@ -802,6 +950,20 @@ impl Pass<'_> {
         let _ = finish.send(result.is_ok());
         let published = worker.await.map_err(|_| Error::Stopped)?;
         result?;
+        match published.as_ref().map(|file| &file.publication) {
+            Ok(download::Publication::KeptBeside) => ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Kept a new download beside a cut-short media file whose bytes differ from it"
+            ),
+            Ok(download::Publication::Extended) => ta_say::say!(
+                Info,
+                "telegram_backup",
+                "Replaced a media file whose earlier download had stopped early"
+            ),
+            Err(e) => ta_capture::download_failed(e),
+            _ => {}
+        }
         published
     }
 
@@ -977,7 +1139,9 @@ impl Pass<'_> {
     async fn drain(&self, source: &impl Transfer, index: usize) -> Result<Report, CaptureError> {
         let mut report = Report::default();
         let mut chats = BTreeMap::<i64, BTreeMap<i32, Vec<Item>>>::new();
-        for row in self.queue(&mut report).await? {
+        let rows = self.queue(&mut report).await?;
+        let pending = rows.len();
+        for row in rows {
             chats
                 .entry(row.chat)
                 .or_default()
@@ -997,6 +1161,11 @@ impl Pass<'_> {
         if chats.is_empty() {
             return Ok(report);
         }
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Retrying {pending} pending media downloads..."
+        );
         // DOWNLOAD_MEDIA controls new capture. Existing failures have their
         // own retry gate, including the account's normalized skip list.
         let mut mapping = self.cfg.clone();
@@ -1006,43 +1175,77 @@ impl Pass<'_> {
         mapping.media.download_document_mime_types.clear();
         let mut scope = mapping.for_account(index).ok_or(ArchiveError::Invalid)?;
         scope.filters.skip_media_chat_ids.clone_from(self.skip);
-        for (chat, mut items) in chats {
+        'chats: for (chat, mut items) in chats {
             if self.skip.contains(&chat) {
                 continue;
             }
             let ids: Vec<_> = items.keys().copied().collect();
             for batch in ids.chunks(100) {
-                let replies = match source.lookup(chat, batch).await {
+                let replies = match waited(0, "get_messages", || source.lookup(chat, batch)).await {
                     Ok(replies) => replies,
                     Err(err) if stop(&err) => return Err(err.into()),
-                    Err(_) => {
-                        report.failed += batch.iter().map(|id| items[id].len()).sum::<usize>();
-                        continue;
+                    // As in 9.x (telegram_backup.py:3011-3017), it costs the
+                    // rest of this chat, a long FloodWait too.
+                    Err(err) => {
+                        ta_say::say!(
+                            Warn,
+                            "telegram_backup",
+                            "Cannot access chat for pending media retry: {}",
+                            ta_capture::reason(&err)
+                        );
+                        report.failed += items.values().map(Vec::len).sum::<usize>();
+                        continue 'chats;
                     }
                 };
                 for id in batch {
-                    let Some(reply) = replies.get(id) else {
-                        continue;
-                    };
                     let mut group = items.remove(id).unwrap_or_default();
+                    // As in 9.x (telegram_backup.py:3030-3037), a message that
+                    // the reply does not hold costs an attempt. For one deleted
+                    // in a private chat, Telegram does not name the chat.
+                    let reply = replies.get(id).unwrap_or(&None);
                     // Resolve the lowest pending ID before its twins even
                     // when another row had fewer attempts.
                     group.sort_by(|left, right| left.id.cmp(&right.id));
-                    for mut row in group {
-                        match reply {
+                    let mut group = group.into_iter();
+                    while let Some(mut row) = group.next() {
+                        let done = match reply {
                             Some(m)
                                 if m.id != *id
                                     || PeerId::from(&m.peer_id).bot_api_dialog_id()
-                                        != Some(chat) => {}
+                                        != Some(chat) =>
+                            {
+                                Ok(())
+                            }
                             Some(m) if m.media.is_some() => {
-                                self.process(source, &scope, &mut row, m, &mut report)
-                                    .await?;
+                                self.process(source, &scope, &mut row, m, &mut report).await
                             }
-                            _ => {
-                                self.charge(&row).await?;
-                                report.skipped += 1;
-                            }
+                            _ => match self.charge(&row).await {
+                                Ok(()) => {
+                                    report.skipped += 1;
+                                    Ok(())
+                                }
+                                Err(e) => Err(e.into()),
+                            },
+                        };
+                        // As in 9.x (telegram_backup.py:3103), an archive error
+                        // costs the rest of this chat, never the next one. Each
+                        // row counts once, so the finished ones stay as they are.
+                        if let Err(CaptureError::Archive(
+                            e @ (ArchiveError::Database
+                            | ArchiveError::Storage
+                            | ArchiveError::Io(_)),
+                        )) = done
+                        {
+                            ta_say::say!(
+                                Error,
+                                "telegram_backup",
+                                "Error retrying pending media for chat: {e}"
+                            );
+                            let rest = items.values().map(Vec::len).sum::<usize>();
+                            report.failed += 1 + group.len() + rest;
+                            continue 'chats;
                         }
+                        done?;
                     }
                 }
             }
