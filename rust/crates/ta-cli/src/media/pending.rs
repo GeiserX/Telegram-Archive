@@ -1255,6 +1255,7 @@ impl Pass<'_> {
                         if let Err(CaptureError::Archive(
                             e @ (ArchiveError::Database
                             | ArchiveError::Refused(_)
+                            | ArchiveError::Locked
                             | ArchiveError::Storage
                             | ArchiveError::Io(_)),
                         )) = done
