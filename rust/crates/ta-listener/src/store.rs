@@ -30,6 +30,8 @@ pub(super) enum Outcome {
     },
     /// The rest of a cut text came. That is no new version.
     Completed,
+    /// The rest of a cut text came after an edit removed the text.
+    Removed,
     Unchanged,
 }
 
@@ -961,15 +963,27 @@ impl Listener<'_> {
             "SELECT value FROM metadata WHERE key=$1",
             &key
         );
-        let mut outcome = Outcome::Missing;
+        let prior = tx.prior(a, (c, id)).await?;
+        // An empty text that still waits for its own rest is not removed.
+        let removed = prior.as_ref().is_some_and(|(text, _, _, _, raw, ..)| {
+            let raw = raw.as_deref().and_then(|s| clean::read_json(s).ok());
+            text.as_deref().unwrap_or_default().is_empty()
+                && raw.is_none_or(|raw| raw["rich_message"]["part"] != true)
+        });
+        let mut outcome = if removed {
+            Outcome::Removed
+        } else {
+            Outcome::Missing
+        };
         if held.is_none_or(|(value,)| value != cut.encode()) {
             return Ok(outcome);
         }
-        if let Some(msg) = full
-            && let Some(prior) = tx.prior(a, (c, id)).await?
-        {
+        if let (Some(msg), Some(prior)) = (full, prior) {
             let update = self.update_text(&mut tx, &msg, row, prior, cut.edit, None);
-            outcome = update.await?.unwrap_or(Outcome::Unchanged);
+            match update.await?.unwrap_or(Outcome::Unchanged) {
+                Outcome::Unchanged if removed => {}
+                done => outcome = done,
+            }
             for doc in ta_messages::custom_emoji_ids_from_entities(&row["raw_data"]["entities"]) {
                 tx.emoji(doc).await?
             }

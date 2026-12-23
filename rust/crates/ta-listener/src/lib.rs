@@ -795,8 +795,10 @@ impl<'a> Listener<'a> {
         // After any other error the held webhook waits for the next try.
         let outcome = filled?;
         // It gets the whole text, also when a newer edit has replaced that text
-        // in the archive since. A refused text stays out.
-        let text = row["text"].as_str().filter(|_| refused.is_none());
+        // in the archive since. A refused text stays out, and so does the rest
+        // of one that an edit has removed.
+        let kept = refused.is_none() && !matches!(outcome, store::Outcome::Removed);
+        let text = row["text"].as_str().filter(|_| kept);
         self.outlet().completed(message, Some(&name), text);
         if let Some(code) = refused {
             set_aside("telegram_archive.listener", "text", message.1, &code);
