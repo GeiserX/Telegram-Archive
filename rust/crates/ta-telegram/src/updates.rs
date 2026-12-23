@@ -2517,6 +2517,7 @@ mod tests {
         assert_eq!(log.take(), expected);
 
         // The store fails: the line comes on receipt, once, without its start.
+        listener.ack().await.unwrap();
         let options = sqlx::sqlite::SqliteConnectOptions::new();
         let options = options.filename(dir.join("session.sqlite"));
         let mut sql = sqlx::SqliteConnection::connect_with(&options)
