@@ -427,7 +427,7 @@ mod log_tests {
     use std::{cell::RefCell, collections::VecDeque};
     use ta_telegram::{
         PeerId,
-        tl::{enums as e, types as t},
+        tl::{Deserializable, Serializable, enums as e, types as t},
     };
 
     type Read<T> = std::result::Result<T, ReadError>;
@@ -438,6 +438,7 @@ mod log_tests {
     struct Telegram {
         lookups: RefCell<VecDeque<Read<Vec<i32>>>>,
         reactions: RefCell<VecDeque<ReadError>>,
+        rich: RefCell<VecDeque<ReadError>>,
         /// The access check fails.
         closed: bool,
     }
@@ -460,7 +461,7 @@ mod log_tests {
             .into())
         }
         async fn rich(&self, _: PeerRef, _: i32) -> Read<Messages> {
-            unreachable!()
+            Err(self.rich.borrow_mut().pop_front().expect("one request"))
         }
         async fn confirm(&self, _: PeerRef, _: &wire::Batch<'_>) -> Read<Option<i32>> {
             if self.closed {
@@ -642,6 +643,62 @@ mod log_tests {
         ] {
             let (db, _) = archive("2020-01-01", sql).await;
             assert_eq!(lines(&db, &source, &cfg, &[42]).await, [expected]);
+        }
+    }
+
+    /// A rich message of chat 42 that arrived in part, with an edit.
+    fn partial(id: i32) -> e::Message {
+        let mut raw = vec![0; 8];
+        raw.extend(id.to_bytes());
+        raw.extend(e::Peer::from(PeerId::user(42).unwrap()).to_bytes());
+        raw.extend(10_i32.to_bytes());
+        raw.extend(String::new().to_bytes());
+        let mut message = t::Message::from_bytes(&raw).unwrap();
+        message.edit_date = Some(1_700_000_000);
+        let tree = t::RichMessage {
+            rtl: false,
+            part: true,
+            photos: vec![],
+            documents: vec![],
+            blocks: vec![],
+        };
+        message.rich_message = Some(tree.into());
+        message.into()
+    }
+
+    // The client logs a FloodWait itself (ta-telegram, messages.rs), so there
+    // is no second line for it here. It also ends the requests of the batch.
+    #[tokio::test]
+    async fn a_partial_rich_message_that_stays_partial_names_its_cause() {
+        let (db, _) = archive("now", "").await;
+        let store = Store::new(&db, 1, 10).await.unwrap();
+        let line = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: Telegram RPC 400";
+        let reply: Messages = t::messages::Messages {
+            messages: vec![partial(1), partial(2)],
+            topics: vec![],
+            chats: vec![],
+            users: vec![],
+        }
+        .into();
+        for (errors, expected) in [
+            (vec![rpc(), rpc()], vec![line; 2]),
+            (vec![rpc(), flood()], vec![line]),
+            (vec![flood()], vec![]),
+            (vec![ReadError::Stopped, ReadError::Stopped], vec![]),
+        ] {
+            let source = Telegram {
+                rich: RefCell::new(errors.into()),
+                ..Telegram::default()
+            };
+            let peer = source.resolve(42).await.unwrap();
+            let mut batch = wire::batch(peer, &[1, 2], &reply);
+            let log = ta_say::capture();
+            rich::Expansion::default()
+                .complete(&store, &source, peer, &mut batch)
+                .await
+                .unwrap();
+            assert_eq!(log.take(), expected);
+            assert!(source.rich.borrow().is_empty());
         }
     }
 
