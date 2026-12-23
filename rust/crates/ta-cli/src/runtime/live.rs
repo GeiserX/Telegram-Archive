@@ -79,8 +79,11 @@ pub(super) async fn run(
         || ready.send(()).map_err(|_| ta_listener::Error::Invalid),
     );
     tokio::select! {
-        result = run => result.map_err(stopped_listening),
+        // A request for a new chat list goes to the listener before its next
+        // update. This arm then waits again, so it never holds back the other.
+        biased;
         () = reloads => unreachable!(),
+        result = run => result.map_err(stopped_listening),
     }
 }
 
