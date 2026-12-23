@@ -9,6 +9,7 @@ use ta_telegram::{
 use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
+mod forwards;
 mod log_lines;
 mod migration;
 mod receipt;
@@ -147,6 +148,10 @@ struct Fake {
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
     script: Option<Vec<e::Message>>,
+    /// The people a scripted page names, instead of its fixed author.
+    people: Option<Vec<e::User>>,
+    /// What the account's own session knows people as.
+    session: Names,
     /// As from Telegram: only an empty page ends the script.
     empty_end: bool,
     whole: Vec<e::Message>,
@@ -293,6 +298,17 @@ impl Source for Fake {
             }
             _ => {}
         }
+        if let (Some(rows), Some(people)) = (&self.script, &self.people) {
+            return Ok(HistoryPage {
+                received: chrono::DateTime::from_timestamp(1735689600, 0)
+                    .unwrap()
+                    .naive_utc(),
+                messages: rows.iter().filter(|m| m.id() > after).cloned().collect(),
+                names: mapping::names(people, &[]),
+                profiles: mapping::profiles(people),
+                next: None,
+            });
+        }
         if let Some(rows) = &self.script {
             return Ok(HistoryPage {
                 received: chrono::DateTime::from_timestamp(1735689600, 0)
@@ -344,6 +360,11 @@ impl Source for Fake {
         self.step("lookup")?;
         Ok(None)
     }
+    async fn session_names(&self, ids: &[i64]) -> Names {
+        let known = |id| Some((id, self.session.get(&id)?.clone()));
+        ids.iter().filter_map(|&id| known(id)).collect()
+    }
+
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
         self.refusal("topics")?;
         self.step("topics")?;
@@ -1973,7 +1994,9 @@ async fn postgres_atomic_history() {
     ] {
         sqlx::raw_sql(ddl).execute(pool).await.unwrap();
     }
-    history_scenario(db, &socket).await;
+    history_scenario(db.clone(), &socket).await;
+    stored_texts_name_only_whom_the_page_names(db.clone(), &socket).await;
+    forwards::scenario(&db, &socket).await;
 }
 
 fn webpage(url: &str, title: &str, document: Option<e::Document>) -> e::MessageMedia {
@@ -3625,4 +3648,159 @@ async fn a_download_with_an_expired_reference_logs_each_refresh() {
             ]
         );
     }
+}
+
+// Two accounts back up the same group. Only the second one's pages carry the
+// person's name, and that fills the shared `users` row. What the first one
+// stores before and after it names nobody.
+async fn stored_texts_name_only_whom_the_page_names(db: Database, root: &Path) {
+    let plain = Archive::open(db.clone(), root.join("plain"), 611, 11, "plain")
+        .await
+        .unwrap();
+    let named = Archive::open(db.clone(), root.join("named"), 612, 12, "named")
+        .await
+        .unwrap();
+    let person = {
+        let mut bytes = Vec::new();
+        bytes.extend((2i32 | 4).to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(8i64.to_bytes());
+        bytes.extend("Known".to_string().to_bytes());
+        bytes.extend("Person".to_string().to_bytes());
+        e::User::User(t::User::from_bytes(&bytes).unwrap())
+    };
+    let rows = |first: i32| {
+        let service = |id, action| {
+            e::Message::Service(t::MessageService {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                reactions_are_possible: false,
+                silent: false,
+                post: false,
+                legacy: false,
+                id,
+                from_id: Some(PeerId::user(9).unwrap().into()),
+                peer_id: peer().id.into(),
+                saved_peer_id: None,
+                reply_to: None,
+                date: 51,
+                action,
+                reactions: None,
+                ttl_period: None,
+            })
+        };
+        let mut forward = raw(first + 1);
+        forward.from_id = Some(PeerId::user(9).unwrap().into());
+        let mut header = t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        header.from_id = Some(PeerId::user(8).unwrap().into());
+        forward.fwd_from = Some(header.into());
+        vec![
+            raw(first).into(),
+            forward.into(),
+            service(
+                first + 2,
+                t::MessageActionChatAddUser { users: vec![8] }.into(),
+            ),
+            service(
+                first + 3,
+                t::MessageActionChatDeleteUser { user_id: 8 }.into(),
+            ),
+        ]
+    };
+    let config = Config::from_map([("BATCH_SIZE", "2")]).unwrap();
+    for (archive, first, people) in [
+        (&plain, 101, vec![]),
+        (&named, 101, vec![person]),
+        (&plain, 111, vec![]),
+    ] {
+        let source = Fake {
+            people: Some(people),
+            ..scripted(rows(first))
+        };
+        let mut client = client(source, &db, archive.account_id(), &config);
+        assert_eq!(client.run(archive).await.unwrap().messages, 4);
+    }
+
+    type Row = (i64, Option<String>, Option<String>, Option<String>);
+    const ROWS: &str = "SELECT id,sender_name,text,raw_data FROM messages
+        WHERE account_id=$1 ORDER BY id";
+    const SHARED: &str = "SELECT first_name FROM users WHERE id=8";
+    let stored = async |archive: &Archive| {
+        let account = archive.account_id();
+        macro_rules! read {
+            ($p:expr) => {
+                (
+                    sqlx::query_as(ROWS)
+                        .bind(account)
+                        .fetch_all($p)
+                        .await
+                        .unwrap(),
+                    sqlx::query_scalar(SHARED).fetch_one($p).await.unwrap(),
+                )
+            };
+        }
+        let (rows, shared): (Vec<Row>, String) = match &db {
+            Database::Sqlite(p) => read!(p),
+            Database::Postgres(p) => read!(p),
+        };
+        assert_eq!(shared, "Known");
+        rows.into_iter()
+            .map(|(id, sender, text, raw)| {
+                let raw: serde_json::Value =
+                    serde_json::from_str(raw.as_deref().unwrap_or("{}")).unwrap();
+                let forward = raw["forward_from_name"].as_str().map(str::to_owned);
+                let sender = sender.filter(|s| !s.is_empty());
+                assert_eq!(raw.to_string().contains("Known"), forward.is_some());
+                (id, sender, text.unwrap_or_default(), forward)
+            })
+            .collect::<Vec<_>>()
+    };
+    let name = || Some("Known Person".to_owned());
+    assert_eq!(
+        stored(&named).await,
+        [
+            (101, name(), "item 101".into(), None),
+            (102, None, "item 102".into(), name()),
+            (
+                103,
+                None,
+                "Known Person was added to the group".into(),
+                None
+            ),
+            (
+                104,
+                None,
+                "Known Person was removed from the group".into(),
+                None
+            ),
+        ]
+    );
+    let expected = [101, 111].map(|first| {
+        [
+            (first, None, format!("item {first}"), None),
+            (first + 1, None, format!("item {}", first + 1), None),
+            (
+                first + 2,
+                None,
+                "Someone was added to the group".into(),
+                None,
+            ),
+            (
+                first + 3,
+                None,
+                "Someone was removed from the group".into(),
+                None,
+            ),
+        ]
+    });
+    assert_eq!(stored(&plain).await, expected.concat());
+}
+
+#[tokio::test]
+async fn sqlite_stored_texts_name_only_whom_the_page_names() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    stored_texts_name_only_whom_the_page_names(db, root.path()).await;
 }

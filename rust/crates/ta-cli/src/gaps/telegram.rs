@@ -31,6 +31,9 @@ pub(super) trait Source: ta_assets::map::Source + Sync {
         after: i32,
         before: i32,
     ) -> std::result::Result<Page, Fault>;
+    async fn session_names(&self, _ids: &[i64]) -> Names {
+        Names::new()
+    }
     fn rich(
         &self,
         peer: PeerRef,
@@ -126,6 +129,10 @@ impl Source for Backup<'_> {
             profiles: ta_capture::profiles(users),
             next: history.next_after,
         })
+    }
+
+    async fn session_names(&self, ids: &[i64]) -> Names {
+        ta_capture::session_names(self, ids).await
     }
 
     async fn rich(

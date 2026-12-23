@@ -39,7 +39,7 @@ pub use share::{
 use sqlx::{PgPool, SqlitePool};
 pub use stamp::Stamp;
 pub use startup::{optional_viewer_startup, viewer_startup};
-pub use viewer::{AvatarPhotos, check_display_chat_ids, normalize_display_chat_ids};
+pub use viewer::{AvatarPhotos, SenderSource, check_display_chat_ids, normalize_display_chat_ids};
 
 #[derive(Clone, Debug)]
 pub enum Database {

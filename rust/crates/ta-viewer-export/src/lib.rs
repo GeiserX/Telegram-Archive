@@ -22,6 +22,7 @@ use std::{
     collections::HashMap,
     io::{self, Write},
     sync::Arc,
+    time::Duration,
 };
 use ta_db::Database;
 pub use ta_export::APP_VERSION;
@@ -30,16 +31,36 @@ use ta_export::{
     write_chat_json,
 };
 use ta_scope::Principal;
-use tokio::sync::mpsc;
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::timeout,
+};
 
-pub fn router(db: Database) -> Router {
-    routes(db, media::Settings::from_env())
+/// Each export holds a database connection until its client has the rows, so
+/// some connections must stay free for everything else.
+#[derive(Clone)]
+struct Limits {
+    places: Arc<Semaphore>,
+    /// How long a request waits for a place.
+    wait: Duration,
+    /// How long one piece may wait for the client. The whole export has no limit.
+    piece: Duration,
 }
 
-fn routes(db: Database, settings: media::Settings) -> Router {
+pub fn router(db: Database) -> Router {
+    let limits = Limits {
+        places: Arc::new(Semaphore::new(3)),
+        wait: Duration::from_secs(2),
+        piece: Duration::from_secs(60),
+    };
+    routes(db, media::Settings::from_env(), limits)
+}
+
+fn routes(db: Database, settings: media::Settings, limits: Limits) -> Router {
     Router::new()
         .route("/api/chats/{chat_ref}/export", get(export))
-        .with_state((db, Arc::new(settings)))
+        .with_state((db, Arc::new(settings), limits))
 }
 
 struct Error {
@@ -94,7 +115,7 @@ impl IntoResponse for Error {
 }
 
 async fn export(
-    State((db, settings)): State<(Database, Arc<media::Settings>)>,
+    State((db, settings, limits)): State<(Database, Arc<media::Settings>, Limits)>,
     principal: Option<Extension<Principal>>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     Query(params): Query<HashMap<String, String>>,
@@ -102,6 +123,16 @@ async fn export(
     let Extension(user) =
         principal.ok_or_else(|| Error::new(StatusCode::UNAUTHORIZED, "Unauthorized".into()))?;
     let Path(reference) = path.map_err(|_| Error::missing())?;
+    let Ok(Ok(place)) = timeout(limits.wait, limits.places.acquire_owned()).await else {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "30")],
+            "Too many exports are running. Try again in a moment.",
+        )
+            .into_response());
+    };
+    // Read before the snapshot: a pool of one connection has no second one.
+    let sender = db.sender_source(user.scope.limited()).await;
     let mut snapshot = Snapshot::begin(&db).await?;
     let chat = snapshot
         .chat(&reference, &user.scope)
@@ -134,8 +165,8 @@ async fn export(
         "application/json; charset=utf-8"
     };
 
-    let body = stream(move |out| {
-        let mut source = Source::new(snapshot, out.0.clone());
+    let body = stream(place, limits.piece, move |out| {
+        let mut source = Source::new(snapshot, out.0.clone(), sender);
         if let Some(options) = options {
             HtmlExport {
                 options: &options,
@@ -164,15 +195,27 @@ async fn export(
 
 // Writers are synchronous. Bound both the chunk size and the queue so a slow
 // reader backpressures the writer. A failed worker must not look like EOF.
-struct Output(mpsc::Sender<Bytes>);
+/// The client, the limit for each piece, and whether a piece has failed. After
+/// that every write fails at once: a buffer writes its rest again when it is
+/// dropped, and must not wait for a second limit.
+struct Output(mpsc::Sender<Bytes>, Duration, bool);
+
+/// Small, so that a slow client takes its pieces well within the limit.
+const PIECE: usize = 8 * 1024;
 
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = data.len().min(ta_export::CHUNK);
+        let n = data.len().min(PIECE);
         if n > 0 {
-            self.0
-                .blocking_send(Bytes::copy_from_slice(&data[..n]))
+            if std::mem::replace(&mut self.2, true) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let send = self.0.send(Bytes::copy_from_slice(&data[..n]));
+            Handle::current()
+                .block_on(async { timeout(self.1, send).await })
+                .map_err(|_| io::ErrorKind::TimedOut)?
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            self.2 = false;
         }
         Ok(n)
     }
@@ -182,10 +225,18 @@ impl Write for Output {
     }
 }
 
-fn stream(write: impl FnOnce(&mut Output) -> io::Result<()> + Send + 'static) -> Body {
+fn stream(
+    place: OwnedSemaphorePermit,
+    piece: Duration,
+    write: impl FnOnce(&mut Output) -> io::Result<()> + Send + 'static,
+) -> Body {
     Body::from_stream(async_stream::stream! {
         let (sender, mut receiver) = mpsc::channel(2);
-        let worker = tokio::task::spawn_blocking(move || write(&mut Output(sender)));
+        let worker = tokio::task::spawn_blocking(move || {
+            // Free again only when the snapshot that `write` owns has ended.
+            let _place = place;
+            write(&mut Output(sender, piece, false))
+        });
         while let Some(bytes) = receiver.recv().await {
             yield Ok(bytes);
         }

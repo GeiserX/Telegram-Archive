@@ -84,6 +84,7 @@ nav = [
   { Development = [
       { Development = "development.md" },
       { Roadmap = "roadmap/index.md" },
+      { "User journeys" = "user-journeys.md" },
     ] },
   { "Tools & Discounts" = "tools.md" },
 ]
@@ -134,11 +135,11 @@ link = "https://github.com/GeiserX/Archive-TG"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/docker"
-link = "https://hub.docker.com/r/drumsergio/archive-tg"
+link = "https://hub.docker.com/r/drumsergio/telegram-archive"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/python"
-link = "https://pypi.org/project/archive-tg/"
+link = "https://pypi.org/project/telegram-archive/"
 
 [project.plugins.search]
 

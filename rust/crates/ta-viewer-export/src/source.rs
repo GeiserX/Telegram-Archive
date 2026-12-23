@@ -7,7 +7,7 @@ use jiff::civil::DateTime;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Column, Postgres, Row, Sqlite, Transaction, TypeInfo, ValueRef};
 use std::{collections::HashMap, io};
-use ta_db::Database;
+use ta_db::{Database, SenderSource};
 use ta_export::{ChatQuery, ChatSource, Rows};
 use ta_scope::ChatScope;
 use tokio::{runtime::Handle, sync::mpsc};
@@ -78,6 +78,7 @@ impl Snapshot {
         query: ChatQuery,
         after: Option<i64>,
         render: bool,
+        sender: SenderSource,
     ) -> sqlx::Result<Vec<Value>> {
         let mut sql = String::from(
             "SELECT m.id,m.date,m.text,m.is_outgoing,m.reply_to_msg_id AS reply_to,
@@ -87,10 +88,11 @@ impl Snapshot {
         if render {
             sql.push_str(",m.reply_to_text,m.is_pinned");
         }
-        sql.push_str(
-            " FROM messages m LEFT JOIN users u ON u.id=m.sender_id
+        sql.push_str(&format!(
+            " FROM messages m {}
             WHERE m.account_id=$1 AND m.chat_id=$2",
-        );
+            sender.join("m")
+        ));
         let mut args = vec![
             Param::Number(query.account_id),
             Param::Number(query.chat_id),
@@ -349,13 +351,15 @@ fn postgres_row(row: &sqlx::postgres::PgRow) -> sqlx::Result<Value> {
 pub(super) struct Source {
     snapshot: Option<Snapshot>,
     output: mpsc::Sender<Bytes>,
+    sender: SenderSource,
 }
 
 impl Source {
-    pub fn new(snapshot: Snapshot, output: mpsc::Sender<Bytes>) -> Self {
+    pub fn new(snapshot: Snapshot, output: mpsc::Sender<Bytes>, sender: SenderSource) -> Self {
         Self {
             snapshot: Some(snapshot),
             output,
+            sender,
         }
     }
 }
@@ -368,6 +372,7 @@ impl ChatSource for Source {
         let mut tx = self.snapshot.take();
         let mut page = Vec::new().into_iter();
         let mut after = None;
+        let sender = self.sender;
         Ok(Box::new(std::iter::from_fn(move || {
             if self.output.is_closed() {
                 return Some(Err(io::ErrorKind::BrokenPipe.into()));
@@ -377,7 +382,7 @@ impl ChatSource for Source {
             }
             let mut snapshot = tx.take()?;
             let result = runtime.block_on(async {
-                let rows = snapshot.page(query, after, render).await?;
+                let rows = snapshot.page(query, after, render, sender).await?;
                 if rows.len() < PAGE {
                     snapshot.finish().await?;
                 } else {

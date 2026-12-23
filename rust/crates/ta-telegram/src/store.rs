@@ -605,6 +605,12 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS startup_guard (kind TEXT PRIMARY KEY)")
             .execute(&mut db)
             .await?;
+        // Additive too: the names this account saw, by marked id.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS name (dialog_id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        )
+        .execute(&mut db)
+        .await?;
         let mut recovery = db.begin().await?;
         // Zero would sample another head and skip the very updates we lost.
         // Use a positive difference cursor, even if GetState never returned.
@@ -661,6 +667,36 @@ impl Store {
         file.as_file().sync_all()?;
         file.persist(dir.join(COPY)).map_err(|e| e.error)?;
         Ok(())
+    }
+
+    pub(crate) async fn keep_names(&self, names: &[(i64, String)]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db.lock().await;
+        let mut tx = db.begin().await?;
+        for (id, name) in names {
+            sqlx::query(
+                "INSERT INTO name (dialog_id, name) VALUES (?, ?)
+                 ON CONFLICT(dialog_id) DO UPDATE SET name = excluded.name
+                 WHERE name.name <> excluded.name",
+            )
+            .bind(*id)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn name(&self, id: i64) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT name FROM name WHERE dialog_id = ?")
+                .bind(id)
+                .fetch_optional(&mut *self.db.lock().await)
+                .await?,
+        )
     }
 
     pub(crate) fn defer_login_checkpoint(&self) {

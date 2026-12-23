@@ -1,7 +1,7 @@
 # Run on Unraid
 
 !!! warning "Existing installations"
-    Before the next update, replace `latest` with `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9` in **Repository**. Switch both to `:10` only when you are ready to [upgrade](#upgrade-and-rollback). Skip the new login below if you have a working 9.x session.
+    `latest` stays on 9.x at first and moves to 10.x later. To choose the moment yourself, replace it with `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9` in **Repository**. Switch both to `:10` only when you are ready to [upgrade](#upgrade-and-rollback). Skip the new login below if you have a working 9.x session.
 
 Unraid installs both images from **Community Applications**: `Archive-TG` is the archiver, `Archive-TG Viewer` is the web interface. They are separate containers that share one folder on disk.
 
@@ -47,7 +47,7 @@ docker run -it --rm \
   python -m telegram_archive auth
 ```
 
-Use the same version for login and capture. The example uses the 9.x templates. For a new 10.0 install, use `drumsergio/archive-tg:10 auth` on the last two lines in place of the 9.x image and Python command. Choose `auth --qr` before starting if you prefer a QR code.
+Use the same version for login and capture. The example uses the 9.x templates. For a new 10.0 install, use `drumsergio/telegram-archive:10 auth` on the last two lines in place of the 9.x image and Python command. Choose `auth --qr` before starting if you prefer a QR code.
 
 Enter the code and any two-step verification password. Keep the same session folder in the template. After an interrupted 10.0 login, keep existing stores and retry only the affected account with an unused `SESSION_NAME` in both the command and template. See [Telegram login](telegram-login.md#rust-login).
 
@@ -61,9 +61,9 @@ Install `Archive-TG Viewer` and point **Backups** at the same `/mnt/user/appdata
 
 ## Upgrade and rollback
 
-1. On 9.14.2, disable automatic starts and stop both containers. Save the templates, settings and [a verified backup](../operations/backup-and-restore.md) of the session and backups folders and any external database.
+1. On the 9.x release you ran before (9.14.2 or later), disable automatic starts and stop both containers. Save the templates, settings and [a verified backup](../operations/backup-and-restore.md) of the session and backups folders and any external database.
 2. Keep the paths and account names. Set both repositories to `:10`. Start the archiver first. It imports the login automatically. Check the migration and accounts before starting the viewer.
-3. To roll back, stop both containers and restore the saved 9.14.2 templates and Telegram login files. If you restore the untouched database and matching media, start the archiver and then the viewer. If you keep a database written by 10.0, revoke all viewer logins first.
+3. To roll back, stop both containers and restore the saved 9.x templates (the 9.14.2 or later release you ran before) and Telegram login files. If you restore the untouched database and matching media, start the archiver and then the viewer. If you keep a database written by 10.0, revoke all viewer logins first.
 
 ### Revoke viewer logins without Compose
 
@@ -73,10 +73,10 @@ Keep the archiver and every viewer stopped. Run the following commands in the Un
 curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0/scripts/prepare_viewer_rollback.py
 docker run --rm -i --entrypoint python \
   -v /mnt/user/appdata/telegram-archive/backups:/data/backups \
-  drumsergio/telegram-archive-viewer:9.14.2 - --revoke-all < prepare_viewer_rollback.py
+  drumsergio/telegram-archive-viewer:9.16.2 - --revoke-all < prepare_viewer_rollback.py
 ```
 
-If either command fails, leave both containers stopped. After a successful check, start the 9.14.2 viewer, verify access and resume the archiver. Everyone must sign in to the viewer again.
+Replace `9.16.2` with your own 9.x tag (9.14.2 or later) if different. If either command fails, leave both containers stopped. After a successful check, start the 9.x viewer, verify access and resume the archiver. Everyone must sign in to the viewer again.
 
 ## When something goes wrong
 

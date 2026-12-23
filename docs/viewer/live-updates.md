@@ -59,7 +59,7 @@ VIEWER_PORT=8000
 
 The viewer accepts `/internal/push` from loopback addresses such as 127.0.0.1 and from private network addresses. Private addresses include Docker's internal networks and the 10.x, 172.16.x and 192.168.x ranges. A caller on a public address is refused.
 
-A caller that is not on loopback must send a bearer secret. Once a secret exists, every caller must send it, loopback included. The secret comes from one of two places:
+A caller that is not on loopback must send a bearer secret. Once a secret exists, every caller must send it, loopback included. Without a secret, the viewer accepts only a direct request from loopback. It refuses a request that carries a proxy header such as `X-Forwarded-For`. The secret comes from one of two places:
 
 - `INTERNAL_PUSH_SECRET`, when it is set.
 - Otherwise, a file named `.push-secret` with mode 0600, created next to the SQLite database. The stock compose file mounts the same directory into the backup and the viewer. Both read the same file, so nothing needs configuring.
@@ -171,7 +171,7 @@ A newer push for the same chat replaces the older one. Clicking a notification o
 
 - A subscription endpoint must be a public https push service. The viewer refuses endpoints on private, loopback and reserved addresses.
 - The viewer sends pushes 8 at a time, each with a 10-second timeout.
-- When a push service answers 404, 410 or 403, the viewer deletes that subscription.
+- When a push service answers 404 or 410, the viewer deletes that subscription. A 403 keeps it, because it usually points to our own VAPID key or clock, not to a dead subscription.
 - Each subscription keeps a snapshot of its owner's account and chat grants, and gets pushes only for those chats. It is skipped when its owner is disabled, or when the share token behind it is revoked or expired.
 - Logging out removes every subscription of that username. Other browsers of the same user subscribe again the next time they load the viewer.
 - When a browser has blocked notifications, the main menu's **Notifications** row says so. Turning the switch off removes that browser's subscription.

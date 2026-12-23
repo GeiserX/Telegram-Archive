@@ -16,6 +16,16 @@ use subtle::ConstantTimeEq;
 use ta_db::Database;
 use ta_notify::realtime::{RealtimeListener, RealtimeNotifier, resolve_internal_push_secret};
 
+/// A proxy adds one of these. The backup, the only sender, adds none.
+const PROXY_HEADERS: [&str; 6] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "via",
+];
+
 struct Bridge {
     app: Arc<App>,
     secret: Option<String>,
@@ -92,7 +102,11 @@ async fn internal(
             ));
             return forbidden("Forbidden");
         }
-    } else if !ip.is_loopback() {
+    } else if !ip.is_loopback()
+        // PostgreSQL delivers events with its own notifications.
+        || matches!(bridge.app.db, Database::Postgres(_))
+        || PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
+    {
         crate::log::warn(format!(
             "Rejected /internal/push from {ip}: INTERNAL_PUSH_SECRET is required"
         ));

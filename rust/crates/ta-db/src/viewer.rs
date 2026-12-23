@@ -97,12 +97,69 @@ mod tests {
         assert!(!db.capabilities().await.unwrap().has_table("messages"));
     }
 
+    // Only a certain single-account archive lets a limited login read the
+    // shared row; an unrestricted login always does.
+    #[tokio::test]
+    async fn a_limited_login_reads_the_shared_row_only_in_a_single_account_archive() {
+        use ta_scope::{ChatScope, Limited};
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let every = ChatScope::from_columns([7], None, None, false).limited();
+        let own = async |limited| db.sender_source(limited).await.own();
+        let grants = [
+            ChatScope::from_columns([], Some("[1]"), None, false).limited(),
+            ChatScope::from_columns([], None, Some(r#"["room"]"#), false).limited(),
+            ChatScope::from_columns([], Some("not json"), None, false).limited(),
+            ChatScope::from_columns([], None, None, true).limited(),
+            Limited::of([]),
+        ];
+        // `None` runs before the tables exist: the count cannot be read.
+        for (sql, expected) in [
+            (None, true),
+            (
+                Some(
+                    "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'a','private',0)",
+                ),
+                false,
+            ),
+            // An account that only its chats show, on either side of the row.
+            (
+                Some(
+                    "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES (2,7,'b','private',0)",
+                ),
+                true,
+            ),
+            (Some("UPDATE chats SET account_id=0 WHERE ref='b'"), true),
+            (Some("DELETE FROM chats WHERE ref='b'"), false),
+            (
+                Some("INSERT INTO accounts(id,label) VALUES (2,'second')"),
+                true,
+            ),
+            (Some("DELETE FROM accounts"), true),
+        ] {
+            if let Some(sql) = sql {
+                sqlx::query(sql).execute(pool).await.unwrap();
+            }
+            for limited in grants {
+                assert_eq!(own(limited).await, expected, "{sql:?}");
+            }
+            assert!(!own(every).await);
+            if sql.is_none() {
+                db.migrate().await.unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_avatar_read_allows_no_file() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         let Database::Sqlite(pool) = &db else {
             unreachable!()
         };
+        let every = ta_scope::ChatScope::from_columns([], None, None, false);
+        let source = db.sender_source(every.limited()).await;
         // The chat has no recorded photo, so a successful empty history means
         // `Any`; the missing avatar_history table makes that read fail.
         sqlx::raw_sql(
@@ -112,7 +169,7 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let rules = db.avatar_photos(&[(1, 7)]).await;
+        let rules = db.avatar_photos(&[(1, 7)], source).await;
         assert!(!rules[&(1, 7)].allows("7.jpg", 7));
         assert!(!rules[&(1, 7)].allows("7_5.jpg", 7));
         sqlx::raw_sql(
@@ -121,7 +178,7 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let rules = db.avatar_photos(&[(1, 7)]).await;
+        let rules = db.avatar_photos(&[(1, 7)], source).await;
         assert!(rules[&(1, 7)].allows("7.jpg", 7));
         // The other way round: the history reads as empty and the `chats`
         // read fails. That photo may have been recorded, so nothing is served.
@@ -129,9 +186,68 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        let rules = db.avatar_photos(&[(1, 7)]).await;
+        let rules = db.avatar_photos(&[(1, 7)], source).await;
         assert!(!rules[&(1, 7)].allows("7.jpg", 7));
         assert!(!rules[&(1, 7)].allows("7_5.jpg", 7));
+    }
+}
+
+/// Which stored row describes a message's sender, beside the name the message
+/// itself stores. `users` holds one row per Telegram user for the whole
+/// archive. A limited grant on an archive with several accounts reads the
+/// private chat that the message's own account stored instead. Only
+/// [Database::sender_source] makes one, so no reader can skip the decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SenderSource {
+    own: bool,
+}
+
+impl SenderSource {
+    /// Whether only what the message's own account stored may be shown.
+    pub fn own(self) -> bool {
+        self.own
+    }
+
+    /// The join that adds the sender's row as `u` to the messages row
+    /// `message`: `first_name`, `last_name`, `username`, `account_deleted_at`.
+    pub fn join(self, message: &str) -> String {
+        if self.own {
+            format!(
+                "LEFT JOIN chats u ON u.account_id={message}.account_id AND u.id={message}.sender_id AND u.id>0"
+            )
+        } else {
+            format!("LEFT JOIN users u ON u.id={message}.sender_id")
+        }
+    }
+
+    /// The same row for a scalar subquery: what follows `SELECT column FROM`
+    /// for the messages row `m`.
+    pub fn lookup(self) -> &'static str {
+        if self.own {
+            "chats own WHERE own.account_id=m.account_id AND own.id=m.sender_id AND own.id>0"
+        } else {
+            "users WHERE id=m.sender_id"
+        }
+    }
+}
+
+impl Database {
+    /// Where a request with this grant reads sender details. An archive
+    /// counts as single-account only when that is certain: one account row,
+    /// and no chat of another account. A failed read is not certain.
+    pub async fn sender_source(&self, limited: ta_scope::Limited) -> SenderSource {
+        const SINGLE: &str = "SELECT COUNT(*)=1 AND MIN(a.id)=(SELECT MIN(account_id) FROM chats)
+            AND MIN(a.id)=(SELECT MAX(account_id) FROM chats) FROM accounts a";
+        if !limited.get() {
+            return SenderSource { own: false };
+        }
+        let single: std::result::Result<Option<bool>, _> = match self {
+            Database::Sqlite(pool) => sqlx::query_scalar(SINGLE).fetch_one(pool).await,
+            Database::Postgres(pool) => sqlx::query_scalar(SINGLE).fetch_one(pool).await,
+        };
+        SenderSource {
+            own: !matches!(single, Ok(Some(true))),
+        }
     }
 }
 
@@ -140,16 +256,38 @@ mod tests {
 /// recorded a photo (`chats.avatar_photo_id`) or has any `avatar_history`
 /// sighting for the id, only photos this account saw count, and the bare
 /// legacy `{id}.jpg` does not. An id with no record and no sighting keeps the
-/// newest-file fallback over `{id}.jpg` and `{id}_*.jpg`. `Only` with an empty
-/// set serves nothing (a removed avatar).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// newest-file fallback over `{id}.jpg` and `{id}_*.jpg`, unless the request
+/// may show only what the account stored. `Only` with an empty set serves
+/// nothing: a removed avatar, or an id without a rule (the default).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AvatarPhotos {
-    #[default]
     Any,
     Only(HashSet<i64>),
 }
 
+impl Default for AvatarPhotos {
+    fn default() -> Self {
+        Self::Only(HashSet::new())
+    }
+}
+
 impl AvatarPhotos {
+    /// The rule for one id, from the photo its account's chat row records and
+    /// the photos of that account's sightings, newest first.
+    pub fn of(
+        source: SenderSource,
+        recorded: Option<i64>,
+        seen: impl IntoIterator<Item = Option<i64>>,
+    ) -> Self {
+        let mut seen = seen.into_iter().peekable();
+        match (recorded, seen.peek()) {
+            (None, None) if !source.own => Self::Any,
+            // Nothing recorded, or removed since.
+            (None, None | Some(None)) => Self::default(),
+            _ => Self::Only(seen.flatten().chain(recorded).collect()),
+        }
+    }
+
     /// Whether the file `file_name` in the avatar folder may stand for `id`.
     pub fn allows(&self, file_name: &str, id: i64) -> bool {
         let Some(stem) = file_name.strip_suffix(".jpg") else {
@@ -196,7 +334,11 @@ impl Database {
     /// so nothing is served. Archives without these rows keep `Any`. When
     /// either read fails, no id may use any file: a failure is not an empty
     /// history.
-    pub async fn avatar_photos(&self, pairs: &[(i32, i64)]) -> HashMap<(i32, i64), AvatarPhotos> {
+    pub async fn avatar_photos(
+        &self,
+        pairs: &[(i32, i64)],
+        source: SenderSource,
+    ) -> HashMap<(i32, i64), AvatarPhotos> {
         let mut rules = HashMap::new();
         if pairs.is_empty() {
             return rules;
@@ -216,31 +358,20 @@ impl Database {
         let (Ok(recorded), Ok(sightings)) = (recorded, sightings) else {
             return pairs
                 .iter()
-                .map(|&key| (key, AvatarPhotos::Only(HashSet::new())))
+                .map(|&key| (key, AvatarPhotos::default()))
                 .collect();
         };
         let recorded: HashMap<_, _> = recorded
             .into_iter()
             .filter_map(|(account, id, photo)| Some(((account, id), photo?)))
             .collect();
-        // Newest sighting first per key, then the photo ids it saw.
-        let mut seen = HashMap::<(i32, i64), (Option<i64>, HashSet<i64>)>::new();
+        let mut seen = HashMap::<(i32, i64), Vec<Option<i64>>>::new();
         for (account, id, photo) in sightings {
-            seen.entry((account, id))
-                .or_insert((photo, HashSet::new()))
-                .1
-                .extend(photo);
+            seen.entry((account, id)).or_default().push(photo);
         }
         for &key in pairs {
-            let rule = match (recorded.get(&key), seen.get(&key)) {
-                (None, None) => AvatarPhotos::Any,
-                (None, Some((None, _))) => AvatarPhotos::Only(HashSet::new()),
-                (photo, sighted) => {
-                    let mut only = sighted.map(|(_, s)| s.clone()).unwrap_or_default();
-                    only.extend(photo);
-                    AvatarPhotos::Only(only)
-                }
-            };
+            let sighted = seen.get(&key).into_iter().flatten().copied();
+            let rule = AvatarPhotos::of(source, recorded.get(&key).copied(), sighted);
             rules.insert(key, rule);
         }
         rules

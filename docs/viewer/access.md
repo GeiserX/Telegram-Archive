@@ -120,7 +120,7 @@ The master login manages accounts in the viewer itself. Open the main menu, **Ad
 | Password | At least 8 characters. When editing, leave it empty to keep the current one. |
 | Allowed chats | The chats this user may open, as a list with a filter field on top and a count of the chats you ticked. |
 | Allowed accounts | **All accounts**, or only the Telegram accounts you tick. Ticking none means the user sees no chats. |
-| Active | Switch it off to block the account without deleting it. |
+| Active | Switch it off to block the account without deleting it. A switched-off account cannot sign in: password sign-in shows "Invalid username or password" (HTTP 401 `Invalid credentials`), the same as a wrong password, so the message does not reveal that the account exists. A proxy identity whose viewer account is switched off receives HTTP 403 `Account disabled`. |
 | Allow downloads | Switch it off to make this a [no-download login](#no-download-logins). |
 
 ![Admin settings with the viewer accounts](../images/screenshots/admin-settings.png)
@@ -216,11 +216,13 @@ A grant that is not set means no restriction. A grant set to an empty list denie
 
 A restricted user never learns about accounts outside its grant. The account list and the account tags on messages hide them, and the statistics are recomputed from that user's own chats.
 
+In an archive with more than one account, a restricted user and a share link see the sender details that the message's own account stored. That is the name kept with the message, or else the name, username and deletion date of that account's private chat with the sender. The viewer shows a profile photo only when that account recorded it, and initials otherwise. An unrestricted login still sees the newest details the archive holds for each sender.
+
 Numeric chat and sender ids stay visible to every login. See [What logged-in users can see](exposing.md#what-logged-in-users-can-see).
 
 ## Anonymous mode
 
-`ALLOW_ANONYMOUS_VIEWER=true` opens the viewer to anyone who can reach it. The value must be `true`, in any letter case. Other values such as `1` or `yes` leave it off. It takes effect only when neither the master login nor proxy identity is configured.
+`ALLOW_ANONYMOUS_VIEWER=true` opens the viewer to anyone who can reach it. Set `true` or `false`, in any letter case. With `1`, `yes` or `on`, 10.0 stops at start with `9.x read this value as false; set true or false explicitly`. It takes effect only when neither the master login nor proxy identity is configured.
 
 Every visitor is logged in as a read-only user named `anonymous` without master rights. It can read every chat allowed by `DISPLAY_CHAT_IDS` and download files. It can also subscribe to push notifications and ask for a voice transcript, which queues a transcription. Transcript asks are limited per client IP by `TRANSCRIPTION_ASK_RATE_LIMIT`, and `TRANSCRIPTION_ASK_MAX_OPEN` caps how many asked files may wait at once. A file that was already transcribed or skipped is not queued again. See [Voice transcription](../configuration/transcription.md#the-button).
 
@@ -270,7 +272,16 @@ With the `email` claim, an address is refused only when the provider sends `emai
 !!! danger "The provider decides who may sign in"
     The viewer does not keep its own list of who may sign in. Every identity the issuer authenticates gets an account, so the provider's access policy for this client is the only gate: an Authentik application policy, a Keycloak client role, a Cloudflare Access policy or a Google Workspace app set to Internal. With a public issuer such as `https://accounts.google.com` and `OIDC_DEFAULT_ACCESS=all`, anyone with an account at that provider can read every chat.
 
-The viewer reads the ID token straight from the provider's token endpoint over TLS and does not check its signature. It does check issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie.
+In 10.0, the viewer checks the ID token signature in addition to issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie. Your provider must advertise `jwks_uri` together with `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, sign with `HS256` using an `OIDC_CLIENT_SECRET` of at least 32 bytes (32 ASCII characters) (9.15.1 did not verify the ID token signature and accepted providers without those fields or with shorter secrets).
+
+10.0 is also stricter about the content of the ID token than 9.x:
+
+- `sub` and `iat` are required.
+- `iss` must match the issuer in the provider's discovery document exactly, a final `/` included. In `OIDC_ISSUER` itself a final `/` makes no difference.
+- `azp`, when present, must be the client id of the viewer. 9.x checked it only in a token with several audiences.
+- The standard claims must have the types of the OpenID Connect specification, even when the viewer does not use them. For example, `amr` is a list, `address` is an object, and `email_verified` is `true` or `false`. The times `exp`, `iat`, `auth_time` and `updated_at` may be a number of seconds or a date text such as `2026-06-01T05:59:55Z`.
+
+The usual providers follow these rules. If a sign-in that worked in 9.x fails, compare the provider's ID token with the list.
 
 ## The audit log
 

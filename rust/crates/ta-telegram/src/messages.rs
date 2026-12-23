@@ -1,4 +1,4 @@
-use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, cache, retry::Call, tl};
+use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, retry::Call, tl};
 use grammers_session::types::PeerKind;
 use std::time::Duration;
 use tl::{
@@ -130,7 +130,7 @@ impl Backup<'_> {
             Messages::ChannelMessages(r) => (&r.users, &r.chats),
             Messages::NotModified(_) => return Ok(()),
         };
-        cache(self.session, users, chats).await
+        self.cache(users, chats).await
     }
 
     pub async fn lookup(&self, peer: PeerRef, ids: &[i32]) -> Result<Lookup> {
@@ -179,7 +179,7 @@ impl Backup<'_> {
                     id: vec![peer.into()],
                 })
                 .await?;
-            cache(self.session, &users, &[]).await?;
+            self.cache(&users, &[]).await?;
             users
         } else {
             // Only a channel's messages are read through its access hash.

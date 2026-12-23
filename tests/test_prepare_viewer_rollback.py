@@ -10,6 +10,8 @@ import base64
 import hashlib
 import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -531,3 +533,91 @@ async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, ca
     )
     assert database.read_bytes() == database_before
     assert journal.read_bytes() == journal_before
+
+
+# 9.x calls load_dotenv() when telegram_archive/config.py is imported
+# (telegram_archive/config.py:25 in 9.14.2 to 9.16.2). python-dotenv looks for
+# .env from the directory of that file upwards, and a variable already set in
+# the environment wins. The native rollback runs the script from the restored
+# project folder, next to that .env.
+
+
+def _native_project(tmp_path, archive, env_lines):
+    """A restored 9.x checkout: telegram_archive/ and .env, plus a copy of the archive."""
+    import sqlite3
+
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite paths only")
+    project = tmp_path / "project"
+    (project / "telegram_archive").mkdir(parents=True)
+    (project / "telegram_archive" / "__init__.py").write_text("")
+    backups = tmp_path / "data" / "backups"
+    backups.mkdir(parents=True)
+    copy = backups / "telegram_backup.db"
+    source, target = sqlite3.connect(url.split(":///", 1)[1]), sqlite3.connect(copy)
+    source.backup(target)
+    source.close(), target.close()
+    assert _sessions_in(copy) == 3
+    (project / ".env").write_text("".join(f"{line}\n" for line in env_lines(backups)))
+    return project, copy
+
+
+def _run_main(project, **extra):
+    """Run the script as the guide does: python ../ta-rollback/<script> --revoke-all."""
+    env = {name: value for name, value in os.environ.items() if name not in _DB_ENV}
+    env["PYTHONPATH"] = str(project)
+    env.update(extra)
+    return subprocess.run(
+        [sys.executable, str(_SCRIPT), "--revoke-all"],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+async def test_main_reads_the_env_file_the_viewer_reads(archive, tmp_path):
+    project, copy = _native_project(tmp_path, archive, lambda backups: [f"BACKUP_PATH={backups}"])
+
+    result = _run_main(project)
+
+    assert result.returncode == 0, result.stderr
+    assert _sessions_in(copy) == 0
+
+
+async def test_exported_settings_win_over_the_env_file(archive, tmp_path):
+    project, copy = _native_project(tmp_path, archive, lambda backups: [f"BACKUP_PATH={tmp_path / 'absent'}"])
+
+    result = _run_main(project, BACKUP_PATH=str(copy.parent))
+
+    assert result.returncode == 0, result.stderr
+    assert _sessions_in(copy) == 0
+    assert not (tmp_path / "absent").exists()
+
+
+def test_env_file_search_starts_where_the_viewer_starts():
+    import telegram_archive.config
+
+    assert rollback._viewer_dotenv_dir() == os.path.dirname(os.path.abspath(telegram_archive.config.__file__))
+
+
+def test_env_file_search_starts_in_the_project_folder_without_a_9x_package(monkeypatch, tmp_path):
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    monkeypatch.chdir(tmp_path)
+    assert rollback._viewer_dotenv_dir() == os.getcwd()
+
+
+def test_help_names_the_9x_release_you_ran_before():
+    """The rollback target is the 9.x release run before 10.0, not only 9.14.2."""
+    module_doc, url_doc = rollback.__doc__, rollback.resolve_database_url.__doc__
+    assert "9.x release you ran before" in module_doc.splitlines()[0]
+    assert "9.14.2 or later" in module_doc
+    for doc in (module_doc, url_doc):
+        assert "to 9.14.2." not in doc
+        assert "restored 9.14.2" not in doc
+        assert "the 9.14.2 viewer" not in doc

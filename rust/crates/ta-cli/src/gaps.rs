@@ -501,7 +501,20 @@ impl<S: Source> Scan<'_, S> {
             usize::try_from(self.config.base.batch_size.max(1)).map_err(|_| Error::Invalid)?;
         let mut batch = Batch::default();
         while after < before.saturating_sub(1) {
-            let page = self.source.page(peer, after, before).await?;
+            let mut page = self.source.page(peer, after, before).await?;
+            let unnamed = ta_capture::unnamed_forwards(&page.messages, &page.names);
+            if !unnamed.is_empty() {
+                let session = self.source.session_names(&unnamed).await;
+                let account = self.archive.account_id();
+                ta_capture::name_forwards(
+                    self.db,
+                    account,
+                    &mut page.messages,
+                    &page.names,
+                    &session,
+                )
+                .await;
+            }
             let mut last = after;
             for mut raw in page.messages {
                 let id = raw.id();

@@ -11,6 +11,8 @@ INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id,phone) VAL
  (1,-7,'other','private','Other',0,'hidden'),
  (2,-7,'mine','private','Café Room!',0,'hidden'),
  (2,-8,'sibling','private','Sibling',0,'hidden');
+INSERT INTO chats(account_id,id,ref,type,first_name,last_name,username,last_synced_message_id) VALUES
+ (2,4,'sender','private','Test','Sender','handle',0);
 INSERT INTO users(id,first_name,last_name,username,is_bot) VALUES(4,'Test','Sender','handle',0);
 INSERT INTO users(id,is_bot) VALUES(5,0),(6,0);
 INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,is_outgoing,is_pinned,created_at,raw_data) VALUES
@@ -70,7 +72,19 @@ fn viewer() -> Principal {
     }
 }
 
+fn limits() -> Limits {
+    Limits {
+        places: Arc::new(Semaphore::new(3)),
+        wait: Duration::from_millis(100),
+        piece: Duration::from_secs(60),
+    }
+}
+
 fn app(db: &Database, root: &FilePath) -> Router {
+    limited(db, root, limits())
+}
+
+fn limited(db: &Database, root: &FilePath, limits: Limits) -> Router {
     routes(
         db.clone(),
         media::Settings {
@@ -78,6 +92,7 @@ fn app(db: &Database, root: &FilePath) -> Router {
             cache: Some(root.join("thumbs")),
             timezone: jiff::tz::TimeZone::UTC,
         },
+        limits,
     )
 }
 
@@ -493,15 +508,153 @@ async fn late_failures_abort_body() {
 async fn bounded_writes_stop_on_disconnect() {
     let (tx, mut rx) = mpsc::channel(2);
     let writer = tokio::task::spawn_blocking(move || {
-        let mut output = Output(tx);
+        let mut output = Output(tx, Duration::from_secs(60), false);
         output.write_all(&vec![1; ta_export::CHUNK * 5])
     });
-    assert_eq!(rx.recv().await.unwrap().len(), ta_export::CHUNK);
+    assert_eq!(rx.recv().await.unwrap().len(), PIECE);
     drop(rx);
     assert_eq!(
         writer.await.unwrap().unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
+}
+
+/// A file archive whose export is larger than what waits for a client. Its
+/// texts do not compress.
+async fn crowded(dir: &FilePath, limits: &Limits) -> (Database, Router) {
+    let url = format!("sqlite:///{}", dir.join("archive.db").display());
+    let db = Database::connect(&url).await.unwrap();
+    seed(&db).await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query(
+        "WITH RECURSIVE n(id) AS (SELECT 10 UNION ALL SELECT id+1 FROM n WHERE id<400)
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         SELECT 2,-7,id,'2025-02-03 00:00:00',hex(randomblob(500)),0,0 FROM n",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let router = limited(&db, dir, limits.clone()).layer(Extension(viewer()));
+    (db, router)
+}
+
+const JSON: &str = "mine/export";
+const HTML: &str = "mine/export?format=html";
+
+async fn piece(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+    use axum::body::HttpBody;
+    let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await?;
+    Some(frame.map(|f| f.into_data().unwrap()))
+}
+
+/// Starts an export and takes only its first piece.
+async fn stalled(router: &Router, path: &str) -> Body {
+    let response = request(router, path).await;
+    assert_eq!(response.status(), 200, "{path}");
+    let mut body = response.into_body();
+    piece(&mut body).await.unwrap().unwrap();
+    body
+}
+
+async fn refused(router: &Router, path: &str) {
+    let response = request(router, path).await;
+    assert_eq!(response.status(), 503, "{path}");
+    assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+    let kind = &response.headers()[header::CONTENT_TYPE];
+    assert_eq!(kind, "text/plain; charset=utf-8");
+    assert!(bytes(response).await.starts_with(b"Too many exports"));
+}
+
+async fn all_free(limits: &Limits) {
+    timeout(Duration::from_secs(20), async {
+        while limits.places.available_permits() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a place was not given back");
+}
+
+#[tokio::test]
+async fn json_and_html_exports_share_three_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = limits();
+    let (db, router) = crowded(dir.path(), &limits).await;
+    let mut open = Vec::new();
+    for path in [JSON, HTML, JSON] {
+        open.push(stalled(&router, path).await);
+    }
+    for path in [JSON, HTML] {
+        refused(&router, path).await;
+    }
+    // A client that leaves gives its place back.
+    open.pop();
+    let free = timeout(Duration::from_secs(20), limits.places.acquire());
+    drop(free.await.unwrap().unwrap());
+    drop(open);
+    all_free(&limits).await;
+    // So does an export that ends, and a request that gets no export.
+    for path in [JSON, HTML] {
+        let response = request(&router, path).await;
+        assert!(to_bytes(response.into_body(), usize::MAX).await.is_ok());
+        all_free(&limits).await;
+    }
+    assert_eq!(request(&router, "other/export").await.status(), 404);
+    all_free(&limits).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn an_export_ends_when_its_client_takes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        piece: Duration::from_secs(3),
+        ..limits()
+    };
+    let (db, router) = crowded(dir.path(), &limits).await;
+    for path in [JSON, HTML] {
+        let start = std::time::Instant::now();
+        let mut body = stalled(&router, path).await;
+        all_free(&limits).await;
+        // One limit, not a second one for what was still in a buffer.
+        let waited = start.elapsed();
+        assert!(waited < limits.piece * 2, "{path}: {waited:?}");
+        // The client sees that the file is not complete.
+        let end = loop {
+            match piece(&mut body).await {
+                Some(Ok(_)) => {}
+                end => break end,
+            }
+        };
+        assert!(matches!(end, Some(Err(_))), "{path}");
+    }
+    db.close().await;
+}
+
+/// The limit is for one piece, so the export can last much longer.
+#[tokio::test]
+async fn a_slow_client_that_keeps_reading_gets_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        piece: Duration::from_secs(2),
+        ..limits()
+    };
+    let (db, router) = crowded(dir.path(), &limits).await;
+    let whole = to_bytes(request(&router, JSON).await.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let mut body = request(&router, JSON).await.into_body();
+    let (mut slow, start) = (Vec::new(), std::time::Instant::now());
+    while let Some(piece) = piece(&mut body).await {
+        slow.extend_from_slice(&piece.unwrap());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(start.elapsed() > limits.piece, "{:?}", start.elapsed());
+    let messages = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["messages"].clone();
+    assert_eq!(messages(&slow), messages(&whole));
+    db.close().await;
 }
 
 #[tokio::test]

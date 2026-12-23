@@ -129,6 +129,28 @@ async fn shutdown_signal() -> Result<(), &'static str> {
         .map_err(|_| "Cannot listen for viewer shutdown")
 }
 
+/// The data that may wait unsent in one connection. Without this limit Linux
+/// grows the buffer to several megabytes and asks for more only when a large
+/// part of it is gone. A slow client then seems to take nothing for longer
+/// than an export waits.
+#[cfg(target_os = "linux")]
+const UNSENT: u32 = 128 * 1024;
+
+async fn listen(host: &str, port: u16) -> Result<TcpListener, String> {
+    let listener = TcpListener::bind((host, port))
+        .await
+        .map_err(|e| format!("Cannot bind viewer address {host}:{port}: {e}"))?;
+    // Every accepted connection takes the option over from the listener.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = socket2::SockRef::from(&listener).set_tcp_notsent_lowat(UNSENT) {
+        ta_db::viewer_log::warn(format_args!(
+            "Could not limit the unsent data of a connection ({error}). \
+             A chat export to a slow client can end early."
+        ));
+    }
+    Ok(listener)
+}
+
 async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     ta_config::environment::load().map_err(|_| "Invalid archive settings")?;
     let host = ta_config::environment::var("VIEWER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
@@ -172,9 +194,7 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     // Nothing is served until the check has committed.
     let transcripts = ta_viewer_transcripts::router(db.clone())?;
     let transcript_callback = ta_viewer_transcripts::public_router(db.clone())?;
-    let listener = TcpListener::bind((host.trim(), port))
-        .await
-        .map_err(|e| format!("Cannot bind viewer address {}:{port}: {e}", host.trim()))?;
+    let listener = listen(host.trim(), port).await?;
     start_statistics(&db, &settings).await?;
     let prepared = ta_viewer_events::prepare(db.clone()).await?;
     // Committed before push delivery starts and before any request is answered.
@@ -260,6 +280,72 @@ async fn start_statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_connections_limit_their_unsent_data() {
+        let listener = listen("127.0.0.1", 0).await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(client, listener.accept());
+        let (_client, (accepted, _)) = (client.unwrap(), accepted.unwrap());
+        let limit = socket2::SockRef::from(&accepted).tcp_notsent_lowat();
+        assert_eq!(limit.unwrap(), UNSENT);
+    }
+
+    /// The body ends early, as an export does, when one piece waits too long.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_client_that_keeps_reading_never_seems_to_stand_still() {
+        use axum::body::{Body, Bytes};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PIECE: usize = 8 * 1024;
+        const SIZE: usize = 640 * PIECE;
+        async fn download() -> Body {
+            let (sender, mut pieces) = tokio::sync::mpsc::channel(2);
+            tokio::spawn(async move {
+                for _ in 0..SIZE / PIECE {
+                    let piece = Bytes::from_static(&[0; PIECE]);
+                    if sender
+                        .send_timeout(piece, Duration::from_secs(2))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            Body::from_stream(async_stream::stream! {
+                while let Some(piece) = pieces.recv().await {
+                    yield Ok::<_, std::io::Error>(piece);
+                }
+            })
+        }
+
+        let listener = listen("127.0.0.1", 0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(download));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(128 * 1024).unwrap();
+        let mut client = socket.connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: viewer.invalid\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // 400 kB each second.
+        let (mut taken, mut part) = (0, vec![0; 40_000]);
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            match client.read(&mut part).await.unwrap() {
+                0 => break,
+                n => taken += n,
+            }
+        }
+        assert!(taken > SIZE, "the client got {taken} of {SIZE} bytes");
+        server.abort();
+    }
 
     #[test]
     fn daily_statistics_refresh_at_the_configured_local_hour() {

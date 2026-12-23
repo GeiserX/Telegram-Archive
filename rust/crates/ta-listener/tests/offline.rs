@@ -3399,3 +3399,140 @@ async fn listener_stores_the_sender_name_the_receiving_account_saw() {
         [Some("Testa".into()), None, Some("Testa".into()), None]
     );
 }
+
+// Two accounts store the same group. Only the second one's updates carry the
+// person's name, and that fills the shared `users` row. What the first one
+// stores before and after it names nobody.
+async fn stored_texts_name_only_whom_the_update_names(db: Database) {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[("INCLUDE_CHAT_IDS", "-11")]);
+    let scope = || cfg.for_account(1).unwrap();
+    let mut plain = Listener::open(db.clone(), scope(), 100).await.unwrap();
+    let mut named = Listener::open(db.clone(), scope(), 200).await.unwrap();
+    let person = || {
+        let mut bytes = Vec::new();
+        bytes.extend((2i32 | 4).to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(7i64.to_bytes());
+        bytes.extend("Known".to_string().to_bytes());
+        bytes.extend("Person".to_string().to_bytes());
+        t::User::from_bytes(&bytes).unwrap()
+    };
+    let user = |id| e::Peer::User(t::PeerUser { user_id: id });
+    let updates = |first: i32| {
+        let service = |id, action| {
+            t::UpdateNewMessage {
+                message: t::MessageService {
+                    out: false,
+                    mentioned: false,
+                    media_unread: false,
+                    reactions_are_possible: false,
+                    silent: false,
+                    post: false,
+                    legacy: false,
+                    id,
+                    from_id: Some(user(9)),
+                    peer_id: e::Peer::Chat(t::PeerChat { chat_id: 11 }),
+                    saved_peer_id: None,
+                    reply_to: None,
+                    date: 40,
+                    action,
+                    reactions: None,
+                    ttl_period: None,
+                }
+                .into(),
+                pts: 1,
+                pts_count: 1,
+            }
+            .into()
+        };
+        let mut sent = msg(-11, first, "hello");
+        sent.from_id = Some(user(7));
+        let mut forward = msg(-11, first + 1, "passed on");
+        forward.from_id = Some(user(9));
+        let mut header = t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        header.from_id = Some(user(7));
+        forward.fwd_from = Some(header.into());
+        let mut edited = forward.clone();
+        edited.message = "passed on again".into();
+        vec![
+            new(sent),
+            new(forward),
+            edit(edited, 50),
+            service(
+                first + 2,
+                t::MessageActionChatAddUser { users: vec![7] }.into(),
+            ),
+            service(
+                first + 3,
+                t::MessageActionChatDeleteUser { user_id: 7 }.into(),
+            ),
+        ]
+    };
+    plain.apply(&mut Offline, &batch(updates(1))).await.unwrap();
+    let mut known = batch(updates(1));
+    known.1.push(person().into());
+    named.apply(&mut Offline, &known).await.unwrap();
+    plain
+        .apply(&mut Offline, &batch(updates(11)))
+        .await
+        .unwrap();
+
+    type Row = (i64, Option<String>, Option<String>, Option<String>);
+    const ROWS: &str = "SELECT id,sender_name,text,raw_data FROM messages
+        WHERE account_id=$1 ORDER BY id";
+    let rows = async |account: i32| -> Vec<Row> {
+        match &db {
+            Database::Sqlite(p) => sqlx::query_as(ROWS).bind(account).fetch_all(p).await,
+            Database::Postgres(p) => sqlx::query_as(ROWS).bind(account).fetch_all(p).await,
+        }
+        .unwrap()
+    };
+    const SHARED: &str = "SELECT first_name FROM users WHERE id=7";
+    let shared: String = match &db {
+        Database::Sqlite(p) => sqlx::query_scalar(SHARED).fetch_one(p).await,
+        Database::Postgres(p) => sqlx::query_scalar(SHARED).fetch_one(p).await,
+    }
+    .unwrap();
+    assert_eq!(shared, "Known");
+    let texts = |rows: &[Row]| {
+        rows.iter()
+            .map(|row| (row.0, row.1.clone(), row.2.clone().unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let stored = rows(named.account_id()).await;
+    let name = Some("Known Person".to_owned());
+    assert_eq!(
+        texts(&stored),
+        [
+            (1, name, "hello".into()),
+            (2, None, "passed on again".into()),
+            (3, None, "Known Person was added to the group".into()),
+            (4, None, "Known Person was removed from the group".into()),
+        ]
+    );
+    let stored = rows(plain.account_id()).await;
+    let expected = [1, 11].map(|first| {
+        [
+            (first, None, "hello".into()),
+            (first + 1, None, "passed on again".into()),
+            (first + 2, None, "Someone was added to the group".into()),
+            (first + 3, None, "Someone was removed from the group".into()),
+        ]
+    });
+    assert_eq!(texts(&stored), expected.concat());
+    for (id, _, _, raw) in stored {
+        let raw = raw.unwrap_or_default();
+        assert!(
+            !raw.contains("Known") && !raw.contains("forward_from_name"),
+            "{id} {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sqlite_stored_texts_name_only_whom_the_update_names() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    stored_texts_name_only_whom_the_update_names(db).await;
+}

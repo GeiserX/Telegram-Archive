@@ -70,7 +70,8 @@ pub(super) async fn search(
         .filter(|r| !r.removed)
         .map(|r| (r.chat_account_id, r.chat_id))
         .collect();
-    let rules = db.avatar_photos(&chats).await;
+    let source = db.sender_source(user.scope.limited()).await;
+    let rules = db.avatar_photos(&chats, source).await;
     let avatars = cache
         .lookup(
             rows.iter()

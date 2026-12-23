@@ -3,7 +3,7 @@ use axum::http::{HeaderMap, header::COOKIE};
 use sqlx::{FromRow, Result};
 use std::collections::BTreeSet;
 use ta_db::{Claimant, PushOwner};
-use ta_scope::{ChatScope, Principal};
+use ta_scope::{ChatScope, Limited, Principal};
 
 #[derive(FromRow, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct Chat {
@@ -72,6 +72,10 @@ impl Access {
 
     pub fn allows(&self, chat: &Chat) -> bool {
         self.scopes.iter().all(|s| chat.allowed(s))
+    }
+
+    pub fn limited(&self) -> Limited {
+        Limited::of(&self.scopes)
     }
 }
 
@@ -279,8 +283,19 @@ impl App {
     // Whether the owner of a push channel, named by its username, may still
     // receive this chat.
     pub async fn owner_allows(&self, name: &str, chat: &Chat) -> Result<bool> {
+        let scopes = self.owner_scopes(name).await?;
+        Ok(scopes.is_some_and(|scopes| scopes.iter().all(|s| chat.allowed(s))))
+    }
+
+    // The grants the owner of a push channel holds now, or `None` when nobody
+    // owns the channel. A channel without a name keeps its delivery but has
+    // no login behind it, so it has no scope to show.
+    pub async fn owner_scopes(&self, name: &str) -> Result<Option<Vec<ChatScope>>> {
         let rows = match self.push_owner(name).await? {
-            PushOwner::Owner(Claimant::Configured) => return Ok(true),
+            PushOwner::Owner(Claimant::Configured) if name.is_empty() => return Ok(Some(vec![])),
+            PushOwner::Owner(Claimant::Configured) => {
+                return Ok(Some(vec![ChatScope::from_columns([], None, None, false)]));
+            }
             PushOwner::Owner(Claimant::Viewer) => query!(
                 &self.db,
                 fetch_all,
@@ -297,19 +312,8 @@ impl App {
                  FROM viewer_tokens WHERE id=$1 AND is_revoked=0",
                 id
             )?,
-            PushOwner::Collision(_) | PushOwner::Nobody => return Ok(false),
+            PushOwner::Collision(_) | PushOwner::Nobody => return Ok(None),
         };
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let mut access = Access {
-            scopes: vec![],
-            no_download: false,
-            source: None,
-        };
-        for row in rows {
-            access.add(row);
-        }
-        Ok(access.allows(chat))
+        Ok((!rows.is_empty()).then(|| rows.iter().map(Grant::scope).collect()))
     }
 }

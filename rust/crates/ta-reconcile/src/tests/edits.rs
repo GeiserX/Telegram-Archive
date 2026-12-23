@@ -357,3 +357,39 @@ async fn only_an_edit_with_a_different_known_file_can_replace_media() {
         [("old".into(), "201".into(), "webpage".into(), "202".into())]
     );
 }
+
+// The shared `users` row names the origin of a forward. An edit re-check
+// renders the text again without it, and keeps the origin an account stored.
+pub(super) async fn an_edit_recheck_adds_no_name(db: Database) {
+    const SEED: &str = "INSERT INTO users(id,first_name,is_bot) VALUES(7,'Shared',0);
+        UPDATE messages SET raw_data='{\"forward_from_name\":\"Own\"}' WHERE account_id=2;
+        UPDATE messages SET raw_data='{}' WHERE account_id=1;";
+    const ROWS: &str =
+        "SELECT text,raw_data FROM messages WHERE account_id=$1 AND chat_id=42 AND id=1";
+    match &db {
+        Database::Sqlite(p) => sqlx::raw_sql(SEED).execute(p).await.map(drop),
+        Database::Postgres(p) => sqlx::raw_sql(SEED).execute(p).await.map(drop),
+    }
+    .unwrap();
+    for (account, owner, name) in [(1, 10, None), (2, 20, Some("Own"))] {
+        let store = Store::new(&db, account, owner).await.unwrap();
+        let mut m = message(1, "passed on again");
+        let mut header = t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        header.from_id = Some(PeerId::user(7).unwrap().into());
+        m.fwd_from = Some(header.into());
+        assert_eq!(sync(&store, &Synthetic::default(), m).await, 1);
+        let (text, raw): (String, String) = match &db {
+            Database::Sqlite(p) => sqlx::query_as(ROWS).bind(account).fetch_one(p).await,
+            Database::Postgres(p) => sqlx::query_as(ROWS).bind(account).fetch_one(p).await,
+        }
+        .unwrap();
+        let raw: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(text, "passed on again");
+        assert_eq!(raw["forward_from_name"].as_str(), name);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_edit_recheck_adds_no_name() {
+    an_edit_recheck_adds_no_name(fixture().await.0).await;
+}

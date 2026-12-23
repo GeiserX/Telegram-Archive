@@ -45,6 +45,8 @@ struct Fake {
     downloads: Mutex<Vec<i64>>,
     /// The first downloads fail with these errors, in order.
     download_errors: Mutex<VecDeque<Error>>,
+    /// What the account's own session knows people as.
+    session: ta_capture::Names,
 }
 
 impl ta_assets::map::Source for Fake {
@@ -64,6 +66,9 @@ impl ta_assets::map::Source for Fake {
 impl Source for Fake {
     async fn rich(&self, _: PeerRef, _: i32) -> ta_telegram::Result<Vec<e::Message>> {
         Ok(vec![])
+    }
+    async fn session_names(&self, _: &[i64]) -> ta_capture::Names {
+        self.session.clone()
     }
     async fn resolve(&self, chat: i64) -> std::result::Result<Entity, Fault> {
         self.resolved.lock().unwrap().push(chat);
@@ -133,8 +138,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new(ids: &[i64]) -> Self {
+        Self::on(Database::connect("sqlite::memory:").await.unwrap(), ids).await
+    }
+
+    async fn on(db: Database, ids: &[i64]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
         let mut config = Config::from_map([
             ("BATCH_SIZE", "2"),
@@ -164,11 +172,23 @@ impl Fixture {
     }
 
     async fn seed(&self, account: i32, chat: i64, ids: &[i64]) {
-        sqlx::query("INSERT INTO chats(account_id,id,type,ref,last_synced_message_id) VALUES($1,$2,'private',$3,73)")
-            .bind(account).bind(chat).bind(format!("fixture-{account}-{chat}")).execute(self.pool()).await.unwrap();
-        for &id in ids {
-            sqlx::query("INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES($1,$2,$3,CURRENT_TIMESTAMP,0,1)")
-                .bind(account).bind(chat).bind(id).execute(self.pool()).await.unwrap();
+        macro_rules! seed {
+            ($pool:expr) => {
+                sqlx::query("INSERT INTO chats(account_id,id,type,ref,last_synced_message_id) VALUES($1,$2,'private',$3,73)")
+                    .bind(account).bind(chat).bind(format!("fixture-{account}-{chat}")).execute($pool).await.unwrap();
+                for &id in ids {
+                    sqlx::query("INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES($1,$2,$3,CURRENT_TIMESTAMP,0,1)")
+                        .bind(account).bind(chat).bind(id).execute($pool).await.unwrap();
+                }
+            };
+        }
+        match &self.db {
+            Database::Sqlite(pool) => {
+                seed!(pool);
+            }
+            Database::Postgres(pool) => {
+                seed!(pool);
+            }
         }
     }
 
@@ -315,6 +335,51 @@ async fn every_counted_error_of_a_gap_fill_is_one_line() {
     ];
     assert_eq!(lines, expected);
     assert_eq!(report.errors, expected.len());
+}
+
+/// The gap fill names a forward by the same rule as the backup.
+#[tokio::test]
+async fn a_recovered_forward_takes_only_a_name_that_its_account_knows() {
+    let f = Fixture::new(&[1, 5]).await;
+    f.seed(1, 21, &[]).await;
+    f.seed(2, 23, &[]).await;
+    sqlx::raw_sql(
+        "UPDATE chats SET first_name='Own Contact' WHERE id=21;
+         UPDATE chats SET first_name='Foreign' WHERE id=23;
+         INSERT INTO users(id,first_name,is_bot) VALUES(21,'Shared',0),(22,'Shared',0),(23,'Shared',0);",
+    )
+    .execute(f.pool())
+    .await
+    .unwrap();
+    let forward = |id, user| {
+        let mut header = t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        header.from_id = Some(PeerId::user(user).unwrap().into());
+        let mut m = message(id);
+        m.fwd_from = Some(header.into());
+        m.into()
+    };
+    let mut found = page(&[], None).unwrap();
+    found.messages = vec![forward(2, 21), forward(3, 22), forward(4, 23)];
+    let mut scan = f.scan([(1, 5, Ok(found))]);
+    scan.source.session = [(22, "Session Only".to_owned())].into();
+    let report = scan.run(Some(CHAT)).await.unwrap();
+    assert_eq!((report.total_recovered, report.errors), (3, 0));
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT raw_data FROM messages WHERE account_id=1 AND id BETWEEN 2 AND 4 ORDER BY id",
+    )
+    .fetch_all(f.pool())
+    .await
+    .unwrap();
+    let names: Vec<_> = rows
+        .iter()
+        .map(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw).unwrap()["forward_from_name"].take()
+        })
+        .collect();
+    assert_eq!(
+        serde_json::json!(names),
+        serde_json::json!(["Own Contact", "Session Only", null])
+    );
 }
 
 #[tokio::test]
@@ -3190,4 +3255,86 @@ async fn a_gap_fill_empties_no_field_that_a_partial_user_lacks() {
 async fn a_gap_fill_empties_no_field_that_a_partial_user_lacks_on_postgres() {
     let (_cluster, db) = people::postgres().await;
     people_of_a_gap(db).await;
+}
+
+// The shared `users` row names the person. A recovered message takes names
+// from its own page only.
+async fn recovered_texts_name_only_whom_the_page_names(open: impl AsyncFn() -> Database) {
+    for (names, text) in [
+        (vec![], "Someone was added to the group"),
+        (
+            vec![(7, "Known Person".to_string())],
+            "Known Person was added to the group",
+        ),
+    ] {
+        let f = Fixture::on(open().await, &[1, 4]).await;
+        const SHARED: &str = "INSERT INTO users(id,first_name,is_bot) VALUES(7,'Shared',0)";
+        match &f.db {
+            Database::Sqlite(p) => sqlx::query(SHARED).execute(p).await.map(drop),
+            Database::Postgres(p) => sqlx::query(SHARED).execute(p).await.map(drop),
+        }
+        .unwrap();
+        let mut found = page(&[2], None).unwrap();
+        let mut forwarded = message(2);
+        let mut header = t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        header.from_id = Some(PeerId::user(7).unwrap().into());
+        forwarded.fwd_from = Some(header.into());
+        let service = t::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id: 3,
+            from_id: Some(PeerId::user(9).unwrap().into()),
+            peer_id: PeerId::user(CHAT).unwrap().into(),
+            saved_peer_id: None,
+            reply_to: None,
+            date: 123,
+            action: t::MessageActionChatAddUser { users: vec![7] }.into(),
+            reactions: None,
+            ttl_period: None,
+        };
+        found.messages = vec![forwarded.into(), e::Message::Service(service)];
+        found.names = names.into_iter().collect();
+        let report = f.scan([(1, 4, Ok(found))]).run(None).await.unwrap();
+        assert_eq!((report.total_recovered, report.errors), (2, 0));
+        const ROWS: &str = "SELECT text,raw_data FROM messages WHERE id IN (2,3) ORDER BY id";
+        let rows: Vec<(String, String)> = match &f.db {
+            Database::Sqlite(p) => sqlx::query_as(ROWS).fetch_all(p).await,
+            Database::Postgres(p) => sqlx::query_as(ROWS).fetch_all(p).await,
+        }
+        .unwrap();
+        assert_eq!(rows[1].0, text);
+        assert!(!format!("{rows:?}").contains("Shared"));
+    }
+}
+
+#[tokio::test]
+async fn sqlite_recovered_texts_name_only_whom_the_page_names() {
+    recovered_texts_name_only_whom_the_page_names(async || {
+        Database::connect("sqlite::memory:").await.unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL cluster from ci/integration.sh"]
+async fn postgres_recovered_texts_name_only_whom_the_page_names() {
+    let socket = std::env::var("TA_CLI_IDENTITY_TEST_SOCKET").unwrap();
+    let url = format!("postgresql://fixture@localhost/gaps_test?host={socket}");
+    recovered_texts_name_only_whom_the_page_names(async || {
+        let db = Database::connect(&url).await.unwrap();
+        let Database::Postgres(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+            .execute(pool)
+            .await
+            .unwrap();
+        db
+    })
+    .await;
 }

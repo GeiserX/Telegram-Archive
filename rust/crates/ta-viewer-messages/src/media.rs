@@ -200,7 +200,7 @@ impl Avatars {
     }
 }
 
-pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
+pub async fn senders(chat: &Chat, rows: &mut [Value], source: ta_db::SenderSource) -> Result<()> {
     let root = &chat.viewer.media_root;
     // A user sender takes its avatar from the users folder. A negative sender
     // is a group or a channel. Only the open chat itself, where an anonymous
@@ -238,7 +238,7 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
         .filter(|&id| files(id).is_some())
         .filter_map(|id| Some((i32::try_from(chat.account).ok()?, id)))
         .collect();
-    let rules = chat.db().avatar_photos(&pairs).await;
+    let rules = chat.db().avatar_photos(&pairs, source).await;
     let has_avatar = |id: i64| {
         let rule = i32::try_from(chat.account)
             .ok()

@@ -251,6 +251,25 @@ impl Backup<'_> {
         self
     }
 
+    /// The name this account's own session store keeps for a person, group or
+    /// channel. It sends no request.
+    pub async fn known_name(&self, id: i64) -> Result<Option<String>> {
+        let Some(store) = self.account.and_then(|a| a.store.as_ref()) else {
+            return Ok(None);
+        };
+        store.name(id).await.map_err(|_| Error::Store)
+    }
+
+    /// Keep the access hashes and the names that a reply carries.
+    async fn cache(&self, users: &[tl::enums::User], chats: &[tl::enums::Chat]) -> Result<()> {
+        cache(self.session, users, chats).await?;
+        if let Some(store) = self.account.and_then(|a| a.store.as_ref()) {
+            // A name is optional: a failed write never costs the reply.
+            let _ = store.keep_names(&peer_names(users, chats)).await;
+        }
+        Ok(())
+    }
+
     pub async fn peer(&self, id: PeerId) -> Result<Option<PeerRef>> {
         self.session.peer_ref(id).await.map_err(|_| Error::Store)
     }
@@ -364,6 +383,46 @@ fn not_found<'a>(
         }
         sent.await
     })
+}
+
+/// `first last`, else the username.
+fn person_name(first: Option<&str>, last: Option<&str>, username: Option<&str>) -> Option<String> {
+    let parts: Vec<_> = [first, last]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        let username = username.map(str::trim).filter(|s| !s.is_empty());
+        return username.map(str::to_owned);
+    }
+    Some(parts.join(" "))
+}
+
+/// The names in a reply, by marked id. As Telethon's session file, they come
+/// only from complete objects.
+fn peer_names(users: &[tl::enums::User], chats: &[tl::enums::Chat]) -> Vec<(i64, String)> {
+    use tl::enums::{Chat, User};
+    let people = users.iter().filter_map(|user| match user {
+        User::User(u) if !u.min => {
+            let (first, last) = (u.first_name.as_deref(), u.last_name.as_deref());
+            Some((u.id, person_name(first, last, u.username.as_deref())?))
+        }
+        _ => None,
+    });
+    let groups = chats.iter().filter_map(|chat| {
+        let (id, title) = match chat {
+            Chat::Chat(c) => (PeerId::chat(c.id), &c.title),
+            Chat::Channel(c) if !c.min => (PeerId::channel(c.id), &c.title),
+            _ => return None,
+        };
+        Some((
+            id?.bot_api_dialog_id()?,
+            person_name(Some(title), None, None)?,
+        ))
+    });
+    people.chain(groups).collect()
 }
 
 /// How long a socket test may wait before it counts as hung. It only stops

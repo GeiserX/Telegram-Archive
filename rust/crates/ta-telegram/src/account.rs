@@ -367,7 +367,7 @@ pub struct Account {
     runner: Option<JoinHandle<()>>,
     bridge: Option<Bridge>,
     // The account's own handle on the store, so a shutdown can close it.
-    store: Option<Arc<Store>>,
+    pub(crate) store: Option<Arc<Store>>,
     updates: Mutex<Option<Inbox>>,
     needs_baseline: bool,
     retry: Retry,
@@ -1143,6 +1143,72 @@ pub(crate) mod tests {
             account.listen(&[]).await,
             Err(Error::Invalid("second listener"))
         ));
+    }
+
+    /// The names a reply carries stay in this account's own store.
+    #[tokio::test]
+    async fn a_reply_leaves_its_names_in_the_accounts_own_store() {
+        use tl::{Deserializable, Serializable, types as t};
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::open(&root.path().join("account"), true).await;
+        let store = Arc::new(store.unwrap());
+        let pool = SenderPool::new(store.clone(), 1);
+        let account = Account {
+            client: Client::new(pool.handle.clone()),
+            handle: pool.handle,
+            runner: None,
+            bridge: None,
+            store: Some(store),
+            updates: Mutex::new(None),
+            needs_baseline: false,
+            retry: Retry::ONCE,
+            me: t::UserEmpty { id: 0 }.into(),
+            rich_pause: Default::default(),
+        };
+        let user = |id: i64, first: &str, last: Option<&str>, min| {
+            let mut bytes = vec![0; 8];
+            bytes.extend(id.to_bytes());
+            let mut user = t::User::from_bytes(&bytes).unwrap();
+            user.first_name = Some(first.into());
+            user.last_name = last.map(str::to_owned);
+            user.username = Some(format!("sample{id}"));
+            user.min = min;
+            tl::enums::User::from(user)
+        };
+        let forbidden = t::ChannelForbidden {
+            broadcast: true,
+            megagroup: false,
+            id: 7,
+            access_hash: 1,
+            title: "Closed".into(),
+            until_date: None,
+            monoforum: false,
+        };
+        let backup = account.backup();
+        let first = [
+            user(5, "Sample", Some("Person"), false),
+            user(6, " ", None, false),
+            user(7, "Partial", None, true),
+        ];
+        backup.cache(&first, &[forbidden.into()]).await.unwrap();
+        // A partial object never replaces the name of a complete one.
+        let second = [user(5, "Sample", None, true)];
+        backup.cache(&second, &[]).await.unwrap();
+        for (id, name) in [
+            (5, Some("Sample Person")),
+            (6, Some("sample6")),
+            (7, None),
+            (-1_000_000_000_007, None),
+        ] {
+            assert_eq!(
+                backup.known_name(id).await.unwrap().as_deref(),
+                name,
+                "{id}"
+            );
+        }
+        let renamed = [user(5, "Renamed", None, false)];
+        backup.cache(&renamed, &[]).await.unwrap();
+        assert_eq!(backup.known_name(5).await.unwrap().unwrap(), "Renamed");
     }
 
     #[test]

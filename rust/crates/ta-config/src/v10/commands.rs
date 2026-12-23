@@ -19,7 +19,7 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_INVALID: i32 = 1;
 /// The command line is wrong.
 pub const EXIT_USAGE: i32 = 2;
-/// Standard output or standard error could not be written (sysexits `EX_IOERR`).
+/// Standard output could not be written (sysexits `EX_IOERR`).
 pub const EXIT_IO: i32 = 74;
 
 const USAGE: &str = "\
@@ -33,7 +33,7 @@ commands:
 
 check exits 0 when valid (warnings included), 1 on errors, 2 on a usage mistake.
 --strict turns warnings into errors. --for 9 also lists settings that 9.14.2
-would not read, so a rollback would lose them.
+and later 9.x would not read, so a rollback would lose them.
 ";
 
 /// The registry functions the commands use. Tests swap in a synthetic table.
@@ -118,12 +118,10 @@ fn emit(out: Output, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         let _ = writeln!(stderr, "error: cannot write standard output: {error}");
         return EXIT_IO;
     }
-    if let Err(_error) = stderr
+    // The result is out. A closed stderr loses the warnings and nothing else.
+    let _ = stderr
         .write_all(out.stderr.as_bytes())
-        .and_then(|()| stderr.flush())
-    {
-        return EXIT_IO;
-    }
+        .and_then(|()| stderr.flush());
     out.code
 }
 
@@ -178,7 +176,7 @@ fn for_version(version: &str) -> Result<bool, String> {
         Ok(true)
     } else {
         Err(format!(
-            "config check: --for accepts only 9 (rollback to 9.14.2), not {version:?}"
+            "config check: --for accepts only 9 (rollback to 9.14.2 or later 9.x, including 9.15.x), not {version:?}"
         ))
     }
 }
@@ -221,7 +219,9 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
     let mut warnings = report.warnings.len();
     if for9 {
         if report.rollback.is_empty() {
-            out.push_str("rollback: 9.14.2 reads every setting here\n");
+            out.push_str(
+                "rollback: 9.14.2 and later 9.x (including 9.15.x) read every setting here\n",
+            );
         } else {
             for item in &report.rollback {
                 let _ = writeln!(out, "rollback: {item}");
@@ -255,7 +255,7 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
         let strict = if strict { " --strict" } else { "" };
         let for9 = if for9 { " --for 9" } else { "" };
         let tail = if report.container {
-            ", then `docker compose up -d`."
+            ", then go on with the next step of your install or upgrade. In an upgrade, the backup starts first and the viewer after it."
         } else {
             "."
         };
@@ -1078,6 +1078,24 @@ mod tests {
     }
 
     #[test]
+    fn help_and_for_error_name_later_9x_releases() {
+        let (_, help_out, _) = call(&backup(), &["--help"]);
+        assert!(
+            help_out.contains(
+                "9.14.2
+and later 9.x"
+            ),
+            "help should name 9.14.2 and later 9.x:\n{help_out}"
+        );
+        let (code, _, err) = call(&backup(), &["check", "--for", "8"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert!(
+            err.contains("9.14.2 or later 9.x, including 9.15.x"),
+            "--for error should name 9.14.2 or later 9.x, including 9.15.x:\n{err}"
+        );
+    }
+
+    #[test]
     fn usage_mistakes_exit_two() {
         let r = backup();
         let cases: [&[&str]; 8] = [
@@ -1189,7 +1207,11 @@ mod tests {
 
         r.rollback.clear();
         let (_, out, _) = call(&r, &["check", "--for", "9"]);
-        assert!(out.contains("rollback: 9.14.2 reads every setting here"));
+        assert!(
+            out.contains(
+                "rollback: 9.14.2 and later 9.x (including 9.15.x) read every setting here"
+            )
+        );
     }
 
     #[test]
@@ -1497,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn write_failures_return_an_error() {
+    fn only_a_failed_stdout_write_is_an_error() {
         let r = backup();
         let mut err = Vec::<u8>::new();
         let code = run_with(&TEST_REGISTRY, &args(&["show"]), &r, &mut Broken, &mut err);
@@ -1515,7 +1537,8 @@ mod tests {
             &mut Vec::<u8>::new(),
             &mut Broken,
         );
-        assert_eq!(code, EXIT_IO);
+        // Diagnostics are best effort: the command's own result stands.
+        assert_eq!(code, EXIT_USAGE);
     }
 
     #[test]

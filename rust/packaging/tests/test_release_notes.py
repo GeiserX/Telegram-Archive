@@ -13,15 +13,14 @@ spec.loader.exec_module(release_notes)
 
 
 class ReleaseWorkflow(unittest.TestCase):
-    def test_both_pypi_uploads_can_resume(self):
+    def test_both_pypi_uploads_can_resume_and_the_real_package_goes_first(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         steps = workflow.split("\n      - ")
         uploads = [step for step in steps if "uses: pypa/gh-action-pypi-publish@" in step]
         self.assertEqual(len(uploads), 2)
-        for project in ("archive-tg", "telegram-archive"):
+        for step, project in zip(uploads, ("telegram-archive", "archive-tg"), strict=True):
             with self.subTest(project=project):
-                directory = f"          packages-dir: dist/{project}"
-                (step,) = (step for step in uploads if directory in step.splitlines())
+                self.assertIn(f"          packages-dir: dist/{project}", step.splitlines())
                 self.assertIn("          skip-existing: true", step.splitlines())
 
 

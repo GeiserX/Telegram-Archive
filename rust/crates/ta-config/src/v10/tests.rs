@@ -1067,6 +1067,34 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
     assert_eq!(scheduler.get("HEARTBEAT_FILE"), probe.get("HEARTBEAT_FILE"));
 }
 
+// A secret file can go away once it is loaded. The command runs with what the
+// loader read, so its warnings come from that too.
+#[test]
+fn database_warnings_use_the_values_that_were_loaded() {
+    const CONFLICT: &str = "DATABASE_URL overrides the conflicting DB_TYPE";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("url");
+    fs::write(&path, "sqlite:///archive.db\n").unwrap();
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("DATABASE_URL_FILE", path.to_str().unwrap()),
+            ("DB_TYPE", "postgresql"),
+        ],
+    );
+    let conflicts = |warnings: &[String]| {
+        let conflict = |warning: &&String| warning.starts_with(CONFLICT);
+        warnings.iter().filter(conflict).count()
+    };
+    assert_eq!(conflicts(&loaded.report.warnings), 1);
+    assert_eq!(conflicts(&loaded.database_warnings()), 1);
+    // Another value would not conflict.
+    fs::write(&path, "postgresql://localhost/archive\n").unwrap();
+    assert_eq!(conflicts(&loaded.database_warnings()), 1);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(conflicts(&loaded.database_warnings()), 1);
+}
+
 #[test]
 fn viewer_config_check_warns_when_no_login_method_is_configured() {
     let loaded = read(Role::Viewer, &[]);
@@ -1280,6 +1308,216 @@ fn python_dotenv_disabled_is_active_not_ignored_and_rejects_on() {
         "PYTHON_DOTENV_DISABLED should not emit ignored warning: {:?}",
         loaded.report.warnings
     );
+}
+
+/// Synthetic values for the names that Compose passes a second time.
+fn login(prefix: &str) -> Vec<(String, String)> {
+    [
+        ("TELEGRAM_API_ID", "11"),
+        ("TELEGRAM_API_HASH", "compose-hash-canary"),
+        ("TELEGRAM_PHONE", "+15550100001"),
+        ("TELEGRAM_PROXY_TYPE", "socks5"),
+        ("TELEGRAM_PROXY_ADDR", "proxy.invalid"),
+        ("TELEGRAM_PROXY_PORT", "1080"),
+        ("TELEGRAM_PROXY_USERNAME", "proxy-user"),
+        ("TELEGRAM_PROXY_PASSWORD", "compose-password-canary"),
+        ("TELEGRAM_PROXY_RDNS", "true"),
+    ]
+    .map(|(name, value)| (format!("{prefix}{name}"), value.to_owned()))
+    .into()
+}
+
+fn read_owned(items: impl IntoIterator<Item = (String, String)>) -> Loaded {
+    Loaded::read(Role::Backup, items.into_iter().collect(), None, true)
+}
+
+#[test]
+fn a_compose_value_fills_a_missing_or_empty_setting() {
+    let direct = read_owned(login(""));
+    assert!(
+        direct.report.errors.is_empty(),
+        "{:?}",
+        direct.report.errors
+    );
+    assert!(direct.report.notices.is_empty() && direct.report.rollback.is_empty());
+    for empty in [false, true] {
+        let mut items = login("COMPOSE_");
+        if empty {
+            items.extend(login("").into_iter().map(|(name, _)| (name, String::new())));
+        }
+        let loaded = read_owned(items);
+        assert!(
+            loaded.report.errors.is_empty(),
+            "{:?}",
+            loaded.report.errors
+        );
+        assert_eq!(loaded.report.values, direct.report.values);
+        for (name, _) in login("") {
+            assert_eq!(
+                loaded.report.sources[&name],
+                format!("environment (COMPOSE_{name})")
+            );
+        }
+        assert_eq!(loaded.report.notices.len(), 1);
+        assert_eq!(loaded.report.rollback.len(), 1);
+        let printed = format!(
+            "{:?}{:?}{:?}",
+            (&loaded.report.notices, &loaded.report.rollback),
+            loaded.report.warnings,
+            loaded.report.sources
+        );
+        assert!(printed.contains("TELEGRAM_API_HASH"));
+        for (name, value) in login("") {
+            if name != "TELEGRAM_API_ID" {
+                assert!(!printed.contains(&format!(" {value}")), "{name}");
+            }
+        }
+        assert!(!printed.contains("canary"));
+    }
+    // MTProxy takes no SOCKS5 login.
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("COMPOSE_TELEGRAM_PROXY_TYPE", "mtproxy"),
+            ("COMPOSE_TELEGRAM_PROXY_ADDR", "proxy.invalid"),
+            ("COMPOSE_TELEGRAM_PROXY_PORT", "443"),
+            (
+                "COMPOSE_TELEGRAM_PROXY_SECRET",
+                "00000000000000000000000000000000",
+            ),
+        ],
+    );
+    assert!(
+        loaded.report.errors.is_empty(),
+        "{:?}",
+        loaded.report.errors
+    );
+    assert_eq!(
+        loaded.report.values["TELEGRAM_PROXY_SECRET"],
+        "0".repeat(32)
+    );
+}
+
+#[test]
+fn a_compose_value_never_wins_over_the_real_name() {
+    let own: Vec<_> = login("");
+    let mut items: Vec<_> = COMPOSE_NAMES
+        .iter()
+        .filter(|name| **name != "TELEGRAM_PROXY_SECRET")
+        .map(|name| (format!("COMPOSE_{name}"), "other-canary".to_owned()))
+        .collect();
+    items.extend(own.clone());
+    let loaded = read_owned(items);
+    let direct = read_owned(own.clone());
+    assert_eq!(loaded.report.values, direct.report.values);
+    assert_eq!(loaded.report.sources, direct.report.sources);
+    // A different value in the shell is not used, so say so without printing it.
+    assert_eq!(loaded.report.notices.len(), 1);
+    assert!(loaded.report.notices[0].contains("TELEGRAM_API_HASH, TELEGRAM_API_ID"));
+    assert!(!loaded.report.notices[0].contains("canary"));
+    // The same value from .env arrives twice in every plain install.
+    let same = read_owned(own.into_iter().chain(login("COMPOSE_")));
+    assert!(same.report.notices.is_empty(), "{:?}", same.report.notices);
+
+    // A secret file is a value too, not a conflict with the shell.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hash");
+    fs::write(&path, "from-file\n").unwrap();
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("TELEGRAM_API_HASH", ""),
+            ("TELEGRAM_API_HASH_FILE", path.to_str().unwrap()),
+            ("COMPOSE_TELEGRAM_API_HASH", "other-canary"),
+        ],
+    );
+    assert!(
+        loaded.report.errors.is_empty(),
+        "{:?}",
+        loaded.report.errors
+    );
+    assert_eq!(loaded.report.values["TELEGRAM_API_HASH"], "from-file");
+}
+
+#[test]
+fn a_compose_login_gives_numbered_accounts_nothing_new() {
+    let accounts = [
+        ("TG_ACCOUNT_1_API_ID", "21"),
+        ("TG_ACCOUNT_1_API_HASH", "one"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "+15550100021"),
+        ("TG_ACCOUNT_2_API_ID", "22"),
+        ("TG_ACCOUNT_2_API_HASH", "two"),
+        ("TG_ACCOUNT_2_PHONE_NUMBER", "+15550100022"),
+        ("TG_ACCOUNT_2_CHAT_TYPES", "channels"),
+    ];
+    let with = |prefix: &str| {
+        let own = accounts.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        read_owned(own.into_iter().chain(login(prefix)))
+    };
+    let seen = |loaded: &Loaded| {
+        let config = loaded.config().expect("valid accounts");
+        config
+            .accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.api_id,
+                    a.api_hash.clone(),
+                    a.phone.clone(),
+                    a.session_name.clone(),
+                    format!("{:?}", a.filters.chat_types),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let compose = with("COMPOSE_");
+    // As in 9.x, where the same values arrived under their own names.
+    assert_eq!(seen(&compose), seen(&with("")));
+    assert_eq!(compose.report.values, with("").report.values);
+    let accounts = seen(&compose);
+    assert_eq!(accounts.len(), 2);
+    assert_eq!((accounts[0].0, accounts[1].0), (Some(21), Some(22)));
+    assert_eq!(accounts[1].1.as_deref(), Some("two"));
+    // An incomplete account stays incomplete.
+    let missing = read_owned(
+        login("COMPOSE_")
+            .into_iter()
+            .chain([("TG_ACCOUNT_1_LABEL".to_owned(), "one".to_owned())]),
+    );
+    assert!(missing.config().is_none());
+}
+
+#[test]
+fn a_compose_name_counts_only_in_the_process_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.env");
+    let line = "COMPOSE_TELEGRAM_API_HASH=file-canary\n";
+    fs::write(&path, line).unwrap();
+    let loaded = Loaded::read(Role::Backup, Values::new(), Some(&path), true);
+    assert!(!loaded.report.values.contains_key("TELEGRAM_API_HASH"));
+    assert!(loaded.report.notices.is_empty());
+    assert!(loaded.report.rollback.is_empty());
+    // Control: the same name in the process environment counts.
+    let process = [("COMPOSE_TELEGRAM_API_HASH".into(), "own-canary".into())];
+    let loaded = Loaded::read(Role::Backup, process.into(), Some(&path), true);
+    assert_eq!(loaded.report.values["TELEGRAM_API_HASH"], "own-canary");
+    assert_eq!(loaded.report.notices.len(), 1);
+}
+
+#[test]
+fn a_failed_check_in_a_container_does_not_start_both_services() {
+    for role in [Role::Backup, Role::Viewer] {
+        let loaded = read(role, &[("DB_ECHO", "1")]);
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = commands::run(&["check".to_owned()], &loaded.report, &mut out, &mut err);
+        assert_eq!(code, 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("up -d"), "{text}");
+        assert!(
+            text.contains("the backup starts first and the viewer after it."),
+            "{text}"
+        );
+    }
 }
 
 #[test]

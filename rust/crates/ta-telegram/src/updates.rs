@@ -1,4 +1,4 @@
-use crate::{Backup, ChannelState, Error, PeerId, Result, cache, retry::Call, store::Store, tl};
+use crate::{Backup, ChannelState, Error, PeerId, Result, retry::Call, store::Store, tl};
 use grammers_client::sender::UpdatesReceiver;
 use grammers_session::{
     Session,
@@ -1204,7 +1204,7 @@ impl Listener<'_> {
             self.log_dropped(dropped, &batch.2).await;
             self.dropped = None;
         }
-        cache(self.backup.session, &batch.1, &batch.2).await
+        self.backup.cache(&batch.1, &batch.2).await
     }
 
     /// The identity of the batch last returned, the same on every repeat of

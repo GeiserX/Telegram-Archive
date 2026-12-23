@@ -3,7 +3,7 @@
 # the CLI, "python -m telegram_archive", the Python API import, and
 # "telegram-archive migrate" against a throwaway SQLite database.
 #
-# Usage: .github/scripts/package_smoke.sh dist/archive_tg-<version>-py3-none-any.whl
+# Usage: .github/scripts/package_smoke.sh dist/telegram_archive-<version>-py3-none-any.whl
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
