@@ -203,7 +203,7 @@ async fn postgres_startup_waits_for_table_locks() {
     let mut viewer = Viewer::start(root.path(), &url);
     let output = viewer.until("Viewer listening on").await;
     assert!(
-        output.contains("warning: Initial statistics unavailable (PostgreSQL 57014)")
+        output.contains("WARNING - Initial statistics unavailable (PostgreSQL 57014)")
             && !output.contains("Waiting for the backup"),
         "{output}"
     );

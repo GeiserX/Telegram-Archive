@@ -307,7 +307,7 @@ impl Capture<'_> {
         }
         match self.db {
             Database::Sqlite(p) => record!(
-                p.begin_with("BEGIN IMMEDIATE").await?,
+                ta_db::begin_write(p).await?,
                 "",
                 ta_db::Stamp(ta_clock::now().naive_utc())
             ),

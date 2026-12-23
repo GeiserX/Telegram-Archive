@@ -107,7 +107,7 @@ impl Tx {
 
 async fn writer(db: &Database, account: i32) -> Result<Tx> {
     Ok(match db {
-        Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Sqlite(p) => Tx::Lite(ta_db::begin_write(p).await?),
         Database::Postgres(p) => {
             let mut tx = p.begin().await?;
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
@@ -939,32 +939,47 @@ impl Listener<'_> {
         } else {
             edited.unwrap_or(date)
         };
-        let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),"message_id":id,"text":old});
-        payload.sort_all_objects();
-        let entities = previous
-            .get("entities")
-            .filter(|v| v.as_array().is_some_and(|spans| !spans.is_empty()))
-            .map(archive_json);
-        let rich = previous
-            .get("rich_message")
-            .filter(|v| !v.is_null())
-            .map(archive_json);
-        let mut hash = hex::encode(Sha256::digest(payload.to_string()));
-        let conflict: Option<(Option<String>,)> = rows!(
-            tx,
-            fetch_optional,
-            "SELECT entities FROM message_versions WHERE account_id=$1 AND change_hash=$2 AND source IS NOT NULL",
-            a,
-            &hash
-        );
-        if conflict.is_some_and(|(prior,)| prior != entities) {
-            payload["entities"] = previous["entities"].clone();
+        // As in 9.x, a version that cannot be stored costs only itself.
+        write!(tx, "SAVEPOINT message_version");
+        let kept: Result<()> = async {
+            let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),"message_id":id,"text":old});
             payload.sort_all_objects();
-            hash = hex::encode(Sha256::digest(payload.to_string()));
+            let entities = previous
+                .get("entities")
+                .filter(|v| v.as_array().is_some_and(|spans| !spans.is_empty()))
+                .map(archive_json);
+            let rich = previous
+                .get("rich_message")
+                .filter(|v| !v.is_null())
+                .map(archive_json);
+            let mut hash = hex::encode(Sha256::digest(payload.to_string()));
+            let conflict: Option<(Option<String>,)> = rows!(
+                tx,
+                fetch_optional,
+                "SELECT entities FROM message_versions WHERE account_id=$1 AND change_hash=$2 AND source IS NOT NULL",
+                a,
+                &hash
+            );
+            if conflict.is_some_and(|(prior,)| prior != entities) {
+                payload["entities"] = previous["entities"].clone();
+                payload.sort_all_objects();
+                hash = hex::encode(Sha256::digest(payload.to_string()));
+            }
+            write!(tx,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,captured_at,entities,rich_message,source)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'listener') ON CONFLICT(account_id,change_hash) DO NOTHING",
+                a,c,id,old.as_deref(),Stamp(since),hash,Stamp(ta_clock::now().naive_utc()),entities,rich);
+            Ok(())
         }
-        write!(tx,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,captured_at,entities,rich_message,source)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'listener') ON CONFLICT(account_id,change_hash) DO NOTHING",
-            a,c,id,old.as_deref(),Stamp(since),hash,Stamp(ta_clock::now().naive_utc()),entities,rich);
+        .await;
+        if let Err(e) = kept {
+            write!(tx, "ROLLBACK TO SAVEPOINT message_version");
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version ({e}); message update continues"
+            );
+        }
+        write!(tx, "RELEASE SAVEPOINT message_version");
         write!(
             tx,
             "UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6 WHERE account_id=$1 AND chat_id=$2 AND id=$3",

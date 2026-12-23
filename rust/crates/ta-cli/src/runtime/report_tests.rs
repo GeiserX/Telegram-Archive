@@ -84,7 +84,7 @@ fn a_closed_stderr_still_disconnects_every_account() {
     if std::env::var_os(CHILD).is_some() {
         let jobs = Recorder::default();
         let settings = Settings {
-            cron: Cron::parse("0 0 1 1 *", "UTC".parse().unwrap()).unwrap(),
+            cron: Cron::parse("0 0 1 1 *", ta_schedule::Tz::UTC).unwrap(),
             accounts: NonZeroUsize::new(2).unwrap(),
             listener: false,
             fill_gaps: false,

@@ -6,7 +6,7 @@ use crate::Store;
 use std::{collections::HashSet, io, path::Path};
 use ta_backup::Result;
 use ta_config::{AccountScopedConfig, ExactExclusion};
-use ta_db::Database;
+use ta_db::{Database, begin_write};
 use tokio::fs;
 
 impl Catalog {
@@ -47,7 +47,7 @@ impl Catalog {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "WARNING: EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+                "EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         if self.exact_exclusions.is_empty() {
@@ -177,7 +177,7 @@ async fn delete_rows(store: &Store, chat: ExactExclusion) -> Result<Option<Vec<S
         }};
     }
     match &store.db {
-        Database::Sqlite(p) => purge!(p.begin_with("BEGIN IMMEDIATE").await?, ""),
+        Database::Sqlite(p) => purge!(begin_write(p).await?, ""),
         Database::Postgres(p) => purge!(p.begin().await?, " FOR UPDATE"),
     }
 }

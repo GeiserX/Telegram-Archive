@@ -3600,8 +3600,7 @@ async fn unreadable_optional_entities_keep_the_live_login() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
     assert_eq!(
-        err.matches("WARNING: Could not read Telethon entities")
-            .count(),
+        err.matches("Could not read Telethon entities").count(),
         1,
         "{err}"
     );
@@ -3628,14 +3627,14 @@ fn check_mode_output(name: &str, ignore: bool) {
     let path = dir.display();
     let expected = if ignore {
         format!(
-            "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+            "Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
         )
     } else {
-        format!("INFO: Tightened session store {path} from 0755 to 0700.")
+        format!("Tightened session store {path} from 0755 to 0700.")
     };
     let lines: Vec<_> = err
         .lines()
-        .filter(|s| s.contains("INFO:") || s.contains("WARNING:"))
+        .filter(|s| s.to_lowercase().contains("session store"))
         .collect();
     assert_eq!(lines, [expected], "{err}");
 }

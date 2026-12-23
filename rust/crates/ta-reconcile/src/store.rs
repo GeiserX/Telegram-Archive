@@ -4,7 +4,7 @@ use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use ta_backup::{Error, Result};
 use ta_config::DeletionMode;
-use ta_db::{Database, Stamp};
+use ta_db::{Database, Stamp, begin_write};
 use ta_telegram::tl::enums as e;
 
 pub(super) enum Tx {
@@ -73,7 +73,7 @@ impl<'a> Store<'a> {
 
     async fn writer(&self) -> Result<Tx> {
         let mut tx = match self.db {
-            Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Sqlite(p) => Tx::Lite(begin_write(p).await?),
             Database::Postgres(p) => Tx::Pg(p.begin().await?),
         };
         if let Tx::Pg(t) = &mut tx {
@@ -232,6 +232,7 @@ impl<'a> Store<'a> {
                 )
                 .await?;
         }
+        let mut damaged = 0;
         for m in batch.present {
             let key = Key {
                 account: self.account,
@@ -239,10 +240,14 @@ impl<'a> Store<'a> {
                 id: m.id().into(),
             };
             if let e::Message::Message(m) = m {
-                edited += usize::from(
-                    tx.edit(key, m, batch.expanded.remove(&m.id), &mut emoji)
-                        .await?,
-                );
+                let expanded = batch.expanded.remove(&m.id);
+                match tx.edit(key, m, expanded, &mut emoji).await {
+                    Err(Error::Invalid) => {
+                        damaged += 1;
+                        continue;
+                    }
+                    applied => edited += usize::from(applied?),
+                }
             }
             if let Some(counts) = wire::reactions(m) {
                 tx.reactions(key, counts, false, observed, &mut emoji)
@@ -251,6 +256,13 @@ impl<'a> Store<'a> {
         }
         tx.emoji(emoji).await?;
         tx.commit().await?;
+        if damaged > 0 {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Skipped the edits of {damaged} message(s) whose stored data is damaged."
+            );
+        }
         report.deleted += deleted;
         report.edited += edited;
         report.unknown += batch.unknown;

@@ -1,0 +1,1 @@
+- A new archive in a PostgreSQL database that holds the extension `pg_stat_statements`, or another extension with its own tables or views, works again, as in 9.x. The upgrade of an 8.x archive beside such an extension works too. When a table or view of your own is in the way, the error now names it and says what to do.

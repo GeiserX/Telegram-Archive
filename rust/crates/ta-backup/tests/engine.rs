@@ -29,8 +29,20 @@ fn message(id: i64) -> Message {
     }
 }
 
+type Failure = fn() -> Error;
+
 struct Transport {
     messages: Vec<Message>,
+    /// Every chat has the same messages.
+    chats: Vec<i64>,
+    /// This database closes before the second message of the first chat.
+    lost: Option<Database>,
+    /// Another program holds the write lock of this file from the second
+    /// message of the first chat until the next chat starts.
+    locks: Option<sqlx::SqlitePool>,
+    held: std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Sqlite>>>,
+    /// Telegram asks for a long wait each time it is asked for this chat.
+    refused: Option<i64>,
     observations: Vec<NaiveDateTime>,
     received: NaiveDateTime,
     offset: usize,
@@ -54,6 +66,8 @@ struct Transport {
     stall: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Panic at the dialog list.
     explode: bool,
+    /// This step (topics, pins or folders) fails with this error.
+    step: Option<(&'static str, Failure)>,
     /// Telegram's own thumbnail for a video, and how often it was asked for.
     thumb: Option<Vec<u8>>,
     thumb_calls: usize,
@@ -63,6 +77,11 @@ impl Transport {
     fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
+            chats: vec![44],
+            lost: None,
+            locks: None,
+            held: Default::default(),
+            refused: None,
             observations: vec![],
             received: time(),
             offset: 0,
@@ -82,8 +101,18 @@ impl Transport {
             formatting: ta_backup::Formatting::default(),
             stall: None,
             explode: false,
+            step: None,
             thumb: None,
             thumb_calls: 0,
+        }
+    }
+}
+
+impl Transport {
+    fn fail(&self, step: &str) -> Result<()> {
+        match self.step {
+            Some((name, error)) if name == step => Err(error()),
+            _ => Ok(()),
         }
     }
 }
@@ -108,17 +137,30 @@ impl Client for Transport {
         Ok(if archived != self.archived_only {
             vec![]
         } else {
-            vec![user(44)]
+            self.chats.iter().copied().map(user).collect()
         })
     }
-    async fn history(&mut self, _: i64, after: i64) -> Result<()> {
+    async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
         self.starts.push(after);
+        if self.refused == Some(chat) {
+            return Err(Error::Flood(4000));
+        }
         self.offset = self.messages.partition_point(|m| m.id <= after);
         Ok(())
     }
     async fn next_message(&mut self) -> Result<Option<Message>> {
         if Some(self.offset) == self.interrupt {
             return Err(Error::Interrupted);
+        }
+        if self.offset == 1
+            && let Some(db) = self.lost.take()
+        {
+            db.close().await;
+        }
+        if self.offset == 1
+            && let Some(pool) = self.locks.take()
+        {
+            *self.held.lock().unwrap() = Some(pool.begin_with("BEGIN IMMEDIATE").await.unwrap());
         }
         let m = self.messages.get(self.offset).cloned();
         self.received = self
@@ -151,7 +193,11 @@ impl Client for Transport {
             vec![1, 2, 3]
         })
     }
-    fn shared_dialog(&self, _: i64) -> Option<ta_backup::SharedDialog<'_>> {
+    fn shared_dialog(&self, chat: i64) -> Option<ta_backup::SharedDialog<'_>> {
+        // The first call for a chat, before the backup writes its row.
+        if self.chats.first() != Some(&chat) {
+            self.held.lock().unwrap().take();
+        }
         self.forum.then_some(ta_backup::SharedDialog {
             kind: ta_backup::SharedKind::Group,
             title: "Forum",
@@ -162,16 +208,19 @@ impl Client for Transport {
     }
     async fn topics(&mut self, _: i64) -> Result<Vec<ta_backup::ForumTopic>> {
         self.topic_calls += 1;
+        self.fail("topics")?;
         Err(Error::Client)
     }
     async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
         self.pin_calls += 1;
+        self.fail("pins")?;
         if self.forum {
             return Err(Error::Client);
         }
         Ok(vec![7])
     }
     async fn folders(&mut self) -> Result<Vec<Folder>> {
+        self.fail("folders")?;
         if self.folders_unavailable {
             return Err(Error::Client);
         }
@@ -492,10 +541,9 @@ async fn cursor_and_rows_roll_back_together_on_failure() {
     sqlx::query("CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_status BEGIN SELECT RAISE(ABORT,'test'); END")
         .execute(&pool).await.unwrap();
     let mut client = Transport::new(vec![message(11)]);
-    assert!(matches!(
-        a.sweep(&mut client, time(), 1.try_into().unwrap()).await,
-        Err(Error::Database)
-    ));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
     let state: (i64, i64) =
         sqlx::query_as("SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM sync_status)")
             .fetch_one(&pool)
@@ -918,6 +966,12 @@ async fn postgres_capture() {
     .await
     .unwrap();
     assert_eq!(remaining, (0, 0));
+    one_chat_fails(&db, &a).await;
+    a_long_wait_costs_one_chat(&db, &a).await;
+    the_flag_outlives_the_messages(&db, &a).await;
+    the_count_leaves_the_account_free(pool, &db, &a).await;
+    a_version_that_fails_costs_only_itself(&db, &a).await;
+    a_cut_connection_costs_no_chat(pool, &db, &a).await;
     late_reset_after_three_starts(&db, &a).await;
     first_starts_without_a_stored_stamp(&db, &socket).await;
     db.close().await;
@@ -1526,10 +1580,7 @@ async fn checkpoint_orders_buffered_pages_by_receipt_and_rolls_back_on_failure()
     sqlx::query("CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_status BEGIN SELECT RAISE(ABORT,'test'); END")
         .execute(&pool).await.unwrap();
     let batch = 3.try_into().unwrap();
-    assert!(matches!(
-        a.sweep(&mut client, time(), batch).await,
-        Err(Error::Database)
-    ));
+    a.sweep(&mut client, time(), batch).await.unwrap();
     let state: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM sync_status), (SELECT COUNT(*) FROM reactions WHERE count=3),
          (SELECT COUNT(*) FROM reaction_history), (SELECT COUNT(*) FROM metadata
@@ -2322,6 +2373,41 @@ async fn unavailable_folders_keep_membership_while_history_advances() {
     .await
     .unwrap();
     assert_eq!(state, (8, 1, 1));
+}
+
+// As in 9.x, topics, pins and folders never fail a chat or the backup. Only
+// a stop and a rejected session end it there.
+#[tokio::test]
+async fn an_error_in_topics_pins_or_folders_costs_only_that_step() {
+    for step in ["topics", "pins", "folders"] {
+        for (error, ends) in [
+            ((|| Error::Invalid) as Failure, false),
+            (|| Error::Storage, false),
+            (|| Error::Flood(4000), false),
+            (|| Error::Interrupted, true),
+            (|| Error::Unauthorized, true),
+        ] {
+            let (_db, pool, _dir, a) = setup().await;
+            let mut client = Transport::new(vec![message(1), message(2)]);
+            client.chats = vec![43, 44];
+            client.forum = step == "topics";
+            client.step = Some((step, error));
+            let result = a.sweep(&mut client, time(), 1.try_into().unwrap()).await;
+            assert_eq!(result.is_err(), ends, "{step} {:?}: {result:?}", error());
+            if ends {
+                continue;
+            }
+            let state: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM messages),
+                    (SELECT COUNT(*) FROM sync_status WHERE last_message_id=2),
+                    (SELECT COUNT(*) FROM metadata WHERE key='cached_stats')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(state, (4, 2, 1), "{step} {:?}", error());
+        }
+    }
 }
 
 #[tokio::test]
@@ -3942,4 +4028,603 @@ async fn statistics_are_dated_when_counted() {
         counted.timestamp_micros() >= before,
         "stale statistics: {stamps:?}"
     );
+}
+
+/// The count of a large archive takes long. Stop it in the middle: another
+/// program still writes at once, and the count keeps the state it began with.
+#[tokio::test]
+async fn the_count_does_not_hold_up_another_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.sqlite", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // The count gets a pool with one connection, which can be stopped. The
+    // other program gives up at once when it finds the archive locked.
+    let options = pool.connect_options().as_ref().clone();
+    let one = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+    let counting = one.clone().connect_with(options.clone()).await.unwrap();
+    let options = options.busy_timeout(std::time::Duration::ZERO);
+    let other = one.connect_with(options).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&other)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+
+    let held = Database::Sqlite(counting.clone());
+    let a = Archive::open(held, dir.path().join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let mut running = a.begin(time()).await.unwrap();
+    let two = 2.try_into().unwrap();
+    a.run(&mut running, &mut three_chats(), time(), two)
+        .await
+        .unwrap();
+    // Only a statement that walks rows reaches 40 steps. The first one is the
+    // count of the messages: BEGIN and the count of three chats are shorter.
+    let (reached, stopped) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let mut reached = Some(reached);
+    let mut conn = counting.acquire().await.unwrap();
+    conn.lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(40, move || {
+            if let Some(reached) = reached.take() {
+                let _ = reached.send(());
+                let _ = wait.recv();
+            }
+            true
+        });
+    drop(conn);
+    let mut count = Box::pin(running.statistics(time));
+    tokio::select! {
+        r = &mut count => panic!("the count was not stopped: {r:?}"),
+        r = stopped => r.unwrap(),
+    }
+    let write = sqlx::query("DELETE FROM messages WHERE chat_id=46 AND id=5")
+        .execute(&other)
+        .await;
+    drop(go);
+    count.await.unwrap();
+    write.expect("the count held up another writer");
+    assert_eq!(counted(&db).await, 15);
+    running.statistics(time).await.unwrap();
+    assert_eq!(counted(&db).await, 14);
+    running.end().await;
+}
+
+/// The same on PostgreSQL, where a writer first locks the row of its account.
+#[cfg(unix)]
+async fn the_count_leaves_the_account_free(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
+    empty(db).await;
+    let mut running = a.begin(time()).await.unwrap();
+    let two = 2.try_into().unwrap();
+    a.run(&mut running, &mut three_chats(), time(), two)
+        .await
+        .unwrap();
+    // Stops the count at its last statement.
+    let mut block = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE media IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *block)
+        .await
+        .unwrap();
+    let mut count = Box::pin(running.statistics(time));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tokio::select! {
+            r = &mut count => panic!("the count was not stopped: {r:?}"),
+            waiting = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE NOT granted AND relation='media'::regclass)",
+            ).fetch_one(&mut *block) => {
+                if waiting.unwrap() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the count never reached media");
+            }
+        }
+    }
+    let write = sqlx::raw_sql(
+        "SELECT id FROM accounts WHERE id=1 FOR UPDATE NOWAIT;
+         UPDATE chats SET title=title WHERE id=44",
+    )
+    .execute(pool)
+    .await;
+    block.rollback().await.unwrap();
+    count.await.unwrap();
+    write.expect("the count held up another writer");
+    assert_eq!(counted(db).await, 15);
+    running.end().await;
+    empty(db).await;
+}
+
+/// Run statements that have no result, on either backend.
+async fn sql(db: &Database, text: String) {
+    let text = sqlx::AssertSqlSafe(text);
+    match db {
+        Database::Sqlite(pool) => sqlx::raw_sql(text).execute(pool).await.map(|_| ()),
+        Database::Postgres(pool) => sqlx::raw_sql(text).execute(pool).await.map(|_| ()),
+    }
+    .unwrap();
+}
+
+/// Per chat: rows, highest id, cursor and counted messages. Then the messages
+/// in the stored statistics and the in-progress flag.
+async fn saved(db: &Database) -> (Vec<(i64, i64, i64, i64, i32)>, i64, String) {
+    let chats = "SELECT c.id,
+        (SELECT COUNT(*) FROM messages m WHERE m.account_id=1 AND m.chat_id=c.id),
+        (SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.account_id=1 AND m.chat_id=c.id),
+        COALESCE(s.last_message_id,0),COALESCE(s.message_count,0)
+        FROM chats c LEFT JOIN sync_status s ON s.account_id=c.account_id AND s.chat_id=c.id
+        WHERE c.account_id=1 AND c.id BETWEEN 44 AND 46 ORDER BY c.id";
+    let meta = "SELECT value FROM metadata WHERE key=$1";
+    let (chats, stats, flag): (_, String, String) = match db {
+        Database::Sqlite(p) => (
+            sqlx::query_as(chats).fetch_all(p).await.unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("cached_stats")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("backup_in_progress")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+        ),
+        Database::Postgres(p) => (
+            sqlx::query_as(chats).fetch_all(p).await.unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("cached_stats")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+            sqlx::query_scalar(meta)
+                .bind("backup_in_progress")
+                .fetch_one(p)
+                .await
+                .unwrap(),
+        ),
+    };
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    (chats, stats["messages"].as_i64().unwrap(), flag)
+}
+
+async fn empty(db: &Database) {
+    sql(db, "DELETE FROM messages; DELETE FROM sync_status".into()).await;
+}
+
+fn three_chats() -> Transport {
+    let mut client = Transport::new((1..=5).map(message).collect());
+    client.chats = vec![44, 45, 46];
+    client
+}
+
+/// Three chats with five messages, in pages of two. The database refuses the
+/// rows of some chats from one id on.
+async fn one_chat_fails(db: &Database, a: &Archive) {
+    let two = 2.try_into().unwrap();
+    for (name, broken) in [
+        ("on the first page", &[(44, 1)][..]),
+        ("after a stored page", &[(44, 3)]),
+        ("in the last chat", &[(46, 3)]),
+        ("in two chats", &[(44, 1), (45, 3)]),
+    ] {
+        empty(db).await;
+        for (chat, from) in broken {
+            let when = format!("WHEN (NEW.chat_id={chat} AND NEW.id>={from})");
+            sql(
+                db,
+                match db {
+                    Database::Sqlite(_) => format!(
+                        "CREATE TRIGGER reject_{chat} BEFORE INSERT ON messages {when}
+                     BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+                    ),
+                    Database::Postgres(_) => format!(
+                        "CREATE OR REPLACE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql
+                     AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+                     CREATE TRIGGER reject_{chat} BEFORE INSERT ON messages FOR EACH ROW {when}
+                     EXECUTE FUNCTION reject()"
+                    ),
+                },
+            )
+            .await;
+        }
+        let mut client = three_chats();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(client.starts, [0, 0, 0], "refused rows are not tried again");
+        let expected: Vec<_> = [44_i64, 45, 46]
+            .map(|chat| {
+                let from = broken.iter().find(|b| b.0 == chat).map_or(6, |b| b.1);
+                let kept: i64 = from - 1;
+                (chat, kept, kept, kept, kept as i32)
+            })
+            .into();
+        let total = expected.iter().map(|c| c.1).sum();
+        assert_eq!(
+            saved(db).await,
+            (expected.clone(), total, "0".into()),
+            "{name}"
+        );
+        for (chat, _) in broken {
+            let on = if matches!(db, Database::Postgres(_)) {
+                "ON messages"
+            } else {
+                ""
+            };
+            sql(db, format!("DROP TRIGGER reject_{chat} {on}")).await;
+        }
+        // The next sweep goes on at the cursor. It loses and doubles nothing.
+        client.starts.clear();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(
+            client.starts,
+            expected.iter().map(|c| c.3).collect::<Vec<_>>(),
+            "{name}"
+        );
+        let full = [44, 45, 46].map(|chat| (chat, 5, 5, 5, 5)).to_vec();
+        assert_eq!(saved(db).await, (full, 15, "0".into()), "{name}");
+    }
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn an_error_in_one_chat_leaves_the_others() {
+    let (db, _, _dir, a) = setup().await;
+    one_chat_fails(&db, &a).await;
+    a_long_wait_costs_one_chat(&db, &a).await;
+}
+
+/// The old version of message 2 can never be stored. That costs no message
+/// and does not hold the chat at its cursor.
+async fn a_version_that_fails_costs_only_itself(db: &Database, a: &Archive) {
+    empty(db).await;
+    sql(db, "DELETE FROM message_versions".into()).await;
+    let two = 2.try_into().unwrap();
+    let mut client = three_chats();
+    client.chats = vec![44];
+    a.sweep(&mut client, time(), two).await.unwrap();
+    let refuse = match db {
+        Database::Sqlite(_) => {
+            "CREATE TRIGGER no_version BEFORE INSERT ON message_versions WHEN NEW.message_id=2
+             BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+        }
+        Database::Postgres(_) => {
+            "CREATE FUNCTION no_version() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+             CREATE TRIGGER no_version BEFORE INSERT ON message_versions FOR EACH ROW
+             WHEN (NEW.message_id=2) EXECUTE FUNCTION no_version()"
+        }
+    };
+    sql(db, refuse.into()).await;
+    sql(db, "UPDATE sync_status SET last_message_id=0".into()).await;
+    let mut edited: Vec<Message> = (1..=5).map(message).collect();
+    for m in &mut edited[..3] {
+        m.text = format!("edited {}", m.id);
+        m.edit_date = Some(time() + TimeDelta::hours(1));
+    }
+    let mut client = Transport::new(edited);
+    a.sweep(&mut client, time() + TimeDelta::hours(2), two)
+        .await
+        .unwrap();
+    // Changed or new texts, the saved position, versions of 1 and 3, all versions.
+    const READ: &str = "SELECT
+        (SELECT COUNT(*) FROM messages WHERE chat_id=44 AND text=CASE WHEN id<=3
+            THEN 'edited ' ELSE 'item ' END || CAST(id AS TEXT)),
+        (SELECT MAX(last_message_id) FROM sync_status WHERE chat_id=44),
+        (SELECT COUNT(*) FROM message_versions WHERE message_id IN (1,3)),
+        (SELECT COUNT(*) FROM message_versions)";
+    let row: (i64, i64, i64, i64) = match db {
+        Database::Sqlite(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_as(READ).fetch_one(p).await.unwrap(),
+    };
+    assert_eq!(row, (5, 5, 2, 2));
+    let on = if matches!(db, Database::Postgres(_)) {
+        "ON message_versions"
+    } else {
+        ""
+    };
+    sql(db, format!("DROP TRIGGER no_version {on}")).await;
+    sql(db, "DELETE FROM message_versions".into()).await;
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let (db, _, _dir, a) = setup().await;
+    a_version_that_fails_costs_only_itself(&db, &a).await;
+}
+
+async fn counted(db: &Database) -> i64 {
+    let (_, messages, _) = saved(db).await;
+    messages
+}
+
+/// The flag stays set after the messages, until the caller has done the later
+/// steps of the backup. The statistics count what is there at that time.
+async fn the_flag_outlives_the_messages(db: &Database, a: &Archive) {
+    empty(db).await;
+    let two = 2.try_into().unwrap();
+    a.sweep(&mut three_chats(), time(), two).await.unwrap();
+    assert_eq!((counted(db).await, flag(db).await), (15, "0".into()));
+    let later = || time() + TimeDelta::days(1);
+    let mut running = a.begin(later()).await.unwrap();
+    a.run(&mut running, &mut three_chats(), later(), two)
+        .await
+        .unwrap();
+    assert_eq!(flag(db).await, "1");
+    sql(db, "DELETE FROM messages WHERE chat_id=44 AND id>1".into()).await;
+    assert_eq!(counted(db).await, 15);
+    running.statistics(later).await.unwrap();
+    assert_eq!((counted(db).await, flag(db).await), (11, "1".into()));
+    running.end().await;
+    assert_eq!(flag(db).await, "0");
+
+    // A later step that fails or panics drops it. The exit waits for the reset.
+    let dropped = a.begin(later()).await.unwrap();
+    drop(dropped);
+    ta_backup::resets().await;
+    assert_eq!(flag(db).await, "0");
+
+    // An older backup that ends late leaves the flag of a newer one.
+    let older = a.begin(later()).await.unwrap();
+    let newer = a.begin(later()).await.unwrap();
+    older.end().await;
+    assert_eq!(flag(db).await, "1");
+    newer.end().await;
+    assert_eq!(flag(db).await, "0");
+    empty(db).await;
+}
+
+#[tokio::test]
+async fn the_in_progress_flag_outlives_the_messages() {
+    let (db, _, _dir, a) = setup().await;
+    the_flag_outlives_the_messages(&db, &a).await;
+}
+
+/// A killed backup leaves its flag. The next one, good or failed, clears it.
+#[tokio::test]
+async fn the_next_backup_clears_the_flag_of_a_killed_one() {
+    let (db, pool, _dir, a) = setup().await;
+    for stop in [None, Some(3)] {
+        a.sweep(&mut three_chats(), time(), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE metadata SET value='1' WHERE key='backup_in_progress'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        empty(&db).await;
+        let mut client = three_chats();
+        client.interrupt = stop;
+        let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+        assert_eq!(result.is_err(), stop.is_some());
+        assert_eq!(flag(&db).await, "0");
+    }
+}
+
+/// A database that does not answer holds up the exit for 3 seconds only.
+#[tokio::test]
+async fn a_blocked_reset_does_not_hold_up_the_exit() {
+    let (db, pool, _dir, a) = setup().await;
+    let running = a.begin(time()).await.unwrap();
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    drop(running);
+    let start = std::time::Instant::now();
+    ta_backup::resets().await;
+    let waited = start.elapsed().as_secs_f64();
+    assert!((2.9..6.0).contains(&waited), "{waited}");
+    held.rollback().await.unwrap();
+    a.settle().await;
+    assert_eq!(flag(&db).await, "0");
+}
+
+/// 9.x only logs a flag that it cannot clear. A good backup stays good.
+#[tokio::test]
+async fn a_failed_reset_does_not_fail_the_sweep() {
+    let (_db, pool, _dir, a) = setup().await;
+    sqlx::query(
+        "CREATE TRIGGER keep_flag BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='0' BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    a.sweep(&mut three_chats(), time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(in_progress(&pool).await, "1");
+}
+
+/// The first chat gets a long wait on every run. The others are still saved.
+async fn a_long_wait_costs_one_chat(db: &Database, a: &Archive) {
+    empty(db).await;
+    let mut client = three_chats();
+    client.refused = Some(44);
+    for _ in 0..2 {
+        a.sweep(&mut client, time(), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        let (chats, total, flag) = saved(db).await;
+        assert_eq!(chats[1..], [(45, 5, 5, 5, 5), (46, 5, 5, 5, 5)]);
+        assert_eq!((chats[0].1, total, flag), (0, 10, "0".into()));
+    }
+    assert_eq!(
+        Error::Flood(4000).to_string(),
+        "a wait of 4000 seconds is required"
+    );
+    empty(db).await;
+}
+
+/// Telegram rejects the session: `status` must not call that run finished.
+/// The statistics stay older than its start.
+#[tokio::test]
+async fn a_rejected_session_leaves_the_run_unfinished() {
+    let (db, pool, _dir, a) = setup().await;
+    let two = 2.try_into().unwrap();
+    a.sweep_with_clock(&mut three_chats(), time(), two, time)
+        .await
+        .unwrap();
+    let mut client = Transport::new(vec![message(1), attachment(2, 71)]);
+    client.chats = vec![47, 48];
+    client.downloads.push_back(Err(Error::Unauthorized));
+    let result = a
+        .sweep(&mut client, time() + TimeDelta::hours(1), two)
+        .await;
+    assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
+    assert_eq!(client.starts, [0], "the next chat did start");
+    let (started, calculated): (String, String) = sqlx::query_as(
+        "SELECT (SELECT value FROM metadata WHERE key='last_backup_time'),
+         (SELECT value FROM metadata WHERE key='stats_calculated_at')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let at = |s: &str| NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%FT%T%.f").unwrap();
+    assert!(at(&calculated) < at(&started), "{calculated} {started}");
+    assert_eq!(flag(&db).await, "0");
+}
+
+/// The server ends the connection at the third message of the first chat. As in
+/// 9.x, one cut costs no chat: it is tried once more after the others.
+#[cfg(unix)]
+async fn a_cut_connection_costs_no_chat(pool: &sqlx::PgPool, db: &Database, a: &Archive) {
+    let two = 2.try_into().unwrap();
+    let full = |chat| (chat, 5, 5, 5, 5);
+    let first_row = "BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=3)";
+    // The moment, how often the server cuts, and what the first chat keeps.
+    for (moment, cuts, kept) in [
+        (first_row, 1, 5),
+        (
+            "BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=4)",
+            1,
+            5,
+        ),
+        (
+            "BEFORE INSERT OR UPDATE ON sync_status FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.last_message_id=4)",
+            1,
+            5,
+        ),
+        (
+            "AFTER INSERT ON messages DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.chat_id=44 AND NEW.id=4)",
+            1,
+            5,
+        ),
+        // A second failure is final until the next backup.
+        (first_row, 2, 2),
+    ] {
+        empty(db).await;
+        let constraint = if moment.contains("DEFERRED") {
+            "CONSTRAINT"
+        } else {
+            ""
+        };
+        sql(
+            db,
+            format!(
+                "CREATE SEQUENCE cuts;
+                CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+                    IF nextval(''cuts'')<={cuts} THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+                    RETURN NEW; END';
+                CREATE {constraint} TRIGGER cut {moment} EXECUTE FUNCTION cut()"
+            ),
+        )
+        .await;
+        let mut client = three_chats();
+        a.sweep(&mut client, time(), two).await.unwrap();
+        let reached: i64 = sqlx::query_scalar("SELECT last_value FROM cuts")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(reached >= cuts, "{moment}");
+        // One more try, from the last stored page.
+        assert_eq!(client.starts, [0, 0, 0, 2], "{moment}");
+        let first = (44, kept, kept, kept, kept as i32);
+        assert_eq!(
+            saved(db).await,
+            (vec![first, full(45), full(46)], kept + 10, "0".into()),
+            "{moment}"
+        );
+        a.sweep(&mut client, time(), two).await.unwrap();
+        assert_eq!(
+            saved(db).await,
+            ([44, 45, 46].map(full).to_vec(), 15, "0".into())
+        );
+        let table = if moment.contains("sync_status") {
+            "sync_status"
+        } else {
+            "messages"
+        };
+        sql(
+            db,
+            format!("DROP TRIGGER cut ON {table}; DROP FUNCTION cut(); DROP SEQUENCE cuts"),
+        )
+        .await;
+    }
+    empty(db).await;
+}
+
+/// A locked SQLite file is not a lost connection. As in 9.x it costs the chat,
+/// with no second wait for the same lock in this backup.
+#[tokio::test]
+async fn a_locked_file_costs_the_chat_and_no_second_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.sqlite", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let options = pool.connect_options().as_ref().clone();
+    let short = options.busy_timeout(std::time::Duration::from_millis(500));
+    let short = sqlx::SqlitePool::connect_with(short).await.unwrap();
+    let a = Archive::open(
+        Database::Sqlite(short.clone()),
+        dir.path().join("media"),
+        33,
+        1,
+        "Synthetic",
+    )
+    .await
+    .unwrap();
+    let two = 2.try_into().unwrap();
+    let mut client = three_chats();
+    client.locks = Some(pool.clone());
+    a.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(client.starts, [0, 0, 0]);
+    let full = |chat| (chat, 5, 5, 5, 5);
+    let (chats, stats, flag) = saved(&db).await;
+    assert_eq!(chats[1..], [full(45), full(46)]);
+    assert_eq!((chats[0].1, stats, flag), (0, 10, "0".into()));
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let busy = short.begin_with("BEGIN IMMEDIATE").await.err().unwrap();
+    assert!(matches!(Error::from(busy), Error::Locked));
+    held.rollback().await.unwrap();
+    a.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(saved(&db).await.0, [44, 45, 46].map(full));
+}
+
+#[tokio::test]
+async fn a_lost_database_ends_the_sweep_at_its_first_chat() {
+    let (db, _, _dir, a) = setup().await;
+    let mut client = three_chats();
+    client.lost = Some(db);
+    let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+    assert_eq!(client.starts, [0], "the next chat did start");
+}
+
+#[tokio::test]
+async fn a_stop_in_one_chat_ends_the_sweep() {
+    let (db, _, _dir, a) = setup().await;
+    let mut client = three_chats();
+    client.interrupt = Some(3);
+    let result = a.sweep(&mut client, time(), 2.try_into().unwrap()).await;
+    assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+    assert_eq!(client.starts, [0], "the next chat did start");
+    assert_eq!(flag(&db).await, "0");
 }

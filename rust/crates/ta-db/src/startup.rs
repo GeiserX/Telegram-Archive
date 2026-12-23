@@ -63,6 +63,7 @@ impl Error {
             }
             Self::Postgres(code) => format!("PostgreSQL {code}"),
             Self::OtherSchemas(_) => "OtherSchemas".into(),
+            Self::Foreign(_) => "Foreign".into(),
             Self::OpenAt { .. } => "OpenAt".into(),
             error => format!("{error:?}"),
         }
@@ -89,7 +90,7 @@ pub async fn optional_viewer_startup<T, E: Into<Error>>(
         Ok(value) => Ok(Some(value)),
         Err(error) if error.permissions() => Err(error.failure(step)),
         Err(error) => {
-            crate::viewer_log::warn(format_args!("warning: {}", error.failure(step)));
+            crate::viewer_log::warn(error.failure(step));
             Ok(None)
         }
     }

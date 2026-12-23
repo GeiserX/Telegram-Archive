@@ -467,17 +467,18 @@ async fn integrated_handlers_get_common_errors() {
 
 #[test]
 fn invalid_launch_settings_fail_without_disclosing_values() {
-    for (key, value, expected) in [
-        ("VIEWER_PORT", "invalid-port", "Invalid VIEWER_PORT"),
-        (
-            "DATABASE_URL",
-            "invalid-scheme://example.invalid/archive",
-            "Invalid DATABASE_URL (percent-encode @ / ? # in the password)",
-        ),
+    // The port is read before the database URL.
+    let database = "Invalid DATABASE_URL (percent-encode @ / ? # in the password)";
+    for (port, expected) in [
+        ("invalid-port", "Invalid VIEWER_PORT"),
+        ("8000", database),
+        ("", database),
+        (" \t", database),
     ] {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
             .env_clear()
-            .env(key, value)
+            .env("VIEWER_PORT", port)
+            .env("DATABASE_URL", "invalid-scheme://example.invalid/archive")
             .output()
             .unwrap();
         assert!(!result.status.success());
@@ -784,7 +785,7 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 // No backup ran on this archive, so the viewer warns that it
                 // cannot verify the backup's database. Count the other lines.
-                if line.contains(" - WARNING - warning: The backup database location") {
+                if line.contains(" - WARNING - The backup database location") {
                     continue;
                 }
                 let _ = tx.send(line);
@@ -903,7 +904,7 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 // No backup ran on this archive, so the viewer warns that it
                 // cannot verify the backup's database. Count the other lines.
-                if line.contains(" - WARNING - warning: The backup database location") {
+                if line.contains(" - WARNING - The backup database location") {
                     continue;
                 }
                 let _ = tx.send(line);

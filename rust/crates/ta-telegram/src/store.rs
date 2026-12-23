@@ -221,7 +221,7 @@ fn protect(dir: &Path, destination: &Path) {
         ta_say::say!(
             Info,
             "session_lock",
-            "INFO: Tightened session store {}.",
+            "Tightened session store {}.",
             changed.join(", ")
         );
     }
@@ -236,7 +236,7 @@ fn protect(dir: &Path, destination: &Path) {
             ta_say::say!(
                 Warn,
                 "session_lock",
-                "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+                "Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
             );
         }
     }

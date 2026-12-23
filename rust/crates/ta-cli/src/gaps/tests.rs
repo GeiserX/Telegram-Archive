@@ -2982,7 +2982,7 @@ mod parity_1029 {
 }
 
 #[path = "../../../ta-db/tests/people/mod.rs"]
-mod people;
+pub(crate) mod people;
 
 /// A page that gap-fill reads carries the same people as a backup page.
 async fn people_of_a_gap(db: Database) {

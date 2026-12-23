@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
-use ta_db::Stamp;
+use ta_db::{Stamp, begin_write};
 
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
@@ -108,7 +108,7 @@ struct Version<'a> {
 impl Tx {
     async fn begin(db: &Database) -> Result<Self> {
         Ok(match db {
-            Database::Sqlite(p) => Self::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Sqlite(p) => Self::Lite(begin_write(p).await?),
             Database::Postgres(p) => Self::Pg(p.begin().await?),
         })
     }
@@ -586,7 +586,24 @@ impl Tx {
         Ok(())
     }
 
+    /// As in 9.x, a version that cannot be stored costs only itself. The
+    /// message, its batch and the cursor are still written. On a lost
+    /// connection the rollback fails too and ends the transaction.
     async fn keep_version(&mut self, v: &Version<'_>) -> Result<()> {
+        run!(self, "SAVEPOINT message_version");
+        if let Err(e) = self.write_version(v).await {
+            run!(self, "ROLLBACK TO SAVEPOINT message_version");
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version ({e}); message update continues"
+            );
+        }
+        run!(self, "RELEASE SAVEPOINT message_version");
+        Ok(())
+    }
+
+    async fn write_version(&mut self, v: &Version<'_>) -> Result<()> {
         let entities = v
             .raw
             .get("entities")
@@ -1148,13 +1165,14 @@ impl Archive {
         *stamp = Some(started);
         t.commit().await
     }
-    pub(super) async fn finish(&self) -> Result<()> {
-        Self::clear(&self.db, self.account).await
-    }
-    pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
-        let mut t = Self::lock(db, account).await?;
-        t.meta("backup_in_progress", "0").await?;
-        t.commit().await
+    /// One read, to tell a lost database from an error in one chat.
+    pub(super) async fn reachable(&self) -> Result<()> {
+        const READ: &str = "SELECT id FROM accounts LIMIT 1";
+        match &self.db {
+            Database::Sqlite(pool) => sqlx::query(READ).execute(pool).await.map(|_| ())?,
+            Database::Postgres(pool) => sqlx::query(READ).execute(pool).await.map(|_| ())?,
+        }
+        Ok(())
     }
     /// Clear the flag only while the sweep that wrote `stamp` owns it. A
     /// newer sweep writes its own stamp with its flag.
@@ -1304,12 +1322,22 @@ impl Archive {
         Ok(row.map(|r| r.0))
     }
 
-    pub(super) async fn statistics(&self, clock: impl FnOnce() -> Time) -> Result<()> {
-        let root = self.media.clone();
+    pub(super) async fn statistics(
+        db: &Database,
+        account: i32,
+        media: &std::path::Path,
+        clock: impl FnOnce() -> Time,
+    ) -> Result<()> {
+        let root = media.to_owned();
         let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root))
             .await
             .map_err(|_| Error::Storage)?;
-        let mut t = self.writer().await?;
+        // The count of a large archive takes long. Read without the write
+        // lock, so that the other writers do not wait for it.
+        let mut t = match db {
+            Database::Sqlite(p) => Tx::Lite(p.begin().await?),
+            Database::Postgres(p) => Tx::Pg(p.begin().await?),
+        };
         let (chats,): (i64,) = rows!(&mut t, fetch_one, "SELECT COUNT(*) FROM chats");
         let messages: Vec<(i32, i64, i64)> = rows!(
             &mut t,
@@ -1319,6 +1347,8 @@ impl Archive {
         let media:Vec<(i32,Option<i64>,i64,i64)>=rows!(&mut t,fetch_all,
             "SELECT account_id,chat_id,COUNT(*),CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM media WHERE downloaded=1
             GROUP BY account_id,chat_id ORDER BY account_id,chat_id");
+        t.commit().await?;
+        let counted = iso(clock());
         let total: i64 = messages.iter().map(|r| r.2).sum();
         let files: i64 = media.iter().map(|r| r.2).sum();
         let size = if bytes == 0 {
@@ -1347,8 +1377,9 @@ impl Archive {
             grouped(false),
             grouped(true)
         );
+        let mut t = Self::lock(db, account).await?;
         t.meta("cached_stats", &stats).await?;
-        t.meta("stats_calculated_at", &iso(clock())).await?;
+        t.meta("stats_calculated_at", &counted).await?;
         t.commit().await
     }
 }
