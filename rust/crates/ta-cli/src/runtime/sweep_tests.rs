@@ -512,13 +512,59 @@ impl Sweeps for Downloading<'_> {
 #[cfg(unix)]
 const INTERRUPTED: &str = "TA_SWEEP_INTERRUPTED_CHILD";
 
+/// Run the child of the test below on `root` and send it Ctrl+C during its
+/// transfer. Returns its exit code and the rest of its output.
+#[cfg(unix)]
+fn interrupt_download(root: &std::path::Path) -> (Option<i32>, String) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let name = "ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy";
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let before = parts(root);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([&format!("runtime::sweep_tests::{name}"), "--exact"])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(INTERRUPTED, root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log.reopen().unwrap())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let said = BufReader::new(child.stdout.take().unwrap());
+    let pid = child.id().to_string();
+    std::thread::spawn(move || said.lines().try_for_each(|line| tx.send(line.unwrap())));
+    let mut next = || {
+        let line = rx.recv_timeout(std::time::Duration::from_secs(60));
+        if line == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            child.kill().unwrap();
+            panic!("the child does not go on");
+        }
+        line.ok()
+    };
+    while !next().expect("it ended early").ends_with("downloading") {}
+    // The transfer is active: the flag is set and the part exists.
+    assert!(parts(root) > before);
+    let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert!(sent.success());
+    // The output ends with the child.
+    let mut rest: String = std::iter::from_fn(next).collect();
+    rest += &fs::read_to_string(&log).unwrap();
+    (child.wait().unwrap().code(), rest)
+}
+
+/// How many files the archive holds beside its database.
+#[cfg(unix)]
+fn parts(root: &std::path::Path) -> usize {
+    let files = walk(root);
+    files.iter().filter(|f| !f.contains(".db")).count()
+}
+
 /// Ctrl+C during a transfer: as 9.x does in `finally`, the backup clears its
 /// busy flag, disconnects and closes the database before the process ends.
 #[cfg(unix)]
 #[test]
 fn ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::{Command, Stdio};
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -609,32 +655,20 @@ fn ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy() {
     let refused = format!("{:?}", merge().unwrap_err());
     assert!(refused.contains("a backup is running"), "{refused}");
 
-    let name = "ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy";
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([&format!("runtime::sweep_tests::{name}"), "--exact"])
-        .args(["--nocapture", "--test-threads=1"])
-        .env(INTERRUPTED, dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut said = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    while !line.ends_with("downloading\n") {
-        assert_ne!(said.read_line(&mut line).unwrap(), 0, "{line}");
-    }
-    // The transfer is active: the flag is set and the part exists.
-    let parts = |root: &std::path::Path| {
-        let files = walk(root);
-        files.iter().filter(|f| !f.contains(".db")).count()
-    };
-    assert!(parts(&config.media_path) > 0);
-    let pid = child.id().to_string();
-    let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
-    assert!(sent.success());
-    assert_eq!(child.wait().unwrap().code(), Some(130));
-    let mut rest = String::new();
-    said.read_to_string(&mut rest).unwrap();
+    // A reset that fails is reported, and the flag stays.
+    const STUCK: &str = "CREATE TRIGGER stuck BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='0'
+         BEGIN SELECT RAISE(ABORT,'stuck'); END";
+    query(STUCK).unwrap();
+    let failed = "Failed to clear backup_in_progress flag: ";
+    let (code, said) = interrupt_download(dir.path());
+    assert_eq!(code, Some(130));
+    assert!(said.contains(failed), "{said}");
+    assert_eq!(query("DROP TRIGGER stuck").unwrap(), "1");
+
+    let (code, rest) = interrupt_download(dir.path());
+    assert_eq!(code, Some(130));
+    assert!(!rest.contains(failed), "{rest}");
     assert!(rest.contains("shutdown 1"), "{rest}");
     // Closing the last connection removes the SQLite log.
     let mut log = archive(dir.path()).into_os_string();

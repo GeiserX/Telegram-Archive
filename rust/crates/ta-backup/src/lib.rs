@@ -296,7 +296,8 @@ impl Drop for InProgress<'_> {
         let (db, account) = (archive.db.clone(), archive.account);
         let (done, cut) = tokio::sync::watch::channel(false);
         runtime.spawn(async move {
-            let _ = Archive::clear_own(&db, account, &stamp).await;
+            let cleared = Archive::clear_own(&db, account, &stamp).await;
+            let _ = cleared.inspect_err(still_busy);
             let _ = done.send(true);
         });
         let mut resets = RESETS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -304,6 +305,11 @@ impl Drop for InProgress<'_> {
         resets.push(cut.clone());
         *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
     }
+}
+
+/// The words of 9.x. The flag stays until the next sweep clears it.
+fn still_busy(e: &Error) {
+    eprintln!("Failed to clear backup_in_progress flag: {e}");
 }
 
 /// The flag resets of dropped sweeps, also of archives that are gone.
@@ -451,7 +457,7 @@ impl Archive {
             Ok(()) => self.capture(client, now, batch_size.get(), clock).await,
             Err(e) => Err(e),
         };
-        let finished = self.finish().await;
+        let finished = self.finish().await.inspect_err(still_busy);
         guard.archive = None;
         outcome.and(finished)
     }
