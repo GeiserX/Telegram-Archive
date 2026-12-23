@@ -615,8 +615,9 @@ impl Pass<'_> {
                 let rich = data.get("rich_message").filter(|v| v.is_object());
                 let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),
                     "message_id":i,"text":text});
-                // As in 9.x (db/adapter.py:1321-1331), a version that cannot be
-                // stored costs only itself.
+                // A version that cannot be stored does not stop the new file.
+                // The message then keeps its text: that is the only copy. Its
+                // edit date stays too, so the next check for edits sees the edit.
                 sqlx::query("SAVEPOINT message_version").execute(&mut *$tx).await?;
                 let stored: ta_backup::Result<()> = async {
                     for salted in [false, true] {
@@ -641,38 +642,40 @@ impl Pass<'_> {
                     Ok(())
                 }
                 .await;
-                if let Err(e) = stored {
+                if let Err(e) = &stored {
                     sqlx::query("ROLLBACK TO SAVEPOINT message_version").execute(&mut *$tx).await?;
                     ta_say::say!(
                         Warn,
                         "db.adapter",
-                        "Could not record a message version ({e}); message update continues"
+                        "Could not record a message version ({e}); the message keeps its old text"
                     );
                 }
                 sqlx::query("RELEASE SAVEPOINT message_version").execute(&mut *$tx).await?;
-                // A partial rich tree must never erase the archived caption. A
-                // complete one is the caption, as 9.14.2's _apply_edit takes it.
-                let rendered;
-                let caption = match &m.rich_message {
-                    Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
-                        let tree = ta_capture::rich_message(tree);
-                        let (whole, spans) = ta_messages::render_rich_message(&tree);
-                        data["entities"] = spans.into();
-                        data["rich_message"] = tree;
-                        rendered = whole;
-                        Some(rendered.as_str())
-                    }
-                    Some(_) if m.message.is_empty() => text.as_deref(),
-                    _ => {
-                        data["entities"] = entities(m);
-                        data.as_object_mut().unwrap().remove("rich_message");
-                        Some(m.message.as_str())
-                    }
-                };
-                sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
-                             WHERE account_id=$1 AND chat_id=$2 AND id=$3")
-                    .bind(a).bind(c).bind(i).bind(caption).bind(edit).bind(i32::from(m.edit_hide))
-                    .bind(data.to_string()).execute(&mut *$tx).await?;
+                if stored.is_ok() {
+                    // A partial rich tree must never erase the archived caption. A
+                    // complete one is the caption, as 9.14.2's _apply_edit takes it.
+                    let rendered;
+                    let caption = match &m.rich_message {
+                        Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
+                            let tree = ta_capture::rich_message(tree);
+                            let (whole, spans) = ta_messages::render_rich_message(&tree);
+                            data["entities"] = spans.into();
+                            data["rich_message"] = tree;
+                            rendered = whole;
+                            Some(rendered.as_str())
+                        }
+                        Some(_) if m.message.is_empty() => text.as_deref(),
+                        _ => {
+                            data["entities"] = entities(m);
+                            data.as_object_mut().unwrap().remove("rich_message");
+                            Some(m.message.as_str())
+                        }
+                    };
+                    sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
+                                 WHERE account_id=$1 AND chat_id=$2 AND id=$3")
+                        .bind(a).bind(c).bind(i).bind(caption).bind(edit).bind(i32::from(m.edit_hide))
+                        .bind(data.to_string()).execute(&mut *$tx).await?;
+                }
                 $tx.commit().await?;
                 row.id = new_id;
             }};
@@ -803,8 +806,7 @@ impl Pass<'_> {
                         };
                         let next = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
                         if m.id != row.message
-                            || next.file.id != live.file.id
-                            || next.file.kind != live.file.kind
+                            || !next.file.same_file(&live.file)
                             || next.size != live.size
                             || next.reason.is_some()
                         {

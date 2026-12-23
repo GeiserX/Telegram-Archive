@@ -487,7 +487,9 @@ impl Account {
         Self::resume_until(dir, options, phone, std::future::pending()).await
     }
 
-    /// [`Account::resume`] that `stop` can end at any point. A stop returns
+    /// [`Account::resume`] that `stop` can end at any point until the login is
+    /// verified. After that it only writes the small copy of the store and
+    /// returns the account, which the caller shuts down. A stop returns
     /// `Error::Cancelled` after every client this start ran has shut down,
     /// its runner joined. An imported store is published only once its login
     /// is verified, so a stop or a wrong phone leaves nothing at `dir` and the

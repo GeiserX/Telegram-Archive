@@ -14,7 +14,8 @@ use ta_telegram::{Download, DownloadOptions, Error, FileOutcome};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
-fn attachment(media: &e::MessageMedia, max: u64) -> Option<(i64, Download)> {
+/// The file that the row with this file name holds.
+fn attachment(media: &e::MessageMedia, name: Option<&str>, max: u64) -> Option<(i64, Download)> {
     let (photo, document, cover) = match media {
         e::MessageMedia::Photo(p) => (p.photo.as_ref(), None, None),
         e::MessageMedia::Document(d) => (None, d.document.as_ref(), None),
@@ -22,7 +23,13 @@ fn attachment(media: &e::MessageMedia, max: u64) -> Option<(i64, Download)> {
             let e::WebPage::Page(page) = &w.webpage else {
                 return None;
             };
-            ta_capture::preview_file(page)
+            match ta_capture::preview_file(page) {
+                // The row is from before the video came: it holds the photo.
+                (None, Some(video), Some(_)) if cover_photo(name, video) => {
+                    (page.photo.as_ref(), None, None)
+                }
+                file => file,
+            }
         }
         _ => return None,
     };
@@ -34,6 +41,15 @@ fn attachment(media: &e::MessageMedia, max: u64) -> Option<(i64, Download)> {
     } else {
         None
     }
+}
+
+/// A photo of a link preview is `<id>.jpg`, and no name of this document is.
+fn cover_photo(name: Option<&str>, document: &e::Document) -> bool {
+    let e::Document::Document(d) = document else {
+        return false;
+    };
+    let own = ta_messages::fallback_media_filename(None, "webpage", Some(&d.mime_type), None);
+    name.is_some_and(|n| n.ends_with(".jpg")) && !own.ends_with(".jpg")
 }
 
 /// The download settings exclude this attachment now. The archived row and its
@@ -191,7 +207,8 @@ async fn transfer(
                     );
                     return Ok(Err(Fetch::Unavailable));
                 };
-                let Some((file_id, download)) = attachment(&media, limit) else {
+                let Some((file_id, download)) = attachment(&media, row.file_name.as_deref(), limit)
+                else {
                     return Ok(Err(failed(Fetch::Unavailable)));
                 };
                 // The download settings leave this file as it is.
@@ -994,7 +1011,8 @@ mod tests {
     }
 
     // A 9.x archive holds the video of such a preview under the photo's id.
-    // Verification fetches the same file again.
+    // Verification fetches the same file again. A row from before the video came
+    // holds the photo, and gets no video in its place.
     #[tokio::test]
     async fn verification_of_a_preview_with_a_cover_photo_fetches_the_video() {
         let (dir, db) = super::super::tests::fixture().await;
@@ -1003,11 +1021,15 @@ mod tests {
         let refresh = refresh_policy("MEDIA_REFRESH_MAX_ATTEMPTS", None);
         let mut row = video();
         row.kind = "webpage".into();
-        let (staged, _) = transfer(&db, &Covered, &cfg, &refresh, &row, 1)
-            .await
-            .unwrap()
-            .unwrap_or_else(|_| panic!("no file"));
-        assert_eq!(std::fs::read(staged.path().join("media")).unwrap(), b"abc");
+        for (name, bytes) in [("41.mp4", &b"abc"[..]), ("41.jpg", b"ab")] {
+            row.file_name = Some(name.into());
+            let (staged, _) = transfer(&db, &Covered, &cfg, &refresh, &row, 1)
+                .await
+                .unwrap()
+                .unwrap_or_else(|_| panic!("no file"));
+            let staged = std::fs::read(staged.path().join("media")).unwrap();
+            assert_eq!(staged, bytes, "{name}");
+        }
     }
 
     // As in the retry pass: the wait is outside the limits and costs nothing.
