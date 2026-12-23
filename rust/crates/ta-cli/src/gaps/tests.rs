@@ -2748,6 +2748,8 @@ mod parity_1029 {
             1,
             "{lines:?}"
         );
+        // The summary below goes to its own writer again.
+        drop(log);
         let stats: String =
             sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
                 .fetch_one(pool)
