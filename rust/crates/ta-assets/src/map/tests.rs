@@ -317,3 +317,62 @@ async fn postgres_does_not_publish_a_preview_over_a_concurrent_edit() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// map_preview.py:204-256, telegram_backup.py and listener.py: why a map
+/// picture is not there. A pause is one line, not one for each picture.
+#[tokio::test(start_paused = true)]
+async fn a_missing_map_picture_is_in_the_log() {
+    let flood = || {
+        Err(Error::Flood {
+            seconds: 61,
+            premium: false,
+        })
+    };
+    let root = tempfile::tempdir().unwrap();
+    let fake = Fake(Mutex::new(VecDeque::from([
+        (0, Err(Error::Invalid("reply"))),
+        (0, Ok((4, b"html".to_vec()))),
+        (0, flood()),
+        (0, flood()),
+    ])));
+    let log = ta_say::capture();
+    let mut history = Previews::history();
+    let mut listener = Previews::listener();
+    for maps in [&mut history, &mut listener] {
+        // The history run meets the first two answers and its pause.
+        let turns = if matches!(maps.mode, Mode::History { .. }) {
+            5
+        } else {
+            3
+        };
+        for _ in 0..turns {
+            let _ = maps
+                .picture(Some(&fake), root.path(), &location(), 60)
+                .await;
+        }
+    }
+    let mut lines = log.take();
+    let fetch = lines.remove(0);
+    let start = "WARNING - telegram_archive.map_preview - Could not fetch a map picture (";
+    assert!(fetch.starts_with(start), "{fetch}");
+    assert_eq!(
+        lines,
+        [
+            "WARNING - telegram_archive.map_preview - Telegram answered a map picture request with no JPEG or PNG",
+            "WARNING - telegram_archive.telegram_backup - Map pictures paused for this run after a FloodWait of 61s; backfill-details fetches the rest",
+            "WARNING - telegram_archive.listener - Map pictures paused for 61s after a FloodWait; backfill-details fetches the rest",
+        ]
+    );
+    assert!(fake.0.lock().unwrap().is_empty());
+    // The chat's folder is a file.
+    fs::remove_dir_all(root.path().join("7")).unwrap();
+    fs::write(root.path().join("7"), b"").unwrap();
+    let _ = Previews::history()
+        .picture(Some(&fake), root.path(), &location(), 60)
+        .await;
+    let lines = log.take();
+    let start = "WARNING - telegram_archive.map_preview - Could not store a map picture (";
+    assert!(lines.len() == 1 && lines[0].starts_with(start), "{lines:?}");
+    let name = root.path().file_name().unwrap().to_str().unwrap();
+    assert!(!lines[0].contains(name), "{lines:?}");
+}

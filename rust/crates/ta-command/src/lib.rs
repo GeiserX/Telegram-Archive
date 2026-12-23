@@ -39,10 +39,19 @@ pub async fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    // The name of the log, for a command that 9.x ends with an ERROR line.
+    let mut log = None;
     let result = match startup(entry, args, env, out, err) {
         // backfill-topics overrides apply to this invocation only: its
         // cursor reset and follow-up backup, never later commands on `env`.
         Ok(Some(cmd)) => {
+            log = match &cmd {
+                Command::Schedule => Some("telegram_archive.scheduler"),
+                Command::Listener => Some("telegram_archive.listener"),
+                Command::Auth { action: None, .. } => Some("telegram_archive.setup_auth"),
+                _ if entry.ends_with(".export_backup") => Some("telegram_archive.export_backup"),
+                _ => None,
+            };
             let local = match &cmd {
                 Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
                 _ => None,
@@ -66,7 +75,13 @@ pub async fn run(
         Err(Failure::Failed(message)) => (1, message),
         Err(Failure::Refused(message)) => (2, message),
     };
-    let _ = writeln!(err, "{message}");
+    let _ = match log {
+        Some(name) if code == 1 => {
+            let text = format_args!("{message}");
+            ta_say::log_line_to(err, ta_say::Level::Error, name, text)
+        }
+        _ => writeln!(err, "{message}"),
+    };
     code
 }
 

@@ -46,6 +46,7 @@ pub struct Name(&'static str);
 const MAIN: Name = Name("telegram_archive.web.main");
 pub const PUSH: Name = Name("telegram_archive.web.push");
 pub const REALTIME: Name = Name("telegram_archive.realtime");
+pub const ADAPTER: Name = Name("telegram_archive.db.adapter");
 
 impl Name {
     pub fn info(self, message: impl fmt::Display) {

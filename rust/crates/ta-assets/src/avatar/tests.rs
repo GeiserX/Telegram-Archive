@@ -431,3 +431,70 @@ async fn basic_group_uses_signed_id_and_leaves_legacy_photo_in_place() {
         1
     );
 }
+
+/// telegram_backup.py, listener.py:2590 and db/adapter.py:2184: each failure
+/// has its line, under the name of the part that met it.
+#[tokio::test]
+async fn failed_avatars_and_refreshes_are_in_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, pool, cfg) = fixture(dir.path()).await;
+    let scope = cfg.for_account(1).unwrap();
+    let a = Capture {
+        db: &db,
+        account: 1,
+        owner: 101,
+        scope: &scope,
+    };
+    let one = |lines: Vec<String>, start: &str| {
+        assert!(lines.len() == 1 && lines[0].starts_with(start), "{lines:?}");
+    };
+    async fn failed(_: Download, _: PathBuf) -> Rpc<FileOutcome> {
+        Err(ta_telegram::Error::Disconnected)
+    }
+    let log = ta_say::capture();
+    a.dialog(avatar(Some(8)), failed).await.unwrap();
+    one(
+        log.take(),
+        "WARNING - telegram_archive.telegram_backup - Failed to download avatar: ",
+    );
+    avatar(Some(8)).save(dir.path(), 7, failed, true).await;
+    one(
+        log.take(),
+        "WARNING - telegram_archive.listener - Failed to download avatar: ",
+    );
+    // telegram_backup.py:3255: no folder, so not even a try.
+    let file = dir.path().join("a file");
+    fs::write(&file, b"").unwrap();
+    avatar(Some(8)).save(&file, 7, failed, false).await;
+    one(
+        log.take(),
+        "ERROR - telegram_archive.telegram_backup - Error downloading profile photo: I/O error (",
+    );
+    avatar(Some(8)).save(&file, 7, failed, true).await;
+    one(
+        log.take(),
+        "WARNING - telegram_archive.listener - Failed to download avatar: I/O error (",
+    );
+    sqlx::query("DROP TABLE avatar_history")
+        .execute(&pool)
+        .await
+        .unwrap();
+    a.dialog(avatar(Some(9)), write).await.unwrap();
+    let lines = log.take();
+    assert!(lines[0].ends_with("; chat update continues"), "{lines:?}");
+    one(
+        lines,
+        "WARNING - telegram_archive.db.adapter - Could not record an avatar sighting (",
+    );
+    let title = t::MessageActionChatEditTitle {
+        title: "secret".into(),
+    };
+    let refused = async |_| Err(ta_telegram::Error::Disconnected);
+    a.refresh(&service(title.into()), refused, unexpected)
+        .await
+        .unwrap();
+    one(
+        log.take(),
+        "WARNING - telegram_archive.listener - Failed to update chat metadata: ",
+    );
+}

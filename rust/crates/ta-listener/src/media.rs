@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use ta_backup::{Client, Document};
+use ta_media::download::{DownloadError, Publication};
 use ta_telegram::{Download, tl::enums as e};
 use tokio::fs;
 
@@ -23,6 +24,36 @@ pub(super) struct File {
     pub path: String,
     pub hash: String,
     pub bytes: i64,
+}
+
+/// Why a live download saved no file. No text here names a path or a chat.
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error("Media download did not produce a file")]
+    NoFile,
+    #[error("the download task stopped")]
+    Task,
+    #[error("I/O error ({0:?})")]
+    Io(std::io::ErrorKind),
+    #[error("{}", .0.describe())]
+    Telegram(#[from] ta_telegram::Error),
+    #[error(transparent)]
+    Client(#[from] ta_backup::Error),
+    #[error(transparent)]
+    Store(#[from] DownloadError),
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.kind())
+    }
+}
+
+fn check(actual: u64, declared: u64) -> Result<(), DownloadError> {
+    if actual == declared {
+        return Ok(());
+    }
+    Err(DownloadError::Short { actual, declared })
 }
 
 impl Attachment {
@@ -141,13 +172,16 @@ impl Attachment {
             return None;
         }
         let dir = listener.config.base.media_path.join(chat.to_string());
-        fs::create_dir_all(&dir).await.ok()?;
-        // The chat folder may be a link to another disk, as 9.x allows.
-        if !fs::metadata(&dir).await.ok()?.is_dir() {
-            return None;
-        }
+
         let path = dir.join(&self.name);
         let transfer = async {
+            fs::create_dir_all(&dir).await?;
+            // The chat folder may be a link to another disk, as 9.x allows.
+            if !fs::metadata(&dir).await?.is_dir() {
+                return Err(Failure::from(std::io::Error::from(
+                    std::io::ErrorKind::NotADirectory,
+                )));
+            }
             if fs::symlink_metadata(&path).await.is_ok() {
                 let found = path.clone();
                 let (repair, file) = tokio::task::spawn_blocking(move || {
@@ -155,12 +189,12 @@ impl Attachment {
                     (repair, inspect(found, expected))
                 })
                 .await
-                .ok()?;
+                .map_err(|_| Failure::Task)?;
                 // The shared publisher below extends a short file, also one
                 // behind a shared link, or keeps the download beside it. It
                 // restores the target of a dangling link under its name.
                 if !repair {
-                    return file;
+                    return Ok(file.map(|file| (file, Publication::Existing)));
                 }
             }
             // Download to a private sibling. The shared publisher checks
@@ -181,33 +215,30 @@ impl Attachment {
             } else {
                 dir.clone()
             };
-            fs::create_dir_all(&staging).await.ok()?;
+            fs::create_dir_all(&staging).await?;
             let temp = tempfile::Builder::new()
                 .prefix(".download-")
                 .suffix(".part")
-                .tempdir_in(&staging)
-                .ok()?;
+                .tempdir_in(&staging)?;
             let stage = temp.path().join("incoming");
             // As in 9.x, a file declared as 0 bytes is an empty file.
             // There is nothing to transfer, so Telegram is not asked.
             if expected == 0 {
-                fs::write(&stage, b"").await.ok()?;
+                fs::write(&stage, b"").await?;
             } else if let Some(tg) = listener.telegram {
-                tg.download(&self.download, &stage).await.ok()?;
+                tg.download(&self.download, &stage).await?;
             } else {
-                let doc = self.document.as_ref()?;
-                let bytes = client.download(chat, id, doc).await.ok()?;
-                if bytes.len() as u64 != expected {
-                    return None;
-                }
-                fs::write(&stage, bytes).await.ok()?;
+                let Some(doc) = &self.document else {
+                    return Err(Failure::NoFile);
+                };
+                let bytes = client.download(chat, id, doc).await?;
+                check(bytes.len() as u64, expected)?;
+                fs::write(&stage, bytes).await?;
             }
             tokio::task::spawn_blocking(move || {
                 use ta_media::download::{DeclaredSize, Download, DownloadOutcome, store_download};
                 let _temp = temp;
-                if stage.symlink_metadata().ok()?.len() != expected {
-                    return None;
-                }
+                check(stage.symlink_metadata()?.len(), expected)?;
                 let request = Download {
                     account_id,
                     chat_id: chat,
@@ -230,19 +261,42 @@ impl Attachment {
                             .ok()
                             .flatten()
                     },
-                )
-                .ok()?
+                )?
                 else {
-                    return None;
+                    return Ok(None);
                 };
-                inspect(saved.path, expected)
+                let file = inspect(saved.path, expected).ok_or(Failure::NoFile)?;
+                Ok(Some((file, saved.publication)))
             })
             .await
-            .ok()?
+            .map_err(|_| Failure::Task)?
         };
         // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
         // to the backup only, as in 9.x, whose listener downloads without one.
-        let file = transfer.await?;
+        let (file, publication) = match transfer.await {
+            Ok(stored) => stored?,
+            Err(Failure::NoFile) => {
+                ta_say::say!(Warn, "listener", "{}", Failure::NoFile);
+                return None;
+            }
+            Err(e) => {
+                ta_say::say!(Error, "listener", "Error downloading media: {e}");
+                return None;
+            }
+        };
+        match publication {
+            Publication::KeptBeside => ta_say::say!(
+                Warn,
+                "listener",
+                "Kept a new download beside a cut-short media file whose bytes differ from it"
+            ),
+            Publication::Extended => ta_say::say!(
+                Info,
+                "listener",
+                "Replaced a media file whose earlier download had stopped early"
+            ),
+            _ => {}
+        }
         // The 320 px still for the viewer, as 9.x's listener saves it after a
         // download (listener.py:1501-1510). Best effort, and the file stays.
         let telegram = async {

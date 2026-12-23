@@ -1,6 +1,6 @@
 //! The same parameterized SQL runs on both engines. Time comparisons for
 //! SQLite use the archive's UTC, space-separated datetime representation.
-use super::{Config, Failure, Identity, RequestInfo, now};
+use super::{Config, Failure, Identity, RequestInfo, log, now};
 
 use sqlx::Error;
 use std::time::Duration;
@@ -532,10 +532,20 @@ pub(super) async fn purge(db: &Database, name: &str) -> Result<(), Error> {
 
 pub(super) async fn sweep(db: &Database, cutoff: f64) {
     on_pool!(db, pool, {
-        let _ = sqlx::query("DELETE FROM viewer_sessions WHERE created_at<$1")
+        let swept = sqlx::query("DELETE FROM viewer_sessions WHERE created_at<$1")
             .bind(cutoff)
             .execute(pool)
             .await;
+        match swept.map(|done| done.rows_affected()) {
+            Ok(0) => {}
+            Ok(n) => log::info(format_args!(
+                "Cleaned up {n} expired sessions from database"
+            )),
+            Err(e) => log::warn(format_args!(
+                "DB session cleanup failed: {}",
+                ta_db::describe_sqlx_error(&e)
+            )),
+        }
     })
 }
 
@@ -557,10 +567,26 @@ pub(super) async fn audit(
     let agent =
         matches!(endpoint, "/api/login" | super::oidc::CALLBACK).then(|| clamp(&meta.agent, 500));
     on_pool!(db, pool, {
-        let _=sqlx::query("INSERT INTO viewer_audit_log
+        let written=sqlx::query("INSERT INTO viewer_audit_log
             (username,role,action,endpoint,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(clamp(name,255)).bind(clamp(role,20)).bind(action).bind(endpoint)
             .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_db::Stamp(ta_clock::now().naive_utc())).execute(pool).await;
+        if let Err(e) = written {
+            // 9.x also names who signed in. The name stays out of the log here:
+            // at a failed login it can be a password typed in the wrong field.
+            let event = match (endpoint, action, role) {
+                ("/api/login", "login_failed", _) => " for failed login",
+                ("/api/login", _, "master") => " for master login",
+                ("/api/login", ..) => " for viewer login",
+                (super::oidc::CALLBACK, "login_failed", _) => " for failed OIDC login",
+                (super::oidc::CALLBACK, ..) => " for OIDC login",
+                _ => "",
+            };
+            log::warn(format_args!(
+                "Failed to write audit log{event} ({})",
+                ta_db::describe_sqlx_error(&e)
+            ));
+        }
     })
 }
 

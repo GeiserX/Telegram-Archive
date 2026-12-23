@@ -513,6 +513,46 @@ async fn stored_exclusions_stop_reactions_even_when_journaled_before_restart() {
     assert!(rx.try_recv().is_err());
 }
 
+/// Every tick tries a failed snapshot again. 9.x logs its error once, because
+/// it drops the snapshot (listener.py:2417).
+#[tokio::test]
+async fn a_snapshot_that_keeps_failing_is_one_line() {
+    let cfg = config(&[("REACTION_DEBOUNCE_SECONDS", "10")]);
+    let (mut listener, pool) = setup(&cfg).await;
+    sqlx::query("CREATE TRIGGER reject BEFORE INSERT ON reaction_history BEGIN SELECT RAISE(ABORT,'secret'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let idle = Notify::new();
+    let mut live = Live::new(&idle, [batch(vec![new(msg(7, 2, "a")), react(3, false)])]);
+    let log = ta_say::capture();
+    let mut lines = Vec::new();
+    let stop = async {
+        idle.notified().await;
+        time::pause();
+        time::advance(Duration::from_secs(11)).await;
+        time::resume();
+        // Without the line the test fails, and does not wait forever.
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        while lines.is_empty() && std::time::Instant::now() < limit {
+            tokio::task::yield_now().await;
+            lines.extend(super::log::problems(&log));
+        }
+    };
+    let result = listener.drive(&mut live, &mut Offline, stop).await;
+    assert!(result.is_err());
+    lines.extend(super::log::problems(&log));
+    // The tick, then the end of the listener.
+    assert_eq!(listener.stats().errors, 2);
+    // listener.py:2723, the last line of a listener that met errors.
+    let count = "WARNING - telegram_archive.listener -    ⚠️ Errors: 2";
+    assert_eq!(lines.pop().unwrap(), count);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let start = "ERROR - telegram_archive.listener - Error reconciling reactions: ";
+    assert!(lines[0].starts_with(start), "{lines:?}");
+    assert!(!lines[0].contains("secret"), "{lines:?}");
+}
+
 /// The lock lasts longer than one wait. A reaction change and a poll update
 /// have no sequence number, so a new connection would not bring them back.
 #[tokio::test]

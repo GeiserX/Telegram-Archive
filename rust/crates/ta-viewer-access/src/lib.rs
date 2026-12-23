@@ -71,6 +71,8 @@ struct Auth {
     cfg: Config,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     hashing: Arc<Semaphore>,
+    // During an outage every request reads its session again.
+    stale_warned: log::Seldom,
     // A configured master can still sign in when the database is offline.
     // Unpersisted credentials are never written back after recovery.
     temporary: Mutex<HashMap<String, f64>>,
@@ -147,6 +149,8 @@ struct Identity {
     no_download: bool,
     // The share link a token session came from.
     source: Option<i64>,
+    // Its row holds only a grant of 7.x, which gives no chat.
+    legacy: bool,
 }
 
 impl Identity {
@@ -158,8 +162,17 @@ impl Identity {
             refs: None,
             no_download: false,
             source: None,
+            legacy: false,
         }
     }
+
+    /// Say why a login sees no chat. 9.x's line, which names no one.
+    fn log_legacy(&self) {
+        if self.legacy {
+            log::warn("Viewer identity carries an unconverted legacy grant; denying all chats");
+        }
+    }
+
     fn viewer(
         name: &str,
         (accounts, refs, legacy, no_download): (
@@ -178,6 +191,7 @@ impl Identity {
         if legacy.is_some() && accounts.is_none() && refs.is_none() {
             user.accounts = Some("[]".into());
             user.refs = Some("[]".into());
+            user.legacy = true;
         } else {
             user.accounts = accounts.map(canonical::<i64>);
             user.refs = refs.map(canonical::<String>);
@@ -246,7 +260,9 @@ impl Auth {
             if self.cfg.admins.contains(name) {
                 return Ok(Identity::new(name, "master"));
             }
-            return store::proxy(&self.db, name, self.cfg.proxy_all).await;
+            let user = store::proxy(&self.db, name, self.cfg.proxy_all).await?;
+            user.log_legacy();
+            return Ok(user);
         }
         if !self.cfg.passwords() {
             return Err(Failure::DENIED);
@@ -286,6 +302,10 @@ impl Auth {
         match result {
             Ok((user, created_at)) => {
                 let at = now();
+                // Once for each session, not for each of its requests.
+                if !self.sessions.lock().unwrap().contains_key(key) {
+                    user.log_legacy();
+                }
                 if self.cache_session(key, &user, created_at, at, touch, generation) {
                     let db = self.reader.clone();
                     let stored_key = ta_scope::viewer_session_id(key);
@@ -297,7 +317,17 @@ impl Auth {
                 }
                 Ok(user)
             }
-            Err(e) if e.is_db() => self.cached_session(key, now(), e),
+            Err(e) if e.is_db() => {
+                let cause = e.2.clone();
+                let kept = self.cached_session(key, now(), e);
+                if kept.is_ok() && self.stale_warned.due() {
+                    log::warn(format_args!(
+                        "Session revalidation failed ({}); keeping the cached session",
+                        cause.as_deref().unwrap_or("DatabaseError")
+                    ));
+                }
+                kept
+            }
             Err(err) => {
                 self.deny_session(key);
                 Err(err)
@@ -338,6 +368,7 @@ impl Auth {
     async fn issue(&self, key: &str, login: store::Login<'_>) -> Result<Identity, Failure> {
         let generation = self.generation.load(Ordering::SeqCst);
         let (user, created_at, pruned) = store::issue(&self.db, key, login).await?;
+        user.log_legacy();
         let mut sessions = self.sessions.lock().unwrap();
         // A revocation that ran while the login was stored may have ended
         // this session, so only cache it when none did.
@@ -599,6 +630,8 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
         log::error(
             "Viewer authentication is not configured. Set VIEWER_USERNAME/VIEWER_PASSWORD, AUTH_PROXY_HEADER, or ALLOW_ANONYMOUS_VIEWER=true",
         );
+    } else if cfg.unconfigured() {
+        log::warn("Viewer authentication is DISABLED by explicit ALLOW_ANONYMOUS_VIEWER=true");
     }
     if let Some(oidc) = &cfg.oidc {
         log::info(format!(
@@ -615,6 +648,7 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
         sessions: Mutex::default(),
         generation: AtomicU64::new(0),
         hashing: Arc::new(Semaphore::new(4)),
+        stale_warned: Default::default(),
     });
     let weak = Arc::downgrade(&auth);
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -629,10 +663,17 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
                 if auth.cfg.lifetime > 0 {
                     let cutoff = now() - auth.cfg.lifetime as f64;
                     auth.temporary.lock().unwrap().retain(|_, v| *v >= cutoff);
-                    auth.sessions
-                        .lock()
-                        .unwrap()
-                        .retain(|_, v| v.created_at >= cutoff);
+                    let expired = {
+                        let mut sessions = auth.sessions.lock().unwrap();
+                        let before = sessions.len();
+                        sessions.retain(|_, v| v.created_at >= cutoff);
+                        before - sessions.len()
+                    };
+                    if expired > 0 {
+                        log::info(format_args!(
+                            "Cleaned up {expired} expired sessions from cache"
+                        ));
+                    }
                     store::sweep(&auth.db, cutoff).await;
                 }
             }

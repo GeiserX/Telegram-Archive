@@ -18,12 +18,13 @@ struct Recorder {
     migrate_fails: bool,
     flood: Option<u64>,
     merge_fails: Option<String>,
+    ends: Option<&'static str>,
 }
 
 impl Recorder {
     fn record(&mut self, s: impl Into<String>) -> HandlerResult {
         self.calls.push(s.into());
-        Ok(())
+        self.ends.map_or(Ok(()), |text| Err(Failure::failed(text)))
     }
 }
 
@@ -358,6 +359,38 @@ fn help_describes_native_commands_and_docker_setup() {
         assert!(help.contains(item), "missing from top-level help: {item}");
     }
     assert!(!help.contains("python -m"));
+}
+
+/// export_backup.py:223, listener.py:2821, scheduler.py:996, setup_auth.py:380.
+#[test]
+fn the_last_error_of_a_command_is_a_line_of_its_log() {
+    for (program, args, name) in [
+        (BIN, &["schedule"][..], "scheduler"),
+        ("telegram_archive.listener", &[], "listener"),
+        (BIN, &["auth"], "setup_auth"),
+        (
+            "telegram_archive.export_backup",
+            &["stats"],
+            "export_backup",
+        ),
+    ] {
+        let mut f = Fixture::new(LOGIN);
+        f.handler.ends = Some("fixture ended");
+        let log = ta_say::capture();
+        let (_, err) = f.expect(program, args, 1);
+        let mut lines = log.take();
+        lines.retain(|l| l.starts_with("ERROR"));
+        assert_eq!(lines.len(), 1, "{program} {args:?}: {lines:?}");
+        let start = format!("ERROR - telegram_archive.{name} - ");
+        assert!(lines[0].starts_with(&start), "{lines:?}");
+        assert!(lines[0].ends_with("fixture ended"), "{lines:?}");
+        assert!(!err.contains("fixture ended"), "{err}");
+    }
+    // 9.x prints the end of these on stderr, and so does v10.
+    let mut f = Fixture::new(LOGIN);
+    f.handler.ends = Some("fixture ended");
+    let (_, err) = f.expect(BIN, &["stats"], 1);
+    assert!(err.ends_with("\nStats failed: fixture ended\n"), "{err}");
 }
 
 #[test]

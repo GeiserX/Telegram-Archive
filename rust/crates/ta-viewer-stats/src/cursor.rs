@@ -1,6 +1,6 @@
 //! Python-compatible, authenticated positions. A cursor only supplies a sort
 //! boundary. Every request independently applies the current visibility rules.
-use crate::{Error, INTERNAL, Result, Shared, parse_date};
+use crate::{Error, INTERNAL, Result, Shared};
 use axum::http::StatusCode;
 use base64::{
     Engine,
@@ -116,7 +116,7 @@ impl Position {
         let mut keys = [0; 3];
         keys[..kind.width()].copy_from_slice(&values);
         Ok(Self {
-            date: parse_date(&date).ok_or(INVALID)?,
+            date: ta_db::parse_iso(&date).ok_or(INVALID)?,
             kind: Reverse(kind),
             keys,
         })

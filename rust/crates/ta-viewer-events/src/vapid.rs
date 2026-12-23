@@ -123,7 +123,15 @@ impl App {
         // Cache a loaded or rejected key, never a database failure.
         Ok(self
             .signing
-            .get_or_try_init(|| Keys::load(self))
+            .get_or_try_init(async || {
+                let keys = Keys::load(self).await?;
+                if keys.is_none() {
+                    ta_db::viewer_log::PUSH.error(
+                        "Failed to initialize VAPID: the private key is not readable or does not belong to the public key",
+                    );
+                }
+                Ok::<_, sqlx::Error>(keys)
+            })
             .await?
             .as_ref())
     }

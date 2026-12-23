@@ -146,9 +146,134 @@ impl Window {
         Verdict::Tripped
     }
 
-    #[cfg(test)]
+    /// The charges that count now.
     fn len(&self) -> usize {
         self.charges.len()
+    }
+}
+
+/// A block that this process logged.
+pub(crate) struct Block {
+    since: DateTime<Utc>,
+    operations: usize,
+    discarded: u64,
+}
+
+impl crate::Listener<'_> {
+    /// Note a refused deletion, and log the block that it starts.
+    pub(crate) fn refuse(&mut self, chat: i64, id: i64, window: &Window, tripped: bool) {
+        self.refused.push(id);
+        if !tripped {
+            if let Some(block) = self.blocked.get_mut(&chat) {
+                block.discarded += 1;
+            }
+            return;
+        }
+        let cfg = &self.config.base.listener;
+        let (seconds, threshold) = (
+            cfg.mass_operation_window_seconds,
+            cfg.mass_operation_threshold,
+        );
+        let since = window.blocked_at.unwrap_or_else(clock);
+        let operations = window.len();
+        let block = Block {
+            since,
+            operations,
+            discarded: 1,
+        };
+        self.blocked.insert(chat, block);
+        let until = TimeDelta::try_seconds(seconds)
+            .and_then(|window| since.checked_add_signed(window))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .with_timezone(&chrono::Local);
+        let rule = "=".repeat(70);
+        ta_say::say!(Warn, "listener", "{rule}");
+        ta_say::say!(Warn, "listener", "🛡️ RATE LIMIT TRIGGERED");
+        ta_say::say!(Warn, "listener", "   Operation type: deletion");
+        ta_say::say!(
+            Warn,
+            "listener",
+            "   Operations in {seconds}s: {operations} (max: {threshold})"
+        );
+        ta_say::say!(
+            Warn,
+            "listener",
+            "   First {threshold} were applied, remaining blocked"
+        );
+        ta_say::say!(
+            Warn,
+            "listener",
+            "   Chat blocked until: {}",
+            until.format("%F %T%.6f")
+        );
+        ta_say::say!(Warn, "listener", "{rule}");
+    }
+
+    /// One line for a deletion event that the limiter refused. It names the
+    /// messages and not the chat, as in 9.x (listener.py:1580).
+    pub(crate) fn log_refused(&mut self) {
+        let ids = std::mem::take(&mut self.refused);
+        if ids.is_empty() {
+            return;
+        }
+        let cfg = self.config.base;
+        let days = cfg.sync_deletions_edits_window();
+        let recovery = if !cfg.sync_deletions_edits {
+            "SYNC_DELETIONS_EDITS is off, so they stay unrecorded; enable it for a backup run to record them".to_owned()
+        } else if days <= 0. {
+            "SYNC_DELETIONS_EDITS is on, so the next backup records them".to_owned()
+        } else {
+            let older = if cfg.sync_deletions_edits_older_budget() > 0 {
+                "when the rotation (SYNC_DELETIONS_EDITS_OLDER_PER_RUN) reaches them"
+            } else {
+                "only on a full pass (SYNC_DELETIONS_EDITS_DAYS=0)"
+            };
+            format!(
+                "SYNC_DELETIONS_EDITS is on with SYNC_DELETIONS_EDITS_DAYS={days}, so the next backup records those posted in the last {days} days; older ones {older}"
+            )
+        };
+        let count = ids.len();
+        let ids: Vec<_> = ids.iter().map(i64::to_string).collect();
+        ta_say::say!(
+            Warn,
+            "listener",
+            "🛡️ Rate limiter blocked {count} deletion(s), not applied, message ids: {}. {recovery}",
+            ids.join(", ")
+        );
+    }
+
+    /// The chats still blocked when the listener ends.
+    pub(crate) fn log_blocked_chats(&self) {
+        let cfg = &self.config.base.listener;
+        let (seconds, threshold) = (
+            cfg.mass_operation_window_seconds,
+            cfg.mass_operation_threshold,
+        );
+        let now = clock();
+        let active = |b: &&Block| now.signed_duration_since(b.since).num_seconds() < seconds;
+        let blocked: Vec<_> = self.blocked.values().filter(active).collect();
+        if blocked.is_empty() {
+            return;
+        }
+        ta_say::say!(Warn, "listener", "");
+        ta_say::say!(
+            Warn,
+            "listener",
+            "   🚫 Currently blocked chats: {}",
+            blocked.len()
+        );
+        for Block {
+            operations,
+            discarded,
+            ..
+        } in blocked
+        {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "      {discarded} deletions discarded - Rate limit: {operations} deletions in {seconds}s (max: {threshold})"
+            );
+        }
     }
 }
 

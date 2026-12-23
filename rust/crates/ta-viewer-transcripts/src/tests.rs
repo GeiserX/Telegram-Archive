@@ -571,34 +571,45 @@ async fn callback_registration_header_and_raw_body_checks() {
         )
         .await;
     }
-    let app = callback::routes(db, true, &secret());
-    let mut absent = signed("{}");
-    absent.headers_mut().remove("webhook-id");
+    // web/main.py logs the two refusals that a wrong secret or clock causes.
+    let lines = ta_db::viewer_log::capture(|| async {
+        let app = callback::routes(db, true, &secret());
+        let mut absent = signed("{}");
+        absent.headers_mut().remove("webhook-id");
+        assert_eq!(
+            send(&app, absent, 400).await.1["detail"],
+            "Missing webhook headers"
+        );
+        for (declared, expected) in [("invalid", 400), ("262145", 413)] {
+            let mut req = signed("{}");
+            req.headers_mut()
+                .insert("content-length", declared.parse().unwrap());
+            send(&app, req, expected).await;
+        }
+        let mut oversized = signed("{}");
+        *oversized.body_mut() = Body::from(vec![b' '; ta_transcription::CALLBACK_MAX_BYTES + 1]);
+        send(&app, oversized, 413).await;
+        send(&app, signed_at("{}", Utc::now().timestamp() - 301), 401).await;
+        let mut changed = signed("{}");
+        *changed.body_mut() = Body::from("{ }");
+        assert_eq!(
+            send(&app, changed, 401).await.1["detail"],
+            "Invalid signature"
+        );
+        assert_eq!(
+            send(&app, signed("["), 400).await.1["detail"],
+            "Invalid JSON"
+        );
+        send(&app, signed("null"), 204).await;
+    })
+    .await;
     assert_eq!(
-        send(&app, absent, 400).await.1["detail"],
-        "Missing webhook headers"
+        lines,
+        [
+            "WARNING - Rejected transcription callback: stale",
+            "WARNING - Rejected transcription callback: bad_signature",
+        ]
     );
-    for (declared, expected) in [("invalid", 400), ("262145", 413)] {
-        let mut req = signed("{}");
-        req.headers_mut()
-            .insert("content-length", declared.parse().unwrap());
-        send(&app, req, expected).await;
-    }
-    let mut oversized = signed("{}");
-    *oversized.body_mut() = Body::from(vec![b' '; ta_transcription::CALLBACK_MAX_BYTES + 1]);
-    send(&app, oversized, 413).await;
-    send(&app, signed_at("{}", Utc::now().timestamp() - 301), 401).await;
-    let mut changed = signed("{}");
-    *changed.body_mut() = Body::from("{ }");
-    assert_eq!(
-        send(&app, changed, 401).await.1["detail"],
-        "Invalid signature"
-    );
-    assert_eq!(
-        send(&app, signed("["), 400).await.1["detail"],
-        "Invalid JSON"
-    );
-    send(&app, signed("null"), 204).await;
 }
 
 #[tokio::test]

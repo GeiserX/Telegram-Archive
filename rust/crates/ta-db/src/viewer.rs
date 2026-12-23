@@ -276,40 +276,68 @@ pub async fn normalize_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Res
     let mut normalized = ids.to_vec();
     for id in &mut normalized {
         let raw = *id;
-        if raw > 0
-            && let Some(neg) = raw.checked_neg()
-            && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
-            && !ids.contains(&neg)
-            && !ids.contains(&marked)
-        {
-            let rows: Vec<(i64,)> = match db {
-                Database::Sqlite(pool) => {
-                    sqlx::query_as("SELECT id FROM chats WHERE id IN ($1, $2, $3)")
-                        .bind(raw)
-                        .bind(neg)
-                        .bind(marked)
-                        .fetch_all(pool)
-                        .await?
-                }
-                Database::Postgres(pool) => {
-                    sqlx::query_as("SELECT id FROM chats WHERE id IN ($1, $2, $3)")
-                        .bind(raw)
-                        .bind(neg)
-                        .bind(marked)
-                        .fetch_all(pool)
-                        .await?
-                }
-            };
-            if !rows.contains(&(raw,)) {
-                match (rows.contains(&(neg,)), rows.contains(&(marked,))) {
-                    (true, false) => *id = neg,
-                    (false, true) => *id = marked,
-                    _ => {}
-                }
+        let listed = |marked: &i64| ids.contains(&-raw) || ids.contains(marked);
+        let Some(marked) = marked(raw).filter(|marked| !listed(marked)) else {
+            continue;
+        };
+        let sql = "SELECT id FROM chats WHERE id IN ($1, $2, $3)";
+        let rows: Vec<i64> = match db {
+            Database::Sqlite(pool) => {
+                let query = sqlx::query_scalar(sql).bind(raw).bind(-raw).bind(marked);
+                query.fetch_all(pool).await?
             }
-        }
+            Database::Postgres(pool) => {
+                let query = sqlx::query_scalar(sql).bind(raw).bind(-raw).bind(marked);
+                query.fetch_all(pool).await?
+            }
+        };
+        *id = archived_form(raw, ids, |id| rows.contains(&id));
     }
     Ok(normalized)
+}
+
+/// The form of a channel's bare positive ID in the archive.
+fn marked(raw: i64) -> Option<i64> {
+    (-1_000_000_000_000i64).checked_sub(raw).filter(|_| raw > 0)
+}
+
+fn archived_form(raw: i64, ids: &[i64], archived: impl Fn(i64) -> bool) -> i64 {
+    let Some(marked) = marked(raw) else {
+        return raw;
+    };
+    if archived(raw) || ids.contains(&-raw) || ids.contains(&marked) {
+        return raw;
+    }
+    match (archived(-raw), archived(marked)) {
+        (true, false) => -raw,
+        (false, true) => marked,
+        _ => raw,
+    }
+}
+
+/// How many `DISPLAY_CHAT_IDS` entries stand for a channel, how many for a
+/// basic group, and how many the archive does not hold.
+pub async fn check_display_chat_ids(db: &Database, ids: &[i64]) -> sqlx::Result<[usize; 3]> {
+    if ids.is_empty() {
+        return Ok([0; 3]);
+    }
+    let sql = "SELECT DISTINCT id FROM chats";
+    let archived: HashSet<i64> = match db {
+        Database::Sqlite(pool) => sqlx::query_scalar(sql).fetch_all(pool).await?,
+        Database::Postgres(pool) => sqlx::query_scalar(sql).fetch_all(pool).await?,
+    }
+    .into_iter()
+    .collect();
+    let mut counts = [0; 3];
+    for &raw in ids {
+        let id = archived_form(raw, ids, |id| archived.contains(&id));
+        if !archived.contains(&id) {
+            counts[2] += 1;
+        } else if id != raw {
+            counts[usize::from(id > -1_000_000_000_000)] += 1;
+        }
+    }
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -395,6 +423,13 @@ mod display_chat_id_tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
         check_cases(&db).await;
+        // With another form in the list there is nothing to look up.
+        db.close().await;
+        for pair in [[912, -912], [913, -1_000_000_000_913]] {
+            let kept = normalize_display_chat_ids(&db, &pair).await;
+            assert_eq!(kept.unwrap(), pair);
+        }
+        assert!(normalize_display_chat_ids(&db, &[912]).await.is_err());
     }
 
     #[tokio::test]
