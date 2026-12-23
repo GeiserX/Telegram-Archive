@@ -11,11 +11,11 @@ pub(crate) const LIBRARY: &str = "grammers_session::message_box";
 
 /// A replay that the library dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Dropped {
-    /// The bare ID of the channel, or `None` for the account.
-    pub channel: Option<i64>,
-    /// The state after the gap, or `None` if the record does not tell it.
-    pub pts: Option<i64>,
+pub enum Dropped {
+    /// The replay of the account, with its state after the gap.
+    Account(i64),
+    /// The replay of the channel with this bare ID.
+    Channel(i64),
 }
 
 thread_local! {
@@ -35,53 +35,34 @@ pub(crate) fn watch(record: &Record<'_>) {
     }
 }
 
-// `#` is a number, and `*` skips to the first copy of the words up to `?`. The
-// state of a channel comes before its messages.
+// `#` is a number.
 const ACCOUNT: &str = "handling too-long difference (pts = #); no longer getting diff";
-const CHANNEL: &str =
-    "applying channel difference channel_id=# difference=TooLong(* dialog: ?Dialog(* pts: ?Some(#)";
-const CHANNEL_PTS: &str = "Some(#)";
+const CHANNEL: &str = "applying channel difference channel_id=# difference=TooLong(";
 
 fn dropped(record: &Record<'_>) -> Option<Dropped> {
-    let mut start = match record.level() {
-        Level::Debug => Start::new(ACCOUNT),
-        Level::Trace => Start::new(CHANNEL),
+    let (rest, kind): (_, fn(i64) -> Dropped) = match record.level() {
+        Level::Debug => (ACCOUNT, Dropped::Account),
+        Level::Trace => (CHANNEL, Dropped::Channel),
         _ => return None,
+    };
+    let mut start = Start {
+        rest,
+        number: 0,
+        other: false,
     };
     // It stops with an error, because it never reads a record to its end.
     let _ = write!(start, "{}", record.args());
-    let whole = start.rest.is_empty() && !start.other;
-    let (channel, pts) = match (record.level(), &start.numbers[..]) {
-        (Level::Debug, &[pts]) if whole => (None, Some(pts)),
-        (Level::Trace, &[id, ref pts @ ..]) if start.rest.len() <= CHANNEL_PTS.len() => {
-            (Some(id), pts.first().copied().filter(|_| whole))
-        }
-        _ => return None,
-    };
-    Some(Dropped { channel, pts })
+    (start.rest.is_empty() && !start.other).then_some(kind(start.number))
 }
 
-/// Reads the numbers at the start of a record. The rest of it holds messages
-/// and names, so no other character is kept, and the first one after the
-/// known words ends the read.
-#[derive(Default)]
+/// Reads the number in the known words at the start of a record. The rest of
+/// the record holds messages and names, so the first character after the known
+/// words ends the read.
 struct Start {
     rest: &'static str,
-    /// What is left of the words that `*` looks for.
-    seek: &'static str,
     number: i64,
-    numbers: Vec<i64>,
     /// The record has other words. A formatter can write on after an error.
     other: bool,
-}
-
-impl Start {
-    fn new(rest: &'static str) -> Self {
-        Self {
-            rest,
-            ..Self::default()
-        }
-    }
 }
 
 impl Write for Start {
@@ -99,16 +80,6 @@ impl Write for Start {
                 return Ok(());
             }
             self.rest = rest;
-            self.numbers.push(std::mem::take(&mut self.number));
-        }
-        if let Some(words) = self.rest.strip_prefix('*') {
-            let next = self.seek.strip_prefix(c).or(words.strip_prefix(c));
-            self.seek = next.unwrap_or(words);
-            if let Some(rest) = self.seek.strip_prefix('?') {
-                self.rest = rest;
-                self.seek = "";
-            }
-            return Ok(());
         }
         let rest = self.rest.strip_prefix(c);
         self.other = rest.is_none() && !self.rest.is_empty();
@@ -129,33 +100,15 @@ mod tests {
     #[test]
     fn only_the_start_of_a_record_counts() {
         let channel = "applying channel difference channel_id=7 difference=";
-        let long =
-            "TooLong(D { timeout: Some(3), dialog: Dialog(D { peer: 9, pts: Some(815), draft";
-        let dropped = |pts| {
-            let channel = Some(7);
-            Some(Dropped { channel, pts })
-        };
+        let long = "TooLong(D { a: \" pts: Some(314159)";
         assert_eq!(
             read(Level::Trace, format_args!("{channel}{long}")),
-            dropped(Some(815))
+            Some(Dropped::Channel(7))
         );
-        // Without a number, nothing after the first `pts` counts.
-        for pts in ["None", "Some(x)", "Some(8x)", "Some(8"] {
-            let text = format!(
-                "TooLong(D {{ dialog: Dialog(D {{ pts: {pts}, a: \" dialog: Dialog( pts: Some(314159)"
-            );
-            assert_eq!(
-                read(Level::Trace, format_args!("{channel}{text}")),
-                dropped(None),
-                "{pts}"
-            );
-        }
         for text in [
             "Empty(",
             "Difference(\" difference=TooLong(\")",
             "TooLong",
-            "TooLong(D { pts: Some(3)",
-            "TooLong(D { dialog: Folder(D { a: \" dialog: Dialog( pts: Some(314159)",
             "",
         ] {
             assert_eq!(read(Level::Trace, format_args!("{channel}{text}")), None);
@@ -172,10 +125,7 @@ mod tests {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let _ = f.write_str(self.0);
             let messages = [(); 100].map(|()| Message(self.1));
-            let _ = write!(
-                f,
-                "TooLong(D {{ dialog: Dialog(D {{ pts: Some(3), messages: {messages:?} }}) }})"
-            );
+            let _ = write!(f, "TooLong(D {{ messages: {messages:?} }})");
             write!(f, " more={messages:?}")
         }
     }
@@ -218,7 +168,11 @@ mod tests {
 
     #[test]
     fn a_later_field_never_completes_the_words() {
-        let mut start = Start::new("ab");
+        let mut start = Start {
+            rest: "ab",
+            number: 0,
+            other: false,
+        };
         assert!(start.write_str("ax").is_err());
         assert!(start.write_str("b").is_err());
         assert!(start.other);

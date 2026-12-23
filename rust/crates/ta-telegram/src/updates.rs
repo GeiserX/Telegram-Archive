@@ -1092,14 +1092,26 @@ pub struct Listener<'a> {
 }
 
 impl Listener<'_> {
-    /// The warning of update_state.py:131-152.
-    async fn log_dropped(&self, dropped: ta_say::Dropped, chats: &[tl::enums::Chat]) {
-        // The last ack stored the state from before the gap.
+    /// The state that the last ack stored, for the warning only.
+    async fn stored(&self) -> UpdatesState {
         let state = self.backup.session.updates_state().await;
-        let state = state.unwrap_or_default();
-        let (whose, before) = match dropped.channel {
-            None => ("the account replay as too long".into(), Some(state.pts)),
-            Some(id) => {
+        state.unwrap_or_default()
+    }
+
+    /// The warning of update_state.py:131-152, with the stored states from
+    /// before and after the gap.
+    fn log_dropped(
+        &self,
+        dropped: ta_say::Dropped,
+        [before, after]: [&UpdatesState; 2],
+        chats: &[tl::enums::Chat],
+    ) {
+        let (whose, before, after) = match dropped {
+            ta_say::Dropped::Account(pts) => {
+                let whose = "the account replay as too long".into();
+                (whose, Some(before.pts.into()), Some(pts))
+            }
+            ta_say::Dropped::Channel(id) => {
                 let title = chats.iter().find_map(|chat| match chat {
                     tl::enums::Chat::Channel(c) if c.id == id => Some(&c.title),
                     tl::enums::Chat::ChannelForbidden(c) if c.id == id => Some(&c.title),
@@ -1108,18 +1120,26 @@ impl Listener<'_> {
                 let config = json!({ "log_chat_titles": self.titles });
                 let title = ta_messages::chat_title_for_log(&json!({ "title": title }), &config);
                 let marked = ta_messages::chat_id_for_log(&json!(-1_000_000_000_000 - id), &config);
-                let saved = state.channels.iter().find(|c| c.id == id);
+                let pts = |state: &UpdatesState| {
+                    let channel = state.channels.iter().find(|c| c.id == id);
+                    channel.map(|c| i64::from(c.pts))
+                };
                 let whose = format!("a channel's replay as too long{title}{marked}");
-                (whose, saved.map(|c| c.pts))
+                // An unchanged state tells no end.
+                let end = pts(after).filter(|_| pts(after) != pts(before));
+                (whose, pts(before), end)
             }
         };
-        let number = |pts: Option<i64>| pts.map_or("?".into(), |pts| pts.to_string());
-        let before = number(before.filter(|&pts| pts != 0).map(i64::from));
+        let number = |pts: Option<i64>| {
+            let pts = pts.filter(|&pts| pts != 0);
+            pts.map_or("?".into(), |pts| pts.to_string())
+        };
         ta_say::say!(
             Warn,
             "update_state",
-            "Telegram dropped {whose} (pts {before}→{}); new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost",
-            number(dropped.pts)
+            "Telegram dropped {whose} (pts {}→{}); new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost",
+            number(before),
+            number(after)
         );
     }
 
@@ -1197,10 +1217,6 @@ impl Listener<'_> {
         }
         self.held.get_or_insert_with(envelope_id);
         let batch = self.pending.as_ref().unwrap();
-        if let Some(dropped) = self.dropped {
-            self.log_dropped(dropped, &batch.2).await;
-            self.dropped = None;
-        }
         cache(self.backup.session, &batch.1, &batch.2).await
     }
 
@@ -1221,10 +1237,19 @@ impl Listener<'_> {
             }
             self.early.pop_front();
         } else {
+            let before = match self.dropped {
+                Some(_) => self.stored().await,
+                None => UpdatesState::default(),
+            };
             self.receiver
                 .sync_update_state()
                 .await
                 .map_err(|_| Error::Store)?;
+            // Only the stored state tells where the replay of a channel ends.
+            if let (Some(dropped), Some(batch)) = (self.dropped, &self.pending) {
+                self.log_dropped(dropped, [&before, &self.stored().await], &batch.2);
+            }
+            self.dropped = None;
         }
         self.pending = None;
         self.held = None;
@@ -2462,33 +2487,6 @@ mod tests {
                 "WARNING - telegram_archive.update_state - Telegram dropped {text}; new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost"
             )
         };
-        let update = || {
-            // No sequence number: the library must not look for a gap.
-            UpdatesLike::Updates(Updates::Updates(types::Updates {
-                updates: vec![],
-                users: vec![],
-                chats: vec![],
-                date: 123,
-                seq: 0,
-            }))
-        };
-        let limit = Duration::from_secs(20);
-        let log = ta_say::capture();
-        let long = types::updates::DifferenceTooLong { pts: 900 };
-        let _ = MessageBoxes::load(state).apply_difference(long.into());
-        tx.try_send(update()).unwrap();
-        for _ in 0..2 {
-            let batch = tokio::time::timeout(limit, listener.batch());
-            batch.await.unwrap().unwrap();
-        }
-        let account = line("the account replay as too long (pts 42→900)");
-        assert_eq!(log.take(), [account]);
-        listener.ack().await.unwrap();
-        tx.try_send(update()).unwrap();
-        let batch = tokio::time::timeout(limit, listener.batch());
-        batch.await.unwrap().unwrap();
-        assert_eq!(log.take(), Vec::<String>::new());
-
         let chats = [types::ChannelForbidden {
             broadcast: true,
             megagroup: false,
@@ -2499,22 +2497,71 @@ mod tests {
             until_date: None,
         }
         .into()];
-        let replay = |id| ta_say::Dropped {
-            channel: Some(id),
-            pts: (id == 7).then_some(400),
+        let update = |updates| {
+            // No sequence number: the library must not look for a gap.
+            UpdatesLike::Updates(Updates::Updates(types::Updates {
+                updates,
+                users: vec![],
+                chats: chats.to_vec(),
+                date: 123,
+                seq: 0,
+            }))
         };
-        listener.log_dropped(replay(7), &chats).await;
-        listener.titles = true;
-        listener.log_dropped(replay(7), &chats).await;
-        listener.log_dropped(replay(8), &chats).await;
-        let expected = [
-            line("a channel's replay as too long (pts 40→400)"),
-            line(
-                "a channel's replay as too long: \"Demo 'News'\" (id -1000000000007) (pts 40→400)",
+        let limit = Duration::from_secs(20);
+        let log = ta_say::capture();
+        let long = types::updates::DifferenceTooLong { pts: 900 };
+        let _ = MessageBoxes::load(state).apply_difference(long.into());
+        tx.try_send(update(vec![])).unwrap();
+        for _ in 0..2 {
+            let batch = tokio::time::timeout(limit, listener.batch());
+            batch.await.unwrap().unwrap();
+        }
+        // The line comes with the stored state, once.
+        assert_eq!(log.take(), Vec::<String>::new());
+        listener.ack().await.unwrap();
+        let account = line("the account replay as too long (pts 42→900)");
+        assert_eq!(log.take(), [account]);
+
+        use ta_say::Dropped::Channel;
+        for (titles, dropped, updates, expected) in [
+            (true, None, vec![], None),
+            (
+                false,
+                Some(Channel(7)),
+                vec![channel_deletion(7, 41)],
+                Some("a channel's replay as too long (pts 40→41)"),
             ),
-            line("a channel's replay as too long: untitled chat (id -1000000000008) (pts ?→?)"),
-        ];
-        assert_eq!(log.take(), expected);
+            (
+                true,
+                Some(Channel(7)),
+                vec![channel_deletion(7, 42)],
+                Some(
+                    "a channel's replay as too long: \"Demo 'News'\" (id -1000000000007) (pts 41→42)",
+                ),
+            ),
+            (
+                true,
+                Some(Channel(7)),
+                vec![],
+                Some(
+                    "a channel's replay as too long: \"Demo 'News'\" (id -1000000000007) (pts 42→?)",
+                ),
+            ),
+            (
+                true,
+                Some(Channel(8)),
+                vec![],
+                Some("a channel's replay as too long: untitled chat (id -1000000000008) (pts ?→?)"),
+            ),
+        ] {
+            tx.try_send(update(updates)).unwrap();
+            let batch = tokio::time::timeout(limit, listener.batch());
+            batch.await.unwrap().unwrap();
+            listener.titles = titles;
+            listener.dropped = dropped;
+            listener.ack().await.unwrap();
+            assert_eq!(log.take(), Vec::from_iter(expected.map(line)));
+        }
     }
 
     #[tokio::test]
