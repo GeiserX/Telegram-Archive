@@ -514,9 +514,9 @@ impl Sweeps for Downloading<'_> {
 const INTERRUPTED: &str = "TA_SWEEP_INTERRUPTED_CHILD";
 
 /// Run the child of the test below on `root` and send it Ctrl+C during its
-/// transfer. Returns its exit code and the rest of its output.
+/// transfer, after `first`. Returns its exit code and the rest of its output.
 #[cfg(unix)]
-fn interrupt_download(root: &std::path::Path) -> (Option<i32>, String) {
+fn interrupt_download(root: &std::path::Path, first: impl FnOnce()) -> (Option<i32>, String) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let name = "ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy";
@@ -546,6 +546,7 @@ fn interrupt_download(root: &std::path::Path) -> (Option<i32>, String) {
     while !next().expect("it ended early").ends_with("downloading") {}
     // The transfer is active: the flag is set and the part exists.
     assert!(parts(root) > before);
+    first();
     let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
     assert!(sent.success());
     // The output ends with the child.
@@ -573,7 +574,9 @@ fn ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy() {
             .unwrap()
     };
     let settings = |root: &std::path::Path| {
-        let env = Environment::from_map([("BACKUP_PATH", root.to_str().unwrap())]);
+        // Longer than the stop waits for the reset.
+        let timeout = ("DATABASE_TIMEOUT", "5");
+        let env = Environment::from_map([("BACKUP_PATH", root.to_str().unwrap()), timeout]);
         let config = Config::from_map(env.values()).unwrap();
         (env, config)
     };
@@ -662,12 +665,28 @@ fn ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy() {
          BEGIN SELECT RAISE(ABORT,'stuck'); END";
     query(STUCK).unwrap();
     let failed = "Failed to clear backup_in_progress flag: ";
-    let (code, said) = interrupt_download(dir.path());
+    let (code, said) = interrupt_download(dir.path(), || ());
     assert_eq!(code, Some(130));
     assert!(said.contains(failed), "{said}");
     assert_eq!(query("DROP TRIGGER stuck").unwrap(), "1");
+    // So is one that another program holds up.
+    let (other, url) = (
+        runtime(),
+        format!("sqlite://{}", archive(dir.path()).display()),
+    );
+    let mut lock = None;
+    let (code, said) = interrupt_download(dir.path(), || {
+        lock = Some(other.block_on(async {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            pool.begin_with("BEGIN IMMEDIATE").await.unwrap()
+        }));
+    });
+    assert_eq!(code, Some(130));
+    assert!(said.contains("did not answer in time"), "{said}");
+    other.block_on(lock.unwrap().rollback()).unwrap();
+    assert_eq!(query("SELECT 1").unwrap(), "1");
 
-    let (code, rest) = interrupt_download(dir.path());
+    let (code, rest) = interrupt_download(dir.path(), || ());
     assert_eq!(code, Some(130));
     assert!(!rest.contains(failed), "{rest}");
     assert!(rest.contains("shutdown 1"), "{rest}");
