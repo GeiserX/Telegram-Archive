@@ -170,7 +170,7 @@ curl -s -b jar.txt http://localhost:8000/api/status
       "account_id": 1,
       "active": true,
       "active_since": "2026-09-27T18:04:40Z",
-      "last_update_at": "2026-09-28T09:41:12.503118+00:00",
+      "last_update_at": "2026-09-28T09:41:12.503118Z",
       "deletions_blocked": 0,
       "last_rate_limit_at": null
     }
