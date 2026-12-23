@@ -27,7 +27,11 @@ async fn sql(db: &Database, statement: &'static str) {
 }
 
 async fn archive() -> Database {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    archive_at("sqlite::memory:").await
+}
+
+async fn archive_at(url: &str) -> Database {
+    let db = Database::connect(url).await.unwrap();
     db.migrate().await.unwrap();
     sql(&db, r#"
         INSERT INTO app_settings (key,value) VALUES
@@ -462,6 +466,29 @@ async fn concurrent_asks_reuse_one_row_and_rate_limit_across_paths() {
         id: "abc".into(),
     });
     send(&app, session, 200).await;
+}
+
+/// Another program holds the lock of the archive. One wait of the viewer is
+/// 100 ms here. A person waits for the answer, so a press waits no second time.
+#[tokio::test]
+async fn a_press_returns_after_one_wait_for_a_locked_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.db", dir.path().display());
+    let Database::Sqlite(other) = archive_at(&url).await else {
+        unreachable!()
+    };
+    let options = other.connect_options().as_ref().clone();
+    let options = options.busy_timeout(std::time::Duration::from_millis(100));
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let app = protected(Database::Sqlite(pool), settings());
+    let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let start = std::time::Instant::now();
+    call(&app, "POST", STORAGE, user(), 503).await;
+    let waited = start.elapsed().as_millis();
+    // Six waits and their pauses take 3.7 seconds.
+    assert!((100..2000).contains(&waited), "{waited} ms");
+    held.rollback().await.unwrap();
+    call(&app, "POST", STORAGE, user(), 200).await;
 }
 
 #[tokio::test]
