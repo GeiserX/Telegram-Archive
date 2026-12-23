@@ -655,6 +655,19 @@ pub async fn connect(url: &str) -> Result<Database> {
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
 }
 
+/// DB_ECHO=true logs the text of each statement, as in 9.x. Only LOG_LEVEL
+/// CRITICAL (or FATAL) hides these lines, which 9.x still prints there.
+/// SQLx never gives it the bound values. The logger prints these lines as INFO.
+fn echo<O: ConnectOptions>(options: O) -> O {
+    let echo = ta_config::environment::var("DB_ECHO").unwrap_or_default();
+    if !echo.eq_ignore_ascii_case("true") {
+        return options.disable_statement_logging();
+    }
+    options
+        .log_statements(log::LevelFilter::Error)
+        .log_slow_statements(log::LevelFilter::Off, Duration::MAX)
+}
+
 /// What [`with_timeout`] would open, parsed without opening anything.
 pub(crate) enum Target<'a> {
     Sqlite(&'a str, Box<SqliteConnectOptions>),
@@ -686,12 +699,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     let db = match target(url)? {
         Target::Sqlite(target, options) => sqlite(target, *options, timeout, ACQUIRE).await,
         Target::Postgres(opts) => {
-            postgres(
-                opts.disable_statement_logging(),
-                ACQUIRE,
-                postgres_url_unambiguous(url),
-            )
-            .await
+            postgres(echo(*opts), ACQUIRE, postgres_url_unambiguous(url)).await
         }
     }?;
     match &db {
@@ -732,8 +740,7 @@ async fn sqlite(
     acquire: Duration,
 ) -> Result<Database> {
     let (_, params) = target.split_once('?').unwrap_or((target, ""));
-    let mut options = options
-        .disable_statement_logging()
+    let mut options = echo(options)
         .busy_timeout(busy_timeout(timeout))
         .pragma("cache_size", "-64000");
     let file = sqlite_file(&options)?;

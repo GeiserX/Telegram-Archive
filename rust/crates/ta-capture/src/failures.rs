@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Only a message's local conversion can spend a retry. A history page can
 //! contain several failures, but only the first unresolved one owns the cursor.
-use crate::Store;
+use crate::{Held, Store};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use ta_backup::{Error, Result};
@@ -181,8 +181,10 @@ impl Progress {
         }
     }
 
-    pub async fn failed(&mut self, store: &Store, chat: i64, id: i64) {
-        if self.retry == 0 {
+    /// Only a failure in a later run lets the cursor pass a message. A second
+    /// try in the same run (`held`) is no new evidence.
+    pub async fn failed(&mut self, store: &Store, chat: i64, id: i64, held: &mut Held) {
+        if self.retry == 0 && !held.contains(&(chat, id)) {
             match store.record_failure(chat, id).await {
                 Ok(true) => {
                     self.passed += 1;
@@ -199,6 +201,7 @@ impl Progress {
                 }
             }
         }
+        held.insert((chat, id));
         self.retry += 1;
     }
 

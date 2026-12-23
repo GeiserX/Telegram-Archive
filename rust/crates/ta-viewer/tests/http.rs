@@ -467,17 +467,18 @@ async fn integrated_handlers_get_common_errors() {
 
 #[test]
 fn invalid_launch_settings_fail_without_disclosing_values() {
-    for (key, value, expected) in [
-        ("VIEWER_PORT", "invalid-port", "Invalid VIEWER_PORT"),
-        (
-            "DATABASE_URL",
-            "invalid-scheme://example.invalid/archive",
-            "Invalid DATABASE_URL (percent-encode @ / ? # in the password)",
-        ),
+    // The port is read before the database URL.
+    let database = "Invalid DATABASE_URL (percent-encode @ / ? # in the password)";
+    for (port, expected) in [
+        ("invalid-port", "Invalid VIEWER_PORT"),
+        ("8000", database),
+        ("", database),
+        (" \t", database),
     ] {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
             .env_clear()
-            .env(key, value)
+            .env("VIEWER_PORT", port)
+            .env("DATABASE_URL", "invalid-scheme://example.invalid/archive")
             .output()
             .unwrap();
         assert!(!result.status.success());

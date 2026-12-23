@@ -1,27 +1,99 @@
 //! Five-field APScheduler 3.x semantics, including Monday zero and conjunctive
 //! day constraints. Set fields in wall time, but carry exhausted fields in UTC.
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone,
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone,
     Timelike, Utc,
 };
-use chrono_tz::{GapInfo, Tz};
+use chrono_tz::Tz;
+use std::{fmt, fs, io, path::Path};
 pub use ta_config::cron::CronError;
 use ta_config::cron::{Field, Fields};
 
-pub fn local_timezone() -> Result<Tz, CronError> {
-    let zone = ta_config::environment::var("TZ")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| iana_time_zone::get_timezone().ok())
-        .ok_or(CronError::TimeZone)?;
-    zone.trim_start_matches(':')
-        .parse()
-        .map_err(|_| CronError::TimeZone)
+/// The rules of local time.
+#[derive(Debug, Clone)]
+pub enum Zone {
+    Named(Tz),
+    /// The content of the system's zone file.
+    File(jiff::tz::TimeZone),
+}
+
+impl From<Tz> for Zone {
+    fn from(zone: Tz) -> Self {
+        Self::Named(zone)
+    }
+}
+
+impl fmt::Display for Zone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(zone) => write!(f, "{zone}")?,
+            Self::File(_) => write!(f, "the system's local time")?,
+        }
+        match self.offset(Utc::now()) {
+            Some(offset) => write!(f, ", now UTC{offset}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Zone {
+    /// The zone in `tz`, the value of TZ: a name, or the full path of a zone
+    /// file. Without one, the content of `file`, which is /etc/localtime. Its
+    /// name proves nothing: a container can mount the file of its host over
+    /// the target of a link that still says UTC.
+    pub fn local(tz: Option<&str>, file: &Path) -> Result<Self, CronError> {
+        let named = |name: &str| {
+            let zone = name.parse().map(Self::Named);
+            zone.map_err(|_| CronError::TimeZone)
+        };
+        let path = match tz.filter(|name| !name.is_empty()) {
+            Some(name) => match name.trim_start_matches(':') {
+                path if path.starts_with('/') => Some(Path::new(path)),
+                name => return named(name),
+            },
+            None => None,
+        };
+        match fs::read(path.unwrap_or(file)) {
+            Ok(rules) => jiff::tz::TimeZone::tzif("", &rules)
+                .map(Self::File)
+                .map_err(|_| CronError::TimeZone),
+            Err(error) if path.is_none() && error.kind() == io::ErrorKind::NotFound => {
+                named(&iana_time_zone::get_timezone().map_err(|_| CronError::TimeZone)?)
+            }
+            Err(_) => Err(CronError::TimeZone),
+        }
+    }
+
+    fn offset(&self, at: DateTime<Utc>) -> Option<FixedOffset> {
+        match self {
+            Self::Named(zone) => Some(zone.offset_from_utc_datetime(&at.naive_utc()).fix()),
+            Self::File(zone) => {
+                let at = jiff::Timestamp::from_second(at.timestamp()).ok()?;
+                FixedOffset::east_opt(zone.to_offset(at).seconds())
+            }
+        }
+    }
+
+    /// The instant of a wall time. `fold` takes the second of two, and in a
+    /// gap the offset after it. No zone changes twice within two days.
+    fn resolve(&self, wall: NaiveDateTime, fold: bool) -> Option<DateTime<Utc>> {
+        let day = Duration::days(1);
+        let before = self.offset(wall.checked_sub_signed(day)?.and_utc())?;
+        let after = self.offset(wall.checked_add_signed(day)?.and_utc())?;
+        let at = |offset| Some(wall.checked_sub_offset(offset)?.and_utc());
+        let fits = |offset| Some(self.offset(at(offset)?)? == offset);
+        at(match (fits(before)?, fits(after)?) {
+            (true, false) => before,
+            (false, true) => after,
+            _ if fold => after,
+            _ => before,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Cron {
-    zone: Tz,
+    zone: Zone,
     minute: Field,
     hour: Field,
     day: Field,
@@ -30,7 +102,7 @@ pub struct Cron {
 }
 
 impl Cron {
-    pub fn parse(schedule: &str, zone: Tz) -> Result<Self, CronError> {
+    pub fn parse(schedule: &str, zone: impl Into<Zone>) -> Result<Self, CronError> {
         let Fields {
             minute,
             hour,
@@ -39,7 +111,7 @@ impl Cron {
             weekday,
         } = Fields::parse(schedule)?;
         Ok(Self {
-            zone,
+            zone: zone.into(),
             minute,
             hour,
             day,
@@ -56,16 +128,18 @@ impl Cron {
         // A full Gregorian cycle covers every weekday/month combination.
         let end_year = (cursor.year() + 400).clamp(2370, 9999);
         while cursor.year() <= end_year {
-            let local = cursor.with_timezone(&self.zone);
-            let mut wall = local.naive_local();
-            let fold = matches!(self.zone.from_local_datetime(&wall), LocalResult::Ambiguous(_, late) if late == cursor);
+            let mut wall = cursor
+                .with_timezone(&self.zone.offset(cursor)?)
+                .naive_local();
+            let fold = self.zone.resolve(wall, false)? != cursor;
             // Keep imaginary local times intact while setting lower fields.
             loop {
                 match self.advance(wall)? {
-                    Advance::Fire => return self.resolve(wall, fold),
+                    Advance::Fire => return self.zone.resolve(wall, fold),
                     Advance::Set(target) => wall = target,
                     Advance::Carry(target) => {
                         cursor = self
+                            .zone
                             .resolve(wall, fold)?
                             .checked_add_signed(target - wall)?;
                         break;
@@ -74,22 +148,6 @@ impl Cron {
             }
         }
         None
-    }
-
-    fn resolve(&self, wall: NaiveDateTime, fold: bool) -> Option<DateTime<Utc>> {
-        match self.zone.from_local_datetime(&wall) {
-            LocalResult::Single(t) => Some(t.to_utc()),
-            LocalResult::Ambiguous(a, b) => Some(if fold { b } else { a }.to_utc()),
-            LocalResult::None => {
-                let gap = GapInfo::new(&wall, &self.zone)?;
-                let offset = if fold {
-                    gap.end?.offset().fix()
-                } else {
-                    gap.begin?.1.fix()
-                };
-                Some(wall.checked_sub_offset(offset)?.and_utc())
-            }
-        }
     }
 
     fn advance(&self, wall: NaiveDateTime) -> Option<Advance> {
@@ -197,7 +255,7 @@ pub fn capture_mode_lines(
     schedule: &str,
     listener: bool,
     now: DateTime<Utc>,
-    zone: Tz,
+    zone: impl Into<Zone>,
 ) -> Vec<String> {
     if !listener {
         return vec![format!(

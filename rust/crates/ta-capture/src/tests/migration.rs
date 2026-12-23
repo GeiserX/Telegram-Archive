@@ -245,14 +245,176 @@ async fn one_failed_follow_lookup_does_not_block_the_others() {
     let admitted = catalog.admit_followed(&source, &wanted).await.unwrap();
     assert_eq!(admitted, Ids::from([CHAT]));
     assert!(!catalog.peers.contains_key(&OTHER));
-    // An account-wide failure still stops the pass.
-    let flood = Fake {
-        down,
+}
+
+// A long FloodWait for a supergroup followed earlier costs only that one. The
+// chats of the account are still backed up.
+#[tokio::test]
+async fn a_long_wait_for_a_followed_supergroup_costs_only_itself() {
+    let cfg = Config::from_map([("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let source = Fake {
+        down: Some(PeerId::channel(8).unwrap()),
         flood: true,
-        ..Default::default()
+        ..scripted(vec![message(9)])
     };
-    assert!(matches!(
-        Catalog::default().admit_followed(&flood, &wanted).await,
-        Err(CaptureError::Flood { .. })
-    ));
+    let mut sweep = client(source, &db, archive.account_id(), &cfg);
+    sweep.catalog.followed.insert(OTHER);
+    let report = sweep.run(&archive).await.unwrap();
+    assert_eq!((report.completed, report.unresolved), (vec![CHAT], 1));
+    assert_eq!(sweep.source.lookups.lock().unwrap().len(), 1);
+}
+
+/// A sweep of one group that turns out to have moved to CHAT.
+fn moved<'a>(
+    source: Fake,
+    db: &Database,
+    archive: &Archive,
+    cfg: &'a Config,
+) -> TelegramClient<'a, Fake> {
+    let source = Fake {
+        migration_row: Some(service(7)),
+        script: Some(vec![message(9)]),
+        ..source
+    };
+    let mut sweep = client(source, db, archive.account_id(), cfg);
+    sweep.catalog = Catalog::default();
+    sweep.catalog.insert(-3, group(3, None));
+    sweep
+}
+
+// As in 9.x (telegram_backup.py:1183), the backup goes on without the new
+// supergroup, and the next one captures it.
+#[tokio::test]
+async fn a_new_supergroup_that_fails_costs_only_itself() {
+    let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    for (error, ends) in [
+        (
+            (|| RpcError::Flood {
+                seconds: 4000,
+                premium: false,
+            }) as fn() -> RpcError,
+            false,
+        ),
+        (|| RpcError::Stopped, true),
+        (|| RpcError::Unauthorized, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let source = Fake {
+            down: Some(peer().id),
+            refresh_error: Some(error),
+            ..Default::default()
+        };
+        let mut sweep = moved(source, &db, &archive, &cfg);
+        let result = sweep.run(&archive).await;
+        assert_eq!(result.is_err(), ends, "{:?}: {result:?}", error());
+        // Kept for the next run in either case.
+        assert_eq!(sweep.store.followed(true).await.unwrap(), Ids::from([CHAT]));
+        if let Ok(report) = result {
+            assert_eq!((report.completed, report.unresolved), (vec![-3], 1));
+            assert!(report.running.is_some());
+        }
+    }
+}
+
+// One failed chat costs only itself here too. A lost database ends the run.
+#[tokio::test]
+async fn a_lost_database_ends_the_replay_of_a_migration() {
+    let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    const REFUSED: &str = "CREATE TRIGGER refused BEFORE INSERT ON messages
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END;";
+    const UNREADABLE: &str = "CREATE TRIGGER refused BEFORE INSERT ON messages
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END;
+        ALTER TABLE accounts RENAME TO gone";
+    for (sql, expected) in [
+        (REFUSED, None),
+        (UNREADABLE, Some(Error::Database)),
+        ("", Some(Error::Disconnected)),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let source = Fake {
+            breaks: Some((db.clone(), sql)),
+            ..Default::default()
+        };
+        let result = moved(source, &db, &archive, &cfg).run(&archive).await;
+        match (result, expected) {
+            (Ok(report), None) => {
+                assert_eq!(
+                    (report.completed, report.unfinished),
+                    (vec![-3], vec![CHAT])
+                )
+            }
+            (Err(CaptureError::Archive(e)), Some(expected)) => {
+                assert_eq!(e.to_string(), expected.to_string())
+            }
+            (result, _) => panic!("{sql:?}: {result:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_second_pass_belongs_to_the_same_backup() {
+    let cfg = Config::from_map([("CHAT_IDS", "-3"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_start BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='1' AND EXISTS (SELECT 1 FROM messages)
+         BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut sweep = moved(Fake::default(), &db, &archive, &cfg);
+    let report = sweep.run(&archive).await.unwrap();
+    assert_eq!((report.completed, report.messages), (vec![-3, CHAT], 2));
+    assert!(report.running.is_some());
+}
+
+// As in 9.x, whose `finally` covers the listing too.
+#[tokio::test]
+async fn a_failed_chat_list_clears_the_mark_of_a_killed_backup() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), "unused".into(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('backup_in_progress','1')")
+        .execute(pool)
+        .await
+        .unwrap();
+    let running = archive.begin(Utc::now().naive_utc()).await.unwrap();
+    let mark = || {
+        sqlx::query_scalar::<_, String>("SELECT value FROM metadata WHERE key='backup_in_progress'")
+            .fetch_one(pool)
+    };
+    assert_eq!(mark().await.unwrap(), "1");
+    let result = listed(running, std::future::ready(Err(CaptureError::Telegram))).await;
+    assert!(matches!(result, Err(CaptureError::Telegram)));
+    assert_eq!(mark().await.unwrap(), "0");
 }

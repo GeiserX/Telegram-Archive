@@ -15,6 +15,13 @@ mod staging;
 
 const CHAT: i64 = -1_000_000_000_007;
 const OWNER: i64 = 71;
+
+#[test]
+fn a_batch_size_of_zero_or_less_is_one_message() {
+    let sizes = [-3, 0, 1, 100].map(|setting| batch_size(setting).unwrap().get());
+    assert_eq!(sizes, [1, 1, 1, 100]);
+}
+
 fn peer() -> PeerRef {
     PeerId::channel(7).unwrap().to_ambient_ref()
 }
@@ -125,21 +132,30 @@ fn topic(id: i32) -> e::ForumTopic {
     .into()
 }
 
+type Failure = fn() -> RpcError;
+
 #[derive(Default)]
 struct Fake {
     starts: Mutex<Vec<i32>>,
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
+    /// This step (topics, lookup, icons, pins, rich or description) fails with
+    /// this error.
+    rejected: Option<(&'static str, Failure)>,
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
     script: Option<Vec<e::Message>>,
     whole: Vec<e::Message>,
     check_options: bool,
-    /// One message for the target and an earlier, optionally interrupted chat.
+    /// One message for the target and for an earlier chat.
     sweep_target: Option<PeerId>,
+    /// That earlier chat always fails with this error.
+    refused: Option<Failure>,
     /// The people that page carries.
     users: Vec<e::User>,
+    /// This SQL runs when the supergroup is read. An empty one closes the archive.
+    breaks: Option<(Database, &'static str)>,
     flood: bool,
     refresh: Option<i64>,
     /// This many first saves fail with an expired reference.
@@ -168,18 +184,30 @@ struct Fake {
     /// This many first saves fail with this media location error.
     location: Option<(&'static str, usize)>,
     policy: Option<RefreshPolicy>,
-    /// The followed lookup of this peer fails: with a flood when `flood` is
-    /// set, otherwise with a lost connection.
+    /// The followed lookup of this peer fails: with `refresh_error` when it is
+    /// set, with a flood when `flood` is set, otherwise with a lost connection.
     down: Option<PeerId>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
 }
 
+impl Fake {
+    fn step(&self, name: &str) -> Rpc<()> {
+        match self.rejected {
+            Some((step, error)) if step == name => Err(error()),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Source for Fake {
     async fn followed_dialog(&self, id: PeerId, hint: Option<PeerRef>) -> Rpc<Option<Dialog>> {
         self.lookups.lock().unwrap().push((id, hint));
         if self.down == Some(id) {
+            if let Some(error) = self.refresh_error {
+                return Err(error());
+            }
             return Err(if self.flood {
                 RpcError::Flood {
                     seconds: 4000,
@@ -203,11 +231,10 @@ impl Source for Fake {
 
     async fn page(&self, p: PeerRef, after: i32) -> Rpc<HistoryPage> {
         if let Some(target) = self.sweep_target {
-            if p.id == PeerId::chat(8).unwrap() && self.flood {
-                return Err(RpcError::Flood {
-                    seconds: 4000,
-                    premium: true,
-                });
+            if p.id == PeerId::chat(8).unwrap()
+                && let Some(error) = self.refused
+            {
+                return Err(error());
             }
             let mut row = raw(1);
             row.peer_id = p.id.into();
@@ -242,6 +269,13 @@ impl Source for Fake {
         }
         assert_eq!(p, peer());
         self.starts.lock().unwrap().push(after);
+        match &self.breaks {
+            Some((db, "")) => db.close().await,
+            Some((Database::Sqlite(pool), sql)) => {
+                sqlx::raw_sql(*sql).execute(pool).await.unwrap();
+            }
+            _ => {}
+        }
         if let Some(rows) = &self.script {
             return Ok(HistoryPage {
                 received: chrono::DateTime::from_timestamp(1735689600, 0)
@@ -286,7 +320,14 @@ impl Source for Fake {
         })
     }
 
+    async fn lookup_message(&self, _: PeerRef, _: i32) -> Rpc<Option<e::Message>> {
+        self.step("lookup")?;
+        Ok(None)
+    }
     async fn topics(&self, _: TopicCursor) -> Rpc<Topics> {
+        self.step("topics")?;
+        // The single topics are asked for only when the list fails.
+        self.step("lookup").map_err(|_| RpcError::Disconnected)?;
         let mut current = topic(2);
         if let e::ForumTopic::Topic(t) = &mut current {
             t.pinned = *self.pins_seen.lock().unwrap();
@@ -298,6 +339,7 @@ impl Source for Fake {
     }
     async fn pins(&self, _: PeerRef) -> Rpc<Vec<i64>> {
         *self.pins_seen.lock().unwrap() = true;
+        self.step("pins")?;
         if self.pins_denied {
             return Err(RpcError::Rpc {
                 code: 400,
@@ -308,12 +350,15 @@ impl Source for Fake {
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
+        self.step("rich")?;
         Ok(self.whole.clone())
     }
     async fn description(&self, _: PeerRef) -> Rpc<(Option<String>, Option<i32>)> {
+        self.step("description")?;
         Ok((Some("Example forum".into()), Some(13)))
     }
     async fn icons(&self, ids: &[i64]) -> Rpc<Vec<e::Document>> {
+        self.step("icons")?;
         assert!(ids.contains(&55));
         let e::MessageMedia::Document(d) = media(55) else {
             unreachable!()
@@ -475,11 +520,11 @@ pub(super) async fn run_filter_sweep(
     scope: AccountScopedConfig<'_>,
     catalog: Catalog,
     target: i64,
-    flood: bool,
-) {
+    refused: Option<fn() -> RpcError>,
+) -> std::result::Result<Report, CaptureError> {
     let source = Fake {
         sweep_target: PeerId::from_bot_api_dialog_id(target),
-        flood,
+        refused,
         ..Default::default()
     };
     let mut client = TelegramClient::new(
@@ -490,11 +535,53 @@ pub(super) async fn run_filter_sweep(
         catalog,
         NonZeroUsize::new(2).unwrap(),
     );
-    let result = client.run(archive).await;
-    if flood {
-        assert!(matches!(result, Err(CaptureError::Flood { seconds: 4000 })));
-    } else {
-        result.unwrap();
+    client.run(archive).await
+}
+
+// 9.x tries the next chat after any FloodWait in a chat's history. A chat that
+// gets a long wait on every run must not keep the chats after it out.
+#[tokio::test]
+async fn a_long_wait_on_every_run_costs_only_its_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map([("PRIORITY_CHAT_IDS", "-8")]).unwrap();
+    for new in [1, 0] {
+        let mut catalog = Catalog::default();
+        for id in [-8, -7] {
+            let mut dialog = forum_dialog();
+            dialog.peer = PeerRef {
+                id: PeerId::from_bot_api_dialog_id(id).unwrap(),
+                ..dialog.peer
+            };
+            dialog.forum = false;
+            catalog.insert(id, dialog);
+        }
+        let store = Store {
+            db: db.clone(),
+            account: archive.account_id(),
+        };
+        let scope = config.for_account(1).unwrap();
+        let report = run_filter_sweep(
+            &archive,
+            store,
+            scope,
+            catalog,
+            -7,
+            Some(|| RpcError::Flood {
+                seconds: 4000,
+                premium: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.completed, report.unfinished, report.messages),
+            (vec![-7], vec![-8], new)
+        );
     }
 }
 
@@ -523,10 +610,7 @@ async fn checkpoint_survives_flood_resumes_and_keeps_accounts_separate() {
         archive.account_id(),
         &config,
     );
-    assert!(matches!(
-        first.run(&archive).await,
-        Err(CaptureError::Flood { seconds: 4000 })
-    ));
+    failure::unfinished(first.run(&archive).await);
     assert_eq!(*first.source.starts.lock().unwrap(), [0, 1, 6]);
     assert_eq!(failure::record(&db, 1).await, None);
     let before: i32 = sqlx::query_scalar("SELECT is_pinned FROM forum_topics WHERE id=2")
@@ -535,6 +619,7 @@ async fn checkpoint_survives_flood_resumes_and_keeps_accounts_separate() {
         .unwrap();
     assert_eq!(before, 0);
     assert_eq!(*first.source.saves.lock().unwrap(), 2);
+    ta_backup::resets().await;
     let flag: String =
         sqlx::query_scalar("SELECT value FROM metadata WHERE key='backup_in_progress'")
             .fetch_one(pool)
@@ -1000,7 +1085,7 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     // InvalidBufferError or SecurityError, which the refresh lets through.
     // A refresh that finds no message (RefreshFile) is not here: it tries the
     // file again, see a_refresh_that_finds_no_message_tries_the_file_again.
-    // A FloodWait ends the transfer too: it stops the account on every path.
+    // A FloodWait ends the transfer too.
     let passed: [fn() -> RpcError; 7] = [
         || RpcError::Flood {
             seconds: 4000,
@@ -1575,10 +1660,7 @@ async fn history_scenario(db: Database, root: &Path) {
     // reaction have all been written. No part of the batch can survive.
     execute!("CREATE UNIQUE INDEX reject_second_media ON media(account_id)");
     let mut interrupted = client(initial(), &db, account, &cfg);
-    assert!(matches!(
-        interrupted.run(&a).await,
-        Err(CaptureError::Archive(Error::Database))
-    ));
+    failure::unfinished(interrupted.run(&a).await);
     assert_eq!(*interrupted.source.saves.lock().unwrap(), 1);
     let state: (i64, i64, i64, i64, i64) = query!(
         "SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM users),(SELECT COUNT(*) FROM reactions),(SELECT COUNT(*) FROM media),(SELECT COUNT(*) FROM sync_status)"
@@ -2003,6 +2085,51 @@ fn location(id: i32, lat: f64, hash: i64, live: bool) -> e::Message {
     m.into()
 }
 
+// The last batch is stored before its map previews are, so this failure cannot
+// fail the chat. It still gets the line of a failed chat, not a debug line
+// about pins, and the backup goes on.
+#[tokio::test]
+async fn a_failed_map_preview_of_the_last_batch_is_reported() {
+    const CHILD: &str = "TA_TEST_LAST_MAP";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_failed_map_preview_of_the_last_batch_is_reported",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(err.matches("Error backing up chat").count(), 1, "{err}");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_map BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let rows = scripted(vec![location(1, 1.5, 11, false)]);
+    let mut c = client(rows, &db, archive.account_id(), &config);
+    let report = c.run(&archive).await.unwrap();
+    assert_eq!((report.messages, report.downloads), (1, 0));
+    // Its messages are stored, so the later checks include the chat.
+    assert_eq!((report.completed, report.unfinished), (vec![CHAT], vec![]));
+}
+
 #[tokio::test]
 async fn maps_follow_committed_batches_and_pause_without_stopping_history() {
     let temp = tempfile::tempdir().unwrap();
@@ -2240,14 +2367,12 @@ async fn a_stop_during_a_download_commits_nothing() {
     assert_eq!(stored, 0);
 }
 
-// A FloodWait from the refresh after a location error stops the account
-// (9x-port-ledger row 16). The sweep must not leave the file pending and go
-// on: the second attachment is never asked for, nothing commits and the
-// caller gets the FloodWait. The control has the same two files and a
-// refresh that only loses its connection: the first file stays pending and
-// the sweep stores the second one.
+// A FloodWait from the refresh after a location error costs only the file, as
+// in 9.x (9x-port-ledger row 16). It stays pending without a second attempt.
+// The control has the same two files and a refresh that only loses its
+// connection, so it uses all three attempts.
 #[tokio::test]
-async fn a_flood_wait_in_a_location_refresh_stops_the_sweep() {
+async fn a_flood_wait_in_a_location_refresh_costs_only_the_file() {
     for flood in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -2299,20 +2424,10 @@ async fn a_flood_wait_in_a_location_refresh_stops_the_sweep() {
                 .fetch_all(pool)
                 .await
                 .unwrap();
-        if flood {
-            assert!(
-                matches!(result, Err(CaptureError::Flood { seconds: 120 })),
-                "{result:?}"
-            );
-            assert_eq!(calls, (1, 1));
-            assert_eq!(stored, 0);
-            assert!(media.is_empty(), "{media:?}");
-        } else {
-            assert!(result.is_ok(), "{result:?}");
-            assert_eq!(calls, (4, 2));
-            assert_eq!(stored, 2);
-            assert_eq!(media, [(4, 0), (5, 1)]);
-        }
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls, if flood { (2, 1) } else { (4, 2) });
+        assert_eq!(stored, 2);
+        assert_eq!(media, [(4, 0), (5, 1)]);
     }
 }
 
@@ -2499,6 +2614,62 @@ async fn a_deleted_account_dialog_records_the_deletion_on_its_user_row() {
             (43, Some("Bo".into()), None, None, Some("200".into()), stamp),
         ]
     );
+}
+
+// As in 9.x (telegram_backup.py:3227), that user row never costs the chat its
+// messages.
+async fn a_failed_row_of_a_deleted_account(db: Database, refuse: &'static str) {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    match &db {
+        Database::Sqlite(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+        Database::Postgres(p) => sqlx::raw_sql(refuse).execute(p).await.map(drop),
+    }
+    .unwrap();
+    let mut dialog = forum_dialog();
+    (dialog.forum, dialog.deleted) = (false, true);
+    // Without a kind the chat filter leaves the dialog out of the backup.
+    dialog.kind = ChatKind::archived("private", false);
+    dialog.peer.id = PeerId::user(8).unwrap();
+    let mut catalog = Catalog::default();
+    catalog.insert(8, dialog);
+    let store = Store {
+        db: db.clone(),
+        account: archive.account_id(),
+    };
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let scope = config.for_account(1).unwrap();
+    let report = run_filter_sweep(&archive, store, scope, catalog, 8, None)
+        .await
+        .unwrap();
+    assert_eq!((report.completed, report.messages), (vec![8], 1));
+    let count = async |sql| people::count(&db, sql).await;
+    // The chat row of the same transaction keeps the deletion.
+    let chats = count("SELECT count(*) FROM chats WHERE account_deleted_at IS NOT NULL").await;
+    let users = count("SELECT count(*) FROM users WHERE account_deleted_at IS NOT NULL").await;
+    assert_eq!((chats, users), (1, 0));
+}
+
+#[tokio::test]
+async fn a_failed_row_of_a_deleted_account_costs_no_message() {
+    let refuse =
+        "CREATE TRIGGER no_user BEFORE INSERT ON users WHEN NEW.account_deleted_at IS NOT NULL
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END";
+    a_failed_row_of_a_deleted_account(people::sqlite().await, refuse).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_row_of_a_deleted_account_costs_no_message_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    let refuse = "CREATE FUNCTION no_user() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''synthetic''; END';
+        CREATE TRIGGER no_user BEFORE INSERT ON users FOR EACH ROW
+        WHEN (NEW.account_deleted_at IS NOT NULL) EXECUTE FUNCTION no_user()";
+    a_failed_row_of_a_deleted_account(db, refuse).await;
 }
 
 // A link preview's photo carries no MIME type, as in 9.x. The YouTube

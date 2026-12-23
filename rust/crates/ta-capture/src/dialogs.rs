@@ -258,8 +258,10 @@ impl Catalog {
             }
             // A failed optional lookup is different from a successful empty
             // folder list. Preserve both the live filter and the stored rows.
+            // As in 9.x, a long FloodWait costs only the folders too.
             Err(
                 ta_telegram::Error::Rpc { .. }
+                | ta_telegram::Error::Flood { .. }
                 | ta_telegram::Error::Disconnected
                 | ta_telegram::Error::Protocol
                 | ta_telegram::Error::Reply(_),
@@ -386,14 +388,13 @@ impl Catalog {
             match source.followed_dialog(peer, hints.get(&id).copied()).await {
                 Ok(Some(d)) if d.peer.id == peer && d.kind.is_group => self.insert(id, d),
                 Ok(_) => (),
-                // Only an account-wide failure stops the pass. Any other
-                // leaves this target pending for the next sweep, as 9.x
+                // Only a rejected or stopped session ends the pass. Any other
+                // error leaves this target pending for the next sweep, as 9.x
                 // handles each target on its own.
-                Err(
-                    e @ (ta_telegram::Error::Flood { .. }
-                    | ta_telegram::Error::Unauthorized
-                    | ta_telegram::Error::Stopped),
-                ) => return Err(e.into()),
+                Err(e @ (ta_telegram::Error::Unauthorized | ta_telegram::Error::Stopped)) => {
+                    return Err(e.into());
+                }
+                Err(e @ ta_telegram::Error::Flood { .. }) => migrations::not_captured(&e.into()),
                 Err(_) => (),
             }
         }
@@ -1085,17 +1086,12 @@ mod tests {
         let mut empty = Catalog::default();
         empty.resolve(&scope);
         assert!(scope.folder_snapshot().global_ids.is_empty());
-        assert!(matches!(
-            Catalog::with_folders(
-                Err(ta_telegram::Error::Flood {
-                    seconds: 15,
-                    premium: false
-                }),
-                1,
-                Ids::default()
-            ),
-            Err(CaptureError::Flood { seconds: 15 })
-        ));
+        let flood = ta_telegram::Error::Flood {
+            seconds: 4000,
+            premium: false,
+        };
+        let catalog = Catalog::with_folders(Err(flood), 1, Ids::default()).unwrap();
+        assert!(catalog.folder_lookup_failed);
         assert!(
             Catalog::with_folders(Err(ta_telegram::Error::Unauthorized), 1, Ids::default())
                 .is_err()
@@ -1894,7 +1890,7 @@ mod tests {
             ("CHAT_TYPES", "private,groups,channels"),
         ])
         .unwrap();
-        for flood in [true, false] {
+        for stopped in [true, false] {
             let store = Store {
                 db: db.clone(),
                 account: archive.account_id(),
@@ -1912,7 +1908,7 @@ mod tests {
                 catalog
                     .fallback(&source, &store, &scope.chat_ids, &Ids::new(), 10)
                     .await;
-                if flood {
+                if stopped {
                     assert!(catalog.primary.contains(&target));
                 }
             } else {
@@ -1925,7 +1921,11 @@ mod tests {
                 }
                 catalog.insert(target, dialog);
             }
-            crate::tests::run_filter_sweep(&archive, store, scope, catalog, target, flood).await;
+            let refused = stopped.then_some((|| ta_telegram::Error::Stopped) as fn() -> _);
+            let result =
+                crate::tests::run_filter_sweep(&archive, store, scope, catalog, target, refused)
+                    .await;
+            assert_eq!(result.is_err(), stopped, "{result:?}");
             let row: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chats WHERE id=?)")
                 .bind(target)
                 .fetch_one(pool)
@@ -1933,8 +1933,8 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 row,
-                existing || (!flood && capture),
-                "{key}={value}, interrupted={flood}"
+                existing || (!stopped && capture),
+                "{key}={value}, interrupted={stopped}"
             );
             let messages: Vec<String> =
                 sqlx::query_scalar("SELECT text FROM messages WHERE chat_id=?")
@@ -1942,7 +1942,7 @@ mod tests {
                     .fetch_all(pool)
                     .await
                     .unwrap();
-            if !flood && capture {
+            if !stopped && capture {
                 assert_eq!(messages, ["item 1"], "{key}={value}");
             } else {
                 assert!(messages.is_empty(), "{key}={value}");

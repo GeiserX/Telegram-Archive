@@ -730,6 +730,25 @@ async fn import_and_merge_persist_only_on_apply() {
 }
 
 #[test]
+fn import_with_no_room_for_a_file_name_keeps_the_id() {
+    let f = Fixture::new();
+    f.migrate();
+    fs::write(f.0.path().join("note.txt"), "sample").unwrap();
+    fs::write(
+        f.0.path().join("result.json"),
+        r#"{"id":4,"name":"Synthetic","type":"personal_chat",
+        "messages":[{"id":1,"date_unixtime":"0","text":"","file":"note.txt"}]}"#,
+    )
+    .unwrap();
+    let mut import = f.command();
+    import.env("MEDIA_MAX_FILENAME_BYTES", "-1");
+    let (out, _) = invoke(import.args(["import", "-p", "."]), 0);
+    assert!(out.contains("Media files: 1"), "{out}");
+    let copy = f.0.path().join("backups/media/4/import_4_1");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "sample");
+}
+
+#[test]
 fn unsupported_operations_and_invalid_arguments_fail() {
     let f = Fixture::new();
     f.run(&["status", "--bad-flag"], 2);
@@ -1848,6 +1867,47 @@ fn session_command(f: &Fixture, command: &str) -> Command {
         .env("TELEGRAM_PHONE", "00001")
         .arg(command);
     cmd
+}
+
+/// The date of a log line, `schedule` and `status` follow one zone file. The
+/// image test does the same with a file mounted over /etc/localtime.
+#[cfg(unix)]
+#[tokio::test]
+async fn log_dates_schedule_and_status_agree_with_a_zone_file() {
+    let f = Fixture::new();
+    f.migrate();
+    let db = f.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO metadata(key,value) VALUES
+         ('last_backup_time','2026-01-01T00:00:00'),('stats_calculated_at','2026-01-01T00:01:00')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let file = f.0.path().join("zone");
+    fs::write(&file, jiff_tzdb::get("Asia/Kolkata").unwrap().1).unwrap();
+    let file = file.to_str().unwrap();
+    for tz in [file.to_owned(), format!(":{file}")] {
+        // A log line has no part of a second.
+        let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let (_, err) = invoke(session_command(&f, "schedule").env("TZ", &tz), 1);
+        let end = chrono::Utc::now();
+        let line = " - telegram_archive.scheduler - INFO - SCHEDULE uses the system's local time, now UTC+05:30.";
+        let time = err.lines().find_map(|text| text.strip_suffix(line));
+        let time = time.unwrap_or_else(|| panic!("{err}"));
+        let local = chrono::NaiveDateTime::parse_from_str(time, "%F %T").unwrap();
+        let time = (local - chrono::Duration::minutes(330)).and_utc();
+        assert!(start <= time && time <= end, "{start} {time} {end}");
+
+        let mut status = f.command();
+        status.env("TZ", &tz).env("SCHEDULE", "30 2 * * *");
+        let (out, _) = invoke(status.args(["status", "--json"]), 1);
+        assert!(
+            out.contains("expected at") && out.contains("T21:00:00+00:00"),
+            "{out}"
+        );
+    }
 }
 
 #[test]
