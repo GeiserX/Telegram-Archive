@@ -1027,7 +1027,7 @@ impl Archive {
             let profile = item.metadata.as_ref().and_then(|f| f.sender.as_ref());
             if let Some(profile) = profile.filter(|_| !bare) {
                 tx.profile(item.message.sender.id, profile, now).await?;
-            } else if recovery && item.metadata.is_none() && item.message.sender.id > 0 {
+            } else if !bare && recovery && item.metadata.is_none() && item.message.sender.id > 0 {
                 tx.sender(&item.message.sender, now).await?;
             }
             let inserted = tx

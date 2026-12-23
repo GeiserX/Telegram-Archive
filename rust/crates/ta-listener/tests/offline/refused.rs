@@ -635,6 +635,7 @@ async fn a_late_text_that_is_refused_leaves_the_cut_one() {
     .await;
     let stored = list(&db, "SELECT text FROM messages ORDER BY id").await;
     assert_eq!(stored, "The north,The south\u{fffd}lot");
+    assert_eq!(l.stats().errors, 1);
     let left = "SELECT CAST(count(*) AS TEXT) FROM metadata WHERE key LIKE 'listener_rich:%'";
     assert_eq!(list(&db, left).await, "0");
 }

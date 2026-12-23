@@ -796,6 +796,7 @@ impl<'a> Listener<'a> {
         let outcome = filled?;
         if let Some(code) = refused {
             set_aside("telegram_archive.listener", "text", message.1, &code);
+            self.stats.errors += 1;
         }
         // It gets the text only as the archive has it now.
         let text = match &outcome {
