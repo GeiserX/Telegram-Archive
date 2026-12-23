@@ -218,16 +218,17 @@ impl<'a> Listener<'a> {
                     // other envelope, also one with the same updates, starts fresh.
                     // Deletion decisions are stored with the deletion itself.
                     if self.receipt.is_none_or(|(held, _)| held != id) {
-                        self.receipt = Some((id, Utc::now().naive_utc()));
+                        self.receipt = Some((id, crate::Receipt::new(Utc::now().naive_utc())));
                         self.replacing.clear();
                         self.applied = Default::default();
                     }
-                    let at = self
-                        .receipt
-                        .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
+                    let receipt = self.receipt.map_or_else(
+                        || crate::Receipt::new(Utc::now().naive_utc()),
+                        |(_, receipt)| receipt,
+                    );
                     let mut retry = Retry::new(S::PAUSES);
                     while let Err(e) = self
-                        .apply_envelope(client, batch, at, timed.then_some(&mut window), None)
+                        .apply_envelope(client, batch, receipt, timed.then_some(&mut window), None)
                         .await
                     {
                         if retry.stopped(e, &mut shutdown).await? {
@@ -495,7 +496,7 @@ impl Listener<'_> {
         for (id, observation) in lookup.observations() {
             match observation {
                 Observation::Present(enums::Message::Message(m)) => {
-                    let at = Utc::now().naive_utc();
+                    let receipt = crate::Receipt::new(Utc::now().naive_utc());
                     self.message(
                         client,
                         Message::Regular(m),
@@ -507,7 +508,7 @@ impl Listener<'_> {
                             batch: None,
                             place: 0,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -579,10 +580,10 @@ impl Cut {
         }
     }
 
-    /// Name the update by its receipt time and place in the envelope. A new try
-    /// keeps both.
-    pub fn of(mut self, at: chrono::NaiveDateTime, place: usize) -> Self {
-        self.update = format!("{}.{place}", at.and_utc().timestamp_micros());
+    /// Name the update by the number of its receipt and its place in the
+    /// envelope. A new try keeps both.
+    pub fn of(mut self, receipt: i64, place: usize) -> Self {
+        self.update = format!("{receipt}.{place}");
         self
     }
 
@@ -773,6 +774,23 @@ mod tests {
         assert!(!cut.completes(&message(50, true), (7, 2)));
     }
 
+    // Two updates that come at one instant, or after the clock went back.
+    #[test]
+    fn no_two_receipts_share_a_request() {
+        let now = chrono::Utc::now().naive_utc();
+        let cut = Cut::new(&message(50, true), true);
+        let mut names = std::collections::HashSet::new();
+        for at in [now, now, now - chrono::TimeDelta::hours(1), now] {
+            let receipt = crate::Receipt::new(at);
+            assert_eq!(receipt.at, at);
+            let cut = cut.clone().of(receipt.number, 0);
+            assert!(
+                names.insert((cut.request((7, 2)), cut.encode())),
+                "{names:?}"
+            );
+        }
+    }
+
     // 9.x takes the fetched copy only when its plain text starts with the text
     // that arrived (telegram_backup.py:816-826, `complete_rich_message` at
     // :775, called by listener.py:1628 and :1926). The plain text is the wire
@@ -783,7 +801,7 @@ mod tests {
         let cut = Cut::new(&queued, true);
         assert!(cut.completes(&text_message(50, false, "", "The north lot."), (7, 2)));
         // The journal gives back the same cut, also from a row without its update.
-        for cut in [cut.clone(), cut.clone().of(chrono::NaiveDateTime::MIN, 3)] {
+        for cut in [cut.clone(), cut.clone().of(12, 3)] {
             let (message, read) = Cut::decode(&cut.name((7, 2)), &cut.encode()).unwrap();
             assert_eq!((message, read.encode()), ((7, 2), cut.encode()));
             assert_eq!(read.request((7, 2)), cut.request((7, 2)));

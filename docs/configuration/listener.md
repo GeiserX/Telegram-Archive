@@ -37,7 +37,7 @@ A replay is handled exactly like live updates:
 - Replayed deletions are applied only with `LISTEN_DELETIONS=true`, and they count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default), or in the [one exception](#mass-operation-protection) of an update that arrives twice.
 - A replayed deletion is dated when the listener applies it, not when it happened. The soft-delete time and the webhook `date` are the replay time.
 - Replayed new messages notify the viewer and Web Push like live ones.
-- A crash can replay up to a minute of updates twice. Edits and applied deletions are idempotent. A deletion that the limit blocked is decided again.
+- After a crash, up to a minute of updates can arrive twice. Most of them change nothing the second time, but this is no promise that each effect happens once. A viewer event can be sent again, and two different edits of one second can both be applied and announced again. The later one still ends up in the archive. A deletion that the limit blocked is decided again.
 
 A short network blip that the Telegram library reconnects by itself is covered too. The handlers stay attached, and the missed updates arrive once the library notices the gap, within 15 minutes at most.
 
@@ -97,6 +97,8 @@ The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_M
 
 Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, or Telegram asks for a flood wait, it asks again at the next start, for at most 512 texts at each start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived. When the message is edited again before the rest arrives, the saved earlier version and the old text in the webhook of the new edit keep only the start.
 
+Telegram dates edits to the second. Two edits of one second that look the same as they arrive can share one saved version and one webhook, and that webhook can describe the earlier edit. When the request for the newest one succeeds, the archive and the viewer have the newest text. With a full queue, the request waits for the next start. After a restart, Telegram can send the same start again while a request for the rest runs. The later request then decides, and if Telegram refuses it, only the start stays.
+
 ## Edits
 
 The listener applies an edit only when the text or the formatting changed and the edit is not older than the stored version. An edit that carries no date is applied only when the message was never edited before. An edit to a message that is not in the archive yet stores the message, with its current text and edit time, the way a new message is stored. It is stored quietly: the message is not new, so the viewer gets no new row, no notification or Web Push is sent, and no `message_edited` webhook fires. It counts as **Stored as new messages** in the listener's statistics, apart from the skipped edits. That needs `LISTEN_NEW_MESSAGES`, and the text from before the edit is not known unless a backup run read it at the same time, in which case it is kept as an earlier version.
@@ -152,7 +154,7 @@ The listener can miss some reaction changes. Telegram does not reliably push rea
 
 A burst of deletions, such as someone clearing a whole chat, could remove large parts of the archive. The listener guards against this with a rate limiter on deletions.
 
-Edits are not limited. An edit keeps the earlier text and its formatting as a version, so nothing is lost. Telegram also sends many reaction changes as edit events, so a limit on edits would let a burst of reactions block real edits.
+Edits are not limited. An edit keeps the earlier text and its formatting as a version. The only exception is a very long message that is edited again [before its whole text has arrived](#new-messages). Telegram also sends many reaction changes as edit events, so a limit on edits would let a burst of reactions block real edits.
 
 | Variable | Default | What it does |
 |----------|---------|--------------|

@@ -1126,6 +1126,8 @@ async fn a_late_text_never_replaces_another_edit_of_the_same_second() {
         // The first answer waits in the channel when the second edit comes.
         ("The north", gate, vec![0, 1], true),
         (gate, gate, vec![0], false),
+        // The second edit is whole and is just the text that came cut.
+        ("The north", "The north", vec![0], false),
     ];
     for (second, whole, order, together) in cases {
         let case = format!("{second} {order:?} {together}");

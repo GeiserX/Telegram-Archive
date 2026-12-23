@@ -119,18 +119,36 @@ pub struct Listener<'a> {
     files: downloads::Queue<'a>,
     scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
-    receipt: Option<(u64, NaiveDateTime)>,
+    receipt: Option<(u64, Receipt)>,
     // The media rows the driven envelope replaced. Only these retry a
     // transfer on an edit; any other pending row stays with the backup, as in 9.x.
     // A standalone call passes its own set instead, so this one never leaves.
     replacing: HashSet<String>,
     applied: Applied,
     // A failed standalone envelope: its digest, receipt time and replacements.
-    standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
+    standalone: Option<(u64, Receipt, HashSet<String>)>,
     // The deletions of one event that the limiter refused.
     refused: Vec<i64>,
     // The chats that the limiter blocked, for the line at the end.
     blocked: IndexMap<i64, guard::Block>,
+}
+
+/// When an envelope came. A new try keeps it.
+#[derive(Clone, Copy)]
+struct Receipt {
+    at: NaiveDateTime,
+    /// The clock can repeat or go back, this number cannot in one process. It
+    /// names the requests for cut texts, so no two updates share an answer.
+    number: i64,
+}
+
+impl Receipt {
+    fn new(at: NaiveDateTime) -> Self {
+        static LAST: Mutex<i64> = Mutex::new(0);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = at.and_utc().timestamp_micros().max(*last + 1);
+        Self { at, number: *last }
+    }
 }
 
 /// The updates of the driven envelope that are stored and sent. A new try goes
@@ -427,7 +445,7 @@ impl<'a> Listener<'a> {
         edit: bool,
         peers: &Peers<'_>,
         envelope: Envelope<'_>,
-        at: NaiveDateTime,
+        receipt: Receipt,
     ) -> Result<()> {
         let (pending, own, batch) = (envelope.pending, envelope.own, envelope.batch);
         let cfg = &self.config.base.listener;
@@ -469,7 +487,7 @@ impl<'a> Listener<'a> {
             && let Some(counts) = msg.reactions()
         {
             self.stats.reactions_received += 1;
-            let snapshot = Snapshot::new(counts, edit, at);
+            let snapshot = Snapshot::new(counts, edit, receipt.at);
             if edit {
                 pending.insert((chat, id), snapshot);
             } else {
@@ -481,7 +499,7 @@ impl<'a> Listener<'a> {
             Message::Regular(m)
                 if row["text_may_be_truncated"] == true && self.files.worker.is_none() =>
             {
-                Some(driver::Cut::new(m, edit).of(at, envelope.place))
+                Some(driver::Cut::new(m, edit).of(receipt.number, envelope.place))
             }
             _ => None,
         };
@@ -805,15 +823,15 @@ impl<'a> Listener<'a> {
     /// The envelope that a driven source holds keeps its own state.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
         let id = driver::digest(batch);
-        let (at, mut replacing) = match self.standalone.take() {
-            Some((held, at, replacing)) if held == id => (at, replacing),
-            _ => (Utc::now().naive_utc(), HashSet::new()),
+        let (receipt, mut replacing) = match self.standalone.take() {
+            Some((held, receipt, replacing)) if held == id => (receipt, replacing),
+            _ => (Receipt::new(Utc::now().naive_utc()), HashSet::new()),
         };
         let result = self
-            .apply_envelope(client, batch, at, None, Some(&mut replacing))
+            .apply_envelope(client, batch, receipt, None, Some(&mut replacing))
             .await;
         if result.is_err() {
-            self.standalone = Some((id, at, replacing));
+            self.standalone = Some((id, receipt, replacing));
         }
         result
     }
@@ -822,7 +840,7 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
-        at: NaiveDateTime,
+        receipt: Receipt,
         window: Option<&mut Pending>,
         own: Option<&mut HashSet<String>>,
     ) -> Result<()> {
@@ -830,7 +848,7 @@ impl<'a> Listener<'a> {
         let held = driven.then(|| std::mem::take(&mut self.applied));
         let mut done = held.unwrap_or_default();
         let mut before = self.stats.clone();
-        let result = self.dispatch(client, batch, at, window, own, &mut done);
+        let result = self.dispatch(client, batch, receipt, window, own, &mut done);
         if let Err(e) = result.await {
             if driven {
                 before = done.stats.get_or_insert(before).clone();
@@ -861,7 +879,7 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
-        at: NaiveDateTime,
+        receipt: Receipt,
         mut window: Option<&mut Pending>,
         mut own: Option<&mut HashSet<String>>,
         done: &mut Applied,
@@ -884,7 +902,7 @@ impl<'a> Listener<'a> {
                             batch: Some(batch),
                             place: done.updates,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -900,7 +918,7 @@ impl<'a> Listener<'a> {
                             batch: Some(batch),
                             place: done.updates,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -916,7 +934,7 @@ impl<'a> Listener<'a> {
                             batch: Some(batch),
                             place: done.updates,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -968,7 +986,10 @@ impl<'a> Listener<'a> {
                         && let Some(counts) = wire::counts(&r.reactions)
                     {
                         self.stats.reactions_received += 1;
-                        pending.insert((chat, r.msg_id.into()), Snapshot::new(counts, true, at));
+                        pending.insert(
+                            (chat, r.msg_id.into()),
+                            Snapshot::new(counts, true, receipt.at),
+                        );
                     }
                 }
                 Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,
