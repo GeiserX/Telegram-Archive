@@ -227,10 +227,14 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
     fs::write(root.join("_shared/blob"), b"blob").unwrap();
     for expected in [
         // The first pass repairs one name and says so. The second one finds
-        // the marker and is silent.
+        // the marker and is silent. Without the marker the third looks again.
         "Media extension repair (#175): 1 repaired, 0 deferred for retry\n",
         "",
+        "Media extension repair (#175): nothing to repair\n",
     ] {
+        if expected.contains("nothing") {
+            fs::remove_file(root.join("_shared/.repaired-175-v2")).unwrap();
+        }
         maintenance(Context {
             config: &config,
             env: &env,

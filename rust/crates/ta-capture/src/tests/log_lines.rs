@@ -128,6 +128,42 @@ fn a_private_chat_has_no_name_in_the_log() {
     );
 }
 
+#[test]
+fn a_run_without_chats_says_so() {
+    let mut progress = progress::Progress::default();
+    let log = ta_say::capture();
+    progress.list(false, &[], &ta_config::Ids::new());
+    progress.list(true, &[], &ta_config::Ids::new());
+    assert_eq!(
+        log.take(),
+        [
+            "INFO - telegram_archive.telegram_backup - Backing up 0 dialogs after filtering",
+            "INFO - telegram_archive.telegram_backup - No dialogs to back up after filtering",
+        ]
+    );
+}
+
+/// The supergroup that a followed group became can be out of reach for one
+/// run. The run goes on without it.
+#[tokio::test]
+async fn a_followed_supergroup_that_is_out_of_reach_is_logged() {
+    let id = -1_000_000_000_005;
+    let source = Fake {
+        down: migrations::channel(id),
+        ..Default::default()
+    };
+    let log = ta_say::capture();
+    let admitted = Catalog::default()
+        .admit_followed(&source, &ta_config::Ids::from([id]))
+        .await;
+    assert!(admitted.unwrap().is_empty());
+    let expected = format!(
+        "WARNING - telegram_archive.telegram_backup - Followed supergroup is inaccessible this run: {}",
+        reason(&RpcError::Disconnected)
+    );
+    assert_eq!(log.take(), [expected]);
+}
+
 /// The warning comes once, although the turn of a forum begins twice.
 #[test]
 fn a_chat_in_both_dialog_lists_is_named_as_not_archived() {

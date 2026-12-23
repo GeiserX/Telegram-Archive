@@ -99,6 +99,39 @@ fn an_import_logs_what_it_leaves_out() {
     );
 }
 
+/// The folder of a chat that is a file or leads elsewhere takes no media.
+#[cfg(unix)]
+#[test]
+fn an_import_logs_a_folder_it_cannot_use() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("files")).unwrap();
+    fs::write(root.join("files/item.bin"), b"bytes").unwrap();
+    fs::create_dir(root.join("media")).unwrap();
+    fs::write(root.join("media/4"), b"").unwrap();
+    std::os::unix::fs::symlink(root.join("files"), root.join("media/5")).unwrap();
+    for (chat, line) in [
+        (
+            4,
+            "WARNING - telegram_archive.telegram_import - Skipping imported media after a filesystem error",
+        ),
+        (
+            5,
+            "WARNING - telegram_archive.telegram_import - Skipping imported media with an unsafe destination",
+        ),
+    ] {
+        let export = json!({"id":chat,"type":"personal_chat","messages":[
+            {"id":1,"date_unixtime":0,"from_id":"user3","file":"files/item.bin"}
+        ]});
+        let said = run(root, &export.to_string(), &Options::default());
+        let warned: Vec<_> = said
+            .iter()
+            .filter(|l| l.contains(" imported media "))
+            .collect();
+        assert_eq!(warned, [line], "{said:?}");
+    }
+}
+
 #[test]
 fn an_html_import_logs_the_number_of_files() {
     let dir = tempdir().unwrap();

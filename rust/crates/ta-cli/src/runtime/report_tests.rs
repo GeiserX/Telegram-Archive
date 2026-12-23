@@ -363,6 +363,30 @@ fn the_scheduler_logs_the_reason_of_a_failure() {
         because(Event::HeartbeatFailed, ""),
         ["WARNING - telegram_archive.scheduler - Could not write heartbeat"]
     );
+    for (event, line) in [
+        (
+            Event::ConnectFailed(1),
+            "ERROR - telegram_archive.scheduler - Scheduler could not connect account 1.",
+        ),
+        (
+            Event::OpenDrainFailed,
+            "WARNING - telegram_archive.scheduler - Transcription drain: the transcription settings are not usable",
+        ),
+        (
+            Event::DrainFailed(1),
+            "WARNING - telegram_archive.scheduler - Transcription drain failed",
+        ),
+        (
+            Event::CloseDrainFailed,
+            "WARNING - telegram_archive.scheduler - Transcription drain teardown failed",
+        ),
+        (
+            Event::DisconnectFailed(1),
+            "WARNING - telegram_archive.scheduler - Disconnect failed",
+        ),
+    ] {
+        assert_eq!(because(event, ""), [line]);
+    }
     // The failure of the startup backup says so, until a tick runs one.
     said(|| report.step(Step::InitialBackup));
     assert_eq!(
@@ -505,5 +529,35 @@ fn a_failed_login_gives_its_cause_without_a_path_or_a_number() {
             source: Box::new(ta_telegram::Error::Store),
         }),
         "Authorization failed for account 2: the session file is not usable. Check settings and use a new session directory."
+    );
+}
+
+/// A backup that fails says why itself, before the scheduler's own line.
+#[tokio::test]
+async fn a_failed_backup_logs_its_cause() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let env = Environment::from_map([("BACKUP_PATH", "unused")]);
+    let cfg = one_account();
+    let jobs = Jobs {
+        db: &db,
+        report: report::Report::new(&cfg),
+        cfg: Arc::new(cfg),
+        path: "",
+        env: &env,
+        drain: AsyncMutex::new(None),
+        slots: vec![Slot::default()],
+        starting: vec![Default::default()],
+        retiring: vec![Default::default()],
+    };
+    tokio::time::pause();
+    jobs.slot(1).defer(30);
+    let log = ta_say::capture();
+    let account = Account { index: 1, id: 1 };
+    assert!(jobs.backup(account).await.is_err());
+    assert_eq!(
+        log.take(),
+        [
+            "ERROR - telegram_archive.telegram_backup - Backup failed: Telegram asked to wait, next attempt in 31 seconds"
+        ]
     );
 }

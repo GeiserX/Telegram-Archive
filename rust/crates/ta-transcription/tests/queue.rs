@@ -748,6 +748,56 @@ async fn a_drain_logs_what_the_server_did() {
     );
 }
 
+/// An answer that fits no request is named, and the drain goes on.
+#[tokio::test]
+async fn a_drain_logs_the_answers_it_cannot_use() {
+    let s = MockServer::start().await;
+    let (_file, q) = fixture(2);
+    let mut c = client(&s, json!({}));
+    let akou = json!({"name":"akou","version":"3","capabilities":{"jobs":true}});
+    reply(&s, "GET", "/v1/server", 200, akou).await;
+    reply(&s, "GET", "/v1/events", 400, json!({})).await;
+    reply(&s, "POST", "/v1/jobs", 400, json!({})).await;
+    let done = json!({"id":"k","status":"done"});
+    reply(&s, "POST", "/v1/jobs", 200, done).await;
+    reply(&s, "GET", "/v1/jobs/k/result", 400, json!({})).await;
+    let log = ta_say::capture();
+    drain_transcriptions(&q, 1, &mut c, &DrainSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        said(&log)[..3],
+        [
+            "WARNING - telegram_archive.transcription - Transcription reconcile stopped (HTTP 400)",
+            "WARNING - telegram_archive.transcription - Transcription job refused (HTTP 400)",
+            "WARNING - telegram_archive.transcription - Transcription result not read yet (HTTP 400)",
+        ]
+    );
+}
+
+/// The timer does not wait for a drain that is still running.
+#[tokio::test]
+async fn a_tick_during_a_drain_logs_a_debug_line() {
+    let s = MockServer::start().await;
+    let settings = DrainSettings::default();
+    let q = Memory::default();
+    let mut running = client(&s, json!({}));
+    let mut timer = client(&s, json!({}));
+    detect(&s).await;
+    let log = ta_say::capture();
+    // The first one waits for the server, or for another test's drain.
+    let (_, skipped) = tokio::join!(
+        biased;
+        drain_transcriptions(&q, 1, &mut running, &settings),
+        drain_if_waiting(&q, 1, &mut timer, &settings),
+    );
+    assert!(skipped.unwrap().is_none());
+    assert_eq!(
+        said(&log)[0],
+        "DEBUG - telegram_archive.transcription - Transcription: a drain is already running; the timer skips this tick"
+    );
+}
+
 /// A drain that only looked is a debug line: the timer runs one every few
 /// minutes.
 #[tokio::test]

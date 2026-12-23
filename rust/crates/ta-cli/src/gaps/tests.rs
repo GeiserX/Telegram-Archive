@@ -448,7 +448,11 @@ async fn skips_excluded_topics_and_bad_rows_but_flushes_good_tail() {
         .await
         .unwrap();
     assert_eq!(report.errors, 1);
+    let log = ta_say::capture();
     let report = f.scan([(1, 7, Ok(data))]).run(None).await.unwrap();
+    let said = log.take();
+    let line = "WARNING - telegram_archive.telegram_backup -     \u{2192} 1 message(s) in this gap could not be processed";
+    assert!(said.iter().any(|l| l == line), "{said:?}");
     assert_eq!(
         (
             report.total_recovered,
@@ -667,6 +671,35 @@ async fn a_chat_the_scan_cannot_read_is_logged() {
     ] {
         let count = said.iter().filter(|l| **l == expected).count();
         assert_eq!(count, 1, "{expected}: {said:?}");
+    }
+}
+
+/// A damaged row and a failed refresh of the totals are named, and the scan
+/// goes on.
+#[tokio::test]
+async fn a_gap_fill_names_what_the_archive_refuses() {
+    let f = Fixture::new(&[1, 3]).await;
+    f.seed(1, 20, &[-100]).await;
+    f.seed(1, 21, &[]).await;
+    // An id that is not a number: the first chat has it after another id, the
+    // second has no other.
+    for chat in [20, 21] {
+        sqlx::query("INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES(1,$1,'x',CURRENT_TIMESTAMP,0,1)")
+            .bind(chat).execute(f.pool()).await.unwrap();
+    }
+    sqlx::raw_sql("CREATE TRIGGER keep_totals BEFORE INSERT ON metadata WHEN NEW.key='cached_stats' BEGIN SELECT RAISE(ABORT,'refused'); END;")
+        .execute(f.pool()).await.unwrap();
+    let log = ta_say::capture();
+    let report = f.scan([(1, 3, page(&[2], None))]).run(None).await.unwrap();
+    assert_eq!((report.total_recovered, report.errors), (1, 2));
+    let said = log.take();
+    for start in [
+        "ERROR - telegram_archive.telegram_backup - Gap-fill: failed to detect gaps for chat: ",
+        "WARNING - telegram_archive.telegram_backup - Gap-fill: could not probe the leading range: ",
+        "WARNING - telegram_archive.telegram_backup - Failed to recalculate stats after gap-fill",
+    ] {
+        let count = said.iter().filter(|l| l.starts_with(start)).count();
+        assert_eq!(count, 1, "{start}: {said:?}");
     }
 }
 
