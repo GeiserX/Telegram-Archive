@@ -2150,7 +2150,7 @@ async fn an_archive_error_in_one_chat_leaves_the_others_to_the_retry_pass() {
 }
 
 /// Another program holds the write lock for all of chat 7. As in 9.16.2
-/// (telegram_backup.py:3103), chat 8 still gets its file.
+/// (telegram_backup.py:3105-3107), chat 8 still gets its file.
 #[tokio::test]
 async fn a_lock_that_outlasts_one_chat_leaves_the_next_to_the_retry_pass() {
     struct Busy {

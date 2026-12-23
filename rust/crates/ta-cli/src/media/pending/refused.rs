@@ -101,7 +101,7 @@ impl Transfer for Chats {
     }
 }
 
-/// As 9.16.2 (telegram_backup.py:3098-3105): the row costs one attempt. When
+/// As 9.16.2 (telegram_backup.py:3100-3107): the row costs one attempt. When
 /// that cannot be written either, it costs its chat.
 #[tokio::test]
 #[ignore = "needs initdb, pg_ctl and pg_trgm"]

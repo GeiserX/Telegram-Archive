@@ -1237,7 +1237,7 @@ impl Pass<'_> {
                             },
                         };
                         // A refused value costs its own row one attempt, as in 9.x
-                        // (telegram_backup.py:3098-3101).
+                        // (telegram_backup.py:3100-3103).
                         let done = match done {
                             Err(CaptureError::Archive(ArchiveError::Refused(code))) => {
                                 let id = i64::from(*id);
@@ -1249,7 +1249,7 @@ impl Pass<'_> {
                             }
                             done => done,
                         };
-                        // As in 9.x (telegram_backup.py:3103), an archive error
+                        // As in 9.x (telegram_backup.py:3105-3107), an archive error
                         // costs the rest of this chat, never the next one. Each
                         // row counts once, so the finished ones stay as they are.
                         if let Err(CaptureError::Archive(
