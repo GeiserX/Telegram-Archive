@@ -12,7 +12,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use store::Tx;
 use ta_db::Database;
@@ -51,8 +54,12 @@ pub enum Error {
     Locked,
     #[error("media storage operation failed")]
     Storage,
+    /// Only the kind: the text of the system can hold a path.
+    #[error("I/O error ({0:?})")]
+    Io(std::io::ErrorKind),
     #[error("incomplete document")]
     ShortDownload,
+    /// The client keeps the cause. For a file it has logged it.
     #[error("client request failed")]
     Client,
     /// Telegram asks for a wait that is too long, or asked too often.
@@ -91,10 +98,17 @@ impl From<sqlx::Error> for Error {
     }
 }
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::Storage
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.kind())
     }
 }
+
+/// 9.16.2's line for a file that was not downloaded (telegram_backup.py:5707).
+/// The cause holds no path and no name.
+pub fn download_failed(cause: impl std::fmt::Display) {
+    ta_say::say!(Error, "telegram_backup", "Error downloading media: {cause}");
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +204,8 @@ pub struct MediaMetadata {
 pub struct Folder {
     pub id: i32,
     pub title: String,
+    /// The icon chosen for the folder, an emoji.
+    pub emoticon: Option<String>,
     pub chat_ids: Vec<i64>,
 }
 
@@ -238,6 +254,8 @@ pub trait Client {
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
     /// Called only after a history batch commits. Excludes rows already present.
     fn messages_inserted(&mut self, _count: usize) {}
+    /// Called only after the topics of the last listing commit.
+    fn topics_stored(&mut self) {}
     /// UTC receipt time of the current history result, sampled before any
     /// enrichment or download. Return the original page stamp for every
     /// buffered row, or the result's receipt time for an unbuffered read.
@@ -294,6 +312,8 @@ pub struct Archive {
     owner: i64,
     deduplicate: bool,
     thumbnail_cache: Option<PathBuf>,
+    /// The messages of this run whose stored file sits behind a broken link.
+    broken_links: Mutex<std::collections::HashSet<(i64, i64)>>,
     /// Turns true when the flag reset of a sweep that panicked or was
     /// dropped has finished. A receiver can be cloned, so a dropped wait
     /// leaves it for the next one.
@@ -303,26 +323,49 @@ pub struct Archive {
 type Reset = tokio::sync::watch::Receiver<bool>;
 type Cut = Arc<Mutex<Option<Reset>>>;
 
+/// Set by the first one that reports a reset as failed or late.
+type Reported = Arc<AtomicBool>;
+
 /// Every reset that a drop started. See [resets].
-static RESETS: Mutex<Vec<Reset>> = Mutex::new(Vec::new());
+static RESETS: Mutex<Vec<(Reset, Reported)>> = Mutex::new(Vec::new());
 
 /// Docker kills a container 10 seconds after a stop. A lost database must not
 /// use up that time.
 const RESET_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Wait for the flag resets of all backups that panicked or were dropped, for
-/// at most 3 seconds. Call it before the process exits.
-pub async fn resets() {
+/// at most 3 seconds. Call it before the process exits. False if one still
+/// runs: it holds its connection, so a close of the database would wait for it.
+/// It goes on, but no later call waits for it.
+pub async fn resets() -> bool {
     let list = || RESETS.lock().unwrap_or_else(PoisonError::into_inner);
+    let runs = |reset: &Reset| reset.has_changed().is_ok() && !*reset.borrow();
     let started = list().clone();
     let _ = tokio::time::timeout(RESET_LIMIT, async {
-        for mut reset in started {
+        for (mut reset, _) in started.clone() {
             // An error means the runtime stopped and dropped the reset.
             let _ = reset.wait_for(|done| *done).await;
         }
     })
     .await;
-    list().retain(|reset| reset.has_changed().is_ok() && !*reset.borrow());
+    let mut ended = true;
+    for (_, reported) in started.iter().filter(|(reset, _)| runs(reset)) {
+        ended = false;
+        if !reported.swap(true, Relaxed) {
+            still_busy("the database did not answer in time");
+        }
+    }
+    list().retain(|(reset, reported)| runs(reset) && !reported.load(Relaxed));
+    ended
+}
+
+/// The flag stays until the next backup clears it.
+fn still_busy(why: impl std::fmt::Display) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Failed to clear backup_in_progress flag: {why}"
+    );
 }
 
 /// A backup that has set the in-progress flag. As 9.x clears the flag in
@@ -358,11 +401,7 @@ impl Running {
         if let Some(stamp) = &self.stamp
             && let Err(e) = Archive::clear_own(&self.db, self.account, stamp).await
         {
-            ta_say::say!(
-                Warn,
-                "telegram_backup",
-                "Failed to clear backup_in_progress flag: {e}"
-            );
+            still_busy(e);
         }
         self.stamp = None;
     }
@@ -375,14 +414,20 @@ impl Drop for Running {
         };
         let (db, account) = (self.db.clone(), self.account);
         let (done, cut) = tokio::sync::watch::channel(false);
+        let reported = Reported::default();
+        let late = reported.clone();
         runtime.spawn(async move {
-            let _ = Archive::clear_own(&db, account, &stamp).await;
+            if let Err(e) = Archive::clear_own(&db, account, &stamp).await
+                && !late.swap(true, Relaxed)
+            {
+                still_busy(e);
+            }
             let _ = done.send(true);
         });
         RESETS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(cut.clone());
+            .push((cut.clone(), reported));
         *self.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
     }
 }
@@ -463,6 +508,7 @@ impl Archive {
             account,
             deduplicate: true,
             thumbnail_cache: None,
+            broken_links: Mutex::default(),
             cut: Default::default(),
         })
     }
@@ -472,6 +518,12 @@ impl Archive {
     pub fn deduplicate_media(mut self, on: bool) -> Self {
         self.deduplicate = on;
         self
+    }
+
+    /// How many downloaded media rows this run met whose link into
+    /// `_shared` points at nothing.
+    pub fn broken_links(&self) -> usize {
+        self.broken_links.lock().unwrap().len()
     }
 
     /// THUMBNAIL_CACHE_DIR as the viewer reads it, where a stored file's
@@ -616,11 +668,12 @@ impl Archive {
             }
         }
         let folders = match client.folders().await {
-            Ok(folders) => self.folders(&folders, now).await,
+            Ok(folders) => self.folders(&folders, now).await.map(|()| folders.len()),
             Err(error) => Err(error),
         };
         match folders {
-            Ok(()) => {}
+            Ok(0) => {}
+            Ok(count) => ta_say::say!(Info, "telegram_backup", "Backed up {count} chat folders"),
             Err(e) if !e.ends_the_run() => {
                 ta_say::say!(
                     Warn,
@@ -766,6 +819,10 @@ impl Archive {
                     "telegram_backup",
                     "Could not refresh forum topics: {e}. Continuing history capture."
                 );
+                Ok(())
+            }
+            Ok(()) => {
+                client.topics_stored();
                 Ok(())
             }
             result => result,

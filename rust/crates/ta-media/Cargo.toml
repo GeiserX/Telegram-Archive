@@ -10,12 +10,15 @@ publish = false
 test-hooks = []
 
 [dependencies]
+ta-files = { path = "../ta-files" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 mime_guess = "2"
 sha2 = "0.11"
 ta-messages = { path = "../ta-messages" }
+ta-say = { path = "../ta-say" }
 tempfile = "3"
 thiserror = "2"
 
-[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+[dev-dependencies]
+ta-files = { path = "../ta-files", features = ["test-hooks"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }

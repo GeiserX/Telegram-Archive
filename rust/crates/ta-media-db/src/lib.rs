@@ -40,6 +40,9 @@ pub enum Error {
     Database,
     #[error("media filesystem operation failed")]
     Storage,
+    /// Only the kind: the text of the system can hold a path.
+    #[error("I/O error ({0:?})")]
+    Io(std::io::ErrorKind),
     #[error("media worker stopped")]
     Worker,
 }
@@ -51,8 +54,8 @@ impl From<sqlx::Error> for Error {
 }
 
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::Storage
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.kind())
     }
 }
 
@@ -73,7 +76,7 @@ mod cleanup;
 mod rows;
 mod verify;
 pub use cleanup::{CleanupPolicy, CleanupReport, cleanup_skipped_chat, cleanup_youtube_videos};
-pub use verify::{Fetch, VerifyReport, verify_media};
+pub use verify::{Fetch, VerifyReport, share_repaired, verify_media};
 
 /// Run the synchronous media passes outside the executor. The worker can
 /// await SQL from lazy callbacks, including on a single-thread Tokio runtime.

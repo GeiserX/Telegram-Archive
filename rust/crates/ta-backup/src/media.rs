@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Archive, Client, Document, Error, Prepared, Result, store::Prior};
+use crate::{Archive, Client, Document, Error, Prepared, Result, download_failed, store::Prior};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 
 pub(super) const HISTORY_TRIES: usize = 3;
 
@@ -348,6 +348,11 @@ fn complete(old: &Path, verified: &Path) -> Result<()> {
         return Err(Error::Storage);
     }
     ta_media::atomic::replace_prefix(old, verified, size)?;
+    ta_say::say!(
+        Info,
+        "telegram_backup",
+        "Replaced a media file whose earlier download had stopped early"
+    );
     Ok(())
 }
 
@@ -390,31 +395,55 @@ fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
     // Restore the old name without touching any chat's link. Other chats
     // and historical versions may still refer to that exact name.
     if let Some(old) = missing_target(path, shared)? {
-        directory(old.parent().ok_or(Error::Storage)?)?;
-        if fs::hard_link(target, &old).is_err() {
-            copy_new(target, &old)?;
-        }
+        refill(&old, || {
+            directory(old.parent().ok_or(Error::Storage)?)?;
+            if fs::hard_link(target, &old).is_err() {
+                copy_new(target, &old)?;
+            }
+            Ok(())
+        })?;
         if path.canonicalize()? != old {
             return Err(Error::Storage);
         }
         return Ok(());
     }
     #[cfg(unix)]
-    if std::os::unix::fs::symlink(&relative, path).is_ok() {
-        return Ok(());
-    }
+    let linked = std::os::unix::fs::symlink(&relative, path);
     #[cfg(windows)]
-    if std::os::windows::fs::symlink_file(&relative, path).is_ok() {
+    let linked = std::os::windows::fs::symlink_file(&relative, path);
+    let Err(e) = linked else {
         return Ok(());
+    };
+    if e.kind() != std::io::ErrorKind::AlreadyExists {
+        ta_say::say!(
+            Warn,
+            "message_utils",
+            "Symlink not supported, using direct path: {:?}",
+            e.kind()
+        );
     }
     copy_new(target, path)
 }
 
+/// Write `missing`, the file behind a broken link. One that another writer
+/// put back meanwhile is no failure to report.
+fn refill(missing: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    write().inspect_err(|e| {
+        if !missing.is_file() {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not restore the file behind a broken media link: {e}"
+            );
+        }
+    })
+}
+
 fn copy_new(target: &Path, path: &Path) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::Storage)?)?;
+    let mut tmp = ta_files::builder().tempfile_in(path.parent().ok_or(Error::Storage)?)?;
     std::io::copy(&mut fs::File::open(target)?, &mut tmp)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(path).map_err(|_| Error::Storage)?;
+    ta_files::publish(tmp.into_temp_path(), path)?;
     Ok(())
 }
 
@@ -422,9 +451,9 @@ fn copy_new(target: &Path, path: &Path) -> Result<()> {
 pub(super) async fn save_bytes(path: &Path, bytes: Vec<u8>) -> Result<()> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::Storage)?)?;
+        let mut tmp = ta_files::builder().tempfile_in(path.parent().ok_or(Error::Storage)?)?;
         tmp.write_all(&bytes)?;
-        tmp.persist_noclobber(path).map_err(|_| Error::Storage)?;
+        ta_files::publish(tmp.into_temp_path(), &path)?;
         Ok(())
     })
     .await
@@ -656,8 +685,10 @@ impl Destination {
                     // that file back under its old name, as `link` restores it.
                     None => match missing_target(&self.path, &self.shared)? {
                         Some(old) => {
-                            directory(old.parent().ok_or(Error::Storage)?)?;
-                            stage.publish(&old)?;
+                            refill(&old, || {
+                                directory(old.parent().ok_or(Error::Storage)?)?;
+                                stage.publish(&old)
+                            })?;
                             if self.path.canonicalize()? != old {
                                 return Err(Error::Storage);
                             }
@@ -692,6 +723,8 @@ impl Destination {
             // Never replace an unrelated blob in a conflicting archive.
             if stage.publish(&target).is_err()
                 && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
+                // 9.x fills an empty shared file, for example after a power cut.
+                && complete(&target, &stage.path()).is_err()
             {
                 return Err(Error::Storage);
             }
@@ -739,6 +772,21 @@ impl Archive {
         Ok(download)
     }
 
+    /// Counted for the one warning at the end of the run.
+    pub(super) fn note_broken_link(&self, chat: i64, message: i64, stored: &str) {
+        let broken = self.media.canonicalize().is_ok_and(|root| {
+            ta_media::layout::resolve_stored_media_path(&root, Path::new(stored)).is_some_and(
+                |path| {
+                    ta_media::layout::broken_shared_link_target(&path, &root.join("_shared"))
+                        .is_some()
+                },
+            )
+        });
+        if broken {
+            self.broken_links.lock().unwrap().insert((chat, message));
+        }
+    }
+
     async fn receive(
         &self,
         client: &mut impl Client,
@@ -763,12 +811,9 @@ impl Archive {
             .filter(|name| stored(name, doc))
             .map_or_else(|| filename(doc), str::to_owned);
         let mut gone = None;
-        let prior = match self
-            .prior_file(chat, item.message.id, doc.id, doc.size)
-            .await?
-        {
-            Some(Prior::Unproven(stored)) => {
-                let (root, size) = (self.media.clone(), doc.size);
+        let prior = match self.prior_file(chat, item.message.id, doc).await? {
+            Some(Prior::Unproven(stored, size)) => {
+                let root = self.media.clone();
                 let check = tokio::task::spawn_blocking(move || unproven(&root, &stored, size))
                     .await
                     .map_err(|_| Error::Storage)?;
@@ -817,8 +862,12 @@ impl Archive {
         })
         .await
         .map_err(|_| Error::Storage)?;
-        let Ok((dest, existing, missing, kept)) = setup else {
-            return Ok(Download::Pending(None));
+        let (dest, existing, missing, kept) = match setup {
+            Ok(ready) => ready,
+            Err(e) => {
+                download_failed(e);
+                return Ok(Download::Pending(None));
+            }
         };
         match existing {
             Ok(Some(file)) => {
@@ -828,7 +877,10 @@ impl Archive {
                 });
             }
             Ok(None) => {}
-            Err(_) => return Ok(Download::Pending(missing)),
+            Err(e) => {
+                download_failed(e);
+                return Ok(Download::Pending(missing));
+            }
         }
         for _ in 0..tries {
             // The transport owns reference refresh and RPC retries. Retry
@@ -837,11 +889,17 @@ impl Archive {
                 match Stage::receive(dest.staging()?, client, chat, item.message.id, doc).await {
                     Ok(verified) => verified,
                     Err(Error::ShortDownload) => continue,
-                    Err(Error::Client | Error::Storage) => break,
+                    // The client has logged the cause.
+                    Err(Error::Client) => return Ok(Download::Pending(missing)),
+                    Err(e @ (Error::Storage | Error::Io(_))) => {
+                        download_failed(e);
+                        return Ok(Download::Pending(missing));
+                    }
                     Err(error) => return Err(error),
                 };
             if !dest.accepts(&hash) {
-                break;
+                download_failed("the file differs from the recorded one");
+                return Ok(Download::Pending(missing));
             }
             let duplicate = if dest.deduplicate {
                 self.duplicate(&hash).await?
@@ -854,9 +912,13 @@ impl Archive {
                     .map_err(|_| Error::Storage)?;
             return Ok(match published {
                 Ok(file) => Download::Stored(file),
-                Err(_) => Download::Pending(missing),
+                Err(e) => {
+                    download_failed(e);
+                    Download::Pending(missing)
+                }
             });
         }
+        download_failed(Error::ShortDownload);
         Ok(Download::Pending(missing))
     }
 }
@@ -864,6 +926,31 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_that_cannot_be_filled_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("_shared");
+        fs::create_dir_all(root.join("44")).unwrap();
+        fs::create_dir_all(shared.join("02")).unwrap();
+        // The bytes to put back are gone, so neither a link nor a copy works.
+        let target = shared.join("02/a.bin");
+        let path = root.join("44/a.bin");
+        std::os::unix::fs::symlink("../_shared/01/a.bin", &path).unwrap();
+        let log = ta_say::capture();
+        assert!(place_link(&path, &shared, &target).is_err());
+        let line = "WARNING - telegram_archive.telegram_backup - Could not restore the file behind a broken media link: I/O error (NotFound)";
+        assert_eq!(log.take(), [line]);
+        fs::write(&target, b"abc").unwrap();
+        place_link(&path, &shared, &target).unwrap();
+        assert!(log.take().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+        // Another writer put the file back first.
+        assert!(refill(&target, || Err(Error::Storage)).is_err());
+        assert!(log.take().is_empty());
+    }
 
     #[test]
     fn a_missing_unproven_file_downloads_only_under_a_visible_root() {
@@ -896,8 +983,11 @@ mod tests {
             fs::write(&dest.path, before).unwrap();
             let blob = dest.shared.join("12.bin");
             fs::write(&blob, b"abc").unwrap();
+            let log = ta_say::capture();
             let result = dest.existing(3);
             assert_eq!(result.is_ok(), repair, "{before:?}");
+            let line = "INFO - telegram_archive.telegram_backup - Replaced a media file whose earlier download had stopped early";
+            assert_eq!(log.take(), vec![line; usize::from(repair)], "{before:?}");
             if repair {
                 let saved = result.unwrap().unwrap();
                 assert_eq!(saved.size, 3);
@@ -1017,6 +1107,29 @@ mod tests {
         fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
         std::os::unix::fs::symlink(dir.path().join("gone"), media.join("44")).unwrap();
         assert_eq!(disk_size(&media), 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_files_get_the_mode_of_any_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bytes, copy) = (dir.path().join("bytes"), dir.path().join("copy"));
+        save_bytes(&bytes, vec![1]).await.unwrap();
+        copy_new(&bytes, &copy).unwrap();
+        ta_files::testing::assert_plain_mode(&bytes);
+        ta_files::testing::assert_plain_mode(&copy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_follow_the_umask() {
+        ta_files::testing::under_umasks(&[concat!(
+            module_path!(),
+            "::saved_files_get_the_mode_of_any_new_file"
+        )
+        .split_once("::")
+        .unwrap()
+        .1]);
     }
 
     #[cfg(unix)]

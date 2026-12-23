@@ -22,6 +22,8 @@ pub struct Backoff {
     log_from: u32,
     /// The caller of a single attempt reports its failure.
     silent: bool,
+    /// The caller waits out a flood wait above `max_wait` and logs it.
+    pub(super) hands_back: bool,
     /// What 9.x calls the fetch of a part of a file.
     pub(super) transfer: &'static str,
 }
@@ -121,6 +123,7 @@ impl Backoff {
         limit: Duration::from_secs(3600),
         log_from: 10,
         silent: false,
+        hands_back: false,
         transfer: "download_media",
     };
 
@@ -162,6 +165,21 @@ impl Retry {
             ..Backoff::FIXED
         },
     };
+
+    /// A short fixed wait between the attempts.
+    #[cfg(test)]
+    pub(crate) fn quick(retries: u32, wait: Duration) -> Self {
+        let backoff = Backoff {
+            base: wait,
+            cap: wait,
+            ..Backoff::FIXED
+        };
+        Self {
+            retries,
+            max_wait: wait,
+            backoff,
+        }
+    }
 
     /// The settings of the process, read once as in 9.x. Explicit policies can still
     /// override the attempt count and wait ceiling for deferred background work.
@@ -279,8 +297,12 @@ impl Attempts {
             } => None,
             _ => return Err(error),
         };
-        if self.failures >= retry.retries || minimum.is_some_and(|wait| wait > retry.max_wait) {
-            self.log_end(&error);
+        // A wait of 0 counts as 1, as in 9.x's Telethon.
+        let long = minimum.is_some_and(|wait| wait.max(Duration::from_secs(1)) > retry.max_wait);
+        if self.failures >= retry.retries || long {
+            if !(long && retry.backoff.hands_back) {
+                self.log_end(&error);
+            }
             return Err(error);
         }
         let duration = retry.pause(self.failures, minimum);
@@ -559,6 +581,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(start.elapsed().is_zero());
+        let none = Retry {
+            max_wait: Duration::ZERO,
+            ..p
+        };
+        let mut none = none.attempts(Call::Named("get_me"));
+        assert!(none.wait(flood(0), false).await.is_err());
         assert!(start.elapsed().is_zero());
         call.failures = 0;
         call.wait(flood(3), false).await.unwrap();

@@ -1,12 +1,15 @@
 //! Fresh-device side of https://core.telegram.org/api/qr-login.
 //! The owner approves the scan in Telegram on their other device.
-use super::{Account, Inbox, Options, PasswordToken, PhoneLogin, Prompt, interactive};
+use super::{
+    Account, Inbox, Options, PasswordToken, PhoneLogin, Prompt, interactive, settle, until,
+};
 use crate::{Backup, Error, Result, tl};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use grammers_session::updates::UpdatesLike;
 use std::{
     io::{self, IsTerminal},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tl::{
@@ -35,57 +38,63 @@ impl Account {
         options: Options,
         phone: &str,
         api_hash: &str,
+        stop: impl Future<Output = ()>,
         show_qr: impl FnMut(&str) -> bool,
         prompt: impl FnMut(Prompt) -> F,
     ) -> Result<Self> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(Error::Invalid("terminal for interactive QR login"));
         }
-        let account = Self::fresh(dir, options, phone, api_hash).await?;
-        // Borrow the pre-existing receiver so even a scan during rendering is
-        // observed. Leave the receiver in place for Account::listen.
-        let finish = {
-            let mut slot = account.updates.lock().await;
-            scan(
-                account.backup(),
-                account.handle.api_id,
-                api_hash,
-                slot.as_mut().ok_or(Error::Stopped)?,
-                show_qr,
-            )
-            .await?
-        };
-        if let Finish::Password = finish {
-            let info: tl::types::account::Password = timeout(
-                Duration::from_secs(60),
-                account
-                    .client
-                    .invoke(&tl::functions::account::GetPassword {}),
-            )
-            .await
-            .map_err(|_| Error::Disconnected)?
-            .map_err(Error::from)?
-            .into();
-            if matches!(
-                info.current_algo,
-                None | Some(tl::enums::PasswordKdfAlgo::Unknown)
-            ) || info.srp_id.is_none()
-                || info.srp_b.is_none()
-            {
-                return Err(Error::Protocol);
+        let (store, account) = Self::fresh(dir, options, phone, api_hash).await?;
+        let login = async {
+            // Borrow the pre-existing receiver so even a scan during rendering is
+            // observed. Leave the receiver in place for Account::listen.
+            let finish = {
+                let mut slot = account.updates.lock().await;
+                scan(
+                    account.backup(),
+                    account.handle.api_id,
+                    api_hash,
+                    slot.as_mut().ok_or(Error::Stopped)?,
+                    show_qr,
+                    &store.pending,
+                )
+                .await?
+            };
+            if let Finish::Password = finish {
+                let info: tl::types::account::Password = timeout(
+                    Duration::from_secs(60),
+                    account
+                        .client
+                        .invoke(&tl::functions::account::GetPassword {}),
+                )
+                .await
+                .map_err(|_| Error::Disconnected)?
+                .map_err(Error::from)?
+                .into();
+                if matches!(
+                    info.current_algo,
+                    None | Some(tl::enums::PasswordKdfAlgo::Unknown)
+                ) || info.srp_id.is_none()
+                    || info.srp_b.is_none()
+                {
+                    return Err(Error::Protocol);
+                }
+                interactive(
+                    PhoneLogin {
+                        client: &account.client,
+                        phone,
+                        hash: zeroize::Zeroizing::new(String::new()),
+                    },
+                    &store.pending,
+                    Some(PasswordToken::new(info)),
+                    prompt,
+                )
+                .await?;
             }
-            interactive(
-                PhoneLogin {
-                    client: &account.client,
-                    phone,
-                    hash: zeroize::Zeroizing::new(String::new()),
-                },
-                Some(PasswordToken::new(info)),
-                prompt,
-            )
-            .await?;
-        }
-        account.finish_login(phone).await
+            account.finish_login(dir, phone).await
+        };
+        until(stop, login).await
     }
 }
 
@@ -114,6 +123,7 @@ async fn scan(
     api_hash: &str,
     updates: &mut Inbox,
     mut show_qr: impl FnMut(&str) -> bool,
+    pending: &AtomicBool,
 ) -> Result<Finish> {
     let mut export = ExportLoginToken {
         api_id,
@@ -123,10 +133,11 @@ async fn scan(
     let request = Zeroizing::new(export.to_bytes());
     export.api_hash.zeroize();
 
+    let open = |reply: &_| matches!(reply, None | Some(LoginToken::Token(_)));
     // One final export after the last wait catches approval at the expiry boundary.
     let mut shown = false;
     for attempt in 0..=MAX_CODES {
-        let mut reply = exchange(backup, request.to_vec()).await?;
+        let mut reply = settle(pending, exchange(backup, request.to_vec()).await, open)?;
         if let Some(LoginToken::Token(code)) = reply {
             let token = Zeroizing::new(code.token);
             if attempt == MAX_CODES {
@@ -146,6 +157,8 @@ async fn scan(
                 return Err(Error::Cancelled);
             }
             shown = true;
+            // The owner can approve this code from now on.
+            pending.store(true, Relaxed);
             drop(uri);
             drop(token);
             if let Ok(result) = timeout_at(deadline, wait_for_scan(updates)).await {
@@ -155,10 +168,11 @@ async fn scan(
         }
         // A fresh, unscanned client cannot already be signed in.
         if !shown {
+            pending.store(true, Relaxed);
             return Err(Error::Protocol);
         }
         if let Some(LoginToken::MigrateTo(migration)) = reply {
-            reply = migrate(backup, migration).await?;
+            reply = settle(pending, migrate(backup, migration).await, open)?;
         }
         return match reply {
             None => Ok(Finish::Password),

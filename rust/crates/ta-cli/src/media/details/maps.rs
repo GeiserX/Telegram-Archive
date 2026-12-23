@@ -38,7 +38,9 @@ impl Maps for Reader<'_> {
             zoom: 15,
             scale: 2,
         };
-        let dc = match self.source.webfile_dc().await {
+        // A longer wait stops the command, so the request itself logs it.
+        let source = self.source.only_short_floods().hand_back_floods(false);
+        let dc = match source.webfile_dc().await {
             Ok(dc) => dc,
             Err(e @ Error::Flood { .. }) => return Err(e),
             Err(_) => 4,
@@ -46,10 +48,7 @@ impl Maps for Reader<'_> {
         let (mut data, mut total) = (Vec::new(), None);
         loop {
             // map_chunk validates each page and the 4 MiB response limit.
-            let file = self
-                .source
-                .map_chunk(dc, &location, data.len() as i32)
-                .await?;
+            let file = source.map_chunk(dc, &location, data.len() as i32).await?;
             if join(&mut data, &mut total, file.size, file.bytes)? {
                 return Ok(data);
             }

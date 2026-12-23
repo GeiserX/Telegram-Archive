@@ -80,7 +80,7 @@ The viewer looks and works like the Telegram app, with the archive behind it: ch
 ## What it saves
 
 - Messages with their formatting, replies, forwards, reactions, pinned messages, polls and service messages.
-- Every edit, with the earlier text, and every deletion, kept and marked. See [Catching changes to older messages](configuration/schedule.md#catching-changes-to-older-messages).
+- Edits, with the earlier text. With `LISTEN_DELETIONS=true` also deletions: the message stays and is marked as deleted. See [Catching changes to older messages](configuration/schedule.md#catching-changes-to-older-messages).
 - Photos, videos, voice notes, audio, round videos, GIFs, stickers, documents and link previews, each file stored once. Files over 100 MB are skipped by default. See [Media downloads](configuration/media.md).
 - Forum topics, Telegram folders, archived chats, avatars and earlier profile photos.
 - [Several accounts](configuration/multiple-accounts.md) in one archive, [transcripts](configuration/transcription.md) of voice messages, and [imports](operations/maintenance.md) of Telegram Desktop exports. Bot chats are skipped unless you [add them](configuration/choosing-chats.md).
@@ -125,7 +125,7 @@ flowchart TB
 - It does not save secret chats.
 - It cannot recover messages deleted before the first backup.
 - It never sends or changes anything in your account. Only the separate restore script posts archived messages back to a chat, as you. See [Command line and Python API](reference/cli.md).
-- The viewer is in English only and has no offline mode.
+- The viewer has no offline mode.
 
 ## Privacy
 

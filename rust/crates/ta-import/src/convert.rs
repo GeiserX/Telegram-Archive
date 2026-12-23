@@ -32,6 +32,13 @@ pub(crate) fn integer(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
+/// A number that is no usable ID: 9.x takes less than 2^63 on both sides
+/// (telegram_import.py:1141).
+pub(crate) fn out_of_range(value: &Value) -> bool {
+    value.as_i64().is_none_or(|id| id == i64::MIN)
+        && value.as_f64().is_some_and(|id| id.abs() >= 2_f64.powi(63))
+}
+
 pub fn flatten_text(text: &Value) -> String {
     match text {
         Value::Null => String::new(),

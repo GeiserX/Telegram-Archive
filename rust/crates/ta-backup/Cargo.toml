@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-files = { path = "../ta-files" }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
@@ -26,4 +27,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "fs", "sync", "time"] }
 
 [dev-dependencies]
+ta-files = { path = "../ta-files", features = ["test-hooks"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }

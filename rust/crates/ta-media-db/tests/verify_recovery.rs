@@ -129,6 +129,8 @@ async fn verification_replaces_a_file_whose_digest_records_the_damage() {
     for (id, name) in [("empty", "7/e"), ("cut", "7/c")] {
         assert_eq!(fs::read(f.root().join(name)).unwrap(), b"good");
         assert_eq!(f.hash_of(id).await, Some(digest(b"good")));
+        #[cfg(unix)]
+        ta_files::testing::assert_plain_mode(&f.root().join(name));
     }
     assert_eq!(fs::read(f.root().join("7/t")).unwrap(), b"old");
     assert_eq!(f.hash_of("tolerance").await, Some(digest(b"old")));
@@ -140,6 +142,14 @@ async fn verification_replaces_a_file_whose_digest_records_the_damage() {
         4
     );
     assert!(!f.root().join("7/e.verify-bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_follow_the_umask() {
+    ta_files::testing::under_umasks(&[
+        "verification_replaces_a_file_whose_digest_records_the_damage",
+    ]);
 }
 
 // A chat folder removed by hand is created again for the fetch. A failed
@@ -440,4 +450,134 @@ async fn verification_resyncs_a_shared_bucket_an_earlier_run_created() {
     }
     assert_eq!(run().await.unwrap().redownloaded, 1);
     assert_eq!(fs::read(root.join("_shared/ab/s")).unwrap(), b"good");
+}
+
+// With DEDUPLICATE_MEDIA a repaired file ends as a link to the account's
+// shared copy of the same bytes, under whatever name that copy has.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repaired_file_gets_its_shared_copy() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,type,file_name,file_path,file_size,downloaded)
+        VALUES (1,'old',1,8,'document','first','8/first',4,1),
+        (1,'new',1,7,'document','second','7/second',4,1);",
+    )
+    .await;
+    let hash = digest(b"good");
+    let blob = f.root().join("_shared").join(&hash[..2]).join("first");
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::create_dir(f.root().join("7")).unwrap();
+    fs::write(&blob, b"good").unwrap();
+    let path = f.root().join("7/second");
+    fs::write(&path, b"good").unwrap();
+    f.set_hash("old", &hash).await;
+    f.set_hash("new", &hash).await;
+    let row = MediaRow {
+        key: MediaKey {
+            account_id: 1,
+            id: "new".into(),
+        },
+        chat_id: 7,
+        kind: "document".into(),
+        file_name: Some("second".into()),
+        file_path: Some("7/second".into()),
+        file_size: Some(4),
+        content_hash: None,
+        downloaded: true,
+        skip_reason: None,
+        width: None,
+        height: None,
+    };
+    share_repaired(&f.db, f.root(), &row).await.unwrap();
+    assert!(path.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(path.canonicalize().unwrap(), blob.canonicalize().unwrap());
+    assert_eq!(f.hash_of("new").await, Some(hash));
+}
+
+// The callback logs its own failures. A complete download that the archive
+// refuses, or can not store, has its line here (9.16.2 telegram_backup.py:
+// 2878-2883).
+#[tokio::test]
+async fn a_download_that_is_not_kept_has_one_line() {
+    use std::mem::ManuallyDrop;
+    thread_local! {
+        // The callback and the lines share the blocking thread.
+        static LOG: ManuallyDrop<ta_say::Captured> = ManuallyDrop::new(ta_say::capture());
+    }
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+            (1,'a',1,8,'8/a',4,1),(1,'b',1,8,'8/b',4,1),(1,'c',1,8,'8/c',4,1),
+            (1,'d',1,8,'8/d',4,1),(1,'e',1,8,'8/e',4,1),(1,'f',1,8,'8/f',4,1),
+            (1,'taken',1,8,'8/taken',4,1);
+        CREATE TRIGGER deny_save BEFORE UPDATE ON media WHEN old.id='c'
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
+    )
+    .await;
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        fs::write(f.root().join("8").join(name), b"old").unwrap();
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lines = seen.clone();
+    let taken = f.root().join("8/taken");
+    let report = verify_media(
+        &f.db,
+        f.root(),
+        1,
+        Default::default(),
+        move |row, _, file| {
+            let id = row.key.id.clone();
+            if id == "taken" {
+                // The disk refuses the save: the name is no longer free.
+                fs::write(&taken, b"new").unwrap();
+            }
+            let new = LOG.with(|log| log.take());
+            lines.lock().unwrap().push((id.clone(), new));
+            let (bytes, state): (&[u8], _) = match id.as_str() {
+                "a" | "taken" => (b"good", Fetch::Complete),
+                "b" => (b"x", Fetch::Complete),
+                "c" => (b"good", Fetch::Complete),
+                "d" => (b"", Fetch::Failed),
+                _ => (b"", Fetch::Unavailable),
+            };
+            file.write_all(bytes).unwrap();
+            state
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.redownloaded, report.failed), (1, 6));
+    let line = |level: &str, text: &str| {
+        vec![format!(
+            "{level} - telegram_archive.telegram_backup - {text}"
+        )]
+    };
+    // Each entry holds the lines of the row before it.
+    let expected = [
+        ("taken", vec![]),
+        (
+            "a",
+            line(
+                "ERROR",
+                "Error re-downloading media for message: I/O error (AlreadyExists)",
+            ),
+        ),
+        ("b", vec![]),
+        (
+            "c",
+            line("WARNING", "Failed to re-download media for message"),
+        ),
+        (
+            "d",
+            line(
+                "ERROR",
+                "Error re-downloading media for message: media database operation failed",
+            ),
+        ),
+        ("e", vec![]),
+        ("f", vec![]),
+    ];
+    let expected = expected.map(|(id, lines)| (id.to_owned(), lines));
+    assert_eq!(*seen.lock().unwrap(), expected);
 }

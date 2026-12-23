@@ -24,6 +24,26 @@ use ta_schedule::{
     status::heartbeat_file_fresh,
 };
 
+/// Set by the first Ctrl+C.
+static STOP: tokio::sync::SetOnce<()> = tokio::sync::SetOnce::const_new();
+/// Held by a sweep until its clients and its database are closed.
+static SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Ready once Ctrl+C has arrived and no sweep is still closing. [`run`] must
+/// run beside it, and can be dropped after it.
+pub async fn interrupted() {
+    ctrl_c().await;
+    ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = STOP.set(());
+    drop(SWEEP.lock().await);
+}
+
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
+    }
+}
+
 struct Commands;
 
 impl Handlers for Commands {

@@ -7,7 +7,7 @@ use ta_config::{AccountScopedConfig, Ids};
 use ta_db::Database;
 use ta_media_db::{CheckOptions, CleanupPolicy};
 use ta_telegram::{
-    Account, Backup, DialogCursor, Error, Observation, PeerId, Retry,
+    Account, Backup, DialogCursor, Error, Observation, PeerId,
     tl::{enums as e, types as t},
 };
 
@@ -35,8 +35,8 @@ mod tests;
 mod verify;
 
 /// A failed message refresh that keeps the old reference, as 9.x does
-/// (telegram_backup.py:4913-4918). A FloodWait is not one: it stops the
-/// account on every path, so the retry pass and verification stop too.
+/// (telegram_backup.py:4913-4918). A FloodWait is not one: it ends this
+/// file's transfer, so nothing more is asked for it (ledger row 16).
 fn refresh_passes(error: &ta_telegram::Error) -> bool {
     !matches!(error, ta_telegram::Error::Flood { .. }) && ta_capture::refresh_failure_passes(error)
 }
@@ -112,13 +112,22 @@ pub(crate) async fn maintain(
             migration.deferred
         )?;
     }
-    if extensions.deferred != 0 {
+    if extensions.repaired + extensions.deferred != 0 {
         ta_say::say_to!(
             err,
             Warn,
             "repair_media_extensions",
-            "Media extension repair deferred {} item(s).",
+            "Media extension repair (#175): {} repaired, {} deferred for retry",
+            extensions.repaired,
             extensions.deferred
+        )?;
+    } else if extensions.marker_written {
+        // As in 9.16.0: without a line the repair looks like it never ran.
+        ta_say::say_to!(
+            err,
+            Warn,
+            "repair_media_extensions",
+            "Media extension repair (#175): nothing to repair"
         )?;
     }
     Ok(())
@@ -307,11 +316,13 @@ pub async fn sweep(
     scope: AccountScopedConfig<'_>,
     held: &mut ta_capture::Held,
 ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+    let started = std::time::Instant::now();
+    ta_say::say!(Info, "telegram_backup", "Starting backup process...");
     let cfg = scope.base;
     let input = scope.account;
     clean_first(&db, cfg, input, client.me().id()).await;
     let mut report = ta_reconcile::sweep(db.clone(), client, scope, held).await?;
-    match follow_up(&db, client, cfg, input, &mut report).await {
+    match follow_up(&db, client, cfg, input, &mut report, started).await {
         Ok(()) => Ok(report),
         Err(e) => {
             report.end().await;
@@ -328,8 +339,9 @@ async fn follow_up(
     cfg: &ta_config::Config,
     input: &ta_config::AccountConfig,
     report: &mut ta_capture::Report,
+    started: std::time::Instant,
 ) -> Result<(), ta_capture::CaptureError> {
-    let (media, index, root) = (&cfg.media, input.index, &cfg.media_path);
+    let (index, root) = (input.index, &cfg.media_path);
     // Never go on with IDs that are not corrected: a skipped chat would get
     // its media (ledger row 122).
     let skip = match skipped(db, report.account_id, input).await {
@@ -351,19 +363,21 @@ async fn follow_up(
             .statistics(|| chrono::Utc::now().naive_utc())
             .await?;
     }
-    let source = client.backup().with_retry(Retry {
-        retries: 3,
-        max_wait: std::time::Duration::from_secs(media.media_flood_sleep_threshold.max(0) as u64),
-        ..Retry::from_env()
-    });
+    if report.dialogs > 0 {
+        let took = started.elapsed().as_secs_f64();
+        finished(db, took, report.messages).await;
+    }
+    let source = pending::reader(client.backup(), cfg);
     let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     let emoji = match &skip {
         Some(skip) => retry_pending(db, &reader, cfg, index, report, skip).await?,
         None => report.dialogs > 0,
     };
     if emoji {
-        let _ = ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
-            .await;
+        emoji_done(
+            ta_assets::emoji::drain(db, root, client.backup(), ta_assets::emoji::Pass::Backup)
+                .await,
+        );
     }
     if cfg.verify_media
         && let Some(skip) = skip
@@ -390,6 +404,75 @@ async fn follow_up(
         }
     }
     Ok(())
+}
+
+/// What the custom emoji pass of a backup did. A pass without work is silent.
+fn emoji_done(result: Result<ta_assets::emoji::Counts, sqlx::Error>) {
+    let counts = match result {
+        Ok(counts) => counts,
+        Err(e) => {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Custom emoji fetch failed: {}",
+                ta_backup::Error::from(e)
+            );
+            return;
+        }
+    };
+    if counts.asked > 0 {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Custom emoji: {} saved, {} already there, {} unavailable, {} skipped, {} failed, {} deferred",
+            counts.saved,
+            counts.present,
+            counts.unavailable,
+            counts.unsupported + counts.oversize,
+            counts.failed,
+            counts.deferred
+        );
+    }
+    if let Some(seconds) = counts.flood {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Custom emoji paused for {seconds}s after a FloodWait; next run"
+        );
+    }
+}
+
+/// Log the result of a backup and the totals its last step stored.
+async fn finished(db: &Database, seconds: f64, messages: usize) {
+    let rule = "=".repeat(60);
+    let mut lines = vec![
+        rule.clone(),
+        "Backup completed successfully!".to_owned(),
+        format!("Duration: {seconds:.2} seconds"),
+        format!("New messages: {messages}"),
+    ];
+    let stored: Result<Option<(String,)>, sqlx::Error> = async {
+        Ok(rows!(
+            db,
+            fetch_optional,
+            "SELECT value FROM metadata WHERE key='cached_stats'"
+        )?)
+    }
+    .await;
+    if let Ok(Some((raw,))) = stored
+        && let Ok(stats) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        lines.extend([
+            format!("Total chats: {}", stats["chats"]),
+            format!("Total messages: {}", stats["messages"]),
+            format!("Total media files: {}", stats["media_files"]),
+            format!("Total storage: {} MB", stats["total_size_mb"]),
+        ]);
+    }
+    lines.push(rule);
+    for line in lines {
+        ta_say::say!(Info, "telegram_backup", "{line}");
+    }
 }
 
 /// Every backup retries the media rows still pending, once, after its walk,
@@ -461,14 +544,18 @@ type Reader<'a> = MediaReader<Backup<'a>>;
 
 struct MediaReader<S> {
     source: S,
-    budget: tokio::sync::Mutex<usize>,
+    /// How many dialogs may still be listed, and where the list goes on.
+    walk: tokio::sync::Mutex<(usize, DialogCursor)>,
 }
 
 impl<S: Directory> MediaReader<S> {
     fn new(source: S, limit: i64) -> Self {
         Self {
             source,
-            budget: tokio::sync::Mutex::new(usize::try_from(limit.max(0)).unwrap_or(usize::MAX)),
+            walk: tokio::sync::Mutex::new((
+                usize::try_from(limit.max(0)).unwrap_or(usize::MAX),
+                DialogCursor::all(),
+            )),
         }
     }
 
@@ -484,18 +571,22 @@ impl<S: Directory> MediaReader<S> {
         }
         // Spend the sweep's budget before the first RPC. A failed or
         // cancelled refresh must not restart on the next channel miss.
-        let mut budget = self.budget.lock().await;
-        let mut remaining = std::mem::take(&mut *budget);
-        let mut cursor = DialogCursor::all();
+        let mut walk = self.walk.lock().await;
+        let (mut remaining, mut cursor) = (std::mem::take(&mut walk.0), walk.1);
         while remaining > 0 {
-            let (count, next) = self.source.dialogs(cursor, remaining).await?;
+            let page = self.source.dialogs(cursor, remaining).await;
+            if matches!(page, Err(Error::Flood { .. })) {
+                // The caller asks again after the wait. Go on at this page.
+                *walk = (remaining, cursor);
+            }
+            let (count, next) = page?;
             remaining = remaining.saturating_sub(count);
             let Some(next) = next.filter(|_| count > 0) else {
                 break;
             };
             cursor = next;
         }
-        drop(budget);
+        drop(walk);
         self.source
             .peer(peer)
             .await?

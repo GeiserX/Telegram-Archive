@@ -42,11 +42,15 @@ With several accounts, append `--account N` for the matching `TG_ACCOUNT_<N>_*` 
 
 Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `archive-tg auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
 
-At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr`. Use an unused session name if the first attempt created a store.
+At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr`. Use the same session name if its folder is gone, or an unused one if the folder stayed, as it does on Windows. Without a login, `auth` deletes the login database it has just created, with its side files. Do not restore files into that folder while `auth` runs. It keeps them when Telegram may have accepted the login, for example after Ctrl+C while a QR code is on the screen or when the connection is lost after you enter the code. It also keeps them on Windows, after a forced stop, and when the database file was replaced meanwhile. A message about a login that Telegram may have accepted names the folder.
 
-`auth` stops at the first failed login. Keep the completed stores. Retry with only the failed account configured and an unused session name. Then run `auth` separately for each account that came after it, using a fresh name for each. For each run, use the single-account settings or index the account as `TG_ACCOUNT_1_*`. Restore the full list with the working session names before running `backup` or `schedule`.
+A kept store can hold a working login, so do not delete it at once. Run `backup` with it first. Delete the folder only if `backup` asks for a login.
+
+`auth` stops at the first failed login. Keep the completed stores. Retry with only the failed account configured. If its store was kept, check it with `backup` as described above. If it has no login, delete that folder or use an unused session name. Then run `auth` separately for each account that came after it, using a fresh name for each. For each run, use the single-account settings or index the account as `TG_ACCOUNT_1_*`. Restore the full list with the working session names before running `backup` or `schedule`.
 
 Keep each session store directory, `SESSION_DIR/<name>/` with `SESSION_NAME` minus a `.session` ending, private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
+
+Each time a login works, 10.0 also saves a copy of the store as `session.sqlite.authenticated` in the same directory. When `session.sqlite` is missing or damaged at a start, 10.0 puts that copy back, writes one line to the log and keeps the damaged file as `session.sqlite.damaged`. It never replaces a session that can be read, and never uses the copy of another account. If Telegram does not accept the saved login key, 10.0 keeps the key, tries again and writes one line to the log. If that line comes back at every start, log in again with a new session name.
 
 ## Run the login
 

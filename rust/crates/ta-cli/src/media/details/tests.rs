@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{fixture, message, sql},
+    tests::{Scripted, fixture, message, sql, wait, wired},
 };
 use super::*;
 use std::{cell::Cell, fs};
@@ -25,7 +25,7 @@ impl Source for Read {
         }
         if self.flood {
             return Err(Error::Flood {
-                seconds: 17,
+                seconds: 4000,
                 premium: false,
             });
         }
@@ -116,7 +116,7 @@ async fn details_preserve_ambiguous_files_and_edits_and_resume_without_overwrite
         report.render(&mut output, apply).unwrap();
         assert!(!String::from_utf8(output).unwrap().contains("Test"));
         if flood {
-            assert_eq!(report.flood, Some(17));
+            assert_eq!(report.flood, Some(4000));
         } else if !already {
             assert_eq!(
                 (
@@ -169,6 +169,45 @@ async fn details_preserve_ambiguous_files_and_edits_and_resume_without_overwrite
     let (n,):(i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media WHERE id IN ('unknown','unanswered','bad') AND file_path IS NOT NULL").unwrap();
     assert_eq!(n, 3);
     assert!(root.join("7/card").is_file());
+}
+
+#[tokio::test]
+async fn details_wait_out_a_flood_wait_below_the_maximum() {
+    let (dir, db) = fixture().await;
+    let cfg = ta_config::Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+    sql(
+        &db,
+        "UPDATE messages SET edit_date='1970-01-01 00:01:00.000000',edit_hide=NULL
+           WHERE account_id=1 AND chat_id=7;",
+    )
+    .await;
+    for (steps, flood) in [
+        (vec![("lookup", wait(50)), ("lookup", None)], None),
+        (vec![("lookup", wait(61)), ("lookup", None)], None),
+        (vec![("lookup", wait(3601))], Some(3601)),
+    ] {
+        let answers = Scripted::new(steps);
+        let waits = usize::from(flood.is_none());
+        let mock = ta_telegram::mock::Mock::new(|request: &[u8]| answers.answer(request));
+        let mut report = Report::default();
+        Pass {
+            db: &db,
+            account: 1,
+            apply: false,
+            root: None,
+            media: dir.path().into(),
+            download: true,
+            skip: Ids::new(),
+            attempts: 0,
+            requested: false,
+            report: &mut report,
+        }
+        .scan(Some(7), &wired(mock.backup(), &cfg))
+        .await
+        .unwrap();
+        assert_eq!(answers.done().len(), waits);
+        assert_eq!((report.flood, report.errors), (flood, 0));
+    }
 }
 
 /// A 9.x row upgraded with an empty file path still gets its map picture:
@@ -298,4 +337,47 @@ async fn a_map_is_recorded_below_the_media_folder_as_configured() {
     .unwrap();
     assert_eq!(path, media.join("7").join(&name).to_str().unwrap());
     assert!(fs::metadata(&path).unwrap().is_file());
+}
+
+/// The command stops at this wait, so no other place can log it.
+#[tokio::test]
+async fn a_long_wait_for_a_map_has_one_line() {
+    use maps::Maps;
+    use ta_telegram::mock::Mock;
+    let root = tempfile::tempdir().unwrap();
+    let cfg =
+        ta_config::Config::from_map([("BACKUP_PATH", root.path().to_str().unwrap())]).unwrap();
+    let point = t::GeoPoint {
+        lat: 0.0,
+        long: 1.0,
+        access_hash: 1,
+        accuracy_radius: None,
+    };
+    let line = |seconds, name| {
+        format!(
+            "WARNING - telegram_archive.telegram_backup - FloodWait: required wait {seconds}s exceeds the 60s that this pass waits on {name}, leaving it for later"
+        )
+    };
+    // The first request asks for the data center, the second for the map.
+    for (first, seconds, name) in [
+        (None, 61, "get_config"),
+        (
+            Some((400, "CONFIG_FAILED".to_owned())),
+            3601,
+            "_fetch_media_bytes_bounded",
+        ),
+    ] {
+        let flood = (420, format!("FLOOD_WAIT_{seconds}"));
+        let replies: Vec<_> = first.into_iter().chain([flood]).collect();
+        let left = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        let mock = Mock::new(|_: &[u8]| Err(left.lock().unwrap().pop_front().unwrap()));
+        let log = ta_say::capture();
+        let done = wired(mock.backup(), &cfg).picture(&point).await;
+        assert!(
+            matches!(done, Err(Error::Flood { seconds: s, .. }) if s == seconds),
+            "{name}"
+        );
+        assert!(left.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(log.take(), [line(seconds, name)]);
+    }
 }

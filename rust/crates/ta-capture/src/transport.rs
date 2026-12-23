@@ -144,6 +144,91 @@ pub fn refreshable(error: &Error) -> bool {
     matches!(error, Error::RefreshFile) || error.is_media_location()
 }
 
+// The lines about one attempt of a download, at the levels of 9.16.2
+// (telegram_backup.py:5132-5187). The last attempt has its own line, and then
+// the one of a failed file, as in 9.16.2.
+
+/// The file was not downloaded. A FloodWait has its line already, and the
+/// errors that end the run are reported there.
+pub fn download_failed(error: &Error) {
+    if !matches!(
+        error,
+        Error::Flood { .. }
+            | Error::Stopped
+            | Error::Cancelled
+            | Error::WrongAccount
+            | Error::Unauthorized
+            | Error::CodeExpired
+            | Error::Store
+    ) {
+        ta_backup::download_failed(crate::reason(error));
+    }
+}
+
+/// The download stopped early.
+pub fn stopped_early(attempt: u64, tries: u64) {
+    if attempt < tries {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Media download stopped early (attempt {attempt}/{tries}); retrying"
+        );
+    } else {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Media download stopped early on all {tries} attempt(s); leaving it for a future backup run"
+        );
+        download_failed(&Error::Short);
+    }
+}
+
+/// The download ran out of DOWNLOAD_TIMEOUT_SECONDS.
+pub fn timed_out(seconds: i64, attempt: u64, tries: u64) {
+    if attempt < tries {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Media download timed out after {seconds}s (attempt {attempt}/{tries}); retrying"
+        );
+    } else {
+        ta_say::say!(
+            Error,
+            "telegram_backup",
+            "Media download timed out after {seconds}s on attempt {attempt}/{tries}; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)"
+        );
+        download_failed(&Error::File(std::io::ErrorKind::TimedOut.into()));
+    }
+}
+
+/// The file was fetched with a new reference, or with the old one again.
+pub fn refreshed(found: bool, attempt: u64, tries: u64) {
+    if found {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Refreshed media reference after a transient error (attempt {attempt}/{tries}); retrying"
+        );
+    } else {
+        ta_say::say!(
+            Info,
+            "telegram_backup",
+            "Could not refresh media reference (attempt {attempt}/{tries}); retrying anyway"
+        );
+    }
+}
+
+/// The last attempt met an error that a new reference did not fix.
+pub fn unavailable(error: &Error, tries: u64) {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Media still unavailable after {tries} attempt(s) ({}); leaving it for a future backup run",
+        crate::reason(error)
+    );
+    download_failed(error);
+}
+
 pub(crate) fn inaccessible(error: &Error) -> bool {
     matches!(error,Error::Rpc{name,..} if matches!(name.as_str(),"CHANNEL_PRIVATE"|"CHAT_FORBIDDEN"|"USER_BANNED_IN_CHANNEL"|"CHAT_ADMIN_REQUIRED"))
 }
@@ -339,6 +424,31 @@ pub(crate) async fn transfer_with_stop(
     cdn: Option<&Options>,
     stop: &mut bool,
 ) -> Result<()> {
+    let mut said = false;
+    let done = attempts(
+        source, peer, message, original, path, config, cdn, stop, &mut said,
+    )
+    .await;
+    done.inspect_err(|e| {
+        if !said {
+            download_failed(e);
+        }
+    })
+}
+
+/// `said`: the last attempt has its lines.
+#[allow(clippy::too_many_arguments)]
+async fn attempts(
+    source: &impl Source,
+    peer: PeerRef,
+    message: i64,
+    original: &Attachment,
+    path: &Path,
+    config: &MediaConfig,
+    cdn: Option<&Options>,
+    stop: &mut bool,
+    said: &mut bool,
+) -> Result<()> {
     let id = i32::try_from(message).map_err(|_| Error::Invalid("message"))?;
     let size = original.download.expected_bytes.ok_or(Error::Size)?;
     let options = DownloadOptions {
@@ -349,9 +459,9 @@ pub(crate) async fn transfer_with_stop(
             part_bytes: config.get_parallel_download_part_size_bytes() as i32,
         }),
     };
-    let mut refreshed;
+    let mut renewed;
     let mut current = original;
-    let mut timed_out = false;
+    let mut late = false;
     let policy = source.refresh_policy();
     // A refreshed reference must still identify the original attachment.
     for attempt in 1..=policy.max_attempts {
@@ -387,7 +497,9 @@ pub(crate) async fn transfer_with_stop(
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                     _ => {}
                 }
+                stopped_early(attempt, policy.max_attempts);
                 if !more {
+                    *said = true;
                     return Err(Error::Short);
                 }
             }
@@ -396,7 +508,7 @@ pub(crate) async fn transfer_with_stop(
             // destination did not exist before the first attempt, so a whole
             // file there now is complete. Any other file is refused.
             Some(Ok(FileOutcome::Exists))
-                if timed_out
+                if late
                     && std::fs::symlink_metadata(path)
                         .is_ok_and(|m| m.is_file() && m.len() == size) =>
             {
@@ -408,9 +520,25 @@ pub(crate) async fn transfer_with_stop(
             // refresh and no wait (telegram_backup.py:4981-4992 and
             // :5020-5036). Its staging file is already gone, so the next
             // attempt starts clean (:4966-4967).
-            None if more => timed_out = true,
-            Some(Err(Error::Short)) if more => {}
-            None => return Err(Error::Disconnected),
+            None => {
+                late = true;
+                timed_out(
+                    config.download_timeout_seconds,
+                    attempt,
+                    policy.max_attempts,
+                );
+                if !more {
+                    *said = true;
+                    return Err(Error::Disconnected);
+                }
+            }
+            Some(Err(Error::Short)) => {
+                stopped_early(attempt, policy.max_attempts);
+                if !more {
+                    *said = true;
+                    return Err(Error::Short);
+                }
+            }
             Some(Err(error)) if more && refreshable(&error) => {
                 // A refresh that misses its deadline, or fails on Telegram's
                 // side, keeps the current reference and tries the file again,
@@ -460,9 +588,10 @@ pub(crate) async fn transfer_with_stop(
                     }
                     Some(file)
                 };
+                refreshed(fresh.is_some(), attempt, policy.max_attempts);
                 if let Some(file) = fresh {
-                    refreshed = file;
-                    current = &refreshed;
+                    renewed = file;
+                    current = &renewed;
                 }
                 // A location error is Telegram's own state, so 9.x waits
                 // before the next attempt. An expired reference is retried
@@ -471,7 +600,13 @@ pub(crate) async fn transfer_with_stop(
                     tokio::time::sleep(policy.location_wait(attempt - 1)).await;
                 }
             }
-            Some(Err(e)) => return Err(e),
+            Some(Err(e)) => {
+                if refreshable(&e) {
+                    *said = true;
+                    unavailable(&e, policy.max_attempts);
+                }
+                return Err(e);
+            }
         }
     }
     Err(Error::RefreshFile)
