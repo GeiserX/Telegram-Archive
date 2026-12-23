@@ -307,9 +307,14 @@ impl Drop for InProgress<'_> {
     }
 }
 
-/// The words of 9.x. The flag stays until the next sweep clears it.
+/// The words of 9.x. The flag stays until the next sweep clears it. A line
+/// that cannot be written must not hide the error of the sweep.
 fn still_busy(e: &Error) {
-    eprintln!("Failed to clear backup_in_progress flag: {e}");
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "Failed to clear backup_in_progress flag: {e}"
+    );
 }
 
 /// The flag resets of dropped sweeps, also of archives that are gone.
