@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use axum::{Json, body::Bytes, extract::Path, http::StatusCode};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, SubsecRound};
+use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 use ta_db::Database;
 
@@ -53,19 +53,9 @@ fn expiry(v: &Value) -> Result<Option<NaiveDateTime>> {
     if !grants::truthy(v) {
         return Ok(None);
     }
-    let raw = v
-        .as_str()
-        .unwrap_or_default()
-        .replace(' ', "T")
-        .replace('Z', "+00:00");
-    let instant = DateTime::parse_from_rfc3339(&raw)
-        .map(|d| d.naive_utc())
-        .or_else(|_| DateTime::parse_from_str(&raw, "%FT%R%:z").map(|d| d.naive_utc()))
-        .or_else(|_| NaiveDateTime::parse_from_str(&raw, "%FT%T%.f"))
-        .or_else(|_| NaiveDateTime::parse_from_str(&raw, "%FT%R"))
-        .or_else(|_| NaiveDate::parse_from_str(&raw, "%F").map(|d| d.into()))
-        .map_err(|_| bad("Invalid expires_at format. Use ISO 8601."))?;
-    Ok(Some(instant.trunc_subsecs(6)))
+    ta_db::parse_iso(v.as_str().unwrap_or_default())
+        .map(Some)
+        .ok_or_else(|| bad("Invalid expires_at format. Use ISO 8601."))
 }
 
 fn required_refs(v: &Value, msg: &str) -> Result<String> {
@@ -401,6 +391,16 @@ mod tests {
         pool.close().await;
         writer.close().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The forms and answers of 9.16.0, see ta-db/src/iso.rs.
+    #[test]
+    fn expiry_reads_every_form_as_in_9x() {
+        for line in include_str!("../../ta-db/tests/iso_forms.tsv").lines() {
+            let (form, expected) = line.rsplit_once('\t').unwrap();
+            let expected = (expected != "refused").then(|| expected.parse().unwrap());
+            assert_eq!(expiry(&json!(form)).ok().flatten(), expected, "{form:?}");
+        }
     }
 
     #[test]

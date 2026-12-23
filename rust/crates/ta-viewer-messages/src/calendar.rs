@@ -8,7 +8,7 @@ use axum::{
     http::header::CACHE_CONTROL,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
@@ -16,30 +16,17 @@ const BAD_DATE: &str = "Invalid date format. Use YYYY-MM-DD";
 const BAD_MONTH: &str = "Invalid month format. Use YYYY-MM";
 
 pub fn cursor(raw: &str) -> Result<NaiveDateTime> {
-    let invalid = || Error::bad("Invalid before_date format. Use ISO 8601.");
-    let iso = raw.replace('Z', "+00:00");
-    let result = DateTime::parse_from_rfc3339(&iso)
-        .map(|t| t.naive_utc())
-        .ok()
-        .or_else(|| {
-            let normalized = iso.replace(' ', "T");
-            for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y%m%dT%H%M%S%.f"] {
-                if let Ok(dt) = DateTime::parse_from_str(&normalized, &format!("{format}%#z")) {
-                    return Some(dt.naive_utc());
-                }
-                if let Ok(dt) = NaiveDateTime::parse_from_str(&normalized, format) {
-                    return Some(dt);
-                }
-            }
-            ["%Y-%m-%d", "%Y%m%d"].iter().find_map(|f| {
-                NaiveDate::parse_from_str(&normalized, f)
-                    .ok()?
-                    .and_hms_opt(0, 0, 0)
-            })
-        })
-        .filter(|d| (1..=9999).contains(&d.year()))
-        .ok_or_else(invalid)?;
-    Ok(result - Duration::nanoseconds(i64::from(result.and_utc().timestamp_subsec_nanos() % 1000)))
+    ta_db::parse_iso(raw).ok_or_else(|| Error::bad("Invalid before_date format. Use ISO 8601."))
+}
+
+/// The forms and answers of 9.16.0, see ta-db/src/iso.rs.
+#[test]
+fn before_date_reads_every_form_as_in_9x() {
+    for line in include_str!("../../ta-db/tests/iso_forms.tsv").lines() {
+        let (form, expected) = line.rsplit_once('\t').unwrap();
+        let expected = (expected != "refused").then(|| expected.parse().unwrap());
+        assert_eq!(cursor(form).ok(), expected, "{form:?}");
+    }
 }
 
 fn timezone(name: &str) -> Result<Tz> {

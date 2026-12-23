@@ -1,50 +1,66 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The library drops an update replay that Telegram calls too long and tells
-//! only its own log. Two of its records become a warning of 9.x here.
+//! only its own log. Two of its records tell us about it here.
 use log::{Level, Record};
-use std::fmt::{self, Write};
+use std::{
+    cell::Cell,
+    fmt::{self, Write},
+};
 
 pub(crate) const LIBRARY: &str = "grammers_session::message_box";
-/// The logger of these warnings in 9.x.
-pub(crate) const NAME: &str = "telegram_archive.update_state";
 
-const TAIL: &str = "new messages arrive with the next backup; edits and deletions in the gap only with \
-     SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted \
-     in the gap is lost";
+/// A replay that the library dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// The replay of the account, with its state after the gap.
+    Account(i64),
+    /// The replay of the channel with this bare ID.
+    Channel(i64),
+}
 
-const ACCOUNT: [&str; 2] = [
-    "handling too-long difference (pts = ",
-    "); no longer getting diff",
-];
-const CHANNEL: [&str; 2] = [
-    "applying channel difference channel_id=",
-    " difference=TooLong(",
-];
+thread_local! {
+    static LAST: Cell<Option<Dropped>> = const { Cell::new(None) };
+}
 
-/// The warning for a record of the library, if it reports a dropped replay.
-pub(crate) fn dropped(record: &Record<'_>) -> Option<String> {
-    let (known, whose) = match record.level() {
-        Level::Debug => (ACCOUNT, "the account"),
-        Level::Trace => (CHANNEL, "a channel's"),
+/// Take the replay that the library dropped on this thread since the last
+/// call. Call it right after the poll that returned the batch of that replay.
+pub fn dropped_replay() -> Option<Dropped> {
+    LAST.take()
+}
+
+/// Keep what a record says about a dropped replay, if it reports one.
+pub(crate) fn watch(record: &Record<'_>) {
+    if let Some(dropped) = dropped(record) {
+        LAST.set(Some(dropped));
+    }
+}
+
+// `#` is a number.
+const ACCOUNT: &str = "handling too-long difference (pts = #); no longer getting diff";
+const CHANNEL: &str = "applying channel difference channel_id=# difference=TooLong(";
+
+fn dropped(record: &Record<'_>) -> Option<Dropped> {
+    let (rest, kind): (_, fn(i64) -> Dropped) = match record.level() {
+        Level::Debug => (ACCOUNT, Dropped::Account),
+        Level::Trace => (CHANNEL, Dropped::Channel),
         _ => return None,
     };
     let mut start = Start {
-        rest: known[0],
-        end: Some(known[1]),
+        rest,
+        number: 0,
         other: false,
     };
     // It stops with an error, because it never reads a record to its end.
     let _ = write!(start, "{}", record.args());
-    (start.rest.is_empty() && start.end.is_none() && !start.other)
-        .then(|| format!("Telegram dropped {whose} replay as too long; {TAIL}"))
+    (start.rest.is_empty() && !start.other).then_some(kind(start.number))
 }
 
-/// Compares the start of a record: known words, a number, known words. The
-/// rest of it holds messages and names, so no character is kept, and the
-/// first one after the known words ends the read.
+/// Reads the number in the known words at the start of a record. The rest of
+/// the record holds messages and names, so the first character after the known
+/// words ends the read.
 struct Start {
     rest: &'static str,
-    end: Option<&'static str>,
+    number: i64,
     /// The record has other words. A formatter can write on after an error.
     other: bool,
 }
@@ -58,15 +74,15 @@ impl Write for Start {
         if self.other {
             return Err(fmt::Error);
         }
-        if self.rest.is_empty() {
-            match self.end {
-                Some(_) if c.is_ascii_digit() || c == '-' => return Ok(()),
-                Some(end) => (self.rest, self.end) = (end, None),
-                None => return Err(fmt::Error),
+        if let Some(rest) = self.rest.strip_prefix('#') {
+            if let Some(digit) = c.to_digit(10) {
+                self.number = self.number.saturating_mul(10).saturating_add(digit.into());
+                return Ok(());
             }
+            self.rest = rest;
         }
         let rest = self.rest.strip_prefix(c);
-        self.other = rest.is_none();
+        self.other = rest.is_none() && !self.rest.is_empty();
         self.rest = rest.ok_or(fmt::Error)?;
         Ok(())
     }
@@ -77,14 +93,18 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    fn read(level: Level, text: fmt::Arguments<'_>) -> Option<String> {
+    fn read(level: Level, text: fmt::Arguments<'_>) -> Option<Dropped> {
         dropped(&Record::builder().level(level).args(text).build())
     }
 
     #[test]
     fn only_the_start_of_a_record_counts() {
         let channel = "applying channel difference channel_id=7 difference=";
-        assert!(read(Level::Trace, format_args!("{channel}TooLong(X")).is_some());
+        let long = "TooLong(D { a: \" pts: Some(314159)";
+        assert_eq!(
+            read(Level::Trace, format_args!("{channel}{long}")),
+            Some(Dropped::Channel(7))
+        );
         for text in [
             "Empty(",
             "Difference(\" difference=TooLong(\")",
@@ -93,11 +113,8 @@ mod tests {
         ] {
             assert_eq!(read(Level::Trace, format_args!("{channel}{text}")), None);
         }
-        assert_eq!(read(Level::Debug, format_args!("{channel}TooLong(X")), None);
-        assert_eq!(
-            read(Level::Trace, format_args!("a {channel}TooLong(X")),
-            None
-        );
+        assert_eq!(read(Level::Debug, format_args!("{channel}{long}")), None);
+        assert_eq!(read(Level::Trace, format_args!("a {channel}{long}")), None);
     }
 
     /// A field that writes on after an error, as `tracing` does, and counts
@@ -108,7 +125,7 @@ mod tests {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let _ = f.write_str(self.0);
             let messages = [(); 100].map(|()| Message(self.1));
-            let _ = write!(f, "TooLong(Dropped {{ messages: {messages:?} }})");
+            let _ = write!(f, "TooLong(D {{ messages: {messages:?} }})");
             write!(f, " more={messages:?}")
         }
     }
@@ -153,7 +170,7 @@ mod tests {
     fn a_later_field_never_completes_the_words() {
         let mut start = Start {
             rest: "ab",
-            end: None,
+            number: 0,
             other: false,
         };
         assert!(start.write_str("ax").is_err());

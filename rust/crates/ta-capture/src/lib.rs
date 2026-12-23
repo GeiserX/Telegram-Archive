@@ -502,7 +502,6 @@ impl<'a, S: Source> TelegramClient<'a, S> {
                 match self.source.rich(h.peer, m.id).await {
                     Ok(rows) => complete_rich(m, rows),
                     Err(ta_telegram::Error::Flood { seconds, .. }) => {
-                        rich_paused(seconds);
                         self.rich_paused =
                             Some(Instant::now() + Duration::from_secs(seconds.into()))
                     }
@@ -530,15 +529,6 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         }
         Ok(())
     }
-}
-
-/// The rest of every partial rich message waits. One line for each wait.
-pub fn rich_paused(seconds: u32) {
-    ta_say::say!(
-        Warn,
-        "telegram_backup",
-        "Partial rich messages stay partial for {seconds}s after a FloodWait"
-    );
 }
 
 pub fn rich_failed(error: &ta_telegram::Error) {

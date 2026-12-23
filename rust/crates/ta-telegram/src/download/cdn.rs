@@ -242,7 +242,7 @@ impl Backup<'_> {
         hashes: &mut Hashes,
         bound: u64,
     ) -> Result<Option<Vec<u8>>> {
-        let mut attempts = self.retry.attempts(Call::Named("download_media"));
+        let mut attempts = self.retry.attempts(Call::Request("GetFile"));
         let mut reuploaded = false;
         loop {
             let read = cdn.get(GetCdnFile {

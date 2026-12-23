@@ -163,6 +163,9 @@ fn mock(db: &Database, mut cfg: Config, post: bool) -> (Router, Arc<Provider>) {
                     .as_object_mut()
                     .unwrap()
                     .extend(overrides.as_object().unwrap().clone());
+                if claims["exp"].is_null() {
+                    claims.as_object_mut().unwrap().remove("exp");
+                }
                 let (key, kid) = signer(&p);
                 let header = if p.anonymous.load(Ordering::Relaxed) {
                     json!({"alg":"EdDSA"})
@@ -499,6 +502,41 @@ async fn custom_claim_and_post_auth() {
         &finish(&a, &p, json!({"account_name":"other"}), false).await,
         "unavailable",
     );
+}
+
+/// Auth0 sends `updated_at` as a text. The library then reads each time of a
+/// token in both forms, so the expiry has to hold in both.
+#[tokio::test]
+async fn times_of_a_token_count_as_a_number_and_as_a_text() {
+    let text = |at: f64| {
+        let at = chrono::DateTime::from_timestamp(at as i64, 0).unwrap();
+        json!(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    };
+    let number = |at: f64| json!(at as i64);
+    let db = memory().await;
+    let (a, p) = mock(&db, settings(&[]), false);
+    for form in [&text as &dyn Fn(f64) -> Value, &number] {
+        for claims in [
+            json!({"updated_at": form(1_700_000_000.)}),
+            json!({"exp": form(now() + 180.), "iat": form(now())}),
+            // 9.x does not read "not before", so such a token logs in.
+            json!({"nbf": form(now() + 86_400.)}),
+        ] {
+            session(&finish(&a, &p, claims, false).await);
+        }
+        let expired = json!({"exp": form(now() - 3600.)});
+        failed(&finish(&a, &p, expired, false).await, "invalid_token");
+    }
+    for exp in [
+        json!(null),
+        json!(""),
+        json!("soon"),
+        json!("1"),
+        json!(true),
+    ] {
+        let reply = finish(&a, &p, json!({"exp": exp}), false).await;
+        failed(&reply, "invalid_token");
+    }
 }
 
 #[tokio::test]

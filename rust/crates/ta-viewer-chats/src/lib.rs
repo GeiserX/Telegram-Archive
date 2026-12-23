@@ -158,7 +158,13 @@ impl Viewer {
         // Pre-history databases can still have cached avatars on disk.
         let removed = storage::removals(&self.db, &pairs)
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|error| {
+                ta_db::viewer_log::error(format_args!(
+                    "Error reading avatar removals: {}",
+                    ta_db::describe_sqlx_error(&error)
+                ));
+                Default::default()
+            });
         let all = chats
             .iter()
             .map(|c| (c.account_id, c.id))

@@ -814,6 +814,89 @@ async fn replies_and_rich_messages_keep_companion_tables() {
     assert_eq!(mock.request::<messages::GetRichMessage>(1).id, 2);
 }
 
+/// Answers after the other tasks had a turn, as a network does.
+struct Slow(Mock);
+
+impl Wire for Slow {
+    fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, Response> {
+        let reply = self.0.send(dc, body);
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            reply.await
+        })
+    }
+}
+
+/// The listener and a sweep read through handles of one account
+/// (telegram_backup.py:801-825).
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
+    let account = crate::account::tests::offline();
+    let wires = [(); 2].map(|()| Slow(Mock::new([rpc(420, "FLOOD_WAIT_60")])));
+    let ask = async |reader: usize| {
+        let backup = Backup {
+            wire: &wires[reader],
+            ..account.backup().with_retry(Retry::ONCE)
+        };
+        backup.rich_message(chat(), 2).await
+    };
+    let asked = || [0, 1].map(|i: usize| wires[i].0.sent.lock().unwrap().len());
+    let unknown = async || {
+        let chat = PeerId::channel(4711).unwrap();
+        account.backup().rich_message_in(chat, 2).await
+    };
+    let log = ta_say::capture();
+    let lines = |seconds: &[u32]| {
+        let line = |s| {
+            format!(
+                "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for {s}s after a FloodWait"
+            )
+        };
+        let expected: Vec<String> = seconds.iter().map(line).collect();
+        assert_eq!(log.take(), expected);
+    };
+    let silent = |answer| matches!(answer, Ok(Messages::NotModified(_)));
+    for (first, second, sent) in [(0, 1, [1, 0]), (1, 0, [1, 1])] {
+        let answer = ask(first).await;
+        assert!(matches!(answer, Err(Error::Flood { seconds: 60, .. })));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(silent(ask(second).await) && silent(ask(first).await));
+        // The listener does not even look for the chat.
+        assert!(silent(unknown().await));
+        assert_eq!(asked(), sent);
+        // One line for the answer, and none for a request that was not sent.
+        lines(&[60]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            unknown().await,
+            Err(Error::Invalid("unknown peer"))
+        ));
+    }
+    // Two requests at once: the later end counts, in either order of answers.
+    let mut order = vec![];
+    for long in [0, 1] {
+        for (reader, wait) in [(long, "FLOOD_WAIT_600"), (1 - long, "FLOOD_WAIT_5")] {
+            *wires[reader].0.replies.lock().unwrap() = [rpc(420, wait), messages(vec![])].into();
+        }
+        let answers = tokio::join!(ask(0), ask(1));
+        assert!(matches!(
+            answers,
+            (Err(Error::Flood { .. }), Err(Error::Flood { .. }))
+        ));
+        // Each line has the time until the later end.
+        order.push(log.take());
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(silent(ask(0).await) && silent(ask(1).await));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(ask(long).await, Ok(Messages::Messages(_))));
+        lines(&[]);
+    }
+    order.sort();
+    let seconds = order.concat();
+    let seconds: Vec<_> = seconds.iter().map(|l| l.split(' ').nth(10)).collect();
+    assert_eq!(seconds, ["5s", "600s", "600s", "600s"].map(Some));
+}
+
 #[tokio::test]
 async fn inexact_or_incomplete_channel_reply_cannot_delete() {
     let peer = PeerId::channel(1).unwrap().to_ambient_ref();
@@ -1279,6 +1362,37 @@ async fn the_history_hides_only_a_first_short_wait() {
     assert_eq!(log.take(), expected);
 }
 
+/// connection.py:454 and telegram_backup.py:5120.
+#[tokio::test(start_paused = true)]
+async fn the_self_lookup_and_a_transfer_have_the_logger_and_name_of_9x() {
+    let log = ta_say::capture();
+    let own = Ok(vec![enums::User::from(sender_user(5))].to_bytes());
+    let flood = || rpc(420, "FLOOD_WAIT_5");
+    let mock = Mock::new([flood(), own, flood(), rpc(400, "X"), flood(), rpc(400, "X")]);
+    assert_eq!(mock.backup().get_me().await.unwrap().len(), 1);
+    let part = tl::functions::upload::GetFile {
+        precise: false,
+        cdn_supported: false,
+        location: enums::InputFileLocation::InputTakeoutFileLocation,
+        offset: 0,
+        limit: 4096,
+    };
+    assert!(mock.backup().read(&part).await.is_err());
+    let media = mock.backup().with_short_floods(1);
+    assert!(media.read(&part).await.is_err());
+    let line = |logger, name| {
+        format!(
+            "WARNING - telegram_archive.{logger} - FloodWait: sleeping 5.00s (wait=5s, backoff=2s, jitter=0.00s) before retrying {name} (retry=1/5)"
+        )
+    };
+    let expected = [
+        line("connection", "get_me"),
+        line("telegram_backup", "download_media"),
+        line("telegram_backup", "_fetch_media_bytes_bounded"),
+    ];
+    assert_eq!(log.take(), expected);
+}
+
 // 9.x absorbs short waits inside Telethon, whose INFO lines are hidden. A
 // single attempt is reported by its caller.
 #[tokio::test(start_paused = true)]
@@ -1325,4 +1439,37 @@ async fn parts_that_wait_together_log_one_wait() {
     let lines = without_times(log.take());
     let waits = lines.iter().filter(|l| l.contains("sleeping")).count();
     assert_eq!(waits, 1, "{lines:?}");
+}
+
+/// The text for a log names no path and no words that Telegram chose.
+#[test]
+fn a_described_error_holds_no_path_and_no_text_of_telegram() {
+    let held = || Error::StoreHeld("/home/secret/one.session".into());
+    let rpc = |name: &str| Error::Rpc {
+        code: 400,
+        name: name.into(),
+        value: None,
+    };
+    let candidate = |source| Error::SessionCandidate {
+        path: "/home/secret/one.session".into(),
+        source: Box::new(source),
+    };
+    for (error, expected) in [
+        (held(), "the session file is in use"),
+        (candidate(held()), "the session file is in use"),
+        (candidate(Error::MissingStore), "no account store found"),
+        (
+            Error::File(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "/home/secret",
+            )),
+            "I/O error (NotFound)",
+        ),
+        (rpc("PEER_ID_INVALID"), "Telegram RPC 400: PEER_ID_INVALID"),
+        (rpc("EXAMPLE_PERSON"), "Telegram RPC 400"),
+        (rpc("PEER_ID"), "Telegram RPC 400"),
+        (rpc("secret words"), "Telegram RPC 400"),
+    ] {
+        assert_eq!(error.describe(), expected);
+    }
 }

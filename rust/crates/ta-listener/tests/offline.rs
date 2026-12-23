@@ -738,6 +738,9 @@ async fn poll_miss_then_local_insert_results_only_and_duplicate() {
 #[path = "offline/excludes.rs"]
 mod excludes;
 
+#[path = "offline/log.rs"]
+mod log;
+
 fn rename_and_pin() -> UpdateAndPeers {
     let group = e::Peer::Chat(t::PeerChat { chat_id: 11 });
     let m = t::MessageService {

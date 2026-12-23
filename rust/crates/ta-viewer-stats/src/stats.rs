@@ -261,9 +261,17 @@ async fn calculate(db: &Database, storage: Option<PathBuf>) -> sqlx::Result<Valu
     }
     // Release the database connection before walking a potentially slow mount.
     let disk_size = match storage {
-        Some(path) => tokio::task::spawn_blocking(move || directory_size(path))
-            .await
-            .unwrap_or(0),
+        Some(path) => {
+            let size = tokio::task::spawn_blocking(move || directory_size(path))
+                .await
+                .unwrap_or(0);
+            if size == 0 && media_files > 0 {
+                ta_db::viewer_log::ADAPTER.warn(
+                    "On-disk storage size is 0 while media exists; using DB snapshot for storage stat",
+                );
+            }
+            size
+        }
         None => 0,
     };
     let size = if disk_size > 0 {

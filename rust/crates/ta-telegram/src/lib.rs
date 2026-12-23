@@ -81,7 +81,7 @@ pub enum Error {
     PaidLogin,
     #[error("rate limited for {seconds} seconds (premium: {premium})")]
     Flood { seconds: u32, premium: bool },
-    #[error("Telegram RPC {code}: {name}")]
+    #[error("Telegram RPC {code}{}", known(name))]
     Rpc {
         code: i32,
         name: String,
@@ -110,21 +110,55 @@ pub enum Error {
     File(#[from] io::Error),
 }
 
+/// The error names of Telegram that a text may show. The server chooses the
+/// name, so any other one can hold the name of a person and is left out.
+const KNOWN: &str = "API_ID_INVALID AUTH_KEY_DUPLICATED AUTH_KEY_UNREGISTERED CHANNEL_INVALID \
+     CHANNEL_PRIVATE CHAT_ADMIN_REQUIRED CHAT_FORBIDDEN CHAT_ID_INVALID FILE_ID_INVALID \
+     FILE_MIGRATE FILE_TOKEN_INVALID LOCATION_INVALID LOCATION_NOT_AVAILABLE MSG_ID_INVALID \
+     PASSWORD_HASH_INVALID PEER_ID_INVALID PHONE_CODE_INVALID PHONE_NUMBER_BANNED \
+     PHONE_NUMBER_INVALID RPC_CALL_FAIL SESSION_REVOKED USER_BANNED_IN_CHANNEL \
+     USER_DEACTIVATED WEBFILE_NOT_AVAILABLE";
+
+fn known(name: &str) -> String {
+    match KNOWN.split(' ').find(|&known| known == name) {
+        Some(name) => format!(": {name}"),
+        None => String::new(),
+    }
+}
+
 impl Error {
     /// The error for a log line: no path, and no text that names a peer.
     pub fn describe(&self) -> String {
         match self {
             Self::File(e) => format!("I/O error ({:?})", e.kind()),
             Self::StoreHeld(_) => "the session file is in use".into(),
+            Self::SessionCandidate { source, .. } => source.describe(),
             Self::Flood { seconds, .. } => format!("FloodWait of {seconds}s"),
-            Self::Rpc { code, name, .. }
-                if !name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
-            {
-                format!("Telegram RPC {code}")
-            }
-            other => other.to_string(),
+            // Their texts are fixed. Each one is named, so that a new variant
+            // needs a decision here.
+            Self::Rpc { .. }
+            | Self::InvalidSession(_)
+            | Self::SessionInUse(_)
+            | Self::Invalid(_)
+            | Self::Reply(_)
+            | Self::MissingStore
+            | Self::Store
+            | Self::Unauthorized
+            | Self::WrongAccount
+            | Self::Cancelled
+            | Self::CodeExpired
+            | Self::Attempts
+            | Self::QrExpired
+            | Self::SignUp
+            | Self::PaidLogin
+            | Self::Disconnected
+            | Self::Stopped
+            | Self::Protocol
+            | Self::RefreshFile
+            | Self::Cdn
+            | Self::Size
+            | Self::Short
+            | Self::CleanupPending(_) => self.to_string(),
         }
     }
 
@@ -198,6 +232,7 @@ impl Backup<'_> {
     /// escalation. Copies of the reader keep independent operation thresholds.
     pub fn with_short_floods(mut self, seconds: i64) -> Self {
         self.retry.backoff.short_wait = Duration::from_secs(seconds.max(0) as u64);
+        self.retry.backoff.transfer = "_fetch_media_bytes_bounded";
         self
     }
 
@@ -220,6 +255,14 @@ impl Backup<'_> {
     async fn read<R: RemoteCall>(&self, request: &R) -> Result<R::Return> {
         let dc = self.session.home_dc_id().map_err(|_| Error::Store)?;
         self.read_in(dc, request).await
+    }
+
+    async fn get_me(&self) -> Result<Vec<tl::enums::User>> {
+        let request = tl::functions::users::GetUsers {
+            id: vec![tl::enums::InputUser::UserSelf],
+        };
+        let dc = self.session.home_dc_id().map_err(|_| Error::Store)?;
+        self.read_as(Call::Named("get_me"), dc, &request).await
     }
 
     async fn read_in<R: RemoteCall>(&self, dc: i32, request: &R) -> Result<R::Return> {

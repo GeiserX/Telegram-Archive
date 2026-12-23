@@ -233,10 +233,10 @@ async fn a_failed_side_request_is_logged_and_the_backup_goes_on() {
     }
 }
 
-/// A partial rich message names its cause. A flood wait is said once, not
-/// once per message.
+/// A partial rich message names its cause, once per message. The pause after
+/// a flood wait is said where the request is sent (`ta-telegram`).
 #[tokio::test]
-async fn a_partial_rich_message_logs_its_cause_once_per_wait() {
+async fn a_partial_rich_message_logs_its_cause() {
     let partial = |id| {
         let mut m = raw(id);
         // A message with its own text never asks for the rest.
@@ -244,26 +244,15 @@ async fn a_partial_rich_message_logs_its_cause_once_per_wait() {
         m.rich_message = Some(rich("part", true));
         e::Message::from(m)
     };
-    for (error, expected, count) in [
-        (
-            denied as fn() -> RpcError,
-            "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: Telegram RPC 400: CHANNEL_PRIVATE",
-            2,
-        ),
-        (
-            wait,
-            "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for 40s after a FloodWait",
-            1,
-        ),
-    ] {
+    for (error, count) in [(denied as fn() -> RpcError, 2), (wait, 0)] {
         let source = Fake {
             refuses: vec![("rich", error)],
             ..scripted(vec![partial(4), partial(5)])
         };
         let (result, said) = sweep(source, &NONE, forum_dialog()).await;
         assert_eq!(result.unwrap().messages, 2);
-        let seen = said.iter().filter(|l| *l == expected).count();
-        assert_eq!(seen, count, "{said:?}");
+        let expected = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: Telegram RPC 400: CHANNEL_PRIVATE";
+        assert_eq!(said.iter().filter(|l| *l == expected).count(), count, "{said:?}");
     }
 }
 

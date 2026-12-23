@@ -77,6 +77,7 @@ impl<'a> Listener<'a> {
             source = account.listen(channels) => source?,
         };
         ready()?;
+        source.titles = self.config.base.log_chat_titles;
         self.telegram = Some(account.backup().with_retry(ta_telegram::Retry::ONCE));
         let db = self.db.clone();
         let root = self.config.base.media_path.clone();
@@ -114,6 +115,14 @@ impl<'a> Listener<'a> {
             )
             .await;
         status.flush(&self.stats, true).await;
+        status.away = None;
+        if let Some(reason) = status.failed.take() {
+            ta_say::say!(
+                Warn,
+                "listener",
+                "Could not write listener status to DB: {reason}"
+            );
+        }
         let (tx, mut rx) = watch::channel(self.stats.clone());
         let process = async {
             let mut window = if S::TIMED_REACTIONS {
@@ -202,7 +211,12 @@ impl<'a> Listener<'a> {
         };
         let _ = timeout(WRITE_TIMEOUT, status.flush(&self.stats, false)).await;
         status.write("listener_active_since", String::new()).await;
+        status.log_failed();
         self.close_delivery().await;
+        if self.stats.errors > 0 {
+            ta_say::say!(Warn, "listener", "   ⚠️ Errors: {}", self.stats.errors);
+        }
+        self.log_blocked_chats();
         result
     }
 }
@@ -220,6 +234,10 @@ struct Status {
     db: Database,
     account: i32,
     written: HashMap<&'static str, String>,
+    /// Why the first failed write failed.
+    failed: Option<String>,
+    /// Why the first write failed that found the database locked or away.
+    away: Option<String>,
 }
 
 trait Scope {
@@ -256,6 +274,8 @@ impl Status {
             db,
             account,
             written: HashMap::new(),
+            failed: None,
+            away: None,
         }
     }
     async fn write(&mut self, name: &'static str, value: String) {
@@ -275,9 +295,24 @@ impl Status {
             }
             Ok::<_, sqlx::Error>(())
         };
-        if matches!(timeout(WRITE_TIMEOUT, save).await, Ok(Ok(()))) {
-            self.written.insert(name, value);
+        let (reason, away) = match timeout(WRITE_TIMEOUT, save).await {
+            Ok(Ok(())) => {
+                self.written.insert(name, value);
+                return;
+            }
+            Ok(Err(e)) => (
+                ta_db::describe_sqlx_error(&e),
+                ta_db::is_unavailable_sqlx_error(&e),
+            ),
+            Err(_) => (
+                format!("no answer within {}s", WRITE_TIMEOUT.as_secs()),
+                true,
+            ),
+        };
+        if away {
+            self.away.get_or_insert_with(|| reason.clone());
         }
+        self.failed.get_or_insert(reason);
     }
     async fn flush(&mut self, stats: &Stats, beat: bool) {
         if let Some(t) = stats.last_update {
@@ -301,6 +336,18 @@ impl Status {
             sleep(Duration::from_secs(30)).await;
             let stats = rx.borrow_and_update().clone();
             self.flush(&stats, true).await;
+            self.log_failed();
+        }
+    }
+    /// One line for the writes that failed since the last one. 9.x logs here
+    /// only a database that is locked or away.
+    fn log_failed(&mut self) {
+        if let Some(reason) = self.away.take() {
+            ta_say::say!(
+                Error,
+                "db.adapter",
+                "Database error on set_metadata. Giving up. {reason}"
+            );
         }
     }
 }
@@ -314,18 +361,25 @@ use ta_telegram::{
     },
 };
 
+/// `rich_message` has the line of a FloodWait.
+fn log_partial(error: &ta_telegram::Error) {
+    if !matches!(error, ta_telegram::Error::Flood { .. }) {
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Could not fetch the rest of a partial rich message: {}",
+            error.describe()
+        );
+    }
+}
+
 impl Listener<'_> {
-    pub(super) async fn complete(&self, msg: Message<'_>) -> Option<types::Message> {
+    pub(super) async fn complete(&mut self, msg: Message<'_>) -> Option<types::Message> {
         let tg = self.telegram?;
-        let peer = tg
-            .peer(PeerId::from_bot_api_dialog_id(msg.chat())?)
-            .await
-            .ok()??;
-        let result = tg
-            .rich_message(peer, msg.id().try_into().ok()?)
-            .await
-            .ok()?;
-        let messages = match result {
+        let peer = PeerId::from_bot_api_dialog_id(msg.chat())?;
+        let id = msg.id().try_into().ok()?;
+        let fetched = tg.rich_message_in(peer, id).await;
+        let messages = match fetched.inspect_err(log_partial).ok()? {
             Messages::Messages(v) => v.messages,
             Messages::Slice(v) => v.messages,
             Messages::ChannelMessages(v) => v.messages,
@@ -473,6 +527,49 @@ mod tests {
     use super::*;
     use ta_telegram::tl::{Deserializable, Serializable};
 
+    /// db/adapter.py:1120, for the writes after the start.
+    #[tokio::test]
+    async fn each_beat_without_a_database_is_one_line() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        pool.close().await;
+        let mut status = Status::new(db.clone(), 1);
+        let (_stats, mut rx) = watch::channel(Stats::default());
+        let log = ta_say::capture();
+        tokio::time::pause();
+        let _ = timeout(Duration::from_secs(65), status.beats(&mut rx)).await;
+        let line = "ERROR - telegram_archive.db.adapter - Database error on set_metadata. Giving up. PoolClosed";
+        assert_eq!(log.take(), [line, line]);
+    }
+
+    /// listener.py:2482-2493 handles each write of a beat by itself.
+    #[tokio::test]
+    async fn an_outage_after_a_refused_write_of_the_same_beat_is_logged() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON metadata BEGIN SELECT RAISE(ABORT,'secret'); END";
+        sqlx::raw_sql(refuse).execute(pool).await.unwrap();
+        let mut status = Status::new(db.clone(), 1);
+        let log = ta_say::capture();
+        status.write("listener_deletions_blocked", "1".into()).await;
+        status.log_failed();
+        assert_eq!(log.take(), Vec::<String>::new());
+        status.write("listener_deletions_blocked", "1".into()).await;
+        pool.close().await;
+        status.write("listener_heartbeat", "now".into()).await;
+        status.log_failed();
+        let line = "ERROR - telegram_archive.db.adapter - Database error on set_metadata. Giving up. PoolClosed";
+        assert_eq!(log.take(), [line]);
+        status.log_failed();
+        assert_eq!(log.take(), Vec::<String>::new());
+    }
+
     fn message(edit: i32, part: bool) -> types::Message {
         text_message(edit, part, "", "")
     }
@@ -538,5 +635,20 @@ mod tests {
         let event = Message::Regular(&queued);
         assert!(whole(&text_message(50, false, "The north lot.", ""), event));
         assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
+    }
+
+    /// telegram_backup.py:819-829. The fetch itself logs a FloodWait.
+    #[test]
+    fn a_failed_fetch_of_a_partial_rich_message_is_one_line_unless_it_was_a_wait() {
+        let log = ta_say::capture();
+        super::log_partial(&ta_telegram::Error::Flood {
+            seconds: 60,
+            premium: false,
+        });
+        assert_eq!(log.take(), Vec::<String>::new());
+        super::log_partial(&ta_telegram::Error::Invalid("unknown peer"));
+        let lines = log.take();
+        let start = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: ";
+        assert!(lines.len() == 1 && lines[0].starts_with(start), "{lines:?}");
     }
 }

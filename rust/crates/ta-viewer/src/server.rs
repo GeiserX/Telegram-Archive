@@ -146,6 +146,9 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
         ta_viewer_access::protect_sessions(&db)
     })
     .await?;
+    crate::check_background(&config);
+    let display: Vec<i64> = settings.viewer.display_chat_ids.iter().copied().collect();
+    crate::check_display_ids(&db, &display).await;
     if let Some(matched) =
         optional_viewer_startup("Could not check the backup database identity", || {
             db.backup_database_matches(&settings.backup_path)

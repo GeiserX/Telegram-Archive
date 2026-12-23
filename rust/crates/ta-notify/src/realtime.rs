@@ -345,13 +345,16 @@ impl Attempts {
         let spawned = std::thread::Builder::new()
             .name("ta-notify-listen".into())
             .spawn(move || {
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    runtime.block_on(attempt(options, delivery, notes_tx, stop));
-                    // Cancels sqlx's detached UNLISTEN and closes its socket.
-                    drop(runtime);
+                    Ok(runtime) => {
+                        runtime.block_on(attempt(options, delivery, notes_tx, stop));
+                        // Cancels sqlx's detached UNLISTEN and closes its socket.
+                        drop(runtime);
+                    }
+                    Err(error) => listen_error(error.into()),
                 }
                 let _ = gone_tx.send(());
             });
@@ -424,14 +427,21 @@ async fn listen_loop(
                     }
                 }
             }
-            Err(_) => log::warn!("PostgreSQL listener could not start a thread"),
+            Err(error) => listen_error(error.into()),
         }
         if attempts.stopped() {
             break;
         }
-        log::warn!("PostgreSQL listener disconnected, retrying");
         sleep(RETRY_DELAY).await;
     }
+}
+
+/// Why an attempt ended, once per attempt. The reason names no address.
+fn listen_error(error: sqlx::Error) {
+    log::error!(
+        "PostgreSQL LISTEN error: {}",
+        ta_db::describe_sqlx_error(&error)
+    );
 }
 
 /// One connection, from connect to failure or stop, on the attempt's own
@@ -452,7 +462,12 @@ async fn attempt(
     let stopped = tokio::select! {
         biased;
         _ = &mut stop => true,
-        _ = receive(&pool, &mut listener, delivery, &notes) => false,
+        ended = receive(&pool, &mut listener, delivery, &notes) => {
+            if let Err(error) = ended {
+                listen_error(error);
+            }
+            false
+        }
     };
     // A stopped, subscribed listener says UNLISTEN and closes cleanly if the
     // server answers in time. Otherwise the runtime's drop closes the socket.
@@ -501,7 +516,8 @@ async fn receive(
             return Ok(());
         }
     }
-    Ok(())
+    // The server ended the connection.
+    Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into())
 }
 
 fn dispatch(payload: &str, callback: &Callback, dropped: &AtomicU64, tasks: &mut JoinSet<()>) {

@@ -531,7 +531,6 @@ impl<S: Source> Scan<'_, S> {
                             return Err(Error::Unauthorized);
                         }
                         Err(ta_telegram::Error::Flood { seconds, .. }) => {
-                            ta_capture::rich_paused(seconds);
                             *rich_paused =
                                 Some(Instant::now() + Duration::from_secs(seconds.into()));
                         }
