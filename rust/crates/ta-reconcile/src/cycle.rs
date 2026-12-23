@@ -131,13 +131,16 @@ impl<'a> Cycle<'a> {
         // The offset of the first batch that did not land. A later flood saves
         // the resume point no further than this, so the batch is read again.
         let mut failed: Option<usize> = None;
+        let mut logged = false;
         for (index, chunk) in ids[skip.min(ids.len())..].chunks(100).enumerate() {
             let offset = skip + index * 100;
             self.pace().await;
+            let mut request = "getMessagesReactions";
             let response = match source.reactions(peer, chunk).await {
                 Ok(u) => Ok(wire::updates(peer, chunk, u)),
                 Err(e @ Error::Flood { .. }) => Err(e),
                 Err(_) => {
+                    request = "get_messages";
                     self.pace().await;
                     source.lookup(peer, chunk, true).await.map(|reply| {
                         wire::batch(peer, chunk, &reply)
@@ -153,7 +156,15 @@ impl<'a> Cycle<'a> {
                 // A rejected write rolls back its own batch only. As in 9.x the
                 // other chats go on, and the next cycle retries this batch.
                 Ok(updates) => {
-                    if store.refresh(chat, updates, observed).await.is_err() {
+                    if let Err(e) = store.refresh(chat, updates, observed).await {
+                        // 9.x ends the chat here, so it has one line.
+                        if !std::mem::replace(&mut logged, true) {
+                            ta_say::say!(
+                                Error,
+                                "telegram_backup",
+                                "Error checking the reactions of a chat: {e}."
+                            );
+                        }
                         report.failed_batches += 1;
                         failed.get_or_insert(offset);
                     }
@@ -164,8 +175,10 @@ impl<'a> Cycle<'a> {
                     self.floods += 1;
                     self.until = Some(Instant::now() + Duration::from_secs(u64::from(seconds) + 2));
                     report.deferred += 1;
+                    self.log_flood(request, seconds);
                     return Ok(());
                 }
+                // 9.x logs these only with LOG_LEVEL=DEBUG.
                 Err(_) => {
                     report.failed_batches += 1;
                     failed.get_or_insert(offset);
@@ -181,6 +194,23 @@ impl<'a> Cycle<'a> {
         Ok(())
     }
 
+    fn log_flood(&self, request: &str, seconds: u32) {
+        if self.floods >= 3 {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Reaction resweep hit a {request} FloodWait ({seconds}s) \u{2014} flood #{} this run; deferring the rest of this run's resweep",
+                self.floods
+            );
+        } else {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Reaction resweep hit a {request} FloodWait ({seconds}s); pausing, will resume once it expires (within this run if it ends sooner)"
+            );
+        }
+    }
+
     pub async fn finish(self, store: &Store<'_>, deferred: usize) {
         if self.cfg.reaction_resweep_days <= 0. {
             return;
@@ -191,11 +221,18 @@ impl<'a> Cycle<'a> {
             json!({"days":self.cfg.reaction_resweep_days,"saved_at":now().format("%FT%T%.6f").to_string(),
                    "done":self.progress.done,"partial":self.progress.partial})
         };
-        if store.save_meta(&self.key, data.to_string()).await.is_err() {
+        if let Err(e) = store.save_meta(&self.key, data.to_string()).await {
             ta_say::say!(
                 Warn,
                 "telegram_backup",
-                "Could not save reaction refresh progress."
+                "Could not persist reaction resweep cycle state: {e}"
+            );
+        } else if deferred > 0 {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Reaction resweep deferred {deferred} dialogs to the next run after FloodWaits; {} dialogs are done this cycle",
+                self.progress.done.len()
             );
         }
     }
