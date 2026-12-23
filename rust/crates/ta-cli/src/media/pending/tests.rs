@@ -8,10 +8,7 @@ use super::super::{
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ta_telegram::{
-    mock::Mock,
-    tl::{Deserializable, Serializable},
-};
+use ta_telegram::{mock::Mock, tl::Deserializable};
 
 fn config(dir: &tempfile::TempDir) -> Config {
     Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap()
