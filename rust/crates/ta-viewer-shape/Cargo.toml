@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 ta-clock = { path = "../ta-clock" }
+ta-say = { path = "../ta-say" }
 axum = "0.8"
 chrono = "0.4"
 # Re-serialising a payload must keep key order and every float digit. The viewer

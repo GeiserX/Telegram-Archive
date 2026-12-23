@@ -116,7 +116,12 @@ fn protect(dir: &Path, destination: &Path) {
         }
     }
     if !changed.is_empty() {
-        ta_say::err!("INFO: Tightened session store {}.", changed.join(", "));
+        ta_say::say!(
+            Info,
+            "session_lock",
+            "Tightened session store {}.",
+            changed.join(", ")
+        );
     }
     if warn {
         static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -126,8 +131,10 @@ fn protect(dir: &Path, destination: &Path) {
         if !seen.iter().any(|path| path == destination) {
             seen.push(destination.to_owned());
             let path = destination.display();
-            ta_say::err!(
-                "WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+            ta_say::say!(
+                Warn,
+                "session_lock",
+                "Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
             );
         }
     }
@@ -218,7 +225,9 @@ fn warn_unlocked(dir: &Path) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !seen.iter().any(|d| d == dir) {
         seen.push(dir.to_owned());
-        ta_say::err!(
+        ta_say::say!(
+            Warn,
+            "session_lock",
             "The account folder {} cannot lock files, so nothing stops a second process from using this session. Make sure only one Telegram Archive process uses it.",
             dir.display()
         );

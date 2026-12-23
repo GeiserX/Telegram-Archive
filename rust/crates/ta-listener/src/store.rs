@@ -107,7 +107,7 @@ impl Tx {
 
 async fn writer(db: &Database, account: i32) -> Result<Tx> {
     Ok(match db {
-        Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Sqlite(p) => Tx::Lite(ta_db::begin_write(p).await?),
         Database::Postgres(p) => {
             let mut tx = p.begin().await?;
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
@@ -258,8 +258,16 @@ impl Listener<'_> {
         }
         match excluded.len() {
             0 => {}
-            1 => ta_say::err!("1 stored chat is excluded and gets no live messages"),
-            n => ta_say::err!("{n} stored chats are excluded and get no live messages"),
+            1 => ta_say::say!(
+                Info,
+                "listener",
+                "1 stored chat is excluded and gets no live messages"
+            ),
+            n => ta_say::say!(
+                Info,
+                "listener",
+                "{n} stored chats are excluded and get no live messages"
+            ),
         }
         tracked.extend(&followed);
         self.tracked = tracked;
@@ -410,7 +418,9 @@ impl Listener<'_> {
             None | Some("") => Window::default(),
             Some(raw) => Window::decode(raw).unwrap_or_else(|| {
                 // The key names its account; the chat stays out of the log.
-                eprintln!(
+                ta_say::say!(
+                    Warn,
+                    "listener",
                     "Replacing an unreadable deletion limiter row (listener:deletion:{a}:*)."
                 );
                 Window::default()

@@ -16,6 +16,7 @@ ta-config = { path = "../ta-config" }
 ta-db = { path = "../ta-db" }
 ta-media = { path = "../ta-media" }
 ta-messages = { path = "../ta-messages" }
+ta-say = { path = "../ta-say" }
 ta-telegram = { path = "../ta-telegram" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }

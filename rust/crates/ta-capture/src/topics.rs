@@ -4,7 +4,7 @@ use crate::{Store, TelegramClient, mapping, transport::Source};
 use chrono::{NaiveDateTime, Utc};
 use ta_backup::Result;
 use ta_db::Database;
-use ta_db::Stamp;
+use ta_db::{Stamp, begin_write};
 use ta_telegram::{PeerRef, tl::enums as e};
 
 impl Store {
@@ -41,6 +41,7 @@ impl Store {
             is_closed=0,is_pinned=0,is_hidden=0,updated_at=excluded.updated_at";
         let now = Utc::now().naive_utc();
         with_pool!(self.db, pool, {
+            let mut tx = begin_write(pool).await?;
             sqlx::query(SQL)
                 .bind(self.account)
                 .bind(chat)
@@ -48,8 +49,9 @@ impl Store {
                 .bind(title)
                 .bind(Stamp(date))
                 .bind(Stamp(now))
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         });
         Ok(())
     }
@@ -69,7 +71,11 @@ impl<S: Source> TelegramClient<'_, S> {
         }
         // Release the database connection before asking for any root messages.
         let Ok(ids) = self.store.topic_ids(chat).await else {
-            eprintln!("Could not read forum topic IDs for inference.");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Could not read forum topic IDs for inference."
+            );
             return;
         };
         for id in ids {

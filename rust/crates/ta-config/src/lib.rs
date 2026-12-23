@@ -84,7 +84,7 @@ impl From<io::Error> for ConfigError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
 pub enum LogLevel {
     NotSet,
     Debug,
@@ -583,52 +583,74 @@ impl Config {
     }
 
     /// Redacted messages for capture processes, independent of the logging backend.
-    pub fn summary(&self) -> Vec<String> {
-        let mut lines = vec!["Configuration loaded successfully".into()];
+    /// Each has the level 9.16.0 gives it.
+    pub fn summary(&self) -> Vec<(LogLevel, String)> {
+        let mut lines = vec![(LogLevel::Info, "Configuration loaded successfully".into())];
         if self.indexed_accounts {
-            lines.push(format!(
-                "Multi-account capture with {} configured accounts",
-                self.accounts.len()
+            lines.push((
+                LogLevel::Info,
+                format!(
+                    "Multi-account capture with {} configured accounts",
+                    self.accounts.len()
+                ),
             ));
         }
         if self.indexed_accounts {
             for account in &self.accounts {
                 if account.filters.whitelist_mode() {
-                    lines.push(format!(
-                        "WHITELIST restricts account {} to {} chats",
-                        account.index,
-                        account.filters.chat_ids.len()
+                    lines.push((
+                        LogLevel::Info,
+                        format!(
+                            "WHITELIST restricts account {} to {} chats",
+                            account.index,
+                            account.filters.chat_ids.len()
+                        ),
                     ));
                 }
             }
         } else if self.filters.whitelist_mode() {
-            lines.push(format!(
-                "WHITELIST restricts capture to {} chats",
-                self.filters.chat_ids.len()
+            lines.push((
+                LogLevel::Info,
+                format!(
+                    "WHITELIST restricts capture to {} chats",
+                    self.filters.chat_ids.len()
+                ),
             ));
         }
         if self.sync_deletions_edits {
             let days = self.sync_deletions_edits_window();
-            lines.push(if days > 0. {
-                format!("SYNC_DELETIONS_EDITS checks the last {days} days")
-            } else {
-                "SYNC_DELETIONS_EDITS checks ALL messages".into()
-            });
+            lines.push((
+                LogLevel::Warning,
+                if days > 0. {
+                    format!("SYNC_DELETIONS_EDITS checks the last {days} days")
+                } else {
+                    "SYNC_DELETIONS_EDITS checks ALL messages".into()
+                },
+            ));
             let budget = self.sync_deletions_edits_older_budget();
             if budget > 0 {
-                lines.push(format!("SYNC_DELETIONS_EDITS_OLDER_PER_RUN={budget}"));
+                lines.push((
+                    LogLevel::Warning,
+                    format!("SYNC_DELETIONS_EDITS_OLDER_PER_RUN={budget}"),
+                ));
             }
         }
         if self.log_chat_titles {
-            lines.push("LOG_CHAT_TITLES exposes chat titles and replay identifiers in logs".into());
+            lines.push((
+                LogLevel::Warning,
+                "LOG_CHAT_TITLES exposes chat titles and replay identifiers in logs".into(),
+            ));
         }
         if self.verify_media {
-            lines.push("VERIFY_MEDIA enabled".into());
+            lines.push((LogLevel::Info, "VERIFY_MEDIA enabled".into()));
         }
         if self.media.parallel_download_enabled {
-            lines.push(format!(
-                "PARALLEL_DOWNLOAD enabled with {} connections",
-                self.media.parallel_download_connections
+            lines.push((
+                LogLevel::Info,
+                format!(
+                    "PARALLEL_DOWNLOAD enabled with {} connections",
+                    self.media.parallel_download_connections
+                ),
             ));
         }
         if self.transcription.enabled {
@@ -637,61 +659,76 @@ impl Config {
             } else {
                 "server configured"
             };
-            lines.push(format!("TRANSCRIPTION enabled, {status}"));
+            lines.push((LogLevel::Info, format!("TRANSCRIPTION enabled, {status}")));
         } else {
-            lines.push("TRANSCRIPTION disabled".into());
+            lines.push((LogLevel::Info, "TRANSCRIPTION disabled".into()));
         }
         if self.follow_chat_migrations {
-            lines.push("FOLLOW_CHAT_MIGRATIONS enabled".into());
+            lines.push((LogLevel::Info, "FOLLOW_CHAT_MIGRATIONS enabled".into()));
         }
         if !self.viewer.display_chat_ids.is_empty() {
-            lines.push(format!(
-                "Viewer restricted to {} chats",
-                self.viewer.display_chat_ids.len()
+            lines.push((
+                LogLevel::Info,
+                format!(
+                    "Viewer restricted to {} chats",
+                    self.viewer.display_chat_ids.len()
+                ),
             ));
         }
         if self.exclude_delete_existing {
-            lines.push("EXCLUDE_DELETE_EXISTING deletes excluded archive rows and files".into());
+            lines.push((
+                LogLevel::Warning,
+                "EXCLUDE_DELETE_EXISTING deletes excluded archive rows and files".into(),
+            ));
         }
         if self.media.skip_media_delete_existing {
-            lines.push("SKIP_MEDIA_DELETE_EXISTING deletes existing skipped media".into());
+            lines.push((
+                LogLevel::Info,
+                "SKIP_MEDIA_DELETE_EXISTING deletes existing skipped media".into(),
+            ));
         }
         if self.media.youtube_videos_delete_existing {
-            let notice = if self.media.download_youtube_videos {
-                "YOUTUBE_VIDEOS_DELETE_EXISTING ignored while DOWNLOAD_YOUTUBE_VIDEOS is enabled"
+            lines.push(if self.media.download_youtube_videos {
+                (LogLevel::Warning, "YOUTUBE_VIDEOS_DELETE_EXISTING ignored while DOWNLOAD_YOUTUBE_VIDEOS is enabled".into())
             } else {
-                "YOUTUBE_VIDEOS_DELETE_EXISTING deletes saved YouTube previews"
-            };
-            lines.push(notice.into());
+                (LogLevel::Info, "YOUTUBE_VIDEOS_DELETE_EXISTING deletes saved YouTube previews".into())
+            });
         }
         if let Some(proxy) = &self.telegram_proxy {
-            lines.push(format!("Telegram proxy enabled {proxy:?}"));
+            lines.push((LogLevel::Info, format!("Telegram proxy enabled {proxy:?}")));
         }
         lines
     }
 
     /// Additional diagnostics only for a scheduler or standalone listener.
-    pub fn listener_summary(&self) -> Vec<String> {
+    pub fn listener_summary(&self) -> Vec<(LogLevel, String)> {
         let mut lines = vec![];
         let listener = &self.listener;
         if listener.enable_listener {
-            lines.push(format!(
+            lines.push((LogLevel::Info, format!(
                 "ENABLE_LISTENER enabled, LISTEN_EDITS={}, LISTEN_NEW_MESSAGES={}, LISTEN_CHAT_ACTIONS={}",
                 listener.listen_edits, listener.listen_new_messages, listener.listen_chat_actions
-            ));
-            lines.push(
-                if !listener.listen_deletions {
-                    "LISTEN_DELETIONS=false, archive protected"
-                } else if listener.deletion_mode == DeletionMode::Hard {
-                    "LISTEN_DELETIONS enabled, DELETION_MODE=hard removes messages"
-                } else {
-                    "LISTEN_DELETIONS enabled, DELETION_MODE=soft marks messages deleted"
-                }
-                .into(),
-            );
-            lines.push(format!(
-                "Mass deletion protection limits {} deletions in {}s",
-                listener.mass_operation_threshold, listener.mass_operation_window_seconds
+            )));
+            let (level, deletions) = if !listener.listen_deletions {
+                (LogLevel::Info, "LISTEN_DELETIONS=false, archive protected")
+            } else if listener.deletion_mode == DeletionMode::Hard {
+                (
+                    LogLevel::Warning,
+                    "LISTEN_DELETIONS enabled, DELETION_MODE=hard removes messages",
+                )
+            } else {
+                (
+                    LogLevel::Warning,
+                    "LISTEN_DELETIONS enabled, DELETION_MODE=soft marks messages deleted",
+                )
+            };
+            lines.push((level, deletions.into()));
+            lines.push((
+                LogLevel::Info,
+                format!(
+                    "Mass deletion protection limits {} deletions in {}s",
+                    listener.mass_operation_threshold, listener.mass_operation_window_seconds
+                ),
             ));
         }
         let hook = &self.event_webhook;
@@ -702,27 +739,37 @@ impl Config {
                 0 => String::new(),
                 n => format!(", restricted to {n} chat(s)"),
             };
-            lines.push(format!(
-                "EVENT_WEBHOOK enabled - {} on {}{restriction}",
-                hook.method,
-                events.join(", ")
+            lines.push((
+                LogLevel::Info,
+                format!(
+                    "EVENT_WEBHOOK enabled - {} on {}{restriction}",
+                    hook.method,
+                    events.join(", ")
+                ),
             ));
             if !listener.enable_listener {
-                lines.push("EVENT_WEBHOOK_ENABLED has no effect with ENABLE_LISTENER=false".into());
+                lines.push((
+                    LogLevel::Warning,
+                    "EVENT_WEBHOOK_ENABLED has no effect with ENABLE_LISTENER=false".into(),
+                ));
             } else {
                 if hook.events.contains("message_deleted") && !listener.listen_deletions {
-                    lines.push(
+                    lines.push((
+                        LogLevel::Warning,
                         "message_deleted webhooks cannot fire with LISTEN_DELETIONS=false".into(),
-                    );
+                    ));
                 }
                 if hook.events.contains("message_edited") && !listener.listen_edits {
-                    lines
-                        .push("message_edited webhooks cannot fire with LISTEN_EDITS=false".into());
+                    lines.push((
+                        LogLevel::Warning,
+                        "message_edited webhooks cannot fire with LISTEN_EDITS=false".into(),
+                    ));
                 }
                 if hook.events.contains("message_new") && !listener.listen_new_messages {
-                    lines.push(
+                    lines.push((
+                        LogLevel::Warning,
                         "message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false".into(),
-                    );
+                    ));
                 }
             }
         }

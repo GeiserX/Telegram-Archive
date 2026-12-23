@@ -15,6 +15,7 @@ ta-backup = { path = "../ta-backup" }
 ta-clock = { path = "../ta-clock" }
 ta-config = { path = "../ta-config" }
 ta-db = { path = "../ta-db" }
+ta-say = { path = "../ta-say" }
 ta-telegram = { path = "../ta-telegram" }
 tempfile = "3"
 thiserror = "2"

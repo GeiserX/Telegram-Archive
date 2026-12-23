@@ -14,7 +14,14 @@ use ta_telegram::{
 macro_rules! execute {
     ($db:expr, $sql:expr $(, $arg:expr)* $(,)?) => {
         match $db {
-            Database::Sqlite(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await.map(|r|r.rows_affected()),
+            Database::Sqlite(pool) => {
+                let query = sqlx::query::<sqlx::Sqlite>($sql)$(.bind($arg))*;
+                async {
+                    let mut tx = ta_db::begin_write(pool).await?;
+                    let done = query.execute(&mut *tx).await?;
+                    tx.commit().await.map(|()| done.rows_affected())
+                }.await
+            }
             Database::Postgres(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await.map(|r|r.rows_affected()),
         }
     };
@@ -96,13 +103,23 @@ pub(crate) async fn maintain(
     let extensions = ta_media_db::repair_media_extensions(db, root)
         .await
         .map_err(|_| Failure::failed("Media extension repair failed."))?;
-    for (pass, count) in [
-        ("Shared media migration", migration.deferred),
-        ("Media extension repair", extensions.deferred),
-    ] {
-        if count != 0 {
-            writeln!(err, "{pass} deferred {count} item(s).")?;
-        }
+    if migration.deferred != 0 {
+        ta_say::say_to!(
+            err,
+            Warn,
+            "migrate_shared_media",
+            "Shared media migration deferred {} item(s).",
+            migration.deferred
+        )?;
+    }
+    if extensions.deferred != 0 {
+        ta_say::say_to!(
+            err,
+            Warn,
+            "repair_media_extensions",
+            "Media extension repair deferred {} item(s).",
+            extensions.deferred
+        )?;
     }
     Ok(())
 }
@@ -152,8 +169,10 @@ async fn cleanup(
         kept += usize::from(has_media);
     }
     if kept > 0 {
-        ta_say::err!(
-            "WARNING: SKIP_MEDIA_DELETE_EXISTING kept media for {kept} skipped chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "SKIP_MEDIA_DELETE_EXISTING kept media for {kept} skipped chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
         );
     }
     // Capture already applied the account's filters. Defer inaccessible
@@ -177,7 +196,11 @@ async fn cleanup(
         .failed;
     }
     if failed > 0 {
-        ta_say::err!("Media cleanup could not remove {failed} item(s).");
+        ta_say::say!(
+            Warn,
+            "telegram_backup",
+            "Media cleanup could not remove {failed} item(s)."
+        );
     }
     Ok(())
 }
@@ -207,7 +230,11 @@ pub async fn sweep(
                 .map_err(|_| ta_backup::Error::Storage)?
                 .failed;
         if failed > 0 {
-            ta_say::err!("Media cleanup could not remove {failed} item(s).");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Media cleanup could not remove {failed} item(s)."
+            );
         }
     }
     let index = scope.account.index;
@@ -231,9 +258,15 @@ pub async fn sweep(
     if cfg.verify_media {
         let r = verify::run(&db, &reader, cfg, report.account_id, skip).await?;
         if r.media_root_not_visible {
-            ta_say::err!("Media verification skipped because the media directory is unavailable.");
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Media verification skipped because the media directory is unavailable."
+            );
         } else {
-            ta_say::err!(
+            ta_say::say!(
+                Info,
+                "telegram_backup",
                 "Media verification checked {}, restored {}, downloaded {}, failed {}, queued {}, queue errors {}.",
                 r.checked,
                 r.restored,
@@ -484,8 +517,10 @@ async fn turns(
     for &i in indexes {
         match turn(i, &mut *err).await {
             Ok(Turn::Unresumed) => {
-                writeln!(
+                ta_say::say_to!(
                     err,
+                    Error,
+                    "telegram_backup",
                     "Account {i}: could not resume an authorized Telegram account."
                 )?;
                 failed += 1;
@@ -498,11 +533,11 @@ async fn turns(
             Err(Failure::Closed) => return Err(Failure::Closed),
             Err(failure) if indexes.len() == 1 => return Err(failure),
             Err(Failure::Failed(message) | Failure::Refused(message)) => {
-                writeln!(err, "Account {i}: {message}")?;
+                ta_say::say_to!(err, Error, "telegram_backup", "Account {i}: {message}")?;
                 failed += 1;
             }
             Err(_) => {
-                writeln!(err, "Account {i}: failed.")?;
+                ta_say::say_to!(err, Error, "telegram_backup", "Account {i}: failed.")?;
                 failed += 1;
             }
         }
@@ -527,7 +562,12 @@ fn settle(
 ) -> HandlerResult<Turn> {
     if flooded {
         if !shut {
-            let _ = writeln!(err, "Account {i}: Account shutdown failed.");
+            let _ = ta_say::say_to!(
+                err,
+                Warn,
+                "telegram_backup",
+                "Account {i}: Account shutdown failed."
+            );
         }
         result?;
         return Ok(Turn::Stop);
@@ -560,7 +600,12 @@ async fn each_account(
             let result: HandlerResult<bool> = async {
                 let Some(account) = owner(db, client.me().id()).await.map_err(database_error)?
                 else {
-                    writeln!(err, "No archive for an authorized account.")?;
+                    ta_say::say_to!(
+                        err,
+                        Error,
+                        "telegram_backup",
+                        "No archive for an authorized account."
+                    )?;
                     return Ok(false);
                 };
                 let source = client.backup();

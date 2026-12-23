@@ -78,7 +78,7 @@ impl Avatar {
         save: impl Fn(Download, PathBuf) -> F,
     ) {
         if let Err(e) = self.download(root, chat, save).await {
-            eprintln!("Could not download an avatar: {e}");
+            ta_say::say!(Warn, "telegram_backup", "Could not download an avatar: {e}");
         }
     }
 
@@ -307,7 +307,7 @@ impl Capture<'_> {
         }
         match self.db {
             Database::Sqlite(p) => record!(
-                p.begin_with("BEGIN IMMEDIATE").await?,
+                ta_db::begin_write(p).await?,
                 "",
                 ta_db::Stamp(ta_clock::now().naive_utc())
             ),

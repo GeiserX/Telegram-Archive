@@ -92,8 +92,10 @@ impl Queue {
     fn report(&mut self) {
         let skipped = std::mem::take(&mut self.skipped);
         if skipped > 0 {
-            ta_say::err!(
-                "WARNING: {skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
+            ta_say::say!(
+                Warn,
+                "listener",
+                "{skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
             );
         }
     }

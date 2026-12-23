@@ -366,8 +366,8 @@ impl<'a> Listener<'a> {
             None => msg.metadata_kind(),
         };
         match indicator {
-            Some(kind) => ta_say::err!("{line} [{kind}]"),
-            None => ta_say::err!("{line}"),
+            Some(kind) => ta_say::say!(Info, "listener", "{line} [{kind}]"),
+            None => ta_say::say!(Info, "listener", "{line}"),
         }
     }
 

@@ -71,7 +71,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 **Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 and 9.15.1 take `.tg-archive.lock` in the session folder while they run. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while one of them runs. After the import, 10.0 cannot detect a 9.15.x that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second logs the wait once and waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
-On Unix, mode `0700` for each native store directory and `0600` for its files are recommended. Version 10.0 sets these modes on creation. It also checks existing SQLite WAL, shared-memory and journal files. One log line lists each path it tightened and the old and new modes. If the store belongs to another user or the mount ignores chmod, it continues and logs this warning once per store, with `{path}` replaced by the store path. `WARNING: Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600.`
+On Unix, mode `0700` for each native store directory and `0600` for its files are recommended. Version 10.0 sets these modes on creation. It also checks existing SQLite WAL, shared-memory and journal files. One log line lists each path it tightened and the old and new modes. If the store belongs to another user or the mount ignores chmod, it continues and logs this warning once per store, with `{path}` replaced by the store path. `Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600.`
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
@@ -202,7 +202,7 @@ docker compose logs telegram-backup | grep -E 'Database schema is up to date|Cap
 
 Starting both services together is not safe during the upgrade, whichever service reaches the database first. If the viewer reaches a SQLite database first, `docker compose up -d --wait` returns at once and the viewer looks healthy, but writes such as logins can hang up to `DATABASE_TIMEOUT` or fail until the migration ends. If the backup takes the database first, when a viewer startup operation is still running after 15 seconds, the viewer logs `Viewer startup pending (15s elapsed, database operation in progress)` and updates the elapsed time every 15 seconds. Shorter operations can finish silently. Once the database reports contention (for SQLite, when `DATABASE_TIMEOUT` expires), the viewer logs `Waiting for the backup to finish the database migration…` with the elapsed time and the database error code. It retries automatically. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
 
-Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log.
+Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. With `LOG_LEVEL=WARNING` or higher, `Capture mode` does not appear, so wait only for `Database schema is up to date.`
 
 ```bash
 docker compose up -d telegram-viewer
@@ -263,7 +263,7 @@ To return to 10.0 later, stop 9.x first, as in [step 1](#record-100). Returning 
     docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
     ```
 
-    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. The container is healthy while a long migration works, so `--wait` can return before it ends. Until both lines appear, follow the log with `docker compose logs -f telegram-backup`.
+    Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. With `LOG_LEVEL=WARNING` or higher, `Capture mode` does not appear, so wait only for `Database schema is up to date.` The container is healthy while a long migration works, so `--wait` can return before it ends. Until both lines appear, follow the log with `docker compose logs -f telegram-backup`.
 
     ```bash
     docker compose up -d telegram-viewer

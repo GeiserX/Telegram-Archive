@@ -6,7 +6,7 @@ use crate::Store;
 use std::{collections::HashSet, io, path::Path};
 use ta_backup::Result;
 use ta_config::{AccountScopedConfig, ExactExclusion};
-use ta_db::Database;
+use ta_db::{Database, begin_write};
 use tokio::fs;
 
 impl Catalog {
@@ -34,7 +34,9 @@ impl Catalog {
             return;
         }
         if !config.base.exclude_delete_existing {
-            eprintln!(
+            ta_say::say!(
+                Info,
+                "telegram_backup",
                 "Keeping archived data for {} explicitly excluded chat(s).",
                 self.excluded.len()
             );
@@ -42,14 +44,18 @@ impl Catalog {
         }
         let kept = self.excluded.len() - self.exact_exclusions.len();
         if kept > 0 {
-            eprintln!(
-                "WARNING: EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "EXCLUDE_DELETE_EXISTING kept data for {kept} excluded chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
             );
         }
         if self.exact_exclusions.is_empty() {
             return;
         }
-        eprintln!(
+        ta_say::say!(
+            Info,
+            "telegram_backup",
             "Removing archived data for {} explicitly excluded chat(s).",
             self.exact_exclusions.len()
         );
@@ -61,11 +67,19 @@ impl Catalog {
                         .await
                         .is_err()
                     {
-                        eprintln!("Could not finish excluded chat file cleanup.");
+                        ta_say::say!(
+                            Error,
+                            "telegram_backup",
+                            "Could not finish excluded chat file cleanup."
+                        );
                     }
                 }
                 Ok(None) => (),
-                Err(_) => eprintln!("Could not delete an excluded chat."),
+                Err(_) => ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Could not delete an excluded chat."
+                ),
             }
         }
     }
@@ -163,7 +177,7 @@ async fn delete_rows(store: &Store, chat: ExactExclusion) -> Result<Option<Vec<S
         }};
     }
     match &store.db {
-        Database::Sqlite(p) => purge!(p.begin_with("BEGIN IMMEDIATE").await?, ""),
+        Database::Sqlite(p) => purge!(begin_write(p).await?, ""),
         Database::Postgres(p) => purge!(p.begin().await?, " FOR UPDATE"),
     }
 }

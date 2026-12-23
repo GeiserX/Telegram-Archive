@@ -102,6 +102,15 @@ macro_rules! with_pool {
             ta_db::Database::Postgres($pool) => $body,
         }
     };
+    // One write, see [`ta_db::begin_write`].
+    ($db:expr, write $tx:ident, $body:expr) => {
+        with_pool!($db, pool, {
+            let mut $tx = ta_db::begin_write(pool).await?;
+            let done = $body;
+            $tx.commit().await?;
+            done
+        })
+    };
 }
 
 pub mod avatar;

@@ -569,7 +569,7 @@ impl Pass<'_> {
         }
         match self.db {
             Database::Sqlite(pool) => {
-                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                let mut tx = ta_db::begin_write(pool).await?;
                 apply!(tx);
             }
             Database::Postgres(pool) => {
@@ -986,7 +986,9 @@ impl Pass<'_> {
                 .push(row);
         }
         if report.capped != 0 {
-            ta_say::err!(
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
                 "{} media file(s) reached MEDIA_MAX_DOWNLOAD_ATTEMPTS ({}).",
                 report.capped,
                 self.cfg.media.max_media_download_attempts
@@ -1066,7 +1068,9 @@ pub(super) async fn run(
     };
     let r = pass.drain(reader, index).await?;
     if r.oversize + r.filtered + r.cleared > 0 {
-        ta_say::err!(
+        ta_say::say!(
+            Info,
+            "telegram_backup",
             "Media skip reasons changed: {} oversize, {} filtered, {} cleared.",
             r.oversize,
             r.filtered,
@@ -1074,7 +1078,9 @@ pub(super) async fn run(
         );
     }
     if r.downloaded + r.failed + r.skipped > 0 || r.twins > 0 {
-        ta_say::err!(
+        ta_say::say!(
+            Info,
+            "telegram_backup",
             "Pending media retry: {} downloaded, {} skipped, {} failed, {} duplicate row(s) removed.",
             r.downloaded,
             r.skipped,

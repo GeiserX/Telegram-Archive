@@ -41,9 +41,13 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
         if opts.get_socket().is_none() {
             return Err(Error::InvalidUrl);
         }
-        return Ok(opts);
+        return Ok(opts.extra_float_digits(None));
     }
-    PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
+    // SQLx asks for extra_float_digits at the start of a connection. PgBouncer
+    // refuses that in its default configuration, and 9.x never asked.
+    PgConnectOptions::from_str(&format!("postgresql://{rest}"))
+        .map(|opts| opts.extra_float_digits(None))
+        .map_err(|_| Error::InvalidUrl)
 }
 
 /// Split the userinfo the way 9.x did, through SQLAlchemy 2.0's `make_url`
@@ -614,6 +618,20 @@ fn a_question_mark_in_a_word_password_keeps_the_9x_split() {
     let opts = postgres_options("postgresql://user:p?ss@db.invalid/db").unwrap();
     assert_eq!(opts.get_host(), "db.invalid");
     assert!(format!("{opts:?}").contains(r#"password: Some("p?ss")"#));
+}
+
+/// PgBouncer refuses a connection that asks for extra_float_digits.
+#[test]
+fn no_postgres_url_asks_for_extra_float_digits() {
+    for url in [
+        "postgresql://user:pw@db.invalid:5432/archive",
+        "postgresql+asyncpg://user@db.invalid/archive?ssl=require",
+        "postgresql:///archive?host=/tmp/pg&user=test",
+        "postgresql+asyncpg://test:pw@/archive?host=%2Ftmp%2Fpg",
+    ] {
+        let opts = format!("{:?}", postgres_options(url).unwrap());
+        assert!(opts.contains("extra_float_digits: None"), "{url}: {opts}");
+    }
 }
 
 #[test]
