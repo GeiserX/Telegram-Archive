@@ -333,6 +333,7 @@ async fn replay_reports_zero_new_messages() {
 
 // The connection is lost while the map previews of a stored batch are made: in
 // the middle of the chat, then after its last batch. The second try makes them.
+// If it loses the connection too, the chat still counts: its messages are stored.
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "needs initdb, pg_ctl and pg_trgm"]
@@ -343,9 +344,9 @@ async fn a_second_try_makes_the_map_previews_that_still_wait_on_postgres() {
         unreachable!()
     };
     sqlx::raw_sql(
-        "CREATE SEQUENCE cuts;
+        "CREATE SEQUENCE cuts MINVALUE 0 START 1;
         CREATE FUNCTION cut() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
-            IF nextval(''cuts'')=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+            IF nextval(''cuts'')<=1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
             RETURN NEW; END';
         CREATE TRIGGER cut BEFORE UPDATE ON media FOR EACH ROW
             WHEN (NEW.message_id=1) EXECUTE FUNCTION cut()",
@@ -354,7 +355,16 @@ async fn a_second_try_makes_the_map_previews_that_still_wait_on_postgres() {
     .await
     .unwrap();
     let cfg = Config::from_map([("BACKUP_PATH", root.path().to_str().unwrap())]).unwrap();
-    for (index, last) in [(1, Some(3)), (2, None)] {
+    for (index, last, previews) in [(1, Some(3), 2), (2, None, 2), (3, None, 0)] {
+        // The last chat is cut in both tries.
+        sqlx::query(if previews == 0 {
+            "ALTER SEQUENCE cuts RESTART WITH 0"
+        } else {
+            "ALTER SEQUENCE cuts RESTART"
+        })
+        .execute(pool)
+        .await
+        .unwrap();
         let owner = OWNER + i64::from(index);
         let a = Archive::open(db.clone(), cfg.media_path.clone(), owner, index, "A")
             .await
@@ -368,7 +378,10 @@ async fn a_second_try_makes_the_map_previews_that_still_wait_on_postgres() {
         let mut c = client(scripted(rows), &db, a.account_id(), &cfg);
         let report = c.run(&a).await.unwrap();
         assert_eq!(c.source.starts.lock().unwrap().len(), 2, "{last:?}");
-        assert_eq!((report.dialogs, report.completed), (1, vec![CHAT]));
+        assert_eq!(
+            (report.dialogs, report.completed, report.unfinished),
+            (1, vec![CHAT], vec![])
+        );
         assert_eq!(
             cursor(&db, a.account_id()).await,
             i64::from(last.unwrap_or(2))
@@ -381,11 +394,7 @@ async fn a_second_try_makes_the_map_previews_that_still_wait_on_postgres() {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(stored, (read, 2), "{last:?}");
-        sqlx::query("ALTER SEQUENCE cuts RESTART")
-            .execute(pool)
-            .await
-            .unwrap();
+        assert_eq!(stored, (read, previews), "{last:?}");
     }
 }
 

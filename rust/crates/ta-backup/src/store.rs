@@ -1139,6 +1139,8 @@ impl Archive {
                     .await?
             }
         };
+        // Until the commit, a failure clears the mark of the backup before this.
+        *stamp = stored.as_ref().map(|(v,)| v.clone());
         let mut started = now;
         if let Some((v,)) = &stored
             && let Ok(last) = Time::parse_from_str(v.trim_end_matches('Z'), "%FT%T%.f")
