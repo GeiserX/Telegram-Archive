@@ -1236,11 +1236,25 @@ impl Pass<'_> {
                                 Err(e) => Err(e.into()),
                             },
                         };
+                        // A refused value costs its own row one attempt, as in 9.x
+                        // (telegram_backup.py:3098-3101).
+                        let done = match done {
+                            Err(CaptureError::Archive(ArchiveError::Refused(code))) => {
+                                let id = i64::from(*id);
+                                let log = "telegram_archive.telegram_backup";
+                                ta_backup::set_aside(log, "pending file", id, &code);
+                                let charged = self.charge(&row).await;
+                                report.failed += usize::from(charged.is_ok());
+                                charged.map_err(CaptureError::from)
+                            }
+                            done => done,
+                        };
                         // As in 9.x (telegram_backup.py:3103), an archive error
                         // costs the rest of this chat, never the next one. Each
                         // row counts once, so the finished ones stay as they are.
                         if let Err(CaptureError::Archive(
                             e @ (ArchiveError::Database
+                            | ArchiveError::Refused(_)
                             | ArchiveError::Storage
                             | ArchiveError::Io(_)),
                         )) = done
