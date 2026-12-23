@@ -386,6 +386,48 @@ async fn mixed_precision_orders_by_instant_then_id_across_pages() {
     );
 }
 
+// A date stored with a T sorts after every date of its day that has a space.
+#[tokio::test]
+async fn a_t_in_a_stored_date_hides_no_message() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO messages(account_id,chat_id,id,date,reply_to_top_id,is_pinned,is_outgoing) VALUES
+         (1,7,10,'2024-03-10 01:00:00',4,0,0),
+         (1,7,11,'2024-03-10T02:00:00.100000',4,0,0),
+         (1,7,12,'2024-03-10 03:00:00',4,0,0),
+         (1,7,13,'2024-03-10T04:00:00',4,0,0),
+         (1,7,14,'2024-03-10 05:00:00',4,0,0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    // The two halves of a jump to 11: the older one holds the target.
+    let older = "?topic_id=4&before_date=2024-03-10T02:00:00.100000&before_id=12";
+    assert_eq!(ids(&read(&viewer, older).await), [11, 10]);
+    let newer = "?topic_id=4&after_date=2024-03-10T02:00:00.100000&after_id=11";
+    assert_eq!(ids(&read(&viewer, newer).await), [14, 13, 12]);
+    // Backward from the newest message, page by page.
+    let mut path = "?topic_id=4&limit=2".to_owned();
+    let mut seen = Vec::new();
+    loop {
+        let page = read(&viewer, &path).await;
+        let Some(last) = page.as_array().unwrap().last() else {
+            break;
+        };
+        seen.extend(ids(&page));
+        path = format!(
+            "?topic_id=4&limit=2&before_date={}&before_id={}",
+            last["date"].as_str().unwrap(),
+            last["id"]
+        );
+    }
+    assert_eq!(seen, [14, 13, 12, 11, 10]);
+}
+
 #[tokio::test]
 async fn calendar_includes_bare_midnights_on_both_sides_of_dst() {
     let db = sqlite().await;
