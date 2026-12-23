@@ -2432,6 +2432,7 @@ mod tests {
     /// update_state.py:131-152. The account record comes from the real library.
     #[tokio::test]
     async fn a_dropped_replay_gives_its_range_and_names_a_channel_only_on_request() {
+        use sqlx::Connection as _;
         ta_say::log_archive("INFO");
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("long");
