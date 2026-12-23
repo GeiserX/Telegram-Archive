@@ -38,7 +38,7 @@ The native program reads environment variables and a local `.env` (or, when abse
 
 ## Data directory
 
-Set `BACKUP_PATH` to a writable, absolute archive path in both files. The backup also needs a private `SESSION_DIR`. The viewer needs no Telegram credentials. Without `BACKUP_PATH`, the backup uses `/data/backups`. To choose the folder for one command instead, put `--data-dir PATH` before the command. It then uses `PATH/backups` and `PATH/session`.
+Set `BACKUP_PATH` to a writable, absolute archive path in both files. The backup also needs a private `SESSION_DIR`. The viewer needs no Telegram credentials. Without `BACKUP_PATH`, the backup uses `/data/backups`. To choose the folder for one backup command instead, put `--data-dir PATH` before the command. It then uses `PATH/backups` and `PATH/session`. This option does not move a database whose place is set with `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH`. The viewer does not accept `--data-dir`. Set `BACKUP_PATH` for it.
 
 ## First run
 
