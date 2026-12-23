@@ -95,11 +95,50 @@ struct Request {
     reply: oneshot::Sender<Result<TempDir, Fetch>>,
 }
 
+/// 9.16.2's line for a file whose repair failed (telegram_backup.py:2878).
+fn failed(state: Fetch) -> Fetch {
+    ta_say::say!(
+        Warn,
+        "telegram_backup",
+        "Failed to re-download media for message"
+    );
+    state
+}
+
+/// A download that failed for a cause no other line gives
+/// (telegram_backup.py:5730 and :2878).
+fn broken(error: &Error) -> Fetch {
+    ta_say::say!(
+        Error,
+        "telegram_backup",
+        "Error downloading media: {}",
+        ta_capture::reason(error)
+    );
+    failed(match error {
+        Error::Rpc { .. } | Error::Invalid(_) => Fetch::Unavailable,
+        _ => Fetch::Failed,
+    })
+}
+
+/// These end the run, which reports them itself.
+fn fatal(error: &Error) -> bool {
+    matches!(error, Error::Stopped | Error::Unauthorized | Error::Store)
+}
+
+/// An error after the message was read. It costs the file, not its chat.
+fn lost(error: Error) -> ta_telegram::Result<Result<Fetched, Fetch>> {
+    if fatal(&error) {
+        return Err(error);
+    }
+    Ok(Err(broken(&error)))
+}
+
 // 9.14.2 re-downloads a verified file through `_process_media`
 // (telegram_backup.py:2844), which reaches the download loop of the archive
 // pass (:5416, :5471 -> :4962-4964). So MEDIA_REFRESH_MAX_ATTEMPTS bounds the
 // attempts and MEDIA_REFRESH_TIMEOUT_SECONDS bounds each fetch of the message
-// (:4898-4902).
+// (:4898-4902). A file that is not repaired has its lines here. An error is
+// one of [fatal], or the message was never read.
 async fn transfer(
     db: &Database,
     reader: &impl Transfer,
@@ -109,7 +148,7 @@ async fn transfer(
     message: i64,
 ) -> ta_telegram::Result<Result<Fetched, Fetch>> {
     let Ok(id) = i32::try_from(message) else {
-        return Ok(Err(Fetch::Unavailable));
+        return Ok(Err(failed(Fetch::Unavailable)));
     };
     let policy = &cfg.media;
     let limit = policy.get_max_media_size_bytes() as u64;
@@ -123,7 +162,10 @@ async fn transfer(
     let ids = [id];
     let time = download_limit(policy);
     let inside = policy.media_flood_sleep_threshold;
-    for attempt in 0..refresh.max_attempts {
+    let tries = refresh.max_attempts;
+    // The last attempt ended for a reason that a new reference can fix.
+    let mut stale = false;
+    for attempt in 0..tries {
         let name = match current {
             None => "get_messages",
             Some(_) => "_get_messages_once",
@@ -135,46 +177,78 @@ async fn transfer(
         let found = match read {
             Ok(Some(mut replies)) => Some(replies.remove(&id).flatten()),
             // The message was read before: this costs the file, not its chat.
-            Err(Error::Flood { .. }) if current.is_some() => return Ok(Err(Fetch::Failed)),
+            Err(Error::Flood { .. }) if current.is_some() => {
+                return Ok(Err(failed(Fetch::Failed)));
+            }
             Err(e) if current.is_some() && super::refresh_passes(&e) => None,
+            Err(e) if current.is_some() => return lost(e),
             Err(e) => return Err(e),
             Ok(None) => None,
         };
         let download = match (found, current.take()) {
             (Some(Some(m)), _) => {
-                let Some(media) = m.media else {
-                    return Ok(Err(Fetch::Unavailable));
-                };
-                let Some((file_id, download)) = attachment(&media, limit) else {
-                    return Ok(Err(Fetch::Unavailable));
-                };
-                // The download settings leave this file as it is.
-                if excluded(policy, row, &media) {
-                    return Ok(Err(Fetch::Unavailable));
-                }
-                // A database error leaves this file as it is, for the next run.
-                let same = matches_current(db, row, message, file_id).await;
-                if same.is_err() {
+                // Telethon reads an empty media as none.
+                let Some(media) = m.media.filter(|m| !matches!(m, e::MessageMedia::Empty)) else {
                     ta_say::say!(
                         Warn,
                         "telegram_backup",
-                        "Media verification could not check a file: archive database operation failed"
+                        "Message no longer has media - cannot recover"
                     );
-                }
-                if download.expected_bytes.is_some_and(|n| n > limit) || !same.unwrap_or(false) {
                     return Ok(Err(Fetch::Unavailable));
+                };
+                let Some((file_id, download)) = attachment(&media, limit) else {
+                    return Ok(Err(failed(Fetch::Unavailable)));
+                };
+                // The download settings leave this file as it is.
+                if excluded(policy, row, &media) {
+                    return Ok(Err(failed(Fetch::Unavailable)));
+                }
+                // A database error leaves this file as it is, for the next run.
+                let same = match matches_current(db, row, message, file_id).await {
+                    Ok(same) => same,
+                    Err(e) => {
+                        ta_say::say!(
+                            Error,
+                            "telegram_backup",
+                            "Error re-downloading media for message: {}",
+                            ta_backup::Error::from(e)
+                        );
+                        return Ok(Err(Fetch::Unavailable));
+                    }
+                };
+                if download.expected_bytes.is_some_and(|n| n > limit) || !same {
+                    return Ok(Err(failed(Fetch::Unavailable)));
+                }
+                if stale {
+                    ta_capture::refreshed(true, attempt, tries);
                 }
                 thumb = video_thumb(&row.kind, &media);
                 download
             }
             // The first read found no message: nothing to verify against.
-            (Some(None), None) => return Ok(Err(Fetch::Unavailable)),
+            (Some(None), None) => {
+                ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Message was deleted - cannot recover media"
+                );
+                return Ok(Err(Fetch::Unavailable));
+            }
             // The first read missed its deadline.
             (None, None) => continue,
-            (_, Some(old)) => old,
+            (_, Some(old)) => {
+                if stale {
+                    ta_capture::refreshed(false, attempt, tries);
+                }
+                old
+            }
         };
+        stale = false;
         let download = &*current.insert(download);
-        let dir = tempfile::tempdir_in(&cfg.media_path)?;
+        let dir = match tempfile::tempdir_in(&cfg.media_path) {
+            Ok(dir) => dir,
+            Err(e) => return lost(e.into()),
+        };
         let path = dir.path().join("media");
         let options = DownloadOptions {
             parallel: parallel(policy),
@@ -186,22 +260,36 @@ async fn transfer(
         .await
         {
             Ok(Some(FileOutcome::Saved { .. })) => return Ok(Ok((dir, thumb))),
-            Ok(Some(FileOutcome::Exists)) => return Ok(Err(Fetch::Failed)),
-            Ok(None) | Err(Error::RefreshFile | Error::Size | Error::Short) => continue,
-            // The next attempt reads the message again for a new location.
-            // 9.x waits before it, never after the last attempt
-            // (telegram_backup.py:5043-5065).
-            Err(e) if e.is_media_location() => {
-                if attempt + 1 < refresh.max_attempts {
+            Ok(Some(FileOutcome::Exists)) => return Ok(Err(failed(Fetch::Failed))),
+            Ok(None) => {
+                ta_capture::timed_out(policy.download_timeout_seconds, attempt + 1, tries);
+            }
+            Err(Error::Short) => ta_capture::stopped_early(attempt + 1, tries),
+            Err(Error::Size) if attempt + 1 < tries => {}
+            // The next attempt reads the message again for a new location or
+            // reference. For a location 9.x waits before it, never after the
+            // last attempt (telegram_backup.py:5043-5065).
+            Err(e) if ta_capture::refreshable(&e) => {
+                if attempt + 1 == tries {
+                    ta_capture::unavailable(&e, tries);
+                } else if e.is_media_location() {
                     tokio::time::sleep(refresh.location_wait(attempt)).await;
                 }
+                stale = true;
             }
             // As in 9.x (telegram_backup.py:2878-2881), it costs this file.
-            Err(Error::Flood { .. }) => return Ok(Err(Fetch::Failed)),
-            Err(e) => return Err(e),
+            Err(Error::Flood { .. }) => return Ok(Err(failed(Fetch::Failed))),
+            Err(e) => return lost(e),
         }
     }
-    Ok(Err(Fetch::Failed))
+    match current {
+        // Each attempt above has its line.
+        Some(_) => Ok(Err(failed(Fetch::Failed))),
+        // MEDIA_REFRESH_MAX_ATTEMPTS=0 (telegram_backup.py:5190).
+        None if tries == 0 => lost(Error::RefreshFile),
+        // No read of the message was answered in time.
+        None => Err(Error::Disconnected),
+    }
 }
 
 /// The staged download, and Telegram's own thumbnail of the attachment that
@@ -234,6 +322,9 @@ struct Telegram<'a> {
     refresh: &'a RefreshPolicy,
     /// Chats whose messages Telegram refused with a long FloodWait.
     flooded: Ids,
+    /// Chats whose messages could not be read. Each one has one line, as in
+    /// 9.x, which reads the messages of a chat together.
+    warned: Ids,
     failure: Option<Error>,
 }
 
@@ -245,24 +336,35 @@ impl Fetcher for Telegram<'_> {
         }
         match transfer(self.db, self.reader, self.cfg, self.refresh, row, message).await {
             Ok(result) => result,
-            // 9.x reads the messages of a chat together, so its other files fail
-            // too, and the next chat goes on (telegram_backup.py:2791-2797).
-            Err(e @ Error::Flood { .. }) => {
-                ta_say::say!(
-                    Warn,
-                    "telegram_backup",
-                    "Cannot access chat for media verification: {}",
-                    ta_capture::reason(&e)
-                );
-                self.flooded.insert(row.chat_id);
-                Err(Fetch::Unavailable)
-            }
-            Err(e @ (Error::Stopped | Error::Unauthorized | Error::Store)) => {
+            Err(e) if fatal(&e) => {
                 self.failure = Some(e);
                 Err(Fetch::Unavailable)
             }
-            Err(Error::Rpc { .. } | Error::Invalid(_)) => Err(Fetch::Unavailable),
-            Err(_) => Err(Fetch::Failed),
+            Err(e) => Err(self.unread(row.chat_id, &e)),
+        }
+    }
+}
+
+impl Telegram<'_> {
+    /// The message of a file in `chat` could not be read.
+    fn unread(&mut self, chat: i64, error: &Error) -> Fetch {
+        if self.warned.insert(chat) {
+            ta_say::say!(
+                Warn,
+                "telegram_backup",
+                "Cannot access chat for media verification: {}",
+                ta_capture::reason(error)
+            );
+        }
+        match error {
+            // 9.x reads the messages of a chat together, so its other files
+            // fail too, and the next chat goes on (telegram_backup.py:2791-2797).
+            Error::Flood { .. } => {
+                self.flooded.insert(chat);
+                Fetch::Unavailable
+            }
+            Error::Rpc { .. } | Error::Invalid(_) => Fetch::Unavailable,
+            _ => Fetch::Failed,
         }
     }
 }
@@ -322,7 +424,7 @@ async fn scan(
                     .and_then(|mut src| io::copy(&mut src, file))
                 {
                     Ok(_) => Fetch::Complete,
-                    Err(_) => Fetch::Failed,
+                    Err(e) => broken(&e.into()),
                 },
                 Ok(Err(state)) => state,
                 Err(_) => Fetch::Unavailable,
@@ -362,6 +464,7 @@ pub(super) async fn run(
         reader,
         refresh: RefreshPolicy::from_env(),
         flooded: Ids::new(),
+        warned: Ids::new(),
         failure: None,
     };
     let (report, repaired) = scan(db, cfg, account, skip, &mut fetcher)
@@ -856,7 +959,7 @@ mod tests {
             assert_eq!((saves, lookups), (3, 3), "{name}");
         }
         let (result, saves, _) = verify_with(Refresh::Fails(|| Error::Invalid("protocol"))).await;
-        assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+        assert!(matches!(result, Ok(Fetch::Unavailable)), "{result:?}");
         assert_eq!(saves, 1);
     }
 
@@ -1006,9 +1109,13 @@ mod tests {
         std::fs::create_dir_all(&cfg.media_path).unwrap();
         sql(&db, "ALTER TABLE media RENAME TO held").await;
         let source = Scripted::new([("lookup", None)]);
+        let log = ta_say::capture();
         let done = transfer(&db, &source, &cfg, &strict("3"), &video(), 1).await;
         source.done();
         assert!(matches!(done, Ok(Err(Fetch::Unavailable))));
+        let line = "Error re-downloading media for message: archive database operation failed";
+        assert_eq!(log.take(), [said("ERROR", line)]);
+        drop(log);
         sql(&db, "ALTER TABLE held RENAME TO media").await;
         let source = Scripted::new([("lookup", None), ("save", None)]);
         let done = transfer(&db, &source, &cfg, &strict("3"), &video(), 1).await;
@@ -1017,5 +1124,375 @@ mod tests {
         let source = Scripted::new([("lookup", Some(Error::Store))]);
         let done = transfer(&db, &source, &cfg, &strict("3"), &video(), 1).await;
         assert!(matches!(done, Err(Error::Store)));
+    }
+
+    fn said(level: &str, line: &str) -> String {
+        format!("{level} - telegram_archive.telegram_backup - {line}")
+    }
+    const FAILED: &str = "Failed to re-download media for message";
+
+    enum Step {
+        Hangs,
+        Fails(Error),
+        /// A read that found this message, or none.
+        Finds(Option<Box<t::Message>>),
+        Exists,
+    }
+    use Step::*;
+
+    /// Telegram's answers, in the order of the requests.
+    struct Answers(std::sync::Mutex<std::collections::VecDeque<Step>>);
+    impl Answers {
+        async fn next(&self) -> ta_telegram::Result<Step> {
+            let step = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one more request");
+            match step {
+                Hangs => std::future::pending().await,
+                Fails(e) => Err(e),
+                step => Ok(step),
+            }
+        }
+    }
+    impl Source for Answers {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            let Finds(message) = self.next().await? else {
+                panic!("a read");
+            };
+            Ok([(1, message.map(|m| *m))].into())
+        }
+    }
+    impl Transfer for Answers {
+        async fn save(
+            &self,
+            _: &Download,
+            _: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            let Exists = self.next().await? else {
+                panic!("a download");
+            };
+            Ok(FileOutcome::Exists)
+        }
+    }
+
+    fn message(media: Option<e::MessageMedia>) -> Step {
+        let mut m = document(41, 3);
+        m.media = media;
+        Finds(Some(m.into()))
+    }
+    fn good() -> Step {
+        Finds(Some(document(41, 3).into()))
+    }
+    fn expired() -> Step {
+        Fails(Error::RefreshFile)
+    }
+
+    /// The lines of one file, and the end of its transfer.
+    async fn lines(
+        settings: &[(&str, &str)],
+        tries: &'static str,
+        message: i64,
+        steps: Vec<Step>,
+    ) -> (Vec<String>, ta_telegram::Result<Option<Fetch>>) {
+        let (dir, db) = super::super::tests::fixture().await;
+        let mut vars = vec![
+            ("BACKUP_PATH", dir.path().to_str().unwrap()),
+            ("DOWNLOAD_TIMEOUT_SECONDS", "1"),
+        ];
+        vars.extend(settings);
+        let cfg = Config::from_map(vars).unwrap();
+        if settings.first() != Some(&("DOWNLOAD_MEDIA", "true")) {
+            std::fs::create_dir_all(&cfg.media_path).unwrap();
+        }
+        let refresh = RefreshPolicy::from_lookup(|name| {
+            let value = match name {
+                "MEDIA_REFRESH_MAX_ATTEMPTS" => tries,
+                "MEDIA_REFRESH_TIMEOUT_SECONDS" => "1",
+                _ => return None,
+            };
+            Some(value.into())
+        });
+        let source = Answers(std::sync::Mutex::new(steps.into()));
+        let log = ta_say::capture();
+        let done = transfer(&db, &source, &cfg, &refresh, &video(), message).await;
+        assert!(source.0.lock().unwrap().is_empty(), "a request is missing");
+        (log.take(), done.map(|r| r.err()))
+    }
+
+    // 9.16.2 verifies through `_process_media`, so each attempt has the lines
+    // of the archive pass (telegram_backup.py:5132-5187).
+    #[tokio::test]
+    async fn verification_logs_each_attempt_as_the_other_passes_do() {
+        let (seen, done) = lines(&[], "2", 1, vec![good(), Hangs, good(), Hangs]).await;
+        assert!(matches!(done, Ok(Some(Fetch::Failed))), "{done:?}");
+        let last = "Media download timed out after 1s on attempt 2/2; giving up for this run (absorbed FloodWait sleeps count toward DOWNLOAD_TIMEOUT_SECONDS \u{2014} consider raising it on flood-heavy accounts)";
+        let first = "Media download timed out after 1s (attempt 1/2); retrying";
+        let expected = [("WARNING", first), ("ERROR", last), ("WARNING", FAILED)];
+        assert_eq!(seen, expected.map(|(level, line)| said(level, line)));
+
+        let short = || Fails(Error::Short);
+        let (seen, done) = lines(&[], "2", 1, vec![good(), short(), good(), short()]).await;
+        assert!(matches!(done, Ok(Some(Fetch::Failed))), "{done:?}");
+        let last =
+            "Media download stopped early on all 2 attempt(s); leaving it for a future backup run";
+        let first = "Media download stopped early (attempt 1/2); retrying";
+        assert_eq!(seen, [first, last, FAILED].map(|l| said("WARNING", l)));
+
+        let steps = vec![good(), expired(), Finds(None), expired(), good(), expired()];
+        let (seen, done) = lines(&[], "3", 1, steps).await;
+        assert!(matches!(done, Ok(Some(Fetch::Failed))), "{done:?}");
+        let kept = "Could not refresh media reference (attempt 1/3); retrying anyway";
+        let fresh = "Refreshed media reference after a transient error (attempt 2/3); retrying";
+        let last = "Media still unavailable after 3 attempt(s) (file reference expired, refresh the source message); leaving it for a future backup run";
+        let expected = [
+            ("INFO", kept),
+            ("INFO", fresh),
+            ("WARNING", last),
+            ("WARNING", FAILED),
+        ];
+        assert_eq!(seen, expected.map(|(level, line)| said(level, line)));
+
+        // The read after a short download is no refresh in 9.x.
+        let steps = vec![good(), short(), Finds(None), short()];
+        let (seen, _) = lines(&[], "2", 1, steps).await;
+        assert!(!seen.iter().any(|l| l.contains("refresh")), "{seen:?}");
+    }
+
+    // Each file that can not be repaired says why
+    // (telegram_backup.py:2807-2814, :2878 and :5730).
+    #[tokio::test]
+    async fn verification_says_why_a_file_is_not_repaired() {
+        let rpc = || Error::Rpc {
+            code: 400,
+            name: "FILE_ID_INVALID".into(),
+            value: None,
+        };
+        let flood = || {
+            Fails(Error::Flood {
+                seconds: 3601,
+                premium: false,
+            })
+        };
+        let empty = |mut m: t::Message| {
+            if let Some(e::MessageMedia::Document(d)) = &mut m.media {
+                d.document = None;
+            }
+            Finds(Some(m.into()))
+        };
+        let (lost, gone) = (Fetch::Failed, Fetch::Unavailable);
+        let waited = |name| {
+            format!("FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600 on {name}")
+        };
+        let (refresh, save) = (
+            waited("_get_messages_once"),
+            waited("_fetch_media_bytes_bounded"),
+        );
+        let error = |cause: &str| format!("Error downloading media: {cause}");
+        let photo = [("DOWNLOAD_MEDIA_TYPES", "photo")];
+        let no_folder = [("DOWNLOAD_MEDIA", "true")];
+        // The settings, the attempts, the message, the answers, then the
+        // cause at level ERROR, the end, and whether the transfer failed.
+        type Case<'a> = (
+            &'a [(&'a str, &'a str)],
+            &'static str,
+            i64,
+            Vec<Step>,
+            String,
+            Fetch,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                &[],
+                "3",
+                1,
+                vec![good(), Fails(rpc())],
+                error("Telegram RPC 400: FILE_ID_INVALID"),
+                gone,
+            ),
+            (
+                &[],
+                "3",
+                1,
+                vec![good(), Fails(Error::Disconnected)],
+                error("Telegram connection interrupted"),
+                lost,
+            ),
+            (
+                &[],
+                "2",
+                1,
+                vec![good(), Fails(Error::Size), good(), Fails(Error::Size)],
+                error("file empty, truncated, or larger than allowed"),
+                lost,
+            ),
+            (
+                &[],
+                "3",
+                1,
+                vec![good(), expired(), Fails(Error::Invalid("protocol"))],
+                error("invalid protocol"),
+                gone,
+            ),
+            (
+                &no_folder,
+                "3",
+                1,
+                vec![good()],
+                error("I/O error (NotFound)"),
+                lost,
+            ),
+            (
+                &[],
+                "0",
+                1,
+                vec![],
+                error("file reference expired, refresh the source message"),
+                lost,
+            ),
+            (&[], "3", 1, vec![good(), expired(), flood()], refresh, lost),
+            (&[], "3", 1, vec![good(), flood()], save, lost),
+            // Nothing failed at Telegram: the file has only its own line.
+            (&[], "3", 1, vec![good(), Exists], String::new(), lost),
+            (
+                &[],
+                "3",
+                1,
+                vec![empty(document(41, 3))],
+                String::new(),
+                gone,
+            ),
+            (
+                &[],
+                "3",
+                1,
+                vec![Finds(Some(document(42, 3).into()))],
+                String::new(),
+                gone,
+            ),
+            (&photo, "3", 1, vec![good()], String::new(), gone),
+            (&[], "3", 1 << 40, vec![], String::new(), gone),
+        ];
+        for (i, (settings, tries, id, steps, cause, state)) in cases.into_iter().enumerate() {
+            let (seen, done) = lines(settings, tries, id, steps).await;
+            assert_eq!(done.unwrap(), Some(state), "case {i}");
+            let mut expected = vec![said("ERROR", &cause), said("WARNING", FAILED)];
+            if cause.is_empty() {
+                expected.remove(0);
+            }
+            assert_eq!(seen, expected, "case {i}");
+        }
+        for (step, line) in [
+            (Finds(None), "Message was deleted - cannot recover media"),
+            (
+                message(None),
+                "Message no longer has media - cannot recover",
+            ),
+            (
+                message(Some(e::MessageMedia::Empty)),
+                "Message no longer has media - cannot recover",
+            ),
+        ] {
+            let (seen, done) = lines(&[], "3", 1, vec![step]).await;
+            assert_eq!(done.unwrap(), Some(gone), "{line}");
+            assert_eq!(seen, [said("WARNING", line)]);
+        }
+        // A message that is never read is the chat's failure.
+        let (seen, done) = lines(&[], "2", 1, vec![Hangs, Hangs]).await;
+        assert!(seen.is_empty(), "{seen:?}");
+        assert!(matches!(done, Err(Error::Disconnected)), "{done:?}");
+    }
+
+    // 9.x reads the messages of a chat together, so an unreadable chat has one
+    // line (telegram_backup.py:2791-2797). Its other files are still tried.
+    #[tokio::test]
+    async fn a_chat_that_cannot_be_read_is_one_warning_in_verification() {
+        use super::super::tests::{chunk, found, sql, wired};
+        use ta_telegram::mock::Mock;
+        let (dir, db) = super::super::tests::fixture().await;
+        sql(
+            &db,
+            "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+               VALUES (1,7,2,CURRENT_TIMESTAMP,0,0);
+             INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,
+               file_size,downloaded,telegram_file_id)
+               VALUES (1,7,2,'v2','video','second','7/second',3,1,'41');",
+        )
+        .await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        for chat in ["7", "8"] {
+            std::fs::create_dir_all(cfg.media_path.join(chat)).unwrap();
+        }
+        let refused = || Err((400, "CHANNEL_PRIVATE".to_owned()));
+        let mut other = document(41, 3);
+        other.peer_id = ta_telegram::PeerId::user(8).unwrap().into();
+        let replies = [
+            refused(),
+            refused(),
+            Ok(found(other)),
+            Ok(chunk(b"abc".to_vec())),
+        ];
+        let left = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        let mock = Mock::new(|_: &[u8]| left.lock().unwrap().pop_front().unwrap());
+        let reader = wired(mock.backup(), &cfg);
+        let log = ta_say::capture();
+        let r = run(&db, &reader, &cfg, 1, Ids::new()).await.unwrap();
+        assert!(left.lock().unwrap().is_empty());
+        assert_eq!((r.redownloaded, r.failed, r.refetch), (1, 2, 0));
+        let line = |cause| {
+            let start = "Cannot access chat for media verification";
+            said("WARNING", &format!("{start}: {cause}"))
+        };
+        assert_eq!(log.take(), [line("Telegram RPC 400: CHANNEL_PRIVATE")]);
+        let refresh = RefreshPolicy::from_lookup(|_| None);
+        let mut fetcher = Telegram {
+            db: &db,
+            cfg: &cfg,
+            reader: &reader,
+            refresh: &refresh,
+            flooded: Ids::new(),
+            warned: Ids::new(),
+            failure: None,
+        };
+        let silent = Error::Disconnected;
+        assert_eq!(fetcher.unread(7, &silent), Fetch::Failed);
+        assert_eq!(fetcher.unread(7, &silent), Fetch::Failed);
+        assert_eq!(log.take(), [line("Telegram connection interrupted")]);
+    }
+
+    // The staged file is copied on another thread, so a child's log is read.
+    #[tokio::test]
+    async fn a_download_that_cannot_be_copied_has_its_lines() {
+        struct Nothing;
+        #[async_trait::async_trait]
+        impl Fetcher for Nothing {
+            async fn fetch(&mut self, _: &MediaRow, _: i64) -> Result<Fetched, Fetch> {
+                Ok((tempfile::tempdir().unwrap(), None))
+            }
+        }
+        const CHILD: &str = "TA_TEST_VERIFY_COPY";
+        if std::env::var_os(CHILD).is_some() {
+            let (dir, db) = super::super::tests::fixture().await;
+            let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+            std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+            let skip = [8].into();
+            let (r, _) = scan(&db, &cfg, 1, skip, &mut Nothing).await.unwrap();
+            assert_eq!((r.failed, r.refetch), (1, 1));
+            return;
+        }
+        let name = "media::verify::tests::a_download_that_cannot_be_copied_has_its_lines";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        for line in ["Error downloading media: I/O error (NotFound)", FAILED] {
+            assert_eq!(err.matches(line).count(), 1, "{err}");
+        }
     }
 }

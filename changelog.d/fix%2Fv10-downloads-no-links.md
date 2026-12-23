@@ -1,5 +1,6 @@
 - Media is saved again on a disk that has no hard links, such as exFAT, some FUSE mounts and network shares. Backups and live downloads failed where the disk also lacks a rename that never replaces a file. Imports and `VERIFY_MEDIA` failed on exFAT as well. An existing file is still never replaced by a new one with the same name.
-- A Telegram Desktop import now warns how many media files it could not store, and why. It ended without a word about them before.
+- A Telegram Desktop import logs one warning for each media file that it cannot store, with the reason. A disk error now gives its kind.
+- `VERIFY_MEDIA` logs again why it could not repair a file, and each download attempt that timed out, stopped early or needed a new file reference.
 - New media files follow the umask again, so a viewer that runs as another user can open them. Before this, only the user of the backup could. An imported file keeps the date of its source file.
 - A Telegram Desktop import keeps its working copy of `result.json` in the media folder, not in `/tmp`. In Docker, `/tmp` is often memory, and a large export did not fit.
 - `VERIFY_MEDIA` follows the download settings again: `DOWNLOAD_MEDIA_TYPES`, `DOWNLOAD_DOCUMENT_MIME_TYPES`, `DOWNLOAD_YOUTUBE_VIDEOS`, `DEDUPLICATE_MEDIA` and `PARALLEL_DOWNLOAD_*`.

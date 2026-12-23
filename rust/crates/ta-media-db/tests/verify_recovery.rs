@@ -494,3 +494,77 @@ async fn a_repaired_file_gets_its_shared_copy() {
     assert_eq!(path.canonicalize().unwrap(), blob.canonicalize().unwrap());
     assert_eq!(f.hash_of("new").await, Some(hash));
 }
+
+// The callback logs its own failures. A complete download that the archive
+// refuses, or can not store, has its line here (9.16.2 telegram_backup.py:
+// 2878-2883).
+#[tokio::test]
+async fn a_download_that_is_not_kept_has_one_line() {
+    use std::mem::ManuallyDrop;
+    thread_local! {
+        // The callback and the lines share the blocking thread.
+        static LOG: ManuallyDrop<ta_say::Captured> = ManuallyDrop::new(ta_say::capture());
+    }
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+            (1,'a',1,8,'8/a',4,1),(1,'b',1,8,'8/b',4,1),(1,'c',1,8,'8/c',4,1),
+            (1,'d',1,8,'8/d',4,1),(1,'e',1,8,'8/e',4,1),(1,'f',1,8,'8/f',4,1);
+        CREATE TRIGGER deny_save BEFORE UPDATE ON media WHEN old.id='c'
+        BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
+    )
+    .await;
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        fs::write(f.root().join("8").join(name), b"old").unwrap();
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lines = seen.clone();
+    let report = verify_media(
+        &f.db,
+        f.root(),
+        1,
+        Default::default(),
+        move |row, _, file| {
+            let id = row.key.id.clone();
+            let new = LOG.with(|log| log.take());
+            lines.lock().unwrap().push((id.clone(), new));
+            let (bytes, state): (&[u8], _) = match id.as_str() {
+                "a" => (b"good", Fetch::Complete),
+                "b" => (b"x", Fetch::Complete),
+                "c" => (b"good", Fetch::Complete),
+                "d" => (b"", Fetch::Failed),
+                _ => (b"", Fetch::Unavailable),
+            };
+            file.write_all(bytes).unwrap();
+            state
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.redownloaded, report.failed), (1, 5));
+    let line = |level: &str, text: &str| {
+        vec![format!(
+            "{level} - telegram_archive.telegram_backup - {text}"
+        )]
+    };
+    // Each entry holds the lines of the row before it.
+    let expected = [
+        ("a", vec![]),
+        ("b", vec![]),
+        (
+            "c",
+            line("WARNING", "Failed to re-download media for message"),
+        ),
+        (
+            "d",
+            line(
+                "ERROR",
+                "Error re-downloading media for message: media database operation failed",
+            ),
+        ),
+        ("e", vec![]),
+        ("f", vec![]),
+    ];
+    let expected = expected.map(|(id, lines)| (id.to_owned(), lines));
+    assert_eq!(*seen.lock().unwrap(), expected);
+}

@@ -4537,6 +4537,7 @@ dependencies = [
  "ta-db",
  "ta-files",
  "ta-media",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

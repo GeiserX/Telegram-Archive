@@ -136,9 +136,28 @@ pub async fn verify_media(
                 continue;
             }
             let dest = broken.as_deref().unwrap_or(&path);
+            let mut fetched = false;
             let result = replace_file(db, &visible, row, dest, replace, |file| {
-                fetch(row, message, file)
+                let state = fetch(row, message, file);
+                fetched = state == Fetch::Complete;
+                state
             });
+            // The callback logs its own failures. These are the ones of a
+            // complete download, at the levels of 9.16.2
+            // (telegram_backup.py:2878-2883).
+            match &result {
+                Ok(Fetch::Failed) if fetched => ta_say::say!(
+                    Warn,
+                    "telegram_backup",
+                    "Failed to re-download media for message"
+                ),
+                Err(e) => ta_say::say!(
+                    Error,
+                    "telegram_backup",
+                    "Error re-downloading media for message: {e}"
+                ),
+                Ok(_) => {}
+            }
             match result {
                 Ok(Fetch::Complete) => {
                     report.redownloaded += 1;
