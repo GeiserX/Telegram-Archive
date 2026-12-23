@@ -523,6 +523,26 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         Ok(())
     }
 
+    /// The map previews of a full batch failed with `error`. If no message
+    /// follows, the whole chat is stored. Then `pinned` tries them again and
+    /// reports the error. Telegram ends a chat with an empty page.
+    async fn last_batch(&mut self, error: Error) -> Result<Option<Message>> {
+        let again = self.history.as_ref().is_some_and(|h| h.again);
+        if error.ends_the_run() || matches!(error, Error::Disconnected) && !again {
+            return Err(error);
+        }
+        loop {
+            let h = self.history.as_ref().ok_or(Error::Invalid)?;
+            if !h.ready.is_empty() {
+                return Err(error);
+            }
+            if h.after.is_none() {
+                return Ok(None);
+            }
+            self.read_page().await?;
+        }
+    }
+
     async fn read_page(&mut self) -> Result<()> {
         let h = self.history.as_mut().ok_or(Error::Invalid)?;
         let after = h.after.ok_or(Error::Invalid)?;
@@ -931,8 +951,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
     async fn next_message(&mut self) -> Result<Option<Message>> {
         let h = self.history.as_mut().ok_or(Error::Invalid)?;
         h.current = None;
-        if h.batch_len == self.batch.get() {
-            self.finish_maps().await?;
+        if h.batch_len == self.batch.get()
+            && let Err(e) = self.finish_maps().await
+        {
+            return self.last_batch(e).await;
         }
         loop {
             let h = self.history.as_mut().ok_or(Error::Invalid)?;

@@ -147,6 +147,8 @@ struct Fake {
     /// The pinned-message request is refused as for a private channel.
     pins_denied: bool,
     script: Option<Vec<e::Message>>,
+    /// As from Telegram: only an empty page ends the script.
+    empty_end: bool,
     whole: Vec<e::Message>,
     check_options: bool,
     /// One message for the target and for an earlier chat.
@@ -306,7 +308,10 @@ impl Source for Fake {
                     },
                 )]
                 .into(),
-                next: None,
+                next: rows
+                    .last()
+                    .map(|m| m.id())
+                    .filter(|&id| self.empty_end && id > after),
             });
         }
         let (messages, next) = match after {
@@ -2123,31 +2128,50 @@ async fn a_failed_map_preview_of_the_last_batch_is_reported() {
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{err}");
-        assert_eq!(err.matches("Error backing up chat").count(), 1, "{err}");
+        assert_eq!(err.matches("Error backing up chat").count(), 6, "{err}");
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let config = Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
-    let db = Database::connect("sqlite::memory:").await.unwrap();
-    db.migrate().await.unwrap();
-    let Database::Sqlite(pool) = &db else {
-        unreachable!()
-    };
-    let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "A")
-        .await
-        .unwrap();
-    sqlx::raw_sql(
-        "CREATE TRIGGER no_map BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'synthetic'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let rows = scripted(vec![location(1, 1.5, 11, false)]);
-    let mut c = client(rows, &db, archive.account_id(), &config);
-    let report = c.run(&archive).await.unwrap();
-    assert_eq!((report.messages, report.downloads), (1, 0));
-    // Its messages are stored, so the later checks include the chat.
-    assert_eq!((report.completed, report.unfinished), (vec![CHAT], vec![]));
+    // A full batch has two messages. A third one is after the failure, so the
+    // chat waits for the next run.
+    for (count, stored) in [(1, 1), (2, 2), (3, 2)] {
+        for empty_end in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let config =
+                Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
+            let db = Database::connect("sqlite::memory:").await.unwrap();
+            db.migrate().await.unwrap();
+            let Database::Sqlite(pool) = &db else {
+                unreachable!()
+            };
+            let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "A")
+                .await
+                .unwrap();
+            sqlx::raw_sql(
+                "CREATE TRIGGER no_map BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let source = Fake {
+                empty_end,
+                ..scripted((1..=count).map(|id| location(id, 1.5, 11, false)).collect())
+            };
+            let mut c = client(source, &db, archive.account_id(), &config);
+            let report = c.run(&archive).await.unwrap();
+            assert_eq!((report.messages, report.downloads), (stored, 0));
+            // With every message stored, the later checks include the chat.
+            let (whole, rest) = if count == 3 {
+                (vec![], vec![CHAT])
+            } else {
+                (vec![CHAT], vec![])
+            };
+            assert_eq!(
+                (report.completed, report.unfinished),
+                (whole, rest),
+                "{count} {empty_end}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
