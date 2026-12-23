@@ -1087,7 +1087,10 @@ fn login_failure(
         Error::File(e) if e.kind() == std::io::ErrorKind::AlreadyExists => format!(
             "{store} already exists and was not changed. Set SESSION_NAME (TG_ACCOUNT_<N>_SESSION_NAME with several accounts) to an unused name, or delete that folder if its login never worked."
         ),
-        Error::File(e) => format!("cannot create {store}: {e}.{}", ta_config::process_user()),
+        Error::File(e) => format!(
+            "the session folder cannot be used (I/O error ({:?})). Check that it is writable.",
+            e.kind()
+        ),
         Error::Disconnected | Error::Stopped => "no connection to Telegram.".into(),
         Error::Attempts => "three wrong codes or passwords.".into(),
         Error::WrongAccount => format!(

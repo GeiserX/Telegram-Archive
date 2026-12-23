@@ -520,6 +520,11 @@ fn a_failed_login_gives_its_cause_without_a_path_or_a_number() {
         login_failure(2, &error, &"store", "TELEGRAM_PHONE", false),
         "Authorization failed for account 2: the session file is not usable."
     );
+    let error = Error::File(std::io::ErrorKind::PermissionDenied.into());
+    assert_eq!(
+        login_failure(2, &error, &"store", "TELEGRAM_PHONE", false),
+        "Authorization failed for account 2: the session folder cannot be used (I/O error (PermissionDenied)). Check that it is writable."
+    );
 }
 
 /// A backup that fails says why itself, before the scheduler's own line.
