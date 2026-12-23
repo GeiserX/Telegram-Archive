@@ -631,6 +631,7 @@ async fn the_rest_of_a_long_text_comes_late_and_never_wins_over_newer_updates() 
         rich(4, "The west lot", false, None),
         rich(5, "Old words and more", false, Some(60)),
         rich(6, "Another text", false, Some(60)),
+        rich(7, "The east lot", false, None),
     ];
     let feed = [
         vec![
@@ -645,12 +646,14 @@ async fn the_rest_of_a_long_text_comes_late_and_never_wins_over_newer_updates() 
         vec![delete(&[4])],
         vec![edit(rich(5, "Old", true, None), 60)],
         vec![edit(rich(6, "Another", true, None), 60)],
+        vec![new(rich(7, "The east", true, None))],
+        vec![edit(plain(7, ""), 70)],
         vec![new(plain(9, "later"))],
     ];
     beside(&mut l, &files, feed, async {
         assert!(reaches(&p, "SELECT count(*) FROM messages WHERE id=9", 1).await);
         // The deletion ended the request for its message.
-        assert_eq!(scalar(&p, CUTS).await, 4);
+        assert_eq!(scalar(&p, CUTS).await, 5);
         files.permits.add_permits(9);
         assert!(reaches(&p, CUTS, 0).await);
     })
@@ -663,6 +666,8 @@ async fn the_rest_of_a_long_text_comes_late_and_never_wins_over_newer_updates() 
             row(3, "newest", 2),
             row(5, "Old words and more", 1),
             row(6, "Another text", 1),
+            // This edit removed the text.
+            row(7, "", 1),
             row(9, "later", 0),
         ]
     );

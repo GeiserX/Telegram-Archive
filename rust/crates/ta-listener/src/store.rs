@@ -1037,7 +1037,9 @@ impl Listener<'_> {
             || (replaced == Some(true) && stamp > edited && text == old_text)
             || !partial
                 && if text != old_text {
-                    (!edit && old_text.is_empty()) || (stamp >= edited && (edit || stamp.is_some()))
+                    // A fetched rest never fills a text that a later edit removed.
+                    (!edit && old_text.is_empty() && (replaced.is_some() || stamp >= edited))
+                        || (stamp >= edited && (edit || stamp.is_some()))
                 } else {
                     row["edit_hide"] != 1
                         && stamp.is_some()
