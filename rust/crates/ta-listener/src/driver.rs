@@ -528,11 +528,16 @@ pub(crate) async fn fetch(
     let Some(peer) = PeerId::from_bot_api_dialog_id(chat) else {
         return Ok(None);
     };
-    let messages = match source.rich_message_in(peer, id as i32).await? {
+    given(source.rich_message_in(peer, id as i32).await?, id)
+}
+
+fn given(reply: Messages, id: i64) -> ta_telegram::Result<Option<types::Message>> {
+    let messages = match reply {
         Messages::Messages(v) => v.messages,
         Messages::Slice(v) => v.messages,
         Messages::ChannelMessages(v) => v.messages,
-        // A FloodWait of the account, which has its line: ask again later.
+        // A FloodWait pauses the account, and has its line: a later try can
+        // still bring the text.
         Messages::NotModified(_) => {
             return Err(ta_telegram::Error::Flood {
                 seconds: 0,
@@ -762,6 +767,21 @@ mod tests {
         let cut = Cut::new(&queued, true);
         assert!(cut.completes(&text_message(50, false, "The north lot.", ""), (7, 2)));
         assert!(!cut.completes(&text_message(50, false, "A north lot.", ""), (7, 2)));
+    }
+
+    /// Without a request there is no answer: the journal must keep the text.
+    #[test]
+    fn a_text_that_a_flood_wait_pauses_is_not_a_refused_one() {
+        let paused = types::messages::MessagesNotModified { count: 0 };
+        let paused = given(paused.into(), 2);
+        assert!(matches!(paused, Err(ta_telegram::Error::Flood { .. })));
+        let empty = types::messages::Messages {
+            messages: vec![],
+            topics: vec![],
+            chats: vec![],
+            users: vec![],
+        };
+        assert!(matches!(given(empty.into(), 2), Ok(None)));
     }
 
     /// telegram_backup.py:819-829. The fetch itself logs a FloodWait.

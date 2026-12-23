@@ -174,6 +174,9 @@ impl Files for Slow {
     ) -> std::result::Result<(), ta_listener::DownloadFailure> {
         self.started.lock().unwrap().push(message);
         self.permits.acquire().await.unwrap().forget();
+        if let Some(error) = self.fails {
+            return Err(error().into());
+        }
         std::fs::write(to, vec![1; file.expected_bytes.unwrap() as usize]).unwrap();
         Ok(())
     }
@@ -303,6 +306,38 @@ async fn a_stop_does_not_wait_for_a_file() {
                AND file_size=3 AND mime_type='application/octet-stream' AND file_path IS NULL";
     assert_eq!(scalar(&p, row).await, 1);
     assert_eq!(stored(&cfg.media_path), 0);
+}
+
+/// The row stays pending for the backup, and the log says why, once.
+#[tokio::test]
+async fn a_file_that_the_queue_cannot_save_is_one_line_with_its_cause() {
+    let refused = "Error downloading media: ";
+    let unstored = "Error storing a downloaded file: archive operation failed";
+    for (fails, start) in [(true, refused), (false, unstored)] {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+        let (mut l, p) = setup(&cfg).await;
+        sqlx::query(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'secret'); END",
+        )
+        .execute(&p)
+        .await
+        .unwrap();
+        let mut files = Slow::new(1);
+        files.fails = fails.then_some(|| rpc(400, "FILE_REFERENCE_EXPIRED"));
+        let log = ta_say::capture();
+        let feed = [vec![new(doc(12345))]];
+        let said = beside(&mut l, &files, feed, async {
+            files.starts(1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            log::problems(&log)
+        })
+        .await;
+        let start = format!("ERROR - telegram_archive.listener - {start}");
+        assert!(said.len() == 1 && said[0].starts_with(&start), "{said:?}");
+        assert!(!said[0].contains("secret"), "{said:?}");
+        assert_eq!(scalar(&p, DONE).await, 0);
+    }
 }
 
 const DONE: &str = "SELECT count(*) FROM media WHERE downloaded=1";
@@ -642,6 +677,7 @@ async fn a_text_that_telegram_refuses_is_not_asked_for_again() {
         let mut files = Slow::new(1);
         files.fails = Some(error);
         let feed = [vec![new(rich(2, "The north", true, None))]];
+        let log = ta_say::capture();
         beside(&mut l, &files, feed, async {
             files.starts(1).await;
             if left == 0 {
@@ -652,6 +688,12 @@ async fn a_text_that_telegram_refuses_is_not_asked_for_again() {
         })
         .await;
         assert_eq!(scalar(&p, CUTS).await, left, "{}", error());
+        // The request itself has the line of a FloodWait.
+        let said = log::problems(&log);
+        let own = usize::from(!matches!(error(), ta_telegram::Error::Flood { .. }));
+        assert_eq!(said.len(), own, "{said:?}");
+        let start = "WARNING - telegram_archive.telegram_backup - Could not fetch the rest of a partial rich message: ";
+        assert!(said.iter().all(|line| line.starts_with(start)), "{said:?}");
         assert_eq!(texts(&p).await, [(2, "The north".to_owned(), 0)]);
     }
 }
