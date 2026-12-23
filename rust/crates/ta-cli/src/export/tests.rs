@@ -51,15 +51,19 @@ INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned,creat
 SELECT 2,-7,n,'2025-02-03 00:00:00','page',0,0,'2025-02-03 00:00:00' FROM ids;
 "#;
 
-struct Fixture(Environment);
+struct Fixture(Vec<(String, String)>);
 
 impl Fixture {
+    fn new(settings: &[(&str, &str)]) -> Self {
+        let owned = |&(key, value): &(&str, &str)| (key.to_owned(), value.to_owned());
+        Self(settings.iter().map(owned).collect())
+    }
     async fn run(&mut self, args: &[&str], expected: u8) -> (String, String) {
         let (mut out, mut err) = (vec![], vec![]);
         let code = ta_command::run(
             "telegram-archive",
             args.iter().copied(),
-            &mut self.0,
+            Environment::from_map(self.0.iter().cloned()),
             &mut Commands,
             &mut out,
             &mut err,
@@ -448,13 +452,13 @@ async fn exercise(root: &Path, url: &str) {
         }
     }
     db.close().await;
-    let mut f = Fixture(Environment::from_map([
+    let mut f = Fixture::new(&[
         ("BACKUP_PATH", root.to_str().unwrap()),
         ("SESSION_DIR", root.join("session").to_str().unwrap()),
         ("DATABASE_URL", url),
         ("THUMBNAIL_CACHE_DIR", root.join("thumbs").to_str().unwrap()),
         ("LOG_LEVEL", "ERROR"),
-    ]));
+    ]);
     let (_, err) = f.run(&["export-chat", "--chat=-7", "-o", "-"], 2).await;
     assert!(err.contains("accounts 1, 2 all hold that chat; pass --account."));
     let (_, err) = f
@@ -759,12 +763,12 @@ async fn failed_read_preserves_existing_destination() {
     sqlx::raw_sql("INSERT INTO chats(id,ref,type,title,last_synced_message_id) VALUES (1,'sample','group','Chat',0);
         INSERT INTO messages(id,chat_id,date,is_outgoing,is_pinned) VALUES(1,1,'invalid synthetic date',0,0);").execute(&pool).await.unwrap();
     pool.close().await;
-    let mut f = Fixture(Environment::from_map([
+    let mut f = Fixture::new(&[
         ("BACKUP_PATH", dir.to_str().unwrap()),
         ("SESSION_DIR", dir.join("session").to_str().unwrap()),
         ("DATABASE_URL", &url),
         ("LOG_LEVEL", "ERROR"),
-    ]));
+    ]);
     let file = dir.join("original");
     fs::write(&file, "keep").unwrap();
     let (_, err) = f

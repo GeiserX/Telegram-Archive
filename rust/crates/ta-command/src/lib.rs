@@ -31,19 +31,21 @@ const DEPRECATED: &str = "Note: the 'src' module name is deprecated and will kee
 /// Run the installed command, a package module or its legacy src alias.
 /// Returns 0 for success/help, 1 for an operational failure and 2 for
 /// syntax errors or refused single-chat exports.
+///
+/// Only a failed write to `out`, the command's result, is an error. `err`
+/// takes diagnostics, which are best effort here and in every handler.
 pub async fn run(
     entry: &str,
     args: impl IntoIterator<Item = impl Into<OsString>>,
-    env: &mut Environment,
+    mut env: Environment,
     handlers: &mut impl Handlers,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    let err = &mut BestEffort(err);
     // The name of the log, for a command that 9.x ends with an ERROR line.
     let mut log = None;
-    let result = match startup(entry, args, env, out, err) {
-        // backfill-topics overrides apply to this invocation only: its
-        // cursor reset and follow-up backup, never later commands on `env`.
+    let result = match startup(entry, args, &mut env, out, err) {
         Ok(Some(cmd)) => {
             log = match &cmd {
                 Command::Schedule => Some("telegram_archive.scheduler"),
@@ -52,12 +54,8 @@ pub async fn run(
                 _ if entry.ends_with(".export_backup") => Some("telegram_archive.export_backup"),
                 _ => None,
             };
-            let local = match &cmd {
-                Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
-                _ => None,
-            };
             let diagnostic = cmd.diagnostic();
-            let result = dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await;
+            let result = dispatch(cmd, &env, handlers, out, err).await;
             match (diagnostic, result) {
                 (Some(format), Err(Failure::Failed(message))) => {
                     Err(Failure::Failed(format.operation(message)))
@@ -85,6 +83,21 @@ pub async fn run(
     code
 }
 
+/// A diagnostic stream whose failed writes lose their text and nothing else, so
+/// that no `?` on a diagnostic can end a command.
+struct BestEffort<'a>(&'a mut dyn Write);
+
+impl Write for BestEffort<'_> {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(text);
+        Ok(text.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         if ta_say::closed(&error) {
@@ -110,44 +123,71 @@ fn startup(
         _ => return Err(unknown()),
     }
     // These modules invoke main directly and do not parse argv.
-    let cmd = match module {
-        "setup_auth" => Command::Auth {
+    let mut data_dir = None;
+    let command = match module {
+        "setup_auth" => Ok(Some(Command::Auth {
             qr: false,
             action: None,
-        },
-        "telegram_backup" => Command::Backup,
-        "scheduler" => Command::Schedule,
-        "listener" => Command::Listener,
-        "config" => Command::Config,
+        })),
+        "telegram_backup" => Ok(Some(Command::Backup)),
+        "scheduler" => Ok(Some(Command::Schedule)),
+        "listener" => Ok(Some(Command::Listener)),
+        "config" => Ok(Some(Command::Config)),
         "" | "__main__" | "export_backup" => {
-            let export_only = module == "export_backup";
-            let parsed = match args::parse_with(export_only, args) {
-                Ok(parsed) => parsed,
+            match args::parse_with(module == "export_backup", args) {
+                Ok(parsed) => {
+                    data_dir = parsed.data_dir.filter(|p| !p.is_empty());
+                    Ok(parsed.command)
+                }
                 Err(e) if e.error.kind() == ErrorKind::DisplayHelp => {
                     write!(out, "{}", e.message)?;
                     return Ok(None);
                 }
-                Err(e) => return Err(Failure::Refused(e.message)),
-            };
-            if let Some(path) = parsed.data_dir.filter(|p| !p.is_empty()) {
-                env.data_dir(&path).map_err(|(dir, error)| {
-                    Failure::Failed(format!(
-                        "Cannot create --data-dir {}: {}. Choose a writable directory.",
-                        dir.display(),
-                        error.kind()
-                    ))
-                })?;
+                Err(e) => Err(Failure::Refused(e.message)),
             }
-            let Some(cmd) = parsed.command else {
-                write!(out, "{}", args::parser(export_only).render_help())?;
-                return Ok(None);
-            };
-            cmd
         }
         _ => return Err(unknown()),
     };
-    env.load_defaults(err)?;
-    Ok(Some(cmd))
+    // Complete the settings and report their warnings before anything stops
+    // the command, a usage error included. As in 9.x, the folders of
+    // --data-dir exist before the search for .env, which can start in them.
+    let folders = data_dir
+        .map(|path| env.data_dir(&path))
+        .transpose()
+        .map_err(|(dir, error)| {
+            Failure::Failed(format!(
+                "Cannot create --data-dir {}: {}. Choose a writable directory.",
+                dir.display(),
+                error.kind()
+            ))
+        });
+    let loaded = match &command {
+        Ok(None) => Ok(()),
+        _ => env.load_defaults(err),
+    };
+    // 9.x logs some of these warnings, so they have its form and LOG_LEVEL here.
+    let logged = Config::from_map(env.values()).map_or_else(|_| vec![], |c| c.warnings);
+    for warning in env.warnings(&command) {
+        if logged.contains(&warning.as_str()) {
+            ta_say::say_to!(err, Warn, "config", "{warning}")?;
+        } else {
+            writeln!(err, "warning: {warning}")?;
+        }
+    }
+    let command = command?;
+    folders?;
+    let Some(command) = command else {
+        let help = args::parser(module == "export_backup").render_help();
+        write!(out, "{help}")?;
+        return Ok(None);
+    };
+    loaded?;
+    // backfill-topics narrows the settings for its cursor reset and for the
+    // backup that follows it.
+    if let Command::BackfillTopics { chat_id } = &command {
+        env.topics(chat_id.to_string());
+    }
+    Ok(Some(command))
 }
 
 /// Checked conversion for handlers using signed 64-bit database IDs.
@@ -258,9 +298,6 @@ fn config_message(error: &ConfigError) -> String {
 }
 
 fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
-    for warning in &config.warnings {
-        ta_say::say_to!(err, Warn, "config", "{warning}")?;
-    }
     match cmd {
         Command::Merge(_) => (),
         Command::Config if config.log_level > LogLevel::Info => (),
@@ -351,7 +388,14 @@ async fn dispatch(
     if env.get("TA_CONTAINER_MIGRATE") == Some("1")
         && !matches!(cmd, Command::Auth { .. } | Command::Config)
     {
-        for warning in handlers.migrate(env).await? {
+        // The command that follows names the database. This keeps the migration
+        // from printing the same line first.
+        let quiet = env
+            .values()
+            .clone()
+            .into_iter()
+            .chain([("LOG_LEVEL".to_owned(), "WARNING".to_owned())]);
+        for warning in handlers.migrate(&Environment::from_map(quiet)).await? {
             ta_say::say_to!(err, Warn, "db.base", "{warning}")?;
         }
         writeln!(err, "Database schema is up to date.")?;

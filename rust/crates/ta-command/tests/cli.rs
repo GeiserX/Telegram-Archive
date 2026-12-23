@@ -1,6 +1,7 @@
 use clap::CommandFactory;
 use futures_executor::block_on;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -12,6 +13,8 @@ const BIN: &str = "archive-tg";
 #[derive(Default)]
 struct Recorder {
     calls: Vec<String>,
+    /// The settings the last migrate, backup or status ran with.
+    seen: BTreeMap<String, String>,
     unhealthy: bool,
     rows: u64,
     migrate_warnings: Vec<String>,
@@ -37,6 +40,7 @@ impl Handlers for Recorder {
         Ok("Database schema revision: 001".into())
     }
     async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
+        self.seen = env.values().clone();
         self.record(format!(
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
@@ -74,6 +78,7 @@ impl Handlers for Recorder {
         self.record(format!("telethon {from} {account:?}"))
     }
     async fn backup(&mut self, ctx: Context<'_>) -> HandlerResult {
+        self.seen = ctx.env.values().clone();
         if let Some(ids) = ctx.env.get("CHAT_IDS") {
             assert!(!ctx.config.media.download_media);
             assert!(!ctx.config.verify_media);
@@ -116,7 +121,8 @@ impl Handlers for Recorder {
     async fn stats(&mut self, _: Context<'_>) -> HandlerResult {
         self.record("stats")
     }
-    async fn status(&mut self, _: Context<'_>, json: bool) -> HandlerResult<bool> {
+    async fn status(&mut self, ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
+        self.seen = ctx.env.values().clone();
         self.record(format!("status {json}"))?;
         Ok(!self.unhealthy)
     }
@@ -174,7 +180,8 @@ impl Handlers for Recorder {
 
 struct Fixture {
     root: TempDir,
-    env: Environment,
+    values: BTreeMap<String, String>,
+    dotenv: Option<PathBuf>,
     handler: Recorder,
 }
 
@@ -183,26 +190,40 @@ impl Fixture {
         let root = tempdir().unwrap();
         let backup = root.path().join("backups");
         let session = root.path().join("session");
-        let env = Environment::from_map(
-            [
-                ("BACKUP_PATH", backup.to_str().unwrap()),
-                ("SESSION_DIR", session.to_str().unwrap()),
-            ]
-            .into_iter()
-            .chain(extra.iter().copied()),
-        );
+        let values = [
+            ("BACKUP_PATH", backup.to_str().unwrap()),
+            ("SESSION_DIR", session.to_str().unwrap()),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
         Self {
             root,
-            env,
+            values,
+            dotenv: None,
             handler: Recorder::default(),
         }
+    }
+    /// A new one for each run, which consumes it.
+    fn env(&self) -> Environment {
+        match &self.dotenv {
+            Some(folder) => Environment::with_dotenv(self.values.clone(), folder),
+            None => Environment::from_map(self.values.clone()),
+        }
+    }
+    fn set(&mut self, key: &str, value: &str) {
+        self.values.insert(key.into(), value.into());
+    }
+    fn seen(&self, key: &str) -> Option<&str> {
+        self.handler.seen.get(key).map(String::as_str)
     }
     fn capture(&mut self, name: &str, args: &[&str]) -> (u8, String, String) {
         let (mut out, mut err) = (vec![], vec![]);
         let code = block_on(run(
             name,
             args.iter().copied(),
-            &mut self.env,
+            self.env(),
             &mut self.handler,
             &mut out,
             &mut err,
@@ -478,17 +499,19 @@ fn data_dir_precedence_and_creation() {
     assert!(!f.root.path().join("nested").exists());
     f.expect(BIN, &["--data", text], 0);
     let resolved = resolved(f.root.path()).join("nested/data");
-    for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
-        assert_eq!(Path::new(f.env.get(key).unwrap()), resolved.join(sub));
+    for sub in ["backups", "session"] {
         assert!(resolved.join(sub).is_dir());
     }
-    assert_eq!(f.env.get("DB_PATH"), Some("fixed"));
-    assert_eq!(f.env.get("DATABASE_PATH"), Some("explicit"));
-    f.expect(BIN, &["--data-dir", ""], 0);
-    assert_eq!(
-        Path::new(f.env.get("BACKUP_PATH").unwrap()),
-        resolved.join("backups")
-    );
+    assert!(f.handler.calls.is_empty());
+    f.expect(BIN, &["--data", text, "migrate"], 0);
+    for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
+        assert_eq!(Path::new(f.seen(key).unwrap()), resolved.join(sub));
+    }
+    assert_eq!(f.seen("DB_PATH"), Some("fixed"));
+    assert_eq!(f.seen("DATABASE_PATH"), Some("explicit"));
+    f.expect(BIN, &["--data-dir", "", "migrate"], 0);
+    assert_eq!(f.handler.seen, f.values);
+    f.handler.calls.clear();
     let file = f.root.path().join("file");
     fs::write(&file, "").unwrap();
     f.expect(BIN, &["--data-dir", file.to_str().unwrap(), "migrate"], 1);
@@ -591,12 +614,12 @@ fn implicit_migration_requires_an_explicit_launcher_setting() {
         "TA_CONTAINER_MIGRATE=1\nDATABASE_PATH=${BACKUP_PATH}/custom.db\n",
     )
     .unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     f.expect(BIN, &["fill-gaps"], 0);
     assert!(unmigrated(&f), "{:?}", f.handler.calls);
 
     let mut container = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
-    container.env = container.env.with_dotenv_from(f.root.path());
+    container.dotenv = Some(f.root.path().into());
     let dir = container.root.path().join("chosen");
     container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
     // The dotenv value joins with `/`, so the data directory must be plain.
@@ -623,13 +646,11 @@ FALLBACK=${UNSET:-yes}
 "#,
     )
     .unwrap();
-    f.env = f.env.with_dotenv_from(&dir);
-    f.expect(BIN, &["--help"], 0);
-    assert_eq!(f.env.get("STEM"), None);
+    f.dotenv = Some(dir.clone());
     f.expect(BIN, &["--data-dir", dir.to_str().unwrap(), "migrate"], 0);
-    assert_eq!(f.env.get("EMPTY"), Some(""));
-    assert_eq!(f.env.get("REFERENCE"), Some(""));
-    assert_eq!(f.env.get("FALLBACK"), Some("yes"));
+    assert_eq!(f.seen("EMPTY"), Some(""));
+    assert_eq!(f.seen("REFERENCE"), Some(""));
+    assert_eq!(f.seen("FALLBACK"), Some("yes"));
     assert_eq!(
         f.handler.calls,
         [format!(
@@ -743,38 +764,23 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
     assert_eq!(out, "Chat not found.\n");
     assert_eq!(f.handler.calls, ["reset -5"]);
-    assert_eq!(f.env.get("CHAT_IDS"), None);
-    assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
 }
 
-// Review 4898419344: the overlay covers the reset and its follow-up backup,
-// never a later command on the same Environment.
+// Review 4898419344: the overlay covers the reset and its follow-up backup.
 #[test]
-fn topic_overrides_stay_in_their_invocation() {
+fn topic_overrides_cover_the_follow_up_backup() {
     let mut extra = vec![("DOWNLOAD_MEDIA", "true"), ("VERIFY_MEDIA", "true")];
     extra.extend_from_slice(LOGIN);
     let mut f = Fixture::new(&extra);
-    let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
-    assert_eq!(out, "Chat not found.\n");
-    for (key, value) in [
-        ("CHAT_IDS", None),
-        ("DOWNLOAD_MEDIA", Some("true")),
-        ("VERIFY_MEDIA", Some("true")),
-        ("SYNC_DELETIONS_EDITS", None),
-    ] {
-        assert_eq!(f.env.get(key), value, "{key}");
-    }
     f.expect(BIN, &["backup"], 0);
+    assert_eq!(f.handler.seen, f.values);
     f.handler.rows = 1;
     // Recorder::backup asserts the overlay while CHAT_IDS is visible.
     f.expect(BIN, &["backfill-topics", "-c", "-6"], 0);
-    assert_eq!(f.env.get("CHAT_IDS"), None);
-    assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
+    assert_eq!(f.seen("CHAT_IDS"), Some("-6"));
     assert_eq!(
         f.handler.calls,
-        [
-            "reset -5", "layout", "backup", "reset -6", "layout", "backup"
-        ]
+        ["layout", "backup", "reset -6", "layout", "backup"]
     );
 }
 
@@ -782,7 +788,7 @@ fn topic_overrides_stay_in_their_invocation() {
 fn missing_handler_never_claims_success() {
     struct Empty;
     impl Handlers for Empty {}
-    let mut f = Fixture::new(LOGIN);
+    let f = Fixture::new(LOGIN);
     for args in [
         &["migrate"][..],
         &["stats"],
@@ -793,7 +799,7 @@ fn missing_handler_never_claims_success() {
         let code = block_on(run(
             BIN,
             args.iter().copied(),
-            &mut f.env,
+            f.env(),
             &mut Empty,
             &mut out,
             &mut err,
@@ -1065,27 +1071,18 @@ fn unicode_decimal_chat_ids() {
     assert!(chat("\u{2160}".into()).is_err());
 }
 
-// Review 4898419346: a failed discovery stays pending for the next run.
+// Review 4898419346: an unreadable .env stops the command.
 #[test]
-fn failed_dotenv_discovery_is_retried() {
+fn failed_dotenv_discovery_stops_the_command() {
     let mut f = Fixture::new(&[]);
     let path = f.root.path().join(".env");
     fs::write(&path, b"DATABASE_PATH=/synthetic/\xff.sqlite\n").unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     f.expect(BIN, &["migrate"], 1);
     assert!(f.handler.calls.is_empty());
     fs::write(&path, "DATABASE_PATH=/synthetic/one.sqlite\n").unwrap();
     f.expect(BIN, &["migrate"], 0);
-    // A successful startup stays cached.
-    fs::write(&path, "DATABASE_PATH=/synthetic/two.sqlite\n").unwrap();
-    f.expect(BIN, &["migrate"], 0);
-    assert_eq!(
-        f.handler.calls,
-        [
-            "migrate /synthetic/one.sqlite",
-            "migrate /synthetic/one.sqlite"
-        ]
-    );
+    assert_eq!(f.handler.calls, ["migrate /synthetic/one.sqlite"]);
 }
 
 // A read-only archive at the head migrates without its optional indexes and
@@ -1113,8 +1110,8 @@ fn dotenv_assignment_delimiter_and_quotes() {
         "BACKUP_PATH # example=/archive\n'QUOTED=KEY' # note=1\nEMPTY_VALUE=\nPADDED=  \"23\"\nSPACED=\u{a0}'quoted'\nPLAIN=  value # note\nBATCH_SIZE=  \"unterminated\n",
     )
     .unwrap();
-    f.env =
-        Environment::from_map(std::iter::empty::<(&str, &str)>()).with_dotenv_from(f.root.path());
+    f.values.clear();
+    f.dotenv = Some(f.root.path().into());
     let (_, err) = f.expect(BIN, &["migrate"], 0);
     assert_eq!(err.matches("Ignored malformed .env entry").count(), 1);
     for (key, value) in [
@@ -1126,18 +1123,18 @@ fn dotenv_assignment_delimiter_and_quotes() {
         ("PLAIN", Some("value")),
         ("BATCH_SIZE", None),
     ] {
-        assert_eq!(f.env.get(key), value, "{key}");
+        assert_eq!(f.seen(key), value, "{key}");
     }
 }
 
 #[test]
-fn disabled_dotenv_and_repeated_startup() {
+fn disabled_and_enabled_dotenv() {
     let mut f = Fixture::new(&[("PYTHON_DOTENV_DISABLED", "yes")]);
     let path = f.root.path().join(".env");
     fs::write(&path, "DELETION_MODE=bad").unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     f.expect(BIN, &["status"], 0);
-    assert_eq!(f.env.get("DELETION_MODE"), None);
+    assert_eq!(f.seen("DELETION_MODE"), None);
     let mut f = Fixture::new(&[]);
     let path = f.root.path().join(".env");
     fs::write(
@@ -1145,16 +1142,14 @@ fn disabled_dotenv_and_repeated_startup() {
         "DEVICE=synthetic\nTELEGRAM_DEVICE_MODEL=\"${DEVICE} # model\"\nLOG_LEVEL=WARNING\n",
     )
     .unwrap();
-    f.env = f.env.with_dotenv_from(f.root.path());
+    f.dotenv = Some(f.root.path().into());
     let (_, err) = f.expect(BIN, &["status"], 0);
-    assert!(err.is_empty());
+    // The loader gives the same warning for this value in the binary.
     assert_eq!(
-        f.env.get("TELEGRAM_DEVICE_MODEL"),
-        Some("synthetic # model")
+        err,
+        "warning: TELEGRAM_DEVICE_MODEL contains an inline comment. Put the comment on its own line.\n"
     );
-    fs::write(&path, "DELETION_MODE=bad").unwrap();
-    f.expect(BIN, &["status"], 0);
-    assert_eq!(f.env.get("DELETION_MODE"), None);
+    assert_eq!(f.seen("TELEGRAM_DEVICE_MODEL"), Some("synthetic # model"));
 }
 
 #[test]
@@ -1361,6 +1356,225 @@ fn migrate_status_reports_the_stamp_without_migrating() {
     f.handler.calls.clear();
     f.expect(BIN, &["migrate"], 0);
     assert_eq!(f.handler.calls, ["migrate default"]);
+}
+
+#[test]
+fn direct_run_prints_webhook_and_transcription_warnings_once() {
+    let mut f = Fixture::new(&[
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_URL", "notaurl"),
+        ("TRANSCRIPTION_ENABLED", "true"),
+        ("TRANSCRIPTION_URL", "notaurl"),
+    ]);
+    let (_, stderr) = f.expect(BIN, &["stats"], 0);
+    assert_eq!(
+        stderr
+            .matches("EVENT_WEBHOOK_URL requires an HTTP(S) hostname - event webhook disabled")
+            .count(),
+        1,
+        "expected webhook warning once on direct run:\n{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled")
+            .count(),
+        1,
+        "expected transcription warning once on direct run:\n{stderr}"
+    );
+}
+
+const BAD_URLS: [(&str, &str); 4] = [
+    ("EVENT_WEBHOOK_ENABLED", "true"),
+    ("EVENT_WEBHOOK_URL", "notaurl"),
+    ("TRANSCRIPTION_ENABLED", "true"),
+    ("TRANSCRIPTION_URL", "notaurl"),
+];
+const URL_WARNINGS: [&str; 2] = [
+    "EVENT_WEBHOOK_URL requires an HTTP(S) hostname - event webhook disabled",
+    "TRANSCRIPTION_URL requires an HTTP(S) hostname, transcription disabled",
+];
+
+/// Each warning once, and all of them before `error`.
+#[track_caller]
+fn assert_warned_once_before(stderr: &str, error: &str) {
+    let counts = URL_WARNINGS.map(|warning| stderr.matches(warning).count());
+    assert_eq!(counts, [1, 1], "{stderr}");
+    let end = stderr.find(error).unwrap_or_else(|| panic!("{stderr}"));
+    for warning in URL_WARNINGS {
+        assert!(stderr.find(warning).unwrap() < end, "{stderr}");
+    }
+}
+
+#[test]
+fn direct_run_warns_once_before_the_credential_error() {
+    let mut f = Fixture::new(&BAD_URLS);
+    // The second run is a new invocation, so it warns again, also once.
+    for _ in 0..2 {
+        let (_, stderr) = f.expect(BIN, &["backup"], 1);
+        assert_warned_once_before(&stderr, "missing required Telegram credentials");
+        assert!(f.handler.calls.is_empty());
+    }
+}
+
+#[test]
+fn direct_run_warns_once_before_a_folder_error() {
+    let mut f = Fixture::new(&[]);
+    let file = f.root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let blocked = file.join("backups");
+    for (key, value) in BAD_URLS {
+        f.set(key, value);
+    }
+    f.set("BACKUP_PATH", blocked.to_str().unwrap());
+    let (_, stderr) = f.expect(BIN, &["stats"], 1);
+    assert_warned_once_before(&stderr, "Stats failed: ");
+    assert!(f.handler.calls.is_empty());
+}
+
+// Settings the caller loaded and settings this crate reads give the same
+// warnings: help none, a migration only those about the database.
+#[test]
+fn both_ways_to_start_report_the_warnings_that_apply() {
+    use ta_config::v10::{Loaded, Role};
+    let mut f = Fixture::new(&BAD_URLS);
+    f.set("ENABLE_LISTENER", "false");
+    f.set("DATABASE_URL", "sqlite:///archive.db");
+    f.set("DB_TYPE", "postgresql");
+    let loaded = Loaded::read(Role::Backup, f.values.clone(), None, true);
+    let folder = f.root.path().join("selected");
+    let folder = folder.to_str().unwrap();
+    for (args, code, capture, database) in [
+        (&["stats"][..], 0, 1, 1),
+        (&["backup"], 1, 1, 1),
+        (&["migrate"], 0, 0, 1),
+        (&["--data-dir", folder], 0, 0, 0),
+        (&["--help"], 0, 0, 0),
+        (&["no-such-command"], 2, 1, 1),
+    ] {
+        for env in [Environment::from_loaded(&loaded), f.env()] {
+            let mut err = vec![];
+            let got = block_on(run(
+                BIN,
+                args.iter().copied(),
+                env,
+                &mut f.handler,
+                &mut vec![],
+                &mut err,
+            ));
+            let stderr = String::from_utf8(err).unwrap();
+            assert_eq!(got, code, "{args:?}: {stderr}");
+            let count = |warning: &str| stderr.matches(warning).count();
+            assert_eq!(
+                [
+                    count(URL_WARNINGS[0]),
+                    count(URL_WARNINGS[1]),
+                    count("EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER"),
+                    count("DATABASE_URL overrides the conflicting DB_TYPE"),
+                ],
+                [capture, capture, capture, database],
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+}
+
+// As 9.15.1, --data-dir creates its folders before the search for .env.
+#[test]
+fn a_dotenv_search_can_start_in_a_new_data_dir() {
+    let mut f = Fixture::new(&[]);
+    let folder = f.root.path().join("new");
+    f.dotenv = Some(folder.clone());
+    f.expect(BIN, &["--data-dir", folder.to_str().unwrap(), "migrate"], 0);
+    assert_eq!(f.handler.calls, ["migrate default"]);
+}
+
+/// A stream whose reader went away.
+struct Broken;
+
+impl std::io::Write for Broken {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+// Default logging, so the settings summary goes to stderr as well.
+#[test]
+fn a_closed_stderr_stops_no_command() {
+    const CONTAINER: (&str, &str) = ("TA_CONTAINER_MIGRATE", "1");
+    let run_with_closed_stderr = |extra: &[(&str, &str)], entry: &str, command: &str| {
+        let mut f = Fixture::new(&[&BAD_URLS[..], extra].concat());
+        f.handler.migrate_warnings = vec!["synthetic migration notice".into()];
+        let code = block_on(run(
+            entry,
+            [command],
+            f.env(),
+            &mut f.handler,
+            &mut vec![],
+            &mut Broken,
+        ));
+        (code, f.handler.calls.join(", "))
+    };
+    assert_eq!(
+        [
+            run_with_closed_stderr(&[], BIN, "stats"),
+            run_with_closed_stderr(&[], "src", "stats"),
+            run_with_closed_stderr(&[CONTAINER], BIN, "stats"),
+            run_with_closed_stderr(&[], BIN, "migrate"),
+        ],
+        [
+            "stats",
+            "stats",
+            "migrate default, stats",
+            "migrate default"
+        ]
+        .map(|calls| (0, calls.to_owned()))
+    );
+}
+
+#[test]
+fn a_closed_stdout_still_ends_the_command() {
+    let mut f = Fixture::new(&[]);
+    let mut err = vec![];
+    let code = block_on(run(
+        BIN,
+        ["migrate"],
+        f.env(),
+        &mut f.handler,
+        &mut Broken,
+        &mut err,
+    ));
+    assert_eq!(
+        (code, String::from_utf8(err).unwrap()),
+        (141, String::new())
+    );
+}
+
+// The binary validates before it runs anything, so it warns whatever fails
+// later. A direct run must do the same.
+#[test]
+fn direct_run_warns_once_before_a_failure_that_precedes_the_settings() {
+    let mut f = Fixture::new(&BAD_URLS);
+    let file = f.root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let (_, stderr) = f.expect(BIN, &["--data-dir", file.to_str().unwrap(), "stats"], 1);
+    assert_warned_once_before(&stderr, "Cannot create --data-dir");
+}
+
+#[test]
+fn direct_run_warns_once_before_an_invalid_setting() {
+    let mut f = Fixture::new(&[&BAD_URLS[..], &[("TELEGRAM_API_ID", "bad")]].concat());
+    let (_, stderr) = f.expect(BIN, &["stats"], 1);
+    assert_warned_once_before(&stderr, "TELEGRAM_API_ID must be the numeric API ID");
+}
+
+#[test]
+fn direct_run_warns_once_before_a_usage_error() {
+    let mut f = Fixture::new(&BAD_URLS);
+    let (_, stderr) = f.expect(BIN, &["no-such-command"], 2);
+    assert_warned_once_before(&stderr, "invalid choice");
 }
 
 #[test]

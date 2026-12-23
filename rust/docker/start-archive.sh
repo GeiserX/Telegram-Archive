@@ -126,7 +126,7 @@ esac
 
 # The viewer faces the internet, so it never runs next to the Telegram sessions.
 # Its config commands run in the viewer container, which holds its settings.
-if [ "${1:-}" = viewer ]; then
+if [ "$(command_word "$@")" = viewer ]; then
     refuse "$viewer_refusal"
 fi
 

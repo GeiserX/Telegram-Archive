@@ -1,13 +1,14 @@
 # Binary wheels
 
-Install `archive-tg` in a fresh environment. The native wheel provides
+Install `telegram-archive` from PyPI. The native wheel provides
 `archive-tg`, `telegram-archive` and `python -m telegram_archive`. Both
 commands invoke `telegram_archive._binary:main`. The Python project at
 the repository root is for comparison and rollback tests.
 
-Every 10.x release also ships the full wheel as `telegram-archive`. Upgrade
-9.x under that name or uninstall it first. Installing both projects together
-leaves two pip records for the same files, so the launcher refuses to start.
+The PyPI package `archive-tg` is one `py3-none-any` wheel. It holds only its
+metadata and the license, and depends on the same version of
+`telegram-archive`. No file has two owners, so pip can install, upgrade and
+remove either package.
 
 ## What the wheel holds
 
@@ -59,9 +60,9 @@ minimum version is newer than its tag.
 ```sh
 python rust/packaging/wheel.py build --target aarch64-apple-darwin \
     --binary rust/target/aarch64-apple-darwin/release/telegram-archive --out dist
+python rust/packaging/wheel.py smoke dist/*.whl --real
+python rust/packaging/wheel.py wrapper --out dist
 python rust/packaging/wheel.py check dist/*.whl
-python rust/packaging/test_publish.py dist/*.whl
-for wheel in dist/*.whl; do python rust/packaging/wheel.py smoke "$wheel" --real; done
 python -m unittest discover -s rust/packaging/tests -v
 ```
 
@@ -72,8 +73,7 @@ Two builds from the same inputs give byte-identical wheels.
 `.github/workflows/wheels.yml` runs these steps on a native runner for each
 target. It uploads the wheels as run artifacts and publishes nothing.
 
-On each platform, `test_publish.py` compares the contents of the two 10.x
-wheels. The Linux upgrade job installs the published 9.14.2 package in a fresh
-environment, then checks the in-place upgrade and the mixed-install recovery.
-The stable release workflow requires those jobs before publishing both projects
-through Trusted Publishing. From v11 only `archive-tg` receives new wheels.
+The Linux upgrade job installs the published 9.14.2 package, then installs
+each candidate package over it. It also installs each one in an empty
+environment. The stable release workflow requires those jobs. It then uploads
+`telegram-archive` first and `archive-tg` second through Trusted Publishing.

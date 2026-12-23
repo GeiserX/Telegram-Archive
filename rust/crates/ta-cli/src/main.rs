@@ -160,9 +160,13 @@ fn main() -> ExitCode {
     });
     let health = ta_cli::legacy_command(&args).filter(|(_, name, _)| *name == "check-health");
     let early = role == Role::Backup
-        && ((args.is_empty() && ta_cli::entry_point().is_none())
-            || (reads_argv && ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0))
-            || health.is_some());
+        && (health.is_some()
+            || reads_argv
+                && match ta_command::parse(&args) {
+                    // Without a command, 9.x prints the help.
+                    Ok(cli) => cli.command.is_none(),
+                    Err(error) => error.exit_code() == 0,
+                });
     let mut cleans = false;
     let env = if early {
         let settings = if let Some((_, _, options)) = health {
@@ -187,24 +191,30 @@ fn main() -> ExitCode {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
         let command = parsed.as_ref().and_then(|cli| cli.command.as_ref());
-        let loaded = Loaded::from_arguments(
-            role,
-            file.as_deref(),
-            folders(parsed.as_ref().and_then(|parsed| parsed.data_dir.clone())),
-            migrate,
-        );
+        let data_dir = parsed.as_ref().and_then(|parsed| parsed.data_dir.clone());
+        // As in 9.x, the folders exist before the search for .env, which can
+        // be a link through them. ta_command creates them too and reports
+        // a failure.
+        for (_, path) in folders(data_dir.clone()) {
+            let _ = std::fs::create_dir_all(path);
+        }
+        let loaded = Loaded::from_arguments(role, file.as_deref(), folders(data_dir), migrate);
         for notice in &loaded.report.notices {
             ta_say::err!("notice: {notice}");
         }
-        for warning in &loaded.report.warnings {
-            if role == Role::Viewer
-                && loaded.config().is_some()
-                && warning == ta_config::VIEWER_AUTH_UNCONFIGURED_WARNING
-            {
-                // ta-viewer-access logs the single startup ERROR for this condition.
-                continue;
+        // ta_command prints the warnings of every command it runs. The viewer
+        // and a failed load never reach it.
+        if role == Role::Viewer || loaded.config().is_none() {
+            for warning in &loaded.report.warnings {
+                if role == Role::Viewer
+                    && loaded.config().is_some()
+                    && warning == ta_config::VIEWER_AUTH_UNCONFIGURED_WARNING
+                {
+                    // ta-viewer-access logs the single startup ERROR for this condition.
+                    continue;
+                }
+                ta_say::err!("warning: {warning}");
             }
-            ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {
             let message = command.map_or_else(
@@ -234,7 +244,7 @@ fn main() -> ExitCode {
         if !handled {
             end_on_interrupt(cleans);
         }
-        ta_command::Environment::from_map(loaded.effective())
+        ta_command::Environment::from_loaded(loaded)
     };
     ta_say::log_archive(env.get("LOG_LEVEL").unwrap_or_default());
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

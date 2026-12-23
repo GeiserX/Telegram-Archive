@@ -3,7 +3,7 @@
 # A log line does not belong here: use ta_say::say! or ta_say::say_to!.
 ta-backup/src/bin/rust-replay.rs eprintln!("{err}")
 ta-cli/src/export.rs .write_all(&err)
-ta-cli/src/lib.rs err!("Created a new, empty archive at {}.", path.display())
+ta-cli/src/lib.rs err!("Created a new, empty archive at {location}.")
 ta-cli/src/lib.rs err!("Invalid HEARTBEAT_MAX_AGE_SECONDS.")
 ta-cli/src/lib.rs err!("usage: archive-tg check-health")
 ta-cli/src/lib.rs err!("warning: Cannot record the backup database identity for the viewer.")
@@ -25,6 +25,7 @@ ta-cli/src/runtime.rs writeln!(ctx.err, "Scan the QR code in Telegram under Sett
 ta-cli/src/status.rs writeln!(ctx.err, "warning: status value sent unchanged at {problem}")
 ta-command/src/environment.rs writeln!(err, "Ignored malformed .env entry")
 ta-command/src/lib.rs writeln!(err, "Database schema is up to date.")
+ta-command/src/lib.rs writeln!(err, "warning: {warning}")
 ta-command/src/lib.rs writeln!(err, "{DEPRECATED}")
 ta-command/src/lib.rs writeln!(err, "{message}")
 ta-config/src/v10/commands.rs .write_all(out.stderr.as_bytes())
