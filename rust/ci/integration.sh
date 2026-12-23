@@ -45,6 +45,7 @@ export TA_JOBS_TEST_SOCKET="$socket"
 createdb events_test
 export TA_EVENTS_TEST_SOCKET="$socket"
 createdb viewer_start_test
+createdb sender_details_test
 export TA_VIEWER_START_TEST_SOCKET="$socket"
 createdb admin_test
 export TA_ADMIN_TEST_SOCKET="$socket"
@@ -61,6 +62,7 @@ export TA_VIEWER_SEARCH_TEST_POSTGRES="postgresql+asyncpg:///search_test?host=$s
 export TA_CLI_EXPORT_TEST_POSTGRES="postgresql://fixture@localhost/exports_test?host=$socket"
 createdb index_conflict
 createdb identity_test
+createdb gaps_test
 export TA_CLI_IDENTITY_TEST_SOCKET="$socket"
 touch "$socket/import-store-fixture"
 export TA_IMPORT_TEST_SOCKET="$socket"

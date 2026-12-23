@@ -1,6 +1,7 @@
 use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Value, json};
 use sqlx::FromRow;
+use ta_db::SenderSource;
 
 pub(crate) fn iso(date: Option<NaiveDateTime>) -> Option<String> {
     date.map(|d| {
@@ -63,12 +64,12 @@ pub(crate) struct PageRow {
 }
 
 impl PageRow {
-    pub fn add_list_fields(self, row: &mut Value) {
+    pub fn add_list_fields(self, row: &mut Value, source: SenderSource) {
         row["last_synced_message_id"] = json!(self.last_synced_message_id);
         row["created_at"] = json!(iso(self.created_at));
         row["updated_at"] = json!(iso(self.updated_at));
         row["last_message_date"] = json!(iso(self.last_message_date));
-        row["preview"] = self.preview.wire(&self.chat.kind);
+        row["preview"] = self.preview.wire(&self.chat.kind, source.own());
     }
 }
 
@@ -106,7 +107,8 @@ fn line(raw: &str) -> Option<String> {
 }
 
 impl Preview {
-    fn wire(&self, chat_type: &str) -> Value {
+    // `own` puts the stored name first: the sender row then only fills a gap.
+    fn wire(&self, chat_type: &str, own: bool) -> Value {
         let Some(id) = self.message_id else {
             return Value::Null;
         };
@@ -146,16 +148,16 @@ impl Preview {
         } else if chat_type == "private" {
             None
         } else {
-            [
-                &self.sender_first,
-                &self.sender_name,
-                &self.sender_last,
-                &self.sender_username,
-            ]
-            .into_iter()
-            .filter_map(|v| v.as_deref())
-            .map(|s| s.trim_matches(whitespace))
-            .find(|v| !v.is_empty())
+            let (first, second) = if own {
+                (&self.sender_name, &self.sender_first)
+            } else {
+                (&self.sender_first, &self.sender_name)
+            };
+            [first, second, &self.sender_last, &self.sender_username]
+                .into_iter()
+                .filter_map(|v| v.as_deref())
+                .map(|s| s.trim_matches(whitespace))
+                .find(|v| !v.is_empty())
         };
         json!({"message_id":id, "date":iso(self.message_date), "text":text,
             "sender":sender, "kind":kind, "outgoing":outgoing, "action":action, "action_title":title})
@@ -199,20 +201,21 @@ mod tests {
             sender_first: Some(" First ".into()),
             ..Default::default()
         };
-        assert_eq!(preview.wire("group")["sender"], "First");
-        assert_eq!(preview.wire("private")["sender"], Value::Null);
+        assert_eq!(preview.wire("group", false)["sender"], "First");
+        assert_eq!(preview.wire("group", true)["sender"], "Snapshot");
+        assert_eq!(preview.wire("private", false)["sender"], Value::Null);
         preview.is_outgoing = Some(1);
         preview.raw_data = Some(r#"{"venue":{},"contact":{}}"#.into());
-        assert_eq!(preview.wire("private")["kind"], "venue");
-        assert_eq!(preview.wire("private")["sender"], "You");
-        assert_eq!(preview.wire("channel")["sender"], Value::Null);
+        assert_eq!(preview.wire("private", false)["kind"], "venue");
+        assert_eq!(preview.wire("private", false)["sender"], "You");
+        assert_eq!(preview.wire("channel", false)["sender"], Value::Null);
         preview.raw_data = Some(r#"{"poll":{"question":"  Q\n ? "}}"#.into());
         preview.media_type = Some("file".into());
-        assert_eq!(preview.wire("group")["text"], "Q ?");
+        assert_eq!(preview.wire("group", false)["text"], "Q ?");
         preview.raw_data = Some(
             r#"{"service_type":"service","action_type":"rename","new_title":"Example"}"#.into(),
         );
-        let service = preview.wire("group");
+        let service = preview.wire("group", false);
         assert_eq!(service["action"], "rename");
         assert_eq!(service["action_title"], "Example");
         assert_eq!(service["sender"], Value::Null);

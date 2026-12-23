@@ -6,20 +6,23 @@ use crate::{
 };
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
-use sqlx::{FromRow, Result};
+use sqlx::{AssertSqlSafe, FromRow, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
-use ta_db::Database;
+use ta_db::{Database, SenderSource};
+use ta_scope::Limited;
 use tokio::sync::{Mutex, broadcast};
 use tokio_stream::wrappers::BroadcastStream;
 
 pub type Batch = Arc<Vec<Value>>;
 #[derive(Default)]
 pub struct Feeds {
-    entries: Mutex<HashMap<Chat, Weak<Feed>>>,
+    // Limited and unrestricted logins never share a feed: a polled frame
+    // carries sender details.
+    entries: Mutex<HashMap<(Chat, Limited), Weak<Feed>>>,
     bridged: OnceLock<()>,
 }
 
@@ -50,9 +53,15 @@ impl Feeds {
         self.bridged.get_or_init(|| ());
     }
 
-    pub async fn subscribe(&self, db: &Database, chat: Chat) -> Result<BroadcastStream<Batch>> {
-        let active = |feeds: &HashMap<Chat, Weak<Feed>>| {
-            let feed = feeds.get(&chat)?.upgrade()?;
+    pub async fn subscribe(
+        &self,
+        db: &Database,
+        chat: Chat,
+        limited: Limited,
+    ) -> Result<BroadcastStream<Batch>> {
+        let key = (chat, limited);
+        let active = |feeds: &HashMap<(Chat, Limited), Weak<Feed>>| {
+            let feed = feeds.get(&key)?.upgrade()?;
             let sender = &feed.sender;
             (sender.receiver_count() > 0).then(|| BroadcastStream::new(sender.subscribe()))
         };
@@ -66,7 +75,7 @@ impl Feeds {
         let initial = if self.bridged.get().is_some() {
             None
         } else {
-            Some(snapshot(db, &chat, None).await?)
+            Some(snapshot(db, &key.0, None, db.sender_source(limited).await).await?)
         };
         let mut feeds = self.entries.lock().await;
         feeds.retain(|_, weak| weak.upgrade().is_some());
@@ -80,7 +89,7 @@ impl Feeds {
             sender,
             pending: Mutex::default(),
         });
-        feeds.insert(chat.clone(), Arc::downgrade(&feed));
+        feeds.insert(key.clone(), Arc::downgrade(&feed));
         let Some(mut previous) = initial else {
             // A database insert is not necessarily a live message. In particular,
             // imports and quiet catch-up writes must never generate socket frames.
@@ -94,7 +103,8 @@ impl Feeds {
                     _ = feed.sender.closed() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
-                let Ok((current, events)) = poll(&db, &chat, &previous).await else {
+                let source = db.sender_source(limited).await;
+                let Ok((current, events)) = poll(&db, &key.0, &previous, source).await else {
                     continue;
                 };
                 previous = current;
@@ -281,17 +291,23 @@ const WINDOW: i32 = 256;
 // Joins always include account_id, even for shared numeric chat ids.
 // On subsequent polls cap the upper edge at the next WINDOW-th arrival
 // so a burst cannot skip messages as the window moves forward.
-pub async fn snapshot(db: &Database, chat: &Chat, after: Option<i64>) -> Result<Snapshot> {
+pub async fn snapshot(
+    db: &Database,
+    chat: &Chat,
+    after: Option<i64>,
+    source: SenderSource,
+) -> Result<Snapshot> {
+    let sender = source.join("m");
     let rows = query!(db, fetch_all, Message,
-        "WITH recent AS (SELECT * FROM messages WHERE account_id=$1 AND chat_id=$2
+        AssertSqlSafe(format!("WITH recent AS (SELECT * FROM messages WHERE account_id=$1 AND chat_id=$2
            AND id <= COALESCE((SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id>$3
                                 ORDER BY id LIMIT 1 OFFSET $4),$5)
            ORDER BY id DESC LIMIT $6)
          SELECT m.*, u.first_name, u.last_name, u.username, f.id AS media_id, f.type AS kind,
          f.file_path, f.file_name, f.file_size, f.mime_type, f.width, f.height, f.duration, f.skip_reason, f.downloaded
-         FROM recent m LEFT JOIN users u ON u.id=m.sender_id
+         FROM recent m {sender}
          LEFT JOIN media f ON f.account_id=m.account_id AND f.chat_id=m.chat_id AND f.message_id=m.id
-         ORDER BY m.id, COALESCE(f.downloaded,0) DESC, f.id", chat.account_id, chat.id, after, WINDOW-1, i64::MAX, WINDOW)?;
+         ORDER BY m.id, COALESCE(f.downloaded,0) DESC, f.id")), chat.account_id, chat.id, after, WINDOW-1, i64::MAX, WINDOW)?;
     let mut state = Snapshot::new();
     // Like the media route, a downloaded row wins over an older pending one.
     for row in rows {
@@ -343,9 +359,10 @@ pub async fn poll(
     db: &Database,
     chat: &Chat,
     previous: &Snapshot,
+    source: SenderSource,
 ) -> Result<(Snapshot, Vec<Value>)> {
     let last = previous.last_key_value().map_or(i64::MIN, |(&id, _)| id);
-    let current = snapshot(db, chat, Some(last)).await?;
+    let current = snapshot(db, chat, Some(last), source).await?;
     let dropped: BTreeSet<i64> = match current.first_key_value() {
         Some((&first, _)) if current.len() >= WINDOW as usize => previous
             .iter()
@@ -522,12 +539,19 @@ fn media_links(
 }
 impl Feeds {
     pub async fn publish(&self, chat: &Chat, event: Value) {
-        let feed = self.entries.lock().await.get(chat).and_then(Weak::upgrade);
-        if let Some(feed) = feed {
+        let feeds: Vec<_> = self
+            .entries
+            .lock()
+            .await
+            .iter()
+            .filter(|((followed, _), _)| followed == chat)
+            .filter_map(|(_, feed)| feed.upgrade())
+            .collect();
+        for feed in feeds {
             if self.bridged.get().is_some() {
-                let _ = feed.sender.send(Arc::new(vec![event]));
+                let _ = feed.sender.send(Arc::new(vec![event.clone()]));
             } else {
-                feed.send(Source::Notification, vec![event]).await;
+                feed.send(Source::Notification, vec![event.clone()]).await;
             }
         }
     }

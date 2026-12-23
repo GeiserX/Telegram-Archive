@@ -24,6 +24,7 @@ Both PyPI projects ship the same native program, both command names and the `tel
 - For message windows, pair `before_date` with `before_id`, and `after_date` with `after_id`. v10 uses the same date-and-id ordering around a jump target, so imported messages whose ids and dates are out of order are not skipped.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. An in-place `pip install -U` keeps reading a `.env` in the current directory or next to the virtual environment; pass `--env-file PATH` to select another file. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
+- On PostgreSQL without `INTERNAL_PUSH_SECRET`, the viewer refuses every `POST /internal/push`, also from the same machine. The backup does not use this route on PostgreSQL. If your own script calls it, set `INTERNAL_PUSH_SECRET` and send it as a bearer token.
 - MTProxy works with standard secrets and the `dd` prefix; FakeTLS secrets do not work. SOCKS5 works with optional username and password credentials (including special characters), with no separate remote DNS setting.
 
 A few results differ on unusual archives.

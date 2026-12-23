@@ -397,6 +397,21 @@ pub(super) async fn serve(
     disposition: Option<String>,
     cache: &str,
 ) -> Result<Response> {
+    serve_as(path, headers, head, mime, disposition, cache, None).await
+}
+
+/// [serve], for a link that can lead two logins to two files. The file's
+/// `name` then goes into the ETag, and the ETag is the only validator: the
+/// answer states no time, and a request that brings only a time gets the file.
+pub(super) async fn serve_as(
+    path: &Path,
+    headers: &HeaderMap,
+    head: bool,
+    mime: &str,
+    disposition: Option<String>,
+    cache: &str,
+    name: Option<&str>,
+) -> Result<Response> {
     let file = fs::File::open(path).await.map_err(|_| no_file())?;
     let metadata = file.metadata().await.map_err(|_| no_file())?;
     if !metadata.is_file() {
@@ -404,16 +419,22 @@ pub(super) async fn serve(
     }
     let len = metadata.len();
     let time = metadata.modified().unwrap_or(UNIX_EPOCH).max(UNIX_EPOCH);
-    let modified = httpdate::fmt_http_date(time);
+    // An empty date matches no request header.
+    let modified = match name {
+        None => httpdate::fmt_http_date(time),
+        Some(_) => String::new(),
+    };
     // Starlette validators hash the decimal mtime (including ".0") and length.
     let stamp = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let etag = format!(
-        "\"{}\"",
-        hex::encode(Md5::digest(format!("{stamp:?}-{len}")))
-    );
+    let mut identity = format!("{stamp:?}-{len}");
+    if let Some(name) = name {
+        identity.push('-');
+        identity.push_str(name);
+    }
+    let etag = format!("\"{}\"", hex::encode(Md5::digest(identity)));
     let mut response = Response::builder()
         .header(CACHE_CONTROL, cache)
         .header(ETAG, &etag);
@@ -479,9 +500,11 @@ pub(super) async fn serve(
         .map(|(prefix, range)| prefix.len() as u64 + (range.end - range.start))
         .sum::<u64>()
         + end.len() as u64;
+    response = response.header(ACCEPT_RANGES, "bytes");
+    if name.is_none() {
+        response = response.header(LAST_MODIFIED, modified);
+    }
     response
-        .header(ACCEPT_RANGES, "bytes")
-        .header(LAST_MODIFIED, modified)
         .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, total)
         .body(Body::from_stream(stream(file, parts, end)))

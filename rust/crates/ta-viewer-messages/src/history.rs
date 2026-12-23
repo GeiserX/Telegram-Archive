@@ -5,10 +5,11 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use ta_db::SenderSource;
 
 type ByMessage = HashMap<i64, Vec<Value>>;
 
-async fn batch(chat: &Chat, ids: &[i64], sql: &'static str) -> Result<ByMessage> {
+async fn batch(chat: &Chat, ids: &[i64], sql: &str) -> Result<ByMessage> {
     let mut args = Args::scoped(chat);
     let sql = sql.replace("{ids}", &args.ids(ids));
     let mut grouped = ByMessage::new();
@@ -23,7 +24,7 @@ async fn batch(chat: &Chat, ids: &[i64], sql: &'static str) -> Result<ByMessage>
 const REPLIES: &str = "SELECT m.id AS message_id,m.text,m.sender_name,u.first_name,u.last_name,u.username,m.raw_data,
     (SELECT a.type FROM media a WHERE a.account_id=m.account_id AND a.chat_id=m.chat_id AND a.message_id=m.id
         ORDER BY a.id LIMIT 1) AS media_type
-    FROM messages m LEFT JOIN users u ON u.id=m.sender_id
+    FROM messages m {sender}
     WHERE m.account_id=$1 AND m.chat_id=$2 AND m.id IN ({ids})";
 
 fn reply(row: &mut Value, target: &Value) {
@@ -190,7 +191,13 @@ fn reactions(row: &mut Value, reactions: &[Value], history: Option<&[Value]>) {
     row["reaction_history"] = Value::Array(states);
 }
 
-pub async fn attach(chat: &Chat, rows: &mut [Value], ids: &[i64], date: bool) -> Result<()> {
+pub async fn attach(
+    chat: &Chat,
+    rows: &mut [Value],
+    ids: &[i64],
+    date: bool,
+    source: SenderSource,
+) -> Result<()> {
     let targets: Vec<_> = rows
         .iter()
         .filter_map(|r| r["reply_to_msg_id"].as_i64())
@@ -199,7 +206,12 @@ pub async fn attach(chat: &Chat, rows: &mut [Value], ids: &[i64], date: bool) ->
     let replies = if targets.is_empty() {
         ByMessage::new()
     } else {
-        batch(chat, &targets, REPLIES).await?
+        batch(
+            chat,
+            &targets,
+            &REPLIES.replace("{sender}", &source.join("m")),
+        )
+        .await?
     };
     let active = batch(chat, ids, REACTIONS).await?;
     let (snap, history) = if date {

@@ -512,6 +512,11 @@ pub(crate) async fn read(chat: &Chat, filters: &Filters, window: Window) -> Resu
     let mut args = Args::scoped(chat);
     let (predicate, matched) = filters.predicate(chat, &mut args).await?;
     let clause = window.clause(&mut args, chat.db(), &predicate);
+    let source = chat
+        .db()
+        .sender_source(chat.principal.scope.limited())
+        .await;
+    let sender = source.join("m");
     // The pinned and date endpoints historically render joined media rows.
     // A paginated result must limit distinct messages before choosing media.
     let (extra, join) = if matches!(window, Window::Page { .. }) {
@@ -531,7 +536,7 @@ pub(crate) async fn read(chat: &Chat, filters: &Filters, window: Window) -> Resu
             chat.db(),
             format!(
                 "SELECT {FIELDS}{matched}{extra}
-        FROM messages m LEFT JOIN users u ON u.id=m.sender_id {join} WHERE {predicate}{clause}"
+        FROM messages m {sender} {join} WHERE {predicate}{clause}"
             ),
         )
         .await?;
@@ -564,11 +569,18 @@ pub(crate) async fn read(chat: &Chat, filters: &Filters, window: Window) -> Resu
             .iter()
             .map(|r| crate::db::number(r, "id"))
             .collect::<Result<Vec<_>>>()?;
-        history::attach(chat, batch, &ids, matches!(window, Window::Date(..))).await?;
+        history::attach(
+            chat,
+            batch,
+            &ids,
+            matches!(window, Window::Date(..)),
+            source,
+        )
+        .await?;
         media::attach(chat, batch, &ids).await?;
     }
     if !rows.is_empty() {
-        media::senders(chat, &mut rows).await?;
+        media::senders(chat, &mut rows, source).await?;
     }
     Ok(rows)
 }

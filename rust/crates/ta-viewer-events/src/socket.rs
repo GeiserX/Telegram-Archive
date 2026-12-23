@@ -18,10 +18,17 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use ta_scope::Principal;
+use ta_scope::{Limited, Principal};
 use tokio_stream::{StreamExt, StreamMap, wrappers::BroadcastStream};
 
-type Subscriptions = StreamMap<Chat, BroadcastStream<Batch>>;
+/// Each chat is kept with the grant its feed was chosen for.
+type Subscriptions = StreamMap<(Chat, Limited), BroadcastStream<Batch>>;
+
+/// False once the login lost the chat, or got a grant after it subscribed
+/// without one: its feed then shows more than the login may see.
+fn serves(access: &Access, (chat, limited): &(Chat, Limited)) -> bool {
+    access.allows(chat) && (limited.get() || !access.limited().get())
+}
 
 pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(ORIGIN) else {
@@ -132,23 +139,24 @@ pub async fn action(
             if !app.displayed(chat.id).await.unwrap_or(false) {
                 return Ok(Some(denied));
             }
-            if !subscriptions.contains_key(&chat) {
+            if !subscriptions.keys().any(|(kept, _)| *kept == chat) {
                 if subscriptions.len() >= app.settings.subscriptions {
                     return Ok(Some(
                         json!({"type":"subscribe_denied","chat_ref":name,"reason":"subscription_limit"}),
                     ));
                 }
-                let Ok(stream) = app.feeds.subscribe(&app.db, chat.clone()).await else {
+                let limited = access.limited();
+                let Ok(stream) = app.feeds.subscribe(&app.db, chat.clone(), limited).await else {
                     return Ok(Some(denied));
                 };
-                subscriptions.insert(chat, stream);
+                subscriptions.insert((chat, limited), stream);
             }
             Ok(Some(json!({"type":"subscribed","chat_ref":name})))
         }
         Some("unsubscribe") => {
-            let key = subscriptions.keys().find(|c| c.chat_ref == name).cloned();
-            if let Some(chat) = key {
-                subscriptions.remove(&chat);
+            let key = subscriptions.keys().find(|(c, _)| c.chat_ref == name);
+            if let Some(key) = key.cloned() {
+                subscriptions.remove(&key);
             }
             Ok(Some(json!({"type":"unsubscribed","chat_ref":name})))
         }
@@ -170,7 +178,7 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
         tokio::select! {
             _ = ticks.tick() => {
                 let Some(access) = check(&app, &identity).await else { break };
-                if subscriptions.keys().any(|chat| !access.allows(chat)) { break }
+                if subscriptions.keys().any(|key| !serves(&access, key)) { break }
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
@@ -189,11 +197,11 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
                 Some(Ok(Message::Binary(_))) => return log::error("WebSocket error: the message is not text"),
                 _ => return,
             },
-            Some((chat, result)) = subscriptions.next(), if !subscriptions.is_empty() => {
+            Some((key, result)) = subscriptions.next(), if !subscriptions.is_empty() => {
                 let Ok(batch) = result else { return };
                 for event in batch.iter() {
                     let Some(access) = check(&app, &identity).await else { return close(&mut socket,4001,"Session revoked").await };
-                    if !access.allows(&chat) || current(&app, &chat).await.as_ref() != Some(&chat) {
+                    if !serves(&access, &key) || current(&app, &key.0).await.as_ref() != Some(&key.0) {
                         return close(&mut socket,4001,"Session revoked").await;
                     }
                     if let Err(reason) = send(&mut socket,frame(event.clone(),access.no_download)).await {

@@ -48,6 +48,7 @@ struct Telethon {
     auth_key: Zeroizing<[u8; 256]>,
     state: Option<UpdatesState>,
     peers: Vec<PeerInfo>,
+    names: Vec<(i64, String)>,
 }
 
 /// The native store for a configured session path. Telethon treats
@@ -809,6 +810,7 @@ async fn parse(db: &mut SqliteConnection) -> Result<Telethon> {
         auth_key,
         state,
         peers: entities(db).await,
+        names: known_names(db).await.unwrap_or_default(),
     })
 }
 
@@ -938,6 +940,27 @@ async fn read_entities(db: &mut SqliteConnection) -> Result<Vec<PeerInfo>> {
     Ok(peers.into_values().collect())
 }
 
+/// The names 9.x kept for the people, groups and channels it saw. They are as
+/// optional as the peers.
+async fn known_names(db: &mut SqliteConnection) -> Result<Vec<(i64, String)>> {
+    let mut rows = sqlx::query("SELECT id, hash, name, username FROM entities").fetch(db);
+    let mut names = Vec::new();
+    while let Some(row) = rows.try_next().await.map_err(|_| invalid())? {
+        let (Ok(id), Ok(hash)) = (row.try_get(0), row.try_get(1)) else {
+            continue;
+        };
+        // An old channel mark can equal the id of a group.
+        let peer = entity(id, hash).filter(|p| p.id().bot_api_dialog_id() == Some(id));
+        let text = |i: usize| row.try_get::<Option<&str>, _>(i).ok().flatten();
+        if peer.is_some()
+            && let Some(name) = crate::person_name(text(2), None, text(3))
+        {
+            names.push((id, name));
+        }
+    }
+    Ok(names)
+}
+
 const fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 443)
 }
@@ -1016,6 +1039,7 @@ async fn write(session: &Telethon, staged: &Path, destination: &Path) -> Result<
         .cache_peers(session.peers.clone())
         .await
         .map_err(fail)?;
+    store.keep_names(&session.names).await.map_err(fail)?;
     if let Some(state) = &session.state {
         store.initialize(state, &[]).await.map_err(fail)?;
     }

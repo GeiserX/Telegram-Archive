@@ -1,5 +1,5 @@
 use crate::{
-    Backup, Error, PeerId, PeerRef, Result, cache,
+    Backup, Error, PeerId, PeerRef, Result,
     messages::{date, origin},
     tl,
 };
@@ -105,11 +105,11 @@ impl Backup<'_> {
         let next = match &raw {
             Dialogs::NotModified(_) => return Err(Error::Reply("uncached dialogs")),
             Dialogs::Dialogs(r) => {
-                cache(self.session, &r.users, &r.chats).await?;
+                self.cache(&r.users, &r.chats).await?;
                 None
             }
             Dialogs::Slice(r) => {
-                cache(self.session, &r.users, &r.chats).await?;
+                self.cache(&r.users, &r.chats).await?;
                 if r.dialogs.is_empty() || r.dialogs.len() as i32 >= r.count {
                     None
                 } else {
@@ -168,7 +168,7 @@ impl Backup<'_> {
             })
             .await?;
         let enums::messages::PeerDialogs::Dialogs(r) = &raw;
-        cache(self.session, &r.users, &r.chats).await?;
+        self.cache(&r.users, &r.chats).await?;
         Ok(raw)
     }
 
@@ -187,7 +187,7 @@ impl Backup<'_> {
             })
             .await?;
         let ForumTopics::Topics(r) = &raw;
-        cache(self.session, &r.users, &r.chats).await?;
+        self.cache(&r.users, &r.chats).await?;
         // Deleting topics already seen can shrink later counts without
         // reducing the number of topics still beyond the cursor.
         let initial_count = cursor.initial_count.unwrap_or(r.count);
@@ -262,14 +262,14 @@ impl Backup<'_> {
             })
             .await?;
         let enums::contacts::ResolvedPeer::Peer(r) = &raw;
-        cache(self.session, &r.users, &r.chats).await?;
+        self.cache(&r.users, &r.chats).await?;
         Ok(raw)
     }
 
     pub async fn contacts(&self) -> Result<enums::contacts::Contacts> {
         let raw = self.read(&contacts::GetContacts { hash: 0 }).await?;
         if let enums::contacts::Contacts::Contacts(c) = &raw {
-            cache(self.session, &c.users, &[]).await?;
+            self.cache(&c.users, &[]).await?;
         }
         Ok(raw)
     }

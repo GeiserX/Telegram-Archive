@@ -520,7 +520,7 @@ impl World {
     async fn delivered_only_to_owners(&self) -> Result<(), String> {
         let chat = self.app.resolve("one").await.unwrap().unwrap();
         let stored = self.stored().await;
-        for row in push::recipients(&self.app, &chat).await.unwrap() {
+        for (row, _) in push::recipients(&self.app, &chat).await.unwrap() {
             let endpoint = row.endpoint().to_owned();
             let name = &stored[&endpoint];
             let owner = self.app.push_owner(name).await.unwrap();

@@ -182,6 +182,7 @@ pub(super) async fn page(
             " ORDER BY m.message_id DESC,p.sort_id DESC",
         )
     };
+    let sender = app.db.sender_source(user.scope.limited()).await.join("s");
     let mut rows = with_pool!(app.db, |pool| {
         let mut q = sqlx::QueryBuilder::new(
             "WITH page AS (SELECT m.account_id,m.chat_id,MIN(m.id) AS id,m.message_id,",
@@ -220,7 +221,8 @@ pub(super) async fn page(
                    u.first_name,u.last_name,u.username
             FROM page p JOIN media m ON (p.account_id,p.chat_id,p.id)=(m.account_id,m.chat_id,m.id)
             JOIN messages s ON (m.account_id,m.chat_id,m.message_id)=(s.account_id,s.chat_id,s.id)
-            LEFT JOIN users u ON u.id=s.sender_id")
+            ")
+            .push(&sender)
             .push(outer_order);
         q.build_query_as::<Item>().fetch_all(pool).await
     })?;

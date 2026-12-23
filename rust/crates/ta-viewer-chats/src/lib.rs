@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use ta_db::Database;
+use ta_db::{Database, SenderSource};
 use ta_scope::{ChatScope, Principal};
 use tokio::sync::Mutex;
 
@@ -140,7 +140,12 @@ async fn archived(State(v): State<Arc<Viewer>>, Extension(user): Extension<Princ
 }
 
 impl Viewer {
-    async fn decorate(&self, scope: &ChatScope, chats: &[&Chat]) -> Result<Vec<Value>, Error> {
+    async fn decorate(
+        &self,
+        scope: &ChatScope,
+        chats: &[&Chat],
+        source: SenderSource,
+    ) -> Result<Vec<Value>, Error> {
         if chats.is_empty() {
             return Ok(Vec::new());
         }
@@ -169,7 +174,7 @@ impl Viewer {
             .iter()
             .map(|c| (c.account_id, c.id))
             .collect::<Vec<_>>();
-        let rules = self.db.avatar_photos(&all).await;
+        let rules = self.db.avatar_photos(&all, source).await;
         let keys = chats
             .iter()
             .map(|c| {
@@ -204,15 +209,17 @@ async fn chats(
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
     let filter = Filter::parse(query)?;
-    let (page, total) = storage::page_and_total(&v.db, &user.scope, &filter).await?;
+    let source = v.db.sender_source(user.scope.limited()).await;
+    let (page, total) = storage::page_and_total(&v.db, &user.scope, &filter, source).await?;
     let mut rows = v
         .decorate(
             &user.scope,
             &page.iter().map(|r| &r.chat).collect::<Vec<_>>(),
+            source,
         )
         .await?;
     for (item, row) in page.into_iter().zip(&mut rows) {
-        item.add_list_fields(row);
+        item.add_list_fields(row, source);
     }
     Ok(Json(
         json!({"chats":rows,"total":total,"limit":filter.limit,"offset":filter.offset,
@@ -226,8 +233,9 @@ async fn chat(
     Path(chat_ref): Path<String>,
 ) -> Reply {
     let c = storage::resolve(&v.db, &user.scope, &chat_ref).await?;
+    let source = v.db.sender_source(user.scope.limited()).await;
     let row = v
-        .decorate(&user.scope, &[&c])
+        .decorate(&user.scope, &[&c], source)
         .await?
         .pop()
         .ok_or(Error::Missing)?;

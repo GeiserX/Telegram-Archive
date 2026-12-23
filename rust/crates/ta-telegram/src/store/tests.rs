@@ -119,9 +119,14 @@ async fn routing_and_merged_peers_survive_reopen() {
         ])
         .await
         .unwrap();
+    let names = [(3, "Sample".to_owned()), (-3, "Group".to_owned())];
+    store.keep_names(&names).await.unwrap();
     drop(store);
 
     let store = open(&dir, false).await.unwrap();
+    for (id, name) in names {
+        assert_eq!(store.name(id).await.unwrap(), Some(name));
+    }
     assert_eq!(store.home_dc_id().unwrap(), dc.id);
     assert!(store.dc_option(dc.id).unwrap().as_ref() == Some(&dc));
     assert!(store.dc_option(defaults.home_dc).unwrap().is_some());
@@ -135,6 +140,7 @@ async fn routing_and_merged_peers_survive_reopen() {
     let other = open(&root.path().join("other"), true).await.unwrap();
     assert!(other.peer(PeerId::self_user()).await.unwrap().is_none());
     assert!(other.dc_option(dc.id).unwrap().is_none());
+    assert!(other.name(3).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -59,7 +59,7 @@ VIEWER_PORT=8000
 
 The viewer accepts `/internal/push` from loopback addresses such as 127.0.0.1 and from private network addresses. Private addresses include Docker's internal networks and the 10.x, 172.16.x and 192.168.x ranges. A caller on a public address is refused.
 
-A caller that is not on loopback must send a bearer secret. Once a secret exists, every caller must send it, loopback included. The secret comes from one of two places:
+A caller that is not on loopback must send a bearer secret. Once a secret exists, every caller must send it, loopback included. Without a secret, the viewer accepts only a direct request from loopback. It refuses a request that carries a proxy header such as `X-Forwarded-For`. The secret comes from one of two places:
 
 - `INTERNAL_PUSH_SECRET`, when it is set.
 - Otherwise, a file named `.push-secret` with mode 0600, created next to the SQLite database. The stock compose file mounts the same directory into the backup and the viewer. Both read the same file, so nothing needs configuring.

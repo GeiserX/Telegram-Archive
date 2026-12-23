@@ -209,6 +209,8 @@ All of these need any login.
 
 When a contact deletes their Telegram account, the archive keeps the names, username and phone it had for that person. `account_deleted_at` on a chat is the time, in UTC, when the archive first saw Telegram report the account behind a private chat as deleted. It is set once and never cleared. It is `null` for every other chat. A deleted account whose names an older release already erased has no name left, and keeps `null` here until the next backup or listener update sees the account. Each message from `GET /api/chats/{chat_ref}/messages`, `/pinned` and `/messages/by-date` carries the same fact for its sender as `sender_account_deleted_at`, beside the sender's `first_name`, `last_name` and `username`. A sender's field is set only once the archive has seen that account deleted, for example through a private chat with it. A deleted account sends no new messages, so a group member the archive sees only in that group keeps `null`.
 
+A login with a grant, on an archive with more than one account, gets these four sender fields from the private chat of the message's own account, or `null` when that account has none. See [How visibility combines](../viewer/access.md#how-visibility-combines).
+
 ### The chat list preview
 
 `preview` is the chat's newest message that was not deleted in Telegram, or `null` when the chat has none. It is read from the copy of the chat the row's `ref` opens, under the same restrictions as the chat's messages, so it never shows a message the caller could not open in the chat. It carries text and a kind only, never a file or a transcript. `GET /api/chats/{chat_ref}` does not return it.
@@ -218,7 +220,7 @@ When a contact deletes their Telegram account, the archive keeps the names, user
 | `message_id` | The message's id in the chat |
 | `date` | When it was sent, UTC |
 | `text` | The text on one line, cut to 100 characters with an ellipsis. A poll with no text gives its question. A service row gives its sentence, for example `Esme joined the group`. `null` when there is no text. |
-| `sender` | `You` for the account's own message in a group or a private chat, the sender's first name for anyone else in a group, and `null` in a channel, for the other person in a private chat and for a service row |
+| `sender` | `You` for the account's own message in a group or a private chat, the sender's first name for anyone else in a group (the name stored with the message first, for a login with a grant on an archive with more than one account), and `null` in a channel, for the other person in a private chat and for a service row |
 | `kind` | `text`, `service`, `poll`, the archive's media type (`photo`, `video`, `video_note`, `voice`, `audio`, `animation`, `sticker`, `document`, `geo`, `geo_live`, `venue`, `contact`, `dice`, `game`, `invoice`, `story`, `giveaway`, `giveaway_results`, `webpage`, `unsupported`), or `message` for a message with neither text nor a media record |
 | `outgoing` | Whether the account sent it |
 | `action`, `action_title` | For a service row with no stored sentence, from before 7.28: its `action_type` and `new_title`, so a client can word it. `null` otherwise. |
@@ -720,7 +722,7 @@ These routes serve other parts of the system. Clients should not call them.
 
 | Route | Caller | Rules |
 |-------|--------|-------|
-| `POST /internal/push` | The backup container, in SQLite mode | Accepts only loopback and private source addresses. The viewer takes its secret from `INTERNAL_PUSH_SECRET`. In SQLite mode it falls back to the `.push-secret` file it creates next to the database. When a secret exists, every caller sends `Authorization: Bearer <secret>`. When none exists, only loopback callers get in; others get 403. PostgreSQL uses database notifications instead. |
+| `POST /internal/push` | The backup container, in SQLite mode | Accepts only loopback and private source addresses. The viewer takes its secret from `INTERNAL_PUSH_SECRET`. In SQLite mode it falls back to the `.push-secret` file it creates next to the database. When a secret exists, every caller sends `Authorization: Bearer <secret>`. Without a secret, SQLite mode accepts only a direct request from loopback, and every other caller gets 403. A request with `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Proto`, `X-Forwarded-Host` or `Via` is not direct. PostgreSQL uses database notifications instead, and without a secret the route refuses every request there. |
 | `POST /api/transcriptions/callback` | Your transcription server | Exists only when transcription is on and `TRANSCRIPTION_WEBHOOK_SECRET` holds a `whsec_` secret. Checks Standard Webhooks signatures, rejects bodies over 256 KiB and answers 204 to every genuine delivery. Not in the OpenAPI document. |
 
 !!! warning "Keep internal routes off the internet"
