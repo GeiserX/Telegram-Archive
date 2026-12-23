@@ -7,7 +7,12 @@ use tempfile::TempDir;
 
 pub(super) async fn fixture() -> (TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = archive("sqlite::memory:").await;
+    (dir, db)
+}
+
+pub(super) async fn archive(url: &str) -> Database {
+    let db = Database::connect(url).await.unwrap();
     db.migrate().await.unwrap();
     sql(&db,"UPDATE accounts SET telegram_user_id=22 WHERE id=1;
         INSERT INTO accounts(id,telegram_user_id) VALUES(2,11);
@@ -19,7 +24,7 @@ pub(super) async fn fixture() -> (TempDir, Database) {
           (1,7,1,'v','video','video','7/video',3,1,'41'),
           (1,8,1,'w','video','other','8/other',3,1,'41'),
           (2,7,1,'v','video','video','7/video',3,1,'41');").await;
-    (dir, db)
+    db
 }
 
 pub(super) async fn sql(db: &Database, statement: &'static str) {

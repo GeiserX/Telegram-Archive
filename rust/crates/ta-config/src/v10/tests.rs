@@ -604,6 +604,20 @@ fn filter_override_warnings_follow_each_account() {
 }
 
 #[test]
+fn an_event_that_older_versions_reject_gets_a_rollback_hint() {
+    let hints = |events| {
+        read(Role::Backup, &[("EVENT_WEBHOOK_EVENTS", events)])
+            .report
+            .rollback
+    };
+    assert_eq!(
+        hints("message_edited, Message_New"),
+        ["Before 9.16.0, message_new in EVENT_WEBHOOK_EVENTS turns the webhook off."],
+    );
+    assert!(hints("message_edited,message_deleted").is_empty());
+}
+
+#[test]
 fn a_renamed_file_list_gets_one_rollback_hint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ids");

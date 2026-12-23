@@ -156,10 +156,10 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
         match matched {
             Some(true) => (),
             Some(false) => ta_db::viewer_log::warn(
-                "warning: Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount.",
+                "Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount.",
             ),
             None => ta_db::viewer_log::warn(
-                "warning: The backup database location could not be verified. Check the viewer and backup select the same archive.",
+                "The backup database location could not be verified. Check the viewer and backup select the same archive.",
             ),
         }
     }

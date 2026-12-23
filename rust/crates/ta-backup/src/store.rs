@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
-use ta_db::Stamp;
+use ta_db::{Stamp, begin_write};
 
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
@@ -108,7 +108,7 @@ struct Version<'a> {
 impl Tx {
     async fn begin(db: &Database) -> Result<Self> {
         Ok(match db {
-            Database::Sqlite(p) => Self::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Sqlite(p) => Self::Lite(begin_write(p).await?),
             Database::Postgres(p) => Self::Pg(p.begin().await?),
         })
     }

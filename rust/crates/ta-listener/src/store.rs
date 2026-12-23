@@ -107,7 +107,7 @@ impl Tx {
 
 async fn writer(db: &Database, account: i32) -> Result<Tx> {
     Ok(match db {
-        Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Sqlite(p) => Tx::Lite(ta_db::begin_write(p).await?),
         Database::Postgres(p) => {
             let mut tx = p.begin().await?;
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
@@ -714,11 +714,18 @@ impl Listener<'_> {
                     document: None,
                     reactions: None,
                 };
-                self.archive
+                let inserted = self
+                    .archive
                     .listener()
                     .dispatch(client, &peer, Update::New(m), now)
                     .await?;
-                return Ok((Outcome::Inserted, None, None));
+                // A backup can store the message after the check above.
+                let outcome = if inserted {
+                    Outcome::Inserted
+                } else {
+                    Outcome::Unchanged
+                };
+                return Ok((outcome, None, None));
             }
         }
         // As in 9.x, a service message changes its chat only with a new title. A

@@ -111,6 +111,8 @@ pub async fn check(db: &Database, root: &Path, id: i64, media: i64, chats: i64) 
 pub fn inspect_warnings(test: &str, option: &str, count: usize) -> bool {
     const CHILD: &str = "TA_TEST_EXACT_DELETE_WARNINGS";
     if std::env::var_os(CHILD).is_some() {
+        // As the program does before it runs a command.
+        ta_say::log_archive("INFO");
         return false;
     }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -127,14 +129,19 @@ pub fn inspect_warnings(test: &str, option: &str, count: usize) -> bool {
         "expected one warning per corrected run: {err}"
     );
     for line in warnings {
+        // Time, name, level and text. The time may hold any digit.
+        let parts: Vec<_> = line.splitn(4, " - ").collect();
+        let [_, name, "WARNING", text] = parts[..] else {
+            panic!("{line}")
+        };
         assert!(
-            line.contains("WARNING")
-                && line.contains("1 ")
-                && line.contains("full ID")
-                && line.contains("-100...")
-                && line.contains("basic group")
-                && !line.contains('7')
-                && !line.contains("Room"),
+            name.starts_with("telegram_archive.")
+                && text.contains("1 ")
+                && text.contains("full ID")
+                && text.contains("-100...")
+                && text.contains("basic group")
+                && !text.contains('7')
+                && !text.contains("Room"),
             "{line}"
         );
     }

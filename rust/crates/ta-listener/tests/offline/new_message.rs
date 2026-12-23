@@ -17,6 +17,13 @@ const GROUP: i64 = -9;
 const USER: i64 = 123_456_789;
 const ALL: &str = "message_new,message_edited,message_deleted";
 
+/// The tests that send about 100 events at once take turns. Each holds about
+/// 200 sockets, and macOS allows 256 open files per process by default. The
+/// mock server stops for good when it cannot open one more. Windows has no such
+/// limit, and there each of these tests takes minutes.
+#[cfg(unix)]
+static MANY_SOCKETS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn sqlite() -> Database {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.migrate().await.unwrap();
@@ -47,6 +54,7 @@ scenarios! {
     only_the_chosen_chats_send_events
     a_failed_insert_sends_nothing
     a_message_the_archive_holds_sends_nothing
+    a_message_a_backup_stores_meanwhile_sends_nothing
     each_album_item_sends_its_own_event
     an_old_message_stored_from_an_edit_sends_nothing
     an_edit_before_its_own_new_message_sends_one_event
@@ -228,8 +236,24 @@ impl Senders for People {
     }
 }
 
+/// Telegram gives a name only to the first request.
+#[derive(Default)]
+struct Once(People);
+
+impl Senders for Once {
+    async fn sender(&self, c: i64, m: i32, id: i64) -> ta_telegram::Result<Option<t::User>> {
+        let first = self.0.asked.lock().unwrap().is_empty();
+        let name = self.0.sender(c, m, id).await?;
+        Ok(name.filter(|_| first))
+    }
+}
+
 /// Runs the lookup beside `work`, as `run` does.
-async fn beside<T>(lookup: SenderLookup, people: &People, work: impl Future<Output = T>) -> T {
+async fn beside<T>(
+    lookup: SenderLookup,
+    people: &impl Senders,
+    work: impl Future<Output = T>,
+) -> T {
     tokio::select! {
         () = lookup.run(people) => unreachable!(),
         done = work => done,
@@ -414,6 +438,32 @@ async fn a_message_the_archive_holds_sends_nothing(db: Database) {
     lookup.settle(&People::default()).await;
     stop(&mut l).await;
     assert_eq!(stored(&db).await, 1);
+    events(&server, 0).await;
+}
+
+/// The backup stores the message after the listener found that it is new.
+async fn a_message_a_backup_stores_meanwhile_sends_nothing(db: Database) {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let mut l = live(&db, &cfg).await;
+    // The listener writes the chat just before the message.
+    execute(
+        &db,
+        "CREATE TRIGGER backup AFTER INSERT ON chats BEGIN
+         INSERT INTO messages(account_id,chat_id,id,date,text,created_at,is_outgoing,is_pinned,is_deleted)
+         VALUES(NEW.account_id,NEW.id,2,'1970-01-01 00:00:40.000000','hello','1970-01-01 00:00:40.000000',0,0,0); END",
+        "CREATE FUNCTION backup() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+         INSERT INTO messages(account_id,chat_id,id,date,text,created_at,is_outgoing,is_pinned,is_deleted)
+         VALUES(NEW.account_id,NEW.id,2,'1970-01-01 00:00:40','hello','1970-01-01 00:00:40',0,0,0);
+         RETURN NEW; END $$;
+         CREATE TRIGGER backup AFTER INSERT ON chats FOR EACH ROW EXECUTE FUNCTION backup()",
+    )
+    .await;
+    let update = envelope(vec![new(msg(7, 2, "hello"))], vec![user(7, "Peer")]);
+    l.apply(&mut Offline, &update).await.unwrap();
+    stop(&mut l).await;
+    assert_eq!(stored(&db).await, 1);
+    assert_eq!(l.stats().new_messages_saved, 0);
     events(&server, 0).await;
 }
 
@@ -767,6 +817,8 @@ async fn message_new_alone_keeps_waiting_through_an_edit(db: Database) {
 
 /// 9.x has no limit of its own for these lookups.
 async fn an_edit_behind_one_hundred_waiting_events_keeps_order_and_name(db: Database) {
+    #[cfg(unix)]
+    let _turn = MANY_SOCKETS.lock().await;
     let server = hook(204).await;
     let cfg = settings(&server, ALL, &[]);
     let mut l = live(&db, &cfg).await;
@@ -858,7 +910,8 @@ async fn a_long_download_delays_no_event(db: Database) {
     let update = envelope(vec![new(file)], vec![]);
     let end = tokio::sync::Notify::new();
     let expected = body(12, "Test User0", json!({"media_type":"document"}));
-    beside(lookup, &People::default(), async {
+    let people = Once::default();
+    beside(lookup, &people, async {
         let mut slow = Slow(&end);
         let (applied, ()) = tokio::join!(l.apply(&mut slow, &update), async {
             assert_eq!(events(&server, 1).await, [expected]);
@@ -872,10 +925,14 @@ async fn a_long_download_delays_no_event(db: Database) {
         assert_eq!(named["data"]["sender_name"], "Test User0");
     })
     .await;
+    // The second lookup found nothing. The first had stored the name.
+    assert_eq!(people.0.asked.lock().unwrap().len(), 2);
     events(&server, 1).await;
 }
 
 async fn event_101_waits_and_arrives_with_its_name(db: Database) {
+    #[cfg(unix)]
+    let _turn = MANY_SOCKETS.lock().await;
     let server = hook(204).await;
     let cfg = settings(&server, "message_new", &[]);
     let mut l = live(&db, &cfg).await;
@@ -894,6 +951,8 @@ async fn event_101_waits_and_arrives_with_its_name(db: Database) {
 }
 
 async fn a_stop_sends_every_waiting_event(db: Database) {
+    #[cfg(unix)]
+    let _turn = MANY_SOCKETS.lock().await;
     let server = hook(204).await;
     let cfg = settings(&server, "message_new", &[]);
     let mut l = live(&db, &cfg).await;

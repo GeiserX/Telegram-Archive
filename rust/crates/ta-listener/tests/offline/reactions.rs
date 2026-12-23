@@ -512,3 +512,53 @@ async fn stored_exclusions_stop_reactions_even_when_journaled_before_restart() {
     );
     assert!(rx.try_recv().is_err());
 }
+
+/// The lock lasts longer than one wait. A reaction change and a poll update
+/// have no sequence number, so a new connection would not bring them back.
+#[tokio::test]
+async fn a_long_lock_loses_no_reaction_and_no_poll_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.db", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(other) = db else {
+        panic!()
+    };
+    let options = other.connect_options().as_ref().clone();
+    let pool = SqlitePool::connect_with(options.busy_timeout(Duration::from_millis(100)))
+        .await
+        .unwrap();
+    let cfg = config(&[]);
+    let mut listener = Listener::open(Database::Sqlite(pool), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap();
+    let stored = batch(vec![new(poll_message())]);
+    listener.apply(&mut Offline, &stored).await.unwrap();
+    let poll = e::Update::MessagePoll(t::UpdateMessagePoll {
+        peer: None,
+        msg_id: None,
+        top_msg_id: None,
+        poll_id: 101,
+        poll: None,
+        results: tally(3),
+    });
+    let idle = Notify::new();
+    let updates = [batch(vec![react(3, false)]), batch(vec![poll])];
+    let mut live = Live::new(&idle, updates);
+    let mut client = Offline;
+    let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    // One connection stores both updates, in order.
+    let (driven, ()) = tokio::join!(
+        listener.drive(&mut live, &mut client, idle.notified()),
+        async {
+            time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(scalar(&other, "SELECT count(*) FROM reactions").await, 0);
+            held.rollback().await.unwrap();
+        }
+    );
+    driven.unwrap();
+    assert_eq!(live.feed.acks, 2);
+    assert_eq!(scalar(&other, "SELECT count FROM reactions").await, 3);
+    let polls = "SELECT count(*) FROM message_snapshots";
+    assert_eq!(scalar(&other, polls).await, 1);
+}

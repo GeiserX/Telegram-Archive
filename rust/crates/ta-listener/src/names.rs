@@ -95,7 +95,7 @@ impl Queue {
             ta_say::say!(
                 Warn,
                 "listener",
-                "WARNING: {skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
+                "{skipped} sender lookups were skipped because {LIMIT} were already waiting. The messages are stored. A later backup adds the names."
             );
         }
     }
@@ -256,7 +256,15 @@ impl SenderLookup {
         let named = profile.filter(|u| !u.deleted);
         let name = named.as_ref().map(wire::user);
         let name = name.and_then(|user| ta_messages::sender_display_name(&user));
-        for row in rows.extract_if(.., |r| r.held) {
+        let held: Vec<_> = rows.extract_if(.., |r| r.held).collect();
+        // A media download can still hold back the row's other entry, whose own
+        // lookup may find no name. So this one is stored now.
+        if let Some(user) = &named {
+            for batch in held.chunks(BATCH) {
+                let _ = store::name_rows(&self.db, self.account, self.owner, user, batch).await;
+            }
+        }
+        for row in held {
             let mut stored = None;
             if name.is_none() {
                 stored = self.shown(&row, false).await;

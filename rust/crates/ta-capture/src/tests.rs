@@ -2958,6 +2958,8 @@ fn check_third_form_warning(
 ) {
     const CHILD: &str = "TA_TEST_THIRD_FORM_WARNING";
     if std::env::var_os(CHILD).is_some() {
+        // As the program does before it runs a command.
+        ta_say::log_archive("INFO");
         let mut cfg = Config::from_map(settings.iter().copied()).unwrap();
         cfg.media.download_media = true;
         let (id, kind) = archived;
@@ -2987,11 +2989,18 @@ fn check_third_form_warning(
         2,
         "missing third-form warning for {test}: {err}"
     );
-    assert_eq!(err.matches("WARNING:").count(), 2, "{err}");
-    assert!(
-        !err.contains("not in the archive yet") && !err.contains('7'),
-        "{err}"
-    );
+    let warning = format!(" - WARNING - {expected}");
+    assert_eq!(err.matches(&warning).count(), 2, "{err}");
+    assert!(!err.contains("not in the archive yet"), "{err}");
+    for line in err.lines() {
+        // The text after time, name and level. The time may hold any digit.
+        // The level stands once in a line, never again in the text.
+        let text = line.splitn(4, " - ").nth(3);
+        assert!(
+            text.is_some_and(|text| !text.contains('7') && !text.contains("WARNING")),
+            "{line}"
+        );
+    }
 }
 
 #[test]

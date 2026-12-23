@@ -14,7 +14,14 @@ use ta_telegram::{
 macro_rules! execute {
     ($db:expr, $sql:expr $(, $arg:expr)* $(,)?) => {
         match $db {
-            Database::Sqlite(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await.map(|r|r.rows_affected()),
+            Database::Sqlite(pool) => {
+                let query = sqlx::query::<sqlx::Sqlite>($sql)$(.bind($arg))*;
+                async {
+                    let mut tx = ta_db::begin_write(pool).await?;
+                    let done = query.execute(&mut *tx).await?;
+                    tx.commit().await.map(|()| done.rows_affected())
+                }.await
+            }
             Database::Postgres(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await.map(|r|r.rows_affected()),
         }
     };
@@ -178,7 +185,7 @@ async fn cleanup(
         ta_say::say!(
             Warn,
             "telegram_backup",
-            "WARNING: SKIP_MEDIA_DELETE_EXISTING kept media for {kept} skipped chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
+            "SKIP_MEDIA_DELETE_EXISTING kept media for {kept} skipped chat(s) with corrected IDs. To delete, write the full ID shown in the archive (-100... for a channel or supergroup, -... for a basic group)."
         );
     }
     // Capture already applied the account's filters. Defer inaccessible

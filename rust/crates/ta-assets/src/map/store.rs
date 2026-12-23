@@ -93,11 +93,11 @@ impl Previews {
         {
             Outcome::Saved(image) => image,
             Outcome::Unavailable if !listener && preview.is_none() => {
-                with_pool!(db,p,sqlx::query("UPDATE media SET skip_reason=$6
+                with_pool!(db,write tx,sqlx::query("UPDATE media SET skip_reason=$6
                     WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4 AND type=$5 AND downloaded=0
                     AND EXISTS (SELECT 1 FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND raw_data=$7)")
                     .bind(account).bind(chat).bind(id).bind(&storage).bind(kind).bind(ta_messages::MAP_NOT_SERVED_REASON)
-                    .bind(&raw).execute(p).await?.rows_affected());
+                    .bind(&raw).execute(&mut *tx).await?.rows_affected());
                 return Ok(None);
             }
             _ => return Ok(None),
@@ -131,7 +131,7 @@ impl Previews {
         };
         let written = with_pool!(
             db,
-            p,
+            write tx,
             sqlx::query(sql)
                 .bind(account)
                 .bind(chat)
@@ -148,7 +148,7 @@ impl Previews {
                 .bind(&raw)
                 .bind(&storage)
                 .bind(&name)
-                .execute(p)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected()
         );

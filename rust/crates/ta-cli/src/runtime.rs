@@ -243,7 +243,7 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
                 ctx.err,
                 Warn,
                 "telegram_backup",
-                "warning: Cannot record the backup database identity for the viewer."
+                "Cannot record the backup database identity for the viewer."
             )?;
         }
         let live = Live {
@@ -519,6 +519,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
@@ -531,7 +532,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
                 ctx.err,
                 Warn,
                 "scheduler",
-                "warning: Cannot record the backup database identity for the viewer."
+                "Cannot record the backup database identity for the viewer."
             )?;
         }
         ta_say::say_to!(ctx.err, Info, "scheduler", "SCHEDULE uses {zone}.")?;
@@ -1084,6 +1085,7 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
         tokio::select! { _=tokio::signal::ctrl_c()=>(), _=term.recv()=>() }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        ta_db::STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
@@ -1096,7 +1098,7 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 ctx.err,
                 Warn,
                 "listener",
-                "warning: Cannot record the backup database identity for the viewer."
+                "Cannot record the backup database identity for the viewer."
             )?;
         }
         let jobs = Jobs {

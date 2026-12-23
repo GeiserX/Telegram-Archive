@@ -186,7 +186,7 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String
         ta_say::say!(
             Warn,
             "telegram_backup",
-            "WARNING: {skips} {noun} in SKIP_MEDIA_CHAT_IDS could not be corrected because another entry uses the same number. Media for the matching archived chat may still be downloaded. To skip it, write its full ID as shown in the archive."
+            "{skips} {noun} in SKIP_MEDIA_CHAT_IDS could not be corrected because another entry uses the same number. Media for the matching archived chat may still be downloaded. To skip it, write its full ID as shown in the archive."
         );
     }
     if excludes > 0 && !config.whitelist_mode() {
@@ -194,7 +194,7 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String
         ta_say::say!(
             Warn,
             "telegram_backup",
-            "WARNING: {excludes} {noun} in the exclude lists could not be corrected because another entry uses the same number. The matching archived chat may still be eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
+            "{excludes} {noun} in the exclude lists could not be corrected because another entry uses the same number. The matching archived chat may still be eligible for backup. To exclude it, write its full ID as shown in the archive in the matching list."
         );
     }
     if priorities > 0 {
@@ -202,7 +202,7 @@ fn normalize_capture(config: &mut AccountScopedConfig<'_>, chats: &[(i64, String
         ta_say::say!(
             Warn,
             "telegram_backup",
-            "WARNING: {priorities} {noun} in PRIORITY_CHAT_IDS could not be corrected because another entry uses the same number. To give the matching archived chat priority, write its full ID as shown in the archive."
+            "{priorities} {noun} in PRIORITY_CHAT_IDS could not be corrected because another entry uses the same number. To give the matching archived chat priority, write its full ID as shown in the archive."
         );
     }
     if corrected > 0 {

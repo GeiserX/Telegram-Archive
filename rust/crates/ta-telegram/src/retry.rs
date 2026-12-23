@@ -79,7 +79,7 @@ impl Retry {
                         ta_say::say!(
                             Warn,
                             "connection",
-                            "warning: Invalid {key}, using default={fallback}"
+                            "Invalid {key}, using default={fallback}"
                         );
                         fallback
                     }
@@ -95,7 +95,7 @@ impl Retry {
                     ta_say::say!(
                         Warn,
                         "connection",
-                        "warning: Invalid {key}, using default={:.1}",
+                        "Invalid {key}, using default={:.1}",
                         fallback.as_secs_f64()
                     );
                     fallback

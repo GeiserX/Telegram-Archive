@@ -66,6 +66,7 @@ async fn postgres_legacy_keys() {
     assert!(std::path::Path::new(&dir).join("fixture-marker").is_file());
     external_user_table(&dir).await;
     other_schemas_on_search_path(&dir).await;
+    beside_other_objects(&dir).await;
     caller_timezone(&dir).await;
     folder_refs_need_the_owner_and_bad_refs_are_repaired(&dir).await;
     // Control: a 020 archive without the reaction FK still drops orphans.
@@ -287,6 +288,101 @@ async fn other_schemas_on_search_path(dir: &str) {
         .unwrap();
     assert_eq!(stamp, "021");
     db.close().await;
+}
+
+/// The tables of an extension never block. A table or view of the user does,
+/// and the error names it.
+async fn beside_other_objects(dir: &str) {
+    const STATS: &str = "CREATE EXTENSION pg_stat_statements;";
+    const OWNED: &str = "CREATE TABLE places (id INT PRIMARY KEY);
+        ALTER EXTENSION pg_stat_statements ADD TABLE places;";
+    const AWAY: &str = "CREATE SCHEMA extensions;
+        CREATE EXTENSION pg_stat_statements SCHEMA extensions;";
+    const HALF: &str = "CREATE TABLE messages (id INT); CREATE TABLE media (id INT);";
+    let stamp = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT version_num FROM alembic_version")
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or_default()
+    };
+    // The template, its revision, what is beside it, and what the error names.
+    for (n, (template, rev, setup, named)) in [
+        ("template1", None, vec![STATS], None),
+        ("template1", None, vec![STATS, OWNED], None),
+        ("template1", None, vec![AWAY], None),
+        ("legacy021", Some("021"), vec![STATS, OWNED], None),
+        ("legacy021", Some("021"), vec![AWAY], None),
+        ("early", Some("022"), vec![STATS, OWNED], None),
+        ("alembic", Some(HEAD), vec![STATS, OWNED], None),
+        (
+            "template1",
+            None,
+            vec![STATS, "CREATE TABLE \"my\nnotes\" (id INT)"],
+            Some("table public.\"my notes\""),
+        ),
+        (
+            "template1",
+            None,
+            vec!["CREATE VIEW totals AS SELECT 1 AS n"],
+            Some("view public.totals"),
+        ),
+        (
+            "template1",
+            None,
+            vec![AWAY, "CREATE TABLE extensions.notes (id INT)"],
+            Some("table extensions.notes"),
+        ),
+        (
+            "template1",
+            None,
+            vec![HALF],
+            Some("table public.media, table public.messages"),
+        ),
+        (
+            "legacy021",
+            Some("021"),
+            vec![STATS, "CREATE TABLE notes (id INT)"],
+            Some("table public.notes"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("pgkeys_beside_{n}");
+        let admin = Database::connect(&url(dir, "postgres")).await.unwrap();
+        let Database::Postgres(pool) = &admin else {
+            unreachable!()
+        };
+        for sql in [
+            format!(r#"CREATE DATABASE "{name}" TEMPLATE "{template}""#),
+            format!(r#"ALTER DATABASE "{name}" SET search_path = public, extensions"#),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        admin.close().await;
+        let db = Database::connect(&url(dir, &name)).await.unwrap();
+        let Database::Postgres(pool) = db.clone() else {
+            unreachable!()
+        };
+        assert_eq!(stamp(pool.clone()).await.as_deref(), rev, "{setup:?}");
+        for sql in &setup {
+            sqlx::raw_sql(*sql).execute(&pool).await.unwrap();
+        }
+        let result = db.migrate().await;
+        if let Some(named) = named {
+            assert_eq!(result, Err(Error::Foreign(named.into())), "{setup:?}");
+            assert_eq!(stamp(pool).await.as_deref(), rev, "nothing is written");
+        } else {
+            assert_eq!(result, Ok(()), "{template} {setup:?}");
+            // An archive of v10 keeps opening beside the extension.
+            assert_eq!(db.migrate().await, Ok(()), "{template} {setup:?}");
+            assert_eq!(stamp(pool).await.as_deref(), Some(HEAD), "{setup:?}");
+        }
+        db.close().await;
+    }
 }
 
 async fn caller_timezone(dir: &str) {
