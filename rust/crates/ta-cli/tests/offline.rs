@@ -1308,6 +1308,9 @@ async fn ctrl_c_ends_an_export_without_its_unfinished_file() {
     // Nobody reads this pipe, so the command blocks once it is full.
     for twice in [true, false] {
         let mut child = spawn("-");
+        // The first byte shows that rows arrive. Then the pipe fills up.
+        let pipe = child.stdout.as_mut().unwrap();
+        std::io::Read::read_exact(pipe, &mut [0]).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         assert!(child.try_wait().unwrap().is_none());
         let began = Instant::now();
