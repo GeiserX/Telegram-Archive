@@ -841,6 +841,10 @@ async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
         backup.rich_message(chat(), 2).await
     };
     let asked = || [0, 1].map(|i: usize| wires[i].0.sent.lock().unwrap().len());
+    let unknown = async || {
+        let chat = PeerId::channel(4711).unwrap();
+        account.backup().rich_message_in(chat, 2).await
+    };
     let log = ta_say::capture();
     let lines = |seconds: &[u32]| {
         let line = |s| {
@@ -857,10 +861,16 @@ async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
         assert!(matches!(answer, Err(Error::Flood { seconds: 60, .. })));
         tokio::time::advance(Duration::from_secs(59)).await;
         assert!(silent(ask(second).await) && silent(ask(first).await));
+        // The listener does not even look for the chat.
+        assert!(silent(unknown().await));
         assert_eq!(asked(), sent);
         // One line for the answer, and none for a request that was not sent.
         lines(&[60]);
         tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            unknown().await,
+            Err(Error::Invalid("unknown peer"))
+        ));
     }
     // Two requests at once: the later end counts, in either order of answers.
     let mut order = vec![];

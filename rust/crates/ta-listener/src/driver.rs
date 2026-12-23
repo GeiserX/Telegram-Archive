@@ -378,11 +378,7 @@ impl Listener<'_> {
         let tg = self.telegram?;
         let peer = PeerId::from_bot_api_dialog_id(msg.chat())?;
         let id = msg.id().try_into().ok()?;
-        let fetched = match tg.peer(peer).await {
-            Ok(Some(peer)) => tg.rich_message(peer, id).await,
-            Ok(None) => Err(ta_telegram::Error::Invalid("unknown peer")),
-            Err(e) => Err(e),
-        };
+        let fetched = tg.rich_message_in(peer, id).await;
         let messages = match fetched.inspect_err(log_partial).ok()? {
             Messages::Messages(v) => v.messages,
             Messages::Slice(v) => v.messages,

@@ -271,24 +271,39 @@ impl Backup<'_> {
         })
     }
 
+    fn rich_paused(&self) -> bool {
+        let pause = self.account.map(|account| &account.rich_pause);
+        pause.is_some_and(|end| Some(Instant::now()) < *end.lock().unwrap())
+    }
+
+    /// [`Self::rich_message`] in a chat of the store. It looks the chat up
+    /// only when no FloodWait pauses the request (telegram_backup.py:809-818).
+    pub async fn rich_message_in(&self, chat: PeerId, id: i32) -> Result<Messages> {
+        if self.rich_paused() {
+            return Ok(types::messages::MessagesNotModified { count: 0 }.into());
+        }
+        let peer = self.peer(chat).await?;
+        self.rich_message(peer.ok_or(Error::Invalid("unknown peer"))?, id)
+            .await
+    }
+
     /// Expand a partial rich-message tree without dropping attached entities.
     /// A FloodWait pauses this for all readers of the account. Until its end
     /// the answer is `NotModified`, without a request. Each FloodWait has its
     /// line here, for the caller too (telegram_backup.py:801-826).
     pub async fn rich_message(&self, peer: PeerRef, id: i32) -> Result<Messages> {
         check_ids(&[id])?;
-        let pause = self.account.map(|account| &account.rich_pause);
-        if pause.is_some_and(|end| Some(Instant::now()) < *end.lock().unwrap()) {
+        if self.rich_paused() {
             return Ok(types::messages::MessagesNotModified { count: 0 }.into());
         }
         let peer = peer.into();
         let reply = self.read(&messages::GetRichMessage { peer, id }).await;
-        if let (Some(pause), Err(Error::Flood { seconds, .. })) = (pause, &reply) {
+        if let (Some(account), Err(Error::Flood { seconds, .. })) = (self.account, &reply) {
             let now = Instant::now();
             let end = now + Duration::from_secs((*seconds).into());
             // A request in flight beside this one may have set a later end.
             let end = {
-                let mut pause = pause.lock().unwrap();
+                let mut pause = account.rich_pause.lock().unwrap();
                 let end = pause.map_or(end, |until| until.max(end));
                 *pause = Some(end);
                 end
