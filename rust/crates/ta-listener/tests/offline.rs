@@ -896,7 +896,10 @@ async fn heartbeat_retries_and_cleans_only_its_own_account() {
     sqlx::query("CREATE TRIGGER fail_beat BEFORE INSERT ON metadata WHEN NEW.key='listener_heartbeat_account_2' BEGIN SELECT RAISE(ABORT,'retry'); END").execute(&p).await.unwrap();
     let shutdown = async {
         idle.0.notified().await;
-        assert_ne!(meta(&p, "listener_active_since_account_2").await, "");
+        let since = meta(&p, "listener_active_since_account_2").await;
+        let start = chrono::DateTime::parse_from_rfc3339(&since).unwrap();
+        assert!(since.ends_with('Z'), "{since}");
+        assert!((chrono::Utc::now() - start.to_utc()).num_seconds().abs() < 60);
         sqlx::query("DROP TRIGGER fail_beat")
             .execute(&p)
             .await
@@ -1175,6 +1178,8 @@ async fn topic_creation_and_channel_deletion_use_separate_gates() {
 
 #[path = "offline/delivery.rs"]
 mod delivery;
+#[path = "offline/files.rs"]
+mod files;
 #[path = "offline/names.rs"]
 mod names;
 #[path = "offline/new_message.rs"]
@@ -1183,6 +1188,8 @@ mod new_message;
 mod postgres;
 #[path = "offline/reactions.rs"]
 mod reactions;
+#[path = "offline/retry.rs"]
+mod retry;
 
 #[tokio::test]
 async fn cached_venue_reaches_the_live_frame_only_when_media_is_enabled() {
@@ -1758,9 +1765,11 @@ async fn a_live_download_reuses_a_shared_file_with_the_same_bytes() {
 
 enum Step {
     Envelope(UpdateAndPeers),
-    /// A sweep records a new chat and asks the running listener to reload.
-    NewChat(i64),
+    /// A sweep changes the archive and asks the running listener to reload.
+    Change(&'static str),
 }
+const NEW_CHAT: &str = "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+    VALUES(1,9,'new','private',0)";
 struct Sweep {
     steps: VecDeque<Step>,
     pool: SqlitePool,
@@ -1771,15 +1780,9 @@ struct Sweep {
 }
 impl Source for Sweep {
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
-        if let Some(&Step::NewChat(chat)) = self.steps.front() {
+        if let Some(&Step::Change(sql)) = self.steps.front() {
             self.steps.pop_front();
-            sqlx::query(
-                "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,$1,'new','private',0)",
-            )
-            .bind(chat)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+            sqlx::raw_sql(sql).execute(&self.pool).await.unwrap();
             self.reload.request();
             // Give the listener its turn: the reload comes before this envelope.
             if self.yields {
@@ -1818,7 +1821,7 @@ async fn a_scope_change_applies_in_place_and_keeps_the_deletion_window() {
         steps: VecDeque::from([
             Step::Envelope(batch(vec![new(msg(7, 1, "a")), new(msg(7, 2, "b"))])),
             Step::Envelope(batch(vec![delete(&[1])])),
-            Step::NewChat(9),
+            Step::Change(NEW_CHAT),
             Step::Envelope(batch(vec![new(msg(9, 50, "found")), delete(&[2])])),
         ]),
         pool: p.clone(),
@@ -1848,7 +1851,7 @@ async fn a_scope_change_with_the_envelope_applies_to_it() {
     let (mut l, p) = setup(&config).await;
     let mut sweep = Sweep {
         steps: VecDeque::from([
-            Step::NewChat(9),
+            Step::Change(NEW_CHAT),
             Step::Envelope(batch(vec![new(msg(9, 50, "found"))])),
         ]),
         pool: p.clone(),
@@ -1864,51 +1867,106 @@ async fn a_scope_change_with_the_envelope_applies_to_it() {
     );
 }
 
-// A reload that fails is not lost: the driver's retry on the same listener
-// applies it before the next envelope.
+// A reaction carries no update counter, so a stop during the reload would lose
+// it. The one that arrives with the reload is stored.
 #[tokio::test]
-async fn a_failed_scope_reload_applies_on_the_retry() {
+async fn a_reaction_that_arrives_during_a_scope_reload_is_stored() {
+    for yields in [false, true] {
+        let config = config(&[("INCLUDE_CHAT_IDS", "7")]);
+        let (mut l, p) = setup(&config).await;
+        let update = t::UpdateMessageReactions {
+            peer: PeerId::from_bot_api_dialog_id(7).unwrap().into(),
+            msg_id: 1,
+            top_msg_id: None,
+            saved_peer_id: None,
+            reactions: aggregate(2, false),
+        };
+        let mut sweep = Sweep {
+            steps: VecDeque::from([
+                Step::Envelope(batch(vec![new(msg(7, 1, "a"))])),
+                Step::Change(NEW_CHAT),
+                Step::Envelope(batch(vec![update.into()])),
+            ]),
+            pool: p.clone(),
+            reload: l.scope_reload(),
+            held: None,
+            yields,
+        };
+        assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+        assert!(sweep.steps.is_empty());
+        let q = "SELECT count(*) FROM reactions WHERE message_id=1 AND count=2";
+        assert_eq!(scalar(&p, q).await, 1, "{yields}");
+    }
+}
+
+// As in 9.x, a reload that cannot read the archive changes nothing: the same
+// connection goes on with the chats it has, and the next reload applies.
+#[tokio::test]
+async fn a_failed_scope_reload_keeps_the_chats_and_the_connection() {
+    // A list that is no text cannot be read.
+    const UNREADABLE: &str = "INSERT INTO metadata(key,value) VALUES('followed_migrations',x'ff')";
     let config = config(&[
         ("INCLUDE_CHAT_IDS", "7"),
         ("FOLLOW_CHAT_MIGRATIONS", "true"),
     ]);
-    let (mut l, p) = setup(&config).await;
-    sqlx::query(
-        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,9,'new','private',0)",
-    )
-    .execute(&p)
-    .await
-    .unwrap();
-    let mut sweep = Sweep {
-        steps: VecDeque::from([Step::Envelope(batch(vec![new(msg(9, 50, "found"))]))]),
-        pool: p.clone(),
-        reload: l.scope_reload(),
-        held: None,
-        yields: false,
-    };
-    // The reload reads the followed chats from metadata; without it, it fails.
-    sqlx::query("ALTER TABLE metadata RENAME TO metadata_away")
-        .execute(&p)
-        .await
-        .unwrap();
-    sweep.reload.request();
-    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
-    assert_eq!(
-        sweep.steps.len(),
-        1,
-        "nothing is received before the reload"
-    );
-    sqlx::query("ALTER TABLE metadata_away RENAME TO metadata")
-        .execute(&p)
-        .await
-        .unwrap();
-    // The source ends with Stopped once the envelope is acknowledged.
-    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
-    assert!(sweep.steps.is_empty());
-    assert_eq!(
-        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
-        1
-    );
+    for yields in [false, true] {
+        let (mut l, p) = setup(&config).await;
+        sqlx::raw_sql(NEW_CHAT).execute(&p).await.unwrap();
+        let reaction = t::UpdateMessageReactions {
+            peer: PeerId::from_bot_api_dialog_id(7).unwrap().into(),
+            msg_id: 1,
+            top_msg_id: None,
+            saved_peer_id: None,
+            reactions: aggregate(2, false),
+        };
+        let mut sweep = Sweep {
+            steps: VecDeque::from([
+                Step::Envelope(batch(vec![new(msg(7, 1, "a"))])),
+                Step::Change(UNREADABLE),
+                Step::Envelope(batch(vec![
+                    new(msg(7, 2, "b")),
+                    reaction.into(),
+                    new(msg(9, 50, "not followed yet")),
+                ])),
+                Step::Change("DELETE FROM metadata WHERE key='followed_migrations'"),
+                Step::Envelope(batch(vec![new(msg(9, 51, "found"))])),
+            ]),
+            pool: p.clone(),
+            reload: l.scope_reload(),
+            held: None,
+            yields,
+        };
+        // One run takes every envelope. Only then the source ends it.
+        assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+        assert_eq!(sweep.steps.len(), 0, "{yields}");
+        let stored: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT chat_id,id FROM messages ORDER BY chat_id,id")
+                .fetch_all(&p)
+                .await
+                .unwrap();
+        assert_eq!(stored, [(7, 1), (7, 2), (9, 51)], "{yields}");
+        let q = "SELECT count(*) FROM reactions WHERE message_id=1 AND count=2";
+        assert_eq!(scalar(&p, q).await, 1, "{yields}");
+
+        // The first read has no set to keep: that start fails.
+        sqlx::raw_sql(UNREADABLE).execute(&p).await.unwrap();
+        let start = Listener::open(
+            Database::Sqlite(p.clone()),
+            config.for_account(1).unwrap(),
+            100,
+        );
+        assert!(start.await.is_err());
+        sqlx::raw_sql("DELETE FROM metadata WHERE key='followed_migrations'")
+            .execute(&p)
+            .await
+            .unwrap();
+        let start = Listener::open(
+            Database::Sqlite(p.clone()),
+            config.for_account(1).unwrap(),
+            100,
+        );
+        assert!(start.await.is_ok());
+    }
 }
 
 #[tokio::test]

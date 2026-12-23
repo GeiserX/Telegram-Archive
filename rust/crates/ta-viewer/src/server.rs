@@ -55,15 +55,17 @@ async fn run() -> Result<(), String> {
         Ok(result) => result.map_err(|_| "Viewer server failed".to_owned())?,
         Err(_) => {
             ta_db::viewer_log::warn("Viewer shutdown timed out while draining requests");
-            return Ok(());
         }
     }
+    // A download that is still open does not make the stop unclean. If its
+    // request changes a sign-in or push table after the record, the next start
+    // sees that the digest no longer matches and clears the subscriptions.
     stopping.finish().await;
     Ok(())
 }
 
-/// What a clean stop does once the requests have drained. Anything that
-/// does not finish in time leaves no record, so the next start clears the
+/// What a clean stop does once the requests have drained or their time is up.
+/// Anything here that does not finish in time leaves no record, so the next start clears the
 /// stored push subscriptions.
 struct Stopping {
     db: ta_db::Database,
@@ -172,7 +174,7 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     let transcript_callback = ta_viewer_transcripts::public_router(db.clone())?;
     let listener = TcpListener::bind((host.trim(), port))
         .await
-        .map_err(|_| "Cannot bind viewer address")?;
+        .map_err(|e| format!("Cannot bind viewer address {}:{port}: {e}", host.trim()))?;
     start_statistics(&db, &settings).await?;
     let prepared = ta_viewer_events::prepare(db.clone()).await?;
     // Committed before push delivery starts and before any request is answered.

@@ -499,7 +499,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "MEDIA_PATH",
         None,
-        "Media folder for the media path repair command. Prefer its flag. Unset means BACKUP_PATH/media.",
+        "Only for the 9.x script migrate_media_paths.py. v10 does not use it.",
     )
     .backup(),
     row(
@@ -709,7 +709,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "SESSION_PATH",
         None,
-        "Login file for the chat restore command. Prefer its flag.",
+        "Only for the 9.x script restore_chat.py. v10 does not use it.",
     )
     .backup(),
     row(
@@ -741,7 +741,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "SQLITE_PATH",
         None,
-        "SQLite source file for the database copy command. Prefer its flag.",
+        "Only for the 9.x script migrate-sqlite-to-postgres.py. v10 does not use it.",
     )
     .backup(),
     row(
@@ -798,7 +798,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "TELEGRAM_PHONE_CODE_HASH",
         None,
-        "Login code hash between the two steps of a headless login. Prefer the auth command's flags.",
+        "Only for the 9.x script auth_noninteractive.py. v10 does not use it: archive-tg auth signs in within one run.",
     )
     .hidden()
     .backup(),
@@ -819,7 +819,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "TELEGRAM_PROXY_RDNS",
         Some("false"),
-        "Resolve names through a SOCKS proxy. v10 stops at startup if the client cannot honour it.",
+        "Has no effect in v10, which gives the SOCKS5 proxy IP addresses and no names. Must be false with MTProxy.",
     )
     .backup(),
     row(

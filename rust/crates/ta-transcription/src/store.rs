@@ -71,7 +71,15 @@ impl TranscriptionClient {
         if data["status"] == "done" && !data["text"].is_string() {
             match self.get_result(&job_id).await {
                 Ok(result) => data = result,
-                Err(_) => status = OpenStatus::Running,
+                // The straggler poll fetches it on a later drain.
+                Err(e) => {
+                    ta_say::say!(
+                        Warn,
+                        "transcription",
+                        "Transcription result not read yet ({e})"
+                    );
+                    status = OpenStatus::Running
+                }
             }
         }
         Ok(match job_outcome(&data, server.version()) {

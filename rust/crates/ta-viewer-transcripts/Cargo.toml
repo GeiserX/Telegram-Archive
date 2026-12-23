@@ -24,5 +24,6 @@ ta-db = { path = "../ta-db", features = ["test-log"] }
 base64 = "0.23"
 hmac = "0.13"
 sha2 = "0.11"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }

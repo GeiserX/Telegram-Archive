@@ -97,6 +97,11 @@ pub fn try_build_media_filename(
     })
 }
 
+/// Each MIME type and its ending, one per line, as `mimetypes.guess_extension`
+/// gives them in the released 9.16.0 image (Python 3.15.3 and its
+/// /etc/mime.types). Another system's files give other endings.
+const MIME_EXTENSIONS: &str = include_str!("mime_extensions.txt");
+
 pub fn fallback_media_filename(
     telegram_file_id: Option<&str>,
     media_type: &str,
@@ -111,17 +116,11 @@ pub fn fallback_media_filename(
         "sticker" => "webp",
         _ => "bin",
     };
-    let ext = match mime_type.unwrap_or_default().to_ascii_lowercase().as_str() {
-        "image/jpeg" => "jpg",
-        "video/mp4" => "mp4",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        "audio/mp4" => "m4a",
-        "application/octet-stream" => "bin",
-        mime => mime_guess::get_mime_extensions_str(mime)
-            .and_then(|extensions| extensions.first().copied())
-            .unwrap_or(default),
-    };
+    let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
+    let ext = MIME_EXTENSIONS
+        .lines()
+        .find_map(|line| line.split_once(' ').filter(|(known, _)| *known == mime))
+        .map_or(default, |(_, ext)| ext);
     if let Some(id) = telegram_file_id.filter(|id| !id.is_empty()) {
         format!("{}.{ext}", id.replace(['/', '\\'], "_"))
     } else {

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod delivery;
+mod downloads;
 mod driver;
 mod guard;
 mod media;
@@ -30,7 +31,10 @@ use tokio::time::{Duration, Instant};
 use wire::{Message, Peers, marked};
 
 pub use delivery::DisabledDelivery;
+use downloads::{Done, Work};
+pub use downloads::{FileDownloads, Files};
 pub use driver::Source;
+pub use media::Failure as DownloadFailure;
 pub use names::{SenderLookup, Senders};
 pub use ta_notify::realtime::RealtimeConfig;
 
@@ -101,8 +105,6 @@ struct PollTargets {
 pub struct Listener<'a> {
     config: AccountScopedConfig<'a>,
     archive: Archive,
-    telegram: Option<ta_telegram::Backup<'a>>,
-    previews: ta_assets::map::Previews,
     db: Database,
     owner: i64,
     tracked: Ids,
@@ -114,19 +116,50 @@ pub struct Listener<'a> {
     outlet: Arc<Mutex<delivery::Outlet>>,
     names: names::Queue,
     lookup: Option<SenderLookup>,
+    files: downloads::Queue<'a>,
     scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
-    receipt: Option<(u64, NaiveDateTime)>,
+    receipt: Option<(u64, Receipt)>,
     // The media rows the driven envelope replaced. Only these retry a
     // transfer on an edit; any other pending row stays with the backup, as in 9.x.
     // A standalone call passes its own set instead, so this one never leaves.
     replacing: HashSet<String>,
+    applied: Applied,
     // A failed standalone envelope: its digest, receipt time and replacements.
-    standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
+    standalone: Option<(u64, Receipt, HashSet<String>)>,
     // The deletions of one event that the limiter refused.
     refused: Vec<i64>,
     // The chats that the limiter blocked, for the line at the end.
     blocked: IndexMap<i64, guard::Block>,
+}
+
+/// When an envelope came. A new try keeps it.
+#[derive(Clone, Copy)]
+struct Receipt {
+    at: NaiveDateTime,
+    /// The clock can repeat or go back, this number cannot in one process. It
+    /// names the requests for cut texts, so no two updates share an answer.
+    number: i64,
+}
+
+impl Receipt {
+    fn new(at: NaiveDateTime) -> Self {
+        static LAST: Mutex<i64> = Mutex::new(0);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = at.and_utc().timestamp_micros().max(*last + 1);
+        Self { at, number: *last }
+    }
+}
+
+/// The updates of the driven envelope that are stored and sent. A new try goes
+/// on after them, so that it sends and counts none of them twice.
+#[derive(Default)]
+struct Applied {
+    updates: usize,
+    /// The messages of the next update that are deleted already.
+    deleted: usize,
+    pending: Pending,
+    stats: Option<Stats>,
 }
 
 /// What the envelope of one message collects: its reactions and, for a
@@ -136,6 +169,8 @@ struct Envelope<'a> {
     own: Option<&'a mut HashSet<String>>,
     /// The updates that came together, if any.
     batch: Option<&'a UpdateAndPeers>,
+    /// The place of this update among them.
+    place: usize,
 }
 
 impl<'a> Listener<'a> {
@@ -163,11 +198,19 @@ impl<'a> Listener<'a> {
         let outlet = Arc::default();
         let (names, lookup) =
             names::queue(db.clone(), archive.account_id(), owner, Arc::clone(&outlet));
+        let files = downloads::queue(downloads::Place {
+            config: AccountScopedConfig {
+                filters: config.filters.clone(),
+                ..config
+            },
+            owner,
+            db: db.clone(),
+            account: archive.account_id(),
+        });
         let mut this = Self {
             config,
+            files,
             archive,
-            telegram: None,
-            previews: ta_assets::map::Previews::listener(),
             db,
             owner,
             tracked: Ids::new(),
@@ -182,6 +225,7 @@ impl<'a> Listener<'a> {
             scope: Arc::default(),
             receipt: None,
             replacing: HashSet::new(),
+            applied: Applied::default(),
             standalone: None,
             refused: Vec::new(),
             blocked: IndexMap::new(),
@@ -206,6 +250,16 @@ impl<'a> Listener<'a> {
     /// itself.
     pub fn sender_lookup(&mut self) -> Option<SenderLookup> {
         self.lookup.take()
+    }
+
+    /// The downloads of live files, once, for a caller of `drive` or `apply`
+    /// that runs them beside it. Until somebody takes them, each file downloads
+    /// in turn with its message. `run` takes them itself.
+    ///
+    /// Only `drive` stores the rest of a long text and releases the webhook
+    /// that waits for it. With `apply` alone, only files are recorded.
+    pub fn file_downloads(&mut self) -> Option<FileDownloads<'a>> {
+        self.files.worker.take()
     }
 
     fn outlet(&self) -> MutexGuard<'_, delivery::Outlet> {
@@ -345,13 +399,17 @@ impl<'a> Listener<'a> {
                     date
                 }
                 DeletionMode::Hard => {
+                    // A file that takes its place just now stays on disk, as
+                    // one from before the deletion does. It gets no row.
+                    self.files.cancel((chat, id));
+                    self.outlet().completed((chat, id), None, None);
                     removed.push((chat, id));
                     data["deletion_mode"] = "hard".into();
                     ta_clock::now().naive_utc().format("%FT%T%.6f").to_string()
                 }
             };
             self.stats.deletions_applied += 1;
-            self.emit(NotificationType::Delete, chat, data).await;
+            self.emit(NotificationType::Delete, chat, data);
             if let Some(mut prior) = prior {
                 prior.date = Some(date);
                 self.webhook(Hook::MessageDeleted, (chat, id), prior, None)
@@ -390,7 +448,7 @@ impl<'a> Listener<'a> {
         edit: bool,
         peers: &Peers<'_>,
         envelope: Envelope<'_>,
-        at: NaiveDateTime,
+        receipt: Receipt,
     ) -> Result<()> {
         let (pending, own, batch) = (envelope.pending, envelope.own, envelope.batch);
         let cfg = &self.config.base.listener;
@@ -432,24 +490,22 @@ impl<'a> Listener<'a> {
             && let Some(counts) = msg.reactions()
         {
             self.stats.reactions_received += 1;
-            let snapshot = Snapshot::new(counts, edit, at);
+            let snapshot = Snapshot::new(counts, edit, receipt.at);
             if edit {
                 pending.insert((chat, id), snapshot);
             } else {
                 pending.entry((chat, id)).or_insert(snapshot);
             }
         }
-        if row["text_may_be_truncated"] == true
-            && let Some(full) = self.complete(msg).await
-        {
-            // Keep the original event's timestamp, peer, topic and flags.
-            let completed = Message::Regular(&full).snapshot(peers, self.owner);
-            row["text"] = completed["text"].clone();
-            row["text_may_be_truncated"] = completed["text_may_be_truncated"].clone();
-            for key in ["entities", "rich_message"] {
-                row["raw_data"][key] = completed["raw_data"][key].clone();
+        // The rest of a long rich message comes later, beside the updates.
+        let cut = match msg {
+            Message::Regular(m)
+                if row["text_may_be_truncated"] == true && self.files.worker.is_none() =>
+            {
+                Some(driver::Cut::new(m, edit).of(receipt.number, envelope.place))
             }
-        }
+            _ => None,
+        };
         let file = media::Attachment::from_message(
             msg,
             self.config.base.media.max_filename_bytes.max(1) as usize,
@@ -462,7 +518,7 @@ impl<'a> Listener<'a> {
                 &msg,
                 peers,
                 &row,
-                edit,
+                (edit, cut.as_ref()),
                 file.as_ref().map(|f| (f, replacing)),
             )
             .await?;
@@ -501,6 +557,7 @@ impl<'a> Listener<'a> {
                     outgoing: row["is_outgoing"] == 1,
                     date: Some(msg.date().format("%FT%T+00:00").to_string()),
                     unnamed: !waits.is_empty(),
+                    cut: cut.as_ref().map(|cut| cut.request((chat, id))),
                 };
                 let held = self
                     .webhook(Hook::MessageNew, (chat, id), message, None)
@@ -511,75 +568,87 @@ impl<'a> Listener<'a> {
                 }
             }
         }
-        let replacement = storage
+        let mut shown = storage
             .clone()
             .filter(|_| edit && matches!(outcome, store::Outcome::Applied { .. }));
-        if let Some(storage) = &replacement {
+        if let Some(storage) = &shown {
             own.unwrap_or(&mut self.replacing).insert(storage.clone());
         }
         let mut failure = None;
-        if let (Some(file), Some(storage)) = (file.as_ref(), storage) {
-            match self.capture(client, msg, file, &storage).await {
-                Ok(Some(media)) => {
-                    if let Some(delivery) = &mut self.delivery {
-                        delivery.download(storage, &media);
+        if let (Some(file), Some(storage)) = (file, storage)
+            && file.wanted(&self.config, chat)
+        {
+            if self.files.worker.is_none() {
+                self.files
+                    .push((chat, id), storage.clone(), Work::File(Box::new(file)));
+                shown = Some(storage);
+            } else {
+                match self.capture(client, (chat, id), &file, &storage).await {
+                    Ok(Some(media)) => {
+                        if let Some(delivery) = &mut self.delivery {
+                            delivery.download(storage, &media);
+                        }
+                        row["media"] = media;
                     }
-                    row["media"] = media;
+                    Ok(None) => {}
+                    // The edit is committed. Deliver it now: the retry for the
+                    // media row finds the text unchanged and would deliver nothing.
+                    Err(e) if edit => failure = Some(e),
+                    Err(e) => return Err(e),
                 }
-                Ok(None) => {}
-                // The edit is committed. Deliver it now: the retry for the
-                // media row finds the text unchanged and would deliver nothing.
-                Err(e) if edit => failure = Some(e),
-                Err(e) => return Err(e),
             }
         }
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
             return failure.map_or(Ok(()), Err);
         }
-        // A replacement not fetched now: the frame shows the row the archive
-        // holds, as 9.x does, so subscribers drop the old attachment.
-        if let Some(storage) = &replacement
+        // A file not fetched now: the frame shows the row the archive holds,
+        // so subscribers drop the attachment that an edit replaced, as in 9.x.
+        // As there, an edit whose row cannot be read goes out without it.
+        if let Some(storage) = &shown
             && row.get("media").is_none()
-            && let Some(media) = self.media_row(storage).await?
+            && let Ok(Some(media)) = self.media_row(storage).await
         {
             row["media"] = media;
         }
         if (!edit || matches!(outcome, store::Outcome::Inserted))
             && let Message::Regular(m) = msg
             && let Some(loc) = ta_assets::map::Location::from_message(chat, m)
-            && let Some(media) = self
-                .previews
-                .capture(
-                    &self.db,
-                    self.archive.account_id(),
-                    &self.config,
-                    self.telegram.as_ref(),
-                    loc,
-                )
-                .await?
         {
-            row["media"] = media;
+            // A picture on disk comes with the event, as in 9.x. For another
+            // one Telegram is asked later. It needs no event of its own: the
+            // viewer reads its newest messages again every few seconds.
+            let (db, config) = (&self.db, &self.config);
+            let disk = None::<&ta_telegram::Backup<'_>>;
+            let picture = ta_assets::map::Previews::listener()
+                .capture(db, self.account_id(), config, disk, loc.clone())
+                .await?;
+            if let Some(media) = picture {
+                row["media"] = media;
+            } else {
+                let key = format!("map:{chat}:{id}");
+                self.files.push((chat, id), key, Work::Map(loc));
+            }
         }
         if let Some(poll) = row["raw_data"]["poll"]["id"].as_i64() {
             self.remember_poll(poll, (chat, id, topic));
         }
         let states = ta_messages::observed_snapshot_states(&row["raw_data"]);
         if states != json!({}) {
-            self.stats.snapshots_kept += self.snapshots(chat, id, &states).await?;
+            match self.snapshots(chat, id, &states).await {
+                Ok(kept) => self.stats.snapshots_kept += kept,
+                // The edit is committed here too.
+                Err(e) if edit => failure = Some(e),
+                Err(e) => return Err(e),
+            }
         }
         match outcome {
             _ if service => {
-                if let (Message::Service(event), Some(source)) = (msg, self.telegram) {
-                    let capture = ta_assets::avatar::Capture {
-                        db: &self.db,
-                        account: self.account_id(),
-                        owner: self.owner,
-                        scope: &self.config,
-                    };
-                    capture
-                        .chat_action(source.with_retry(ta_telegram::Retry::default()), event)
-                        .await;
+                if let Message::Service(event) = msg {
+                    // For the chat, not the message: a deletion leaves it alone.
+                    let work = Work::Chat(Box::new(event.clone()));
+                    self.files
+                        .push((chat, 0), format!("chat:{chat}:{id}"), work);
                 }
             }
             store::Outcome::Inserted if edit => {}
@@ -602,41 +671,120 @@ impl<'a> Listener<'a> {
                     data["name_pending"] = true.into();
                     unnamed.iter_mut().for_each(|r| r.shown = true);
                 }
-                self.emit(NotificationType::NewMessage, chat, data).await;
+                self.emit(NotificationType::NewMessage, chat, data);
             }
             store::Outcome::Applied {
                 preserved,
                 mut prior,
             } => {
-                self.stats.edits_applied += 1;
-                let media = row.get_mut("media").map(Value::take).unwrap_or_default();
-                let entities = &row["raw_data"]["entities"];
-                let new_text = preserved.as_deref().or_else(|| row["text"].as_str());
-                let mut data = json!({"chat_id":chat,"message_id":id,"new_text":new_text,
-                    "edit_date":row["edit_date"],"edit_hide":row["edit_hide"],
-                    "entities":entities.as_array().filter(|a|!a.is_empty())});
-                if preserved.is_some() {
-                    data.as_object_mut().unwrap().remove("entities");
-                }
-                if !media.is_null() {
-                    data["media"] = media;
-                }
-                self.emit(NotificationType::Edit, chat, data).await;
-                if self.wants(Hook::MessageEdited, chat) {
-                    prior.media_type = kind.or_else(|| msg.metadata_kind()).map(str::to_owned);
-                    // 9.x sends Telegram's edit time with its UTC offset.
-                    prior.date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
-                    self.webhook(Hook::MessageEdited, (chat, id), prior, new_text)
-                        .await;
-                }
+                prior.cut = cut.as_ref().map(|cut| cut.request((chat, id)));
+                let kind = kind.or_else(|| msg.metadata_kind());
+                self.edited(msg, &mut row, kind, preserved, Some(prior))
+                    .await;
             }
             _ => self.stats.edits_skipped += 1,
+        }
+        // Only now, so that the message's own event waits for its text.
+        if let Some(cut) = cut {
+            let name = cut.request((chat, id));
+            if !self.files.push((chat, id), name.clone(), Work::Rich(cut)) {
+                self.outlet().completed((chat, id), Some(&name), None);
+            }
         }
         // Only now, so that no name overtakes the message's own event.
         for row in unnamed {
             self.names.push(row);
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Tell the viewer and the webhook about an applied edit.
+    async fn edited(
+        &mut self,
+        msg: Message<'_>,
+        row: &mut Value,
+        kind: Option<&str>,
+        preserved: Option<String>,
+        prior: Option<delivery::Before>,
+    ) {
+        let (chat, id) = (msg.chat(), msg.id());
+        let media = row.get_mut("media").map(Value::take).unwrap_or_default();
+        let entities = &row["raw_data"]["entities"];
+        let new_text = preserved.as_deref().or_else(|| row["text"].as_str());
+        let mut data = json!({"chat_id":chat,"message_id":id,"new_text":new_text,
+            "edit_date":row["edit_date"],"edit_hide":row["edit_hide"],
+            "entities":entities.as_array().filter(|a|!a.is_empty())});
+        if preserved.is_some() {
+            data.as_object_mut().unwrap().remove("entities");
+        }
+        if !media.is_null() {
+            data["media"] = media;
+        }
+        self.emit(NotificationType::Edit, chat, data);
+        let Some(mut prior) = prior else { return };
+        self.stats.edits_applied += 1;
+        if self.wants(Hook::MessageEdited, chat) {
+            prior.media_type = kind.map(str::to_owned);
+            // 9.x sends Telegram's edit time with its UTC offset.
+            prior.date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
+            self.webhook(Hook::MessageEdited, (chat, id), prior, new_text)
+                .await;
+        }
+    }
+
+    /// Take over what ended beside the updates.
+    async fn finished(&mut self, done: &Done) -> Result<()> {
+        let (message, cut, full) = match done {
+            Done::File(storage, media) => {
+                if let Some(delivery) = &mut self.delivery {
+                    delivery.download(storage.clone(), media);
+                }
+                return Ok(());
+            }
+            Done::Rich(message, cut, full) => (*message, cut, full),
+        };
+        let text = full.iter().flatten().next().map(|m| driver::plain(m));
+        self.outlet()
+            .completed(message, Some(&cut.request(message)), text.as_deref());
+        // The journal row stays while a later try can bring the text.
+        let Some(full) = full else { return Ok(()) };
+        let kept = !self.excluded.contains(&message.0);
+        let full = full.as_ref().filter(|_| kept);
+        let msg = full.map(|m| Message::Regular(m));
+        let mut row = msg.map_or(Value::Null, |m| {
+            m.snapshot(&Peers::new(&[], &[]), self.owner)
+        });
+        let outcome = self.fill_text(message, cut, msg, &row).await?;
+        let Some(msg) = msg else { return Ok(()) };
+        let (preserved, prior) = match outcome {
+            store::Outcome::Applied { preserved, prior } => (preserved, Some(prior)),
+            // The event of this edit had the cut text. That of a new message
+            // needs none: the viewer reads its newest messages again.
+            store::Outcome::Completed if cut.edit => (None, None),
+            _ => return Ok(()),
+        };
+        self.edited(msg, &mut row, msg.metadata_kind(), preserved, prior)
+            .await;
+        Ok(())
+    }
+
+    /// Download the file in turn, for a caller that runs no downloads.
+    async fn capture(
+        &self,
+        client: &mut impl Client,
+        message: (i64, i64),
+        file: &media::Attachment,
+        storage: &str,
+    ) -> Result<Option<Value>> {
+        let place = self.files.worker.as_ref().map(FileDownloads::place);
+        let files = downloads::Inline(tokio::sync::Mutex::new(client));
+        let Some(place) = place else { return Ok(None) };
+        let Some(saved) = file.fetch(place, &files, message, None).await else {
+            return Ok(None);
+        };
+        let row = place.record(message, file, storage, &saved).await?;
+        file.still(place, &files, message, &saved).await;
+        Ok(row)
     }
 
     /// The names this stored row lacks and the update does not carry: its
@@ -664,6 +812,7 @@ impl<'a> Listener<'a> {
                 service: msg.service().cloned(),
                 shown: false,
                 held: false,
+                request: 0,
                 _place: self.names.place()?,
             })
         };
@@ -677,15 +826,15 @@ impl<'a> Listener<'a> {
     /// The envelope that a driven source holds keeps its own state.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
         let id = driver::digest(batch);
-        let (at, mut replacing) = match self.standalone.take() {
-            Some((held, at, replacing)) if held == id => (at, replacing),
-            _ => (Utc::now().naive_utc(), HashSet::new()),
+        let (receipt, mut replacing) = match self.standalone.take() {
+            Some((held, receipt, replacing)) if held == id => (receipt, replacing),
+            _ => (Receipt::new(Utc::now().naive_utc()), HashSet::new()),
         };
         let result = self
-            .apply_envelope(client, batch, at, None, Some(&mut replacing))
+            .apply_envelope(client, batch, receipt, None, Some(&mut replacing))
             .await;
         if result.is_err() {
-            self.standalone = Some((id, at, replacing));
+            self.standalone = Some((id, receipt, replacing));
         }
         result
     }
@@ -694,12 +843,20 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
-        at: NaiveDateTime,
+        receipt: Receipt,
         window: Option<&mut Pending>,
         own: Option<&mut HashSet<String>>,
     ) -> Result<()> {
-        let before = self.stats.clone();
-        if let Err(e) = self.dispatch(client, batch, at, window, own).await {
+        let driven = own.is_none();
+        let held = driven.then(|| std::mem::take(&mut self.applied));
+        let mut done = held.unwrap_or_default();
+        let mut before = self.stats.clone();
+        let result = self.dispatch(client, batch, receipt, window, own, &mut done);
+        if let Err(e) = result.await {
+            if driven {
+                before = done.stats.get_or_insert(before).clone();
+                self.applied = done;
+            }
             self.stats = Stats {
                 // Inserts commit before media and snapshots. A retry
                 // finds those rows and cannot count them again.
@@ -725,13 +882,14 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
-        at: NaiveDateTime,
+        receipt: Receipt,
         mut window: Option<&mut Pending>,
         mut own: Option<&mut HashSet<String>>,
+        done: &mut Applied,
     ) -> Result<()> {
         let peers = Peers::new(&batch.1, &batch.2);
-        let mut pending = IndexMap::new();
-        for (update, _) in &batch.0 {
+        let pending = &mut done.pending;
+        for (update, _) in batch.0.iter().skip(done.updates) {
             self.stats.last_update = Some(Utc::now());
             let cfg = &self.config.base.listener;
             match classify(update) {
@@ -742,11 +900,12 @@ impl<'a> Listener<'a> {
                         false,
                         &peers,
                         Envelope {
-                            pending: &mut pending,
+                            pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
+                            place: done.updates,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -757,11 +916,12 @@ impl<'a> Listener<'a> {
                         true,
                         &peers,
                         Envelope {
-                            pending: &mut pending,
+                            pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
+                            place: done.updates,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -772,11 +932,12 @@ impl<'a> Listener<'a> {
                         false,
                         &peers,
                         Envelope {
-                            pending: &mut pending,
+                            pending: &mut *pending,
                             own: own.as_deref_mut(),
                             batch: Some(batch),
+                            place: done.updates,
                         },
-                        at,
+                        receipt,
                     )
                     .await?
                 }
@@ -788,13 +949,24 @@ impl<'a> Listener<'a> {
                                 .ok_or(Error::Invalid)
                         })
                         .transpose()?;
-                    // A hard delete also removed the message's journaled snapshot.
-                    for key in self.delete(chat, ids).await? {
-                        pending.shift_remove(&key);
-                        if let Some(window) = window.as_deref_mut() {
-                            window.shift_remove(&key);
+                    // One at a time: a new try goes on after the last deleted
+                    // one, whose decision the limiter can have forgotten by then.
+                    for &id in ids.iter().skip(done.deleted) {
+                        let removed = self.delete_each(chat, &[id]).await;
+                        if removed.is_err() {
+                            self.log_refused();
                         }
+                        // A hard delete also removed the message's journaled snapshot.
+                        for key in removed? {
+                            pending.shift_remove(&key);
+                            if let Some(window) = window.as_deref_mut() {
+                                window.shift_remove(&key);
+                            }
+                        }
+                        done.deleted += 1;
+                        done.stats = Some(self.stats.clone());
                     }
+                    self.log_refused();
                 }
                 Event::Pins { peer, pinned, ids } => {
                     let chat = peer.bot_api_dialog_id().ok_or(Error::Invalid)?;
@@ -807,8 +979,7 @@ impl<'a> Listener<'a> {
                             NotificationType::Pin,
                             chat,
                             json!({"chat_id":chat,"message_ids":ids,"pinned":pinned}),
-                        )
-                        .await;
+                        );
                     }
                 }
                 Event::Reactions(r) if cfg.listen_reactions => {
@@ -818,15 +989,21 @@ impl<'a> Listener<'a> {
                         && let Some(counts) = wire::counts(&r.reactions)
                     {
                         self.stats.reactions_received += 1;
-                        pending.insert((chat, r.msg_id.into()), Snapshot::new(counts, true, at));
+                        pending.insert(
+                            (chat, r.msg_id.into()),
+                            Snapshot::new(counts, true, receipt.at),
+                        );
                     }
                 }
                 Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,
                 _ => {}
             }
+            done.updates += 1;
+            done.deleted = 0;
+            done.stats = Some(self.stats.clone());
         }
         if let Some(window) = window {
-            self.stage_reactions(client, window, pending).await
+            self.stage_reactions(client, window, pending.clone()).await
         } else {
             self.flush(client, pending.iter()).await
         }
@@ -875,8 +1052,7 @@ impl<'a> Listener<'a> {
                 NotificationType::Reaction,
                 chat,
                 json!({"chat_id":chat,"message_id":id,"reactions":reactions}),
-            )
-            .await;
+            );
         }
         Ok(())
     }

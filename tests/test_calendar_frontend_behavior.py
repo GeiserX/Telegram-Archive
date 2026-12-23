@@ -92,6 +92,147 @@ def _run_node(script: str) -> None:
     )
 
 
+_REORDERED_CHAT = """
+const ref = value => ({ value });
+const moment = { utc: value => {
+    const time = Date.parse(`${value}Z`);
+    return { isValid: () => Number.isFinite(time), valueOf: () => time };
+} };
+const messageSortTime = msg => Date.parse(`${msg.date}Z`);
+const viewerFilterParams = () => '';
+const syncPendingMediaNotice = () => {};
+const activeTopicId = () => null;
+const nextTick = async () => {};
+const startMessageRefresh = () => {};
+const selectedChat = ref({ id: 77, ref: 'opaque-cal-a' });
+const isAuthenticated = ref(true);
+const console = { error: () => {}, warn: () => {} };
+let chatVersion = 4;
+
+// 121 messages, one per second. The later a message, the lower its id.
+const archive = Array.from({ length: 121 }, (_, index) => ({
+    id: 300 - index,
+    date: new Date(Date.UTC(2024, 0, 1, 0, 0, index)).toISOString().slice(0, 19),
+}));
+const requestedUrls = [];
+// The server's rule: order by date, then id, and answer newest first.
+const fetch = async url => {
+    requestedUrls.push(url);
+    const query = new URL(url, 'http://viewer').searchParams;
+    const forward = query.has('after_date');
+    const date = query.get(forward ? 'after_date' : 'before_date');
+    const id = Number(query.get(forward ? 'after_id' : 'before_id'));
+    assert.ok(date && id, url);
+    const order = row => row.date < date ? -1 : row.date > date ? 1 : row.id - id;
+    const limit = Number(query.get('limit'));
+    const rows = forward
+        ? archive.filter(row => order(row) > 0).slice(0, limit)
+        : archive.filter(row => order(row) < 0).slice(-limit);
+    return { ok: true, json: async () => rows.map(row => ({ ...row })).reverse() };
+};
+const messages = ref([]);
+const seenIds = new Set();
+const upsertMessages = rows => {
+    for (const row of rows) {
+        assert.equal(seenIds.has(row.id), false, `message ${row.id} came twice`);
+        seenIds.add(row.id);
+        messages.value.push(row);
+    }
+};
+"""
+
+
+def test_newer_pages_follow_the_dates_when_ids_run_against_them() -> None:
+    """120 newer messages take three requests, although every later one has a lower id."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = "\n".join(
+        [
+            '"use strict";',
+            "const assert = require('node:assert/strict');",
+            _REORDERED_CHAT,
+            _extract_const_arrow_function(html, "messageCursor", asynchronous=False),
+            """
+const loadingNewer = ref(false);
+const newerLoadError = ref('');
+const hasMoreNewer = ref(true);
+const viewingPinnedWindow = ref(true);
+const loadNewerSentinel = ref(null);
+const messagesNewerObserver = null;
+let newerLoadRequestSeq = 0;
+upsertMessages([{ ...archive[0] }]);
+const newestLoadedMessage = () => messages.value[0];
+let newestMessageId = archive[0].id;
+let newestMessageCursor = messageCursor(archive[0]);
+""",
+            _extract_const_arrow_function(html, "loadNewerMessages", asynchronous=True),
+            """
+(async () => {
+    while (hasMoreNewer.value && requestedUrls.length < 10) {
+        await loadNewerMessages();
+        assert.equal(newerLoadError.value, '');
+    }
+    assert.equal(seenIds.size, 121);
+    assert.equal(requestedUrls.length, 3);
+    assert.equal(newestMessageId, 180);
+    assert.equal(newestMessageCursor.id, 180);
+    assert.equal(viewingPinnedWindow.value, false);
+})().catch(error => {
+    process.stderr.write(`${error.stack}\\n`);
+    process.exitCode = 1;
+});
+""",
+        ]
+    )
+    _run_node(script)
+
+
+def test_older_pages_follow_the_dates_when_ids_run_against_them() -> None:
+    """The way back over the same chat takes three requests too."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = "\n".join(
+        [
+            '"use strict";',
+            "const assert = require('node:assert/strict');",
+            _REORDERED_CHAT,
+            _extract_const_arrow_function(html, "messageCursor", asynchronous=False),
+            _extract_const_arrow_function(html, "compareMessagesDesc", asynchronous=False),
+            _extract_const_arrow_function(html, "oldestMessageFrom", asynchronous=False),
+            """
+let oldestMessageCursor = null;
+let loadFailureStreak = 0;
+const loading = ref(false);
+const hasMore = ref(true);
+const page = ref(1);
+const messagesLoadError = ref(false);
+const messageWindowIsContiguous = ref(true);
+const messageFilterOn = () => false;
+const viewTicket = () => ({ current: () => true });
+const showToast = text => { throw new Error(text); };
+const messagesScrollObserver = null;
+const loadMoreSentinel = ref(null);
+upsertMessages([{ ...archive[120] }]);
+""",
+            _extract_const_arrow_function(html, "updateOldestMessageCursor", asynchronous=False),
+            _extract_const_arrow_function(html, "loadMessages", asynchronous=True),
+            """
+(async () => {
+    while (hasMore.value && requestedUrls.length < 10) {
+        await loadMessages();
+        assert.equal(messagesLoadError.value, false);
+    }
+    assert.equal(seenIds.size, 121);
+    assert.equal(requestedUrls.length, 3);
+    assert.equal(oldestMessageCursor.id, 300);
+})().catch(error => {
+    process.stderr.write(`${error.stack}\\n`);
+    process.exitCode = 1;
+});
+""",
+        ]
+    )
+    _run_node(script)
+
+
 def test_load_newer_messages_pages_to_topic_tail_without_duplicates() -> None:
     """Two real newer-page loads should advance the cursor and resume live refresh only at the tail."""
     html = INDEX_HTML.read_text(encoding="utf-8")

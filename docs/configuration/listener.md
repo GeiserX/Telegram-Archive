@@ -16,6 +16,8 @@ The supported way to run the listener is the `schedule` command. The shipped com
 
 A watchdog checks the listeners once a second and restarts a dead one after a 5-second pause. Healthy accounts are left alone.
 
+When the archive cannot store a live update, for example because the database restarts, the listener stays connected and tries the same update again, after 1, 2, 4, 8 and 10 seconds. The log shows `Error storing a live update` once for each kind of error. Newer updates wait behind it, reactions included, so nothing is lost or stored out of order. If the last try fails too, the listener ends and the watchdog restarts it. Telegram then sends the update again, but not the reactions that came in between.
+
 While a listener runs, it stamps a heartbeat in the database every 30 seconds. The viewer's **Live** line, Archive status and `archive-tg status` count a listener as running only while that stamp is under three minutes old, so a killed container or a power cut does not read as a running listener.
 
 ## Catching up after a disconnect
@@ -32,10 +34,10 @@ The account gap counts the missed updates in private chats and basic groups. Sup
 
 A replay is handled exactly like live updates:
 
-- Replayed deletions are applied only with `LISTEN_DELETIONS=true`, and they count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default).
+- Replayed deletions are applied only with `LISTEN_DELETIONS=true`, and they count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default), or in the [one exception](#mass-operation-protection) of an update that arrives twice.
 - A replayed deletion is dated when the listener applies it, not when it happened. The soft-delete time and the webhook `date` are the replay time.
 - Replayed new messages notify the viewer and Web Push like live ones.
-- A crash can replay up to a minute of updates twice. Edits and deletions are idempotent, so the archive does not change.
+- After a crash, up to a minute of updates can arrive twice. Most of them change nothing the second time, but this is no promise that each effect happens once. A viewer event can be sent again, and two different edits of one second can both be applied and announced again. The later one still ends up in the archive. A deletion that the limit blocked is decided again.
 
 A short network blip that the Telegram library reconnects by itself is covered too. The handlers stay attached, and the missed updates arrive once the library notices the gap, within 15 minutes at most.
 
@@ -91,7 +93,11 @@ In a group, Telegram often sends only the sender's id. The listener then takes t
 
 One request serves all messages of a person that wait at that time. When Telegram asks for a flood wait, all lookups of that account pause until it ends. After `MAX_FLOOD_RETRIES` waits, or one above `MAX_FLOOD_WAIT_SECONDS`, the listener gives up on that person. At most 4096 messages per account wait at once. Messages beyond that are stored without a lookup, and the log says how many. A sender name that stays missing is filled in when a later backup reads the message again. A line that says "Someone" stays as it is.
 
-The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md).
+The listener downloads the media at once by default. With `LISTEN_NEW_MESSAGES_MEDIA=false` it waits for the next scheduled backup. Each account's listener downloads at most 3 files at the same time. The message itself is saved at once and only its file waits, so a catch-up that replays many messages with media does not start every download together and run into Telegram's rate limits. It applies the same rules as the backup: the `DOWNLOAD_MEDIA` switch, the size cap, media types, document MIME types, YouTube previews, `SKIP_MEDIA_CHAT_IDS` and deduplication. See [Media downloads](media.md). A wait that Telegram asks for pauses files only, and the [retry limits](schedule.md) of the backup apply. A file that still fails stays pending, and a later backup tries it again within its [retry limits](media.md#across-runs) and filters.
+
+Telegram sends only the start of a very long formatted message. The listener saves that text at once and replaces it when the rest arrives. If it stops before that, or Telegram asks for a flood wait, it asks again at the next start, for at most 512 texts at each start. The webhook of that message or edit waits for the rest. If Telegram does not send it, the webhook carries the text that arrived. When the message is edited again before the rest arrives, the saved earlier version and the old text in the webhook of the new edit keep only the start.
+
+Telegram dates edits to the second. Two edits of one second that look the same as they arrive can share one saved version and one webhook, and that webhook can describe the earlier edit. When the request for the newest one succeeds, the archive and the viewer have the newest text. With a full queue, the request waits for the next start. After a restart, Telegram can send the same start again while a request for the rest runs. The later request then decides, and if Telegram refuses it, only the start stays.
 
 ## Edits
 
@@ -103,7 +109,7 @@ When an edit is applied, the previous text and its formatting are saved as a ver
 
 Telegram moves a message's edit time when only its reactions change, and flags that edit as one not to show. The archive keeps the flag beside the edit time, and the viewer does not mark or count such a message as edited unless it kept an earlier text.
 
-An edit that replaces the photo or file is an edit too, even with the same caption. The old media stays in the archive, as a version beside the earlier text, and the new one is downloaded by the same rules as a new message's media: `LISTEN_NEW_MESSAGES_MEDIA`, `SKIP_MEDIA_CHAT_IDS`, `MAX_MEDIA_SIZE_MB` and the media type filters. A file the listener does not fetch waits for the backup's pending downloads. The sync (`SYNC_DELETIONS_EDITS`) does the same for edits it finds. Only an edit Telegram shows replaces media, or a hidden edit newer than the edit the archive holds. A reaction arrives as a hidden edit; it moves the edit time and hides the edit before it, so when it carries another photo or file than the archive holds, the media was replaced since the archive last read the message. A hidden edit at the edit time the archive holds replaces nothing. Media the archive cannot identify, from a Telegram Desktop import or an older file name that does not start with Telegram's id, is not compared. Nor is a link preview's card picture, which Telegram can change for a message nobody edited.
+An edit that replaces the photo or file is an edit too, even with the same caption. The old media stays in the archive, as a version beside the earlier text, and the new one is downloaded by the same rules as a new message's media: `LISTEN_NEW_MESSAGES_MEDIA`, `SKIP_MEDIA_CHAT_IDS`, `MAX_MEDIA_SIZE_MB` and the media type filters. A new file the listener does not fetch waits for the backup's pending downloads. An old file that was still downloading when the edit came can stay missing if the listener stops at that moment, because Telegram no longer has it. The sync (`SYNC_DELETIONS_EDITS`) does the same for edits it finds. Only an edit Telegram shows replaces media, or a hidden edit newer than the edit the archive holds. A reaction arrives as a hidden edit; it moves the edit time and hides the edit before it, so when it carries another photo or file than the archive holds, the media was replaced since the archive last read the message. A hidden edit at the edit time the archive holds replaces nothing. Media the archive cannot identify, from a Telegram Desktop import or an older file name that does not start with Telegram's id, is not compared. Nor is a link preview's card picture, which Telegram can change for a message nobody edited.
 
 An edit that changes only the formatting, such as a word made bold, is an edit too: it saves a version with the old formatting, moves the edit time and fires the webhook, with the same old and new text. It needs an edit time newer than the stored one, since every edit moves it. The edit time counts whole seconds, and a bot can edit twice within one, so a live edit with other formatting at the stored edit time is applied too. The block tree of a Rich Text Editor message is formatting as well, and its old tree is kept in the version. An edit Telegram hides replaces no formatting. It only fills the formatting of a message archived before the archive kept formatting.
 
@@ -148,7 +154,7 @@ The listener can miss some reaction changes. Telegram does not reliably push rea
 
 A burst of deletions, such as someone clearing a whole chat, could remove large parts of the archive. The listener guards against this with a rate limiter on deletions.
 
-Edits are not limited. An edit keeps the earlier text and its formatting as a version, so nothing is lost. Telegram also sends many reaction changes as edit events, so a limit on edits would let a burst of reactions block real edits.
+Edits are not limited. An edit keeps the earlier text and its formatting as a version. The only exception is a very long message that is edited again [before its whole text has arrived](#new-messages). Telegram also sends many reaction changes as edit events, so a limit on edits would let a burst of reactions block real edits.
 
 | Variable | Default | What it does |
 |----------|---------|--------------|
@@ -159,13 +165,15 @@ Each chat has one sliding window, and only deletions count against it, so edits 
 
 The listener does not apply a blocked deletion: the message stays in the archive as it was, and the listener does not queue the deletion, update the viewer or fire a webhook. It keeps every deletion it applied before the chat went over the limit.
 
+There is one exception. If the listener stops or loses the database before it has confirmed that update to Telegram, the next start gets the update again and decides again. When the window has ended by then, a deletion that was blocked can be applied, also with `SYNC_DELETIONS_EDITS=false`.
+
 Every deletion event that had deletions blocked logs one warning with their message ids (never the chat id), and says how to record them:
 
 ```text
 🛡️ Rate limiter blocked 3 deletion(s), not applied, message ids: 5011, 5012, 5013. SYNC_DELETIONS_EDITS is off, so they stay unrecorded; enable it for a backup run to record them
 ```
 
-The `SYNC_DELETIONS_EDITS` pass of the scheduled backup re-reads every archived message and records the deletions the listener blocked. With it off, nothing else records them. With [`SYNC_DELETIONS_EDITS_DAYS`](schedule.md#sync-window) above 0, the pass reads only messages posted in the last N days. A blocked deletion of an older post is recorded by a run with `SYNC_DELETIONS_EDITS_DAYS=0`, or, with [`SYNC_DELETIONS_EDITS_OLDER_PER_RUN`](schedule.md#sync-rotation) set, when the rotation of older messages reaches it. The warning says which.
+The `SYNC_DELETIONS_EDITS` pass of the scheduled backup re-reads every archived message and records the deletions the listener blocked. With it off, nothing else records them, except the second decision above. With [`SYNC_DELETIONS_EDITS_DAYS`](schedule.md#sync-window) above 0, the pass reads only messages posted in the last N days. A blocked deletion of an older post is recorded by a run with `SYNC_DELETIONS_EDITS_DAYS=0`, or, with [`SYNC_DELETIONS_EDITS_OLDER_PER_RUN`](schedule.md#sync-rotation) set, when the rotation of older messages reaches it. The warning says which.
 
 `archive-tg status --json` and `GET /api/status` show, per account, `deletions_blocked`, the deletions blocked since the listener last started, and `last_rate_limit_at`, when the limiter last tripped. The count starts again at 0 each time the listener starts, a watchdog restart included; `last_rate_limit_at` is kept across restarts. The shutdown summary logs the same count as **Deletions blocked (not applied)**.
 
@@ -175,7 +183,7 @@ The limiter covers the listener only, the restart replay included: a burst of de
     Both values must be at least `1`. The backup and the viewer refuse to start otherwise.
 
 !!! note "Retired setting"
-    `MASS_OPERATION_BUFFER_DELAY` no longer does anything. Remove it. While it stays set, it must be a number or startup stops.
+    10.0 ignores `MASS_OPERATION_BUFFER_DELAY` with a warning. Remove it. In 9.x it did nothing, but it had to be a number.
 
 ## Checking that it runs
 
@@ -191,7 +199,7 @@ archive-tg status --json | jq -r '.listeners[] | select(.active) | "\(.account_i
 
 Alert when the time printed for an account is older than your limit, or `null` while the listener has been active for longer than it.
 
-`active_since`, `last_update_at` and `last_rate_limit_at` are UTC timestamps with a trailing `Z`. During a repeated local hour, the start time uses the first occurrence.
+`active_since`, `last_update_at` and `last_rate_limit_at` are UTC timestamps with a trailing `Z`. A start time that 9.x wrote has no zone. It is read in the local time zone of the process that shows it, and during a repeated local hour as the first occurrence.
 
 When a listener stops, it logs counters for edits, deletions, new messages and the rate limiter. The edit counters are:
 

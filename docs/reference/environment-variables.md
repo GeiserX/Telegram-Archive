@@ -92,7 +92,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `MEDIA_MAX_FILENAME_BYTES` | `143` | backup |  | <span id="media_max_filename_bytes"></span>Byte budget for a stored media file name. |
 | `MEDIA_OPEN_CMD` | empty | viewer |  | <span id="media_open_cmd"></span>Shell command behind the master-only Open button. Empty hides the button. |
 | `MEDIA_OPEN_PATH_CMD` | empty | viewer |  | <span id="media_open_path_cmd"></span>Shell command behind the master-only Show in folder button. Empty hides the button. |
-| `MEDIA_PATH` | unset | backup |  | <span id="media_path"></span>Media folder for the media path repair command. Prefer its flag. Unset means BACKUP_PATH/media. |
+| `MEDIA_PATH` | unset | backup |  | <span id="media_path"></span>Only for the 9.x script migrate_media_paths.py. v10 does not use it. |
 | `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` | backup |  | <span id="media_refresh_max_attempts"></span>Attempts per file, the first included, while messages are archived, in the retry pass at the end of a run and when VERIFY_MEDIA downloads a file again. |
 | `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | backup |  | <span id="media_refresh_timeout_seconds"></span>Time limit for re-fetching one message to refresh its file reference. |
 | `OIDC_ADMIN_USERS` | empty | viewer | list | <span id="oidc_admin_users"></span>Claim values that get the master role. |
@@ -127,12 +127,12 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `SECURE_COOKIES` | empty | viewer |  | <span id="secure_cookies"></span>true or false forces the Secure cookie flag. Any other value detects HTTPS from the request. |
 | `SESSION_DIR` | unset | backup |  | <span id="session_dir"></span>Folder of the Telegram logins. Unset means session beside BACKUP_PATH. |
 | `SESSION_NAME` | `telegram_backup` | backup |  | <span id="session_name"></span>Session file name of the single account, and the fallback for account 1. |
-| `SESSION_PATH` | unset | backup |  | <span id="session_path"></span>Login file for the chat restore command. Prefer its flag. |
+| `SESSION_PATH` | unset | backup |  | <span id="session_path"></span>Only for the 9.x script restore_chat.py. v10 does not use it. |
 | `SHOW_STATS` | `true` | viewer |  | <span id="show_stats"></span>false hides the statistics menu entry. |
 | `SKIP_MEDIA_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="skip_media_chat_ids"></span>Chats whose media is not downloaded. Their messages are still archived. |
 | `SKIP_MEDIA_DELETE_EXISTING` | `false` | backup |  | <span id="skip_media_delete_existing"></span>Delete media already downloaded from a chat whose exact id is in SKIP_MEDIA_CHAT_IDS. |
 | `SKIP_TOPIC_IDS` | empty | backup | list | <span id="skip_topic_ids"></span>Forum topics not archived, as chat:topic pairs. |
-| `SQLITE_PATH` | unset | backup |  | <span id="sqlite_path"></span>SQLite source file for the database copy command. Prefer its flag. |
+| `SQLITE_PATH` | unset | backup |  | <span id="sqlite_path"></span>Only for the 9.x script migrate-sqlite-to-postgres.py. v10 does not use it. |
 | `STATS_CALCULATION_HOUR` | `3` | viewer |  | <span id="stats_calculation_hour"></span>Hour, 0 to 23 in VIEWER_TIMEZONE, of the daily statistics run. |
 | `SYNC_DELETIONS_EDITS` | `false` | backup |  | <span id="sync_deletions_edits"></span>Re-read archived messages each run to catch edits and deletions. |
 | `SYNC_DELETIONS_EDITS_DAYS` | `0` | backup |  | <span id="sync_deletions_edits_days"></span>Limit SYNC_DELETIONS_EDITS to messages from the last N days. 0 re-reads every message. |
@@ -141,11 +141,11 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `TELEGRAM_API_ID` | unset | backup | `_FILE` | <span id="telegram_api_id"></span>API id of the single account, from my.telegram.org. |
 | `TELEGRAM_DEVICE_MODEL` | `Telegram Archive` | backup |  | <span id="telegram_device_model"></span>Device name this install shows in Telegram under Settings, Devices. |
 | `TELEGRAM_PHONE` | unset | backup | `_FILE` | <span id="telegram_phone"></span>Phone number of the single account, with country code. |
-| `TELEGRAM_PHONE_CODE_HASH` | unset | backup | secret, `_FILE` | <span id="telegram_phone_code_hash"></span>Login code hash between the two steps of a headless login. Prefer the auth command's flags. |
+| `TELEGRAM_PHONE_CODE_HASH` | unset | backup | secret, `_FILE` | <span id="telegram_phone_code_hash"></span>Only for the 9.x script auth_noninteractive.py. v10 does not use it: archive-tg auth signs in within one run. |
 | `TELEGRAM_PROXY_ADDR` | unset | backup |  | <span id="telegram_proxy_addr"></span>Proxy host name or IP address. Type, address and port come as a set. |
 | `TELEGRAM_PROXY_PASSWORD` | unset | backup | secret, `_FILE` | <span id="telegram_proxy_password"></span>SOCKS5 password. Set it together with TELEGRAM_PROXY_USERNAME. |
 | `TELEGRAM_PROXY_PORT` | unset | backup |  | <span id="telegram_proxy_port"></span>Proxy port. |
-| `TELEGRAM_PROXY_RDNS` | `false` | backup |  | <span id="telegram_proxy_rdns"></span>Resolve names through a SOCKS proxy. v10 stops at startup if the client cannot honour it. |
+| `TELEGRAM_PROXY_RDNS` | `false` | backup |  | <span id="telegram_proxy_rdns"></span>Has no effect in v10, which gives the SOCKS5 proxy IP addresses and no names. Must be false with MTProxy. |
 | `TELEGRAM_PROXY_SECRET` | unset | backup | secret, `_FILE` | <span id="telegram_proxy_secret"></span>MTProxy secret. |
 | `TELEGRAM_PROXY_TYPE` | unset | backup |  | <span id="telegram_proxy_type"></span><span id="proxy"></span>socks5 or mtproxy. |
 | `TELEGRAM_PROXY_USERNAME` | unset | backup | `_FILE` | <span id="telegram_proxy_username"></span>SOCKS5 user name. Set it together with TELEGRAM_PROXY_PASSWORD. |

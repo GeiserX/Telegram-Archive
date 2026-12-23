@@ -564,6 +564,48 @@ fn drive_relative_session_names_cannot_reach_the_lock_or_the_folder() {
     }
 }
 
+#[test]
+fn a_folder_that_cannot_be_created_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let error = |path: &Path| {
+        let config = Config::from_map([
+            ("BACKUP_PATH", path.to_str().unwrap()),
+            ("SESSION_DIR", root.path().to_str().unwrap()),
+        ]);
+        config
+            .unwrap()
+            .ensure_directories()
+            .unwrap_err()
+            .to_string()
+    };
+    let inside = file.join("backups");
+    let message = error(&inside);
+    assert!(message.contains(inside.to_str().unwrap()), "{message}");
+    assert!(!message.contains("chown"), "{message}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        // Root may write anywhere, so this half needs an ordinary user.
+        if fs::create_dir(locked.join("probe")).is_err() {
+            let message = error(&locked.join("backups"));
+            assert!(
+                message.contains("locked/backups: permission denied. "),
+                "{message}"
+            );
+            assert!(
+                message.contains("The backup container expects UID 1000."),
+                "{message}"
+            );
+            assert!(message.contains("sudo chown -R 1000:1000"), "{message}");
+        }
+    }
+}
+
 /// Copy an executable without ever holding a write descriptor on it here.
 /// A child forked by another test thread could inherit that descriptor, and
 /// running the copy would then fail with "Text file busy". `cp` holds it in

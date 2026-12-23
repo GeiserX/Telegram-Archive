@@ -201,6 +201,24 @@ fn portable_filename_budget_and_fallbacks() {
         fallback_media_filename(Some("7"), "photo", Some("image/jpeg"), None),
         "7.jpg"
     );
+    // The endings of the 9.16.0 image. An unknown type gets that of its kind.
+    for (kind, mime, ending) in [
+        ("document", "text/plain", "txt"),
+        ("audio", "audio/x-wav", "wav"),
+        ("document", "text/vcard", "vcf"),
+        ("document", "Application/PDF", "pdf"),
+        ("audio", "audio/mpeg", "mp3"),
+        ("voice", "audio/ogg", "ogg"),
+        ("document", "application/octet-stream", "bin"),
+        ("sticker", "application/x-unknown", "webp"),
+        ("document", "", "bin"),
+    ] {
+        assert_eq!(
+            fallback_media_filename(Some("7"), kind, Some(mime), None),
+            format!("7.{ending}"),
+            "{mime}"
+        );
+    }
 }
 
 #[test]

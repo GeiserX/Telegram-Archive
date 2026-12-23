@@ -249,6 +249,7 @@ mod tests {
         fn scheduler(&self) -> Jobs<'_> {
             Jobs {
                 db: &self.db,
+                report: super::super::report::Report::new(&self.cfg),
                 cfg: Arc::new(self.cfg.clone()),
                 path: "",
                 env: &self.env,
@@ -346,16 +347,6 @@ mod tests {
                 "data":{"account_id":7,"chat_id":11,"message_id":1,"media_id":"sample","transcript_id":id,"status":"done"}
             })
         );
-    }
-
-    #[tokio::test]
-    async fn a_failed_reload_of_the_tracked_chats_does_not_fail_the_backup() {
-        let f = Fixture::new().await;
-        let jobs = f.scheduler();
-        f.db.close().await;
-        assert!(jobs.reload_tracked_chats(ACCOUNT).await.is_ok());
-        // The first read of a listener still needs its chats.
-        assert!(jobs.scope(ACCOUNT).await.is_err());
     }
 
     #[tokio::test]

@@ -317,7 +317,7 @@ fn error(e: &ConfigError) -> Value {
             "invalid",
             name.split(", ").map(str::to_owned).collect::<Vec<_>>(),
         ),
-        ConfigError::Io(_) => ("io", vec![]),
+        ConfigError::Io(_) | ConfigError::Folder { .. } => ("io", vec![]),
     };
     // Names are filtered again by the driver against its key list.
     json!({ "outcome": "error", "error": { "kind": kind, "names": names } })

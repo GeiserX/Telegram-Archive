@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use crate::storage::rows;
 use std::{fs, sync::Mutex};
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -401,4 +402,338 @@ async fn rejected_one_shot_backup_explains_how_to_replace_the_login() {
         "rejected sweep omitted login steps: {err}"
     );
     assert_eq!(sweeps.log(), ["shutdown 1"]);
+}
+
+/// Reaches the transfer of the only file, writes a part of it and waits.
+#[cfg(unix)]
+struct Stalled;
+
+#[cfg(unix)]
+impl ta_backup::Client for Stalled {
+    async fn dialogs(&mut self, archived: bool) -> ta_backup::Result<Vec<ta_backup::User>> {
+        let user = ta_backup::User {
+            id: 44,
+            first_name: "Synthetic".into(),
+        };
+        Ok(if archived { vec![] } else { vec![user] })
+    }
+    async fn history(&mut self, _: i64, _: i64) -> ta_backup::Result<()> {
+        Ok(())
+    }
+    async fn next_message(&mut self) -> ta_backup::Result<Option<ta_backup::Message>> {
+        Ok(Some(ta_backup::Message {
+            id: 1,
+            date: self.history_observed_at(),
+            sender: self.dialogs(false).await?.remove(0),
+            text: "synthetic".into(),
+            reply_to: None,
+            edit_date: None,
+            document: Some(ta_backup::Document {
+                id: 7,
+                name: "file.bin".into(),
+                size: 100,
+                mime_type: "application/octet-stream".into(),
+            }),
+            reactions: None,
+        }))
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        "2024-02-03T04:05:06".parse().unwrap()
+    }
+    async fn download(
+        &mut self,
+        _: i64,
+        _: i64,
+        _: &ta_backup::Document,
+    ) -> ta_backup::Result<Vec<u8>> {
+        unreachable!("the sweep uses download_to")
+    }
+    async fn download_to(
+        &mut self,
+        _: i64,
+        _: i64,
+        _: &ta_backup::Document,
+        path: &std::path::Path,
+    ) -> ta_backup::Result<()> {
+        fs::write(path, b"part")?;
+        ta_say::out!("downloading").unwrap();
+        std::future::pending().await
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> ta_backup::Result<Vec<i64>> {
+        Ok(vec![])
+    }
+    async fn folders(&mut self) -> ta_backup::Result<Vec<ta_backup::Folder>> {
+        Ok(vec![])
+    }
+}
+
+#[cfg(unix)]
+struct Downloading<'a> {
+    db: &'a Database,
+    root: &'a std::path::Path,
+    clients: Recorder,
+}
+
+#[cfg(unix)]
+#[async_trait(?Send)]
+impl Sweeps for Downloading<'_> {
+    type Client = Fake;
+    async fn resume(&self, index: usize) -> Result<Fake, Unresumed> {
+        self.clients.resume(index).await
+    }
+    async fn reset(&self, _: i64) -> Result<u64, ()> {
+        Ok(1)
+    }
+    async fn maintain(&self, _: &mut dyn std::io::Write) -> HandlerResult {
+        Ok(())
+    }
+    async fn sweep(
+        &self,
+        _: &Fake,
+        _: usize,
+    ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+        let archive =
+            ta_backup::Archive::open(self.db.clone(), self.root.into(), 33, 1, "Synthetic").await?;
+        let now = ta_backup::Client::history_observed_at(&Stalled);
+        archive
+            .sweep(&mut Stalled, now, std::num::NonZeroUsize::MIN)
+            .await?;
+        unreachable!("the download never ends")
+    }
+    async fn after_backup(&self, _: i64) -> JobResult {
+        Ok(())
+    }
+    async fn shutdown(&self, client: Fake) -> JobResult {
+        // Ready at once, so only the wait before the close can clear the flag.
+        ta_say::out!("shutdown {}", client.index).unwrap();
+        self.clients.shutdown(client).await
+    }
+}
+
+#[cfg(unix)]
+const INTERRUPTED: &str = "TA_SWEEP_INTERRUPTED_CHILD";
+
+/// Run the child of the test below on `root` and send it Ctrl+C during its
+/// transfer, after `first`. Returns its exit code and the rest of its output.
+#[cfg(unix)]
+fn interrupt_download(root: &std::path::Path, first: impl FnOnce()) -> (Option<i32>, String) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let name = "ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy";
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let before = parts(root);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([&format!("runtime::sweep_tests::{name}"), "--exact"])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(INTERRUPTED, root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log.reopen().unwrap())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let said = BufReader::new(child.stdout.take().unwrap());
+    let pid = child.id().to_string();
+    std::thread::spawn(move || said.lines().try_for_each(|line| tx.send(line.unwrap())));
+    let mut next = || {
+        let line = rx.recv_timeout(std::time::Duration::from_secs(60));
+        if line == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            child.kill().unwrap();
+            panic!("the child does not go on");
+        }
+        line.ok()
+    };
+    while !next().expect("it ended early").ends_with("downloading") {}
+    // The transfer is active: the flag is set and the part exists.
+    assert!(parts(root) > before);
+    first();
+    let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert!(sent.success());
+    // The output ends with the child.
+    let mut rest: String = std::iter::from_fn(next).collect();
+    rest += &fs::read_to_string(&log).unwrap();
+    (child.wait().unwrap().code(), rest)
+}
+
+/// How many files the archive holds beside its database.
+#[cfg(unix)]
+fn parts(root: &std::path::Path) -> usize {
+    let files = walk(root);
+    files.iter().filter(|f| !f.contains(".db")).count()
+}
+
+/// Ctrl+C during a transfer: as 9.x does in `finally`, the backup clears its
+/// busy flag, disconnects and closes the database before the process ends.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let settings = |root: &std::path::Path| {
+        // Longer than the stop waits for the reset.
+        let timeout = ("DATABASE_TIMEOUT", "5");
+        let env = Environment::from_map([("BACKUP_PATH", root.to_str().unwrap()), timeout]);
+        let config = Config::from_map(env.values()).unwrap();
+        (env, config)
+    };
+    if let Some(root) = std::env::var_os(INTERRUPTED) {
+        let (env, config) = settings(root.as_ref());
+        // What `main` does, without Telegram.
+        let runtime = runtime();
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = crate::interrupted() => {}
+                _ = with_sweep(&env, async |db| {
+                    let sweeps = Downloading {
+                        db,
+                        root: &config.media_path,
+                        clients: Recorder::default(),
+                    };
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    sweep_with(&sweeps, &[1], None, &mut out, &mut err).await
+                }) => panic!("the sweep ended"),
+            }
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        std::process::exit(130);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (env, config) = settings(dir.path());
+    let query = |sql: &'static str| {
+        runtime().block_on(with_db(&env, async |db| {
+            db.migrate().await.unwrap();
+            let Database::Sqlite(pool) = db else {
+                unreachable!()
+            };
+            sqlx::query(sql).execute(pool).await.unwrap();
+            let flag: (String,) =
+                sqlx::query_as("SELECT value FROM metadata WHERE key='backup_in_progress'")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            Ok(flag.0)
+        }))
+    };
+    const SET: &str = "INSERT INTO metadata(key,value) VALUES('backup_in_progress','1')
+         ON CONFLICT(key) DO UPDATE SET value='1'";
+    assert_eq!(query(SET).unwrap(), "1");
+    let source = tempfile::tempdir().unwrap();
+    let (other, _) = settings(source.path());
+    runtime()
+        .block_on(with_db(&other, async |db| {
+            db.migrate().await.unwrap();
+            let root = source.path().into();
+            let made = ta_backup::Archive::open(db.clone(), root, 55, 1, "Other").await;
+            made.map(drop).map_err(|_| Failure::Reported)
+        }))
+        .unwrap();
+    let archive = |root: &std::path::Path| {
+        walk(root)
+            .into_iter()
+            .find(|name| name.ends_with(".db"))
+            .map(|name| root.join(name))
+            .unwrap()
+    };
+    let merge = || {
+        let args = ta_command::Merge {
+            source: archive(source.path()).to_str().unwrap().into(),
+            source_media: None,
+            account: None,
+            add_missing_parents: false,
+            dry_run: true,
+        };
+        let ctx = Context {
+            config: &config,
+            env: &env,
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+        };
+        runtime().block_on(ta_command::Handlers::merge(&mut crate::Commands, ctx, args))
+    };
+    // Control: a busy archive is refused.
+    let refused = format!("{:?}", merge().unwrap_err());
+    assert!(refused.contains("a backup is running"), "{refused}");
+
+    // A reset that fails is reported, and the flag stays.
+    const STUCK: &str = "CREATE TRIGGER stuck BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='0'
+         BEGIN SELECT RAISE(ABORT,'stuck'); END";
+    query(STUCK).unwrap();
+    let failed = "Failed to clear backup_in_progress flag: ";
+    let (code, said) = interrupt_download(dir.path(), || ());
+    assert_eq!(code, Some(130));
+    assert!(said.contains(failed), "{said}");
+    assert_eq!(query("DROP TRIGGER stuck").unwrap(), "1");
+    // So is one that another program holds up.
+    let (other, url) = (
+        runtime(),
+        format!("sqlite://{}", archive(dir.path()).display()),
+    );
+    use sqlx::Connection;
+    let mut lock = None;
+    let (code, said) = interrupt_download(dir.path(), || {
+        lock = Some(other.block_on(async {
+            let mut lock = sqlx::SqliteConnection::connect(&url).await.unwrap();
+            let begin = sqlx::query("BEGIN IMMEDIATE");
+            begin.execute(&mut lock).await.unwrap();
+            lock
+        }));
+    });
+    assert_eq!(code, Some(130));
+    assert!(said.contains("did not answer in time"), "{said}");
+    other.block_on(lock.unwrap().close()).unwrap();
+    assert_eq!(query("SELECT 1").unwrap(), "1");
+
+    let (code, rest) = interrupt_download(dir.path(), || ());
+    assert_eq!(code, Some(130));
+    assert!(!rest.contains(failed), "{rest}");
+    assert!(rest.contains("shutdown 1"), "{rest}");
+    // Closing the last connection removes the SQLite log.
+    let mut log = archive(dir.path()).into_os_string();
+    log.push("-wal");
+    assert!(!std::path::Path::new(&log).exists());
+    assert_eq!(parts(&config.media_path), 0);
+    assert_eq!(query("SELECT 1").unwrap(), "0");
+    let mut out = Vec::new();
+    let ctx = Context {
+        config: &config,
+        env: &env,
+        out: &mut out,
+        err: &mut Vec::new(),
+    };
+    runtime()
+        .block_on(ta_command::Handlers::stats(&mut crate::Commands, ctx))
+        .unwrap();
+    assert!(!out.is_empty());
+    assert_eq!(merge(), Ok(()));
+}
+
+#[test]
+fn a_failed_login_names_its_setting_and_the_folder_it_kept() {
+    let one = Environment::from_map([("TELEGRAM_PHONE", "00001")]);
+    let many = Environment::from_map([("TG_ACCOUNT_2_PHONE_NUMBER", "00001")]);
+    assert_eq!(phone_setting(&one, 1), "TELEGRAM_PHONE");
+    assert_eq!(phone_setting(&many, 2), "TG_ACCOUNT_2_PHONE_NUMBER");
+    let text = |error, kept| login_failure(2, &error, &"/s/name", &phone_setting(&many, 2), kept);
+    let wrong = text(Error::WrongAccount, true);
+    assert!(
+        wrong.contains("Check TG_ACCOUNT_2_PHONE_NUMBER.") && !wrong.contains("TELEGRAM_PHONE"),
+        "{wrong}"
+    );
+    for error in [
+        || Error::Disconnected,
+        || Error::Stopped,
+        || Error::Attempts,
+        || Error::Cancelled,
+    ] {
+        let kept = text(error(), true);
+        assert!(kept.contains("/s/name was kept"), "{kept}");
+        let gone = text(error(), false);
+        assert!(!gone.contains("/s/name"), "{gone}");
+    }
 }

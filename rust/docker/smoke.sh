@@ -598,6 +598,31 @@ check_viewer "$VIEWER" uvicorn-flags python -m uvicorn src.web.main:app --host=0
 check_viewer "$VIEWER" wrong
 compare_inventory "$native_before"
 
+# Ctrl+C must end a one-shot command that runs as process 1. Another writer
+# holds the archive, so the command is still busy when the signal arrives.
+pulse=$(docker run -d --network none --user 1000:1000 -v "$data:/data" python:3.15-slim python -Iuc '
+import sqlite3, time
+db = sqlite3.connect("/data/backups/telegram_backup.db")
+db.execute("BEGIN IMMEDIATE")
+print("held")
+time.sleep(600)')
+for _ in {1..30}; do
+    if [[ $(docker logs "$pulse" 2>&1) == held ]]; then break; fi
+    sleep 1
+done
+viewer=$(docker run -d --network none --read-only --tmpfs /tmp -v "$data:/data" \
+    -e DATABASE_TIMEOUT=600 "$BACKUP" stats)
+# Repeat it: a signal that arrives while the entrypoint starts has no effect.
+for _ in {1..30}; do
+    if ! docker kill --signal INT "$viewer" >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+[[ $(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$viewer") == 'exited 130' ]]
+docker rm -fv "$viewer" "$pulse" >/dev/null
+viewer=
+pulse=
+compare_inventory "$native_before"
+
 if [[ ${1:-} == --rollback ]]; then
     python_recovery() {
         copy_archive "$1" "$2"

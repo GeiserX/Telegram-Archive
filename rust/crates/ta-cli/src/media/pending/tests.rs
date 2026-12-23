@@ -7,6 +7,8 @@ use super::super::{
     },
 };
 use super::*;
+#[path = "killed.rs"]
+mod killed;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use ta_telegram::{mock::Mock, tl::Deserializable};
 
