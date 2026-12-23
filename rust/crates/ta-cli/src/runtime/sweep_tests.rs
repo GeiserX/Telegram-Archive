@@ -674,16 +674,19 @@ fn ctrl_c_during_a_download_leaves_an_archive_that_is_not_busy() {
         runtime(),
         format!("sqlite://{}", archive(dir.path()).display()),
     );
+    use sqlx::Connection;
     let mut lock = None;
     let (code, said) = interrupt_download(dir.path(), || {
         lock = Some(other.block_on(async {
-            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-            pool.begin_with("BEGIN IMMEDIATE").await.unwrap()
+            let mut lock = sqlx::SqliteConnection::connect(&url).await.unwrap();
+            let begin = sqlx::query("BEGIN IMMEDIATE");
+            begin.execute(&mut lock).await.unwrap();
+            lock
         }));
     });
     assert_eq!(code, Some(130));
     assert!(said.contains("did not answer in time"), "{said}");
-    other.block_on(lock.unwrap().rollback()).unwrap();
+    other.block_on(lock.unwrap().close()).unwrap();
     assert_eq!(query("SELECT 1").unwrap(), "1");
 
     let (code, rest) = interrupt_download(dir.path(), || ());
