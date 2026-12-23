@@ -1,6 +1,7 @@
 """The 9.x HTTP service must stay stopped until logout succeeds."""
 
 import hashlib
+import importlib.util
 import json
 import os
 import pty
@@ -108,12 +109,12 @@ BY_URL = "Database of the viewer: a PostgreSQL database set by DATABASE_URL"
     [
         (
             {"DB_TYPE": "sqlite", "DB_PATH": "/data/back ups/me@home.db", "DATABASE_URL": ""},
-            "Database of the viewer: DB_TYPE=sqlite, DB_PATH=/data/back ups/me@home.db",
+            "Database of the viewer: a SQLite database: /data/back ups/me@home.db",
         ),
         (
             {"POSTGRES_HOST": "db", "POSTGRES_PORT": "5433", "POSTGRES_DB": "archive", "POSTGRES_PASSWORD": "canary"}
-            | {"POSTGRES_USER": "canary"},
-            "Database of the viewer: POSTGRES_HOST=db, POSTGRES_PORT=5433, POSTGRES_DB=archive",
+            | {"POSTGRES_USER": "canary", "DB_TYPE": "PostgreSQL", "DB_PATH": "/canary"},
+            "Database of the viewer: DB_TYPE=PostgreSQL, POSTGRES_HOST=db, POSTGRES_PORT=5433, POSTGRES_DB=archive",
         ),
         ({"DATABASE_URL": "postgresql://canary:canary@db:5432/archive"}, f"{BY_URL}: host db, database archive"),
         ({"DATABASE_URL": "postgresql+asyncpg://u:can%40canary@db/archive"}, f"{BY_URL}: host db, database archive"),
@@ -139,7 +140,6 @@ BY_URL = "Database of the viewer: a PostgreSQL database set by DATABASE_URL"
             "Database of the viewer: a SQLite database set by DATABASE_URL",
         ),
         ({"DATABASE_URL": "u:canary@db/archive"}, "Database of the viewer: a database set by DATABASE_URL"),
-        (None, "Database of the viewer: "),
     ],
 )
 def test_names_the_database_before_logout(tmp_path, settings, shown):
@@ -151,13 +151,38 @@ def test_names_the_database_before_logout(tmp_path, settings, shown):
 
 
 @pytest.mark.parametrize(
+    ("settings", "file"),
+    [
+        (None, "/data/backups/telegram_backup.db"),
+        ({"DB_TYPE": "sqlite"}, "/data/backups/telegram_backup.db"),
+        ({"BACKUP_PATH": "/srv/archive"}, "/srv/archive/telegram_backup.db"),
+        # The file is SQLite as long as DB_TYPE does not name PostgreSQL.
+        ({"POSTGRES_HOST": "db", "DB_PATH": "/srv/d.db", "BACKUP_PATH": "/srv/archive"}, "/srv/d.db"),
+        ({"DATABASE_DIR": "/srv/dir", "DB_PATH": "/srv/d.db"}, "/srv/dir/telegram_backup.db"),
+        ({"DATABASE_PATH": "/srv/p.db", "DATABASE_DIR": "/srv/dir", "DB_PATH": "/srv/d.db"}, "/srv/p.db"),
+        ({"DATABASE_PATH": "", "DATABASE_DIR": "", "DB_PATH": ""}, "/data/backups/telegram_backup.db"),
+    ],
+)
+def test_names_the_file_that_the_helper_opens(tmp_path, settings, file):
+    result, _ = rollback(tmp_path, "--revoke-all", settings=settings)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.splitlines()[1] == f"Database of the viewer: a SQLite database: {file}"
+    spec = importlib.util.spec_from_file_location(
+        "prepare_viewer_rollback", SCRIPT.with_name("prepare_viewer_rollback.py")
+    )
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    assert helper.resolve_database_url(settings or {}) == f"sqlite+aiosqlite:///{file}"
+
+
+@pytest.mark.parametrize(
     ("answer", "goes_on"), [("yes\n", True), ("no\n", False), ("\n", False), ("y\n", False), (" yes \n", False)]
 )
 def test_a_terminal_must_confirm_the_database(tmp_path, answer, goes_on):
     result, steps = rollback(tmp_path, "--revoke-all", settings={"DB_PATH": "/data/backups/x.db"}, answer=answer)
     assert (result.returncode == 0) == goes_on, result.stderr
     assert steps == ["ps", "config"] + ["run", "up"] * goes_on
-    assert result.stderr.index("DB_PATH=/data/backups/x.db") < result.stderr.index("Type yes")
+    assert result.stderr.index("a SQLite database: /data/backups/x.db") < result.stderr.index("Type yes")
 
 
 def test_custom_services(tmp_path):

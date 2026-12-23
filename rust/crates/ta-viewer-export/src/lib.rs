@@ -195,7 +195,10 @@ async fn export(
 
 // Writers are synchronous. Bound both the chunk size and the queue so a slow
 // reader backpressures the writer. A failed worker must not look like EOF.
-struct Output(mpsc::Sender<Bytes>, Duration);
+/// The client, the limit for each piece, and whether a piece has failed. After
+/// that every write fails at once: a buffer writes its rest again when it is
+/// dropped, and must not wait for a second limit.
+struct Output(mpsc::Sender<Bytes>, Duration, bool);
 
 /// Small, so that a slow client takes its pieces well within the limit.
 const PIECE: usize = 8 * 1024;
@@ -204,11 +207,15 @@ impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = data.len().min(PIECE);
         if n > 0 {
+            if std::mem::replace(&mut self.2, true) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             let send = self.0.send(Bytes::copy_from_slice(&data[..n]));
             Handle::current()
                 .block_on(async { timeout(self.1, send).await })
                 .map_err(|_| io::ErrorKind::TimedOut)?
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            self.2 = false;
         }
         Ok(n)
     }
@@ -228,7 +235,7 @@ fn stream(
         let worker = tokio::task::spawn_blocking(move || {
             // Free again only when the snapshot that `write` owns has ended.
             let _place = place;
-            write(&mut Output(sender, piece))
+            write(&mut Output(sender, piece, false))
         });
         while let Some(bytes) = receiver.recv().await {
             yield Ok(bytes);

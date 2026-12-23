@@ -421,11 +421,13 @@ The open routes answer `{"ok": true}` on success and 404 `Not configured` when t
 `from` must be before `to`, or the route answers 400. A `changed_since` that is not ISO 8601, an empty one included, answers 400. Without any of them, the export holds the whole chat. `changed_since` narrows `from` and `to`, and each message it keeps carries its whole history. A change the archive writes into the message row itself (a pin, a media download or a transcript that finishes later) does not select a message, and a message removed with `DELETION_MODE=hard` is gone from every export. It follows the same rules as the command's `--changed-since`, including the recipe for exporting on a schedule in [Exporting only what changed](cli.md#export-changed-since). In a viewer export the chat `ref` and the message `id` together are the key to merge files on. Save the stream to a file:
 
 ```bash
-curl -s -b jar.txt -o june.json \
+curl -fsS -b jar.txt -o june.json \
   'http://localhost:8000/api/chats/<ref>/export?from=2026-06-01&to=2026-06-30'
-curl -s -b jar.txt -o changes.json \
+curl -fsS -b jar.txt -o changes.json \
   'http://localhost:8000/api/chats/<ref>/export?changed_since=2026-06-01T03:59:55Z'
 ```
+
+With `-f`, curl does not save an error answer. If curl ends with an error exit code, the file is missing or not complete.
 
 The response is an `application/json` attachment named `<chat name>_export.json`:
 
@@ -527,7 +529,7 @@ With `format=html` the route answers an `application/zip` attachment named `<cha
 These answer 400: a `format` other than `json` or `html`, an unknown name in `media` (the message names it), a `max_file_mb` outside 1 to 3900, and `media`, `max_file_mb` or `players` sent with `format=json`. The 403 for a no-download login comes before any of them.
 
 ```bash
-curl -s -b jar.txt -o june.zip \
+curl -fsS -b jar.txt -o june.zip \
   'http://localhost:8000/api/chats/<ref>/export?format=html&media=photo,video,voice&max_file_mb=100&from=2026-06-01&to=2026-06-30'
 ```
 

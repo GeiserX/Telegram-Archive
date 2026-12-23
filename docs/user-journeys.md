@@ -13,7 +13,7 @@ This page records how people meet Archive-TG and how far they get. Each test-as-
 | Walks | 12 planned walks, 1 probe walk, sweeps over the API, access, search, media and other states |
 | Security | 0 security findings reported privately |
 
-Every walk ran each journey first on 9.15.1 and then on 10.0, with the same data. The archive holds three accounts. No journey opened the third account's chats.
+Every walk ran each journey first on 9.15.1 and then on 10.0, on copies of the same archive. The 10.0 copy also had a few newer messages (see [Dropped by the verifier](#dropped-by-the-verifier)). The archive holds three accounts. No journey opened the third account's chats.
 
 **Read this first.** The context check found product memory in every walker's context. So no journey could score better than "done with help", even when the walker reached the done condition cleanly. The outcomes below compare the two versions fairly. They do not show how a person with no memory of the product would do.
 
@@ -38,7 +38,7 @@ Every walk ran each journey first on 9.15.1 and then on 10.0, with the same data
 | Windows | The x86-64 wheel | Sweeps only |
 | Unraid templates, iPhone and Android apps | Community Applications, app stores | Not reached |
 
-Surface inventory notes. These came from reading the docs and the README. They were not walked or verified, and none is filed yet:
+Surface inventory notes. These came from reading the docs and the README. They were not walked or verified, and none was filed at the time. They describe the docs on the day of the run, and some are repaired since:
 
 - The "Using the viewer" page documents a Language menu with Arabic, Spanish and two Chinese scripts. The docs home page and the roadmap say the viewer is English only.
 - Two API routes are not in the API page: `GET /api/chats/{chat_ref}/messages/search-count` and `GET /api/oidc/login`.

@@ -84,8 +84,15 @@ jobs:
       - name: Install media encoders
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ffmpeg
+          # A mirror can hang. Only the download has a time limit, so no try stops dpkg halfway.
+          for try in 1 2 3; do
+            if sudo timeout -s KILL 120 sh -c 'apt-get update && apt-get install -y --no-install-recommends --download-only cmake ffmpeg'; then
+              sudo apt-get install -y --no-install-recommends --no-download cmake ffmpeg
+              exit 0
+            fi
+            echo "::warning::Download of the media encoders failed or took over 2 minutes (try $try of 3)"
+          done
+          exit 1
       - name: Compare rendered thumbnails and exports
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db

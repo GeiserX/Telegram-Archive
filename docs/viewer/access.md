@@ -279,7 +279,7 @@ In 10.0, the viewer checks the ID token signature in addition to issuer, audienc
 - `sub` and `iat` are required.
 - `iss` must match the issuer in the provider's discovery document exactly, a final `/` included. In `OIDC_ISSUER` itself a final `/` makes no difference.
 - `azp`, when present, must be the client id of the viewer. 9.x checked it only in a token with several audiences.
-- The standard claims must have the types of the OpenID Connect specification, even when the viewer does not use them. For example, `amr` is a list, `address` is an object, and `email_verified` is `true` or `false`.
+- The standard claims must have the types of the OpenID Connect specification, even when the viewer does not use them. For example, `amr` is a list, `address` is an object, and `email_verified` is `true` or `false`. The times `exp`, `iat`, `auth_time` and `updated_at` may be a number of seconds or a date text such as `2026-06-01T05:59:55Z`.
 
 The usual providers follow these rules. If a sign-in that worked in 9.x fails, compare the provider's ID token with the list.
 
