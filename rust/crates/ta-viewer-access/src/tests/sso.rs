@@ -96,6 +96,8 @@ struct Provider {
     keys: AtomicUsize,
     // The provider signs with a second key, under another key ID.
     rotated: AtomicBool,
+    // The key address answers with an error document and status 200.
+    broken: AtomicBool,
     // Token headers carry no key ID.
     anonymous: AtomicBool,
     authorization: Mutex<HashMap<String, String>>,
@@ -127,6 +129,9 @@ fn mock(db: &Database, mut cfg: Config, post: bool) -> (Router, Arc<Provider>) {
             }
             "/keys" => {
                 p.keys.fetch_add(1, Ordering::Relaxed);
+                if p.broken.load(Ordering::Relaxed) {
+                    return response(json!({"error":"unavailable"}));
+                }
                 let (key, kid) = signer(&p);
                 response(json!({"keys":[{
                     "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
@@ -397,6 +402,20 @@ async fn rotated_signing_keys_are_fetched_again_at_most_once_a_minute() {
         assert_eq!(p.discovery.load(Ordering::Relaxed), 1);
         assert_eq!(p.exchanges.load(Ordering::Relaxed), 4);
     }
+}
+
+/// An error document is not an empty key set. The keys read before stay.
+#[tokio::test]
+async fn an_error_document_does_not_replace_the_signing_keys() {
+    let db = memory().await;
+    let (a, p) = mock(&db, settings(&[]), false);
+    session(&finish(&a, &p, json!({}), false).await);
+    p.broken.store(true, Ordering::Relaxed);
+    p.rotated.store(true, Ordering::Relaxed);
+    failed(&finish(&a, &p, json!({}), false).await, "invalid_token");
+    assert_eq!(p.keys.load(Ordering::Relaxed), 2);
+    p.rotated.store(false, Ordering::Relaxed);
+    session(&finish(&a, &p, json!({}), false).await);
 }
 
 #[tokio::test]
@@ -936,6 +955,7 @@ async fn a_key_document_without_keys_is_an_empty_key_set() {
         json!({"keys":null}),
         json!({"keys":{}}),
         json!({"keys":"none"}),
+        json!({"error":"unavailable"}),
     ] {
         let (a, _) = shared_secret(&db, keys.clone(), "HS256", CLIENT_SECRET);
         let reply = request(&a, START, "", &[], 302).await;
@@ -949,7 +969,7 @@ async fn a_key_document_without_keys_is_an_empty_key_set() {
 
 #[tokio::test]
 async fn a_single_sign_on_waits_once_for_a_locked_database() {
-    let (db, pool) = lockable("sso").await;
+    let (_folder, db, pool) = lockable(WAIT).await;
     let (a, p) = mock(&db, settings(&[]), false);
     let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let begun = Instant::now();

@@ -30,10 +30,11 @@ type OidcGrant = (i32, Option<String>, Option<String>, Option<String>, i32);
 type ShareGrant = (Option<String>, Option<String>, Option<String>, String, i32);
 pub(super) type Candidate = (i32, String, String);
 
-/// The database work of one login. All of it together takes at most the time
-/// one query waits for a connection. Checking the password does not count.
-/// After one failed wait the login asks the database nothing more: each next
-/// step would wait as long again.
+/// The database work of one login. Its waits for a connection, its reads and
+/// its audit row together take at most the time one query waits for a
+/// connection. Checking the password does not count. After one failed wait
+/// the login asks the database nothing more: each next step would wait as
+/// long again.
 pub(super) struct Waits {
     left: Duration,
     away: Option<String>,
@@ -47,29 +48,46 @@ impl Waits {
         }
     }
 
-    pub(super) async fn step<T, E: Into<Failure>>(
+    pub(super) async fn step<T>(
         &mut self,
-        work: impl Future<Output = Result<T, E>>,
+        work: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Failure> {
         if let Some(cause) = &self.away {
             return Err(Failure::db_cause(cause.clone()));
         }
         let begun = Instant::now();
-        let result = match timeout(self.left, work).await {
-            Ok(done) => done.map_err(Into::into),
-            Err(_) => Err(Error::PoolTimedOut.into()),
-        };
+        let result = timeout(self.left, work)
+            .await
+            .unwrap_or(Err(Error::PoolTimedOut));
         let waited = begun.elapsed();
         self.left = self.left.saturating_sub(waited);
-        // An error that comes at once, such as a connection the server
-        // dropped, does not stop the next step.
-        if let Err(e) = &result
-            && e.is_db()
-            && (waited >= Duration::from_secs(1) || self.left.is_zero())
-        {
+        result.map_err(|e| {
+            // The wait for a locked SQLite file can be set below a second.
+            let timed_out = matches!(e, Error::PoolTimedOut)
+                || ta_db::sqlite_code(&e).is_some_and(|code| matches!(code & 0xff, 5 | 6));
+            self.failed(e.into(), waited, timed_out)
+        })
+    }
+
+    /// Run a transaction that has begun to its end, without a limit. Its
+    /// COMMIT may be on the way: dropped then, it could still store the
+    /// session of a login that reports a failure.
+    async fn finish<T>(
+        &mut self,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        let begun = Instant::now();
+        let result = work.await;
+        result.map_err(|e| self.failed(e, begun.elapsed(), false))
+    }
+
+    /// An error that comes at once, such as a connection the server dropped,
+    /// does not stop the next step.
+    fn failed(&mut self, e: Failure, waited: Duration, timed_out: bool) -> Failure {
+        if e.is_db() && (timed_out || waited >= Duration::from_secs(1)) {
             self.away = e.2.clone();
         }
-        result
+        e
     }
 
     pub(super) async fn audit(
@@ -187,6 +205,7 @@ pub(super) async fn issue(
     db: &Database,
     key: &str,
     login: Login<'_>,
+    waits: &mut Waits,
 ) -> Result<(Identity, f64, Vec<String>), Failure> {
     let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
@@ -281,12 +300,14 @@ pub(super) async fn issue(
     }
     match db {
         Database::Sqlite(pool) => {
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            insert!(tx, "", sqlite_lock)
+            let mut tx = waits.step(pool.begin_with("BEGIN IMMEDIATE")).await?;
+            let stored = async { insert!(tx, "", sqlite_lock) };
+            waits.finish(stored).await
         }
         Database::Postgres(pool) => {
-            let mut tx = pool.begin().await?;
-            insert!(tx, " FOR SHARE", postgres_lock)
+            let mut tx = waits.step(pool.begin()).await?;
+            let stored = async { insert!(tx, " FOR SHARE", postgres_lock) };
+            waits.finish(stored).await
         }
     }
 }

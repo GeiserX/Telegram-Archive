@@ -216,26 +216,24 @@ pub(super) async fn callback(
     if auth.attempt(&meta.ip, false, false).is_err() {
         return Ok(failure("rate_limited"));
     }
-    let refuse_after = async |waits: &mut store::Waits, code: &'static str, name: &str| {
+    let mut waits = store::Waits::new(&auth.db);
+    let refuse = async |waits: &mut store::Waits, code: &'static str, name: &str| {
         let _ = auth.attempt(&meta.ip, true, false);
         waits
             .audit(&auth.db, &meta, name, "unknown", "login_failed", CALLBACK)
             .await;
         Ok(failure(code))
     };
-    let refuse = async |code: &'static str, name: &str| {
-        refuse_after(&mut store::Waits::new(&auth.db), code, name).await
-    };
     let params: HashMap<_, _> =
         form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).collect();
     if params.get("error").is_some_and(|s| !s.is_empty()) {
-        return refuse("cancelled", "(oidc)").await;
+        return refuse(&mut waits, "cancelled", "(oidc)").await;
     }
     let pending =
         cookie(req.headers(), "oidc_state").and_then(|s| oidc.pending(&s, params.get("state")?));
     let (Some(pending), Some(code)) = (pending, params.get("code").filter(|s| !s.is_empty()))
     else {
-        return refuse("expired", "(oidc)").await;
+        return refuse(&mut waits, "expired", "(oidc)").await;
     };
     let identity = match oidc.exchange(pending, code.to_string()).await {
         Ok(identity) => identity,
@@ -245,30 +243,29 @@ pub(super) async fn callback(
                 .parse::<std::net::IpAddr>()
                 .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
             crate::log::warn(format!("OIDC login failed from {ip}: {err}"));
-            return refuse("invalid_token", "(oidc)").await;
+            return refuse(&mut waits, "invalid_token", "(oidc)").await;
         }
     };
     let Some(login) = oidc.account(&auth.cfg, &identity, meta.viewer_only) else {
         crate::log::warn("OIDC login refused for a configured identity");
-        return refuse("refused", &identity).await;
+        return refuse(&mut waits, "refused", &identity).await;
     };
     let Ok(key) = routes::session_key() else {
-        return refuse("unavailable", &identity).await;
+        return refuse(&mut waits, "unavailable", &identity).await;
     };
-    let mut waits = store::Waits::new(&auth.db);
     let user = match auth.issue(&key, login, &mut waits).await {
         Ok(user) => user,
         Err(Failure(403, "Account disabled", _)) => {
             crate::log::warn("OIDC login refused for a configured identity");
-            return refuse("disabled", &identity).await;
+            return refuse(&mut waits, "disabled", &identity).await;
         }
         Err(Failure::DENIED) => {
             crate::log::warn("OIDC login refused for a configured identity");
-            return refuse("refused", &identity).await;
+            return refuse(&mut waits, "refused", &identity).await;
         }
         Err(_) => {
             crate::log::warn("OIDC login failed while resolving the account");
-            return refuse_after(&mut waits, "unavailable", &identity).await;
+            return refuse(&mut waits, "unavailable", &identity).await;
         }
     };
     let mut response = redirect("/");

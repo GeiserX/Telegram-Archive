@@ -375,8 +375,7 @@ impl Auth {
         waits: &mut store::Waits,
     ) -> Result<Identity, Failure> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let stored = store::issue(&self.db, key, login);
-        let (user, created_at, pruned) = waits.step(stored).await?;
+        let (user, created_at, pruned) = store::issue(&self.db, key, login, waits).await?;
         user.log_legacy();
         let mut sessions = self.sessions.lock().unwrap();
         // A revocation that ran while the login was stored may have ended
