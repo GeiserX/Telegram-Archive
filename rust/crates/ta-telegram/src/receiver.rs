@@ -63,6 +63,7 @@ const HELD: usize = 1024;
 const TRIES: u32 = 5;
 /// The pause after a server error, as in 9.x.
 const PACE: Duration = Duration::from_secs(2);
+const CLOSED: InvocationError = InvocationError::Dropped("updates channel was closed");
 /// The library's time without updates before it asks again.
 const IDLE: Duration = Duration::from_secs(15 * 60);
 /// Channel requests that fail on the server share one warning in this time.
@@ -127,10 +128,11 @@ pub(crate) struct UpdatesReceiver {
     account_flood: Flood,
     channel_flood: Flood,
     /// Server errors in a row for the account's difference, and when it may
-    /// go out again. Both outlive a dropped `next`.
+    /// go out again. Both outlive a dropped `next`, also one that was dropped
+    /// with a request on its way: each request after an error renews the pause.
     failures: u32,
     account_pause: Option<Instant>,
-    /// When the next channel difference may go out after a server error.
+    /// The same for the next channel difference.
     channel_pause: Option<Instant>,
     warned: Option<Instant>,
     should_get_state: bool,
@@ -263,7 +265,11 @@ impl UpdatesReceiver {
                 let pause = self.channel_pause.filter(|end| *end > Instant::now());
                 let room = self.held.len() < HELD;
                 let updates = match pause {
-                    Some(end) if room => timeout_at(end, self.updates.recv()).await.ok().flatten(),
+                    Some(end) if room => match timeout_at(end, self.updates.recv()).await {
+                        Ok(None) => return Err(CLOSED),
+                        Ok(updates) => updates,
+                        Err(_) => None,
+                    },
                     Some(end) => {
                         sleep_until(end).await;
                         None
@@ -297,7 +303,7 @@ impl UpdatesReceiver {
                         return Ok(batch);
                     }
                 }
-                Ok(None) => return Err(InvocationError::Dropped("updates channel was closed")),
+                Ok(None) => return Err(CLOSED),
                 Err(_) => {}
             }
         }
@@ -324,7 +330,8 @@ impl UpdatesReceiver {
 
     /// When a deadline passes and no gap is due, the library sets the next one
     /// 15 minutes later and forgets the half second of every open gap. An old
-    /// update of the same chat changes nothing else and sets it again.
+    /// update of the same chat changes nothing else and sets it again. The
+    /// updates with a qts are for bots and secret chats, which are not archived.
     fn renew_gaps(&mut self) {
         let state = self.boxes.session_state();
         let mut probes: Vec<_> = state.channels.iter().map(|c| probe(c.id)).collect();
@@ -442,10 +449,12 @@ impl UpdatesReceiver {
     ) -> Result<Option<UpdateAndPeers>, InvocationError> {
         if let Some(end) = self.account_pause {
             sleep_until(end).await;
-            self.account_pause = None;
+            self.account_pause = Some(Instant::now() + PACE);
         }
         if !self.account_flood.waits() {
-            match self.invoke(&request).await {
+            let answer = self.invoke(&request).await;
+            self.account_pause = None;
+            match answer {
                 Ok(answer) => {
                     self.failures = 0;
                     return Ok(Some(self.apply_difference(answer)));
@@ -521,7 +530,12 @@ impl UpdatesReceiver {
         } else {
             USER_CHANNEL_DIFF_LIMIT
         };
-        let mut answer = match self.invoke(&request).await {
+        if let Some(end) = &mut self.channel_pause {
+            *end = Instant::now() + PACE;
+        }
+        let answer = self.invoke(&request).await;
+        self.channel_pause = None;
+        let mut answer = match answer {
             Ok(answer) => answer,
             // First by name, because Telegram sends it with 400 and with 406.
             // Its held updates still go out: no later answer can bring these
