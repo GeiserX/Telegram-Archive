@@ -305,7 +305,7 @@ At the top of the loaded history the pane says "Nothing older in the archive", a
 
 ### Links to a message
 
-An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**. On a phone, copy the link from the address bar.
+An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**. On a phone, copy the link from the address bar, without `&msg=...` if it has one.
 
 Every message also has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
 
