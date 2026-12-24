@@ -190,7 +190,7 @@ docker compose run --rm --no-deps telegram-backup config migrate
     docker compose rm -sf telegram-viewer
     ```
 
-    `docker compose down`, also without `-v`, works too. If you run more than one viewer, remove each of them. [Step 4](#check-the-copy) shows how to check the result.
+    `docker compose down`, also without `-v`, works too. It also stops a bundled PostgreSQL, so start that again before step 4 with `docker compose up -d --wait postgres`. If you run more than one viewer, remove each of them. [Step 4](#check-the-copy) shows how to check the result.
 - Both services run as UID 1000. Keep private account storage exclusive to the backup. Check account names before startup.
 
 The `--for 9` check tells you whether your settings still work for a rollback.

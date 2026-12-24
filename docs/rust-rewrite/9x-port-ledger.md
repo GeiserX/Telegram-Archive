@@ -143,7 +143,7 @@ These are 9.x defects that v10 fixes and 9.x never will. The upgrade notes list 
 | #725 F023 | Range is applied before cache validators are checked. | **open** | — | — |
 | #725 F025 | `has_more` is counted over storage rows, not gallery items. | **open** | — | — |
 | #725 F027 | Web Push keys are stored without validation. | **open** | — | — |
-| #725 F028 | A failed unsubscribe write is not reported as retryable. | **open** | — | — |
+| #725 F028 | A failed unsubscribe write is not reported as retryable. | fixed | #853 23f1230a4 | `a_failed_unsubscribe_write_is_retryable` |
 | #725 F035 | Stats setup is skipped without checking that the cache exists. | **open** | — | — |
 | #725 F036 | The stats timestamp is read apart from its cached data. | **open** | — | — |
 | #725 F037 | A byte read in flight can fill a cache that was just cleared. | **open** | — | — |
