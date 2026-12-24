@@ -2596,6 +2596,118 @@ async fn a_login_waits_once_for_a_stopped_postgres() {
     starts(&waits_once(&a, WAIT, VIEWER, 503).await, &OUTAGE[..1]);
 }
 
+/// The pool of the viewer waits 30 s for PostgreSQL. A login gives up as early
+/// as a session lookup.
+#[tokio::test]
+async fn a_login_does_not_wait_the_whole_pool_timeout_for_a_stopped_postgres() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let a = app(&Database::Postgres(pool), config());
+    let wrong = r#"{"username":"operator","password":"wrong"}"#;
+    let login = async |path, data, status| {
+        let begun = Instant::now();
+        request(&a, path, data, &[], status).await;
+        begun.elapsed()
+    };
+    let (master, wrong, viewer, share) = tokio::join!(
+        login("/api/login", MASTER, 200),
+        login("/api/login", wrong, 503),
+        login("/api/login", VIEWER, 503),
+        login("/auth/token", SHARE, 503),
+    );
+    for took in [master, wrong, viewer, share] {
+        assert!(
+            took >= LOOKUP_DEADLINE && took < LOOKUP_DEADLINE * 2,
+            "master {master:?}, wrong password {wrong:?}, account {viewer:?}, share {share:?}"
+        );
+    }
+}
+
+/// Only the first read of a login on PostgreSQL has the short limit. What it
+/// leaves of the whole wait is there for the steps after it.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_read_of_a_postgres_login_has_the_short_limit() {
+    let whole = Duration::from_secs(30);
+    let url = "postgresql://unused@127.0.0.1:1/unused";
+    let pool = PgPoolOptions::new().acquire_timeout(whole);
+    let postgres = Database::Postgres(pool.connect_lazy(url).unwrap());
+    let pool = SqlitePoolOptions::new().acquire_timeout(whole);
+    let sqlite = Database::Sqlite(pool.connect_lazy("sqlite::memory:").unwrap());
+    let work = async |seconds| {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        Ok::<_, sqlx::Error>(())
+    };
+
+    let mut waits = store::Waits::new(&postgres);
+    assert!(waits.first(&postgres, || work(4)).await.is_ok());
+    assert!(waits.step(work(25)).await.is_ok());
+    assert!(waits.step(work(2)).await.is_err());
+
+    let begun = tokio::time::Instant::now();
+    let mut waits = store::Waits::new(&postgres);
+    assert!(waits.first(&postgres, || work(6)).await.is_err());
+    // Nothing after it asks the database.
+    assert!(waits.step(work(1)).await.is_err());
+    let took = begun.elapsed();
+    assert!(
+        took < LOOKUP_DEADLINE + Duration::from_secs(1),
+        "the login waited {took:?}"
+    );
+
+    let mut waits = store::Waits::new(&sqlite);
+    assert!(waits.first(&sqlite, || work(20)).await.is_ok());
+
+    // The first read hangs. A second one finds PostgreSQL back.
+    let reads = std::cell::Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        work(if reads.get() == 1 { 60 } else { 1 })
+    };
+    let mut waits = store::Waits::new(&postgres);
+    assert!(waits.first(&postgres, read).await.is_ok());
+}
+
+/// PostgreSQL is back 3 s after the login. The pool alone tries to connect
+/// 2.55 s and 5.11 s after its first attempt, which is too late.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_login_outlasts_a_short_outage() {
+    let ready = PgPoolOptions::new()
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&ready).await.unwrap();
+    let db = Database::Postgres(ready);
+    db.migrate().await.unwrap();
+    logins(&db).await;
+    // The server listens only on its own socket. This one leads to it.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join(".s.PGSQL.5432");
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let server = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_lazy_with(private_postgres().socket(folder.path()));
+    let a = app(&Database::Postgres(pool), config());
+    let back = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let server = format!("{server}/.s.PGSQL.5432");
+        std::os::unix::fs::symlink(server, folder.path().join("new")).unwrap();
+        std::fs::rename(folder.path().join("new"), &path).unwrap();
+    };
+    tokio::join!(
+        back,
+        request(&a, "/api/login", MASTER, &[], 200),
+        request(&a, "/api/login", VIEWER, &[], 200),
+        request(&a, "/auth/token", SHARE, &[], 200),
+    );
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 3);
+}
+
 /// A SQLite archive whose write lock another program can take. A write waits
 /// `wait` for it. The folder goes with the first value.
 async fn lockable(wait: Duration) -> (tempfile::TempDir, Database, sqlx::SqlitePool) {

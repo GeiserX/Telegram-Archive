@@ -47,6 +47,40 @@ impl Waits {
         }
     }
 
+    /// The first step of a password or share login, which only reads. While
+    /// PostgreSQL is away it waits no longer than a session lookup does. The
+    /// time cut off here stays for the steps after it. SQLite keeps the whole
+    /// wait: its file is there, and a lock that ends in time lets the login
+    /// be stored.
+    pub(super) async fn first<T, W: Future<Output = Result<T, Error>>>(
+        &mut self,
+        db: &Database,
+        read: impl Fn() -> W,
+    ) -> Result<T, Failure> {
+        let Database::Postgres(_) = db else {
+            return self.step(read()).await;
+        };
+        let later = self.left.saturating_sub(super::LOOKUP_DEADLINE);
+        self.left -= later;
+        // The pool doubles its pause between two attempts to connect: 2.5 s
+        // after the first one it would sleep past the limit. A second read
+        // starts with short pauses again, so a short outage ends in time.
+        let again = async {
+            tokio::time::sleep(super::LOOKUP_DEADLINE / 2).await;
+            read().await
+        };
+        let result = self
+            .step(async {
+                tokio::select! {
+                    done = read() => done,
+                    done = again => done,
+                }
+            })
+            .await;
+        self.left += later;
+        result
+    }
+
     pub(super) async fn step<T>(
         &mut self,
         work: impl Future<Output = Result<T, Error>>,
