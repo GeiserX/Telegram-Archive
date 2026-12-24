@@ -238,7 +238,7 @@ async fn sqlite_change_streams_read_their_event_index_in_order() {
     ] {
         let sql = format!(
             "EXPLAIN QUERY PLAN {}",
-            changes::stream_sql(&db, kind, false)
+            changes::stream_sql(&db, kind, false, false)
         );
         let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
         for _ in 0..12 {
@@ -268,7 +268,7 @@ async fn sqlite_transcript_stream_looks_owners_up_by_key() {
     let db = setup().await;
     let sql = format!(
         "EXPLAIN QUERY PLAN {}",
-        changes::stream_sql(&db, cursor::Kind::Transcript, false)
+        changes::stream_sql(&db, cursor::Kind::Transcript, false, false)
     );
     let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
     for _ in 0..12 {
@@ -324,7 +324,7 @@ async fn sqlite_change_streams_seek_their_event_index_to_the_cursor() {
     ] {
         let sql = format!(
             "EXPLAIN QUERY PLAN {}",
-            changes::stream_sql(&db, kind, true)
+            changes::stream_sql(&db, kind, true, false)
         );
         let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
         for _ in 0..7 {
@@ -1107,7 +1107,7 @@ async fn postgres_all_time_changes_use_ordered_events() {
         (cursor::Kind::Edited, "idx_message_versions_captured_at"),
         (cursor::Kind::Reaction, "ix_reaction_history_"),
     ] {
-        let sql = format!("EXPLAIN {}", changes::stream_sql(&db, kind, false));
+        let sql = format!("EXPLAIN {}", changes::stream_sql(&db, kind, false, false));
         let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
         for _ in 0..3 {
             query = query.bind(None::<String>);
@@ -1151,6 +1151,127 @@ async fn postgres_all_time_changes_use_ordered_events() {
         });
     }
     requests.join_all().await;
+    changes_of_a_few_chats_start_from_the_chats(&db, pg).await;
+}
+
+// A feed about a few chats lists the same events as before, for every kind of
+// login, and does not walk the events of the whole archive.
+async fn changes_of_a_few_chats_start_from_the_chats(db: &Database, pg: &sqlx::PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO accounts(id) VALUES (2) ON CONFLICT DO NOTHING;
+         INSERT INTO chats (account_id,id,ref,type,last_synced_message_id) VALUES
+         (2,-1,'copy1','group',0),(1,900,'mine','private',0),(2,900,'theirs','private',0),
+         (1,-901,'quiet','channel',0),(2,-901,'quiet2','channel',0),(1,-902,'none','channel',0);
+         INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted,deleted_at,text)
+         SELECT c.account_id,c.id,n+c.account_id,d,0,0,1,d+c.account_id*interval '1 second','Test'
+         FROM chats c CROSS JOIN LATERAL (
+             SELECT n,timestamp '2026-02-01'+(n%4)*interval '1 minute' d FROM generate_series(40001,40012) n
+         ) e WHERE c.ref IN ('copy1','mine','theirs','quiet','quiet2','test1');
+         INSERT INTO media (account_id,chat_id,message_id,id,downloaded)
+         SELECT account_id,chat_id,id,'few'||chat_id||'_'||id,0 FROM messages WHERE id>40000 AND id%2=0;
+         INSERT INTO media_versions (account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         SELECT account_id,chat_id,id,'few'||chat_id||'_'||id,0,date,date FROM messages WHERE id>40000 AND id%2=1;
+         INSERT INTO media_transcripts (account_id,media_id,status,created_at,requested_at,completed_at,text)
+         SELECT account_id,'few'||chat_id||'_'||id,'done',date,date,deleted_at,'Test' FROM messages WHERE id>40000;
+         INSERT INTO message_versions (account_id,chat_id,message_id,date,captured_at,change_hash,text)
+         SELECT account_id,chat_id,id,date,deleted_at,'few'||chat_id||'_'||id,'Before' FROM messages WHERE id>40000;
+         INSERT INTO reaction_history (account_id,chat_id,message_id,emoji,count,previous_count,observed_at)
+         SELECT account_id,chat_id,id,'+',1,2,deleted_at FROM messages WHERE id>40000;
+         ANALYZE chats, messages, media, media_versions, media_transcripts, message_versions, reaction_history;",
+    )
+    .execute(pg)
+    .await
+    .unwrap();
+    let scope = |accounts, refs| ChatScope::from_columns([], accounts, refs, false);
+    let mut seen = 0;
+    for (name, scope, chat_ref) in [
+        ("main login, channel", scope(None, None), Some("quiet")),
+        ("main login, upper copy", scope(None, None), Some("copy1")),
+        ("main login, private", scope(None, None), Some("theirs")),
+        ("main login, no events", scope(None, None), Some("none")),
+        ("account", scope(Some("[2]"), None), Some("quiet2")),
+        ("one chat", scope(None, Some(r#"["quiet"]"#)), None),
+        (
+            "one chat, its ref",
+            scope(None, Some(r#"["quiet"]"#)),
+            Some("quiet"),
+        ),
+        ("upper copy", scope(None, Some(r#"["copy1"]"#)), None),
+        // The two key lists also name copies that the refs do not.
+        ("crossed", scope(None, Some(r#"["mine","copy1"]"#)), None),
+        (
+            "both copies",
+            scope(None, Some(r#"["test1","copy1","quiet2","quiet"]"#)),
+            None,
+        ),
+        (
+            "account and refs",
+            scope(Some("[2]"), Some(r#"["mine","quiet2"]"#)),
+            None,
+        ),
+        ("revoked", scope(None, Some(r#"["gone"]"#)), None),
+        ("empty", scope(None, Some("[]")), None),
+        ("no account", scope(Some("[]"), Some(r#"["quiet"]"#)), None),
+        (
+            "display filter",
+            ChatScope::from_columns([900], None, Some(r#"["mine","quiet"]"#), false),
+            None,
+        ),
+    ] {
+        let principal = Principal { scope, ..viewer() };
+        for kind in [
+            cursor::Kind::Deleted,
+            cursor::Kind::Edited,
+            cursor::Kind::Transcript,
+            cursor::Kind::Reaction,
+        ] {
+            let (few, all) = changes::both_ways(db, &principal, chat_ref, kind).await;
+            assert_eq!(few, all, "{name} {}", json!(kind));
+            for event in &few {
+                let held = event["chat"]["ref"].as_str().unwrap();
+                let (account, id): (i64, i64) =
+                    sqlx::query_as("SELECT account_id::bigint,id FROM chats WHERE ref=$1")
+                        .bind(held)
+                        .fetch_one(pg)
+                        .await
+                        .unwrap();
+                assert!(principal.scope.allows(account, id, held), "{name} {held}");
+            }
+            seen += few.len();
+        }
+    }
+    assert!(seen > 300, "{seen}");
+
+    for (kind, index) in [
+        (cursor::Kind::Transcript, "ix_media_transcripts_event_at"),
+        (cursor::Kind::Deleted, "idx_messages_deleted_at"),
+        (cursor::Kind::Edited, "idx_message_versions_captured_at"),
+        (cursor::Kind::Reaction, "ix_reaction_history_"),
+    ] {
+        let sql = format!("EXPLAIN {}", changes::stream_sql(db, kind, false, true));
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for _ in 0..3 {
+            query = query.bind(None::<String>);
+        }
+        let plan = query
+            .bind(Some(-901_i64))
+            .bind(None::<i64>)
+            .bind(None::<chrono::NaiveDateTime>)
+            .bind(None::<chrono::NaiveDateTime>)
+            .bind(None::<chrono::NaiveDateTime>)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(100_i64)
+            .bind(vec![1_i64, 2])
+            .bind(vec![-901_i64])
+            .fetch_all(pg)
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(!plan.contains(&format!("Backward using {index}")), "{plan}");
+    }
 }
 
 #[tokio::test]
