@@ -44,7 +44,7 @@ use grammers_session::{
 use std::{collections::VecDeque, mem, sync::Arc, time::Duration};
 use tokio::{
     sync::mpsc,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -61,6 +61,12 @@ const LIVE_RUN: u32 = 100;
 const HELD: usize = 1024;
 /// How often a server error repeats the account's difference, as in 9.x.
 const TRIES: u32 = 5;
+/// The pause after a server error, as in 9.x.
+const PACE: Duration = Duration::from_secs(2);
+/// The library's time without updates before it asks again.
+const IDLE: Duration = Duration::from_secs(15 * 60);
+/// Channel requests that fail on the server share one warning in this time.
+const WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// The end of the last flood wait of one kind of request. As in 9.x, no such
 /// request goes out before it, except in the last 3 seconds.
@@ -88,6 +94,16 @@ fn login(error: &RpcError) -> bool {
     matches!(error.code, 401 | 406) || error.name.starts_with("AUTH_KEY_")
 }
 
+fn server(error: &RpcError) -> bool {
+    matches!(error.code.abs(), 500..=599)
+}
+
+/// Whether the caller has anything to do. New chats alone count, because it
+/// keeps the access hash that a later request for such a channel needs.
+fn holds(batch: &UpdateAndPeers) -> bool {
+    !(batch.0.is_empty() && batch.1.is_empty() && batch.2.is_empty())
+}
+
 fn log_failed(whose: &str, error: RpcError) {
     let reason = crate::Error::from(InvocationError::Rpc(error)).describe();
     ta_say::say!(
@@ -110,8 +126,13 @@ pub(crate) struct UpdatesReceiver {
     live: u32,
     account_flood: Flood,
     channel_flood: Flood,
-    /// Server errors in a row for the account's difference.
+    /// Server errors in a row for the account's difference, and when it may
+    /// go out again. Both outlive a dropped `next`.
     failures: u32,
+    account_pause: Option<Instant>,
+    /// When the next channel difference may go out after a server error.
+    channel_pause: Option<Instant>,
+    warned: Option<Instant>,
     should_get_state: bool,
 }
 
@@ -130,6 +151,17 @@ fn channel(update: &Update) -> Option<i64> {
         Some(tl::enums::Peer::Channel(c)) => Some(c.channel_id),
         _ => None,
     }
+}
+
+/// An update older than every position.
+fn probe(channel_id: i64) -> Update {
+    Update::ReadChannelInbox(types::UpdateReadChannelInbox {
+        folder_id: None,
+        channel_id,
+        max_id: 0,
+        still_unread_count: 0,
+        pts: i32::MIN,
+    })
 }
 
 /// An envelope without a sequence number or a date of its own.
@@ -169,6 +201,9 @@ impl UpdatesReceiver {
             account_flood: Flood::default(),
             channel_flood: Flood::default(),
             failures: 0,
+            account_pause: None,
+            channel_pause: None,
+            warned: None,
             should_get_state,
         })
     }
@@ -199,17 +234,22 @@ impl UpdatesReceiver {
                     continue;
                 };
                 let (_, updates) = self.held.remove(i).expect("a position in the queue");
-                // The difference covered most of these. A batch without updates
-                // would only make the caller write its state once more.
+                // The difference covered most of these. An empty batch would
+                // only make the caller write its state once more.
                 if let Ok(batch) = self.boxes.process_updates(updates)
-                    && !batch.0.is_empty()
+                    && holds(&batch)
                 {
                     return Ok(batch);
                 }
                 continue;
             }
             // First, as it might trigger differences.
-            let deadline = self.boxes.check_deadlines();
+            let now = std::time::Instant::now();
+            let mut deadline = self.boxes.check_deadlines();
+            if deadline >= now + IDLE {
+                self.renew_gaps();
+                deadline = self.boxes.check_deadlines();
+            }
             if let Some(request) = self.boxes.get_difference() {
                 if let Some(batch) = self.difference(request).await? {
                     return Ok(batch);
@@ -219,13 +259,22 @@ impl UpdatesReceiver {
             if let Some(request) = self.boxes.get_channel_difference() {
                 // Take live updates only here, with no request on its way. The
                 // answer to a later request then covers all that came before.
-                if self.live < LIVE_RUN
-                    && self.held.len() < HELD
-                    && let Ok(updates) = self.updates.try_recv()
-                {
+                // They also fill the pause after a server error.
+                let pause = self.channel_pause.filter(|end| *end > Instant::now());
+                let room = self.held.len() < HELD;
+                let updates = match pause {
+                    Some(end) if room => timeout_at(end, self.updates.recv()).await.ok().flatten(),
+                    Some(end) => {
+                        sleep_until(end).await;
+                        None
+                    }
+                    None if room && self.live < LIVE_RUN => self.updates.try_recv().ok(),
+                    None => None,
+                };
+                if let Some(updates) = updates {
                     self.live += 1;
                     if let Some(batch) = self.process(updates)
-                        && !batch.0.is_empty()
+                        && holds(&batch)
                     {
                         return Ok(batch);
                     }
@@ -273,6 +322,24 @@ impl UpdatesReceiver {
         Ok(R::Return::from_bytes(&body)?)
     }
 
+    /// When a deadline passes and no gap is due, the library sets the next one
+    /// 15 minutes later and forgets the half second of every open gap. An old
+    /// update of the same chat changes nothing else and sets it again.
+    fn renew_gaps(&mut self) {
+        let state = self.boxes.session_state();
+        let mut probes: Vec<_> = state.channels.iter().map(|c| probe(c.id)).collect();
+        if state.pts != 0 {
+            let old = types::UpdateDeleteMessages {
+                messages: Vec::new(),
+                pts: i32::MIN,
+                pts_count: 0,
+            };
+            probes.push(old.into());
+        }
+        let probes = envelope(probes, Vec::new(), Vec::new());
+        let _ = self.boxes.process_updates(probes);
+    }
+
     fn known(&self) -> Vec<ChannelState> {
         self.boxes.session_state().channels
     }
@@ -286,15 +353,7 @@ impl UpdatesReceiver {
             .known()
             .into_iter()
             .filter(|c| ids.contains(&c.id))
-            .map(|c| {
-                Update::ReadChannelInbox(types::UpdateReadChannelInbox {
-                    folder_id: None,
-                    channel_id: c.id,
-                    max_id: 0,
-                    still_unread_count: 0,
-                    pts: i32::MIN,
-                })
-            })
+            .map(|c| probe(c.id))
             .collect();
         let probes = envelope(probes, Vec::new(), Vec::new());
         self.boxes.process_updates(probes).map_or_else(
@@ -381,6 +440,10 @@ impl UpdatesReceiver {
         &mut self,
         request: GetDifference,
     ) -> Result<Option<UpdateAndPeers>, InvocationError> {
+        if let Some(end) = self.account_pause {
+            sleep_until(end).await;
+            self.account_pause = None;
+        }
         if !self.account_flood.waits() {
             match self.invoke(&request).await {
                 Ok(answer) => {
@@ -388,10 +451,12 @@ impl UpdatesReceiver {
                     return Ok(Some(self.apply_difference(answer)));
                 }
                 Err(InvocationError::Rpc(e)) if !login(&e) => {
-                    // The caller waits and repeats the request.
-                    if matches!(e.code.abs(), 500..=599) && self.failures < TRIES {
+                    // Not the caller's retries: a lost connection uses them
+                    // too, and the listener stops after the last one.
+                    if server(&e) && self.failures < TRIES {
                         self.failures += 1;
-                        return Err(InvocationError::Rpc(e));
+                        self.account_pause = Some(Instant::now() + PACE);
+                        return Ok(None);
                     }
                     self.account_flood.note(&e);
                     log_failed("the account", e);
@@ -459,12 +524,23 @@ impl UpdatesReceiver {
         let mut answer = match self.invoke(&request).await {
             Ok(answer) => answer,
             // First by name, because Telegram sends it with 400 and with 406.
+            // Its held updates still go out: no later answer can bring these
+            // messages, and the old position has no use any more.
             Err(e) if e.is("CHANNEL_PRIVATE") || e.is("CHANNEL_INVALID") => {
                 return Ok(self.end(id, PrematureEndReason::Banned));
             }
             Err(InvocationError::Rpc(e)) if !login(&e) => {
-                self.channel_flood.note(&e);
-                log_failed("a channel", e);
+                let now = Instant::now();
+                if !server(&e) {
+                    self.channel_flood.note(&e);
+                    log_failed("a channel", e);
+                } else {
+                    self.channel_pause = Some(now + PACE);
+                    if self.warned.is_none_or(|last| now - last >= WARN_EVERY) {
+                        self.warned = Some(now);
+                        log_failed("at least one channel", e);
+                    }
+                }
                 return Ok(self.end(id, PrematureEndReason::TemporaryServerIssues));
             }
             Err(e) => return Err(e),
