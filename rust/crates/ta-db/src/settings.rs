@@ -10,6 +10,12 @@ impl Database {
         crate::connect::with_timeout(&configured_url(config)?, config.database_timeout).await
     }
 
+    /// [`Database::from_config`] for the viewer, whose PostgreSQL connections
+    /// plan each query for its own values.
+    pub async fn viewer_from_config(config: &ta_config::Config) -> Result<Self> {
+        crate::connect::open(&configured_url(config)?, config.database_timeout, true).await
+    }
+
     /// Parse the database settings as [`Database::from_config`] does, without
     /// opening, creating or connecting to anything.
     pub fn check_config(config: &ta_config::Config) -> Result<()> {
