@@ -78,8 +78,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `LISTEN_NEW_MESSAGES_MEDIA` | `true` | backup |  | <span id="listen_new_messages_media"></span>Download the media of new messages at once. |
 | `LISTEN_REACTIONS` | `true` | backup |  | <span id="listen_reactions"></span>Capture reaction counts as they change. |
 | `LOG_CHAT_TITLES` | `false` | backup |  | <span id="log_chat_titles"></span>Name chats in progress log lines. |
-| `LOG_FORMAT` | unset | backup, viewer |  | <span id="log_format"></span>Set to json for one JSON object per log line. Unset writes text lines. |
-| `LOG_LEVEL` | `INFO` | backup, viewer |  | <span id="log_level"></span>Least severe level written: DEBUG, INFO, WARNING, ERROR or CRITICAL. |
+| `LOG_LEVEL` | `INFO` | backup |  | <span id="log_level"></span>Least severe level written: DEBUG, INFO, WARNING, ERROR or CRITICAL. An unknown value prints a warning and counts as INFO. The viewer always logs at INFO. |
 | `MASS_OPERATION_THRESHOLD` | `10` | backup |  | <span id="mass_operation_threshold"></span>Most deletions the listener applies to one chat in one window. Further ones are dropped. |
 | `MASS_OPERATION_WINDOW_SECONDS` | `30` | backup |  | <span id="mass_operation_window_seconds"></span>Length of the MASS_OPERATION_THRESHOLD window. |
 | `MAX_FLOOD_RETRIES` | `5` | backup |  | <span id="max_flood_retries"></span>Retries after a flood wait or a transient error before a call gives up. |
