@@ -191,48 +191,50 @@ impl DatabaseFile {
 /// How the walk knows the database and the files SQLite keeps beside it.
 struct Own {
     main: PathBuf,
-    beside: Vec<PathBuf>,
+    id: Option<Seen>,
+    given: PathBuf,
     size: u64,
 }
 
 impl Own {
     fn new(file: &DatabaseFile) -> Option<Self> {
-        // The file itself, spelled as its folder lists it.
         let main = fs::canonicalize(&file.path).ok()?;
-        // SQLite names the files beside it from the path it was given: on
-        // Windows that can be a link, and the case can differ from the disk.
-        // Another program can have opened the file by its real name.
-        let given = fs::canonicalize(file.path.parent()?)
-            .ok()?
-            .join(file.path.file_name()?);
-        let beside = [&given, &main]
-            .into_iter()
-            .flat_map(|path| {
-                ["-wal", "-shm", "-journal"].map(|suffix| {
-                    let mut path = path.clone().into_os_string();
-                    path.push(suffix);
-                    path.into()
-                })
-            })
-            .collect();
         Some(Self {
+            id: id_of(&main, &fs::metadata(&main).ok()?),
             main,
-            beside,
+            given: fs::canonicalize(file.path.parent()?)
+                .ok()?
+                .join(file.path.file_name()?),
             size: file.size,
         })
     }
 
-    /// What `name` in `dir` counts when it belongs to the database.
-    fn size_of(&self, dir: &Path, name: &OsStr) -> Option<u64> {
-        let named = |path: &PathBuf| path.file_name() == Some(name);
-        if !named(&self.main) && !self.beside.iter().any(named) {
-            return None;
-        }
-        let path = fs::canonicalize(dir).ok()?.join(name);
-        if path == self.main {
+    /// What the file at `path` counts when it belongs to the database.
+    fn size_of(&self, path: &Path, meta: &fs::Metadata) -> Option<u64> {
+        let name = path.file_name()?;
+        // By any of its hard links on Unix. Elsewhere the identity is the real
+        // path, too slow to ask for every file.
+        if (cfg!(unix) || Some(name) == self.main.file_name()) && id_of(path, meta) == self.id {
             return Some(self.size);
         }
-        self.beside.contains(&path).then_some(0)
+        let name = name.to_str()?;
+        let base = ["-wal", "-shm", "-journal"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))?;
+        // Each program names these files from the path it was given, so on a
+        // disk that ignores case the spelling can differ from the database's.
+        let base = path.with_file_name(base);
+        if fs::canonicalize(&base).ok()? != self.main {
+            return None;
+        }
+        // SQLite follows a link first on Unix, but not on Windows. So a file
+        // beside a link is SQLite's only when SQLite was given that link.
+        let ours = !base.is_symlink()
+            || fs::canonicalize(base.parent()?)
+                .ok()?
+                .join(base.file_name()?)
+                == self.given;
+        ours.then_some(0)
     }
 }
 
@@ -296,7 +298,7 @@ fn walk_disk_size(
             if kind.is_file() {
                 let meta = entry.metadata().ok()?;
                 first_sight(seen, &path, &meta).then(|| {
-                    own.and_then(|own| own.size_of(dir, &entry.file_name()))
+                    own.and_then(|own| own.size_of(&path, &meta))
                         .unwrap_or(meta.len())
                 })
             } else if kind.is_dir() {
@@ -1256,7 +1258,10 @@ mod tests {
         fs::remove_file(backup.join("archive.db-wal")).unwrap();
         symlink(backup.join("real.db"), other.join("link.db")).unwrap();
         write(backup.join("link.db-wal"), 8);
-        assert_eq!(size(other.join("link.db")), 4008);
+        // SQLite was not given this link, so the file beside it is the user's.
+        symlink(backup.join("real.db"), backup.join("alias.db")).unwrap();
+        write(backup.join("alias.db-wal"), 16);
+        assert_eq!(size(other.join("link.db")), 4024);
         // The path SQLite itself gives for a link.
         let url = format!("sqlite:///{}", other.join("new.db").display());
         symlink(backup.join("target.db"), other.join("new.db")).unwrap();
@@ -1266,9 +1271,29 @@ mod tests {
         let file = DatabaseFile::of(&db).await.unwrap().unwrap();
         assert!(backup.join("target.db-wal").exists());
         assert!(!other.join("new.db-wal").exists());
-        // Both real.db files, link.db-wal and the database.
-        assert_eq!(super::archive_size(&backup, Some(&file)), 11 + file.size);
+        // Both real.db files, link.db-wal, alias.db-wal and the database.
+        assert_eq!(super::archive_size(&backup, Some(&file)), 27 + file.size);
         db.close().await;
+    }
+
+    /// The walk meets one of the hard links before the name of the database.
+    #[cfg(unix)]
+    #[test]
+    fn archive_size_knows_the_database_by_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        fs::create_dir(&backup).unwrap();
+        for place in [&backup, dir.path()] {
+            let path = place.join("archive.db");
+            fs::write(&path, [0; 1000]).unwrap();
+            for n in 0..50 {
+                fs::hard_link(&path, backup.join(format!("copy{n}"))).unwrap();
+            }
+            let file = DatabaseFile { path, size: 4000 };
+            assert_eq!(super::archive_size(&backup, Some(&file)), 4000);
+            fs::remove_dir_all(&backup).unwrap();
+            fs::create_dir(&backup).unwrap();
+        }
     }
 
     /// A disk that ignores case, as on macOS and Windows: the setting, the disk
@@ -1279,10 +1304,19 @@ mod tests {
         let path = |name: &str| dir.path().join(name);
         fs::write(path("archive.db"), [0; 1000]).unwrap();
         if !path("ARCHIVE.db").exists() {
+            // Here another spelling is another file, with or without a database.
+            fs::write(path("ARCHIVE.db-wal"), [0; 9]).unwrap();
+            fs::write(path("Archive.db"), [0; 1]).unwrap();
+            fs::write(path("Archive.db-wal"), [0; 2]).unwrap();
+            let file = DatabaseFile {
+                path: path("archive.db"),
+                size: 4000,
+            };
+            assert_eq!(super::archive_size(dir.path(), Some(&file)), 4012);
             return;
         }
         fs::write(path("notes.db-wal"), [0; 7]).unwrap();
-        for wal in ["archive.db-wal", "ARCHIVE.db-wal"] {
+        for wal in ["archive.db-wal", "ARCHIVE.db-wal", "Archive.db-wal"] {
             fs::write(path(wal), [0; 50_000]).unwrap();
             let file = DatabaseFile {
                 path: path("ARCHIVE.db"),
