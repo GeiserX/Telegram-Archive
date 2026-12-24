@@ -8,6 +8,8 @@ use ta_db::Database;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Proof {
     pub limit: i64,
+    /// The scan stopped at the limit. 9.x does not record it.
+    pub limited: bool,
     pub ids: Ids,
 }
 
@@ -29,6 +31,7 @@ impl Proof {
         let ids = value.as_array().or_else(|| value["ids"].as_array());
         Self {
             limit: value["limit"].as_i64().unwrap_or_default().max(0),
+            limited: value["limited"] == true,
             ids: ids
                 .into_iter()
                 .flatten()
@@ -61,7 +64,11 @@ impl Proof {
     }
 
     pub async fn save(&self, store: &Store) {
-        let raw = json!({"limit": self.limit, "ids": self.ids}).to_string();
+        let mut raw = json!({"limit": self.limit, "ids": self.ids});
+        if self.limited {
+            raw["limited"] = true.into();
+        }
+        let raw = raw.to_string();
         const UPSERT: &str = "INSERT INTO metadata(key,value) VALUES($1,$2)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value";
         let name = key(store.account);
@@ -88,6 +95,7 @@ mod tests {
         }
         let legacy = Proof {
             limit: 0,
+            limited: false,
             ids: Ids::from([-2, 3]),
         };
         assert_eq!(Proof::parse("[3,-2]"), legacy);
@@ -110,6 +118,7 @@ mod tests {
         };
         let proof = Proof {
             limit: 9,
+            limited: false,
             ids: Ids::from([3, -2]),
         };
         // Missing metadata table: best effort in both directions.
@@ -120,11 +129,13 @@ mod tests {
         assert_eq!(Proof::load(&second).await, Proof::default());
         Proof {
             limit: 4,
+            limited: true,
             ids: Ids::from([6]),
         }
         .save(&second)
         .await;
         assert_eq!(Proof::load(&first).await, proof);
+        assert!(Proof::load(&second).await.limited);
         let Database::Sqlite(pool) = &db else {
             unreachable!()
         };

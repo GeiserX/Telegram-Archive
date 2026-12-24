@@ -365,6 +365,7 @@ pub struct Account {
     handle: SenderPoolFatHandle,
     runner: Option<JoinHandle<()>>,
     bridge: Option<Bridge>,
+    pub(crate) proxied: bool,
     // The account's own handle on the store, so a shutdown can close it.
     pub(crate) store: Option<Arc<Store>>,
     updates: Mutex<Option<Inbox>>,
@@ -471,9 +472,10 @@ impl Account {
                     .set_home_dc_id(target)
                     .await
                     .map_err(|_| Error::Store)?;
-                self.client.invoke(&request).await?
+                let again = self.client.invoke(&request).await;
+                again.map_err(|e| self.backup().login_error(e))?
             }
-            other => other?,
+            other => other.map_err(|e| self.backup().login_error(e))?,
         };
         code_hash(reply, pending)
     }
@@ -608,6 +610,7 @@ impl Account {
             client,
             handle,
             runner: Some(runner),
+            proxied: options.proxy_url.is_some() || bridge.is_some(),
             bridge,
             store: Some(session.clone()),
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
@@ -663,6 +666,11 @@ impl Account {
                 dir.display()
             );
         }
+    }
+
+    /// Why our own adapter could not reach the proxy.
+    pub(crate) fn proxy_failure(&self) -> Option<String> {
+        self.bridge.as_ref()?.failure()
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -1121,6 +1129,7 @@ pub(crate) mod tests {
             handle: pool.handle,
             runner: None,
             bridge: None,
+            proxied: false,
             store: None,
             updates: Mutex::new(Some(Inbox::new(pool.updates))),
             needs_baseline: false,
@@ -1157,6 +1166,7 @@ pub(crate) mod tests {
             handle: pool.handle,
             runner: None,
             bridge: None,
+            proxied: false,
             store: Some(store),
             updates: Mutex::new(None),
             needs_baseline: false,
