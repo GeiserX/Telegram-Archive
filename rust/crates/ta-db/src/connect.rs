@@ -503,6 +503,7 @@ async fn ambiguous_postgres_urls_hide_location_and_open_error() {
                 opts.disable_statement_logging(),
                 Duration::from_secs(1),
                 postgres_url_unambiguous(url),
+                false,
             )
             .await
             .unwrap_err(),
@@ -696,10 +697,15 @@ pub(crate) fn target(url: &str) -> Result<Target<'_>> {
 }
 
 pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
+    open(url, timeout, false).await
+}
+
+/// `viewer` plans every PostgreSQL query for its own request, see [`postgres`].
+pub(crate) async fn open(url: &str, timeout: f64, viewer: bool) -> Result<Database> {
     let db = match target(url)? {
         Target::Sqlite(target, options) => sqlite(target, *options, timeout, ACQUIRE).await,
         Target::Postgres(opts) => {
-            postgres(echo(*opts), ACQUIRE, postgres_url_unambiguous(url)).await
+            postgres(echo(*opts), ACQUIRE, postgres_url_unambiguous(url), viewer).await
         }
     }?;
     match &db {
@@ -847,13 +853,23 @@ fn postgres_open_failed(opts: &PgConnectOptions, safe: bool, error: sqlx::Error)
     }
 }
 
-async fn postgres(opts: PgConnectOptions, acquire: Duration, safe: bool) -> Result<Database> {
+async fn postgres(
+    opts: PgConnectOptions,
+    acquire: Duration,
+    safe: bool,
+    viewer: bool,
+) -> Result<Database> {
     let pool = PgPoolOptions::new()
         .max_connections(15)
         .acquire_timeout(acquire)
-        .after_connect(|conn, _| {
+        .after_connect(move |conn, _| {
             Box::pin(async move {
-                sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
+                sqlx::query("SET TIME ZONE 'UTC'")
+                    .execute(&mut *conn)
+                    .await?;
+                if viewer {
+                    custom_plans(conn).await?;
+                }
                 Ok(())
             })
         })
@@ -883,6 +899,21 @@ async fn postgres(opts: PgConnectOptions, acquire: Duration, safe: bool) -> Resu
             Err(postgres_open_failed(&opts, safe, error))
         }
         Err(error) => Err(postgres_open_failed(&opts, safe, error)),
+    }
+}
+
+/// After five runs PostgreSQL can keep one plan for every value of a query.
+/// The viewer's searches need the plan of the word and chats asked for. This
+/// is a statement, because a connection pooler refuses a startup parameter it
+/// does not know. A server that refuses it, such as one before version 12,
+/// only plans as before.
+async fn custom_plans(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    match sqlx::query("SET plan_cache_mode = force_custom_plan")
+        .execute(conn)
+        .await
+    {
+        Ok(_) | Err(sqlx::Error::Database(_)) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1409,7 +1440,7 @@ mod tests {
     async fn a_postgres_open_error_names_the_cause_and_never_the_password() {
         // Port 1 refuses the connection without any server.
         let (opts, secret) = fake_server("127.0.0.1:1");
-        let error = postgres(opts, Duration::from_secs(1), true)
+        let error = postgres(opts, Duration::from_secs(1), true, false)
             .await
             .unwrap_err();
         let message = error.to_string();
@@ -1440,15 +1471,53 @@ mod tests {
         });
         let (opts, _) = fake_server(&host);
         let bound = Duration::from_secs(1) + PROBE + Duration::from_secs(10);
-        let error = tokio::time::timeout(bound, postgres(opts, Duration::from_secs(1), true))
-            .await
-            .expect("the diagnostic attempt must be bounded")
-            .unwrap_err();
+        let error =
+            tokio::time::timeout(bound, postgres(opts, Duration::from_secs(1), true, false))
+                .await
+                .expect("the diagnostic attempt must be bounded")
+                .unwrap_err();
         let message = error.to_string();
         assert!(
             message.ends_with(": pool timed out while waiting for an open connection"),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL server on TA_DB_TEST_SOCKET"]
+    async fn only_the_viewer_plans_each_postgres_query_for_its_values() {
+        let socket = std::env::var("TA_DB_TEST_SOCKET").unwrap();
+        let url = format!("postgresql:///postgres?host={socket}&user=fixture");
+        for (viewer, expected) in [(true, "force_custom_plan"), (false, "auto")] {
+            let Database::Postgres(pool) = open(&url, 60.0, viewer).await.unwrap() else {
+                panic!("expected PostgreSQL");
+            };
+            // Every connection of the pool, not only the first.
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                let mut conn = pool.acquire().await.unwrap();
+                for (name, expected) in [("plan_cache_mode", expected), ("TimeZone", "UTC")] {
+                    let value: String = sqlx::query_scalar("SELECT current_setting($1)")
+                        .bind(name)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(value, expected, "{name}, viewer {viewer}");
+                }
+                held.push(conn);
+            }
+            // A server that refuses the statement still gets its viewer.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT 1/0")
+                .execute(&mut *tx)
+                .await
+                .unwrap_err();
+            sqlx::query("SET TIME ZONE 'UTC'")
+                .execute(&mut *tx)
+                .await
+                .unwrap_err();
+            custom_plans(&mut tx).await.unwrap();
+        }
     }
 
     // SQLx reports an unrecognized URL key, with its value, through tracing,

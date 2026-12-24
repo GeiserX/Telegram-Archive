@@ -163,7 +163,7 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     let mut config = ViewerConfig::from_env()?;
     let settings = ta_config::Config::viewer_from_env().map_err(|_| "Invalid archive settings")?;
     let db = viewer_startup("Cannot open archive database", || {
-        ta_db::Database::from_config(&settings)
+        ta_db::Database::viewer_from_config(&settings)
     })
     .await?;
     viewer_startup("Cannot prepare archive schema", || db.initialize_viewer()).await?;
