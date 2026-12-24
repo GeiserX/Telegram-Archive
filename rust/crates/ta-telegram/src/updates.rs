@@ -1176,6 +1176,9 @@ impl Listener<'_> {
                         // from here on resumes at the saved positions.
                         if let (Some(relay), Some(captured)) = (self.startup.clone(), captured)
                             && let Ok(intake) = relay.intake.try_lock()
+                            // An update can arrive during the read above. The
+                            // writer cannot take another one under this lock.
+                            && relay.capture.lock().unwrap().caught_up()? == Some(captured)
                         {
                             intake.retire_guards(store, captured).await?;
                             self.startup = None;
@@ -1196,7 +1199,20 @@ impl Listener<'_> {
             // when grammers suppresses the only event on the live connection.
             let mut next = pin!(self.receiver.next());
             let mut late = self.late.lock().await;
+            // The guards can wait for the writer. On a quiet account nothing
+            // else wakes this loop once it is done.
+            let mut check = tokio::time::interval(std::time::Duration::from_secs(1));
+            check.reset();
             let result = poll_fn(|cx| {
+                while let Some(relay) = &self.startup
+                    && check.poll_tick(cx).is_ready()
+                {
+                    if matches!(relay.capture.lock().unwrap().caught_up(), Ok(Some(_)))
+                        && relay.intake.try_lock().is_ok()
+                    {
+                        return Poll::Ready(Ok(Some(Ok(Wake::Journal))));
+                    }
+                }
                 if let Poll::Ready(Some(item)) = late.poll_recv(cx) {
                     return Poll::Ready(Ok(Some(item)));
                 }
@@ -2985,7 +3001,9 @@ mod tests {
     enum Crash {
         BeforeAck,
         BeforeJournal,
+        DuringCheck,
         Quiet,
+        QuietBusyWriter,
         AfterLive,
     }
 
@@ -3033,17 +3051,61 @@ mod tests {
                     held = Some(relay.intake.lock().await);
                     tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
                 }
-                listener.ack().await.unwrap();
-                // What is left of the first envelope comes without an event.
-                loop {
-                    tokio::select! {
-                        batch = listener.batch() => assert!(batch.unwrap().0.is_empty()),
-                        asked = tokio::time::timeout(limit, asked.notified()) => {
-                            asked.unwrap();
-                            break;
-                        }
+                if crash == Crash::QuietBusyWriter {
+                    // The first envelope is on its way, so no other follows.
+                    let mut intake = relay.intake.lock().await;
+                    while !intake.queue.is_empty() {
+                        drop(intake);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        intake = relay.intake.lock().await;
                     }
-                    listener.ack().await.unwrap();
+                    held = Some(intake);
+                }
+                listener.ack().await.unwrap();
+                if crash == Crash::DuringCheck {
+                    let mut batch = pin!(tokio::task::unconstrained(listener.batch()));
+                    let mut asked = pin!(asked.notified());
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(batch.as_mut().poll(&mut cx).is_pending());
+                    // It reads the journal now. No other task runs before the
+                    // crash, so the writer never sees this update.
+                    tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
+                    let end = std::time::Instant::now() + limit;
+                    while batch.as_mut().poll(&mut cx).is_pending()
+                        && asked.as_mut().poll(&mut cx).is_pending()
+                    {
+                        assert!(std::time::Instant::now() < end);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    // What is left of the first envelope comes without an event.
+                    loop {
+                        tokio::select! {
+                            batch = listener.batch() => assert!(batch.unwrap().0.is_empty()),
+                            asked = tokio::time::timeout(limit, asked.notified()) => {
+                                asked.unwrap();
+                                break;
+                            }
+                        }
+                        listener.ack().await.unwrap();
+                    }
+                }
+                if crash == Crash::QuietBusyWriter {
+                    let pause = Duration::from_secs(2);
+                    while let Ok(batch) = tokio::time::timeout(pause, listener.batch()).await {
+                        assert!(batch.unwrap().0.is_empty());
+                        listener.ack().await.unwrap();
+                    }
+                    assert!(listener.startup.is_some());
+                    // The writer ends while one call waits. A new call would
+                    // look at the guards by itself.
+                    let batch = tokio::time::timeout(pause * 5, listener.batch());
+                    let (batch, ()) = tokio::join!(batch, async {
+                        tokio::time::sleep(pause).await;
+                        held = None;
+                    });
+                    assert!(batch.is_err(), "an update came");
+                    assert!(listener.startup.is_none(), "the guards are still there");
                 }
                 if crash == Crash::AfterLive {
                     let live = types::Updates {
@@ -3077,7 +3139,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_crash_after_the_startup_updates_were_stored_keeps_the_positions() {
-        for (crash, pts) in [(Crash::Quiet, 4), (Crash::AfterLive, 5)] {
+        for (crash, pts) in [
+            (Crash::Quiet, 4),
+            (Crash::QuietBusyWriter, 4),
+            (Crash::AfterLive, 5),
+        ] {
             assert_eq!(
                 crash_first_run(crash).await,
                 (42, vec![ChannelState { id: 2, pts }], false),
@@ -3088,7 +3154,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_crash_before_the_startup_updates_were_stored_replays_them() {
-        for crash in [Crash::BeforeAck, Crash::BeforeJournal] {
+        for crash in [Crash::BeforeAck, Crash::BeforeJournal, Crash::DuringCheck] {
             assert_eq!(
                 crash_first_run(crash).await,
                 (
