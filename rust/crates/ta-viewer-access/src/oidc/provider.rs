@@ -1,7 +1,10 @@
 //! Provider transport, discovery and verification. Only the selected identity
 //! leaves this module. The viewer never stores provider tokens.
 use super::Oidc;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use chrono::TimeDelta;
 use openidconnect::{
     AdditionalClaims, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
@@ -414,6 +417,20 @@ impl Oidc {
         let id_token = token
             .id_token()
             .ok_or_else(|| "Single sign-on provider returned no ID token".to_owned())?;
+        // The verifier panics on an HMAC signature of another length.
+        let hmac = match id_token.signing_alg() {
+            Ok(CoreJwsSigningAlgorithm::HmacSha256) => Some(32),
+            Ok(CoreJwsSigningAlgorithm::HmacSha384) => Some(48),
+            Ok(CoreJwsSigningAlgorithm::HmacSha512) => Some(64),
+            _ => None,
+        };
+        if let Some(length) = hmac {
+            let token = id_token.to_string();
+            let signature = token.rsplit('.').next().unwrap_or_default();
+            if URL_SAFE_NO_PAD.decode(signature).map(|s| s.len()) != Ok(length) {
+                return Err("ID token signature verification failed".to_owned());
+            }
+        }
         let nonce = Nonce::new(pending.n);
         let first = verifier(&provider);
         let claims = match id_token.claims(&first, &nonce) {

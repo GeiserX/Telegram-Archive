@@ -893,7 +893,8 @@ async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_head
 }
 
 /// A provider that publishes `keys` and signs its ID token with `secret`. The
-/// token names `algorithm` in its header.
+/// token names `algorithm` in its header. The override `signature` cuts or
+/// fills the signature to that many bytes.
 fn shared_secret(
     db: &Database,
     keys: Value,
@@ -902,14 +903,20 @@ fn shared_secret(
 ) -> (Router, Arc<Provider>) {
     let provider = Arc::new(Provider::default());
     let p = provider.clone();
-    let secret = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let digest = match algorithm {
+        "HS384" => ring::hmac::HMAC_SHA384,
+        "HS512" => ring::hmac::HMAC_SHA512,
+        _ => ring::hmac::HMAC_SHA256,
+    };
+    let secret = ring::hmac::Key::new(digest, secret.as_bytes());
     let header = B64.encode(json!({"alg":algorithm}).to_string());
     let mut cfg = settings(&[("OIDC_CLIENT_SECRET", CLIENT_SECRET)]);
     cfg.oidc.as_mut().unwrap().mock(move |req| {
         response(match req.uri().path() {
             "/tenant/.well-known/openid-configuration" => {
                 let mut metadata = document();
-                metadata["id_token_signing_alg_values_supported"] = json!(["HS256", "RS256"]);
+                metadata["id_token_signing_alg_values_supported"] =
+                    json!(["HS256", "HS384", "HS512", "RS256"]);
                 metadata
             }
             "/keys" => keys.clone(),
@@ -920,7 +927,10 @@ fn shared_secret(
                     "nonce": p.authorization.lock().unwrap()["nonce"], "email":"new@example.test"
                 });
                 let body = format!("{header}.{}", B64.encode(claims.to_string()));
-                let mac = ring::hmac::sign(&secret, body.as_bytes());
+                let mut mac = ring::hmac::sign(&secret, body.as_bytes()).as_ref().to_vec();
+                if let Some(length) = p.overrides.lock().unwrap()["signature"].as_u64() {
+                    mac.resize(length as usize, 0);
+                }
                 json!({"id_token":format!("{body}.{}", B64.encode(mac))})
             }
             other => panic!("unexpected path {other}"),
@@ -964,6 +974,23 @@ async fn a_key_document_without_keys_is_an_empty_key_set() {
             "/?sso_error=provider_unavailable",
             "{keys}"
         );
+    }
+}
+
+/// The signature check of the library ends in a panic for these lengths.
+#[tokio::test]
+async fn a_shared_secret_signature_of_the_wrong_length_is_an_invalid_token() {
+    let db = memory().await;
+    for (algorithm, full) in [("HS256", 32), ("HS384", 48), ("HS512", 64)] {
+        for length in [0, 1, 16, full - 1, full + 1, 2 * full] {
+            let (a, p) = shared_secret(&db, json!({}), algorithm, CLIENT_SECRET);
+            let reply = finish(&a, &p, json!({"signature":length}), false).await;
+            failed(&reply, "invalid_token");
+        }
+        let (a, p) = shared_secret(&db, json!({}), algorithm, "another-client-secret");
+        failed(&finish(&a, &p, json!({}), false).await, "invalid_token");
+        let (a, p) = shared_secret(&db, json!({}), algorithm, CLIENT_SECRET);
+        session(&finish(&a, &p, json!({}), false).await);
     }
 }
 
