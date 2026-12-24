@@ -1733,9 +1733,10 @@ async fn a_flood_wait_of_a_lookup_is_logged_and_so_is_the_end() {
 const CHANNEL: i64 = -1_000_000_000_012;
 const ANONYMOUS: i64 = -1_000_000_000_013;
 
-/// A channel post and an anonymous admin's message come from the chat itself.
-/// Without the chat's details in the update, the archived title is the name, in
-/// the archive and in the webhook.
+/// A channel post and an anonymous admin's message come from the chat itself, and
+/// a linked channel's post in its group from that channel. Without the sender's
+/// details in the update, the archived title is the name, in the archive and in
+/// the webhook.
 pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
     let server = delivery::endpoints(200).await;
     let cfg = config(&[
@@ -1759,6 +1760,11 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
         .unwrap()
         .with_delivery(delivery::viewer(&server))
         .unwrap();
+    let sent_as = |id, channel_id| {
+        let mut m = msg(ANONYMOUS, id, "sent as a channel");
+        m.from_id = Some(t::PeerChannel { channel_id }.into());
+        m
+    };
     let mut post = msg(CHANNEL, 1, "post");
     post.post = true;
     let posted = t::UpdateNewChannelMessage {
@@ -1775,6 +1781,8 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
         new(msg(GROUP, 3, "anonymous")),
         // A chat that the archive does not know has no name to give.
         new(msg(-10, 4, "unknown")),
+        new(sent_as(5, 12)),
+        new(sent_as(6, 14)),
     ];
     l.apply(&mut Offline, &batch(admins)).await.unwrap();
     l.close_delivery().await;
@@ -1789,7 +1797,9 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
             named(1, "Test Channel"),
             named(2, "Test Supergroup"),
             named(3, "Test Group"),
-            (4, None)
+            (4, None),
+            named(5, "Test Channel"),
+            (6, None)
         ]
     );
     let mut events: Vec<_> = delivery::bodies(&server, "/events")
@@ -1804,7 +1814,9 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
             (Some(1), json!("Test Channel")),
             (Some(2), json!("Test Supergroup")),
             (Some(3), json!("Test Group")),
-            (Some(4), json!(""))
+            (Some(4), json!("")),
+            (Some(5), json!("Test Channel")),
+            (Some(6), json!(""))
         ]
     );
 }
