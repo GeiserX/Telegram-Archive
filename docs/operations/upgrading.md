@@ -31,6 +31,7 @@ On PyPI the package is still `telegram-archive`. It holds the native program, bo
 A few results differ on unusual archives.
 
 - A JSON export from Telegram Desktop larger than 1 MiB is checked in full before an import resumes. The 9.x resume marker cannot skip chats. Finish an interrupted import with the 9.x release that started it (9.14.2 or later) before you move.
+- 10.0 flushes each media file to disk before it counts as saved, and 9.x did not. With the media and the database on one disk, or on NVMe, a backup is faster than in 9.x. With the media on a spinning disk and the database on an SSD, it is somewhat slower.
 - An export stops when an attachment changes size while the ZIP file is written. Export from a stable copy.
 - A merge of overlapping HTML exports reports the number of distinct messages it stored.
 - When two account rows share one Telegram owner, search labels the sender with the oldest account.
@@ -99,7 +100,7 @@ If you start your project with `--env-file`, `-f` or `-p`, first set `COMPOSE_EN
 
 **Stop 9.x by hand.** 9.14.2 and older take no session lock, so 10.0 cannot detect them. 9.15.0 and later 9.x releases take `.tg-archive.lock` in the session folder while they run. 10.0 takes the same lock only while it imports a 9.x login, so the import stops while one of them runs. After the import, 10.0 cannot detect a 9.x that starts. Two 10.0 processes that start together on one session folder queue on `.tg-archive.import.lock` beside it: the second logs the wait once and waits until the first has imported, then uses that import. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
-On Unix, mode `0700` for each native store directory and `0600` for its files are recommended. Version 10.0 sets these modes on creation. It also checks existing SQLite WAL, shared-memory and journal files. One log line lists each path it tightened and the old and new modes. If the store belongs to another user or the mount ignores chmod, it continues and logs this warning once per store, with `{path}` replaced by the store path. `Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600.`
+On Unix, mode `0700` for each native store directory and `0600` for its files are recommended. Version 10.0 sets these modes on creation. It also checks existing SQLite WAL, shared-memory and journal files. One log line lists each path it tightened and the old and new modes. If the store belongs to another user or the mount ignores chmod, it continues and logs this warning once per store, with `{path}` replaced by the store path. `Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600.` On an SMB/CIFS share, add `nobrl` to the mount options too, unless you know that file locks work there. Without working locks 10.0 cannot open the store.
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
@@ -183,7 +184,14 @@ docker compose run --rm --no-deps telegram-backup config migrate
 - Replace an ambiguous `ALLOW_ANONYMOUS_VIEWER=1` with an explicit `false` to keep access restricted. Choose `true` only if you intend public read access.
 - Leave `command` and `entrypoint` unset in the 10.0 Compose file. The standard 9.x Python and Uvicorn commands still translate with a notice. Replace custom scripts with native commands. The backup sends SQLite updates to `telegram-viewer:8000` by default. If you set a custom destination, keep `VIEWER_HOST` and `VIEWER_PORT` in the project’s `.env`. The backup always sends these updates, with the push secret, over plain `http://`. When the backup and the viewer run on different hosts, keep that path on a private network or inside an encrypted tunnel, such as a VPN. The viewer listens on `0.0.0.0:8000` inside its container. Publish only the address you intend to expose.
 - Both services need the archive under `/data/backups`. Mount any separate database and media directories at the same paths in both containers. For example, if `BACKUP_PATH=/data` and the database lives under `/data/backups`, also mount `./data/media:/data/media` in the viewer. Give UID 1000 write access to the database directory, and keep `/tmp` writable. With PostgreSQL, the viewer can read a read-only media mount.
-- To limit viewer access in an older Compose file, replace the viewer’s `./data:/data` mount with `./data/backups:/data/backups`. Both services run as UID 1000. Keep private account storage exclusive to the backup. Check account names before startup.
+- To limit viewer access in an older Compose file, replace the viewer’s `./data:/data` mount with `./data/backups:/data/backups`. Then remove the old viewer container before you start the new one. Otherwise Compose carries the old `/data` mount over, and the new viewer still sees your Telegram logins. Your files stay in place. Never add `-v`.
+
+    ```bash
+    docker compose rm -sf telegram-viewer
+    ```
+
+    `docker compose down`, also without `-v`, works too. If you run more than one viewer, remove each of them. [Step 4](#check-the-copy) shows how to check the result.
+- Both services run as UID 1000. Keep private account storage exclusive to the backup. Check account names before startup.
 
 The `--for 9` check tells you whether your settings still work for a rollback.
 
@@ -206,7 +214,13 @@ Fix every error, and run the same check again. Until you finish steps 4 to 6, do
 
 2. Run `docker compose run --rm telegram-backup migrate --status`. For a 9.14.2 or later 9.x archive it must print `044 (head)`. On SQLite and PostgreSQL, only the revision goes to stdout. Pending change-feed indexes are listed on stderr and do not change the exit code. A PostgreSQL index stays pending until the build is valid. With exclusive access, run `docker compose run --rm telegram-backup migrate` twice. After each pass, compare `docker compose run --rm telegram-backup status --json` and `docker compose run --rm telegram-backup stats` with your record. Stop on an unknown revision, a migration error or an unexpected difference. Never edit the schema stamp to proceed.
 3. Run `docker compose run --rm telegram-backup check-media` without `--repair`. Investigate missing files and broken links.
-4. Run `docker compose run --rm --no-deps telegram-viewer config check` again. Do not start the viewer if it says that the database locations differ. Then start only the viewer with `docker compose up -d telegram-viewer`. Check search, edit history, playback, restricted accounts, private chats, shared chats and denied downloads. Stop the viewer before you go on.
+4. Run `docker compose run --rm --no-deps telegram-viewer config check` again. Do not start the viewer if it says that the database locations differ. Then start only the viewer with `docker compose up -d telegram-viewer` and check that it cannot see the Telegram logins:
+
+    ```bash
+    docker compose exec telegram-viewer ls -d /data/session
+    ```
+
+    The answer must be `No such file or directory`. If it prints `/data/session`, stop the viewer and go back to the viewer mount in [step 3](#settings-100). Then check search, edit history, playback, restricted accounts, private chats, shared chats and denied downloads. Stop the viewer before you go on.
 
 #### 5. Check each account { #authorize-100 }
 
@@ -241,7 +255,7 @@ docker compose up -d --wait telegram-backup
 docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
 ```
 
-Starting both services together is not safe during the upgrade, whichever service reaches the database first. If the viewer reaches a SQLite database first, `docker compose up -d --wait` returns at once and the viewer looks healthy, but writes such as logins can hang up to `DATABASE_TIMEOUT` or fail until the migration ends. If the backup takes the database first, when a viewer startup operation is still running after 15 seconds, the viewer logs `Viewer startup pending (15s elapsed, database operation in progress)` and updates the elapsed time every 15 seconds. Shorter operations can finish silently. Once the database reports contention (for SQLite, when `DATABASE_TIMEOUT` expires), the viewer logs `Waiting for the backup to finish the database migration…` with the elapsed time and the database error code. It retries automatically. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
+Starting both services together is not safe during the upgrade, whichever service reaches the database first. If the viewer reaches a SQLite database first, `docker compose up -d --wait` returns at once and the viewer looks healthy, but writes such as logins can hang up to `DATABASE_TIMEOUT` or fail until the migration ends. A login made in that time may not be saved, so you may have to sign in again after the viewer restarts. If the backup takes the database first, when a viewer startup operation is still running after 15 seconds, the viewer logs `Viewer startup pending (15s elapsed, database operation in progress)` and updates the elapsed time every 15 seconds. Shorter operations can finish silently. Once the database reports contention (for SQLite, when `DATABASE_TIMEOUT` expires), the viewer logs `Waiting for the backup to finish the database migration…` with the elapsed time and the database error code. It retries automatically. The viewer's health check gives `docker compose up -d --wait` up to 10 minutes to wait for the first migration before failures count. Larger archives can take longer. Compose can then report the viewer unhealthy and exit with status 1. Both autoheal tools and Kubernetes liveness probes can also restart the viewer while it is still waiting. Start the backup first to avoid this. The viewer starts serving automatically once its checks finish.
 
 Start the viewer only after both `Database schema is up to date.` and `Capture mode` appear in the log. With `LOG_LEVEL=WARNING` or higher, `Capture mode` does not appear, so wait only for `Database schema is up to date.`
 
