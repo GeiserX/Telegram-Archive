@@ -32,17 +32,22 @@ impl From<&ChatScope> for Grants {
 /// They never replace [access], which still decides what the login sees.
 ///
 /// `query` is the search as a finished tsquery. With its value PostgreSQL knows
-/// how common the words are, and starts from the chats' own media or from the
+/// how common the words are, and starts from the chats' own messages or the
 /// text index, whichever has less to read. A subquery hides that from it.
 pub(super) struct Chats {
     pub accounts: Vec<i64>,
     pub ids: Vec<i64>,
     pub query: String,
+    pub few_media: bool,
 }
 
 /// A login with more chats than this starts from the text hits, as an
 /// unlimited login does. The change feed has the same limit.
 pub(super) const FEW: usize = 100;
+
+/// Several chats with at most this many media files look up each file's
+/// transcript, as one chat does. For more, a rare word would take too long.
+pub(super) const FEW_MEDIA: usize = 10_000;
 
 impl Chats {
     pub async fn granted(
@@ -57,10 +62,13 @@ impl Chats {
             return Ok(None);
         }
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
-        let (accounts, ids, query) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let (accounts, ids, query, few_media) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(array_agg(DISTINCT account_id::bigint), '{{}}'),
                     COALESCE(array_agg(DISTINCT id), '{{}}'),
-                    COALESCE({PG_TSQUERY_FROM_SEARCH}::text, '')
+                    COALESCE({PG_TSQUERY_FROM_SEARCH}::text, ''),
+                    cardinality($2)=1 OR (SELECT COUNT(*) FROM (SELECT FROM chats c CROSS JOIN LATERAL (
+                        SELECT FROM media m WHERE m.account_id+0=c.account_id AND m.chat_id=c.id LIMIT {FEW_MEDIA}+1 -- +0: use the chat's index
+                    ) m WHERE c.ref=ANY($2) LIMIT {FEW_MEDIA}+1) n)<={FEW_MEDIA}
              FROM chats WHERE ref=ANY($2)"
         )))
         .bind(search)
@@ -71,6 +79,7 @@ impl Chats {
             accounts,
             ids,
             query,
+            few_media,
         }))
     }
 
