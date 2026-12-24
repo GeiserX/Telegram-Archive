@@ -335,17 +335,17 @@ fn same(saved: &Value, actual: &Value) -> Option<bool> {
     }
 }
 
-/// The path and the disk agree and only the file is new: a restored or copied
-/// archive. `migrate` opened that file by the recorded path.
+/// The path agrees and only the file is new: a restored or copied archive, on
+/// the same disk or another one. Only `migrate` may use this, because it opened
+/// that file by the recorded path. For a viewer, another file at the same path
+/// is what the warning is for.
 fn same_place(saved: &Value, actual: &Value) -> bool {
     saved["file"] == actual["file"]
-        && match (FileId::from_json(saved), FileId::from_json(actual)) {
-            (Some(FileId::Unix { device: a, .. }), Some(FileId::Unix { device: b, .. }))
-            | (Some(FileId::Windows { volume: a, .. }), Some(FileId::Windows { volume: b, .. })) => {
-                a == b
-            }
-            _ => false,
-        }
+        && matches!(
+            (FileId::from_json(saved), FileId::from_json(actual)),
+            (Some(FileId::Unix { .. }), Some(FileId::Unix { .. }))
+                | (Some(FileId::Windows { .. }), Some(FileId::Windows { .. }))
+        )
 }
 
 /// What `saved` says about the database of `actual`, at any revision.
@@ -784,20 +784,33 @@ mod tests {
         db.record_migrated_database(root).await.unwrap();
         assert_eq!(matches().await, Some(true));
         assert_ne!(read(root).unwrap()["identity"], recorded["identity"]);
-        // Another path or another disk still is another database.
         let current = read(root).unwrap();
         let disk = if cfg!(windows) { "volume" } else { "device" };
-        for (change, value) in [
-            ("/file", json!("/elsewhere/archive.db")),
-            (&*format!("/identity/{disk}"), json!(7)),
-        ] {
+        let other = |change: &str, value| {
             let mut other = current.clone();
             *other.pointer_mut(change).unwrap() = value;
             fs::write(root.join(MARKER), other.to_string()).unwrap();
-            db.record_migrated_database(root).await.unwrap();
-            assert_eq!(read(root).unwrap(), other);
-            assert_eq!(matches().await, Some(false), "{change}");
-        }
+            other
+        };
+        // A copy on another disk: the viewer's checks warn and leave the
+        // marker alone, and only `migrate` records the file.
+        let config = ta_config::Config::from_map([
+            ("BACKUP_PATH", root.to_str().unwrap()),
+            ("DATABASE_URL", &url),
+        ])
+        .unwrap();
+        let offline = || Database::configured_backup_matches(&config).unwrap();
+        let moved = other(&format!("/identity/{disk}"), json!(7));
+        assert_eq!((matches().await, offline()), (Some(false), Some(false)));
+        assert_eq!(read(root).unwrap(), moved);
+        db.record_migrated_database(root).await.unwrap();
+        assert_eq!(read(root).unwrap(), current);
+        assert_eq!((matches().await, offline()), (Some(true), Some(true)));
+        // Another path still is another database, on the same disk too.
+        let elsewhere = other("/file", json!("/elsewhere/archive.db"));
+        db.record_migrated_database(root).await.unwrap();
+        assert_eq!(read(root).unwrap(), elsewhere);
+        assert_eq!((matches().await, offline()), (Some(false), Some(false)));
         db.close().await;
     }
 

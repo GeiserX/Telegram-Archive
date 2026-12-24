@@ -1238,6 +1238,67 @@ async fn only_a_channel_must_be_known_to_read_the_sender_from_a_message() {
     assert!(mock.sent.lock().unwrap().is_empty());
 }
 
+// A message sent as a channel names only its id. Telethon asks
+// channels.getChannels with the stored access hash.
+#[tokio::test]
+async fn a_channels_title_is_fetched_once_with_its_access_hash() {
+    let channel = |id: i64| -> enums::Chat {
+        // Flags (access_hash), flags2, id, hash, title, photo and date.
+        let mut bytes = (1_i32 << 13).to_bytes();
+        bytes.extend(0_i32.to_bytes());
+        bytes.extend(id.to_bytes());
+        bytes.extend(77_i64.to_bytes());
+        bytes.extend("Demo News".to_owned().to_bytes());
+        bytes.extend(enums::ChatPhoto::Empty.to_bytes());
+        bytes.extend(40_i32.to_bytes());
+        t::Channel::from_bytes(&bytes).unwrap().into()
+    };
+    let reply = |chats| -> Response {
+        Ok(enums::messages::Chats::Chats(t::messages::Chats { chats }).to_bytes())
+    };
+    let forbidden = t::ChannelForbidden {
+        broadcast: true,
+        megagroup: false,
+        monoforum: false,
+        id: 12,
+        access_hash: 77,
+        title: "Closed News".into(),
+        until_date: None,
+    };
+    let marked = -1_000_000_000_012;
+    let mock = Mock::new([
+        reply(vec![channel(12)]),
+        reply(vec![]),
+        rpc(400, "CHANNEL_PRIVATE"),
+        rpc(420, "FLOOD_WAIT_9"),
+        reply(vec![forbidden.into()]),
+    ]);
+    // Without an access hash no request goes out.
+    assert_eq!(mock.backup().title(marked).await.unwrap(), None);
+    assert!(mock.sent.lock().unwrap().is_empty());
+    cache(&*mock.session, &[], &[channel(12)]).await.unwrap();
+    let title = mock.backup().title(marked).await.unwrap();
+    assert_eq!(title.as_deref(), Some("Demo News"));
+    let request: tl::functions::channels::GetChannels = mock.request(0);
+    let expected = t::InputChannel {
+        channel_id: 12,
+        access_hash: 77,
+    };
+    assert_eq!(request.id, [expected.into()]);
+    for sent in 2..=4 {
+        let error = mock.backup().title(marked).await.unwrap_err();
+        assert!(match sent {
+            2 => matches!(error, Error::Reply(_)),
+            3 => matches!(error, Error::Rpc { code: 400, .. }),
+            _ => matches!(error, Error::Flood { seconds: 9, .. }),
+        });
+        assert_eq!(mock.sent.lock().unwrap().len(), sent);
+    }
+    // As in 9.x, a channel that is closed to the account still has its title.
+    let title = mock.backup().title(marked).await.unwrap();
+    assert_eq!(title.as_deref(), Some("Closed News"));
+}
+
 /// The numbers of a wait are random. Compare the words around them.
 fn without_times(lines: Vec<String>) -> Vec<String> {
     let number = |c: char| c.is_ascii_digit() || c == '.';

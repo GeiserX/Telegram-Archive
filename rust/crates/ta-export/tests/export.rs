@@ -483,6 +483,140 @@ fn a_refused_output_is_named_and_never_its_staging_file() {
     assert_eq!(left, ["file", "folder"]);
 }
 
+/// 9.x opens the output and writes, so a pipe or a device takes the export and
+/// stays what it is.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_no_file_takes_the_export_itself() {
+    use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap()["chats"][0]["id"].clone();
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    // Open at both ends, so that no side waits for the other.
+    let mut open = fs::File::options();
+    let mut reader = open.read(true).write(true).open(&pipe).unwrap();
+    let (code, err) = save(&mut db, &pipe);
+    assert_eq!(code, 0, "{err}");
+    assert!(pipe.metadata().unwrap().file_type().is_fifo());
+    let mut got = vec![0; 65536];
+    let n = io::Read::read(&mut reader, &mut got).unwrap();
+    assert_eq!(read(std::str::from_utf8(&got[..n]).unwrap()), -3);
+    // What `-o /dev/stdout > file` opens.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = PathBuf::from(format!("/dev/fd/{}", file.as_file().as_raw_fd()));
+    let (code, err) = save(&mut db, &path);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read(&fs::read_to_string(file.path()).unwrap()), -3);
+    #[cfg(target_os = "linux")]
+    {
+        // Through a link, so that a fault cannot replace the device itself.
+        let full = dir.path().join("full");
+        std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+        let expected = format!(
+            "Export failed: No space left on device (os error 28): '{}'\n",
+            full.display()
+        );
+        assert_eq!(save(&mut db, &full), (1, expected));
+        assert!(full.is_symlink());
+    }
+}
+
+/// 9.x opens the output, so a link stays and its target gets the export.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_a_link_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    fs::write(dir.path().join("old"), "x".repeat(10_000)).unwrap();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    let mut wrong = Vec::new();
+    for target in ["old", "missing", "folder"] {
+        let link = dir.path().join(format!("to-{target}"));
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let (code, err) = save(&mut db, &link);
+        let refused = format!(
+            "Export failed: Is a directory (os error 21): '{}'\n",
+            link.display()
+        );
+        let good = if target == "folder" {
+            (code, err) == (1, refused)
+        } else {
+            let text = fs::read_to_string(dir.path().join(target)).unwrap_or_default();
+            code == 0 && serde_json::from_str::<Value>(&text).is_ok()
+        };
+        if !good || !link.is_symlink() {
+            wrong.push((target, code, link.is_symlink()));
+        }
+    }
+    assert_eq!(wrong, []);
+    let left = fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 6);
+}
+
+/// A disk that takes no more bytes, without a full disk: the system refuses to
+/// let a file of this process grow past a limit. A large export fails while it
+/// is written and a small one when its buffer is flushed.
+#[cfg(unix)]
+#[test]
+fn an_output_that_cannot_grow_is_named() {
+    let test = "an_output_that_cannot_grow_is_named";
+    let limited = "TA_TEST_LIMITED_FILES";
+    if std::env::var_os(limited).is_none() {
+        let run = std::process::Command::new("sh")
+            .args(["-c", r#"trap "" XFSZ && ulimit -f 1 && exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test])
+            .env(limited, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && out.contains("1 passed"),
+            "{out}{err}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.json");
+    for size in [20_000, 3_000] {
+        let mut db = Fixture {
+            chats: vec![json!({"id":-3,"title":"x".repeat(size)})],
+            ..Default::default()
+        };
+        assert_eq!(
+            save(&mut db, &output),
+            (
+                1,
+                format!(
+                    "Export failed: File too large (os error 27): '{}'\n",
+                    output.display()
+                )
+            ),
+            "{size}"
+        );
+    }
+    // The temporary copy of the messages is not the output.
+    let mut db = Fixture {
+        messages: vec![json!({"id":1,"account_id":1,"chat_id":-3,"text":"x".repeat(200_000)})],
+        ..Default::default()
+    };
+    assert_eq!(
+        save(&mut db, &output),
+        (1, "Export failed: File too large (os error 27)\n".into())
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_without_permission_keeps_its_type() {

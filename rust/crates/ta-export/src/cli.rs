@@ -168,6 +168,16 @@ fn atomic<T>(
     Ok(Ok(result))
 }
 
+/// A device, a pipe or a link is opened and written, as in 9.x: a rename would
+/// put a file in its place. Opening a link follows it, creates a missing target
+/// and refuses a folder. A name in `/dev` can lead to a regular file and still
+/// is no name to replace.
+fn takes_bytes(path: &Path) -> bool {
+    path.is_symlink()
+        || fs::metadata(path)
+            .is_ok_and(|m| !m.is_dir() && (!m.is_file() || path.starts_with("/dev")))
+}
+
 /// Writes to the first and fails once the second does: nobody waits for the
 /// export then, and its unfinished file must go.
 struct Watched<'a, F, W>(&'a mut F, &'a mut W);
@@ -179,6 +189,23 @@ impl<F: Write, W: Write> Write for Watched<'_, F, W> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.0.flush()
+    }
+}
+
+/// Notes whether the last write to the output failed, to tell that error from
+/// one of the archive.
+struct Noted<'a, W>(&'a mut W, &'a mut bool);
+
+impl<W: Write> Write for Noted<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let result = self.0.write(bytes);
+        *self.1 = result.is_err();
+        result
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.0.flush();
+        *self.1 = result.is_err();
+        result
     }
 }
 
@@ -416,13 +443,25 @@ impl BackupArgs {
                 }
                 // An error of the archive or of its temporary copy is not
                 // about the output.
-                let mut unwritten = false;
-                let count = atomic(output, true, |out| {
+                let mut unread = false;
+                let mut write = |out: &mut BufWriter<&mut fs::File>| {
+                    let mut refused = false;
+                    let out = &mut Noted(out, &mut refused);
                     let count = backup::write_backup(source, &filters, out);
-                    unwritten = count.is_err();
+                    unread = count.is_err() && !refused;
                     count
-                })
-                .map_err(|e| if unwritten { e } else { at_output(e, output) })?
+                };
+                let count = if takes_bytes(output) {
+                    fs::File::create(output).and_then(|mut file| {
+                        let mut out = BufWriter::new(&mut file);
+                        let count = write(&mut out)?;
+                        out.flush()?;
+                        Ok(Ok(count))
+                    })
+                } else {
+                    atomic(output, true, write)
+                }
+                .map_err(|e| if unread { e } else { at_output(e, output) })?
                 .map_err(|Exists| io::Error::from(io::ErrorKind::AlreadyExists))?;
                 writeln!(stderr, "Exported {count} messages to {}", output.display())?;
                 writeln!(

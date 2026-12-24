@@ -28,7 +28,7 @@ unicode-general-category = "1"
 ta-db = { path = "../ta-db" }
 ta-scope = { path = "../ta-scope" }
 ta-viewer-admin = { path = "../ta-viewer-admin" }
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 ta-db = { path = "../ta-db", features = ["test-log"] }

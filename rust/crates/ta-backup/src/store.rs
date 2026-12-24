@@ -1369,9 +1369,12 @@ impl Archive {
         clock: impl FnOnce() -> Time,
     ) -> Result<()> {
         let (root, media) = (storage.to_owned(), media.to_owned());
-        let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root, &media))
-            .await
-            .map_err(|_| Error::Storage)?;
+        let file = crate::DatabaseFile::of(db).await?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            crate::media::disk_size(&root, &media, file.as_ref())
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
         // The count of a large archive takes long. Read without the write
         // lock, so that the other writers do not wait for it.
         let mut t = match db {

@@ -11,6 +11,7 @@ import importlib.util
 import os
 import platform
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -468,6 +469,24 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 pathlib.Path(sys.argv[1]).write_text("up")
 time.sleep(120)
 """
+# Ctrl+Break takes this program a second to shut down, as a real one may need.
+SLOW_STOP = """\
+import pathlib, signal, sys, time
+def stop(*_):
+    time.sleep(1)
+    pathlib.Path(sys.argv[1] + ".clean").write_text("stopped")
+    raise SystemExit(7)
+signal.signal(signal.SIGBREAK, stop)
+pathlib.Path(sys.argv[1]).write_text("up")
+while True:
+    time.sleep(0.1)
+"""
+# Starts another program, as MEDIA_OPEN_CMD does, and waits.
+OPENER = """\
+import subprocess, sys, time
+subprocess.Popen([sys.executable, *sys.argv[1:]])
+time.sleep(120)
+"""
 LAUNCHER = "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]]).wait()\n"
 
 
@@ -590,12 +609,17 @@ class LauncherProcessCleanup(unittest.TestCase):
         self.enterContext(mock.patch.object(B.os, "name", "nt"))
         self.enterContext(mock.patch.object(B, "binary_path", lambda: sys.executable))
         self.enterContext(mock.patch.object(ctypes, "WinDLL", kernel32, create=True))
+        # Only Windows has SIGBREAK; SIGTERM exists everywhere.
+        number = getattr(signal, "SIGBREAK", signal.SIGTERM)
+        self.enterContext(mock.patch.object(signal, "SIGBREAK", number, create=True))
+        self.addCleanup(signal.signal, number, signal.getsignal(number))
 
     def test_the_program_joins_a_job_that_ends_with_the_launcher(self):
         kernel32 = Kernel32()
         self.windows(lambda *args, **kwargs: kernel32)
         self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
-        self.assertEqual(kernel32.flags, 0x2000)
+        # KILL_ON_JOB_CLOSE, and SILENT_BREAKAWAY_OK for what the program starts.
+        self.assertEqual(kernel32.flags, 0x3000)
         self.assertEqual(kernel32.named("AssignProcessToJobObject"), [[41, 42]])
         # The job stays open until the program has ended.
         self.assertEqual(kernel32.calls[-1], ("CloseHandle", 41))
@@ -648,11 +672,33 @@ class LauncherProcessCleanup(unittest.TestCase):
             self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
         self.assertEqual(kernel32.calls[-1], ("CloseHandle", 41))
 
-    @unittest.skipUnless(os.name == "nt", "Windows does not end a child with its parent")
-    def test_a_force_stop_of_the_launcher_ends_the_program(self):
+    def test_ctrl_break_does_not_end_the_launcher(self):
+        self.windows(lambda *args, **kwargs: Kernel32())
+        wait, pressed = subprocess.Popen.wait, []
+
+        def interrupted(process, timeout=None):
+            handler = signal.getsignal(signal.SIGBREAK)
+            self.assertTrue(callable(handler), "Ctrl+Break still ends the launcher")
+            pressed.append(handler(signal.SIGBREAK, None))
+            return wait(process, timeout)
+
+        with mock.patch.object(subprocess.Popen, "wait", interrupted):
+            self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
+        self.assertTrue(pressed)
+
+    def test_the_exit_code_of_a_program_ended_by_ctrl_break_fits_a_c_long(self):
+        self.windows(lambda *args, **kwargs: Kernel32())
+        wait = subprocess.Popen.wait
+        ended = lambda process, timeout=None: wait(process, timeout) or 0xC000013A  # noqa: E731
+        with mock.patch.object(subprocess.Popen, "wait", ended):
+            self.assertEqual(B.main(["-c", "pass"]), 0xC000013A - 2**32)
+
+    def launch(self, program, *more, **options):
+        """Run ``program`` through the real launcher until it, or what it starts, is up."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
-        (tmp / "program.py").write_text(PROGRAM)
+        (tmp / "program.py").write_text(program)
+        (tmp / "opened.py").write_text(PROGRAM)
         ready = tmp / "ready"
         run = (
             "import sys\n"
@@ -665,18 +711,45 @@ class LauncherProcessCleanup(unittest.TestCase):
         package = tmp / "shim" / "telegram_archive"
         shutil.copytree(SHIM / "telegram_archive", package)
         (package / "_version.py").write_text('__version__ = "10.0.0"\n')
-        args = [sys.executable, "-c", run, str(package.parent), str(tmp / "program.py"), str(ready)]
-        launcher = subprocess.Popen(args)
-        try:
-            for _ in range(600):
-                if ready.exists() or launcher.poll() is not None:
-                    break
-                time.sleep(0.05)
-            self.assertTrue(ready.exists(), "the program never started")
-        finally:
-            launcher.kill()  # TerminateProcess, as Stop-Process -Force does
-            launcher.wait()
+        args = [str(package.parent), str(tmp / "program.py"), *(str(tmp / name) for name in more), str(ready)]
+        launcher = subprocess.Popen([sys.executable, "-c", run, *args], **options)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(launcher.kill)
+        for _ in range(600):
+            if ready.exists() or launcher.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), "the program never started")
+        return launcher, tmp
+
+    @unittest.skipUnless(os.name == "nt", "Windows does not end a child with its parent")
+    def test_a_force_stop_of_the_launcher_ends_the_program(self):
+        launcher, tmp = self.launch(PROGRAM)
+        launcher.kill()  # TerminateProcess, as Stop-Process -Force does
+        launcher.wait()
         W.assert_none_running(tmp)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has job objects")
+    def test_what_the_program_started_outlives_a_force_stop(self):
+        launcher, tmp = self.launch(OPENER, "opened.py")
+        launcher.kill()
+        launcher.wait()
+        for _ in range(100):
+            left = W.running_from(tmp)
+            if not any("program.py" in line for line in left):
+                break
+            time.sleep(0.1)
+        for line in left:
+            subprocess.run(["taskkill", "/F", "/PID", line.split()[0]], capture_output=True)
+        self.assertTrue(left, "the opened program was ended with the launcher")
+        self.assertFalse([line for line in left if "program.py" in line])
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has Ctrl+Break")
+    def test_ctrl_break_lets_the_program_shut_down(self):
+        launcher, tmp = self.launch(SLOW_STOP, creationflags=0x200)  # CREATE_NEW_PROCESS_GROUP
+        launcher.send_signal(signal.CTRL_BREAK_EVENT)
+        self.assertEqual(launcher.wait(30), 7)
+        self.assertTrue((tmp / "ready.clean").exists(), "the program was ended before it shut down")
 
 
 if __name__ == "__main__":

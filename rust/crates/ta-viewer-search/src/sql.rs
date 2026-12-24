@@ -2,6 +2,7 @@
 
 use ta_db::Database;
 use ta_scope::ChatScope;
+use ta_search::PG_TSQUERY_FROM_SEARCH;
 
 pub(super) struct Grants {
     pub display: Option<String>,
@@ -25,30 +26,52 @@ impl From<&ChatScope> for Grants {
     }
 }
 
-/// The keys of the chats a login's refs name, so PostgreSQL can start from
+/// The keys of the few chats a login's refs name, so PostgreSQL can start from
 /// those chats instead of every text hit in the archive. The two lists are
 /// matched apart, so together they can name more chats than the refs do.
 /// They never replace [access], which still decides what the login sees.
+///
+/// `query` is the search as a finished tsquery. With its value PostgreSQL knows
+/// how common the words are, and starts from the chats' own media or from the
+/// text index, whichever has less to read. A subquery hides that from it.
 pub(super) struct Chats {
     pub accounts: Vec<i64>,
     pub ids: Vec<i64>,
+    pub query: String,
 }
 
+/// A login with more chats than this starts from the text hits, as an
+/// unlimited login does. The change feed has the same limit.
+pub(super) const FEW: usize = 100;
+
 impl Chats {
-    pub async fn granted(db: &Database, scope: &ChatScope) -> sqlx::Result<Option<Self>> {
+    pub async fn granted(
+        db: &Database,
+        scope: &ChatScope,
+        search: &str,
+    ) -> sqlx::Result<Option<Self>> {
         let (Database::Postgres(pool), Some(refs)) = (db, scope.allowed_chat_refs()) else {
             return Ok(None);
         };
+        if refs.len() > FEW {
+            return Ok(None);
+        }
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
-        let (accounts, ids) = sqlx::query_as(
-            "SELECT COALESCE(array_agg(DISTINCT account_id::bigint), '{}'),
-                    COALESCE(array_agg(DISTINCT id), '{}')
-             FROM chats WHERE ref=ANY($1)",
-        )
+        let (accounts, ids, query) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE(array_agg(DISTINCT account_id::bigint), '{{}}'),
+                    COALESCE(array_agg(DISTINCT id), '{{}}'),
+                    COALESCE({PG_TSQUERY_FROM_SEARCH}::text, '')
+             FROM chats WHERE ref=ANY($2)"
+        )))
+        .bind(search)
         .bind(refs)
         .fetch_one(pool)
         .await?;
-        Ok(Some(Self { accounts, ids }))
+        Ok(Some(Self {
+            accounts,
+            ids,
+            query,
+        }))
     }
 
     /// The condition on `table`. One key as an equality also reaches the

@@ -849,7 +849,9 @@ impl<'a> Listener<'a> {
         stored: &store::Stored,
     ) -> Vec<names::Unnamed> {
         let sender = row["sender_id"].as_i64().unwrap_or_default();
-        let unknown = |id: &i64| *id > 0 && peers.identity(*id).is_null();
+        // Ask for a channel only if the archive has no title for it either.
+        let channel = |id| id < -1_000_000_000_000 && stored.sender_name.is_none();
+        let unknown = |id: &i64| (*id > 0 || channel(*id)) && peers.identity(*id).is_null();
         let by_name = row["sender_name"].is_null().then_some(sender);
         let by_name = by_name.filter(unknown);
         let by_line = msg.subject().filter(|_| stored.own_text).filter(unknown);

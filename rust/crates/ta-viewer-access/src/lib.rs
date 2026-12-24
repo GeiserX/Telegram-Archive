@@ -47,7 +47,8 @@ const COLD_RETRIES: u32 = 5;
 /// working within this many seconds, well inside the documented 60 s for a
 /// second viewer. Past it, the session answers 503 and keeps its cookie.
 const STALE_SECS: f64 = 30.0;
-/// How long a session lookup waits for the database. A PostgreSQL reader
+/// How long a session lookup waits for the database, and the first read of a
+/// password or share login for PostgreSQL. A PostgreSQL reader
 /// shares the main pool, whose acquire timeout is 30 s, so without this
 /// bound a lookup during an outage would fail only after STALE_SECS and the
 /// cached session could no longer answer.
