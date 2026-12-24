@@ -38,6 +38,18 @@ pub struct ChatMeta {
     pub id: Option<i64>,
     pub kind: Option<String>,
     pub name: Option<String>,
+    /// The export has no `name`, so ours never replaces an archived one.
+    pub placeholder: bool,
+}
+
+/// The name of a chat whose object has no `name` key. Desktop leaves it out
+/// for Saved Messages, for example. 9.x reads "Unknown" for every such chat.
+fn unnamed(kind: Option<&str>) -> String {
+    match kind {
+        Some("saved_messages") => "Saved Messages",
+        _ => crate::importer::UNKNOWN,
+    }
+    .into()
 }
 
 #[derive(Debug)]
@@ -133,6 +145,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let Node(sink, kind) = self;
         let mut meta = ChatMeta::default();
+        let mut named = false;
         let mut started = false;
         let mut full = false;
         let mut owner_seen = false;
@@ -164,7 +177,10 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
                 "id" | "type" if started => return Err(sink.fail(Error::LateIdentity)),
                 "id" => meta.id = integer(&map.next_value::<Value>()?),
                 "type" => meta.kind = map.next_value::<Option<String>>()?,
-                "name" => meta.name = map.next_value::<Option<String>>()?,
+                "name" => {
+                    named = true;
+                    meta.name = map.next_value::<Option<String>>()?;
+                }
                 "messages" if full || started => {
                     return Err(A::Error::custom("duplicate chat data"));
                 }
@@ -208,6 +224,12 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
+        }
+        // The name can follow the messages, so only the end of the object shows
+        // that it is missing. An explicit null stays without a name.
+        if started && !named {
+            meta.name = Some(unnamed(meta.kind.as_deref()));
+            meta.placeholder = true;
         }
         if let Some(file) = deferred {
             sink.send(Event::Begin(meta.clone()))?;

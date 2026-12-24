@@ -54,7 +54,7 @@ fn require_nonzero_override_before_decoding_and_report_unreadable_pages() {
     fs::write(root.join("messages3.html"), [0xff]).unwrap();
     assert!(matches!(
         import(&mut db, root, root, &options()),
-        Err(Error::MissingExport)
+        Err(Error::UnreadableExport)
     ));
     fs::write(root.join("messages2.html"), message(1, "")).unwrap();
     for dry_run in [false, true] {
@@ -124,7 +124,7 @@ fn symlinked_pages_are_unreadable_and_later_pages_still_count() {
     fs::write(root.join("messages4.html"), [0xff]).unwrap();
     assert!(matches!(
         import(&mut db, root, root, &options()),
-        Err(Error::MissingExport)
+        Err(Error::UnreadableExport)
     ));
     fs::write(root.join("messages2.html"), message(8, "")).unwrap();
     let summary = import(&mut db, root, root, &options()).unwrap();
@@ -1057,7 +1057,7 @@ fn a_missing_export_folder_is_a_missing_export() {
     let mut db = MemoryStore::default();
     assert!(matches!(
         import(&mut db, &dir.path().join("absent"), dir.path(), &options()),
-        Err(Error::MissingExport)
+        Err(Error::MissingExport(_))
     ));
 }
 
