@@ -216,10 +216,15 @@ pub(super) async fn callback(
     if auth.attempt(&meta.ip, false, false).is_err() {
         return Ok(failure("rate_limited"));
     }
-    let refuse = async |code: &'static str, name: &str| {
+    let refuse_after = async |waits: &mut store::Waits, code: &'static str, name: &str| {
         let _ = auth.attempt(&meta.ip, true, false);
-        store::audit(&auth.db, &meta, name, "unknown", "login_failed", CALLBACK).await;
+        waits
+            .audit(&auth.db, &meta, name, "unknown", "login_failed", CALLBACK)
+            .await;
         Ok(failure(code))
+    };
+    let refuse = async |code: &'static str, name: &str| {
+        refuse_after(&mut store::Waits::new(&auth.db), code, name).await
     };
     let params: HashMap<_, _> =
         form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).collect();
@@ -250,7 +255,8 @@ pub(super) async fn callback(
     let Ok(key) = routes::session_key() else {
         return refuse("unavailable", &identity).await;
     };
-    let user = match auth.issue(&key, login).await {
+    let mut waits = store::Waits::new(&auth.db);
+    let user = match auth.issue(&key, login, &mut waits).await {
         Ok(user) => user,
         Err(Failure(403, "Account disabled", _)) => {
             crate::log::warn("OIDC login refused for a configured identity");
@@ -262,7 +268,7 @@ pub(super) async fn callback(
         }
         Err(_) => {
             crate::log::warn("OIDC login failed while resolving the account");
-            return refuse("unavailable", &identity).await;
+            return refuse_after(&mut waits, "unavailable", &identity).await;
         }
     };
     let mut response = redirect("/");
@@ -276,15 +282,10 @@ pub(super) async fn callback(
         meta.secure,
     );
     clear_state(&mut response);
-    store::audit(
-        &auth.db,
-        &meta,
-        &user.username,
-        user.role,
-        "login_success",
-        CALLBACK,
-    )
-    .await;
+    let (name, role) = (&user.username, user.role);
+    waits
+        .audit(&auth.db, &meta, name, role, "login_success", CALLBACK)
+        .await;
     Ok(response)
 }
 

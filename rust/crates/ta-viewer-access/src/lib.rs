@@ -365,9 +365,15 @@ impl Auth {
     /// Store a new session and remember it. The login also ended the
     /// user's oldest sessions: they stay refused here while the database is
     /// unreadable.
-    async fn issue(&self, key: &str, login: store::Login<'_>) -> Result<Identity, Failure> {
+    async fn issue(
+        &self,
+        key: &str,
+        login: store::Login<'_>,
+        waits: &mut store::Waits,
+    ) -> Result<Identity, Failure> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let (user, created_at, pruned) = store::issue(&self.db, key, login).await?;
+        let stored = store::issue(&self.db, key, login);
+        let (user, created_at, pruned) = waits.step(stored).await?;
         user.log_legacy();
         let mut sessions = self.sessions.lock().unwrap();
         // A revocation that ran while the login was stored may have ended

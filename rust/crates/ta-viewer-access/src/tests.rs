@@ -2478,3 +2478,104 @@ async fn a_proxy_on_this_machine_without_its_setting_is_one_warning() {
     .await;
     assert_eq!(lines, Vec::<String>::new());
 }
+
+/// One failed wait of the database in these tests. A login that waits twice
+/// takes at least double.
+const WAIT: Duration = Duration::from_secs(3);
+
+/// Send one login and check that it waited for the database once.
+async fn waits_once(a: &Router, data: &str, status: u16) -> Vec<String> {
+    let begun = Instant::now();
+    let lines = logged(async {
+        request(a, "/api/login", data, &[], status).await;
+    })
+    .await;
+    let took = begun.elapsed();
+    assert!(took >= WAIT / 2, "the login did not wait: {took:?}");
+    assert!(took < WAIT * 2, "{took:?} {lines:?}");
+    lines
+}
+
+const OUTAGE: [&str; 3] = [
+    "WARNING - Database unavailable during login, falling back to env credentials: PoolTimedOut",
+    "WARNING - Failed to persist session to database: PoolTimedOut",
+    "WARNING - Failed to write audit log for master login (PoolTimedOut)",
+];
+
+#[tokio::test]
+async fn a_login_waits_once_for_a_stopped_postgres() {
+    // Nothing listens on this port. The pool tries again until its limit.
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(WAIT)
+        .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let a = app(&Database::Postgres(pool), config());
+    assert_eq!(waits_once(&a, MASTER, 200).await, OUTAGE);
+    let wrong = r#"{"username":"operator","password":"wrong"}"#;
+    let refused = waits_once(&a, wrong, 503).await;
+    starts(&refused, &OUTAGE[..1]);
+    // Only the database knows this account, so nothing lets it in.
+    starts(&waits_once(&a, VIEWER, 503).await, &OUTAGE[..1]);
+}
+
+/// A SQLite archive whose write lock another program can take. A write waits
+/// `WAIT` for it.
+async fn lockable(name: &str) -> (Database, sqlx::SqlitePool) {
+    let file = format!("ta-access-{name}-{}.db", std::process::id());
+    let file = std::env::temp_dir().join(file);
+    let _ = std::fs::remove_file(&file);
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(file)
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(WAIT);
+    let pool = SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool.clone());
+    db.migrate().await.unwrap();
+    (db, pool)
+}
+
+#[tokio::test]
+async fn a_login_waits_once_for_a_locked_sqlite() {
+    let (db, pool) = lockable("login").await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263')"
+    );
+    let a = app(&db, config());
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    starts(
+        &waits_once(&a, MASTER, 200).await,
+        &[
+            "WARNING - Failed to persist session to database: DatabaseError (code 5",
+            "WARNING - Failed to write audit log for master login (DatabaseError (code 5",
+        ],
+    );
+    // The database keeps the last word on an account of its own.
+    request(&a, "/api/login", VIEWER, &[], 503).await;
+    drop(lock);
+    // The next login asks the database again.
+    let lines = logged(async {
+        request(&a, "/api/login", MASTER, &[], 200).await;
+    })
+    .await;
+    assert_eq!(lines, Vec::<String>::new());
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_audit_log"), 1);
+}
+
+/// Only a wait ends the database work of a login. After an error that came at
+/// once the session is stored, so it lasts.
+#[tokio::test]
+async fn a_login_stores_its_session_after_an_error_that_came_at_once() {
+    let db = memory().await;
+    let a = app(&db, config());
+    execute!(&db, "ALTER TABLE viewer_accounts RENAME TO away");
+    request(&a, "/api/login", MASTER, &[], 200).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_audit_log"), 1);
+}

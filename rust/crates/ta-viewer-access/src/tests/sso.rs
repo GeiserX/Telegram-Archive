@@ -935,3 +935,26 @@ async fn a_key_document_without_keys_is_an_empty_key_set() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_single_sign_on_waits_once_for_a_locked_database() {
+    let (db, pool) = lockable("sso").await;
+    let (a, p) = mock(&db, settings(&[]), false);
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let begun = Instant::now();
+    let lines = logged(async {
+        failed(&finish(&a, &p, json!({}), false).await, "unavailable");
+    })
+    .await;
+    let took = begun.elapsed();
+    assert!(took >= WAIT / 2 && took < WAIT * 2, "{took:?} {lines:?}");
+    starts(
+        &lines,
+        &[
+            "WARNING - OIDC login failed while resolving the account",
+            "WARNING - Failed to write audit log for failed OIDC login (DatabaseError (code 5",
+        ],
+    );
+    drop(lock);
+    session(&finish(&a, &p, json!({}), false).await);
+}
