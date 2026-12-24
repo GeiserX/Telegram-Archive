@@ -1,0 +1,11 @@
+- An imported chat whose export has no name gets a title again: "Saved Messages" for your saved messages, "Unknown" for any other chat.
+- `import` names the folder when it finds no Telegram Desktop export in it: `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
+- An HTML export plays the same audio files as the viewer. Recordings sent as `.3gp`, `.3gpp`, `.3g2` or `.amr` files get an audio player.
+- When `export`, `export-chat` or `export-backup` cannot write its output, the error names the path you gave, not a temporary file, and `export-chat` says again what kind of error it was, such as `PermissionError`.
+- The demo archive shows its chat folders as tabs without a `migrate` first.
+- The storage size in the statistics is the size of everything in `BACKUP_PATH` again, database file included. A backup, gap-fill, the daily job of the viewer and a refresh now all give the same figure.
+- After you restore a SQLite database to the same path, `migrate` records the restored file, and the viewer stops warning that it reads a different database. A database at a different path still gets the warning.
+- A refused `EVENT_WEBHOOK_URL` no longer adds a second warning about `ENABLE_LISTENER`.
+- `LOG_FORMAT` is not a setting. It never changed anything, so it is gone from the list of settings. If you have it set, it is ignored.
+- `LOG_LEVEL` is listed as a setting of the backup only. The viewer always logs at `INFO`, as in 9.x, and says nothing about the value.
+- On Windows, the program stops when its launcher is forced to stop, so it no longer keeps the port and the database open.
