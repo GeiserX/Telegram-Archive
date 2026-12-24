@@ -1437,7 +1437,6 @@ fn direct_run_warns_once_before_a_folder_error() {
 fn both_ways_to_start_report_the_warnings_that_apply() {
     use ta_config::v10::{Loaded, Role};
     let mut f = Fixture::new(&BAD_URLS);
-    f.set("ENABLE_LISTENER", "false");
     f.set("DATABASE_URL", "sqlite:///archive.db");
     f.set("DB_TYPE", "postgresql");
     let loaded = Loaded::read(Role::Backup, f.values.clone(), None, true);
@@ -1468,10 +1467,9 @@ fn both_ways_to_start_report_the_warnings_that_apply() {
                 [
                     count(URL_WARNINGS[0]),
                     count(URL_WARNINGS[1]),
-                    count("EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER"),
                     count("DATABASE_URL overrides the conflicting DB_TYPE"),
                 ],
-                [capture, capture, capture, database],
+                [capture, capture, database],
                 "{args:?}: {stderr}"
             );
         }

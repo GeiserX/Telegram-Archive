@@ -374,12 +374,20 @@ class RoleDifferences(Case):
 
     def test_shared_settings_are_checked_by_both_roles(self):
         for role, env in (("backup", self.backup_env()), ("viewer", self.viewer_env())):
-            result = self.config(["check"], dict(env, LOG_LEVEL="loud"), role=role)
+            result = self.config(["check"], dict(env, DATABASE_TIMEOUT="loud"), role=role)
             self.assertEqual(result.code, 0, f"{role}: {result.text}")
-            self.assertIn("LOG_LEVEL is invalid. Using INFO.", result.out, role)
+            self.assertIn("DATABASE_TIMEOUT is invalid. Using 60.", result.out, role)
             result = self.config(["check"], dict(env, DB_ECHO="1"), role=role)
             self.assertEqual(result.code, 1, f"{role}: {result.text}")
             self.assertIn("DB_ECHO", result.out, role)
+
+    def test_only_the_backup_reads_log_level(self):
+        result = self.config(["check"], self.backup_env(LOG_LEVEL="loud"))
+        self.assertEqual(result.code, 0, result.text)
+        self.assertIn("LOG_LEVEL is invalid. Using INFO.", result.out)
+        result = self.config(["check"], self.viewer_env(LOG_LEVEL="loud"), role="viewer")
+        self.assertEqual(result.code, 0, result.text)
+        self.assertNotIn("LOG_LEVEL", result.text)
 
     def test_show_all_lists_only_the_settings_of_the_role(self):
         table = self.docs()

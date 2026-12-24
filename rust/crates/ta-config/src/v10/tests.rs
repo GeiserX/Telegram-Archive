@@ -612,6 +612,64 @@ fn filter_override_warnings_follow_each_account() {
     );
 }
 
+/// The listener delivers the webhook, so a webhook that is off needs none.
+#[test]
+fn only_a_valid_webhook_asks_for_the_listener() {
+    let warnings = |url: &str| -> Vec<String> {
+        read(
+            Role::Backup,
+            &[
+                ("ENABLE_LISTENER", "false"),
+                ("EVENT_WEBHOOK_ENABLED", "true"),
+                ("EVENT_WEBHOOK_URL", url),
+            ],
+        )
+        .report
+        .warnings
+        .into_iter()
+        .filter(|warning| warning.contains("EVENT_WEBHOOK"))
+        .collect()
+    };
+    assert_eq!(
+        warnings("ftp://x"),
+        ["EVENT_WEBHOOK_URL requires an HTTP(S) hostname - event webhook disabled"]
+    );
+    assert_eq!(
+        warnings("https://hook.invalid/x"),
+        ["EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER to deliver live events."]
+    );
+}
+
+/// Previews of 10.0 listed LOG_FORMAT, and nothing read it.
+#[test]
+fn a_leftover_log_format_is_silent() {
+    assert!(super::registry::lookup("LOG_FORMAT").is_none());
+    for role in [Role::Backup, Role::Viewer] {
+        let said = |values: &[(&str, &str)]| {
+            let report = read(role, values).report;
+            (report.errors, report.warnings)
+        };
+        assert_eq!(said(&[("LOG_FORMAT", "json")]), said(&[]));
+    }
+}
+
+/// Compose gives LOG_LEVEL to both services, and the viewer never reads it.
+#[test]
+fn log_level_is_silent_on_the_viewer() {
+    assert!(super::registry::lookup("LOG_LEVEL").unwrap().backup_only);
+    for level in ["", "INFO", "ERROR", "nope", "DEBUG # verbose"] {
+        let values = [("LOG_LEVEL", level), ("ALLOW_ANONYMOUS_VIEWER", "true")];
+        let viewer = read(Role::Viewer, &values);
+        assert!(viewer.config().is_some(), "{level}");
+        let (mut out, mut err) = (vec![], vec![]);
+        let args = ["check", "--strict"].map(str::to_owned);
+        let code = super::commands::run(&args, &viewer.report, &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!((code, err), (0, vec![]), "{level}: {out}");
+        assert!(!out.contains("LOG_LEVEL"), "{level}: {out}");
+    }
+}
+
 #[test]
 fn an_event_that_older_versions_reject_gets_a_rollback_hint() {
     let hints = |events| {

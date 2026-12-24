@@ -725,10 +725,42 @@ enum Player {
     Audio,
     Video,
 }
+/// The audio types of Python's `mimetypes` in 9.x, by lower-case extension.
+/// The viewer serves these files with them, and the export draws a player.
+pub fn audio_type(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "3gp" | "3gpp" => "audio/3gpp",
+        "3g2" | "3gpp2" => "audio/3gpp2",
+        "aac" | "adts" | "ass" | "loas" => "audio/aac",
+        "au" | "snd" => "audio/basic",
+        "flac" => "audio/flac",
+        "mka" => "audio/matroska",
+        "mp2" | "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "weba" => "audio/webm",
+        "aif" | "aifc" | "aiff" => "audio/x-aiff",
+        "m4a" => "audio/x-m4a",
+        "ra" => "audio/x-pn-realaudio",
+        _ => return None,
+    })
+}
+
 fn player(kind: &str, media: &Value, enabled: bool) -> Option<Player> {
     let name = nonempty(&media["file_name"]).unwrap_or(string(&media["file_path"]));
-    let mime = mime_guess::from_path(name)
-        .first_raw()
+    // Only a voice note or a file: a video can be named .3gp too.
+    let audio = matches!(kind, "voice" | "file")
+        .then(|| Path::new(name).extension()?.to_str())
+        .flatten()
+        .map(str::to_ascii_lowercase)
+        .and_then(|extension| match extension.as_str() {
+            // Telethon registers this one, so only the 9.x backup image has it.
+            "amr" => Some("audio/amr"),
+            other => audio_type(other),
+        });
+    let mime = audio
+        .or_else(|| mime_guess::from_path(name).first_raw())
         .unwrap_or(string(&media["mime_type"]));
     if mime == "image/svg+xml" {
         return None;

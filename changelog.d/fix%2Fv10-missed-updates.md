@@ -1,0 +1,2 @@
+- After a lost connection to Telegram, the listener stores the messages of supergroups and channels that arrived in the meantime, and their webhooks fire. Before, it could start at the newest message of such a chat and skip the ones before it until the next backup.
+- With many channels, live messages of private chats and basic groups no longer wait until every channel was checked, and the listener no longer checks all idle channels again every 30 seconds. As in 9.x, it checks a channel after 15 minutes without an update.

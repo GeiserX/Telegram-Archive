@@ -4,6 +4,7 @@
 mod formatting;
 mod media;
 pub use formatting::{Formatting, archive_json};
+pub use media::archive_size;
 mod store;
 
 use chrono::NaiveDateTime;
@@ -337,6 +338,8 @@ pub trait Client {
 pub struct Archive {
     db: Database,
     media: PathBuf,
+    /// The folder whose size the statistics give.
+    storage: PathBuf,
     account: i32,
     owner: i64,
     deduplicate: bool,
@@ -407,6 +410,7 @@ fn still_busy(why: impl std::fmt::Display) {
 pub struct Running {
     db: Database,
     media: PathBuf,
+    storage: PathBuf,
     account: i32,
     runtime: Option<tokio::runtime::Handle>,
     stamp: Option<String>,
@@ -422,7 +426,7 @@ impl Running {
         if !self.walked {
             return Ok(());
         }
-        Archive::statistics(&self.db, self.account, &self.media, clock).await
+        Archive::statistics(&self.db, self.account, &self.storage, &self.media, clock).await
     }
 
     /// The backup is over. A flag that cannot be cleared never fails it.
@@ -544,6 +548,7 @@ impl Archive {
         let account = Tx::resolve(&db, owner, index, label).await?;
         Ok(Self {
             db,
+            storage: media.clone(),
             media,
             owner,
             account,
@@ -571,6 +576,13 @@ impl Archive {
     /// 320 px still is saved. None means `<media>/.thumbs`.
     pub fn thumbnail_cache(mut self, dir: Option<PathBuf>) -> Self {
         self.thumbnail_cache = dir;
+        self
+    }
+
+    /// BACKUP_PATH. The statistics give the size of everything in it, as
+    /// [archive_size] does. Without it they give the size of the media folder.
+    pub fn backup_path(mut self, dir: PathBuf) -> Self {
+        self.storage = std::path::absolute(&dir).unwrap_or(dir);
         self
     }
 
@@ -613,6 +625,7 @@ impl Archive {
         let mut running = Running {
             db: self.db.clone(),
             media: self.media.clone(),
+            storage: self.storage.clone(),
             account: self.account,
             runtime: tokio::runtime::Handle::try_current().ok(),
             stamp: None,

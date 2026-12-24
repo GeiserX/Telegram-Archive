@@ -112,7 +112,7 @@ async fn exchange(backup: Backup<'_>, body: Vec<u8>) -> Result<Option<LoginToken
             .map(Some)
             .map_err(|_| Error::Protocol),
         Ok(Err(e)) if e.is("SESSION_PASSWORD_NEEDED") => Ok(None),
-        Ok(Err(e)) => Err(e.into()),
+        Ok(Err(e)) => Err(backup.login_error(e)),
         Err(_) => Err(Error::Disconnected),
     }
 }

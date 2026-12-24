@@ -345,7 +345,6 @@ fn roles_are_classified() {
         "VIEWER_HOST",
         "VIEWER_PORT",
         "THUMBNAIL_CACHE_DIR",
-        "LOG_LEVEL",
         "TZ",
     ] {
         let row = lookup(name).unwrap();

@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-backup = { path = "../ta-backup" }
 ta-config = { path = "../ta-config" }
 ta-clock = { path = "../ta-clock" }
 axum = "0.8"

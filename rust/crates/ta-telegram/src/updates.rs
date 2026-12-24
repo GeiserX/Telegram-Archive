@@ -1,5 +1,7 @@
-use crate::{Backup, ChannelState, Error, PeerId, Result, retry::Call, store::Store, tl};
-use grammers_client::sender::UpdatesReceiver;
+use crate::{
+    Backup, ChannelState, Error, PeerId, Result, receiver::UpdatesReceiver, retry::Call,
+    store::Store, tl,
+};
 use grammers_session::{
     Session,
     types::{UpdateState, UpdatesState},
@@ -1192,6 +1194,7 @@ impl Listener<'_> {
                 }
                 Ok(None) => attempts.answered(),
                 Err(error) => {
+                    attempts.because(self.backup.cause(&error));
                     let error = self.backup.read_error(error);
                     let lost = matches!(error, Error::Disconnected);
                     attempts.wait(error, lost).await?;
