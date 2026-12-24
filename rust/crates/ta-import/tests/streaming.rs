@@ -585,6 +585,42 @@ fn a_chat_without_a_name_key_gets_a_title() {
     }
 }
 
+/// Our own "Unknown" gives way to the name of a later export. A name never
+/// gives way to it, or to another export's name for a person.
+#[test]
+fn a_later_name_replaces_only_our_own_placeholder() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = MemoryStore::default();
+    let options = Options {
+        account_id: 2,
+        merge: true,
+        ..Default::default()
+    };
+    for (n, (name, stored)) in [
+        ("", "Unknown"),
+        (r#""name":"  ","#, "Unknown"),
+        (r#""name":null,"#, "Unknown"),
+        (r#""name":"Real","#, "Real"),
+        ("", "Real"),
+        (r#""name":"Other","#, "Real"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = message(1 + n as i64);
+        fs::write(
+            root.join("result.json"),
+            format!(r#"{{{name}"id":14,"type":"personal_chat","messages":[{text}]}}"#),
+        )
+        .unwrap();
+        import(&mut db, root, &root.join("media"), &options).unwrap();
+        let names = db.chat_names(key(14)).unwrap().unwrap();
+        assert_eq!(names.first_name.as_deref(), Some(stored), "{name}");
+        assert_eq!(names.title, None);
+    }
+}
+
 /// The text of 9.x (telegram_import.py:910), with the folder of the user.
 #[test]
 fn a_folder_without_an_export_is_named() {

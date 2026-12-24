@@ -593,9 +593,12 @@ impl Catalog {
     ) -> std::result::Result<ScanEnd, CaptureError> {
         // A new miss pays for one scan. Previously suppressed IDs can recover
         // in that same pass. A migration only matches its marked channel ID.
+        // A number that is found, also under another form, is settled, as in
+        // 9.16.2: the scan must not add a second chat for it.
         let candidates: Ids = wanted
             .iter()
             .copied()
+            .filter(|id| !self.peers.contains_key(id))
             .flat_map(peer_forms)
             .chain(additions.iter().copied())
             .collect();
@@ -1416,6 +1419,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 9.16.2 keeps the chat that the session knows, also when the scan for
+    /// another entry meets a chat with the number exactly as written.
+    #[tokio::test]
+    async fn a_scan_for_another_entry_adds_no_second_chat_for_a_corrected_number() {
+        let cfg = Config::from_map([("CHAT_IDS", "7,8")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        let session = Direct {
+            known: Some(Ids::from([-7])),
+            hidden: Ids::from([-7]),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        catalog.resolve(&scope);
+        let wanted = direct_forms(&session, &mut catalog, &scope.chat_ids)
+            .await
+            .unwrap();
+        let source = Script::default();
+        source.pages.borrow_mut().push_back(Ok(user_page(7, true)));
+        source.pages.borrow_mut().push_back(Ok(user_page(8, false)));
+        let store = store().await;
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 10)
+            .await;
+        assert!(source.pages.borrow().is_empty(), "the scan must read both");
+        let seen: Ids = [false, true]
+            .into_iter()
+            .flat_map(|archived| catalog.list(archived, &scope))
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(seen, Ids::from([-7, 8]));
+        assert_eq!(catalog.primary, Ids::from([-7, 8]));
     }
 
     #[tokio::test]
