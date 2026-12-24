@@ -917,17 +917,19 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
     // One subscription, and the record.
     assert_eq!(count(&file).await, 11);
 
+    // The push mode, the login mode and the address.
     let (child, lines) = start();
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(count(&file).await, 10);
     stop(child, "-KILL");
 
     let (child, lines) = start();
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
     let cleared = " - telegram_archive.web.main - INFO - \
          Cleared 1 stored push subscriptions at start. \
          Browsers subscribe again when the app is opened.";
-    assert!(lines[0].ends_with(cleared), "{lines:?}");
+    let logged = lines.iter().any(|line| line.ends_with(cleared));
+    assert!(logged, "{lines:?}");
     assert_eq!(count(&file).await, 0);
 
     // A download that is still open when the stop gives up on it does not make
@@ -962,7 +964,7 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
     stop_during_download(child, &lines);
     assert_eq!(count(&file).await, 11);
     let (mut child, mut lines) = start();
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(count(&file).await, 10);
     for change in [
         "UPDATE viewer_accounts SET password_hash = 'y' WHERE username = 'reader'",
@@ -972,7 +974,7 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
         assert_eq!(count(&file).await, 11);
         sql(&file, change).await;
         (child, lines) = start();
-        assert_eq!(lines.len(), 2, "{change}: {lines:?}");
+        assert_eq!(lines.len(), 4, "{change}: {lines:?}");
         assert_eq!(count(&file).await, 0, "{change}");
         sql(&file, SUBSCRIBE).await;
     }
@@ -1139,6 +1141,6 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
     // Nothing was cleared: the subscription stays, the record is used up.
     let (viewer, lines) = start(0);
     assert!(viewer.is_some());
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(count(&file).await, 10);
 }
