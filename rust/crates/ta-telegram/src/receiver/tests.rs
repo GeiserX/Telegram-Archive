@@ -1,8 +1,11 @@
 use super::*;
-use crate::tl::{
-    Identifiable, Serializable,
-    enums::{Message, Peer},
-    functions::updates::GetDifference,
+use crate::{
+    Backup, Retry,
+    tl::{
+        Identifiable, Serializable,
+        enums::{Message, Peer},
+    },
+    updates::Inbox,
 };
 use grammers_session::{
     BoxFuture,
@@ -164,9 +167,9 @@ impl World {
             && random.below(6) == 0
         {
             return Err(match random.below(3) {
-                0 if chat != ACCOUNT => Failed(500, "INTERNAL"),
+                0 => Failed(500, "INTERNAL"),
                 1 => Failed(400, "PERSISTENT_TIMESTAMP_INVALID"),
-                _ => Failed(420, "FLOOD_WAIT_1"),
+                _ => Failed(420, "FLOOD_WAIT_4"),
             });
         }
         Ok(())
@@ -320,8 +323,14 @@ impl Wire for Server {
     }
 }
 
-/// A receiver that stored `saved`, and the server's `newest`, by chat.
-async fn start(chats: &[(i64, i32, i32)]) -> (UpdatesReceiver, Arc<Mutex<World>>) {
+type Setup = (
+    Arc<ErasedSession>,
+    mpsc::Receiver<UpdatesLike>,
+    Arc<Mutex<World>>,
+);
+
+/// The positions that we stored, and the server's newest ones, by chat.
+async fn setup(chats: &[(i64, i32, i32)]) -> Setup {
     let session = erase(Arc::new(MemorySession::default()));
     let (tx, rx) = mpsc::channel(10_000);
     let mut state = UpdatesState {
@@ -350,15 +359,22 @@ async fn start(chats: &[(i64, i32, i32)]) -> (UpdatesReceiver, Arc<Mutex<World>>
         .set_update_state(UpdateState::All(state))
         .await
         .unwrap();
-    let world = Arc::new(Mutex::new(world));
-    let config = UpdatesConfiguration { catch_up: true };
-    let receiver = UpdatesReceiver::create(Server(world.clone()), session, rx, config).await;
+    (session, rx, Arc::new(Mutex::new(world)))
+}
+
+const CATCH_UP: UpdatesConfiguration = UpdatesConfiguration { catch_up: true };
+
+async fn start(chats: &[(i64, i32, i32)]) -> (UpdatesReceiver, Arc<Mutex<World>>) {
+    let (session, rx, world) = setup(chats).await;
+    let receiver = UpdatesReceiver::create(Server(world.clone()), session, rx, CATCH_UP).await;
     (receiver.unwrap(), world)
 }
 
 /// Longer than a loaded machine needs for an answer, and than the half second
 /// that a gap may take to close.
 const QUIET: u64 = 1500;
+/// The same after a server error.
+const PAUSED: u64 = 4000;
 
 /// Every message until nothing comes for this long.
 async fn drain(receiver: &mut UpdatesReceiver, quiet: u64) -> Vec<(i64, i32)> {
@@ -455,6 +471,29 @@ async fn an_idle_channel_is_not_asked_again_at_the_servers_timeout() {
     assert_eq!(world.lock().unwrap().asked, [(1, 10)]);
 }
 
+/// The second gap opens before the first one is due.
+#[tokio::test]
+async fn two_gaps_close_after_half_a_second_each() {
+    for pair in [[1, 2], [1, ACCOUNT], [ACCOUNT, 1]] {
+        let (mut receiver, world) = start(&[(ACCOUNT, 5, 5), (1, 10, 10), (2, 10, 10)]).await;
+        drain(&mut receiver, QUIET).await;
+        let mut got = Vec::new();
+        for chat in pair {
+            {
+                let mut world = world.lock().unwrap();
+                world.post(chat);
+                let post = world.post(chat);
+                world.send(vec![post]);
+            }
+            got.extend(drain(&mut receiver, 200).await);
+        }
+        got.extend(drain(&mut receiver, QUIET).await);
+        let first = |chat| if chat == ACCOUNT { 6 } else { 11 };
+        let all = pair.map(|chat| [(chat, first(chat)), (chat, first(chat) + 1)]);
+        assert_eq!(got, all.concat());
+    }
+}
+
 #[tokio::test]
 async fn private_messages_pass_between_two_channel_differences() {
     let chats: Vec<_> = (1..=50).map(|id| (id, 10, 11)).collect();
@@ -501,7 +540,7 @@ async fn an_update_of_a_waiting_channel_comes_once_and_survives_an_error() {
             world.send(vec![post]);
             world.fail.extend(error.map(|error| (1, error)));
         }
-        assert_eq!(drain(&mut receiver, QUIET).await, [(1, 11), (1, 12)]);
+        assert_eq!(drain(&mut receiver, PAUSED).await, [(1, 11), (1, 12)]);
         assert_eq!(world.lock().unwrap().asked, asked);
     }
     // The channel turned private: its position goes, the live message stays.
@@ -527,7 +566,7 @@ async fn an_error_ends_only_its_channel(code: i32, name: &'static str, kept: Opt
         let post = world.post(ACCOUNT);
         world.send(vec![post]);
     }
-    let got = drain(&mut receiver, QUIET).await;
+    let got = drain(&mut receiver, PAUSED).await;
     assert_eq!(got, [(ACCOUNT, 6), (2, 11)], "{name}");
     let asked = world.lock().unwrap().asked.clone();
     assert_eq!(asked, [(ACCOUNT, 5), (1, 10), (2, 10)], "{name}");
@@ -619,7 +658,7 @@ async fn a_failing_channel(code: i32, name: &'static str) -> usize {
     };
     if code != 420 {
         let all: Vec<_> = (12..=43).map(|id| (1, id)).collect();
-        assert_eq!(drain(&mut receiver, QUIET).await, all);
+        assert_eq!(drain(&mut receiver, PAUSED).await, all);
     }
     assert_eq!(
         position(&receiver, 1),
@@ -630,11 +669,10 @@ async fn a_failing_channel(code: i32, name: &'static str) -> usize {
 
 #[tokio::test]
 async fn a_failing_channel_holds_back_no_other_chat_and_is_not_asked_in_a_loop() {
-    // One request for each half second in which a gap stays open. A machine
-    // under load can only make them fewer.
+    // One request in two seconds. A machine under load makes them fewer.
     let started = std::time::Instant::now();
     let asked = a_failing_channel(503, "Timeout").await;
-    let most = started.elapsed().as_millis() as usize / 500 + 1;
+    let most = started.elapsed().as_millis() as usize / 2000 + 1;
     assert!((2..=most).contains(&asked), "{asked} requests");
     // Telegram told us to wait, so there is no second one.
     assert_eq!(a_failing_channel(420, "FLOOD_WAIT_300").await, 1);
@@ -662,17 +700,9 @@ async fn a_flood_wait_stops_the_requests_of_all_channels() {
 
 #[tokio::test]
 async fn an_error_of_the_account_holds_back_no_channel() {
-    for (code, name, tries) in [
-        (420, "FLOOD_WAIT_300", 0),
-        (400, "SOMETHING_NEW", 0),
-        (500, "INTERNAL", TRIES),
-    ] {
+    for (code, name) in [(420, "FLOOD_WAIT_300"), (400, "SOMETHING_NEW")] {
         let (mut receiver, world) = start(&[(ACCOUNT, 5, 6), (1, 10, 11)]).await;
         world.lock().unwrap().down.insert(ACCOUNT, (code, name));
-        // The caller waits after each of these errors.
-        for _ in 0..tries {
-            assert!(receiver.next().await.is_err_and(|e| e.is(name)));
-        }
         assert_eq!(drain(&mut receiver, QUIET).await, [(1, 11)], "{name}");
         let state = receiver.boxes.session_state();
         assert_eq!((state.pts, state.date, state.seq), (5, 1, 0), "{name}");
@@ -687,6 +717,124 @@ async fn an_error_of_the_account_holds_back_no_channel() {
         let got = drain(&mut receiver, QUIET).await;
         assert_eq!(got, [(ACCOUNT, 6), (ACCOUNT, 7)], "{name}");
     }
+}
+
+/// The listener keeps its own count of failures, here with one retry. It also
+/// drops the wait for a batch all the time.
+#[tokio::test]
+async fn server_errors_of_the_account_do_not_end_the_listener() {
+    let (session, rx, world) = setup(&[(ACCOUNT, 5, 6), (1, 10, 11)]).await;
+    let down = (-500, "No workers running");
+    world.lock().unwrap().down.insert(ACCOUNT, down);
+    let server = Server(world.clone());
+    let backup = Backup {
+        wire: &server,
+        session: &*session,
+        retry: Retry::quick(1, Duration::from_millis(1)),
+        account: None,
+    };
+    let mut listener = Inbox::attach(&mut Some(Inbox::new(rx)), backup, |rx| {
+        UpdatesReceiver::create(server.clone(), session.clone(), rx, CATCH_UP)
+    })
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let got = loop {
+        let wait = Duration::from_millis(300);
+        if let Ok(batch) = tokio::time::timeout(wait, listener.batch()).await {
+            break ids(batch.unwrap());
+        }
+        assert!(started.elapsed().as_secs() < 60, "no batch");
+    };
+    assert_eq!(got, [(1, 11)]);
+    assert!(started.elapsed() >= PACE * TRIES);
+    let asked = world.lock().unwrap().asked.clone();
+    let (last, account) = asked.split_last().unwrap();
+    assert_eq!(*last, (1, 10));
+    assert!(account.iter().all(|a| *a == (ACCOUNT, 5)));
+    // A request that was on its way at such a drop goes out again.
+    let tries = TRIES as usize + 1;
+    assert!((tries..tries + 3).contains(&account.len()), "{asked:?}");
+}
+
+/// The notice about an unknown channel comes with its access hash while other
+/// channels wait. The listener must get that hash before the request.
+#[tokio::test]
+async fn a_new_channel_during_the_first_checks_keeps_its_hash() {
+    let (session, rx, world) = setup(&[(1, 10, 10), (2, 10, 10)]).await;
+    let server = Server(world.clone());
+    let backup = Backup {
+        wire: &server,
+        session: &*session,
+        retry: Retry::ONCE,
+        account: None,
+    };
+    let mut listener = Inbox::attach(&mut Some(Inbox::new(rx)), backup, |rx| {
+        UpdatesReceiver::create(server.clone(), session.clone(), rx, CATCH_UP)
+    })
+    .await
+    .unwrap();
+    {
+        let mut world = world.lock().unwrap();
+        world.pts.insert(3, 70);
+        let chat = types::ChannelForbidden {
+            broadcast: true,
+            megagroup: false,
+            monoforum: false,
+            id: 3,
+            access_hash: 300,
+            title: "Demo".into(),
+            until_date: None,
+        };
+        let notice = envelope(vec![too_long(3, Some(68))], vec![], vec![chat.into()]);
+        world.push.as_ref().unwrap().try_send(notice).unwrap();
+    }
+    // The tasks between the socket and the receiver pass it on.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut got = Vec::new();
+    let wait = Duration::from_millis(QUIET);
+    while let Ok(batch) = tokio::time::timeout(wait, listener.batch()).await {
+        got.extend(ids(batch.unwrap()));
+        listener.ack().await.unwrap();
+    }
+    assert_eq!(got, [(3, 69), (3, 70)]);
+    assert_eq!(world.lock().unwrap().asked, [(1, 10), (2, 10), (3, 68)]);
+}
+
+#[tokio::test]
+async fn many_failing_channels_are_asked_slowly_with_one_warning() {
+    let mut chats: Vec<_> = (1..=20).map(|id| (id, 10, 11)).collect();
+    chats.push((ACCOUNT, 5, 5));
+    let (mut receiver, world) = start(&chats).await;
+    let down = (1..=20).map(|id| (id, (503, "Timeout")));
+    world.lock().unwrap().down.extend(down);
+    let log = ta_say::capture();
+    assert_eq!(ids(&receiver.next().await.unwrap()), []);
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    while started.elapsed() < Duration::from_millis(6500) {
+        let (sent, id) = {
+            let mut world = world.lock().unwrap();
+            let post = world.post(ACCOUNT);
+            world.send(vec![post]);
+            (Instant::now(), world.pts[&ACCOUNT])
+        };
+        assert_eq!(ids(&receiver.next().await.unwrap()), [(ACCOUNT, id)]);
+        slowest = slowest.max(sent.elapsed());
+        // Go on with the channels until the next message.
+        let more = tokio::time::timeout(Duration::from_millis(100), receiver.next()).await;
+        assert!(more.is_err(), "{more:?}");
+    }
+    assert!(slowest < Duration::from_secs(1), "{slowest:?}");
+    let asked = world.lock().unwrap().asked.len() - 1;
+    let most = started.elapsed().as_millis() as usize / 2000 + 1;
+    assert!((2..=most).contains(&asked), "{asked} requests");
+    let line = "WARNING - telegram_archive.listener - Could not get the missed updates of at least one channel: Telegram RPC 503; asking again after its next update, or in 15 minutes";
+    assert_eq!(log.take(), [line]);
+    // The pause ended no channel.
+    let all: Vec<_> = (1..=20).collect();
+    assert_eq!(receiver.waiting(&all).len(), 20 - asked);
+    assert!(all.iter().all(|&id| position(&receiver, id) == Some(10)));
 }
 
 #[tokio::test]
@@ -742,6 +890,8 @@ async fn play(seed: u64) {
             world.lock().unwrap().stir();
         } else if round == 60 {
             // End with one last message in each chat, without failures.
+            receiver.account_flood = Flood::default();
+            receiver.channel_flood = Flood::default();
             let mut world = world.lock().unwrap();
             world.random = None;
             for (chat, ..) in &chats {
@@ -749,8 +899,7 @@ async fn play(seed: u64) {
                 world.send(vec![post]);
             }
         }
-        // Longer than the half second that a gap may take to close.
-        let quiet = Duration::from_millis(if round < 60 { 20 } else { 2000 });
+        let quiet = Duration::from_millis(if round < 60 { 20 } else { PAUSED });
         let Ok(batch) = tokio::time::timeout(quiet, receiver.next()).await else {
             if round < 60 {
                 continue;
@@ -771,7 +920,11 @@ async fn play(seed: u64) {
     assert_eq!(seen, world.lock().unwrap().pts, "seed {seed}: all came");
     assert!(receiver.held.is_empty(), "seed {seed}");
     let asked: BTreeSet<_> = world.lock().unwrap().asked.iter().map(|a| a.0).collect();
-    assert_eq!(asked.len(), chats.len());
+    let missed = chats.iter().filter(|(_, saved, newest)| saved < newest);
+    assert!(
+        missed.map(|c| c.0).all(|id| asked.contains(&id)),
+        "seed {seed}"
+    );
 }
 
 #[tokio::test]
