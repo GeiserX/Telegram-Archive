@@ -197,25 +197,6 @@ pub(crate) async fn read(
     Ok(Json(out))
 }
 
-fn directory_size(root: PathBuf) -> i64 {
-    let mut dirs = vec![root];
-    let mut total = 0;
-    while let Some(path) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                dirs.push(entry.path());
-            } else if meta.is_file() {
-                total += meta.len() as i64;
-            }
-        }
-    }
-    total
-}
-
 /// Calculate and publish a new cache for the viewer's startup or daily job.
 /// The response contains only archive-wide figures.
 pub async fn calculate_and_store_statistics(
@@ -262,7 +243,7 @@ async fn calculate(db: &Database, storage: Option<PathBuf>) -> sqlx::Result<Valu
     // Release the database connection before walking a potentially slow mount.
     let disk_size = match storage {
         Some(path) => {
-            let size = tokio::task::spawn_blocking(move || directory_size(path))
+            let size = tokio::task::spawn_blocking(move || ta_backup::archive_size(&path) as i64)
                 .await
                 .unwrap_or(0);
             if size == 0 && media_files > 0 {

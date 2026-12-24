@@ -151,6 +151,13 @@ fn first_sight(_seen: &mut HashSet<Seen>, _path: &Path, _meta: &fs::Metadata) ->
     true
 }
 
+/// The size of the archive at `BACKUP_PATH`, media, SQLite database and
+/// everything else in it, as 9.x counts it. The backup and the viewer show
+/// the same figure because both ask here.
+pub fn archive_size(backup_path: &Path) -> u64 {
+    disk_size(backup_path, &backup_path.join("media"))
+}
+
 /// Whether a link named `name` directly in the media root is a chat folder.
 /// It mirrors the rule of `ta_export::media::readable_in`: only a link whose
 /// name is a chat id, directly in the root, may lead to another disk. Every
@@ -159,7 +166,9 @@ fn chat_folder_link(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| n.parse::<i64>().is_ok())
 }
 
-pub(super) fn disk_size(root: &Path) -> u64 {
+/// The size of the files under `root`. `media` is the media folder, `root`
+/// itself or a folder in it, which may be a link to another disk.
+pub(super) fn disk_size(root: &Path, media: &Path) -> u64 {
     let mut seen = HashSet::new();
     let Ok(meta) = fs::metadata(root) else {
         return 0;
@@ -170,10 +179,10 @@ pub(super) fn disk_size(root: &Path) -> u64 {
     if let Some(id) = id_of(root, &meta) {
         seen.insert(id);
     }
-    walk_disk_size(root, true, &mut seen)
+    walk_disk_size(root, media, &mut seen)
 }
 
-fn walk_disk_size(dir: &Path, top: bool, seen: &mut HashSet<Seen>) -> u64 {
+fn walk_disk_size(dir: &Path, media: &Path, seen: &mut HashSet<Seen>) -> u64 {
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -187,11 +196,13 @@ fn walk_disk_size(dir: &Path, top: bool, seen: &mut HashSet<Seen>) -> u64 {
             } else if kind.is_dir() {
                 let meta = entry.metadata().ok()?;
                 seen.insert(id_of(&path, &meta)?)
-                    .then(|| walk_disk_size(&path, false, seen))
-            } else if kind.is_symlink() && top && chat_folder_link(&entry.file_name()) {
+                    .then(|| walk_disk_size(&path, media, seen))
+            } else if kind.is_symlink()
+                && (path == media || dir == media && chat_folder_link(&entry.file_name()))
+            {
                 let meta = fs::metadata(&path).ok()?;
                 (meta.is_dir() && seen.insert(id_of(&path, &meta)?))
-                    .then(|| walk_disk_size(&path, false, seen))
+                    .then(|| walk_disk_size(&path, media, seen))
             } else {
                 None
             }
@@ -1041,7 +1052,34 @@ mod tests {
         std::os::unix::fs::symlink(&linked, media.join("44")).unwrap();
         // Arbitrary file links must stay excluded (confinement).
         std::os::unix::fs::symlink(&outside, media.join("10").join("escape.bin")).unwrap();
-        assert_eq!(disk_size(&media), (2 * MIB) as u64);
+        assert_eq!(disk_size(&media, &media), (2 * MIB) as u64);
+    }
+
+    /// 9.x walks BACKUP_PATH, so the SQLite file counts too. The media folder
+    /// and a chat folder can be on another disk, and no other link is followed.
+    #[cfg(unix)]
+    #[test]
+    fn archive_size_counts_the_database_and_linked_media() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let [backup, disk, chat, other] =
+            ["backup", "disk", "chat", "other"].map(|name| dir.path().join(name));
+        for folder in [&backup, &disk.join("10"), &chat, &other] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(backup.join("telegram_backup.db"), [0; 1000]).unwrap();
+        fs::write(disk.join("10/a.bin"), [0; 200]).unwrap();
+        fs::write(chat.join("b.bin"), [0; 30]).unwrap();
+        fs::write(other.join("c.bin"), [0; 4]).unwrap();
+        symlink(&chat, disk.join("44")).unwrap();
+        symlink(&other, disk.join("avatars")).unwrap();
+        symlink(&other, backup.join("45")).unwrap();
+        symlink(&disk, backup.join("media")).unwrap();
+        assert_eq!(archive_size(&backup), 1230);
+        fs::remove_file(backup.join("media")).unwrap();
+        fs::rename(&disk, backup.join("media")).unwrap();
+        assert_eq!(archive_size(&backup), 1230);
+        assert_eq!(archive_size(&dir.path().join("absent")), 0);
     }
 
     #[cfg(unix)]
@@ -1056,7 +1094,7 @@ mod tests {
         fs::write(target.join("a.bin"), vec![1u8; MIB]).unwrap();
         std::os::unix::fs::symlink(&target, media.join("44")).unwrap();
         std::os::unix::fs::symlink(&target, media.join("45")).unwrap();
-        assert_eq!(disk_size(&media), MIB as u64);
+        assert_eq!(disk_size(&media, &media), MIB as u64);
     }
 
     #[cfg(unix)]
@@ -1072,7 +1110,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, media.join("44")).unwrap();
         std::os::unix::fs::symlink(&target, target.join("self_loop")).unwrap();
         std::os::unix::fs::symlink(&media, target.join("root_loop")).unwrap();
-        assert_eq!(disk_size(&media), MIB as u64);
+        assert_eq!(disk_size(&media, &media), MIB as u64);
     }
 
     #[cfg(unix)]
@@ -1095,7 +1133,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, media.join("avatars")).unwrap();
         // A numeric link in the root is a linked chat folder and still counts.
         std::os::unix::fs::symlink(&linked, media.join("-1001")).unwrap();
-        assert_eq!(disk_size(&media), (2 * MIB) as u64);
+        assert_eq!(disk_size(&media, &media), (2 * MIB) as u64);
     }
 
     #[cfg(unix)]
@@ -1106,7 +1144,7 @@ mod tests {
         fs::create_dir_all(media.join("10")).unwrap();
         fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
         std::os::unix::fs::symlink(dir.path().join("gone"), media.join("44")).unwrap();
-        assert_eq!(disk_size(&media), 100);
+        assert_eq!(disk_size(&media, &media), 100);
     }
 
     #[cfg(unix)]
@@ -1145,7 +1183,7 @@ mod tests {
             media.join("11").join("a.bin"),
         )
         .unwrap();
-        assert_eq!(disk_size(&media), 100);
+        assert_eq!(disk_size(&media, &media), 100);
     }
 
     // A directory junction needs no privilege, unlike a directory symlink, so
@@ -1178,6 +1216,6 @@ mod tests {
         junction(&media.join("45"), &linked);
         junction(&media.join("avatars"), &outside);
         junction(&media.join("10").join("sub"), &outside);
-        assert_eq!(disk_size(&media), 300);
+        assert_eq!(disk_size(&media, &media), 300);
     }
 }
