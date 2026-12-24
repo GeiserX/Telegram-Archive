@@ -95,12 +95,14 @@ impl<'a> openidconnect::AsyncHttpClient<'a> for Discovery {
 
     fn call(&'a self, request: HttpRequest) -> Self::Future {
         // Only the signing keys come through here. A provider that signs with
-        // the client secret can publish a document without `keys`: that is an
-        // empty key set. `keys` of another type stays an error.
+        // the client secret can publish `{}`: that is an empty key set. Any
+        // other document without `keys`, such as an error page, stays an
+        // error and does not replace the keys read before.
         Box::pin(async move {
             let mut response = self.send(request).await?;
-            if serde_json::from_slice::<Value>(response.body())
-                .is_ok_and(|set| set.is_object() && set.get("keys").is_none())
+            if response.status() == http::StatusCode::OK
+                && serde_json::from_slice::<HashMap<String, Value>>(response.body())
+                    .is_ok_and(|set| set.is_empty())
             {
                 *response.body_mut() = br#"{"keys":[]}"#.to_vec();
             }
