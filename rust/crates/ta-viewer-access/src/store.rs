@@ -2,7 +2,7 @@
 //! SQLite use the archive's UTC, space-separated datetime representation.
 use super::{Config, Failure, Identity, RequestInfo, log, now};
 
-use sqlx::Error;
+use sqlx::{ConnectOptions, Connection, Error};
 use std::time::Duration;
 use ta_db::Database;
 use tokio::time::{Instant, timeout};
@@ -39,6 +39,34 @@ pub(super) struct Waits {
     away: Option<String>,
 }
 
+/// When PostgreSQL last answered a new connection. The pool cannot tell: its
+/// open connections to a paused server look alive. Logins that wait together
+/// share one attempt at a time and its answer.
+#[derive(Default)]
+pub(super) struct Probe(tokio::sync::Mutex<Option<Instant>>);
+
+impl Probe {
+    /// Return once PostgreSQL has answered after this call. It may also refuse
+    /// the connection, such as with too many clients. A server that starts or
+    /// stops (class 57P) is not there.
+    async fn answered(&self, pool: &sqlx::PgPool) {
+        let asked = Instant::now();
+        let mut last = self.0.lock().await;
+        while last.is_none_or(|at| at < asked) {
+            let there = match pool.connect_options().connect().await {
+                Ok(conn) => conn.close().await.is_ok(),
+                Err(Error::Database(e)) => !e.code().is_some_and(|code| code.starts_with("57P")),
+                Err(_) => false,
+            };
+            if there {
+                *last = Some(Instant::now());
+            } else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
 impl Waits {
     pub(super) fn new(db: &Database) -> Self {
         Self {
@@ -47,38 +75,43 @@ impl Waits {
         }
     }
 
-    /// The first step of a password or share login, which only reads. While
-    /// PostgreSQL is away it waits no longer than a session lookup does. The
-    /// time cut off here stays for the steps after it. SQLite keeps the whole
-    /// wait: its file is there, and a lock that ends in time lets the login
-    /// be stored.
+    /// The first step of a password or share login, which only reads. While no
+    /// connection to PostgreSQL can be made it waits no longer than a session
+    /// lookup does. A PostgreSQL that is only slow or busy gets the whole wait,
+    /// and so does SQLite: its file is there, and a lock that ends in time lets
+    /// the login be stored.
     pub(super) async fn first<T, W: Future<Output = Result<T, Error>>>(
         &mut self,
         db: &Database,
+        probe: &Probe,
         read: impl Fn() -> W,
     ) -> Result<T, Failure> {
-        let Database::Postgres(_) = db else {
+        let Database::Postgres(pool) = db else {
             return self.step(read()).await;
         };
-        let later = self.left.saturating_sub(super::LOOKUP_DEADLINE);
-        self.left -= later;
+        let half = super::LOOKUP_DEADLINE / 2;
         // The pool doubles its pause between two attempts to connect: 2.5 s
         // after the first one it would sleep past the limit. A second read
         // starts with short pauses again, so a short outage ends in time.
         let again = async {
-            tokio::time::sleep(super::LOOKUP_DEADLINE / 2).await;
+            tokio::time::sleep(half).await;
             read().await
         };
-        let result = self
-            .step(async {
-                tokio::select! {
-                    done = read() => done,
-                    done = again => done,
-                }
-            })
-            .await;
-        self.left += later;
-        result
+        let away = async {
+            tokio::time::sleep(half).await;
+            if timeout(half, probe.answered(pool)).await.is_ok() {
+                std::future::pending::<()>().await;
+            }
+            Err(Error::PoolTimedOut)
+        };
+        self.step(async {
+            tokio::select! {
+                done = read() => done,
+                done = again => done,
+                gone = away => gone,
+            }
+        })
+        .await
     }
 
     pub(super) async fn step<T>(

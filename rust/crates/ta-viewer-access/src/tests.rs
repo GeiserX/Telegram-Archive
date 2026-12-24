@@ -824,6 +824,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     let db = memory().await;
     let auth = Auth {
         reader: db.clone(),
+        probe: Default::default(),
         db,
         cfg: config(),
         attempts: Mutex::default(),
@@ -2625,6 +2626,45 @@ async fn a_login_does_not_wait_the_whole_pool_timeout_for_a_stopped_postgres() {
     }
 }
 
+/// A server that refuses a connection for a reason of its own is there, so the
+/// login waits for its read. One that starts or stops counts as away.
+#[tokio::test]
+async fn a_login_waits_for_a_postgres_that_only_refuses_more_clients() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let login = async |code: &'static str| {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = server.accept().await.unwrap();
+                let _ = client.read(&mut [0; 1024]).await;
+                let fields = format!("SFATAL\0VFATAL\0C{code}\0Mno\0\0");
+                let mut answer = vec![b'E'];
+                answer.extend((fields.len() as u32 + 4).to_be_bytes());
+                answer.extend(fields.as_bytes());
+                let _ = client.write_all(&answer).await;
+            }
+        });
+        let url = format!("postgresql://unused@127.0.0.1:{port}/unused?sslmode=disable");
+        let db = Database::Postgres(PgPoolOptions::new().connect_lazy(&url).unwrap());
+        let read = || async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            Ok::<_, sqlx::Error>(())
+        };
+        let begun = Instant::now();
+        let read = store::Waits::new(&db)
+            .first(&db, &store::Probe::default(), read)
+            .await;
+        (read.is_ok(), begun.elapsed())
+    };
+    let (full, starting) = tokio::join!(login("53300"), login("57P03"));
+    assert!(full.0, "too many clients: {full:?}");
+    assert!(
+        !starting.0 && starting.1 < LOOKUP_DEADLINE + Duration::from_secs(1),
+        "starting up: {starting:?}"
+    );
+}
+
 /// Only the first read of a login on PostgreSQL has the short limit. What it
 /// leaves of the whole wait is there for the steps after it.
 #[tokio::test(start_paused = true)]
@@ -2640,14 +2680,15 @@ async fn only_the_first_read_of_a_postgres_login_has_the_short_limit() {
         Ok::<_, sqlx::Error>(())
     };
 
+    let probe = store::Probe::default();
     let mut waits = store::Waits::new(&postgres);
-    assert!(waits.first(&postgres, || work(4)).await.is_ok());
+    assert!(waits.first(&postgres, &probe, || work(4)).await.is_ok());
     assert!(waits.step(work(25)).await.is_ok());
     assert!(waits.step(work(2)).await.is_err());
 
     let begun = tokio::time::Instant::now();
     let mut waits = store::Waits::new(&postgres);
-    assert!(waits.first(&postgres, || work(6)).await.is_err());
+    assert!(waits.first(&postgres, &probe, || work(6)).await.is_err());
     // Nothing after it asks the database.
     assert!(waits.step(work(1)).await.is_err());
     let took = begun.elapsed();
@@ -2657,7 +2698,7 @@ async fn only_the_first_read_of_a_postgres_login_has_the_short_limit() {
     );
 
     let mut waits = store::Waits::new(&sqlite);
-    assert!(waits.first(&sqlite, || work(20)).await.is_ok());
+    assert!(waits.first(&sqlite, &probe, || work(20)).await.is_ok());
 
     // The first read hangs. A second one finds PostgreSQL back.
     let reads = std::cell::Cell::new(0);
@@ -2666,7 +2707,7 @@ async fn only_the_first_read_of_a_postgres_login_has_the_short_limit() {
         work(if reads.get() == 1 { 60 } else { 1 })
     };
     let mut waits = store::Waits::new(&postgres);
-    assert!(waits.first(&postgres, read).await.is_ok());
+    assert!(waits.first(&postgres, &probe, read).await.is_ok());
 }
 
 /// PostgreSQL is back 3 s after the login. The pool alone tries to connect
@@ -2706,6 +2747,67 @@ async fn postgres_login_outlasts_a_short_outage() {
         request(&a, "/auth/token", SHARE, &[], 200),
     );
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 3);
+}
+
+/// PostgreSQL is there, but another program locks the tables of the logins, or
+/// long requests hold every connection of the pool. The logins wait for it.
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_logins_wait_for_a_slow_or_busy_server() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    logins(&db).await;
+    let busy = Duration::from_secs(9);
+    for locked in [true, false] {
+        let mut held = Vec::new();
+        let connections = if locked {
+            1
+        } else {
+            pool.options().get_max_connections()
+        };
+        for _ in 0..connections {
+            held.push(pool.begin().await.unwrap());
+        }
+        if locked {
+            sqlx::query("LOCK TABLE viewer_accounts, viewer_tokens IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *held[0])
+                .await
+                .unwrap();
+        }
+        let a = app(&db, config());
+        let login = async |path, data, status| {
+            let begun = Instant::now();
+            request(&a, path, data, &[], status).await;
+            begun.elapsed()
+        };
+        let wrong = r#"{"username":"reader","password":"wrong"}"#;
+        let (_, master, viewer, share, wrong) = tokio::join!(
+            async {
+                tokio::time::sleep(busy).await;
+                drop(held);
+            },
+            login("/api/login", MASTER, 200),
+            login("/api/login", VIEWER, 200),
+            login("/auth/token", SHARE, 200),
+            login("/api/login", wrong, 401),
+        );
+        for took in [master, viewer, share, wrong] {
+            assert!(
+                took >= busy - Duration::from_secs(1) && took < busy * 2,
+                "locked {locked}: {master:?} {viewer:?} {share:?} {wrong:?}"
+            );
+        }
+        assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 3);
+        execute!(&db, "DELETE FROM viewer_sessions");
+    }
+    db.close().await;
 }
 
 /// A SQLite archive whose write lock another program can take. A write waits

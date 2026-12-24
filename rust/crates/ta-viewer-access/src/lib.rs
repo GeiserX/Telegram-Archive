@@ -69,6 +69,7 @@ struct Auth {
     db: Database,
     // Session lookups only. See store::reader.
     reader: Database,
+    probe: store::Probe,
     cfg: Config,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     hashing: Arc<Semaphore>,
@@ -665,6 +666,7 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
     }
     let auth = Arc::new(Auth {
         reader: store::reader(&db),
+        probe: Default::default(),
         db,
         cfg,
         attempts: Mutex::default(),

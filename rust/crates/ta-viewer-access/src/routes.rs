@@ -223,7 +223,9 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     auth.attempt(&meta.ip, true, false)?;
     let db = &auth.db;
     let mut waits = store::Waits::new(db);
-    let row = waits.first(db, || store::viewer(db, username)).await;
+    let row = waits
+        .first(db, &auth.probe, || store::viewer(db, username))
+        .await;
     let db_cause = row.as_ref().err().and_then(|e| e.2.clone());
     if let Some(cause) = &db_cause {
         crate::log::warn(format_args!(
@@ -303,7 +305,9 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
     auth.attempt(&meta.ip, true, true)?;
     let db = &auth.db;
     let mut waits = store::Waits::new(db);
-    let candidates = waits.first(db, || store::candidates(db)).await?;
+    let candidates = waits
+        .first(db, &auth.probe, || store::candidates(db))
+        .await?;
     let matched = auth
         .verify(move || {
             candidates.into_iter().find(|(_, salt, hash)| {
