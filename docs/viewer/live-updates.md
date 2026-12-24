@@ -38,7 +38,7 @@ The backup and the viewer are separate processes, and events travel between them
 
 ### PostgreSQL
 
-The backup sends each event with PostgreSQL `LISTEN/NOTIFY` on the channel `telegram_updates`. The viewer listens on that channel through its own database connection. If the viewer cannot connect, it retries 5 seconds later. A connection that drops after it was established is not detected, so restart the viewer after a database restart.
+The backup sends each event with PostgreSQL `LISTEN/NOTIFY` on the channel `telegram_updates`. The viewer listens on that channel through its own database connection. If the viewer cannot connect, it retries 5 seconds later. When a connection drops later, for example because the database restarts, the viewer connects again by itself. Events sent in between are not repeated, but the messages are in the archive.
 
 There is nothing to configure. `VIEWER_HOST` and `VIEWER_PORT` are ignored on PostgreSQL.
 
