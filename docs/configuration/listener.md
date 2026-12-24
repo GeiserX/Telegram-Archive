@@ -22,7 +22,10 @@ While a listener runs, it stamps a heartbeat in the database every 30 seconds. T
 
 ## Catching up after a disconnect
 
-Telegram keeps the updates a client missed for a while and hands them over when the client asks for them. The official apps ask on every new connection, and the listener does the same. Each time a listener starts or restarts, it first attaches its handlers and only then reconnects and asks Telegram for what it missed. New messages and edits from the outage, and whatever else Telegram replays, are then saved as if they had just happened.
+Telegram keeps the updates a client missed for a while and hands them over when the client asks for them. The official apps ask on every new connection, and the listener does the same. Each time a listener starts or restarts, it first attaches its handlers and only then reconnects and asks Telegram for what it missed. New messages from the outage are then saved in every chat as if they had just happened. Edits and deletions depend on the kind of chat:
+
+- **Private chats and basic groups.** Telegram replays them while the listener reconnects. Deletions still need `LISTEN_DELETIONS=true`.
+- **Supergroups and channels.** The listener does not record them, and no [event webhook](event-webhook.md) fires for them. To get them back, set [`SYNC_DELETIONS_EDITS=true`](schedule.md#sync_deletions_edits), which is off by default. Each backup run then reads the archived messages again, or only [the recent ones](schedule.md#sync-window), and records what changed. With the setting off, the next backup run brings only the new text of messages that arrived since the last run. It brings no deletions.
 
 A process restart is covered the same way. The Telegram library keeps its update state in the session file, and on its first start the listener asks Telegram for everything since that state, after its handlers are attached. The log does not say how much it asks for. It shows that the listener starts and that it runs:
 
@@ -35,15 +38,16 @@ If the start fails, the log shows `Failed to start listener:` or `Cannot start l
 
 A replay is handled exactly like live updates:
 
-- Replayed deletions are applied only with `LISTEN_DELETIONS=true`, and they count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default), or in the [one exception](#mass-operation-protection) of an update that arrives twice.
+- Replayed deletions, which come only from private chats and basic groups, are applied only with `LISTEN_DELETIONS=true`. They count against the [mass-operation limit](#mass-operation-protection). In a chat with more than 10 deletions during the downtime, the 11th and later are blocked and logged. They are recorded later only if `SYNC_DELETIONS_EDITS` is on (off by default), or in the [one exception](#mass-operation-protection) of an update that arrives twice.
 - A replayed deletion is dated when the listener applies it, not when it happened. The soft-delete time and the webhook `date` are the replay time.
 - Replayed new messages notify the viewer and Web Push like live ones.
 - After a crash, up to a minute of updates can arrive twice. Most of them change nothing the second time, but this is no promise that each effect happens once. A viewer event can be sent again, and two different edits of one second can both be applied and announced again. The later one still ends up in the archive. A deletion that the limit blocked is decided again.
 
-A short network blip that the Telegram library reconnects by itself is covered too. The handlers stay attached, and the missed updates arrive once the library notices the gap, within 15 minutes at most.
+A short network blip that the Telegram library reconnects by itself is covered too. The handlers stay attached, and the missed updates arrive once the library notices the gap, within 15 minutes at most. Here too, edits and deletions in supergroups and channels are not recorded.
 
 Some things are not replayed:
 
+- Edits and deletions in supergroups and channels, as described above.
 - A restart after a one-shot command. Any command that connects with the same session (see [One client per session](../getting-started/telegram-login.md#one-client-per-session)) saves the current update state into it, so a listener started after it has nothing left to replay. Edits and deletions made before that are recorded only if `SYNC_DELETIONS_EDITS` is on (off by default).
 - A very long outage. When Telegram answers that too much was missed, for the account or for one chat (roughly 100 or more updates in one supergroup or channel), the listener drops that replay and logs a warning that contains `replay as too long`. It names neither the chat nor its id, unless `LOG_CHAT_TITLES=true`, which adds the channel's title and id: `replay as too long: "Demo News" (id -1001234567890) (pts A→B)`. With it on, remove them from logs before you paste them anywhere. New messages from the gap still arrive with the next backup. Edits and deletions in the gap come back only if `SYNC_DELETIONS_EDITS` is on (off by default), and with `SYNC_DELETIONS_EDITS_DAYS` above 0 only for messages posted inside that window, or later when [the rotation of older messages](schedule.md#sync-rotation) reaches them, see [Checking only recent messages](schedule.md#sync-window). A message posted and deleted inside the gap cannot be recovered. The listener asks for the replay of every saved channel it has an access hash for as soon as the saved state is loaded, instead of 15 minutes later. A channel that Telegram rate-limits then (a FloodWait) is retried 15 minutes later, so on an account with many channels its gap can still grow past the limit.
 - A stop during the replay. `docker stop` while the replay runs can lose the updates still being handled; the library saves its state as it shuts down.
