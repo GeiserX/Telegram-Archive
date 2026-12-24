@@ -284,7 +284,13 @@ async fn a_new_sso_account_drops_the_channels_left_under_its_name() {
         });
         lines.await
     };
-    assert_eq!(created().await, ["INFO - Auto-created oidc viewer account"]);
+    assert_eq!(
+        created().await,
+        [
+            "INFO - Deleted 1 push subscription(s) for a revoked principal",
+            "INFO - Auto-created oidc viewer account"
+        ]
+    );
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
     execute!(
         &db,
