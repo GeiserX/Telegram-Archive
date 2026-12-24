@@ -73,6 +73,44 @@ fn replaced_mode(mode: u32, group_kept: bool) -> u32 {
     }
 }
 
+/// A new file `.export-*` in `dir`. `tempfile_in` would put its name into the
+/// text of an error and take the system's error code away.
+fn staged(
+    dir: &Path,
+    suffix: &str,
+    #[cfg_attr(not(unix), expect(unused_variables))] mode: u32,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut options = fs::File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    tempfile::Builder::new()
+        .prefix(".export-")
+        .suffix(suffix)
+        .make_in(dir, |path| options.open(path))
+}
+
+/// Name the output as the user gave it.
+fn at_output(e: io::Error, output: &Path) -> io::Error {
+    io::Error::new(e.kind(), format!("{e}: '{}'", output.display()))
+}
+
+/// The name 9.x prints for an error of the system.
+fn os_error_type(e: &io::Error) -> &'static str {
+    use io::ErrorKind as K;
+    if e.raw_os_error().is_none() {
+        return "OSError";
+    }
+    match e.kind() {
+        K::PermissionDenied => "PermissionError",
+        K::NotFound => "FileNotFoundError",
+        K::AlreadyExists => "FileExistsError",
+        K::IsADirectory => "IsADirectoryError",
+        K::NotADirectory => "NotADirectoryError",
+        _ => "OSError",
+    }
+}
+
 /// Write through a staging file, then publish it at `path`. The staging file is
 /// owner-only while it is written. A replaced file keeps its own mode and
 /// group; a new file gets 0o666 less the umask.
@@ -82,14 +120,7 @@ fn atomic<T>(
     write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<T>,
 ) -> io::Result<Result<T, Exists>> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".export-").suffix(".part");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o600));
-    }
-    let mut temp = builder.tempfile_in(dir)?;
+    let mut temp = staged(dir, ".part", 0o600)?;
     let result = {
         let mut out = BufWriter::new(temp.as_file_mut());
         let result = write(&mut out)?;
@@ -109,11 +140,7 @@ fn atomic<T>(
             }
             // An empty probe created 0o666 shows the umask without ever
             // widening the staging file or touching the process umask.
-            _ => tempfile::Builder::new()
-                .prefix(".export-")
-                .suffix(".mode")
-                .permissions(fs::Permissions::from_mode(0o666))
-                .tempfile_in(dir)?
+            _ => staged(dir, ".mode", 0o666)?
                 .as_file()
                 .metadata()?
                 .permissions(),
@@ -181,9 +208,9 @@ impl ChatArgs {
         stderr: &mut impl Write,
     ) -> i32 {
         self.execute(db, media, tz, version, stdout, stderr)
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|e| {
                 // A driver or filesystem error can contain a row or local path.
-                let _ = writeln!(stderr, "Export failed: OSError");
+                let _ = writeln!(stderr, "Export failed: {}", os_error_type(&e));
                 1
             })
     }
@@ -385,11 +412,17 @@ impl BackupArgs {
                 filters.query()?;
                 writeln!(stderr, "Starting export...")?;
                 if let Some(parent) = output.parent() {
-                    fs::create_dir_all(parent)?;
+                    fs::create_dir_all(parent).map_err(|e| at_output(e, output))?;
                 }
+                // An error of the archive or of its temporary copy is not
+                // about the output.
+                let mut unwritten = false;
                 let count = atomic(output, true, |out| {
-                    backup::write_backup(source, &filters, out)
-                })?
+                    let count = backup::write_backup(source, &filters, out);
+                    unwritten = count.is_err();
+                    count
+                })
+                .map_err(|e| if unwritten { e } else { at_output(e, output) })?
                 .map_err(|Exists| io::Error::from(io::ErrorKind::AlreadyExists))?;
                 writeln!(stderr, "Exported {count} messages to {}", output.display())?;
                 writeln!(

@@ -82,6 +82,7 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
         ("SELECT count(*) FROM alembic_version WHERE version_num='044'", 1),
         ("SELECT EXISTS(SELECT 1 FROM messages_fts WHERE messages_fts MATCH 'trail')", 1),
         ("SELECT count(DISTINCT ref) FROM chats WHERE length(ref)=22", 16),
+        ("SELECT count(DISTINCT ref) FROM chat_folders WHERE length(ref)=22", 2),
         ("SELECT count(*) FROM sync_status", 16),
         ("SELECT count(*) FROM sync_status WHERE message_count=45 AND last_message_id=337", 1),
         ("SELECT count(*) FROM messages WHERE is_deleted=1 AND deleted_at IS NOT NULL", 3),
@@ -328,6 +329,28 @@ async fn playable_media() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+// The viewer lists only folders with a reference, and it never migrates.
+#[tokio::test]
+async fn a_migration_has_no_folder_reference_to_add() -> Result<()> {
+    let temp = tempdir()?;
+    let output = generator(temp.path()).env("PATH", "").output()?;
+    assert!(output.status.success(), "{output:?}");
+    let backup = temp.path().join("demo-data/backups");
+    let folders = async || -> Result<Vec<(i64, i64, String)>> {
+        let mut db = open(&backup).await?;
+        let sql = "SELECT account_id,id,ref FROM chat_folders ORDER BY id";
+        Ok(sqlx::query_as(sql).fetch_all(&mut db).await?)
+    };
+    let before = folders().await?;
+    assert_eq!(before.len(), 2);
+    let url = ta_db::sqlite_url(&backup.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    db.migrate().await?;
+    db.close().await;
+    assert_eq!(folders().await?, before);
     Ok(())
 }
 

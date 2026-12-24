@@ -265,7 +265,7 @@ fn rejects_symlinked_control_source_components_and_destination() {
     symlink(outside.path().join("export"), &control).unwrap();
     assert!(matches!(
         import(&mut db, root, &media, &options),
-        Err(Error::MissingExport)
+        Err(Error::MissingExport(_))
     ));
     fs::remove_file(control).unwrap();
     write(

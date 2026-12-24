@@ -3187,6 +3187,76 @@ mod parity_1029 {
         f(db_b, db_g, &socket).await;
     }
 
+    /// 9.x gives one figure for BACKUP_PATH, whoever counts: the backup, the
+    /// gap-fill, the viewer's daily job or its refresh.
+    async fn every_count_gives_one_size(db: &Database, root: &std::path::Path) {
+        const MIB: usize = 1024 * 1024;
+        let backup = root.join("one_size");
+        let media = backup.join("media");
+        std::fs::create_dir_all(media.join("10")).unwrap();
+        std::fs::write(media.join("10").join("a.bin"), vec![0; MIB]).unwrap();
+        std::fs::write(backup.join("telegram_backup.db"), vec![0; 2 * MIB]).unwrap();
+        #[allow(unused_mut)]
+        let mut expected = 3.0;
+        #[cfg(unix)]
+        {
+            let disk = root.join("one_size_disk");
+            std::fs::create_dir(&disk).unwrap();
+            std::fs::write(disk.join("b.bin"), vec![0; MIB]).unwrap();
+            std::os::unix::fs::symlink(&disk, media.join("44")).unwrap();
+            expected += 1.0;
+        }
+        let config = Config::from_map([("BACKUP_PATH", backup.to_str().unwrap())]).unwrap();
+        let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "acc")
+            .await
+            .unwrap()
+            .backup_path(config.backup_path.clone());
+        let mut client = BackupClient::from_tl(
+            &[base_msg(1, "first").into()],
+            &synthetic_names(),
+            &synthetic_profiles(),
+            &config.for_account(1).unwrap(),
+            OWNER,
+        );
+        let now = chrono::DateTime::from_timestamp(BASE_TS.into(), 0)
+            .unwrap()
+            .naive_utc();
+        archive
+            .sweep(&mut client, now, std::num::NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let size = async || {
+            let sql = "SELECT value FROM metadata WHERE key='cached_stats'";
+            let raw: String = match db {
+                Database::Sqlite(p) => sqlx::query_scalar(sql).fetch_one(p).await.unwrap(),
+                Database::Postgres(p) => sqlx::query_scalar(sql).fetch_one(p).await.unwrap(),
+            };
+            serde_json::from_str::<Value>(&raw).unwrap()["total_size_mb"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(size().await, expected, "after a backup");
+        ta_viewer_stats::calculate_and_store_statistics(db, Some(config.backup_path.clone()))
+            .await
+            .unwrap();
+        assert_eq!(size().await, expected, "after the viewer or a gap-fill");
+    }
+
+    #[tokio::test]
+    async fn every_count_gives_one_size_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        every_count_gives_one_size(&db, dir.path()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs initdb, pg_ctl and pg_trgm"]
+    async fn every_count_gives_one_size_postgres() {
+        with_postgres_pair(async |db, _, root| every_count_gives_one_size(&db, root).await).await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "needs initdb, pg_ctl and pg_trgm"]

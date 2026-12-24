@@ -4998,6 +4998,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "ta-backup",
  "ta-clock",
  "ta-config",
  "ta-db",

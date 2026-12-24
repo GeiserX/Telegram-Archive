@@ -24,6 +24,11 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(buf)
 }
 
+/// The public id of a chat or a folder, as the archive's migration makes it.
+fn reference() -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(random::<16>()?))
+}
+
 pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i64)> {
     let root = backup.join("media");
     let users: Users = serde_json::from_str(include_str!("../fixtures/users.json"))?;
@@ -56,7 +61,7 @@ pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i6
     }
     media::emoji(&mut tx, &root, now).await?;
     for (i, chat) in chats.iter().enumerate() {
-        let reference = URL_SAFE_NO_PAD.encode(random::<16>()?);
+        let reference = reference()?;
         let person = users.get(&chat.id);
         let photo = chat.avatar.as_ref().map(|_| 5550000 + i as i64);
         sqlx::query(
@@ -178,10 +183,11 @@ pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i6
         (3, "Hobbies", "🎨", &[HIKERS, MAKERS, HARBOR, BOOKS][..]),
     ] {
         sqlx::query(
-            "INSERT INTO chat_folders(account_id,id,title,emoticon,sort_order)
-             VALUES (1,?,?,?,?)",
+            "INSERT INTO chat_folders(account_id,id,ref,title,emoticon,sort_order)
+             VALUES (1,?,?,?,?,?)",
         )
         .bind(id)
+        .bind(reference()?)
         .bind(title)
         .bind(icon)
         .bind(id - 2)

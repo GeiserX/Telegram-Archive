@@ -601,6 +601,37 @@ fn every_kind_posters_shared_files_and_players() {
     assert_eq!(media.calls, 2);
 }
 
+/// 9.x draws a player for each of them, whatever the archive stores as type.
+#[test]
+fn phone_recordings_sent_as_files_get_an_audio_player() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut media = Posters {
+        root: dir.path(),
+        calls: 0,
+    };
+    let names = [
+        ("document", "a.3gp"),
+        ("document", "b.3GPP"),
+        ("document", "c.3g2"),
+        ("document", "d.amr"),
+        ("audio", "e.amr"),
+        ("voice", "f.3gp"),
+        // A video keeps its own player, and other files have none.
+        ("video", "g.3gp"),
+        ("document", "h.pdf"),
+    ];
+    let mut rows = vec![];
+    for (i, (ty, name)) in names.iter().enumerate() {
+        fs::write(dir.path().join(name), name).unwrap();
+        rows.push(row(i + 1, ty, name));
+    }
+    let (result, sink) = write(rows, false, &options(), &mut media);
+    result.unwrap();
+    let html = Archive::open(sink).text("messages.html");
+    assert_eq!(html.matches("<audio").count(), 6);
+    assert_eq!(html.matches("<video").count(), 1);
+}
+
 #[test]
 fn skips_and_escaping() {
     let dir = tempfile::tempdir().unwrap();

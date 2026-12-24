@@ -166,23 +166,12 @@ pub(super) async fn locate(
 /// v10 sends it as a download.
 pub(super) fn inline(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if let Some(audio) = ta_export::media::audio_type(&ext) {
+        return Some(audio);
+    }
     Some(match ext.as_str() {
         "ai" | "pdf" => "application/pdf",
         "tgs" => "application/x-tgsticker",
-        "3gp" | "3gpp" => "audio/3gpp",
-        "3g2" | "3gpp2" => "audio/3gpp2",
-        "aac" | "adts" | "ass" | "loas" => "audio/aac",
-        "au" | "snd" => "audio/basic",
-        "flac" => "audio/flac",
-        "mka" => "audio/matroska",
-        "mp2" | "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
-        "opus" => "audio/opus",
-        "wav" => "audio/wav",
-        "weba" => "audio/webm",
-        "aif" | "aifc" | "aiff" => "audio/x-aiff",
-        "m4a" => "audio/x-m4a",
-        "ra" => "audio/x-pn-realaudio",
         "avif" => "image/avif",
         "bmp" => "image/bmp",
         "emf" => "image/emf",

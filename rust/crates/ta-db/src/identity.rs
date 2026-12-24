@@ -335,9 +335,23 @@ fn same(saved: &Value, actual: &Value) -> Option<bool> {
     }
 }
 
+/// The path and the disk agree and only the file is new: a restored or copied
+/// archive. `migrate` opened that file by the recorded path.
+fn same_place(saved: &Value, actual: &Value) -> bool {
+    saved["file"] == actual["file"]
+        && match (FileId::from_json(saved), FileId::from_json(actual)) {
+            (Some(FileId::Unix { device: a, .. }), Some(FileId::Unix { device: b, .. }))
+            | (Some(FileId::Windows { volume: a, .. }), Some(FileId::Windows { volume: b, .. })) => {
+                a == b
+            }
+            _ => false,
+        }
+}
+
 /// What `saved` says about the database of `actual`, at any revision.
 enum Named {
-    /// Every field agrees, the file ID or the schema too.
+    /// Every field agrees, the file ID or the schema too. A SQLite file can
+    /// also be a restored copy at the recorded path.
     Same,
     /// A marker written before markers had a file ID or a schema. Every
     /// field it has agrees, but the path or the database name alone cannot
@@ -349,7 +363,8 @@ enum Named {
 fn names_database(saved: &Value, actual: &Value) -> Named {
     let mut saved = saved.clone();
     saved["revision"] = actual["revision"].clone();
-    if same(&saved, actual) == Some(true) {
+    if same(&saved, actual) == Some(true) || saved["kind"] == "sqlite" && same_place(&saved, actual)
+    {
         return Named::Same;
     }
     let mut current = actual.clone();
@@ -532,7 +547,8 @@ impl Database {
 
     /// `migrate` may run against another database than the running backup.
     /// Record this database only when the root has no marker yet, or when
-    /// the marker names this database at another revision. A marker without
+    /// the marker names this database at another revision, or a SQLite file
+    /// that a restored copy replaced at the same path. A marker without
     /// a file ID or a schema gets only the new revision: the next backup
     /// adds them, from the database it opened. Never replace the record of
     /// another database.
@@ -743,6 +759,46 @@ mod tests {
         );
         backup.close().await;
         other.close().await;
+    }
+
+    /// A restored or copied archive has the same path and a new file.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn a_migration_adopts_a_restored_file_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("archive.db");
+        let url = format!("sqlite:///{}", path.display());
+        let db = Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        db.record_backup_database(root).await.unwrap();
+        db.close().await;
+        let recorded = read(root).unwrap();
+        // The copy exists before the original goes, so its file ID is new.
+        fs::copy(&path, root.join("copy.db")).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(root.join("copy.db"), &path).unwrap();
+        let db = Database::connect(&url).await.unwrap();
+        let matches = async || db.backup_database_matches(root).await.unwrap();
+        assert_eq!(matches().await, Some(false));
+        db.record_migrated_database(root).await.unwrap();
+        assert_eq!(matches().await, Some(true));
+        assert_ne!(read(root).unwrap()["identity"], recorded["identity"]);
+        // Another path or another disk still is another database.
+        let current = read(root).unwrap();
+        let disk = if cfg!(windows) { "volume" } else { "device" };
+        for (change, value) in [
+            ("/file", json!("/elsewhere/archive.db")),
+            (&*format!("/identity/{disk}"), json!(7)),
+        ] {
+            let mut other = current.clone();
+            *other.pointer_mut(change).unwrap() = value;
+            fs::write(root.join(MARKER), other.to_string()).unwrap();
+            db.record_migrated_database(root).await.unwrap();
+            assert_eq!(read(root).unwrap(), other);
+            assert_eq!(matches().await, Some(false), "{change}");
+        }
+        db.close().await;
     }
 
     #[test]
