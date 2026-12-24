@@ -1207,6 +1207,9 @@ async fn an_ended_session_closes_its_socket_at_once() {
         .unwrap();
     let ping = json!({"action":"ping"});
     exchange(&mut ws, ping.clone()).await;
+    // The first check is due when the socket opens. The idle socket runs it
+    // now, and the next answer comes after it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     // Another session ended: this one stays.
     ended.send_replace(());
     assert_eq!(exchange(&mut ws, ping).await["type"], "pong");
