@@ -1,6 +1,6 @@
 use super::*;
-use crate::updates::Inbox;
-use grammers_client::sender::{SenderPool, UpdatesConfiguration, UpdatesReceiver};
+use crate::{receiver::UpdatesReceiver, updates::Inbox};
+use grammers_client::sender::{SenderPool, UpdatesConfiguration};
 use grammers_session::{
     storages::{MemorySession, erase},
     updates::UpdatesLike,

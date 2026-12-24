@@ -11,6 +11,7 @@ mod messages;
 pub mod mock;
 mod mtproxy;
 mod pages;
+mod receiver;
 mod retry;
 use retry::Call;
 pub use retry::{Backoff, Retry};

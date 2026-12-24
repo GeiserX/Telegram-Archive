@@ -1,5 +1,7 @@
-use crate::{Backup, ChannelState, Error, PeerId, Result, retry::Call, store::Store, tl};
-use grammers_client::sender::UpdatesReceiver;
+use crate::{
+    Backup, ChannelState, Error, PeerId, Result, receiver::UpdatesReceiver, retry::Call,
+    store::Store, tl,
+};
 use grammers_session::{
     Session,
     types::{UpdateState, UpdatesState},

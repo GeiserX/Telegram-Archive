@@ -1,6 +1,7 @@
 use crate::{
     Backup, Error, Listener, Result, Retry,
     mtproxy::{Bridge, Endpoint, Padded, Route, Socks},
+    receiver::UpdatesReceiver,
     store::{NewStore, Store},
     tl,
     updates::Inbox,
@@ -8,9 +9,7 @@ use crate::{
 use grammers_client::{
     Client, SenderPool, SignInError,
     client::PasswordToken,
-    sender::{
-        ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration, UpdatesReceiver,
-    },
+    sender::{ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration},
 };
 use grammers_session::{Session, types::ChannelState};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

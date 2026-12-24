@@ -1,0 +1,406 @@
+// Parts of this file come from `updates_receiver.rs` of grammers-mtsender 0.12.0:
+//
+// Copyright 2020 - developers of the `grammers` project.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// Changed here: the three rules below, and no log of its own.
+//! The update loop over the library's message boxes, with the rules of 9.x:
+//!
+//! - A channel's difference starts at the position we stored. The position in
+//!   updateChannelTooLong is the newest one, so a start there skips every
+//!   message in between.
+//! - An idle channel is asked again after 15 minutes without an update. The
+//!   `timeout` of an answer is meant for a channel that a person has open.
+//! - Other live updates pass between two channel differences.
+use crate::{
+    Wire,
+    messages::origin,
+    tl::{
+        self, Deserializable, RemoteCall,
+        enums::{
+            Chat, Update, Updates, User,
+            updates::{ChannelDifference, Difference},
+        },
+        functions::updates::{GetChannelDifference, GetState},
+        types,
+    },
+};
+use grammers_client::{InvocationError, sender::UpdatesConfiguration};
+use grammers_session::{
+    storages::ErasedSession,
+    types::{ChannelState, PeerId, PeerInfo, UpdateState, UpdatesState},
+    updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers, UpdatesLike},
+};
+use std::{collections::VecDeque, mem, sync::Arc};
+use tokio::{sync::mpsc, time::timeout_at};
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+// See https://core.telegram.org/method/updates.getChannelDifference.
+const BOT_CHANNEL_DIFF_LIMIT: i32 = 100000;
+const USER_CHANNEL_DIFF_LIMIT: i32 = 100;
+
+/// Live envelopes handed out in a row before the next channel difference, so
+/// that a busy account cannot hold the differences back for good.
+const LIVE_RUN: u32 = 100;
+/// Envelopes put aside for channels that wait for their difference. At this
+/// limit the queue is left alone, where the capture counts its bytes.
+const HELD: usize = 1024;
+
+pub(crate) struct UpdatesReceiver {
+    wire: Box<dyn Wire + Send>,
+    session: Arc<ErasedSession>,
+    boxes: MessageBoxes,
+    updates: mpsc::Receiver<UpdatesLike>,
+    /// Live updates of channels that wait for their difference. They run
+    /// through the normal check of positions after it.
+    held: VecDeque<(i64, UpdatesLike)>,
+    /// The channel whose difference ended last.
+    ended: Option<i64>,
+    live: u32,
+    should_get_state: bool,
+}
+
+/// The channel whose position this update moves.
+fn channel(update: &Update) -> Option<i64> {
+    let message = match update {
+        Update::NewChannelMessage(u) => &u.message,
+        Update::EditChannelMessage(u) => &u.message,
+        Update::ReadChannelInbox(u) => return Some(u.channel_id),
+        Update::DeleteChannelMessages(u) => return Some(u.channel_id),
+        Update::PinnedChannelMessages(u) => return Some(u.channel_id),
+        Update::ChannelWebPage(u) => return Some(u.channel_id),
+        _ => return None,
+    };
+    match origin(message) {
+        Some(tl::enums::Peer::Channel(c)) => Some(c.channel_id),
+        _ => None,
+    }
+}
+
+/// An envelope without a sequence number or a date of its own.
+fn envelope(updates: Vec<Update>, users: Vec<User>, chats: Vec<Chat>) -> UpdatesLike {
+    UpdatesLike::Updates(Updates::Updates(types::Updates {
+        updates,
+        users,
+        chats,
+        date: 0,
+        seq: 0,
+    }))
+}
+
+impl UpdatesReceiver {
+    pub(crate) async fn create(
+        wire: impl Wire + Send + 'static,
+        session: Arc<ErasedSession>,
+        updates: mpsc::Receiver<UpdatesLike>,
+        configuration: UpdatesConfiguration,
+    ) -> Result<Self, Failure> {
+        let boxes = if configuration.catch_up {
+            MessageBoxes::load(session.updates_state().await?)
+        } else {
+            MessageBoxes::new()
+        };
+        // Don't ask for a state when we are not logged in.
+        let should_get_state =
+            boxes.is_empty() && session.peer(PeerId::self_user()).await?.is_some();
+        Ok(Self {
+            wire: Box::new(wire),
+            session,
+            boxes,
+            updates,
+            held: VecDeque::new(),
+            ended: None,
+            live: 0,
+            should_get_state,
+        })
+    }
+
+    /// The next batch. The boxes never move past the batch it returns, so a
+    /// position saved after that batch covers no update still to come.
+    pub(crate) async fn next(&mut self) -> Result<UpdateAndPeers, InvocationError> {
+        if mem::take(&mut self.should_get_state)
+            // On an error the boxes correct their state as updates arrive.
+            && let Ok(tl::enums::updates::State::State(state)) = self.invoke(&GetState {}).await
+        {
+            self.session
+                .set_update_state(UpdateState::All(UpdatesState {
+                    pts: state.pts,
+                    qts: state.qts,
+                    date: state.date,
+                    seq: state.seq,
+                    channels: Vec::new(),
+                }))
+                .await
+                .map_err(InvocationError::Session)?;
+            self.boxes.set_state(state);
+        }
+        loop {
+            if let Some(id) = self.ended {
+                let Some(i) = self.held.iter().position(|(held, _)| *held == id) else {
+                    self.ended = None;
+                    continue;
+                };
+                let (_, updates) = self.held.remove(i).expect("a position in the queue");
+                if let Ok(batch) = self.boxes.process_updates(updates) {
+                    return Ok(batch);
+                }
+                continue;
+            }
+            // First, as it might trigger differences.
+            let deadline = self.boxes.check_deadlines();
+            if let Some(request) = self.boxes.get_difference() {
+                let answer = self.invoke(&request).await?;
+                return Ok(self.apply_difference(answer));
+            }
+            if let Some(request) = self.boxes.get_channel_difference() {
+                // Take live updates only here, with no request on its way. The
+                // answer to a later request then covers all that came before.
+                if self.live < LIVE_RUN
+                    && self.held.len() < HELD
+                    && let Ok(updates) = self.updates.try_recv()
+                {
+                    self.live += 1;
+                    if let Some(batch) = self.process(updates) {
+                        return Ok(batch);
+                    }
+                    continue;
+                }
+                self.live = 0;
+                if let Some(batch) = self.channel_difference(request).await? {
+                    return Ok(batch);
+                }
+                continue;
+            }
+            // Nothing waits any more, so whatever is still held may go.
+            if let Some((id, _)) = self.held.front() {
+                self.ended = Some(*id);
+                continue;
+            }
+            match timeout_at(deadline.into(), self.updates.recv()).await {
+                Ok(Some(updates)) => {
+                    if let Some(batch) = self.process(updates) {
+                        return Ok(batch);
+                    }
+                }
+                Ok(None) => return Err(InvocationError::Dropped("updates channel was closed")),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Save the state in the session. This does not happen on drop.
+    pub(crate) async fn sync_update_state(&self) -> Result<(), Failure> {
+        if self.boxes.is_empty() {
+            return Ok(());
+        }
+        self.session
+            .set_update_state(UpdateState::All(self.boxes.session_state()))
+            .await
+    }
+
+    async fn invoke<R: RemoteCall>(&self, request: &R) -> Result<R::Return, InvocationError> {
+        let dc = self
+            .session
+            .home_dc_id()
+            .map_err(InvocationError::Session)?;
+        let body = self.wire.send(dc, request.to_bytes()).await?;
+        Ok(R::Return::from_bytes(&body)?)
+    }
+
+    fn known(&self) -> Vec<ChannelState> {
+        self.boxes.session_state().channels
+    }
+
+    /// Which of these channels wait for their difference. The boxes tell it
+    /// only by what they do with an update: they hand out any update of such a
+    /// channel, and they ignore one below the position of another channel. An
+    /// update of an unknown channel would set its position, so leave it out.
+    fn waiting(&mut self, ids: &[i64]) -> Vec<i64> {
+        let probes = self
+            .known()
+            .into_iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| {
+                Update::ReadChannelInbox(types::UpdateReadChannelInbox {
+                    folder_id: None,
+                    channel_id: c.id,
+                    max_id: 0,
+                    still_unread_count: 0,
+                    pts: i32::MIN,
+                })
+            })
+            .collect();
+        let probes = envelope(probes, Vec::new(), Vec::new());
+        self.boxes.process_updates(probes).map_or_else(
+            |_| Vec::new(),
+            |(answers, ..)| answers.iter().filter_map(|(u, _)| channel(u)).collect(),
+        )
+    }
+
+    /// Drop the position from each updateChannelTooLong of a channel with a
+    /// stored one, and name these channels.
+    fn keep_positions(&self, updates: &mut [Update]) -> Vec<i64> {
+        let mut named: Vec<_> = updates
+            .iter_mut()
+            .filter_map(|update| match update {
+                Update::ChannelTooLong(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        if named.is_empty() {
+            return Vec::new();
+        }
+        let known = self.known();
+        named.retain(|u| known.iter().any(|c| c.id == u.channel_id));
+        named
+            .into_iter()
+            .map(|u| {
+                u.pts = None;
+                u.channel_id
+            })
+            .collect()
+    }
+
+    /// Process an envelope of the connection.
+    fn process(&mut self, updates: UpdatesLike) -> Option<UpdateAndPeers> {
+        let updates = match updates {
+            UpdatesLike::Updates(Updates::Updates(mut u)) => {
+                self.set_aside(&mut u.updates, &u.users, &u.chats);
+                UpdatesLike::Updates(u.into())
+            }
+            UpdatesLike::Updates(Updates::Combined(mut u)) => {
+                self.set_aside(&mut u.updates, &u.users, &u.chats);
+                UpdatesLike::Updates(u.into())
+            }
+            // The library reads a short update as this envelope too.
+            UpdatesLike::Updates(Updates::UpdateShort(u)) => {
+                let mut updates = vec![u.update];
+                self.set_aside(&mut updates, &[], &[]);
+                UpdatesLike::Updates(Updates::Updates(types::Updates {
+                    updates,
+                    users: Vec::new(),
+                    chats: Vec::new(),
+                    date: u.date,
+                    seq: 0,
+                }))
+            }
+            other => other,
+        };
+        self.boxes.process_updates(updates).ok()
+    }
+
+    /// Hold back the updates of channels that wait for their difference. The
+    /// library would hand them out now and again with the difference.
+    fn set_aside(&mut self, updates: &mut Vec<Update>, users: &[User], chats: &[Chat]) {
+        let mut channels = self.keep_positions(updates);
+        if self.boxes.get_channel_difference().is_some() {
+            let ids: Vec<_> = updates.iter().filter_map(channel).collect();
+            if !ids.is_empty() {
+                channels.extend(self.waiting(&ids));
+            }
+        }
+        for id in channels {
+            let (held, rest): (Vec<_>, _) = mem::take(updates)
+                .into_iter()
+                .partition(|update| channel(update) == Some(id));
+            *updates = rest;
+            if !held.is_empty() {
+                let held = envelope(held, users.to_vec(), chats.to_vec());
+                self.held.push_back((id, held));
+            }
+        }
+    }
+
+    fn apply_difference(&mut self, mut answer: Difference) -> UpdateAndPeers {
+        let updates = match &mut answer {
+            Difference::Difference(d) => Some(&mut d.other_updates),
+            Difference::Slice(d) => Some(&mut d.other_updates),
+            Difference::Empty(_) | Difference::TooLong(_) => None,
+        };
+        if let Some(updates) = updates {
+            // The channel's own difference holds these updates. The library
+            // already drops them for a channel that waited before.
+            let channels = self.keep_positions(updates);
+            updates.retain(|u| channel(u).is_none_or(|id| !channels.contains(&id)));
+        }
+        self.boxes.apply_difference(answer)
+    }
+
+    async fn channel_difference(
+        &mut self,
+        mut request: GetChannelDifference,
+    ) -> Result<Option<UpdateAndPeers>, InvocationError> {
+        let tl::enums::InputChannel::Channel(input) = &mut request.channel else {
+            unreachable!("the library names a channel")
+        };
+        let id = input.channel_id;
+        let peer = self.session.peer(PeerId::channel_unchecked(id)).await;
+        let Some(PeerInfo::Channel {
+            auth: Some(auth), ..
+        }) = peer.map_err(InvocationError::Session)?
+        else {
+            // Without its hash the channel cannot be asked.
+            return Ok(self.end(id, PrematureEndReason::Banned));
+        };
+        input.access_hash = auth.hash();
+        let me = self.session.peer(PeerId::self_user()).await;
+        let bot = matches!(
+            me.map_err(InvocationError::Session)?,
+            Some(PeerInfo::User {
+                bot: Some(true),
+                ..
+            })
+        );
+        request.limit = if bot {
+            BOT_CHANNEL_DIFF_LIMIT
+        } else {
+            USER_CHANNEL_DIFF_LIMIT
+        };
+        let mut answer = match self.invoke(&request).await {
+            Ok(answer) => answer,
+            // Telegram: "Channel internal replication issues, try again later
+            // (treat this like an RPC_CALL_FAIL)." The position stays, and the
+            // next gap or deadline asks again.
+            Err(e) if e.is("PERSISTENT_TIMESTAMP_OUTDATED") => {
+                return Ok(self.end(id, PrematureEndReason::TemporaryServerIssues));
+            }
+            Err(e) if e.is("CHANNEL_PRIVATE") => {
+                return Ok(self.end(id, PrematureEndReason::Banned));
+            }
+            Err(InvocationError::Rpc(e)) if e.code == 500 => {
+                return Ok(self.end(id, PrematureEndReason::TemporaryServerIssues));
+            }
+            Err(e) => return Err(e),
+        };
+        match &mut answer {
+            ChannelDifference::Empty(d) => d.timeout = None,
+            ChannelDifference::Difference(d) => {
+                d.timeout = None;
+                self.keep_positions(&mut d.other_updates);
+            }
+            // 9.x keeps the value here, but asks the same channel again at once,
+            // and that answer brings the 15 minutes back.
+            ChannelDifference::TooLong(d) => d.timeout = None,
+        }
+        let batch = self.boxes.apply_channel_difference(answer);
+        if self.waiting(&[id]).is_empty() {
+            self.ended = Some(id);
+        }
+        Ok(Some(batch))
+    }
+
+    fn end(&mut self, id: i64, reason: PrematureEndReason) -> Option<UpdateAndPeers> {
+        self.boxes.end_channel_difference(reason);
+        self.ended = Some(id);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;
