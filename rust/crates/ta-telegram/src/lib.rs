@@ -185,6 +185,36 @@ impl Error {
     }
 }
 
+/// What an I/O error says about a lost connection. The system's own text and
+/// the kind name no host. Any other text can hold the proxy URL and its login.
+pub(crate) fn io_text(error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(_) => error.to_string(),
+        None => error.kind().to_string(),
+    }
+}
+
+/// Why no connection through the proxy was made. Every text of the SOCKS
+/// client is fixed, except that of an I/O error.
+pub(crate) fn socks_text(error: &tokio_socks::Error) -> String {
+    match error {
+        tokio_socks::Error::Io(e) => proxy_text(e),
+        e => e.to_string(),
+    }
+}
+
+/// [`io_text`] for the connection to the proxy itself.
+pub(crate) fn proxy_text(error: &io::Error) -> String {
+    use io::ErrorKind::{NotFound, Other};
+    // The kind of a failed name lookup has no stable name.
+    let lookup = matches!(error.kind(), NotFound | Other)
+        || format!("{:?}", error.kind()) == "Uncategorized";
+    if error.raw_os_error().is_none() && lookup {
+        return "its host name was not found".into();
+    }
+    io_text(error)
+}
+
 impl From<InvocationError> for Error {
     fn from(error: InvocationError) -> Self {
         match error {
@@ -284,6 +314,39 @@ impl Backup<'_> {
         self.session.peer_ref(id).await.map_err(|_| Error::Store)
     }
 
+    /// Why the connection was lost, for the log line of a request. It never
+    /// holds the address, login or secret of a proxy.
+    fn cause(&self, error: &InvocationError) -> Option<String> {
+        let InvocationError::Io(e) = error else {
+            return None;
+        };
+        // Our own adapter knows why it closed the connection.
+        let adapter = self.account.and_then(Account::proxy_failure);
+        let socks = || {
+            let e = e.get_ref()?.downcast_ref::<tokio_socks::Error>()?;
+            Some(socks_text(e))
+        };
+        // grammers looks up the proxy's name itself, with an error of its own.
+        let lookup = || {
+            let own = e.kind() == io::ErrorKind::Other || e.kind() == io::ErrorKind::NotFound;
+            (own && self.account.is_some_and(|a| a.proxied)).then(|| proxy_text(e))
+        };
+        match adapter.or_else(socks).or_else(lookup) {
+            Some(text) => Some(format!("proxy connection failed: {text}")),
+            // It says nothing.
+            None if e.kind() == io::ErrorKind::Other => None,
+            None => Some(io_text(e)),
+        }
+    }
+
+    /// The failure of a login request, which nothing repeats or logs.
+    fn login_error(&self, error: InvocationError) -> Error {
+        if let Some(cause) = self.cause(&error) {
+            ta_say::say!(Warn, "connection", "Could not connect to Telegram: {cause}");
+        }
+        error.into()
+    }
+
     fn read_error(&self, error: InvocationError) -> Error {
         // An interrupted connection can drop a pending oneshot while its
         // pool remains healthy. A fresh read then creates a new connection.
@@ -342,11 +405,15 @@ impl Backup<'_> {
                     });
                 }
                 Ok(Err(e)) => {
+                    attempts.because(self.cause(&e));
                     let failure = self.read_error(e);
                     lost = matches!(failure, Error::Disconnected);
                     failure
                 }
-                Err(_) => Error::Disconnected,
+                Err(_) => {
+                    attempts.because(None);
+                    Error::Disconnected
+                }
             };
             attempts.wait(failure, lost).await?;
         }

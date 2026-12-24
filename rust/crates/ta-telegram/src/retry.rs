@@ -77,6 +77,8 @@ pub(super) struct Attempts {
     call: Call,
     failures: u32,
     down: bool,
+    /// Why the connection of the last attempt was lost.
+    cause: Option<String>,
 }
 
 tokio::task_local! {
@@ -271,6 +273,7 @@ impl Retry {
             call,
             failures: 0,
             down: false,
+            cause: None,
         }
     }
 
@@ -289,6 +292,18 @@ impl Retry {
 }
 
 impl Attempts {
+    /// Name the cause of the failure that is given to `wait` next.
+    pub(super) fn because(&mut self, cause: Option<String>) {
+        self.cause = cause;
+    }
+
+    fn reason(&self, error: &Error) -> String {
+        match (&self.cause, error) {
+            (Some(cause), Error::Disconnected) => format!("{}: {cause}", error.describe()),
+            _ => error.describe(),
+        }
+    }
+
     /// Sleep before the next attempt, or return the error when there is none.
     /// `lost` tells a broken connection from a missing answer.
     pub(super) async fn wait(&mut self, error: Error, lost: bool) -> Result<()> {
@@ -403,7 +418,7 @@ impl Attempts {
             _ => "TimeoutError",
         };
         let sleep = sleep.as_secs_f64();
-        let reason = error.describe();
+        let reason = self.reason(error);
         let (retry, retries) = (self.failures + 1, self.retry.retries);
         match self.call {
             Call::History(_) => say!(
@@ -431,7 +446,7 @@ impl Attempts {
         }
         let spent = self.failures >= retries;
         let name = self.name();
-        let reason = error.describe();
+        let reason = self.reason(error);
         match (error, self.call) {
             (Error::Flood { .. }, Call::History(last)) if spent => say!(
                 self,

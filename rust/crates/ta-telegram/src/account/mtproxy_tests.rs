@@ -190,3 +190,125 @@ async fn closing_an_account_behind_a_proxy_releases_its_store_folder() {
     std::fs::rename(&dir, &moved).unwrap();
     std::fs::remove_dir_all(&moved).unwrap();
 }
+
+/// Connects once through a proxy and returns the log. Telegram's address is a
+/// closed local port, so nothing leaves this machine.
+async fn log_of_a_failed_connection(proxy: Option<ta_config::TelegramProxy>) -> Vec<String> {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("synthetic");
+    let store = crate::store::open(&dir, true).await.unwrap();
+    let dc = DcOption {
+        id: 42,
+        ipv4: SocketAddrV4::new(Ipv4Addr::LOCALHOST, closed_port().await),
+        ipv6: "[::1]:443".parse().unwrap(),
+        auth_key: None,
+    };
+    store.set_dc_option(&dc).await.unwrap();
+    store.close().await.unwrap();
+    let mut options = Options::new(1);
+    if let Some(proxy) = &proxy {
+        options = options.with_proxy(proxy).unwrap();
+    }
+    let account = Account::start(&dir, &options, false).await.unwrap();
+    let once = Retry {
+        retries: 0,
+        ..Retry::default()
+    };
+    let backup = account.backup().with_retry(once);
+    let log = ta_say::capture();
+    let request = tl::functions::help::GetConfig {};
+    let result = timeout(crate::HANG_GUARD, backup.read_in(42, &request)).await;
+    assert!(matches!(result.unwrap(), Err(Error::Disconnected)));
+    account.shutdown().await.unwrap();
+    log.take()
+}
+
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+const GAVE_UP: &str = "ERROR - telegram_archive.telegram_backup - Transient Error: exceeded 0 retries on get_config, giving up: Telegram connection interrupted: ";
+
+#[tokio::test]
+async fn a_failed_connection_says_why_and_whether_it_was_the_proxy() {
+    let refused = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, closed_port().await));
+    let refused = refused.unwrap_err().to_string();
+    assert_eq!(
+        log_of_a_failed_connection(None).await,
+        [format!("{GAVE_UP}{refused}")]
+    );
+    let socks = |user: &str, password: &str, port| ta_config::TelegramProxy::Socks5 {
+        addr: "127.0.0.1".into(),
+        port,
+        rdns: false,
+        auth: Some((user.into(), password.into())),
+    };
+    let port = closed_port().await;
+    // The SOCKS client keeps no more than this of a refused connection.
+    let unreachable = "Proxy server unreachable";
+    for (proxy, cause) in [
+        (socks("proxyuser", "proxypass", port), unreachable),
+        // These go through our own adapter.
+        (socks("proxyuser@x", "proxypass%40", port), unreachable),
+        (
+            ta_config::TelegramProxy::MtProxy {
+                addr: "127.0.0.1".into(),
+                port,
+                secret: "ab".repeat(16),
+            },
+            refused.as_str(),
+        ),
+    ] {
+        let log = log_of_a_failed_connection(Some(proxy)).await;
+        assert_eq!(log, [format!("{GAVE_UP}proxy connection failed: {cause}")]);
+    }
+}
+
+/// A proxy that refuses the login gives its answer, never the login itself.
+#[tokio::test]
+async fn a_proxy_that_refuses_the_login_is_named_without_it() {
+    for (user, password) in [("proxyuser", "proxypass"), ("proxyuser@x", "proxypass%40")] {
+        let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy = ta_config::TelegramProxy::Socks5 {
+            addr: "127.0.0.1".into(),
+            port: endpoint.local_addr().unwrap().port(),
+            rdns: false,
+            auth: Some((user.into(), password.into())),
+        };
+        let refuse = async {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            let mut offer = [0; 4];
+            stream.read_exact(&mut offer).await.unwrap();
+            stream.write_all(&[5, 2]).await.unwrap();
+            let mut login = vec![0; 3 + user.len() + password.len()];
+            stream.read_exact(&mut login).await.unwrap();
+            stream.write_all(&[1, 1]).await.unwrap();
+        };
+        let (log, ()) = tokio::join!(log_of_a_failed_connection(Some(proxy)), refuse);
+        assert_eq!(
+            log,
+            [format!(
+                "{GAVE_UP}proxy connection failed: Password auth failure, code: 1"
+            )]
+        );
+    }
+}
+
+/// grammers puts the whole proxy URL into some of its texts. Only the kind of
+/// such an error is shown.
+#[test]
+fn a_text_with_a_proxy_url_is_never_shown() {
+    let url = "socks5://proxyuser:proxypass@proxy.example";
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::Other,
+        std::io::ErrorKind::ConnectionAborted,
+    ] {
+        let error = std::io::Error::new(kind, format!("proxy port is missing from url: {url}"));
+        for text in [crate::proxy_text(&error), crate::io_text(&error)] {
+            assert!(!text.contains("proxy.example"), "{text}");
+            assert!(!text.contains("proxypass"), "{text}");
+        }
+    }
+}
