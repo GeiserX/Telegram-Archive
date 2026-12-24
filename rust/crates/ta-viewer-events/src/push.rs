@@ -304,7 +304,19 @@ pub async fn subscribe(
             register!(pool.begin().await.map_err(unavailable)?, refresh_postgres)
         }
     }
+    PUSH.info(format_args!(
+        "Push subscription stored for {}",
+        logged_name(user)
+    ));
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
+}
+
+/// 9.x also logs the start of the endpoint, which says which browser it is.
+fn logged_name(user: &Principal) -> &str {
+    match user.username.as_str() {
+        "" => "anonymous",
+        name => name,
+    }
 }
 
 /// A session registers under its name only when it is the name's owner and
@@ -364,7 +376,7 @@ pub async fn unsubscribe(
     // The browser has already left the push service. A failed delete must say
     // so, so the browser keeps the endpoint and retries; a missing row is
     // still a success.
-    query!(
+    let removed = query!(
         &app.db,
         fetch_optional,
         (i32,),
@@ -373,6 +385,12 @@ pub async fn unsubscribe(
         &user.username
     )
     .map_err(unavailable)?;
+    if removed.is_some() {
+        PUSH.info(format_args!(
+            "Push subscription removed for {}",
+            logged_name(&user)
+        ));
+    }
     Ok(Json(json!({"status":"unsubscribed"})))
 }
 
@@ -457,9 +475,12 @@ impl Subscription {
             PUSH.warn(format!("Push notification failed: HTTP {status}"));
         }
         if matches!(status, 404 | 410) {
-            let _ = query!(&app.db,fetch_optional,(i32,),
+            let removed = query!(&app.db,fetch_optional,(i32,),
                 "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
                  AND username IS NOT DISTINCT FROM $5 RETURNING id",self.id,&self.endpoint,&self.p256dh,&self.auth,&self.username);
+            if matches!(removed, Ok(Some(_))) {
+                PUSH.info("Push subscription removed: the push service no longer has it");
+            }
         }
     }
 

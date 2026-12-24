@@ -20,19 +20,23 @@ const REFRESH: Duration = Duration::from_secs(60);
 struct Directory {
     stamp: SystemTime,
     read: Instant,
-    names: HashMap<i64, Vec<PathBuf>>,
+    // Whether each entry is a plain file. One in a folder inside the media root
+    // is itself inside it, so only links need a check on every request.
+    names: HashMap<i64, Vec<(PathBuf, bool)>>,
 }
 
 impl Directory {
     fn read(path: &PathBuf, stamp: SystemTime) -> std::io::Result<Self> {
-        let mut names = HashMap::<i64, Vec<PathBuf>>::new();
+        let mut names = HashMap::<i64, Vec<(PathBuf, bool)>>::new();
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let name = entry.file_name();
             if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".jpg"))
                 && let Ok(id) = stem.split('_').next().unwrap_or_default().parse()
             {
-                names.entry(id).or_default().push(entry.path());
+                // This does not follow a link.
+                let plain = entry.file_type().is_ok_and(|kind| kind.is_file());
+                names.entry(id).or_default().push((entry.path(), plain));
             }
         }
         Ok(Self {
@@ -101,12 +105,12 @@ impl Avatars {
                         .is_some_and(|paths| {
                             paths
                                 .iter()
-                                .filter(|p| {
+                                .filter(|(p, _)| {
                                     p.file_name()
                                         .and_then(|n| n.to_str())
                                         .is_some_and(|n| rule.allows(n, id))
                                 })
-                                .any(|p| servable(&media, p))
+                                .any(|(p, plain)| *plain || servable(&media, p))
                         })
                 })
                 .collect()
@@ -150,6 +154,39 @@ mod tests {
         assert!(!shown(&avatars, &root, 8).await, "a link out of the root");
         assert!(shown(&avatars, &root, 9).await, "a link inside the root");
         assert!(shown(&avatars, &root, 10).await, "a legacy file");
+    }
+
+    // Each check resolves a path, which is slow on a network or union mount.
+    // A list of 1000 chats asks for hundreds of them.
+    #[tokio::test]
+    async fn only_links_are_checked_on_every_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("media");
+        let users = root.join("avatars/users");
+        fs::create_dir_all(users.join("9_1.jpg")).unwrap();
+        fs::write(users.join("7_1.jpg"), b"jpg").unwrap();
+        fs::write(root.join("inside.jpg"), b"jpg").unwrap();
+        let outside = tmp.path().join("outside.jpg");
+        fs::write(&outside, b"jpg").unwrap();
+        let link = users.join("8_1.jpg");
+        symlink(root.join("inside.jpg"), &link).unwrap();
+        let avatars = Avatars::default();
+        assert!(shown(&avatars, &root, 7).await);
+        assert!(shown(&avatars, &root, 8).await);
+        {
+            let cache = avatars.0.lock().unwrap();
+            let plain = |id| cache[&users].names[&id][0].1;
+            assert!(plain(7), "a plain file is known from the listing");
+            assert!(!plain(8), "a link is checked again");
+            assert!(!plain(9), "a folder is no file");
+        }
+        // The listing stays valid while the link starts to lead out.
+        let stamp = fs::metadata(&users).unwrap().modified().unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&outside, &link).unwrap();
+        fs::File::open(&users).unwrap().set_modified(stamp).unwrap();
+        assert!(!shown(&avatars, &root, 8).await, "a link out of the root");
+        assert!(shown(&avatars, &root, 7).await);
     }
 
     #[tokio::test]

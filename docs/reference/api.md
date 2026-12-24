@@ -8,7 +8,7 @@ The viewer's web app uses a JSON API, and scripts can call the same routes. This
 - Chats are addressed by an opaque `ref`, never by the Telegram chat id. Get refs from `GET /api/chats`.
 - Request bodies are JSON. Send `Content-Type: application/json`.
 - The viewer returns timestamps in UTC with a trailing `Z`. A nonzero fraction uses six digits. Inputs without an offset still mean UTC.
-- Flags are JSON booleans, except `edit_hide` on message routes, which stays `0`, `1` or `null` (`edit_hide` is a JSON boolean only in the `/ws/updates` `edit` frame). A 64-bit Telegram id, such as a chat's `avatar_photo_id`, is a string of digits, because a JSON number above 2^53 is rounded in a browser. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
+- Flags are JSON booleans, except `edit_hide` on message routes, which stays `0`, `1` or `null` (`edit_hide` is a JSON boolean only in the `/ws/updates` `edit` frame). A 64-bit Telegram id, such as a chat's `avatar_photo_id`, is a string of digits, because a JSON number above 2^53 is rounded in a browser. The exception is `photo_id` in the avatar history (`GET /api/chats/{chat_ref}/avatars`), which is a JSON number, so read it with a parser that keeps 64-bit integers. See the [field-by-field 10.0 contract](../rust-rewrite/API-10.md) for HTTP responses and WebSocket frames. Stored Telegram payloads and exported files keep their original formats.
 
 The viewer serves its own generated OpenAPI document at `/openapi.json`, and it needs no login. `info.version` comes from `pyproject.toml` at build time; when built without the manifest, it uses `TA_APP_VERSION` if set and otherwise falls back to `CARGO_PKG_VERSION`. The `/docs` (Swagger UI) and `/redoc` pages serve a working API browser from local assets under `/docs/assets/*`, also without a login (block them at the proxy if you do not want them public). The document lists paths, query parameters, request bodies on 11 paths and validation-error schemas (`HTTPValidationError`), but it has no success response shapes and no permission rules. Use this page for those.
 
@@ -570,7 +570,7 @@ The POST routes queue a request, or return the one already open, and make no out
 
 `/ws/updates` is a WebSocket and is not in the OpenAPI document. There is no server-sent events endpoint.
 
-The viewer checks the upgrade request the same way it checks any HTTP request, using the `viewer_auth` cookie or the proxy header. A failed login closes the socket with code 4001. The `Origin` header must match `Host` or appear in `CORS_ORIGINS`, or the socket closes with 4003. The viewer holds at most `MAX_WS_CONNECTIONS` sockets, default 200, and refuses more with close code 1013. Each socket follows at most `MAX_WS_SUBSCRIPTIONS_PER_CONNECTION` chats, default 16.
+The viewer checks the upgrade request the same way it checks any HTTP request, using the `viewer_auth` cookie or the proxy header. Without a valid login it refuses the upgrade with HTTP 403, so the socket never opens. The `Origin` header must match `Host` or appear in `CORS_ORIGINS`, or the answer is HTTP 403 too. The viewer holds at most `MAX_WS_CONNECTIONS` sockets, default 200, and refuses more with close code 1013. Each socket follows at most `MAX_WS_SUBSCRIPTIONS_PER_CONNECTION` chats, default 16.
 
 The client sends:
 
@@ -595,7 +595,7 @@ Event frames all carry `type` and `chat_ref`:
 
 The nested `media` of a `new_message` frame's `message`, and of an `edit` frame, has the shape `/api/chats/{ref}/messages` gives a message's `media`: `id` is the `{message_id}_{type}` key, and `url` is the ref-addressed `/media/` URL, or null when the file is not on disk. A location, a venue or a live location carries the URL of its map picture the same way. The URL of media an edit replaced ends in `?v={n}`, so a browser never shows the earlier file from its cache. A login whose downloads are off gets `url` and `file_path` null and `no_download: true`, as on the messages route. An `edit` frame without `media` says the media did not change. It is also left out when the frame would pass PostgreSQL's notification size limit, after the `entities`; the text is never left out.
 
-The viewer closes a socket with 4001 `Session revoked` when its session ends: logout, expiry, eviction, an admin change to the viewer account or share token behind it, or the end-all action. How updates reach the viewer is in [Live updates and notifications](../viewer/live-updates.md).
+The viewer closes a socket with 4001 `Session revoked` when its session ends: logout, expiry, eviction, an admin change to the viewer account or share token behind it, or the end-all action. When the viewer cannot check the session because the database is out of reach, it closes the socket with 1013 instead. The session is still valid, so connect again a few seconds later. How updates reach the viewer is in [Live updates and notifications](../viewer/live-updates.md).
 
 ## Push notifications
 
@@ -608,7 +608,7 @@ The viewer closes a socket with 4001 `Session revoked` when its session ends: lo
 
 `/api/notifications/settings` answers `{"enabled": false, "reason": "Not authenticated"}` when password login is on and the cookie is missing or expired.
 
-`POST /api/push/subscribe` takes `{endpoint, keys: {p256dh, auth}, chat_ref}`, with `chat_ref` optional to follow one chat. It answers 400 unless `PUSH_NOTIFICATIONS=full`, 400 for an invalid endpoint, 400 `{"detail": "Invalid subscription keys"}` when `p256dh` is not an uncompressed P-256 public key (65 bytes) or `auth` is not 16 bytes (both base64url-encoded), and 400 when the body sends `chat_id` instead of `chat_ref`. On success it answers `{"status": "subscribed", "chat_ref": ...}`. `POST /api/push/unsubscribe` takes `{endpoint}` and answers `{"status": "unsubscribed"}` or `{"status": "not_found"}`. It answers 400 `Push notifications not enabled` when push is off.
+`POST /api/push/subscribe` takes `{endpoint, keys: {p256dh, auth}, chat_ref}`, with `chat_ref` optional to follow one chat. It answers 400 unless `PUSH_NOTIFICATIONS=full`, 400 for an invalid endpoint, 400 `{"detail": "Invalid subscription keys"}` when `p256dh` is not an uncompressed P-256 public key (65 bytes) or `auth` is not 16 bytes (both base64url-encoded), and 400 when the body sends `chat_id` instead of `chat_ref`. On success it answers `{"status": "subscribed", "chat_ref": ...}`. `POST /api/push/unsubscribe` takes `{endpoint}` and answers `{"status": "unsubscribed"}`, also for an endpoint it does not know. When the database cannot delete the subscription it answers 503, so try again later. It answers 400 `Push notifications not enabled` when push is off.
 
 ## Administration
 

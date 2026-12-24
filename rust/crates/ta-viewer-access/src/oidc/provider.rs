@@ -94,7 +94,20 @@ impl<'a> openidconnect::AsyncHttpClient<'a> for Discovery {
     type Future = std::pin::Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send + 'a>>;
 
     fn call(&'a self, request: HttpRequest) -> Self::Future {
-        Box::pin(self.send(request))
+        // Only the signing keys come through here. A provider that signs with
+        // the client secret can publish `{}`: that is an empty key set. Any
+        // other document without `keys`, such as an error page, stays an
+        // error and does not replace the keys read before.
+        Box::pin(async move {
+            let mut response = self.send(request).await?;
+            if response.status() == http::StatusCode::OK
+                && serde_json::from_slice::<HashMap<String, Value>>(response.body())
+                    .is_ok_and(|set| set.is_empty())
+            {
+                *response.body_mut() = br#"{"keys":[]}"#.to_vec();
+            }
+            Ok(response)
+        })
     }
 }
 

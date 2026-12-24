@@ -96,6 +96,8 @@ struct Provider {
     keys: AtomicUsize,
     // The provider signs with a second key, under another key ID.
     rotated: AtomicBool,
+    // The key address answers with an error document and status 200.
+    broken: AtomicBool,
     // Token headers carry no key ID.
     anonymous: AtomicBool,
     authorization: Mutex<HashMap<String, String>>,
@@ -127,6 +129,9 @@ fn mock(db: &Database, mut cfg: Config, post: bool) -> (Router, Arc<Provider>) {
             }
             "/keys" => {
                 p.keys.fetch_add(1, Ordering::Relaxed);
+                if p.broken.load(Ordering::Relaxed) {
+                    return response(json!({"error":"unavailable"}));
+                }
                 let (key, kid) = signer(&p);
                 response(json!({"keys":[{
                     "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
@@ -278,14 +283,26 @@ async fn a_new_sso_account_drops_the_channels_left_under_its_name() {
         "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
         VALUES ('https://example.invalid/left','sample','sample','new@example.test')"
     );
-    session(&finish(&a, &p, json!({}), true).await);
+    let created = async || {
+        let lines = crate::log::capture(async || {
+            session(&finish(&a, &p, json!({}), true).await);
+        });
+        lines.await
+    };
+    assert_eq!(
+        created().await,
+        [
+            "INFO - Deleted 1 push subscription(s) for a revoked principal",
+            "INFO - Auto-created oidc viewer account"
+        ]
+    );
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
     execute!(
         &db,
         "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
         VALUES ('https://example.invalid/own','sample','sample','new@example.test')"
     );
-    session(&finish(&a, &p, json!({}), true).await);
+    assert_eq!(created().await, Vec::<String>::new());
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 1);
 }
 
@@ -385,6 +402,20 @@ async fn rotated_signing_keys_are_fetched_again_at_most_once_a_minute() {
         assert_eq!(p.discovery.load(Ordering::Relaxed), 1);
         assert_eq!(p.exchanges.load(Ordering::Relaxed), 4);
     }
+}
+
+/// An error document is not an empty key set. The keys read before stay.
+#[tokio::test]
+async fn an_error_document_does_not_replace_the_signing_keys() {
+    let db = memory().await;
+    let (a, p) = mock(&db, settings(&[]), false);
+    session(&finish(&a, &p, json!({}), false).await);
+    p.broken.store(true, Ordering::Relaxed);
+    p.rotated.store(true, Ordering::Relaxed);
+    failed(&finish(&a, &p, json!({}), false).await, "invalid_token");
+    assert_eq!(p.keys.load(Ordering::Relaxed), 2);
+    p.rotated.store(false, Ordering::Relaxed);
+    session(&finish(&a, &p, json!({}), false).await);
 }
 
 #[tokio::test]
@@ -769,17 +800,16 @@ async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_head
         let _ = build(db.clone(), Router::new(), cred_cfg);
     })
     .await;
-    assert_eq!(startup_lines.len(), 1, "{startup_lines:?}");
+    assert_eq!(startup_lines.len(), 2, "{startup_lines:?}");
     assert!(
-        startup_lines[0].contains("https://issuer.example/tenant"),
+        startup_lines[1].contains("https://issuer.example/tenant"),
         "expected sanitized issuer host/path, got: {:?}",
-        startup_lines[0]
+        startup_lines[1]
     );
     for forbidden in ["SYNTHETIC_URL_SECRET_777", "oidcuser", "SYNTHETIC_QS_666"] {
         assert!(
-            !startup_lines[0].contains(forbidden),
-            "credential {forbidden:?} leaked in OIDC startup log: {:?}",
-            startup_lines[0]
+            !startup_lines.concat().contains(forbidden),
+            "credential {forbidden:?} leaked in OIDC startup log: {startup_lines:?}"
         );
     }
 
@@ -860,4 +890,102 @@ async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_head
             lines[0]
         );
     }
+}
+
+/// A provider that publishes `keys` and signs its ID token with `secret`. The
+/// token names `algorithm` in its header.
+fn shared_secret(
+    db: &Database,
+    keys: Value,
+    algorithm: &str,
+    secret: &str,
+) -> (Router, Arc<Provider>) {
+    let provider = Arc::new(Provider::default());
+    let p = provider.clone();
+    let secret = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let header = B64.encode(json!({"alg":algorithm}).to_string());
+    let mut cfg = settings(&[("OIDC_CLIENT_SECRET", CLIENT_SECRET)]);
+    cfg.oidc.as_mut().unwrap().mock(move |req| {
+        response(match req.uri().path() {
+            "/tenant/.well-known/openid-configuration" => {
+                let mut metadata = document();
+                metadata["id_token_signing_alg_values_supported"] = json!(["HS256", "RS256"]);
+                metadata
+            }
+            "/keys" => keys.clone(),
+            "/token" => {
+                let now = now() as u64;
+                let claims = json!({
+                    "iss": ISSUER, "sub":"subject", "aud":"viewer", "exp": now+180, "iat": now,
+                    "nonce": p.authorization.lock().unwrap()["nonce"], "email":"new@example.test"
+                });
+                let body = format!("{header}.{}", B64.encode(claims.to_string()));
+                let mac = ring::hmac::sign(&secret, body.as_bytes());
+                json!({"id_token":format!("{body}.{}", B64.encode(mac))})
+            }
+            other => panic!("unexpected path {other}"),
+        })
+    });
+    (app(db, cfg), provider)
+}
+
+const CLIENT_SECRET: &str = "synthetic-client-secret-of-42-characters-x";
+
+/// A provider without a signing key publishes `{}`. 9.x never reads the
+/// document.
+#[tokio::test]
+async fn a_key_document_without_keys_is_an_empty_key_set() {
+    let db = memory().await;
+    for keys in [json!({}), json!({"keys":[]})] {
+        let (a, p) = shared_secret(&db, keys.clone(), "HS256", CLIENT_SECRET);
+        session(&finish(&a, &p, json!({}), false).await);
+        for (algorithm, secret) in [
+            ("HS256", "another-client-secret-of-42-characters-xxx"),
+            ("RS256", CLIENT_SECRET),
+            ("none", CLIENT_SECRET),
+        ] {
+            let (a, p) = shared_secret(&db, keys.clone(), algorithm, secret);
+            failed(&finish(&a, &p, json!({}), false).await, "invalid_token");
+        }
+    }
+    for keys in [
+        json!([]),
+        json!("keys"),
+        json!(null),
+        json!({"keys":null}),
+        json!({"keys":{}}),
+        json!({"keys":"none"}),
+        json!({"error":"unavailable"}),
+    ] {
+        let (a, _) = shared_secret(&db, keys.clone(), "HS256", CLIENT_SECRET);
+        let reply = request(&a, START, "", &[], 302).await;
+        assert_eq!(
+            reply.headers[header::LOCATION],
+            "/?sso_error=provider_unavailable",
+            "{keys}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_single_sign_on_waits_once_for_a_locked_database() {
+    let (_folder, db, pool) = lockable(WAIT).await;
+    let (a, p) = mock(&db, settings(&[]), false);
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let begun = Instant::now();
+    let lines = logged(async {
+        failed(&finish(&a, &p, json!({}), false).await, "unavailable");
+    })
+    .await;
+    let took = begun.elapsed();
+    assert!(took >= WAIT / 2 && took < WAIT * 2, "{took:?} {lines:?}");
+    starts(
+        &lines,
+        &[
+            "WARNING - OIDC login failed while resolving the account",
+            "WARNING - Failed to write audit log for failed OIDC login (DatabaseError (code 5",
+        ],
+    );
+    drop(lock);
+    session(&finish(&a, &p, json!({}), false).await);
 }

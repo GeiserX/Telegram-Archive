@@ -1,5 +1,6 @@
 //! Shared SQL visibility rules for both search surfaces.
 
+use ta_db::Database;
 use ta_scope::ChatScope;
 
 pub(super) struct Grants {
@@ -21,6 +22,43 @@ impl From<&ChatScope> for Grants {
                 .allowed_chat_refs()
                 .map(|refs| serde_json::json!(refs).to_string()),
         }
+    }
+}
+
+/// The keys of the chats a login's refs name, so PostgreSQL can start from
+/// those chats instead of every text hit in the archive. The two lists are
+/// matched apart, so together they can name more chats than the refs do.
+/// They never replace [access], which still decides what the login sees.
+pub(super) struct Chats {
+    pub accounts: Vec<i64>,
+    pub ids: Vec<i64>,
+}
+
+impl Chats {
+    pub async fn granted(db: &Database, scope: &ChatScope) -> sqlx::Result<Option<Self>> {
+        let (Database::Postgres(pool), Some(refs)) = (db, scope.allowed_chat_refs()) else {
+            return Ok(None);
+        };
+        let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+        let (accounts, ids) = sqlx::query_as(
+            "SELECT COALESCE(array_agg(DISTINCT account_id::bigint), '{}'),
+                    COALESCE(array_agg(DISTINCT id), '{}')
+             FROM chats WHERE ref=ANY($1)",
+        )
+        .bind(refs)
+        .fetch_one(pool)
+        .await?;
+        Ok(Some(Self { accounts, ids }))
+    }
+
+    /// The condition on `table`. One key as an equality also reaches the
+    /// joined tables.
+    pub fn predicate(&self, table: &str, next: usize) -> String {
+        let key = |column: &str, param: usize, keys: &[i64]| match keys {
+            [_] => format!("{table}.{column}=(${param}::bigint[])[1] AND "),
+            _ => format!("{table}.{column}=ANY(${param}::bigint[]) AND "),
+        };
+        key("account_id", next, &self.accounts) + &key("chat_id", next + 1, &self.ids)
     }
 }
 

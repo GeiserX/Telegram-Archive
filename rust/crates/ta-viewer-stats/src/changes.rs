@@ -20,12 +20,59 @@ const NOT_FOUND: Error = Error::new(StatusCode::NOT_FOUND, "Chat not found");
 
 struct Filter {
     grants: Grants,
+    keys: Option<Keys>,
     chat: Option<i64>,
     private_account: Option<i64>,
     since: Option<NaiveDateTime>,
     before: Option<NaiveDateTime>,
     after: Option<Position>,
     limit: usize,
+}
+
+/// The accounts and ids of the few chats a request is about. PostgreSQL reads
+/// their events first instead of walking the newest events of the archive.
+/// The two lists are matched apart, so they can name more chats than that:
+/// the grants and `chat` still decide what the feed shows.
+struct Keys {
+    accounts: Vec<i64>,
+    chats: Vec<i64>,
+}
+
+/// A login with more chats than this walks the events, newest first.
+const FEW: usize = 100;
+
+impl Keys {
+    async fn of(
+        db: &Database,
+        principal: &Principal,
+        chat: Option<i64>,
+        private_account: Option<i64>,
+    ) -> Result<Option<Self>> {
+        let Database::Postgres(pool) = db else {
+            return Ok(None);
+        };
+        const KEYS: &str = "SELECT COALESCE(array_agg(DISTINCT account_id::bigint), '{}'),
+                                   COALESCE(array_agg(DISTINCT id), '{}') FROM chats WHERE ";
+        let (accounts, chats) = match (chat, private_account, principal.scope.allowed_chat_refs()) {
+            (Some(chat), Some(account), _) => (vec![account], vec![chat]),
+            // Every copy of a channel or group belongs to the feed of its ref.
+            (Some(chat), None, _) => {
+                sqlx::query_as(AssertSqlSafe(format!("{KEYS} id=$1")))
+                    .bind(chat)
+                    .fetch_one(pool)
+                    .await?
+            }
+            (None, _, Some(refs)) if refs.len() <= FEW => {
+                let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+                sqlx::query_as(AssertSqlSafe(format!("{KEYS} ref=ANY($1)")))
+                    .bind(refs)
+                    .fetch_one(pool)
+                    .await?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { accounts, chats }))
+    }
 }
 
 async fn resolve(
@@ -85,6 +132,7 @@ pub(crate) async fn read(
     };
     let filter = Filter {
         grants: Grants::new(&principal.scope),
+        keys: Keys::of(&state.db, &principal, chat, private_account).await?,
         chat,
         private_account,
         since,
@@ -198,7 +246,8 @@ impl Event {
 // the whole stream.
 // `lower` builds the rows the duplicate check reads for a lower copy of an
 // event, which it looks up by message.
-fn source(db: &Database, kind: Kind, lower: bool) -> String {
+// `few` is a page about a few chats, which PostgreSQL may start from.
+fn source(db: &Database, kind: Kind, lower: bool, few: bool) -> String {
     let sqlite = matches!(db, Database::Sqlite(_));
     macro_rules! at {
         ($column:literal) => {
@@ -230,9 +279,9 @@ fn source(db: &Database, kind: Kind, lower: bool) -> String {
         // owner by primary key. A join against the union of both tables made
         // SQLite read every media row to index the union first.
         Kind::Transcript => {
-            let owner = |id: &str, current: u8, join: &str| {
+            let owner = |id: &str, current: u8, account: &str, join: &str| {
                 format!(
-                    "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
+                    "SELECT {account}.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
                     {} AS event_at,
                     t.id AS k0, o.chat_id AS k1, o.message_id AS k2, t.text AS detail,
                     t.language, NULL AS emoji, NULL AS previous_count, NULL AS count,
@@ -253,6 +302,7 @@ fn source(db: &Database, kind: Kind, lower: bool) -> String {
                 return owner(
                     "id",
                     1,
+                    "t",
                     if sqlite {
                         "FROM media o CROSS JOIN media_transcripts t"
                     } else {
@@ -260,7 +310,7 @@ fn source(db: &Database, kind: Kind, lower: bool) -> String {
                     },
                 );
             }
-            if !sqlite {
+            if !sqlite && !few {
                 // Keep one ordered scan of done transcripts. Joining the full
                 // stream twice before UNION ALL builds parallel hash tables
                 // of owners and sorts every hit before applying the limit.
@@ -275,12 +325,16 @@ fn source(db: &Database, kind: Kind, lower: bool) -> String {
                         WHERE account_id=t.account_id AND media_id=t.media_id
                     ) o WHERE t.status='done' AND t.completed_at IS NOT NULL".into();
             }
+            // The chat index of media_versions starts with the account, so the
+            // accounts of a few chats must reach that table. PostgreSQL before
+            // 18 reads the whole index without them.
             format!(
                 "{} UNION ALL {}",
-                owner("id", 1, "FROM media_transcripts t JOIN media o"),
+                owner("id", 1, "t", "FROM media_transcripts t JOIN media o"),
                 owner(
                     "media_id",
                     0,
+                    if few { "o" } else { "t" },
                     "FROM media_transcripts t JOIN media_versions o"
                 )
             )
@@ -319,7 +373,15 @@ fn identity(db: &Database, kind: Kind) -> &'static str {
 // With a cursor, `after` adds a plain `event_at <= cursor` beside the
 // cursor's OR, as 9.x does, so a deep page seeks the event index to the
 // cursor instead of reading every newer row (adapter.py:215-236).
-pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
+//
+// `few` binds the keys of a few chats after the limit and puts them inside the
+// event source.
+pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool, few: bool) -> String {
+    let keys = if few {
+        "WHERE src.account_id=ANY($14::bigint[]) AND src.chat_id=ANY($15::bigint[])"
+    } else {
+        ""
+    };
     let bound = if after { "AND e.event_at <= $8" } else { "" };
     let (body, old_text) = match kind {
         Kind::Transcript | Kind::Deleted => ("e.detail", "NULL"),
@@ -369,10 +431,10 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
         )
     };
     let events = eligible("eligible", "SELECT * FROM events", true);
-    let lower = eligible("lower_copies", &source(db, kind, true), false);
+    let lower = eligible("lower_copies", &source(db, kind, true, few), false);
     format!("WITH visible AS NOT MATERIALIZED ({}),
         events AS NOT MATERIALIZED (
-            SELECT src.* FROM ({}) src
+            SELECT src.* FROM ({}) src {keys}
         ),
         {events},
         {lower}
@@ -391,17 +453,17 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
             (CAST($9 AS BIGINT)>0 OR ($9=0 AND (e.k0,e.k1,e.k2) < ($10,$11,$12)))))
         {bound}
         ORDER BY e.event_at DESC, e.k0 DESC, e.k1 DESC, e.k2 DESC LIMIT $13",
-        visible_sql(db), source(db, kind, false), identity(db,kind))
+        visible_sql(db), source(db, kind, false, few), identity(db,kind))
 }
 
 async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>> {
     let Grants([ids, accounts, refs]) = &filter.grants;
     let after = filter.after.as_ref();
-    let sql = stream_sql(db, kind, after.is_some());
+    let sql = stream_sql(db, kind, after.is_some(), filter.keys.is_some());
     let rank = after.map_or(0, |p| kind as i64 - p.kind.0 as i64);
     let [a, b, c] = after.map_or([0; 3], |p| p.keys);
-    macro_rules! fetch {
-        ($pool:expr, $date:expr) => {
+    macro_rules! query {
+        ($date:expr) => {
             sqlx::query_as(AssertSqlSafe(sql))
                 .bind(ids)
                 .bind(accounts)
@@ -416,14 +478,77 @@ async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>
                 .bind(b)
                 .bind(c)
                 .bind(filter.limit as i64)
-                .fetch_all($pool)
-                .await?
         };
     }
     Ok(match db {
-        Database::Sqlite(pool) => {
-            fetch!(pool, ta_db::Stamp)
+        Database::Sqlite(pool) => query!(ta_db::Stamp).fetch_all(pool).await?,
+        Database::Postgres(pool) => {
+            let mut query = query!(std::convert::identity);
+            if let Some(keys) = &filter.keys {
+                query = query.bind(&keys.accounts).bind(&keys.chats);
+            }
+            query.fetch_all(pool).await?
         }
-        Database::Postgres(pool) => fetch!(pool, std::convert::identity),
     })
+}
+
+/// The events of one kind, read from a few chats first and by walking all
+/// events: the newest page, then the page after the middle one of three events
+/// with the same time.
+#[cfg(test)]
+pub(crate) async fn both_ways(
+    db: &Database,
+    principal: &Principal,
+    chat_ref: Option<&str>,
+    kind: Kind,
+) -> [(Vec<Value>, Vec<Value>); 2] {
+    let Ok((chat, private_account)) = (match chat_ref {
+        Some(chat_ref) => resolve(db, principal, chat_ref)
+            .await
+            .map(|(chat, account)| (Some(chat), account)),
+        None => Ok((None, None)),
+    }) else {
+        panic!("{chat_ref:?} must be visible");
+    };
+    let mut filter = Filter {
+        grants: Grants::new(&principal.scope),
+        keys: Keys::of(db, principal, chat, private_account)
+            .await
+            .unwrap_or_else(|_| panic!("keys")),
+        chat,
+        private_account,
+        since: None,
+        before: None,
+        after: None,
+        limit: 50,
+    };
+    let mut keys = filter.keys.take();
+    assert!(keys.is_some());
+    let mut pages = [const { (Vec::new(), Vec::new()) }; 2];
+    for page in &mut pages {
+        let mut tied = None;
+        for changes in [&mut page.1, &mut page.0] {
+            let events = stream(db, &filter, kind)
+                .await
+                .unwrap_or_else(|_| panic!("events"));
+            tied = events
+                .windows(3)
+                .find(|e| e[0].at == e[2].at)
+                .map(|e| Position {
+                    date: e[1].at,
+                    kind: Reverse(kind),
+                    keys: [e[1].k0, e[1].k1, e[1].k2],
+                });
+            for e in events {
+                let place = format!("{} {} {}", e.k0, e.k1, e.k2);
+                changes.push(e.change(kind, place));
+            }
+            std::mem::swap(&mut filter.keys, &mut keys);
+        }
+        if tied.is_none() {
+            break;
+        }
+        filter.after = tied;
+    }
+    pages
 }

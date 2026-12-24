@@ -196,13 +196,19 @@ macro_rules! push_store {
                     self.lock_name(name).await?;
                     // An empty name also covers the channels stored without
                     // one: both belong to the configured master.
-                    sqlx::query(
+                    let deleted = sqlx::query(
                         "DELETE FROM push_subscriptions WHERE username = $1 \
                          OR ($1 = '' AND username IS NULL)",
                     )
                     .bind(name)
                     .execute(&mut *self)
-                    .await?;
+                    .await?
+                    .rows_affected();
+                    if deleted > 0 {
+                        crate::viewer_log::info(format_args!(
+                            "Deleted {deleted} push subscription(s) for a revoked principal"
+                        ));
+                    }
                     Ok(())
                 }
             }
