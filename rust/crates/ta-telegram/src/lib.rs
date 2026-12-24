@@ -320,18 +320,20 @@ impl Backup<'_> {
         let InvocationError::Io(e) = error else {
             return None;
         };
-        // Our own adapter knows why it closed the connection.
-        let adapter = self.account.and_then(Account::proxy_failure);
+        // Only a connection that was never made carries this error. One that
+        // was open and broke has the system's own.
         let socks = || {
             let e = e.get_ref()?.downcast_ref::<tokio_socks::Error>()?;
-            Some(socks_text(e))
+            // Our own adapter knows why it closed the connection.
+            let adapter = self.account.and_then(Account::proxy_failure);
+            Some(adapter.unwrap_or_else(|| socks_text(e)))
         };
         // grammers looks up the proxy's name itself, with an error of its own.
         let lookup = || {
             let own = e.kind() == io::ErrorKind::Other || e.kind() == io::ErrorKind::NotFound;
-            (own && self.account.is_some_and(|a| a.proxied)).then(|| proxy_text(e))
+            (own && self.account.is_some_and(|a| a.looks_up_proxy)).then(|| proxy_text(e))
         };
-        match adapter.or_else(socks).or_else(lookup) {
+        match socks().or_else(lookup) {
             Some(text) => Some(format!("proxy connection failed: {text}")),
             // It says nothing.
             None if e.kind() == io::ErrorKind::Other => None,

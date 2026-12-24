@@ -191,11 +191,10 @@ async fn closing_an_account_behind_a_proxy_releases_its_store_folder() {
     std::fs::remove_dir_all(&moved).unwrap();
 }
 
-/// Connects once through a proxy and returns the log. Telegram's address is a
-/// closed local port, so nothing leaves this machine.
-async fn log_of_a_failed_connection(proxy: Option<ta_config::TelegramProxy>) -> Vec<String> {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("synthetic");
+/// An account behind a proxy. Telegram's address is a closed local port, so
+/// nothing leaves this machine.
+async fn behind(root: &std::path::Path, proxy: Option<ta_config::TelegramProxy>) -> Account {
+    let dir = root.join("synthetic");
     let store = crate::store::open(&dir, true).await.unwrap();
     let dc = DcOption {
         id: 42,
@@ -209,12 +208,22 @@ async fn log_of_a_failed_connection(proxy: Option<ta_config::TelegramProxy>) -> 
     if let Some(proxy) = &proxy {
         options = options.with_proxy(proxy).unwrap();
     }
-    let account = Account::start(&dir, &options, false).await.unwrap();
-    let once = Retry {
+    Account::start(&dir, &options, false).await.unwrap()
+}
+
+/// One attempt, whose failure is logged.
+fn logged_once() -> Retry {
+    Retry {
         retries: 0,
         ..Retry::default()
-    };
-    let backup = account.backup().with_retry(once);
+    }
+}
+
+/// Connects once through a proxy and returns the log.
+async fn log_of_a_failed_connection(proxy: Option<ta_config::TelegramProxy>) -> Vec<String> {
+    let root = tempfile::tempdir().unwrap();
+    let account = behind(root.path(), proxy).await;
+    let backup = account.backup().with_retry(logged_once());
     let log = ta_say::capture();
     let request = tl::functions::help::GetConfig {};
     let result = timeout(crate::HANG_GUARD, backup.read_in(42, &request)).await;
@@ -251,17 +260,101 @@ async fn a_failed_connection_says_why_and_whether_it_was_the_proxy() {
         (socks("proxyuser", "proxypass", port), unreachable),
         // These go through our own adapter.
         (socks("proxyuser@x", "proxypass%40", port), unreachable),
-        (
-            ta_config::TelegramProxy::MtProxy {
-                addr: "127.0.0.1".into(),
-                port,
-                secret: "ab".repeat(16),
-            },
-            refused.as_str(),
-        ),
+        (mtproxy(port), refused.as_str()),
     ] {
         let log = log_of_a_failed_connection(Some(proxy)).await;
         assert_eq!(log, [format!("{GAVE_UP}proxy connection failed: {cause}")]);
+    }
+}
+
+fn mtproxy(port: u16) -> ta_config::TelegramProxy {
+    ta_config::TelegramProxy::MtProxy {
+        addr: "127.0.0.1".into(),
+        port,
+        secret: "ab".repeat(16),
+    }
+}
+
+/// An open connection that breaks has its own cause, not that of another
+/// connection that failed before.
+#[tokio::test]
+async fn an_old_proxy_failure_is_not_the_cause_of_a_later_reset() {
+    let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let root = tempfile::tempdir().unwrap();
+    let account = behind(root.path(), Some(mtproxy(port))).await;
+    let backup = account.backup().with_retry(logged_once());
+    let log = ta_say::capture();
+    let request = tl::functions::help::GetConfig {};
+    let peer = async {
+        let (mut open, _) = endpoint.accept().await.unwrap();
+        // The header and the first bytes of the request: grammers is connected.
+        open.read_exact(&mut [0; 70]).await.unwrap();
+        drop(endpoint);
+        let bridge = account.bridge.as_ref().unwrap();
+        let url = url::Url::parse(&bridge.url).unwrap();
+        let dc = account.store.as_ref().unwrap().dc_option(42).unwrap();
+        let second = tokio_socks::tcp::Socks5Stream::connect_with_password(
+            ("127.0.0.1", url.port().unwrap()),
+            std::net::SocketAddr::from(dc.unwrap().ipv4),
+            url.username(),
+            url.password().unwrap(),
+        );
+        assert!(second.await.is_err());
+    };
+    let both = async { tokio::join!(backup.read_in(42, &request), peer) };
+    let (result, ()) = timeout(crate::HANG_GUARD, both).await.unwrap();
+    assert!(matches!(result, Err(Error::Disconnected)));
+    let log = log.take();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with(GAVE_UP), "{log:?}");
+    assert!(!log[0].contains("proxy"), "{log:?}");
+    // The old failure is still there.
+    assert!(account.proxy_failure().is_some());
+    account.shutdown().await.unwrap();
+}
+
+/// Both requests have failed before the first one asks for the cause.
+#[tokio::test]
+async fn requests_that_fail_together_all_name_the_proxy() {
+    let port = closed_port().await;
+    let refused = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let refused = format!("proxy connection failed: {}", refused.unwrap_err());
+    let root = tempfile::tempdir().unwrap();
+    let account = behind(root.path(), Some(mtproxy(port))).await;
+    let backup = account.backup();
+    let both = async { tokio::join!(backup.wire.send(42, vec![]), backup.wire.send(42, vec![])) };
+    let (first, second) = timeout(crate::HANG_GUARD, both).await.unwrap();
+    for error in [first.unwrap_err(), second.unwrap_err()] {
+        assert_eq!(backup.cause(&error).as_ref(), Some(&refused));
+    }
+    account.shutdown().await.unwrap();
+}
+
+/// grammers looks up the host name of a proxy only when it has one and grammers
+/// connects to the proxy itself.
+#[tokio::test]
+async fn only_a_proxy_with_a_host_name_can_fail_its_lookup() {
+    let lookup = "proxy connection failed: its host name was not found";
+    for (addr, user, expected) in [
+        ("proxy.invalid", "proxyuser", Some(lookup)),
+        // Through our own adapter.
+        ("proxy.invalid", "proxyuser@x", None),
+        ("127.0.0.1", "proxyuser", None),
+        ("::1", "proxyuser", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let proxy = ta_config::TelegramProxy::Socks5 {
+            addr: addr.into(),
+            port: 1080,
+            rdns: false,
+            auth: Some((user.into(), "proxypass".into())),
+        };
+        let account = behind(root.path(), Some(proxy)).await;
+        let error = grammers_client::InvocationError::Io(std::io::Error::other("synthetic"));
+        let cause = account.backup().cause(&error);
+        assert_eq!(cause.as_deref(), expected, "{addr} {user}");
+        account.shutdown().await.unwrap();
     }
 }
 
