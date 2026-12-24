@@ -82,6 +82,9 @@ impl BackupSource for Fixture {
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
         self.backup_query = Some(query);
         self.probe();
+        if let Some(kind) = self.error {
+            return Err(kind.into());
+        }
         Ok(Box::new(self.messages.iter().cloned().map(Ok)))
     }
     fn chats(&mut self) -> io::Result<Vec<Value>> {
@@ -413,6 +416,99 @@ fn source_error_is_not_reported_as_an_existing_destination() {
     let (code, _, err) = run(&mut db, &["--chat", "abc", "-o", path.to_str().unwrap()]);
     assert_eq!((code, err.as_str()), (1, "Export failed: OSError\n"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+fn save(db: &mut Fixture, output: &std::path::Path) -> (i32, String) {
+    let output = output.to_str().unwrap();
+    let args = BackupArgs::try_parse_from(["backup", "export", "-o", output]).unwrap();
+    let mut err = Vec::new();
+    let code = args.run(db, &mut Vec::new(), &mut err);
+    let err = String::from_utf8(err).unwrap();
+    (
+        code,
+        err.strip_prefix("Starting export...\n").unwrap().to_owned(),
+    )
+}
+
+/// 9.x names the path of the user, and `export-chat` the type of the error.
+#[test]
+fn a_refused_output_is_named_and_never_its_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let below = file.join("out.json");
+    for output in [&folder, &below] {
+        let (code, err) = save(&mut db, output);
+        assert_eq!(code, 1);
+        assert!(err.starts_with("Export failed: "), "{err}");
+        assert!(
+            err.ends_with(&format!(": '{}'\n", output.display())),
+            "{err}"
+        );
+        assert!(
+            err.contains("(os error ") && !err.contains(".export-"),
+            "{err}"
+        );
+    }
+    // The folder that would hold the file does not exist.
+    let absent = dir.path().join("absent").join("out.json");
+    let (code, _, err) = run(&mut db, &["--chat", "abc", "-o", absent.to_str().unwrap()]);
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "Export failed: FileNotFoundError\n")
+    );
+    #[cfg(unix)]
+    {
+        let out = folder.to_str().unwrap();
+        let err = run(&mut db, &["--chat", "abc", "-o", out, "--force"]).2;
+        assert_eq!(err, "Export failed: IsADirectoryError\n");
+        let err = run(&mut db, &["--chat", "abc", "-o", below.to_str().unwrap()]).2;
+        assert_eq!(err, "Export failed: NotADirectoryError\n");
+    }
+    // An error of the archive is not about the output.
+    db.error = Some(io::ErrorKind::PermissionDenied);
+    let (_, err) = save(&mut db, &dir.path().join("out.json"));
+    assert_eq!(err, "Export failed: permission denied\n");
+    let mut left: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["file", "folder"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_without_permission_keeps_its_type() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = locked.join("out.json");
+    // Root writes anywhere.
+    if fs::File::create(&output).is_ok() {
+        return;
+    }
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    assert_eq!(
+        save(&mut db, &output).1,
+        format!(
+            "Export failed: Permission denied (os error 13): '{}'\n",
+            output.display()
+        )
+    );
+    let err = run(&mut db, &["--chat", "abc", "-o", output.to_str().unwrap()]).2;
+    assert_eq!(err, "Export failed: PermissionError\n");
 }
 
 #[cfg(unix)]
