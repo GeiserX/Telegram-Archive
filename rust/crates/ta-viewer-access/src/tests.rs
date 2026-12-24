@@ -824,6 +824,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
         temporary: Mutex::default(),
         sessions: Mutex::default(),
         generation: AtomicU64::new(0),
+        ended: watch::Sender::default(),
         hashing: Arc::new(Semaphore::new(1)),
         stale_warned: Default::default(),
     };
@@ -1737,9 +1738,17 @@ async fn end_all_during_an_uncached_lookup_leaves_no_usable_session() {
 
 // Editing or deleting an account and revoking a share link end the cached
 // sessions of this viewer with the commit, so a database error right after
-// never lets them through.
+// never lets them through. Each change also wakes the open sockets.
 #[tokio::test]
 async fn admin_revocations_end_cached_sessions() {
+    type Signal = Arc<Mutex<Option<tokio::sync::watch::Receiver<()>>>>;
+    async fn socket(
+        Extension(slot): Extension<Signal>,
+        Extension(signal): Extension<tokio::sync::watch::Receiver<()>>,
+    ) -> Json<Value> {
+        *slot.lock().unwrap() = Some(signal);
+        Json(Value::Null)
+    }
     async fn whoami(Extension(p): Extension<Principal>) -> Json<Value> {
         Json(json!(p.username))
     }
@@ -1765,9 +1774,13 @@ async fn admin_revocations_end_cached_sessions() {
     );
     execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,no_download)
         VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]',1)");
+    let slot = Signal::default();
     let a = build(
         db.clone(),
-        ta_viewer_admin::management_routes(db.clone()).route("/private", get(whoami)),
+        ta_viewer_admin::management_routes(db.clone())
+            .route("/private", get(whoami))
+            .route("/ws/updates", get(socket))
+            .layer(Extension(slot.clone())),
         config(),
     );
     let master = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
@@ -1785,6 +1798,14 @@ async fn admin_revocations_end_cached_sessions() {
     for cookie in [&master, &reader, &second, &share] {
         request(&a, "/private", "", &[("cookie", cookie.as_str())], 200).await;
     }
+    request(&a, "/ws/updates", "", &[("cookie", &master)], 200).await;
+    let mut signal = slot.lock().unwrap().take().unwrap();
+    let mut woken = || {
+        let woken = signal.has_changed().unwrap();
+        signal.mark_unchanged();
+        woken
+    };
+    assert!(!woken());
     let id = count!(
         &db,
         "SELECT id FROM viewer_accounts WHERE username='reader'"
@@ -1799,10 +1820,21 @@ async fn admin_revocations_end_cached_sessions() {
         send(&a, "PUT", &path, r#"{"is_active":false}"#, &master).await,
         200
     );
+    assert!(woken());
     let path = format!("/api/admin/viewers/{second_id}");
     assert_eq!(send(&a, "DELETE", &path, "", &master).await, 200);
+    assert!(woken());
     let path = format!("/api/admin/tokens/{token}");
     assert_eq!(send(&a, "DELETE", &path, "", &master).await, 200);
+    assert!(woken());
+    // Anybody can send a logout with a cookie nobody issued.
+    let unknown = [("cookie", "viewer_auth=unknown")];
+    request(&a, "/api/logout", "", &unknown, 200).await;
+    assert!(!woken());
+    let other = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert!(!woken());
+    request(&a, "/api/logout", "", &[("cookie", &other)], 200).await;
+    assert!(woken());
 
     db.close().await;
     for cookie in [&reader, &second, &share] {

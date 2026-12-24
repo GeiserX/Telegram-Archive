@@ -1034,8 +1034,20 @@ type Socket = WebSocketStream<tokio::io::DuplexStream>;
 
 // Complete the actual Hyper upgrade over in-memory duplex I/O.
 async fn open_socket(app: &Arc<App>, origin: &str) -> Result<Socket, u16> {
+    open_socket_with(app, origin, None).await
+}
+
+/// `signal` is what the login layer adds: it says that a session ended.
+async fn open_socket_with(
+    app: &Arc<App>,
+    origin: &str,
+    signal: Option<tokio::sync::watch::Receiver<()>>,
+) -> Result<Socket, u16> {
     let (client, server) = tokio::io::duplex(64 * 1024);
-    let router = routes(app.clone()).layer(Extension(user("reader")));
+    let mut router = routes(app.clone()).layer(Extension(user("reader")));
+    if let Some(signal) = signal {
+        router = router.layer(Extension(signal));
+    }
     tokio::spawn(async move {
         let _ = hyper::server::conn::http1::Builder::new()
             .serve_connection(
@@ -1133,6 +1145,98 @@ async fn socket_protocol_origin_limits_and_live_revocation() {
     };
     assert_eq!(u16::from(revoked.code), 4001);
     assert_eq!(revoked.reason, "Session revoked");
+}
+
+/// The code and the text of the next frame, which must close the socket.
+async fn closed(socket: &mut Socket) -> (u16, String) {
+    match receive(socket).await {
+        Message::Close(Some(frame)) => (frame.code.into(), frame.reason.to_string()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The session may be valid still, so the page has to try again.
+#[tokio::test]
+async fn an_outage_closes_a_socket_with_try_again_later() {
+    let away = (1013, "Database temporarily unavailable".to_owned());
+    let origin = "https://viewer.invalid";
+    let subscribe = json!({"action":"subscribe","chat_ref":"one"});
+    // The check every two seconds.
+    let (app, pool) = fixture().await;
+    let mut ws = open_socket(&app, origin).await.unwrap();
+    assert_eq!(
+        exchange(&mut ws, subscribe.clone()).await["type"],
+        "subscribed"
+    );
+    pool.close().await;
+    assert_eq!(closed(&mut ws).await, away);
+    // The check before a subscription.
+    let (app, pool) = fixture().await;
+    let mut ws = open_socket(&app, origin).await.unwrap();
+    exchange(&mut ws, json!({"action":"ping"})).await;
+    pool.close().await;
+    // On a slow machine the other check can come first.
+    let _ = ws.send(Message::text(subscribe.to_string())).await;
+    assert_eq!(closed(&mut ws).await, away);
+    // The check before a live message.
+    let (app, pool) = fixture().await;
+    let mut ws = open_socket(&app, origin).await.unwrap();
+    exchange(&mut ws, subscribe).await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    pool.close().await;
+    app.feeds
+        .publish(
+            &chat,
+            json!({"type":"edit","chat_ref":"one","message_id":1}),
+        )
+        .await;
+    assert_eq!(closed(&mut ws).await, away);
+}
+
+/// An ended session closes its socket at once. The check every two seconds
+/// stays for a change that another program made.
+#[tokio::test]
+async fn an_ended_session_closes_its_socket_at_once() {
+    let (app, pool) = fixture().await;
+    let ended = tokio::sync::watch::Sender::new(());
+    let origin = "https://viewer.invalid";
+    // The regular check cannot come before two seconds from here.
+    let begun = std::time::Instant::now();
+    let mut ws = open_socket_with(&app, origin, Some(ended.subscribe()))
+        .await
+        .unwrap();
+    let ping = json!({"action":"ping"});
+    exchange(&mut ws, ping.clone()).await;
+    // Another session ended: this one stays.
+    ended.send_replace(());
+    assert_eq!(exchange(&mut ws, ping).await["type"], "pong");
+    sqlx::query("DELETE FROM viewer_accounts WHERE username='reader'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    ended.send_replace(());
+    assert_eq!(closed(&mut ws).await, (4001, "Session revoked".to_owned()));
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// The login layer can go first at a stop. That wakes no socket and does not
+/// keep one busy.
+#[tokio::test]
+async fn a_lost_signal_leaves_the_regular_check() {
+    let (app, pool) = fixture().await;
+    let (ended, signal) = tokio::sync::watch::channel(());
+    let mut ws = open_socket_with(&app, "https://viewer.invalid", Some(signal))
+        .await
+        .unwrap();
+    drop(ended);
+    let pong = exchange(&mut ws, json!({"action":"ping"})).await;
+    assert_eq!(pong["type"], "pong");
+    sqlx::query("DELETE FROM viewer_accounts WHERE username='reader'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(closed(&mut ws).await.0, 4001);
 }
 
 // A login without a session row, such as one the proxy signs in, keeps its
@@ -3232,9 +3336,9 @@ async fn an_outage_is_one_line_for_all_sockets() {
         crate::log::capture(|| async {
             for _ in 0..3 {
                 let access = socket::check(&app, &identity).await;
-                assert_eq!(access.is_some(), !pool.is_closed());
+                assert_eq!(access.is_ok(), !pool.is_closed());
                 let read = socket::current(&app, &chat).await;
-                assert_eq!(read.is_some(), !pool.is_closed());
+                assert_eq!(read.is_ok(), !pool.is_closed());
             }
         })
         .await

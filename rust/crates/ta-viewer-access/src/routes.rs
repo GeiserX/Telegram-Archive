@@ -348,6 +348,10 @@ pub(super) async fn logout(State(auth): State<Access>, req: Request) -> Result<R
         } else {
             let ended = store::end_session(&auth.db, key).await?;
             auth.forget_session(key);
+            // An unknown cookie ends nothing and wakes nobody.
+            if ended.is_some() {
+                auth.ended.send_replace(());
+            }
             ended
         };
         if let Some((username, role)) = owner {
