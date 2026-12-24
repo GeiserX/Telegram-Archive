@@ -5,6 +5,8 @@ A shell script stands in for the native program, so no Rust build, network or
 Telegram account is needed. Run: python -m unittest discover -s rust/packaging/tests -v
 """
 
+import asyncio
+import ctypes
 import importlib.util
 import os
 import platform
@@ -24,6 +26,10 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("ta_wheel", HERE.parent / "wheel.py")
 W = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(W)
+SHIM = HERE.parent / "python"
+spec = importlib.util.spec_from_file_location("ta_binary", SHIM / "telegram_archive" / "_binary.py")
+B = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(B)
 
 VERSION = "10.0.0"
 
@@ -543,6 +549,134 @@ class ProcessCleanup(unittest.TestCase):
         finally:
             escaped.kill()
             escaped.wait()
+
+
+class Kernel32:
+    """The job calls of kernel32 on every system. ``fail`` names the call that is refused."""
+
+    def __init__(self, fail=None):
+        self.calls, self.flags = [], None
+        answers = {
+            "CreateJobObjectW": lambda *args: 41,
+            "SetInformationJobObject": self._limits,
+            "OpenProcess": lambda *args: 42,
+            "AssignProcessToJobObject": lambda *args: 1,
+            "CloseHandle": lambda *args: 1,
+        }
+        for name, answer in answers.items():
+            setattr(self, name, self._call(name, (lambda *args: 0) if name == fail else answer))
+
+    def _call(self, name, answer):
+        def call(*args):
+            self.calls.append((name, *args))
+            return answer(*args)
+
+        return call
+
+    def _limits(self, job, kind, info, size):
+        # LimitFlags follows two 64-bit times in JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        self.flags = ctypes.cast(info, ctypes.POINTER(ctypes.c_uint32))[4]
+        return 1
+
+    def named(self, name):
+        return [args for call, *args in self.calls if call == name]
+
+
+class LauncherProcessCleanup(unittest.TestCase):
+    """The program must not outlive the Python launcher that started it."""
+
+    def windows(self, kernel32):
+        """Take the Windows path of the launcher, with Python as the program."""
+        self.enterContext(mock.patch.object(B.os, "name", "nt"))
+        self.enterContext(mock.patch.object(B, "binary_path", lambda: sys.executable))
+        self.enterContext(mock.patch.object(ctypes, "WinDLL", kernel32, create=True))
+
+    def test_the_program_joins_a_job_that_ends_with_the_launcher(self):
+        kernel32 = Kernel32()
+        self.windows(lambda *args, **kwargs: kernel32)
+        self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
+        self.assertEqual(kernel32.flags, 0x2000)
+        self.assertEqual(kernel32.named("AssignProcessToJobObject"), [[41, 42]])
+        # The job stays open until the program has ended.
+        self.assertEqual(kernel32.calls[-1], ("CloseHandle", 41))
+        self.assertEqual(kernel32.named("CloseHandle"), [[42], [41]])
+
+    def test_run_backup_joins_the_same_job(self):
+        kernel32 = Kernel32()
+        program = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, program, True)
+        # Python runs a script named "backup" from the current folder.
+        (program / "backup").write_text("raise SystemExit(7)\n")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(program)
+        # A checkout cannot import the package: only the wheel holds its _version.py.
+        retired = mock.Mock(UPGRADE_URL="https://example.org")
+        modules = {"telegram_archive": mock.Mock(), "telegram_archive._retired": retired}
+        self.enterContext(mock.patch.dict(sys.modules, modules))
+        self.windows(lambda *args, **kwargs: kernel32)
+        with self.assertRaisesRegex(RuntimeError, "status 7"):
+            asyncio.run(B.run_backup())
+        self.assertEqual(kernel32.named("AssignProcessToJobObject"), [[41, 42]])
+        self.assertEqual(kernel32.calls[-1], ("CloseHandle", 41))
+
+    def test_the_program_runs_when_no_job_can_be_made(self):
+        def missing(*args, **kwargs):
+            raise OSError("no kernel32")
+
+        self.windows(missing)
+        self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
+        for call in ("CreateJobObjectW", "SetInformationJobObject", "OpenProcess", "AssignProcessToJobObject"):
+            with self.subTest(refused=call):
+                kernel32 = Kernel32(fail=call)
+                with mock.patch.object(ctypes, "WinDLL", lambda *args, _k=kernel32, **kwargs: _k):
+                    self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
+                opened = {"CreateJobObjectW": 0, "SetInformationJobObject": 1, "OpenProcess": 1}.get(call, 2)
+                self.assertEqual(len(kernel32.named("CloseHandle")), opened)
+
+    def test_ctrl_c_waits_for_the_exit_code_of_the_program(self):
+        kernel32 = Kernel32()
+        self.windows(lambda *args, **kwargs: kernel32)
+        wait, pressed = subprocess.Popen.wait, []
+
+        def interrupted(process, timeout=None):
+            if not pressed:
+                pressed.append(True)
+                raise KeyboardInterrupt
+            return wait(process, timeout)
+
+        with mock.patch.object(subprocess.Popen, "wait", interrupted):
+            self.assertEqual(B.main(["-c", "raise SystemExit(7)"]), 7)
+        self.assertEqual(kernel32.calls[-1], ("CloseHandle", 41))
+
+    @unittest.skipUnless(os.name == "nt", "Windows does not end a child with its parent")
+    def test_a_force_stop_of_the_launcher_ends_the_program(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "program.py").write_text(PROGRAM)
+        ready = tmp / "ready"
+        run = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from telegram_archive import _binary\n"
+            "_binary.binary_path = lambda: sys.executable\n"
+            "raise SystemExit(_binary.main(sys.argv[2:]))\n"
+        )
+        # The package of a checkout has no _version.py, which only the wheel holds.
+        package = tmp / "shim" / "telegram_archive"
+        shutil.copytree(SHIM / "telegram_archive", package)
+        (package / "_version.py").write_text('__version__ = "10.0.0"\n')
+        args = [sys.executable, "-c", run, str(package.parent), str(tmp / "program.py"), str(ready)]
+        launcher = subprocess.Popen(args)
+        try:
+            for _ in range(600):
+                if ready.exists() or launcher.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), "the program never started")
+        finally:
+            launcher.kill()  # TerminateProcess, as Stop-Process -Force does
+            launcher.wait()
+        W.assert_none_running(tmp)
 
 
 if __name__ == "__main__":
