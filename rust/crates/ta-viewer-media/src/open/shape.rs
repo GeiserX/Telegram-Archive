@@ -340,7 +340,7 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
             }
             at += 1;
         }
-        if words.get(at).is_some_and(&held) {
+        if words.get(at).is_some_and(held) {
             return Some("a placeholder as the program to run");
         }
         let name = names.get(at).map(String::as_str).unwrap_or_default();
@@ -354,7 +354,7 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
             for (offset, option) in unquoted.iter().skip(at + 1).enumerate() {
                 let idx = at + 1 + offset;
                 if pwsh_file_option(option) {
-                    if words.get(idx + 1).is_some_and(&held) {
+                    if words.get(idx + 1).is_some_and(held) {
                         return Some("a placeholder as the value of an option that takes code");
                     }
                     option_limit = idx;
