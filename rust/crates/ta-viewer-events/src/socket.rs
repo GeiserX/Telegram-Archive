@@ -114,6 +114,16 @@ pub(crate) async fn check(app: &App, identity: &Identity) -> Result<Access, End>
     checked.map_err(|_| AWAY)?.ok_or(REVOKED)
 }
 
+/// Whether the socket may stay open, with every chat it subscribed to.
+async fn keeps(app: &App, identity: &Identity, subscriptions: &Subscriptions) -> Result<(), End> {
+    let access = check(app, identity).await?;
+    if subscriptions.keys().all(|key| serves(&access, key)) {
+        Ok(())
+    } else {
+        Err(REVOKED)
+    }
+}
+
 /// The chat of a live event, as it is in the archive now.
 pub(crate) async fn current(app: &App, chat: &Chat) -> Result<Option<Chat>, End> {
     let read = app.resolve(&chat.chat_ref).await;
@@ -199,11 +209,10 @@ async fn run(
     let mut ticks = tokio::time::interval(Duration::from_secs(2));
     let end = loop {
         tokio::select! {
-            () = session_ended(&mut ended) => ticks.reset_immediately(),
-            _ = ticks.tick() => match check(&app, &identity).await {
-                Err(end) => break end,
-                Ok(access) => if subscriptions.keys().any(|key| !serves(&access, key)) { break REVOKED },
-            },
+            // The regular checks keep their times. If they all started again
+            // here, every open page would ask the database at the same moment.
+            () = session_ended(&mut ended) => if let Err(end) = keeps(&app, &identity, &subscriptions).await { break end },
+            _ = ticks.tick() => if let Err(end) = keeps(&app, &identity, &subscriptions).await { break end },
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     let request = match serde_json::from_str(&text) {

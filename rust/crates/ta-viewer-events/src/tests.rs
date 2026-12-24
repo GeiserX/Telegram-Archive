@@ -1223,6 +1223,32 @@ async fn an_ended_session_closes_its_socket_at_once() {
     assert!(took < Duration::from_secs(2), "{took:?}");
 }
 
+/// A session that ends elsewhere does not move the regular checks of this
+/// socket. Else all open pages would check at the same moment from then on.
+#[tokio::test]
+async fn a_signal_keeps_the_times_of_the_regular_checks() {
+    let (app, pool) = fixture().await;
+    let ended = tokio::sync::watch::Sender::new(());
+    let begun = std::time::Instant::now();
+    let mut ws = open_socket_with(&app, "https://viewer.invalid", Some(ended.subscribe()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    ended.send_replace(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let ping = json!({"action":"ping"});
+    assert_eq!(exchange(&mut ws, ping).await["type"], "pong");
+    // This change sends no signal, so the check two seconds after the start
+    // finds it.
+    sqlx::query("DELETE FROM viewer_accounts WHERE username='reader'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(closed(&mut ws).await.0, 4001);
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
 /// The login layer can go first at a stop. That wakes no socket and does not
 /// keep one busy.
 #[tokio::test]
