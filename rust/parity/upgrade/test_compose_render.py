@@ -138,8 +138,6 @@ NEW_VIEWER = {
     "OIDC_CLIENT_SECRET_FILE",
     "VAPID_PRIVATE_KEY_FILE",
     "VIEWER_PASSWORD_FILE",
-    # 9.x has no such setting. It changes only the form of the log lines.
-    "LOG_FORMAT",
     # The 10.0 viewer converts the backup's local times, so it needs the backup's zone.
     "TZ",
 }

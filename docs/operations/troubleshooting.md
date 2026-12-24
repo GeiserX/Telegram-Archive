@@ -109,7 +109,7 @@ The stock compose file caps each container's log at 10 MB, in 3 rotated files.
 | `ERROR` | Errors only |
 | `CRITICAL` | Fatal errors only |
 
-An unknown value silently becomes `INFO`. The viewer ignores `LOG_LEVEL` and always logs at `INFO`. The Telethon and httpx loggers are always set to `WARNING`, so request URLs never reach the log.
+An unknown value counts as `INFO`, and the start prints `warning: LOG_LEVEL is invalid. Using INFO.` The viewer ignores `LOG_LEVEL` and always logs at `INFO`. The Telethon and httpx loggers are always set to `WARNING`, so request URLs never reach the log.
 
 `DB_ECHO=true` logs every SQL statement. Only the word `true`, in any case, turns it on; `1`, `yes` and `on` do not.
 
