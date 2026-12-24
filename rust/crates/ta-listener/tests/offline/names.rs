@@ -1729,3 +1729,89 @@ async fn a_flood_wait_of_a_lookup_is_logged_and_so_is_the_end() {
         assert!(lines[0].contains("get_sender"), "{lines:?}");
     }
 }
+
+const CHANNEL: i64 = -1_000_000_000_012;
+const ANONYMOUS: i64 = -1_000_000_000_013;
+
+/// A channel post and an anonymous admin's message come from the chat itself.
+/// Without the chat's details in the update, the archived title is the name, in
+/// the archive and in the webhook.
+pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
+    let server = delivery::endpoints(200).await;
+    let cfg = config(&[
+        ("LISTEN_CHAT_ACTIONS", "true"),
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_METHOD", "PUT"),
+        ("EVENT_WEBHOOK_URL", &format!("{}/events", server.uri())),
+        ("EVENT_WEBHOOK_EVENTS", "message_new"),
+    ]);
+    // The rows of the last backup.
+    let chats = "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id) VALUES
+        (1,-1000000000012,'a','channel','Test Channel',0),
+        (1,-1000000000013,'b','group','Test Supergroup',0),
+        (1,-9,'c','group','Test Group',0)";
+    match &db {
+        Database::Sqlite(pool) => drop(sqlx::query(chats).execute(pool).await.unwrap()),
+        Database::Postgres(pool) => drop(sqlx::query(chats).execute(pool).await.unwrap()),
+    }
+    let mut l = Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap()
+        .with_delivery(delivery::viewer(&server))
+        .unwrap();
+    let mut post = msg(CHANNEL, 1, "post");
+    post.post = true;
+    let posted = t::UpdateNewChannelMessage {
+        message: post.into(),
+        pts: 3,
+        pts_count: 1,
+    };
+    // As the client unpacks a short update: no people and no chats beside it.
+    l.apply(&mut Offline, &batch(vec![posted.into()]))
+        .await
+        .unwrap();
+    let admins = vec![
+        new(msg(ANONYMOUS, 2, "anonymous")),
+        new(msg(GROUP, 3, "anonymous")),
+        // A chat that the archive does not know has no name to give.
+        new(msg(-10, 4, "unknown")),
+    ];
+    l.apply(&mut Offline, &batch(admins)).await.unwrap();
+    l.close_delivery().await;
+    let stored = "SELECT id,sender_name FROM messages ORDER BY id";
+    let rows: Vec<(i64, Option<String>)> = match &db {
+        Database::Sqlite(pool) => sqlx::query_as(stored).fetch_all(pool).await.unwrap(),
+        Database::Postgres(pool) => sqlx::query_as(stored).fetch_all(pool).await.unwrap(),
+    };
+    assert_eq!(
+        rows,
+        [
+            named(1, "Test Channel"),
+            named(2, "Test Supergroup"),
+            named(3, "Test Group"),
+            (4, None)
+        ]
+    );
+    let mut events: Vec<_> = delivery::bodies(&server, "/events")
+        .await
+        .iter()
+        .map(|e| (e["message_id"].as_i64(), e["sender_name"].clone()))
+        .collect();
+    events.sort_by_key(|e| e.0);
+    assert_eq!(
+        events,
+        [
+            (Some(1), json!("Test Channel")),
+            (Some(2), json!("Test Supergroup")),
+            (Some(3), json!("Test Group")),
+            (Some(4), json!(""))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn chat_senders_take_the_archived_title_on_sqlite() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    chat_senders_take_the_archived_title(db).await;
+}
