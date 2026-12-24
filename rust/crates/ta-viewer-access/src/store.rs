@@ -30,11 +30,10 @@ type OidcGrant = (i32, Option<String>, Option<String>, Option<String>, i32);
 type ShareGrant = (Option<String>, Option<String>, Option<String>, String, i32);
 pub(super) type Candidate = (i32, String, String);
 
-/// The database work of one login. Its waits for a connection, its reads and
-/// its audit row together take at most the time one query waits for a
-/// connection. Checking the password does not count. After one failed wait
-/// the login asks the database nothing more: each next step would wait as
-/// long again.
+/// The database work of one login. All of it except the COMMIT together takes
+/// at most the time one query waits for a connection. Checking the password
+/// does not count. After one failed wait the login asks the database nothing
+/// more: each next step would wait as long again.
 pub(super) struct Waits {
     left: Duration,
     away: Option<String>,
@@ -52,33 +51,47 @@ impl Waits {
         &mut self,
         work: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Failure> {
+        // The wait for a locked SQLite file can be set below a second.
+        self.limited(work, |e| {
+            matches!(e, Error::PoolTimedOut)
+                || ta_db::sqlite_code(e).is_some_and(|code| matches!(code & 0xff, 5 | 6))
+        })
+        .await
+    }
+
+    /// Run `work` in the time that is left. The statements of a transaction
+    /// can wait for a lock here: dropped before the COMMIT, they roll back.
+    async fn limited<T, E: Into<Failure>>(
+        &mut self,
+        work: impl Future<Output = Result<T, E>>,
+        timed_out: impl Fn(&E) -> bool,
+    ) -> Result<T, Failure> {
         if let Some(cause) = &self.away {
             return Err(Failure::db_cause(cause.clone()));
         }
         let begun = Instant::now();
-        let result = timeout(self.left, work)
-            .await
-            .unwrap_or(Err(Error::PoolTimedOut));
+        let result = timeout(self.left, work).await;
         let waited = begun.elapsed();
         self.left = self.left.saturating_sub(waited);
-        result.map_err(|e| {
-            // The wait for a locked SQLite file can be set below a second.
-            let timed_out = matches!(e, Error::PoolTimedOut)
-                || ta_db::sqlite_code(&e).is_some_and(|code| matches!(code & 0xff, 5 | 6));
-            self.failed(e.into(), waited, timed_out)
-        })
+        match result {
+            Ok(done) => done.map_err(|e| {
+                let timed_out = timed_out(&e);
+                self.failed(e.into(), waited, timed_out)
+            }),
+            Err(_) => Err(self.failed(Error::PoolTimedOut.into(), waited, true)),
+        }
     }
 
-    /// Run a transaction that has begun to its end, without a limit. Its
-    /// COMMIT may be on the way: dropped then, it could still store the
-    /// session of a login that reports a failure.
-    async fn finish<T>(
+    /// Wait for the real result of a COMMIT, without a limit. Dropped on the
+    /// way, it could still store the session of a login that reports a
+    /// failure.
+    async fn finish(
         &mut self,
-        work: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<T, Failure> {
+        commit: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Failure> {
         let begun = Instant::now();
-        let result = work.await;
-        result.map_err(|e| self.failed(e, begun.elapsed(), false))
+        let result = commit.await;
+        result.map_err(|e| self.failed(e.into(), begun.elapsed(), false))
     }
 
     /// An error that comes at once, such as a connection the server dropped,
@@ -278,11 +291,7 @@ pub(super) async fn issue(
                 (SELECT token FROM viewer_sessions WHERE username=$1 AND token<>$2
                  ORDER BY created_at DESC,token DESC LIMIT 9) RETURNING token")
                 .bind(&user.username).bind(key).fetch_all(&mut *$tx).await?;
-            $tx.commit().await?;
-            if new_account {
-                log::info("Auto-created oidc viewer account");
-            }
-            Ok((user, timestamp, pruned))
+            Ok((user, timestamp, pruned, new_account))
         }};
     }
     // The SQLite writer already owns the lock. On Postgres serialize only
@@ -298,18 +307,26 @@ pub(super) async fn issue(
                 .await?;
         };
     }
-    match db {
+    let (user, timestamp, pruned, new_account) = match db {
         Database::Sqlite(pool) => {
             let mut tx = waits.step(pool.begin_with("BEGIN IMMEDIATE")).await?;
-            let stored = async { insert!(tx, "", sqlite_lock) };
-            waits.finish(stored).await
+            let work = async { insert!(tx, "", sqlite_lock) };
+            let stored = waits.limited(work, |_: &Failure| false).await?;
+            waits.finish(tx.commit()).await?;
+            stored
         }
         Database::Postgres(pool) => {
             let mut tx = waits.step(pool.begin()).await?;
-            let stored = async { insert!(tx, " FOR SHARE", postgres_lock) };
-            waits.finish(stored).await
+            let work = async { insert!(tx, " FOR SHARE", postgres_lock) };
+            let stored = waits.limited(work, |_: &Failure| false).await?;
+            waits.finish(tx.commit()).await?;
+            stored
         }
+    };
+    if new_account {
+        log::info("Auto-created oidc viewer account");
     }
+    Ok((user, timestamp, pruned))
 }
 
 type Stored = (

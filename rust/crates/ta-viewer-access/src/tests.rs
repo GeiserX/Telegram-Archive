@@ -2673,10 +2673,8 @@ async fn a_login_waits_once_for_a_locked_sqlite_with_a_short_timeout() {
 const LIMIT: Duration = Duration::from_secs(2);
 const COMMIT: Duration = Duration::from_millis(2500);
 
-/// A COMMIT that takes longer than a login may wait still stores the
-/// session. So the login reports success, and its logout ends the session.
-/// `slow` makes the next COMMIT that stores a session slow.
-async fn slow_commits(db: &Database, slow: impl Fn()) {
+/// A viewer account and a share link that can sign in.
+async fn logins(db: &Database) {
     execute!(
         db,
         "INSERT INTO viewer_accounts(username,password_hash,salt)
@@ -2687,6 +2685,13 @@ async fn slow_commits(db: &Database, slow: impl Fn()) {
         "INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
          VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]')"
     );
+}
+
+/// A COMMIT that takes longer than a login may wait still stores the
+/// session. So the login reports success, and its logout ends the session.
+/// `slow` makes the next COMMIT that stores a session slow.
+async fn slow_commits(db: &Database, slow: impl Fn()) {
+    logins(db).await;
     let a = app(db, config());
     for (path, data) in [
         ("/api/login", MASTER),
@@ -2733,19 +2738,22 @@ async fn a_slow_commit_never_leaves_the_session_of_a_failed_login() {
     slow_commits(&db, || slow.store(true, Ordering::SeqCst)).await;
 }
 
-#[tokio::test]
-#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
-async fn postgres_slow_commit_never_leaves_the_session_of_a_failed_login() {
+fn private_postgres() -> PgConnectOptions {
     let socket = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
-    let options = PgConnectOptions::new()
+    PgConnectOptions::new()
         .socket(socket)
         .port(5432)
         .username("viewer_test")
         .database("access_test")
-        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable)
+}
+
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_slow_commit_never_leaves_the_session_of_a_failed_login() {
     let pool = PgPoolOptions::new()
         .acquire_timeout(LIMIT)
-        .connect_with(options)
+        .connect_with(private_postgres())
         .await
         .unwrap();
     let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
@@ -2763,5 +2771,49 @@ async fn postgres_slow_commit_never_leaves_the_session_of_a_failed_login() {
     .await
     .unwrap();
     slow_commits(&db, || {}).await;
+    db.close().await;
+}
+
+/// BEGIN takes no lock on PostgreSQL, so a statement after it can meet a lock
+/// another connection holds.
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_login_behind_a_lock_ends_in_time_and_stores_nothing() {
+    // One connection: the next login needs the one that waited.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(LIMIT)
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool);
+    db.migrate().await.unwrap();
+    logins(&db).await;
+    let other = PgPoolOptions::new()
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let a = app(&db, config());
+    for (path, data, status) in [
+        ("/api/login", MASTER, 200),
+        ("/api/login", VIEWER, 503),
+        ("/auth/token", SHARE, 503),
+    ] {
+        let mut lock = other.begin().await.unwrap();
+        sqlx::query("LOCK TABLE viewer_sessions IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let login = request(&a, path, data, &[], status);
+        let answer = tokio::time::timeout(LIMIT * 4, login).await;
+        assert!(answer.is_ok(), "{path} still waits after {:?}", LIMIT * 4);
+        lock.rollback().await.unwrap();
+        // Only the session of the next login is there.
+        request(&a, path, data, &[], 200).await;
+        assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+        execute!(&db, "DELETE FROM viewer_sessions");
+    }
     db.close().await;
 }
