@@ -4,6 +4,7 @@
 import asyncio
 import contextlib
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -34,7 +35,8 @@ class _EndsWithThisProcess:
     would leave the program running, with its port and its archive in use. The
     system closes the job's only handle when this process ends for any reason,
     and that ends the program. Without a job the program runs as it would have
-    without this class.
+    without this class. What the program starts is not in the job: an app opened
+    from the viewer stays open, and an ffmpeg run ends by itself.
     """
 
     def __init__(self):
@@ -84,7 +86,8 @@ class _EndsWithThisProcess:
         if not job:
             return
         limits = Extended()
-        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        limits.BasicLimitInformation.LimitFlags = 0x3000
         # 9 is JobObjectExtendedLimitInformation.
         if kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             self._kernel32, self._job = kernel32, job
@@ -122,13 +125,20 @@ def main(argv=None):
         # Replace this process, so signals, exit codes and the terminal belong
         # to the program exactly as if it had been started directly.
         os.execve(path, [path, *args], env)
+    # The console delivers Ctrl+Break to the program as well. Without a handler
+    # it ends this process at once, and the job then ends the program before it
+    # has shut down.
+    signal.signal(signal.SIGBREAK, lambda *_: None)
     job = _EndsWithThisProcess()
     try:
         with subprocess.Popen([path, *args], env=env) as child:
             while True:
                 try:
                     job.add(child.pid)
-                    return child.wait()
+                    code = child.wait()
+                    # An unhandled Ctrl+Break is 0xC000013A, which older Pythons
+                    # refuse as an exit code unless it is written as a C long.
+                    return code - 2**32 if code >= 2**31 else code
                 except KeyboardInterrupt:
                     # The console delivers Ctrl+C to the child as well; wait for it
                     # to shut down and return its own exit code.

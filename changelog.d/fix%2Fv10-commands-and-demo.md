@@ -8,4 +8,4 @@
 - A refused `EVENT_WEBHOOK_URL` no longer adds a second warning about `ENABLE_LISTENER`.
 - `LOG_FORMAT` is not a setting. It never changed anything, so it is gone from the list of settings. If you have it set, it is ignored.
 - `LOG_LEVEL` is listed as a setting of the backup only. The viewer always logs at `INFO`, as in 9.x, and says nothing about the value.
-- On Windows, the program stops when its launcher is forced to stop, so it no longer keeps the port and the database open.
+- On Windows, the program stops when its launcher is forced to stop, so it no longer keeps the port and the database open. An app that you opened from the viewer stays open.
