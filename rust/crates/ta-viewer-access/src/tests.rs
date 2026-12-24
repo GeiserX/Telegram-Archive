@@ -278,7 +278,13 @@ async fn lifecycle(db: &Database) {
         "UPDATE viewer_tokens SET expires_at='2000-01-01 00:00:00'"
     );
     assert!(matches!(
-        store::issue(db, "synthetic", store::Login::Share(candidate)).await,
+        store::issue(
+            db,
+            "synthetic",
+            store::Login::Share(candidate),
+            &mut store::Waits::new(db)
+        )
+        .await,
         Err(Failure::TOKEN)
     ));
     request(a, "/auth/token", SHARE, &[], 401).await;
@@ -2557,16 +2563,17 @@ async fn a_new_proxy_account_is_one_line_without_its_name() {
 /// takes at least double.
 const WAIT: Duration = Duration::from_secs(3);
 
-/// Send one login and check that it waited for the database once.
-async fn waits_once(a: &Router, data: &str, status: u16) -> Vec<String> {
+/// Send one login and check that it waited for the database once. One failed
+/// wait takes `wait`.
+async fn waits_once(a: &Router, wait: Duration, data: &str, status: u16) -> Vec<String> {
     let begun = Instant::now();
     let lines = logged(async {
         request(a, "/api/login", data, &[], status).await;
     })
     .await;
     let took = begun.elapsed();
-    assert!(took >= WAIT / 2, "the login did not wait: {took:?}");
-    assert!(took < WAIT * 2, "{took:?} {lines:?}");
+    assert!(took >= wait / 2, "the login did not wait: {took:?}");
+    assert!(took < wait * 2, "{took:?} {lines:?}");
     lines
 }
 
@@ -2584,37 +2591,35 @@ async fn a_login_waits_once_for_a_stopped_postgres() {
         .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
         .unwrap();
     let a = app(&Database::Postgres(pool), config());
-    assert_eq!(waits_once(&a, MASTER, 200).await, OUTAGE);
+    assert_eq!(waits_once(&a, WAIT, MASTER, 200).await, OUTAGE);
     let wrong = r#"{"username":"operator","password":"wrong"}"#;
-    let refused = waits_once(&a, wrong, 503).await;
+    let refused = waits_once(&a, WAIT, wrong, 503).await;
     starts(&refused, &OUTAGE[..1]);
     // Only the database knows this account, so nothing lets it in.
-    starts(&waits_once(&a, VIEWER, 503).await, &OUTAGE[..1]);
+    starts(&waits_once(&a, WAIT, VIEWER, 503).await, &OUTAGE[..1]);
 }
 
 /// A SQLite archive whose write lock another program can take. A write waits
-/// `WAIT` for it.
-async fn lockable(name: &str) -> (Database, sqlx::SqlitePool) {
-    let file = format!("ta-access-{name}-{}.db", std::process::id());
-    let file = std::env::temp_dir().join(file);
-    let _ = std::fs::remove_file(&file);
+/// `wait` for it. The folder goes with the first value.
+async fn lockable(wait: Duration) -> (tempfile::TempDir, Database, sqlx::SqlitePool) {
+    let folder = tempfile::tempdir().unwrap();
     let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(file)
+        .filename(folder.path().join("archive.db"))
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .busy_timeout(WAIT);
+        .busy_timeout(wait);
     let pool = SqlitePoolOptions::new()
         .connect_with(options)
         .await
         .unwrap();
     let db = Database::Sqlite(pool.clone());
     db.migrate().await.unwrap();
-    (db, pool)
+    (folder, db, pool)
 }
 
 #[tokio::test]
 async fn a_login_waits_once_for_a_locked_sqlite() {
-    let (db, pool) = lockable("login").await;
+    let (_folder, db, pool) = lockable(WAIT).await;
     execute!(
         &db,
         "INSERT INTO viewer_accounts(username,password_hash,salt)
@@ -2623,7 +2628,7 @@ async fn a_login_waits_once_for_a_locked_sqlite() {
     let a = app(&db, config());
     let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     starts(
-        &waits_once(&a, MASTER, 200).await,
+        &waits_once(&a, WAIT, MASTER, 200).await,
         &[
             "WARNING - Failed to persist session to database: DatabaseError (code 5",
             "WARNING - Failed to write audit log for master login (DatabaseError (code 5",
@@ -2652,4 +2657,111 @@ async fn a_login_stores_its_session_after_an_error_that_came_at_once() {
     request(&a, "/api/login", MASTER, &[], 200).await;
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_audit_log"), 1);
+}
+
+/// DATABASE_TIMEOUT can be below one second.
+#[tokio::test]
+async fn a_login_waits_once_for_a_locked_sqlite_with_a_short_timeout() {
+    let wait = Duration::from_millis(900);
+    let (_folder, db, pool) = lockable(wait).await;
+    let a = app(&db, config());
+    let _lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    waits_once(&a, wait, MASTER, 200).await;
+}
+
+/// The time limit of the login in the slow-commit tests, and one COMMIT.
+const LIMIT: Duration = Duration::from_secs(2);
+const COMMIT: Duration = Duration::from_millis(2500);
+
+/// A COMMIT that takes longer than a login may wait still stores the
+/// session. So the login reports success, and its logout ends the session.
+/// `slow` makes the next COMMIT that stores a session slow.
+async fn slow_commits(db: &Database, slow: impl Fn()) {
+    execute!(
+        db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263')"
+    );
+    execute!(
+        db,
+        "INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]')"
+    );
+    let a = app(db, config());
+    for (path, data) in [
+        ("/api/login", MASTER),
+        ("/api/login", VIEWER),
+        ("/auth/token", SHARE),
+    ] {
+        slow();
+        let begun = Instant::now();
+        let mut cookie = String::new();
+        let lines = logged(async {
+            cookie = request(&a, path, data, &[], 200).await.cookie();
+        })
+        .await;
+        let took = begun.elapsed();
+        let stored = count!(db, "SELECT COUNT(*) FROM viewer_sessions");
+        request(&a, "/api/logout", "", &[("cookie", &cookie)], 200).await;
+        let left = count!(db, "SELECT COUNT(*) FROM viewer_sessions");
+        assert_eq!((stored, left), (1, 0), "{path} {took:?} {lines:?}");
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(took >= COMMIT, "the COMMIT was not slow: {took:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_commit_never_leaves_the_session_of_a_failed_login() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(LIMIT)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool.clone());
+    db.migrate().await.unwrap();
+    let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = slow.clone();
+    let mut conn = pool.acquire().await.unwrap();
+    conn.lock_handle().await.unwrap().set_commit_hook(move || {
+        if armed.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(COMMIT);
+        }
+        true
+    });
+    drop(conn);
+    slow_commits(&db, || slow.store(true, Ordering::SeqCst)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_slow_commit_never_leaves_the_session_of_a_failed_login() {
+    let socket = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("viewer_test")
+        .database("access_test")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(LIMIT)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    // A deferred trigger runs inside the COMMIT.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON viewer_sessions
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    slow_commits(&db, || {}).await;
+    db.close().await;
 }

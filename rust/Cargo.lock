@@ -4810,6 +4810,7 @@ dependencies = [
  "ta-http",
  "ta-scope",
  "ta-viewer-admin",
+ "tempfile",
  "tokio",
  "tower",
  "unicode-general-category",
