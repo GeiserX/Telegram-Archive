@@ -192,6 +192,7 @@ impl SenderLookup {
     ///
     /// One request runs at a time. A message whose webhook event waits gets its
     /// own beside it, as in 9.x: no slow answer delays another message's event.
+    /// Messages of one channel share a request.
     pub async fn settle(&mut self, source: &impl Senders) {
         let (mut open, mut last) = (FuturesUnordered::new(), 0);
         loop {
@@ -285,6 +286,10 @@ impl SenderLookup {
         let person = self.waiting.entry(row.user).or_default();
         if row.held {
             person.held = true;
+            // A channel has one title, whichever message asks.
+            if row.user < 0 {
+                row.request = person.request;
+            }
         } else {
             // The webhook's row of the same message may still wait for its own.
             let id = (row.chat, row.message);

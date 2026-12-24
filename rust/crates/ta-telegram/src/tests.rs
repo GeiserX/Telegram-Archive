@@ -1256,12 +1256,22 @@ async fn a_channels_title_is_fetched_once_with_its_access_hash() {
     let reply = |chats| -> Response {
         Ok(enums::messages::Chats::Chats(t::messages::Chats { chats }).to_bytes())
     };
+    let forbidden = t::ChannelForbidden {
+        broadcast: true,
+        megagroup: false,
+        monoforum: false,
+        id: 12,
+        access_hash: 77,
+        title: "Closed News".into(),
+        until_date: None,
+    };
     let marked = -1_000_000_000_012;
     let mock = Mock::new([
         reply(vec![channel(12)]),
         reply(vec![]),
         rpc(400, "CHANNEL_PRIVATE"),
         rpc(420, "FLOOD_WAIT_9"),
+        reply(vec![forbidden.into()]),
     ]);
     // Without an access hash no request goes out.
     assert_eq!(mock.backup().title(marked).await.unwrap(), None);
@@ -1284,6 +1294,9 @@ async fn a_channels_title_is_fetched_once_with_its_access_hash() {
         });
         assert_eq!(mock.sent.lock().unwrap().len(), sent);
     }
+    // As in 9.x, a channel that is closed to the account still has its title.
+    let title = mock.backup().title(marked).await.unwrap();
+    assert_eq!(title.as_deref(), Some("Closed News"));
 }
 
 /// The numbers of a wait are random. Compare the words around them.

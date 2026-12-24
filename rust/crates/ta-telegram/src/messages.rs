@@ -224,6 +224,7 @@ impl Backup<'_> {
         self.cache(&[], &chats).await?;
         let title = chats.into_iter().find_map(|found| match found {
             Chat::Channel(c) if Some(c.id) == id.bare_id() => Some(c.title),
+            Chat::ChannelForbidden(c) if Some(c.id) == id.bare_id() => Some(c.title),
             _ => None,
         });
         title.ok_or(Error::Reply("no such channel")).map(Some)

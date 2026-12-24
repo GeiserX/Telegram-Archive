@@ -235,6 +235,16 @@ impl Senders for People {
         let known = !self.unknown.contains(&id);
         Ok(known.then(|| user(id, &format!("Test User{}", id - USER))))
     }
+
+    async fn title(&self, id: i64) -> ta_telegram::Result<Option<String>> {
+        self.asked.lock().unwrap().push(id);
+        self.end.notified().await;
+        Err(ta_telegram::Error::Rpc {
+            code: 400,
+            name: "CHANNEL_PRIVATE".into(),
+            value: None,
+        })
+    }
 }
 
 /// Telegram gives a name only to the first request.
@@ -1334,4 +1344,34 @@ async fn a_failed_request_costs_only_its_own_message_the_name() {
         })
         .await;
     }
+}
+
+/// A channel has one title, so its messages share a request also while their
+/// webhooks wait.
+#[tokio::test]
+async fn messages_of_a_refused_channel_share_one_request() {
+    let server = hook(204).await;
+    let cfg = settings(&server, "message_new", &[]);
+    let db = sqlite().await;
+    let mut l = live(&db, &cfg).await;
+    let lookup = l.sender_lookup().unwrap();
+    let people = People::default();
+    let sent_as = |id| {
+        let mut m = hello(id, USER);
+        m.from_id = Some(t::PeerChannel { channel_id: 14 }.into());
+        envelope(vec![new(m)], vec![])
+    };
+    beside(lookup, &people, async {
+        l.apply(&mut Offline, &sent_as(1)).await.unwrap();
+        people.asked_for(1).await;
+        l.apply(&mut Offline, &sent_as(2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        people.end.notify_waiters();
+        let sent = events(&server, 2).await;
+        assert!(sent.iter().all(|e| e["sender_name"] == ""));
+        l.apply(&mut Offline, &sent_as(3)).await.unwrap();
+        events(&server, 3).await;
+    })
+    .await;
+    assert_eq!(*people.asked.lock().unwrap(), [-1_000_000_000_014]);
 }
