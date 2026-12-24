@@ -4093,6 +4093,52 @@ async fn statistics_counts_ordinary_and_linked_chat_folders() {
     assert_eq!(stats["total_size_mb"].as_f64(), Some(2.0));
 }
 
+/// 9.x counts after SQLite has copied everything into the database file and
+/// removed the files beside it. This program counts while they are there.
+#[tokio::test]
+async fn statistics_count_the_database_file_as_it_is_when_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("telegram_backup.db");
+    let db = Database::connect(&format!("sqlite:///{}", file.display()))
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    sqlx::raw_sql("CREATE TABLE filler (x); INSERT INTO filler VALUES (zeroblob(3000000))")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let wal = dir.path().join("telegram_backup.db-wal");
+    assert!(wal.metadata().unwrap().len() > 3_000_000);
+    let before = file.metadata().unwrap().len();
+    let a = Archive::open(db.clone(), dir.path().join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap()
+        .backup_path(dir.path().to_owned());
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let raw: String = sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    drop((a, pool));
+    db.close().await;
+    assert!(!wal.exists());
+    let closed = file.metadata().unwrap().len();
+    assert!(closed > before + 3_000_000);
+    let (shown, closed) = (
+        stats["total_size_mb"].as_f64().unwrap(),
+        closed as f64 / 1048576.0,
+    );
+    // The figure itself is stored after the count.
+    assert!((shown - closed).abs() < 0.05, "{shown} MB, file {closed}");
+}
+
 #[tokio::test]
 async fn statistics_are_dated_when_counted() {
     let (_db, pool, _dir, archive) = setup().await;

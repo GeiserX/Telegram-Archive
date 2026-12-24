@@ -3,6 +3,7 @@ use crate::{Archive, Client, Document, Error, Prepared, Result, download_failed,
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    ffi::{OsStr, OsString},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -154,21 +155,89 @@ fn first_sight(_seen: &mut HashSet<Seen>, _path: &Path, _meta: &fs::Metadata) ->
 /// The size of the archive at `BACKUP_PATH`, media, SQLite database and
 /// everything else in it, as 9.x counts it. The backup and the viewer show
 /// the same figure because both ask here.
-pub fn archive_size(backup_path: &Path) -> u64 {
-    disk_size(backup_path, &backup_path.join("media"))
+pub fn archive_size(backup_path: &Path, database: Option<&DatabaseFile>) -> u64 {
+    disk_size(backup_path, &backup_path.join("media"), database)
+}
+
+/// The SQLite file of the open archive. 9.x closes its connections before it
+/// counts, so SQLite has copied everything into this file and removed the
+/// files it keeps beside it. The connections of this program stay open.
+pub struct DatabaseFile {
+    /// The path as SQLite uses it: it names the files beside it from this.
+    path: PathBuf,
+    /// The size of the file once everything is copied into it.
+    size: u64,
+}
+
+impl DatabaseFile {
+    /// `None` for PostgreSQL and for a database in memory.
+    pub async fn of(db: &ta_db::Database) -> sqlx::Result<Option<Self>> {
+        let ta_db::Database::Sqlite(pool) = db else {
+            return Ok(None);
+        };
+        let (path, size): (String, i64) = sqlx::query_as(
+            "SELECT d.file,c.page_count*s.page_size FROM pragma_database_list d,
+             pragma_page_count c,pragma_page_size s WHERE d.name='main'",
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok((!path.is_empty()).then(|| Self {
+            path: path.into(),
+            size: size as u64,
+        }))
+    }
+}
+
+/// How the walk knows the database and the files SQLite keeps beside it.
+struct Own {
+    dir: PathBuf,
+    main: OsString,
+    beside: [OsString; 3],
+    size: u64,
+}
+
+impl Own {
+    fn new(file: &DatabaseFile) -> Option<Self> {
+        let name = file.path.file_name()?;
+        // The folder lists the name as it is on the disk, whose case can differ.
+        let real = fs::canonicalize(&file.path).ok()?;
+        Some(Self {
+            dir: fs::canonicalize(file.path.parent()?).ok()?,
+            main: real.file_name()?.to_owned(),
+            beside: ["-wal", "-shm", "-journal"].map(|suffix| {
+                let mut name = name.to_owned();
+                name.push(suffix);
+                name
+            }),
+            size: file.size,
+        })
+    }
+
+    /// What `name` in `dir` counts when it belongs to the database.
+    fn size_of(&self, dir: &Path, name: &OsStr) -> Option<u64> {
+        let size = if name == self.main {
+            self.size
+        } else if self.beside.iter().any(|own| own == name) {
+            0
+        } else {
+            return None;
+        };
+        (fs::canonicalize(dir).ok()? == self.dir).then_some(size)
+    }
 }
 
 /// Whether a link named `name` directly in the media root is a chat folder.
 /// It mirrors the rule of `ta_export::media::readable_in`: only a link whose
 /// name is a chat id, directly in the root, may lead to another disk. Every
 /// other link stays unread, so a link to `/` or a nested one is never walked.
-fn chat_folder_link(name: &std::ffi::OsStr) -> bool {
+fn chat_folder_link(name: &OsStr) -> bool {
     name.to_str().is_some_and(|n| n.parse::<i64>().is_ok())
 }
 
 /// The size of the files under `root`. `media` is the media folder, `root`
 /// itself or a folder in it, which may be a link to another disk.
-pub(super) fn disk_size(root: &Path, media: &Path) -> u64 {
+pub(super) fn disk_size(root: &Path, media: &Path, database: Option<&DatabaseFile>) -> u64 {
+    let own = database.and_then(Own::new);
     let mut seen = HashSet::new();
     let Ok(meta) = fs::metadata(root) else {
         return 0;
@@ -182,7 +251,14 @@ pub(super) fn disk_size(root: &Path, media: &Path) -> u64 {
     let id = id_of(root, &meta);
     let in_media = id.is_some() && id == media_id;
     seen.extend(id);
-    walk_disk_size(root, in_media, media, media_id.as_ref(), &mut seen)
+    walk_disk_size(
+        root,
+        in_media,
+        media,
+        media_id.as_ref(),
+        own.as_ref(),
+        &mut seen,
+    )
 }
 
 /// `in_media`: `dir` is the media folder, whose links may be chat folders.
@@ -191,13 +267,14 @@ fn walk_disk_size(
     in_media: bool,
     media: &Path,
     media_id: Option<&Seen>,
+    own: Option<&Own>,
     seen: &mut HashSet<Seen>,
 ) -> u64 {
     let enter = |path: &Path, meta: &fs::Metadata, seen: &mut HashSet<Seen>| {
         let id = id_of(path, meta)?;
         let in_media = Some(&id) == media_id;
         seen.insert(id)
-            .then(|| walk_disk_size(path, in_media, media, media_id, seen))
+            .then(|| walk_disk_size(path, in_media, media, media_id, own, seen))
     };
     fs::read_dir(dir)
         .into_iter()
@@ -208,7 +285,10 @@ fn walk_disk_size(
             let path = entry.path();
             if kind.is_file() {
                 let meta = entry.metadata().ok()?;
-                first_sight(seen, &path, &meta).then_some(meta.len())
+                first_sight(seen, &path, &meta).then(|| {
+                    own.and_then(|own| own.size_of(dir, &entry.file_name()))
+                        .unwrap_or(meta.len())
+                })
             } else if kind.is_dir() {
                 enter(&path, &entry.metadata().ok()?, seen)
             } else if kind.is_symlink()
@@ -951,6 +1031,14 @@ impl Archive {
 mod tests {
     use super::*;
 
+    fn disk_size(root: &Path, media: &Path) -> u64 {
+        super::disk_size(root, media, None)
+    }
+
+    fn archive_size(backup_path: &Path) -> u64 {
+        super::archive_size(backup_path, None)
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_broken_link_that_cannot_be_filled_is_logged() {
@@ -1093,6 +1181,44 @@ mod tests {
         fs::rename(&disk, backup.join("media")).unwrap();
         assert_eq!(archive_size(&backup), 1230);
         assert_eq!(archive_size(&dir.path().join("absent")), 0);
+    }
+
+    /// Only the files beside the archive's own database are left out. A file
+    /// with such a name anywhere else is a file of the user.
+    #[test]
+    fn archive_size_leaves_out_only_the_files_sqlite_keeps_beside_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        let chat = backup.join("media/10");
+        fs::create_dir_all(&chat).unwrap();
+        let path = backup.join("archive.db");
+        fs::write(&path, [0; 1000]).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            fs::write(backup.join(format!("archive.db{suffix}")), [0; 50_000]).unwrap();
+        }
+        for (n, own) in [
+            "media/10/archive.db",
+            "media/10/archive.db-wal",
+            "media/10/notes-journal",
+            "other.db-wal",
+            "archive.db-wal.bak",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fs::write(backup.join(own), vec![0; 1 << n]).unwrap();
+        }
+        // SQLite still has pages to copy into the file.
+        let database = |path| DatabaseFile { path, size: 4000 };
+        let size = |path| super::archive_size(&backup, Some(&database(path)));
+        assert_eq!(size(path), 4031);
+        // The same folder under another path.
+        assert_eq!(size(chat.join("../../archive.db")), 4031);
+        // A database outside BACKUP_PATH changes nothing in it.
+        let outside = dir.path().join("archive.db");
+        fs::write(&outside, [0; 1000]).unwrap();
+        assert_eq!(size(outside), 151_031);
+        assert_eq!(archive_size(&backup), 151_031);
     }
 
     /// `media` links to a folder in BACKUP_PATH, which the walk meets under its

@@ -602,6 +602,39 @@ async fn storage_walk_caps_scoped_bytes_and_skips_links() {
     assert_eq!(stats["total_size_mb"], 0.5);
 }
 
+/// The viewer's own open connections keep files beside the database. They are
+/// not part of the figure, and what they hold is.
+#[tokio::test]
+async fn storage_counts_the_sqlite_file_as_it_is_when_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("telegram_backup.db");
+    let db = Database::connect(&format!("sqlite:///{}", file.display()))
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    sqlx::raw_sql("CREATE TABLE filler (x); INSERT INTO filler VALUES (zeroblob(3000000))")
+        .execute(pool(&db))
+        .await
+        .unwrap();
+    let wal = dir.path().join("telegram_backup.db-wal");
+    assert!(wal.metadata().unwrap().len() > 3_000_000);
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        let stats = calculate_and_store_statistics(&db, Some(dir.path().to_owned()))
+            .await
+            .unwrap();
+        shown.push(stats["total_size_mb"].as_f64().unwrap());
+    }
+    db.close().await;
+    assert!(!wal.exists());
+    let closed = file.metadata().unwrap().len() as f64 / 1048576.0;
+    // The figure itself is stored after the count.
+    assert!(
+        shown.iter().all(|n| (n - closed).abs() < 0.05),
+        "{shown:?} MB, file {closed}"
+    );
+}
+
 // Only a numeric cached archive total caps the scoped size. A
 // missing or malformed total reports the scoped size as measured; a real
 // zero still caps it.

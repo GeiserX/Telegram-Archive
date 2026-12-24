@@ -4,7 +4,7 @@
 mod formatting;
 mod media;
 pub use formatting::{Formatting, archive_json};
-pub use media::archive_size;
+pub use media::{DatabaseFile, archive_size};
 mod store;
 
 use chrono::NaiveDateTime;
