@@ -4,7 +4,7 @@
 - When `export` cannot write its output, the error names the path you gave, not a temporary file. `export-chat` says again what kind of error it was, such as `PermissionError`.
 - The demo archive shows its chat folders as tabs without a `migrate` first.
 - The storage size in the statistics is the size of everything in `BACKUP_PATH` again, database file included. The `-wal`, `-shm` and `-journal` files that SQLite keeps beside the open database do not count. A backup, gap-fill, the daily job of the viewer and a refresh now all give the same figure.
-- After you restore a SQLite database to the same path, `migrate` records the restored file, and the viewer stops warning that it reads a different database. A database at a different path still gets the warning.
+- After you restore a SQLite database to the same path, on the same disk or another one, `migrate` records the restored file, and the viewer stops warning that it reads a different database. A database at a different path still gets the warning.
 - A refused `EVENT_WEBHOOK_URL` no longer adds a second warning about `ENABLE_LISTENER`.
 - `LOG_FORMAT` is not a setting. It never changed anything, so it is gone from the list of settings. If you have it set, it is ignored.
 - `LOG_LEVEL` is listed as a setting of the backup only. The viewer always logs at `INFO`, as in 9.x, and says nothing about the value.
