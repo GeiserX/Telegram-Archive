@@ -32,7 +32,7 @@ pub use store::{end_session, protect_sessions, revoke_share, revoke_viewer};
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
 use ta_viewer_admin::{LiveSessions, Revocation};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 type Access = Arc<Auth>;
 
@@ -85,6 +85,9 @@ struct Auth {
     // entry. A denied lookup never bumps it: unknown cookies must not change
     // what other viewers can cache.
     generation: AtomicU64,
+    // Wakes the open sockets of this process once a committed change ended a
+    // session. They check their session every two seconds anyway.
+    ended: watch::Sender<()>,
 }
 
 fn now() -> f64 {
@@ -365,9 +368,14 @@ impl Auth {
     /// Store a new session and remember it. The login also ended the
     /// user's oldest sessions: they stay refused here while the database is
     /// unreadable.
-    async fn issue(&self, key: &str, login: store::Login<'_>) -> Result<Identity, Failure> {
+    async fn issue(
+        &self,
+        key: &str,
+        login: store::Login<'_>,
+        waits: &mut store::Waits,
+    ) -> Result<Identity, Failure> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let (user, created_at, pruned) = store::issue(&self.db, key, login).await?;
+        let (user, created_at, pruned) = store::issue(&self.db, key, login, waits).await?;
         user.log_legacy();
         let mut sessions = self.sessions.lock().unwrap();
         // A revocation that ran while the login was stored may have ended
@@ -375,6 +383,7 @@ impl Auth {
         let unrevoked = self.generation.load(Ordering::SeqCst) == generation;
         if !pruned.is_empty() {
             self.generation.fetch_add(1, Ordering::SeqCst);
+            self.ended.send_replace(());
             for (cached, entry) in sessions.iter_mut() {
                 if entry.user.username == user.username
                     && pruned.contains(&ta_scope::viewer_session_id(cached))
@@ -407,6 +416,7 @@ impl Auth {
     ) -> Vec<(String, String)> {
         let mut sessions = self.sessions.lock().unwrap();
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ended.send_replace(());
         let mut ended = Vec::new();
         for (key, entry) in sessions.iter_mut() {
             if !entry.revoked && ends(key, entry) {
@@ -521,8 +531,7 @@ impl LiveSessions for Auth {
             .collect()
     }
 
-    // This cache holds no sockets. They close on their next request or at
-    // the sweep.
+    // This cache holds no sockets. It wakes them, and they read the change.
     fn revoke(&self, target: Revocation<'_>) -> Vec<(String, String)> {
         self.revoke_cached(|key, entry| ends(target, key, entry))
     }
@@ -608,6 +617,9 @@ async fn enforce(
             id: hex::encode(digest.as_ref()),
         });
     }
+    if request.uri().path() == "/ws/updates" {
+        request.extensions_mut().insert(auth.ended.subscribe());
+    }
     request.extensions_mut().insert(user.principal(&display));
     Ok(next.run(request).await)
 }
@@ -632,6 +644,17 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
         );
     } else if cfg.unconfigured() {
         log::warn("Viewer authentication is DISABLED by explicit ALLOW_ANONYMOUS_VIEWER=true");
+    } else if cfg.passwords() {
+        log::info(format_args!(
+            "Viewer authentication is ENABLED (Master: {}, Session: {} days)",
+            cfg.master,
+            cfg.lifetime / 86400
+        ));
+    } else {
+        log::info(format_args!(
+            "Trusted proxy authentication is ENABLED (Header: {})",
+            cfg.proxy_label
+        ));
     }
     if let Some(oidc) = &cfg.oidc {
         log::info(format!(
@@ -647,6 +670,7 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
         temporary: Mutex::default(),
         sessions: Mutex::default(),
         generation: AtomicU64::new(0),
+        ended: watch::Sender::new(()),
         hashing: Arc::new(Semaphore::new(4)),
         stale_warned: Default::default(),
     });

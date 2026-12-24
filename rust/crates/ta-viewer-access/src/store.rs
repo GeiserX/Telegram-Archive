@@ -5,6 +5,7 @@ use super::{Config, Failure, Identity, RequestInfo, log, now};
 use sqlx::Error;
 use std::time::Duration;
 use ta_db::Database;
+use tokio::time::{Instant, timeout};
 
 macro_rules! on_pool {
     ($db:expr, $pool:ident, $body:expr) => {
@@ -28,6 +29,110 @@ type Viewer = (
 type OidcGrant = (i32, Option<String>, Option<String>, Option<String>, i32);
 type ShareGrant = (Option<String>, Option<String>, Option<String>, String, i32);
 pub(super) type Candidate = (i32, String, String);
+
+/// The database work of one login. All of it except the COMMIT together takes
+/// at most the time one query waits for a connection. Checking the password
+/// does not count. After one failed wait the login asks the database nothing
+/// more: each next step would wait as long again.
+pub(super) struct Waits {
+    left: Duration,
+    away: Option<String>,
+}
+
+impl Waits {
+    pub(super) fn new(db: &Database) -> Self {
+        Self {
+            left: on_pool!(db, pool, pool.options().get_acquire_timeout()),
+            away: None,
+        }
+    }
+
+    pub(super) async fn step<T>(
+        &mut self,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Failure> {
+        // The wait for a locked SQLite file can be set below a second.
+        self.limited(work, |e| {
+            matches!(e, Error::PoolTimedOut)
+                || ta_db::sqlite_code(e).is_some_and(|code| matches!(code & 0xff, 5 | 6))
+        })
+        .await
+    }
+
+    /// Run `work` in the time that is left. The statements of a transaction
+    /// can wait for a lock here: dropped before the COMMIT, they roll back.
+    async fn limited<T, E: Into<Failure>>(
+        &mut self,
+        work: impl Future<Output = Result<T, E>>,
+        timed_out: impl Fn(&E) -> bool,
+    ) -> Result<T, Failure> {
+        if let Some(cause) = &self.away {
+            return Err(Failure::db_cause(cause.clone()));
+        }
+        let begun = Instant::now();
+        let result = timeout(self.left, work).await;
+        let waited = begun.elapsed();
+        self.left = self.left.saturating_sub(waited);
+        match result {
+            Ok(done) => done.map_err(|e| {
+                let timed_out = timed_out(&e);
+                self.failed(e.into(), waited, timed_out)
+            }),
+            Err(_) => Err(self.failed(Error::PoolTimedOut.into(), waited, true)),
+        }
+    }
+
+    /// Wait for the real result of a COMMIT, without a limit. Dropped on the
+    /// way, it could still store the session of a login that reports a
+    /// failure.
+    async fn finish(
+        &mut self,
+        commit: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Failure> {
+        let begun = Instant::now();
+        let result = commit.await;
+        result.map_err(|e| self.failed(e.into(), begun.elapsed(), false))
+    }
+
+    /// An error that comes at once, such as a connection the server dropped,
+    /// does not stop the next step.
+    fn failed(&mut self, e: Failure, waited: Duration, timed_out: bool) -> Failure {
+        if e.is_db() && (timed_out || waited >= Duration::from_secs(1)) {
+            self.away = e.2.clone();
+        }
+        e
+    }
+
+    pub(super) async fn audit(
+        &mut self,
+        db: &Database,
+        meta: &RequestInfo,
+        name: &str,
+        role: &str,
+        action: &str,
+        endpoint: &str,
+    ) {
+        let written = self
+            .step(write_audit(db, meta, name, role, action, endpoint))
+            .await;
+        if let Err(e) = written {
+            // 9.x also names who signed in. The name stays out of the log here:
+            // at a failed login it can be a password typed in the wrong field.
+            let event = match (endpoint, action, role) {
+                ("/api/login", "login_failed", _) => " for failed login",
+                ("/api/login", _, "master") => " for master login",
+                ("/api/login", ..) => " for viewer login",
+                (super::oidc::CALLBACK, "login_failed", _) => " for failed OIDC login",
+                (super::oidc::CALLBACK, ..) => " for OIDC login",
+                _ => "",
+            };
+            log::warn(format_args!(
+                "Failed to write audit log{event} ({})",
+                e.2.as_deref().unwrap_or("DatabaseError")
+            ));
+        }
+    }
+}
 
 pub(super) async fn viewer(db: &Database, username: &str) -> Result<Option<Viewer>, Error> {
     on_pool!(
@@ -60,6 +165,9 @@ pub(super) async fn proxy(db: &Database, username: &str, all: bool) -> Result<Id
                 ta_db::purge_channels(&mut *tx, username).await?;
             }
             tx.commit().await?;
+            if created == 1 {
+                log::info("Auto-created proxy-auth viewer account");
+            }
         });
         // Concurrent provisioning must use the winning row's grants.
         row = viewer(db, username).await?;
@@ -110,10 +218,12 @@ pub(super) async fn issue(
     db: &Database,
     key: &str,
     login: Login<'_>,
+    waits: &mut Waits,
 ) -> Result<(Identity, f64, Vec<String>), Failure> {
     let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
         ($tx:ident, $row_lock:literal, $lock:ident) => {{
+            let mut new_account = false;
             let (user, source) = match login {
                 Login::Master(name) => (Identity::new(name, "master"), None),
                 Login::Viewer { username, hash, salt } => {
@@ -136,6 +246,7 @@ pub(super) async fn issue(
                     // may reach the new owner.
                     if created == 1 {
                         ta_db::purge_channels(&mut *$tx, username).await?;
+                        new_account = true;
                     }
                     let row: OidcGrant =
                         sqlx::query_as(concat!("SELECT is_active,allowed_accounts,allowed_chat_refs,allowed_chat_ids,no_download
@@ -180,8 +291,7 @@ pub(super) async fn issue(
                 (SELECT token FROM viewer_sessions WHERE username=$1 AND token<>$2
                  ORDER BY created_at DESC,token DESC LIMIT 9) RETURNING token")
                 .bind(&user.username).bind(key).fetch_all(&mut *$tx).await?;
-            $tx.commit().await?;
-            Ok((user, timestamp, pruned))
+            Ok((user, timestamp, pruned, new_account))
         }};
     }
     // The SQLite writer already owns the lock. On Postgres serialize only
@@ -197,16 +307,26 @@ pub(super) async fn issue(
                 .await?;
         };
     }
-    match db {
+    let (user, timestamp, pruned, new_account) = match db {
         Database::Sqlite(pool) => {
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            insert!(tx, "", sqlite_lock)
+            let mut tx = waits.step(pool.begin_with("BEGIN IMMEDIATE")).await?;
+            let work = async { insert!(tx, "", sqlite_lock) };
+            let stored = waits.limited(work, |_: &Failure| false).await?;
+            waits.finish(tx.commit()).await?;
+            stored
         }
         Database::Postgres(pool) => {
-            let mut tx = pool.begin().await?;
-            insert!(tx, " FOR SHARE", postgres_lock)
+            let mut tx = waits.step(pool.begin()).await?;
+            let work = async { insert!(tx, " FOR SHARE", postgres_lock) };
+            let stored = waits.limited(work, |_: &Failure| false).await?;
+            waits.finish(tx.commit()).await?;
+            stored
         }
+    };
+    if new_account {
+        log::info("Auto-created oidc viewer account");
     }
+    Ok((user, timestamp, pruned))
 }
 
 type Stored = (
@@ -557,6 +677,19 @@ pub(super) async fn audit(
     action: &str,
     endpoint: &str,
 ) {
+    Waits::new(db)
+        .audit(db, meta, name, role, action, endpoint)
+        .await;
+}
+
+async fn write_audit(
+    db: &Database,
+    meta: &RequestInfo,
+    name: &str,
+    role: &str,
+    action: &str,
+    endpoint: &str,
+) -> Result<(), Error> {
     fn clamp(value: &str, n: usize) -> String {
         value.chars().filter(|&c| c != '\0').take(n).collect()
     }
@@ -567,27 +700,12 @@ pub(super) async fn audit(
     let agent =
         matches!(endpoint, "/api/login" | super::oidc::CALLBACK).then(|| clamp(&meta.agent, 500));
     on_pool!(db, pool, {
-        let written=sqlx::query("INSERT INTO viewer_audit_log
+        sqlx::query("INSERT INTO viewer_audit_log
             (username,role,action,endpoint,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(clamp(name,255)).bind(clamp(role,20)).bind(action).bind(endpoint)
-            .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_db::Stamp(ta_clock::now().naive_utc())).execute(pool).await;
-        if let Err(e) = written {
-            // 9.x also names who signed in. The name stays out of the log here:
-            // at a failed login it can be a password typed in the wrong field.
-            let event = match (endpoint, action, role) {
-                ("/api/login", "login_failed", _) => " for failed login",
-                ("/api/login", _, "master") => " for master login",
-                ("/api/login", ..) => " for viewer login",
-                (super::oidc::CALLBACK, "login_failed", _) => " for failed OIDC login",
-                (super::oidc::CALLBACK, ..) => " for OIDC login",
-                _ => "",
-            };
-            log::warn(format_args!(
-                "Failed to write audit log{event} ({})",
-                ta_db::describe_sqlx_error(&e)
-            ));
-        }
-    })
+            .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_db::Stamp(ta_clock::now().naive_utc())).execute(pool).await?;
+    });
+    Ok(())
 }
 
 /// Invalidate a viewer after a grant change, disable or deletion.

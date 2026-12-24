@@ -39,7 +39,7 @@ This page lists what Archive-TG does not do yet, written as what you will get on
 
 ## Integrations and export
 
-- **API tokens for scripts.** Scripts call the viewer's HTTP API with an API token, and the `/docs` page renders. Today a script logs in the way the browser does and sends the session cookie, as the [HTTP API](../reference/api.md) page shows, and the `/docs` and `/redoc` pages render blank.
+- **API tokens for scripts.** Scripts call the viewer's HTTP API with an API token. Today a script logs in the way the browser does and sends the session cookie, as the [HTTP API](../reference/api.md) page shows.
 - **PDF export.** Export a chat as a PDF. Today [export](../viewer/using-the-viewer.md#export-a-chat) writes JSON, or HTML pages that open offline with their media.
 - **Import from other tools.** Import backups made by other Telegram backup tools. Today `archive-tg import` reads Telegram Desktop exports, and two archives can be [merged](../operations/maintenance.md#merge-two-archives).
 - **Object storage for media.** Media is stored in S3-compatible object storage. Today it is stored on the local file system.

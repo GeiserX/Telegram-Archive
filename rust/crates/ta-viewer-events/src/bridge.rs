@@ -112,12 +112,18 @@ async fn internal(
         ));
         return forbidden("INTERNAL_PUSH_SECRET required");
     }
+    // The messages of the parser name a place in the body, never its text.
+    let refused = |reason: &dyn std::fmt::Display| {
+        crate::log::warn(format_args!("Error handling internal push: {reason}"));
+        None
+    };
     let cause = match serde_json::from_slice::<Value>(&body) {
         Ok(payload @ Value::Object(_)) => match deliver(&bridge.app, payload).await {
             Ok(()) => return Json(json!({"status":"ok"})).into_response(),
             Err(err) => Some(ta_db::describe_sqlx_error(&err)),
         },
-        _ => None,
+        Ok(_) => refused(&"the body is not a JSON object"),
+        Err(error) => refused(&error),
     };
     let mut resp = (
         StatusCode::INTERNAL_SERVER_ERROR,

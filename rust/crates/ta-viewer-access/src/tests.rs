@@ -278,7 +278,13 @@ async fn lifecycle(db: &Database) {
         "UPDATE viewer_tokens SET expires_at='2000-01-01 00:00:00'"
     );
     assert!(matches!(
-        store::issue(db, "synthetic", store::Login::Share(candidate)).await,
+        store::issue(
+            db,
+            "synthetic",
+            store::Login::Share(candidate),
+            &mut store::Waits::new(db)
+        )
+        .await,
         Err(Failure::TOKEN)
     ));
     request(a, "/auth/token", SHARE, &[], 401).await;
@@ -824,6 +830,7 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
         temporary: Mutex::default(),
         sessions: Mutex::default(),
         generation: AtomicU64::new(0),
+        ended: watch::Sender::default(),
         hashing: Arc::new(Semaphore::new(1)),
         stale_warned: Default::default(),
     };
@@ -1737,9 +1744,17 @@ async fn end_all_during_an_uncached_lookup_leaves_no_usable_session() {
 
 // Editing or deleting an account and revoking a share link end the cached
 // sessions of this viewer with the commit, so a database error right after
-// never lets them through.
+// never lets them through. Each change also wakes the open sockets.
 #[tokio::test]
 async fn admin_revocations_end_cached_sessions() {
+    type Signal = Arc<Mutex<Option<tokio::sync::watch::Receiver<()>>>>;
+    async fn socket(
+        Extension(slot): Extension<Signal>,
+        Extension(signal): Extension<tokio::sync::watch::Receiver<()>>,
+    ) -> Json<Value> {
+        *slot.lock().unwrap() = Some(signal);
+        Json(Value::Null)
+    }
     async fn whoami(Extension(p): Extension<Principal>) -> Json<Value> {
         Json(json!(p.username))
     }
@@ -1765,9 +1780,13 @@ async fn admin_revocations_end_cached_sessions() {
     );
     execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,no_download)
         VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]',1)");
+    let slot = Signal::default();
     let a = build(
         db.clone(),
-        ta_viewer_admin::management_routes(db.clone()).route("/private", get(whoami)),
+        ta_viewer_admin::management_routes(db.clone())
+            .route("/private", get(whoami))
+            .route("/ws/updates", get(socket))
+            .layer(Extension(slot.clone())),
         config(),
     );
     let master = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
@@ -1785,6 +1804,14 @@ async fn admin_revocations_end_cached_sessions() {
     for cookie in [&master, &reader, &second, &share] {
         request(&a, "/private", "", &[("cookie", cookie.as_str())], 200).await;
     }
+    request(&a, "/ws/updates", "", &[("cookie", &master)], 200).await;
+    let mut signal = slot.lock().unwrap().take().unwrap();
+    let mut woken = || {
+        let woken = signal.has_changed().unwrap();
+        signal.mark_unchanged();
+        woken
+    };
+    assert!(!woken());
     let id = count!(
         &db,
         "SELECT id FROM viewer_accounts WHERE username='reader'"
@@ -1799,10 +1826,21 @@ async fn admin_revocations_end_cached_sessions() {
         send(&a, "PUT", &path, r#"{"is_active":false}"#, &master).await,
         200
     );
+    assert!(woken());
     let path = format!("/api/admin/viewers/{second_id}");
     assert_eq!(send(&a, "DELETE", &path, "", &master).await, 200);
+    assert!(woken());
     let path = format!("/api/admin/tokens/{token}");
     assert_eq!(send(&a, "DELETE", &path, "", &master).await, 200);
+    assert!(woken());
+    // Anybody can send a logout with a cookie nobody issued.
+    let unknown = [("cookie", "viewer_auth=unknown")];
+    request(&a, "/api/logout", "", &unknown, 200).await;
+    assert!(!woken());
+    let other = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert!(!woken());
+    request(&a, "/api/logout", "", &[("cookie", &other)], 200).await;
+    assert!(woken());
 
     db.close().await;
     for cookie in [&reader, &second, &share] {
@@ -2477,4 +2515,302 @@ async fn a_proxy_on_this_machine_without_its_setting_is_one_warning() {
     })
     .await;
     assert_eq!(lines, Vec::<String>::new());
+}
+
+/// web/main.py:910. One line says how people sign in.
+#[tokio::test]
+async fn the_login_mode_is_one_line_at_the_start() {
+    let db = memory().await;
+    let start = async |set: &[(&str, &str)]| {
+        let cfg = Config::from_vars(|key| {
+            let found = set.iter().find(|(k, _)| *k == key);
+            found.map_or("", |(_, value)| value).to_owned()
+        });
+        logged(async { drop(app(&db, cfg.unwrap())) }).await
+    };
+    let login = [("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "pw")];
+    let password = |days| {
+        format!("INFO - Viewer authentication is ENABLED (Master: admin, Session: {days} days)")
+    };
+    let proxy = ("AUTH_PROXY_HEADER", "X-Remote-User");
+    assert_eq!(start(&login).await, [password(30)]);
+    let both = [login[0], login[1], proxy, ("AUTH_SESSION_DAYS", "7")];
+    assert_eq!(start(&both).await, [password(7)]);
+    assert_eq!(
+        start(&[proxy]).await,
+        ["INFO - Trusted proxy authentication is ENABLED (Header: X-Remote-User)"]
+    );
+}
+
+/// web/main.py:1578, once and without the name.
+#[tokio::test]
+async fn a_new_proxy_account_is_one_line_without_its_name() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let lines = logged(async {
+        for _ in 0..2 {
+            request(&a, "/private", "", &[("x-identity", "newperson")], 200).await;
+        }
+    })
+    .await;
+    assert_eq!(lines, ["INFO - Auto-created proxy-auth viewer account"]);
+}
+
+/// One failed wait of the database in these tests. A login that waits twice
+/// takes at least double.
+const WAIT: Duration = Duration::from_secs(3);
+
+/// Send one login and check that it waited for the database once. One failed
+/// wait takes `wait`.
+async fn waits_once(a: &Router, wait: Duration, data: &str, status: u16) -> Vec<String> {
+    let begun = Instant::now();
+    let lines = logged(async {
+        request(a, "/api/login", data, &[], status).await;
+    })
+    .await;
+    let took = begun.elapsed();
+    assert!(took >= wait / 2, "the login did not wait: {took:?}");
+    assert!(took < wait * 2, "{took:?} {lines:?}");
+    lines
+}
+
+const OUTAGE: [&str; 3] = [
+    "WARNING - Database unavailable during login, falling back to env credentials: PoolTimedOut",
+    "WARNING - Failed to persist session to database: PoolTimedOut",
+    "WARNING - Failed to write audit log for master login (PoolTimedOut)",
+];
+
+#[tokio::test]
+async fn a_login_waits_once_for_a_stopped_postgres() {
+    // Nothing listens on this port. The pool tries again until its limit.
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(WAIT)
+        .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let a = app(&Database::Postgres(pool), config());
+    assert_eq!(waits_once(&a, WAIT, MASTER, 200).await, OUTAGE);
+    let wrong = r#"{"username":"operator","password":"wrong"}"#;
+    let refused = waits_once(&a, WAIT, wrong, 503).await;
+    starts(&refused, &OUTAGE[..1]);
+    // Only the database knows this account, so nothing lets it in.
+    starts(&waits_once(&a, WAIT, VIEWER, 503).await, &OUTAGE[..1]);
+}
+
+/// A SQLite archive whose write lock another program can take. A write waits
+/// `wait` for it. The folder goes with the first value.
+async fn lockable(wait: Duration) -> (tempfile::TempDir, Database, sqlx::SqlitePool) {
+    let folder = tempfile::tempdir().unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(folder.path().join("archive.db"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(wait);
+    let pool = SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool.clone());
+    db.migrate().await.unwrap();
+    (folder, db, pool)
+}
+
+#[tokio::test]
+async fn a_login_waits_once_for_a_locked_sqlite() {
+    let (_folder, db, pool) = lockable(WAIT).await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263')"
+    );
+    let a = app(&db, config());
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    starts(
+        &waits_once(&a, WAIT, MASTER, 200).await,
+        &[
+            "WARNING - Failed to persist session to database: DatabaseError (code 5",
+            "WARNING - Failed to write audit log for master login (DatabaseError (code 5",
+        ],
+    );
+    // The database keeps the last word on an account of its own.
+    request(&a, "/api/login", VIEWER, &[], 503).await;
+    drop(lock);
+    // The next login asks the database again.
+    let lines = logged(async {
+        request(&a, "/api/login", MASTER, &[], 200).await;
+    })
+    .await;
+    assert_eq!(lines, Vec::<String>::new());
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_audit_log"), 1);
+}
+
+/// Only a wait ends the database work of a login. After an error that came at
+/// once the session is stored, so it lasts.
+#[tokio::test]
+async fn a_login_stores_its_session_after_an_error_that_came_at_once() {
+    let db = memory().await;
+    let a = app(&db, config());
+    execute!(&db, "ALTER TABLE viewer_accounts RENAME TO away");
+    request(&a, "/api/login", MASTER, &[], 200).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_audit_log"), 1);
+}
+
+/// DATABASE_TIMEOUT can be below one second.
+#[tokio::test]
+async fn a_login_waits_once_for_a_locked_sqlite_with_a_short_timeout() {
+    let wait = Duration::from_millis(900);
+    let (_folder, db, pool) = lockable(wait).await;
+    let a = app(&db, config());
+    let _lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    waits_once(&a, wait, MASTER, 200).await;
+}
+
+/// The time limit of the login in the slow-commit tests, and one COMMIT.
+const LIMIT: Duration = Duration::from_secs(2);
+const COMMIT: Duration = Duration::from_millis(2500);
+
+/// A viewer account and a share link that can sign in.
+async fn logins(db: &Database) {
+    execute!(
+        db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt)
+         VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263')"
+    );
+    execute!(
+        db,
+        "INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]')"
+    );
+}
+
+/// A COMMIT that takes longer than a login may wait still stores the
+/// session. So the login reports success, and its logout ends the session.
+/// `slow` makes the next COMMIT that stores a session slow.
+async fn slow_commits(db: &Database, slow: impl Fn()) {
+    logins(db).await;
+    let a = app(db, config());
+    for (path, data) in [
+        ("/api/login", MASTER),
+        ("/api/login", VIEWER),
+        ("/auth/token", SHARE),
+    ] {
+        slow();
+        let begun = Instant::now();
+        let mut cookie = String::new();
+        let lines = logged(async {
+            cookie = request(&a, path, data, &[], 200).await.cookie();
+        })
+        .await;
+        let took = begun.elapsed();
+        let stored = count!(db, "SELECT COUNT(*) FROM viewer_sessions");
+        request(&a, "/api/logout", "", &[("cookie", &cookie)], 200).await;
+        let left = count!(db, "SELECT COUNT(*) FROM viewer_sessions");
+        assert_eq!((stored, left), (1, 0), "{path} {took:?} {lines:?}");
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(took >= COMMIT, "the COMMIT was not slow: {took:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_commit_never_leaves_the_session_of_a_failed_login() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(LIMIT)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool.clone());
+    db.migrate().await.unwrap();
+    let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = slow.clone();
+    let mut conn = pool.acquire().await.unwrap();
+    conn.lock_handle().await.unwrap().set_commit_hook(move || {
+        if armed.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(COMMIT);
+        }
+        true
+    });
+    drop(conn);
+    slow_commits(&db, || slow.store(true, Ordering::SeqCst)).await;
+}
+
+fn private_postgres() -> PgConnectOptions {
+    let socket = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
+    PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("viewer_test")
+        .database("access_test")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable)
+}
+
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_slow_commit_never_leaves_the_session_of_a_failed_login() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(LIMIT)
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    // A deferred trigger runs inside the COMMIT.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON viewer_sessions
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    slow_commits(&db, || {}).await;
+    db.close().await;
+}
+
+/// BEGIN takes no lock on PostgreSQL, so a statement after it can meet a lock
+/// another connection holds.
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_login_behind_a_lock_ends_in_time_and_stores_nothing() {
+    // One connection: the next login needs the one that waited.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(LIMIT)
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool);
+    db.migrate().await.unwrap();
+    logins(&db).await;
+    let other = PgPoolOptions::new()
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let a = app(&db, config());
+    for (path, data, status) in [
+        ("/api/login", MASTER, 200),
+        ("/api/login", VIEWER, 503),
+        ("/auth/token", SHARE, 503),
+    ] {
+        let mut lock = other.begin().await.unwrap();
+        sqlx::query("LOCK TABLE viewer_sessions IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let login = request(&a, path, data, &[], status);
+        let answer = tokio::time::timeout(LIMIT * 4, login).await;
+        assert!(answer.is_ok(), "{path} still waits after {:?}", LIMIT * 4);
+        lock.rollback().await.unwrap();
+        // Only the session of the next login is there.
+        request(&a, path, data, &[], 200).await;
+        assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+        execute!(&db, "DELETE FROM viewer_sessions");
+    }
+    db.close().await;
 }

@@ -2382,6 +2382,9 @@
            the title and the date on line one, what the chat is on line two.
            On a phone a little larger for the thumb: 68px and a 52px avatar. */
         .chat-row {
+            /* Hidden names for screen readers are positioned absolutely. Keep
+               them in their row, or they make the whole page scroll. */
+            position: relative;
             min-height: 62px;
             padding: 8px 10px;
             gap: 12px;

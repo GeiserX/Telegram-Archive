@@ -288,6 +288,6 @@ These apply to the viewer's own page and to any other client of the API, such as
 4. **Send cursors back as you got them, URL-encoded.** Pass a message's `date` as `before_date` and `next_before` as `before`. Encoding them stays correct for any value.
 5. **Accept both forms during the move.** A rollback to 9.14.2 is supported, so a client that talks to both versions should accept a value with or without an offset and a flag as `0`/`1` or a boolean. It can stop accepting the 9.x forms after v11.
 6. **Compare instants, not strings.** Text order is not time order, even within v10: because zero microseconds are omitted (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`), `2026-01-02T03:04:05.500000Z` sorts before `2026-01-02T03:04:05Z` as text although it is later. Parse timestamps to instants before comparing or sorting them.
-7. **Read `avatar_photo_id` as a string.** It is a string of digits on v10 and a JSON number on 9.x. In JavaScript, keep it a string; `Number(...)` rounds it. A client that talks to both versions should accept both forms.
+7. **Read `avatar_photo_id` as a string.** It is a string of digits on v10 and a JSON number on 9.x. In JavaScript, keep it a string; `Number(...)` rounds it. A client that talks to both versions should accept both forms. The `photo_id` values in `/api/chats/{chat_ref}/avatars` stay JSON numbers on v10, or `null`.
 
 Request bodies need no change. The routes accept the same input as before.

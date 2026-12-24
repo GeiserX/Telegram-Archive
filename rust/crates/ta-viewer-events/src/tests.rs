@@ -1034,8 +1034,20 @@ type Socket = WebSocketStream<tokio::io::DuplexStream>;
 
 // Complete the actual Hyper upgrade over in-memory duplex I/O.
 async fn open_socket(app: &Arc<App>, origin: &str) -> Result<Socket, u16> {
+    open_socket_with(app, origin, None).await
+}
+
+/// `signal` is what the login layer adds: it says that a session ended.
+async fn open_socket_with(
+    app: &Arc<App>,
+    origin: &str,
+    signal: Option<tokio::sync::watch::Receiver<()>>,
+) -> Result<Socket, u16> {
     let (client, server) = tokio::io::duplex(64 * 1024);
-    let router = routes(app.clone()).layer(Extension(user("reader")));
+    let mut router = routes(app.clone()).layer(Extension(user("reader")));
+    if let Some(signal) = signal {
+        router = router.layer(Extension(signal));
+    }
     tokio::spawn(async move {
         let _ = hyper::server::conn::http1::Builder::new()
             .serve_connection(
@@ -1133,6 +1145,127 @@ async fn socket_protocol_origin_limits_and_live_revocation() {
     };
     assert_eq!(u16::from(revoked.code), 4001);
     assert_eq!(revoked.reason, "Session revoked");
+}
+
+/// The code and the text of the next frame, which must close the socket.
+async fn closed(socket: &mut Socket) -> (u16, String) {
+    match receive(socket).await {
+        Message::Close(Some(frame)) => (frame.code.into(), frame.reason.to_string()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The session may be valid still, so the page has to try again.
+#[tokio::test]
+async fn an_outage_closes_a_socket_with_try_again_later() {
+    let away = (1013, "Database temporarily unavailable".to_owned());
+    let origin = "https://viewer.invalid";
+    let subscribe = json!({"action":"subscribe","chat_ref":"one"});
+    // The check every two seconds.
+    let (app, pool) = fixture().await;
+    let mut ws = open_socket(&app, origin).await.unwrap();
+    assert_eq!(
+        exchange(&mut ws, subscribe.clone()).await["type"],
+        "subscribed"
+    );
+    pool.close().await;
+    assert_eq!(closed(&mut ws).await, away);
+    // The check before a subscription.
+    let (app, pool) = fixture().await;
+    let mut ws = open_socket(&app, origin).await.unwrap();
+    exchange(&mut ws, json!({"action":"ping"})).await;
+    pool.close().await;
+    // On a slow machine the other check can come first.
+    let _ = ws.send(Message::text(subscribe.to_string())).await;
+    assert_eq!(closed(&mut ws).await, away);
+    // The check before a live message.
+    let (app, pool) = fixture().await;
+    let mut ws = open_socket(&app, origin).await.unwrap();
+    exchange(&mut ws, subscribe).await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    pool.close().await;
+    app.feeds
+        .publish(
+            &chat,
+            json!({"type":"edit","chat_ref":"one","message_id":1}),
+        )
+        .await;
+    assert_eq!(closed(&mut ws).await, away);
+}
+
+/// An ended session closes its socket at once. The check every two seconds
+/// stays for a change that another program made.
+#[tokio::test]
+async fn an_ended_session_closes_its_socket_at_once() {
+    let (app, pool) = fixture().await;
+    let ended = tokio::sync::watch::Sender::new(());
+    let origin = "https://viewer.invalid";
+    // The regular check cannot come before two seconds from here.
+    let begun = std::time::Instant::now();
+    let mut ws = open_socket_with(&app, origin, Some(ended.subscribe()))
+        .await
+        .unwrap();
+    let ping = json!({"action":"ping"});
+    exchange(&mut ws, ping.clone()).await;
+    // The first check is due when the socket opens. The idle socket runs it
+    // now, and the next answer comes after it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Another session ended: this one stays.
+    ended.send_replace(());
+    assert_eq!(exchange(&mut ws, ping).await["type"], "pong");
+    sqlx::query("DELETE FROM viewer_accounts WHERE username='reader'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    ended.send_replace(());
+    assert_eq!(closed(&mut ws).await, (4001, "Session revoked".to_owned()));
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// A session that ends elsewhere does not move the regular checks of this
+/// socket. Else all open pages would check at the same moment from then on.
+#[tokio::test]
+async fn a_signal_keeps_the_times_of_the_regular_checks() {
+    let (app, pool) = fixture().await;
+    let ended = tokio::sync::watch::Sender::new(());
+    let begun = std::time::Instant::now();
+    let mut ws = open_socket_with(&app, "https://viewer.invalid", Some(ended.subscribe()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    ended.send_replace(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let ping = json!({"action":"ping"});
+    assert_eq!(exchange(&mut ws, ping).await["type"], "pong");
+    // This change sends no signal, so the check two seconds after the start
+    // finds it.
+    sqlx::query("DELETE FROM viewer_accounts WHERE username='reader'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(closed(&mut ws).await.0, 4001);
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// The login layer can go first at a stop. That wakes no socket and does not
+/// keep one busy.
+#[tokio::test]
+async fn a_lost_signal_leaves_the_regular_check() {
+    let (app, pool) = fixture().await;
+    let (ended, signal) = tokio::sync::watch::channel(());
+    let mut ws = open_socket_with(&app, "https://viewer.invalid", Some(signal))
+        .await
+        .unwrap();
+    drop(ended);
+    let pong = exchange(&mut ws, json!({"action":"ping"})).await;
+    assert_eq!(pong["type"], "pong");
+    sqlx::query("DELETE FROM viewer_accounts WHERE username='reader'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(closed(&mut ws).await.0, 4001);
 }
 
 // A login without a session row, such as one the proxy signs in, keeps its
@@ -1709,6 +1842,7 @@ async fn vapid_key_load_retries_after_a_database_error() {
     assert_eq!(
         lines,
         [
+            "INFO - Loaded VAPID keys from database",
             "ERROR - Failed to initialize VAPID: the private key is not readable or does not belong to the public key"
         ]
     );
@@ -2787,6 +2921,7 @@ async fn push_logs_a_failed_subscription_lookup() {
         .await
         .unwrap();
 
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
             .await;
@@ -2826,6 +2961,7 @@ async fn push_logs_a_failed_name_lookup() {
         .await
         .unwrap();
 
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
             .await;
@@ -2869,6 +3005,7 @@ async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
     )
     .unwrap();
 
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         push::deliver_with_transport(&app, notice, |ep, _auth, _body| async move {
             if ep.ends_with("/201") {
@@ -2889,9 +3026,11 @@ async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
 
     assert_eq!(
         lines.len(),
-        4,
-        "expected 3 warnings + 1 sent summary, got: {lines:?}"
+        6,
+        "expected 3 warnings, 2 removals and 1 sent summary, got: {lines:?}"
     );
+    let removed = "INFO - Push subscription removed: the push service no longer has it";
+    assert_eq!(lines.iter().filter(|l| *l == removed).count(), 2);
     assert!(
         lines
             .iter()
@@ -3208,6 +3347,7 @@ async fn a_refused_push_endpoint_is_one_line_without_the_endpoint() {
     let (app, _pool) = fixture().await;
     let mut data = body();
     data["endpoint"] = "https://127.0.0.1/secret".into();
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         let refused = request(&app, Some(user("reader")), SUB, &data.to_string()).await;
         assert_eq!(refused.0, 400);
@@ -3217,8 +3357,81 @@ async fn a_refused_push_endpoint_is_one_line_without_the_endpoint() {
     .await;
     assert_eq!(
         lines,
-        ["WARNING - Rejected push subscription with invalid endpoint"]
+        [
+            "WARNING - Rejected push subscription with invalid endpoint",
+            "INFO - Push subscription stored for reader",
+        ]
     );
+    // web/push.py:298. The second time there is nothing left to remove.
+    let lines = crate::log::capture(|| async {
+        for _ in 0..2 {
+            let gone = request(&app, Some(user("reader")), UNSUB, &body().to_string()).await;
+            assert_eq!(gone.0, 200);
+        }
+    })
+    .await;
+    assert_eq!(lines, ["INFO - Push subscription removed for reader"]);
+}
+
+/// web/push.py:136 and web/main.py:736.
+#[tokio::test]
+async fn the_push_mode_and_the_source_of_the_keys_are_in_the_log() {
+    let lines = async |settings: Settings, db: &Database| {
+        crate::log::capture(|| async {
+            let app = App::new(db.clone(), settings);
+            app.log_mode();
+            let _ = app.keys().await;
+            let _ = app.keys().await;
+        })
+        .await
+    };
+    let (app, pool) = fixture().await;
+    for mode in ["basic", "off"] {
+        let mut settings = settings();
+        settings.mode = mode.into();
+        let expected = format!("INFO - Push notifications mode: {mode}");
+        assert_eq!(lines(settings, &app.db).await, [expected]);
+    }
+    let full = "INFO - Initializing Web Push notifications (PUSH_NOTIFICATIONS=full)";
+    for source in [
+        "Generated and stored new VAPID keys",
+        "Loaded VAPID keys from database",
+    ] {
+        let expected = [full.to_owned(), format!("INFO - {source}")];
+        assert_eq!(lines(settings(), &app.db).await, expected);
+    }
+    let stored = "SELECT a.value,b.value FROM metadata a, metadata b
+         WHERE a.key='vapid_private_key' AND b.key='vapid_public_key'";
+    let pair: (String, String) = sqlx::query_as(stored).fetch_one(&pool).await.unwrap();
+    let mut given = settings();
+    given.keys = Some(pair);
+    let expected = "INFO - Using VAPID keys from environment variables";
+    assert_eq!(lines(given, &app.db).await, [full, expected]);
+}
+
+/// web/main.py:5087. The reason names a place in the body, not its text.
+#[tokio::test]
+async fn a_refused_internal_push_body_says_why() {
+    use axum::extract::ConnectInfo;
+    let (app, _pool) = fixture().await;
+    let routes = bridge::routes_with_secret(app, None);
+    for (data, reason) in [
+        ("{private", "key must be a string at line 1 column 2"),
+        ("[\"private\"]", "the body is not a JSON object"),
+    ] {
+        let lines = crate::log::capture(|| async {
+            let mut request = Request::post("/internal/push")
+                .body(Body::from(data))
+                .unwrap();
+            let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            let reply = routes.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), 500);
+        })
+        .await;
+        let expected = format!("WARNING - Error handling internal push: {reason}");
+        assert_eq!(lines, [expected]);
+    }
 }
 
 /// web/main.py:393 and the check of the open sessions. An outage meets every
@@ -3232,9 +3445,9 @@ async fn an_outage_is_one_line_for_all_sockets() {
         crate::log::capture(|| async {
             for _ in 0..3 {
                 let access = socket::check(&app, &identity).await;
-                assert_eq!(access.is_some(), !pool.is_closed());
+                assert_eq!(access.is_ok(), !pool.is_closed());
                 let read = socket::current(&app, &chat).await;
-                assert_eq!(read.is_some(), !pool.is_closed());
+                assert_eq!(read.is_ok(), !pool.is_closed());
             }
         })
         .await

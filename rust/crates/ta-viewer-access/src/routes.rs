@@ -222,8 +222,9 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
     }
     auth.attempt(&meta.ip, true, false)?;
     let db = &auth.db;
-    let row = store::viewer(db, username).await;
-    let db_cause = row.as_ref().err().map(ta_db::describe_sqlx_error);
+    let mut waits = store::Waits::new(db);
+    let row = waits.step(store::viewer(db, username)).await;
+    let db_cause = row.as_ref().err().and_then(|e| e.2.clone());
     if let Some(cause) = &db_cause {
         crate::log::warn(format_args!(
             "Database unavailable during login, falling back to env credentials: {cause}"
@@ -245,13 +246,14 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
                 hash: &hash,
                 salt: &salt,
             },
+            &mut waits,
         )
         .await?
     } else if same(username, &auth.cfg.master) & same(password, &auth.cfg.password) {
         if meta.viewer_only {
             return Err(Failure::INVALID);
         }
-        match auth.issue(&key, Login::Master(username)).await {
+        match auth.issue(&key, Login::Master(username), &mut waits).await {
             Ok(user) => user,
             Err(ref e) if e.is_db() => {
                 crate::log::warn(format_args!(
@@ -270,10 +272,14 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
             Some(cause),
         ));
     } else {
-        store::audit(db, &meta, username, "unknown", "login_failed", LOGIN).await;
+        waits
+            .audit(db, &meta, username, "unknown", "login_failed", LOGIN)
+            .await;
         return Err(Failure::INVALID);
     };
-    store::audit(db, &meta, username, user.role, "login_success", LOGIN).await;
+    waits
+        .audit(db, &meta, username, user.role, "login_success", LOGIN)
+        .await;
     Ok(success(&auth, &meta, &key, &user))
 }
 
@@ -296,7 +302,8 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
     }
     auth.attempt(&meta.ip, true, true)?;
     let db = &auth.db;
-    let candidates = store::candidates(db).await?;
+    let mut waits = store::Waits::new(db);
+    let candidates = waits.step(store::candidates(db)).await?;
     let matched = auth
         .verify(move || {
             candidates.into_iter().find(|(_, salt, hash)| {
@@ -306,24 +313,21 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
         .await?;
     let key = session_key()?;
     let result = match matched {
-        Some(candidate) => auth.issue(&key, Login::Share(candidate)).await,
+        Some(candidate) => auth.issue(&key, Login::Share(candidate), &mut waits).await,
         None => Err(Failure::TOKEN),
     };
     match result {
         Ok(user) => {
-            store::audit(
-                db,
-                &meta,
-                &user.username,
-                "token",
-                "token_auth_success",
-                SHARE,
-            )
-            .await;
+            let event = "token_auth_success";
+            waits
+                .audit(db, &meta, &user.username, "token", event, SHARE)
+                .await;
             Ok(success(&auth, &meta, &key, &user))
         }
         Err(Failure::TOKEN) => {
-            store::audit(db, &meta, "(token)", "token", "token_auth_failed", SHARE).await;
+            waits
+                .audit(db, &meta, "(token)", "token", "token_auth_failed", SHARE)
+                .await;
             Err(Failure::TOKEN)
         }
         Err(e) => Err(e),
@@ -344,6 +348,10 @@ pub(super) async fn logout(State(auth): State<Access>, req: Request) -> Result<R
         } else {
             let ended = store::end_session(&auth.db, key).await?;
             auth.forget_session(key);
+            // An unknown cookie ends nothing and wakes nobody.
+            if ended.is_some() {
+                auth.ended.send_replace(());
+            }
             ended
         };
         if let Some((username, role)) = owner {

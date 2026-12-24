@@ -19,10 +19,17 @@ use axum::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use ta_scope::{Limited, Principal};
+use tokio::sync::watch;
 use tokio_stream::{StreamExt, StreamMap, wrappers::BroadcastStream};
 
 /// Each chat is kept with the grant its feed was chosen for.
 type Subscriptions = StreamMap<(Chat, Limited), BroadcastStream<Batch>>;
+
+/// Why the viewer closes a socket: the close code and its text.
+type End = (u16, &'static str);
+const REVOKED: End = (4001, "Session revoked");
+/// The session may still be valid. 1013 asks the page to try again later.
+const AWAY: End = (1013, "Database temporarily unavailable");
 
 /// False once the login lost the chat, or got a grant after it subscribed
 /// without one: its feed then shows more than the login may see.
@@ -51,6 +58,7 @@ pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
 pub async fn upgrade(
     State(app): State<Arc<App>>,
     user: Option<Extension<Principal>>,
+    ended: Option<Extension<watch::Receiver<()>>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -58,10 +66,20 @@ pub async fn upgrade(
         return StatusCode::FORBIDDEN.into_response();
     };
     let identity = Identity::new(&app, user, &headers);
-    ws.on_upgrade(move |socket| run(socket, app, identity))
+    ws.on_upgrade(move |socket| run(socket, app, identity, ended.map(|e| e.0)))
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+/// Returns when a session of this process ended. Never without that signal.
+async fn session_ended(signal: &mut Option<watch::Receiver<()>>) {
+    if let Some(signal) = signal
+        && signal.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
+async fn close(socket: &mut WebSocket, (code, reason): End) {
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code,
@@ -83,7 +101,7 @@ async fn send(socket: &mut WebSocket, mut frame: Value) -> Result<(), &'static s
 }
 
 /// The access this socket still has. An outage ends every socket.
-pub(crate) async fn check(app: &App, identity: &Identity) -> Option<Access> {
+pub(crate) async fn check(app: &App, identity: &Identity) -> Result<Access, End> {
     let checked = identity.refresh(app).await;
     if let Err(e) = &checked
         && app.check_failed.due()
@@ -93,11 +111,21 @@ pub(crate) async fn check(app: &App, identity: &Identity) -> Option<Access> {
             ta_db::describe_sqlx_error(e)
         ));
     }
-    checked.ok().flatten()
+    checked.map_err(|_| AWAY)?.ok_or(REVOKED)
+}
+
+/// Whether the socket may stay open, with every chat it subscribed to.
+async fn keeps(app: &App, identity: &Identity, subscriptions: &Subscriptions) -> Result<(), End> {
+    let access = check(app, identity).await?;
+    if subscriptions.keys().all(|key| serves(&access, key)) {
+        Ok(())
+    } else {
+        Err(REVOKED)
+    }
 }
 
 /// The chat of a live event, as it is in the archive now.
-pub(crate) async fn current(app: &App, chat: &Chat) -> Option<Chat> {
+pub(crate) async fn current(app: &App, chat: &Chat) -> Result<Option<Chat>, End> {
     let read = app.resolve(&chat.chat_ref).await;
     if let Err(e) = &read
         && app.read_failed.due()
@@ -107,7 +135,7 @@ pub(crate) async fn current(app: &App, chat: &Chat) -> Option<Chat> {
             ta_db::describe_sqlx_error(e)
         ));
     }
-    read.ok().flatten()
+    read.map_err(|_| AWAY)
 }
 
 pub async fn action(
@@ -115,7 +143,7 @@ pub async fn action(
     identity: &Identity,
     subscriptions: &mut Subscriptions,
     request: Value,
-) -> Result<Option<Value>, ()> {
+) -> Result<Option<Value>, End> {
     let action = request["action"].as_str();
     if action == Some("ping") {
         return Ok(Some(json!({"type":"pong"})));
@@ -125,7 +153,7 @@ pub async fn action(
     };
     match action {
         Some("subscribe") => {
-            let access = identity.refresh(app).await.ok().flatten().ok_or(())?;
+            let access = check(app, identity).await?;
             let denied = json!({"type":"subscribe_denied","chat_ref":name});
             let Some(chat) = app
                 .resolve(name)
@@ -164,22 +192,27 @@ pub async fn action(
     }
 }
 
-async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
+async fn run(
+    mut socket: WebSocket,
+    app: Arc<App>,
+    identity: Identity,
+    mut ended: Option<watch::Receiver<()>>,
+) {
     let Ok(_permit) = app.connections.try_acquire() else {
         log::warn(format_args!(
             "WebSocket refused: connection cap reached ({})",
             app.settings.connections
         ));
-        return close(&mut socket, 1013, "Too many connections").await;
+        return close(&mut socket, (1013, "Too many connections")).await;
     };
     let mut subscriptions = Subscriptions::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(2));
-    loop {
+    let end = loop {
         tokio::select! {
-            _ = ticks.tick() => {
-                let Some(access) = check(&app, &identity).await else { break };
-                if subscriptions.keys().any(|key| !serves(&access, key)) { break }
-            }
+            // The regular checks keep their times. If they all started again
+            // here, every open page would ask the database at the same moment.
+            () = session_ended(&mut ended) => if let Err(end) = keeps(&app, &identity, &subscriptions).await { break end },
+            _ = ticks.tick() => if let Err(end) = keeps(&app, &identity, &subscriptions).await { break end },
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     let request = match serde_json::from_str(&text) {
@@ -188,7 +221,7 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
                         Err(error) => return log::error(format_args!("WebSocket error: {error}")),
                     };
                     match action(&app,&identity,&mut subscriptions,request).await {
-                        Err(()) => break,
+                        Err(end) => break end,
                         Ok(Some(reply)) => if send(&mut socket,reply).await.is_err() { return },
                         Ok(None) => {}
                     }
@@ -200,9 +233,14 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
             Some((key, result)) = subscriptions.next(), if !subscriptions.is_empty() => {
                 let Ok(batch) = result else { return };
                 for event in batch.iter() {
-                    let Some(access) = check(&app, &identity).await else { return close(&mut socket,4001,"Session revoked").await };
-                    if !serves(&access, &key) || current(&app, &key.0).await.as_ref() != Some(&key.0) {
-                        return close(&mut socket,4001,"Session revoked").await;
+                    let access = match check(&app, &identity).await {
+                        Ok(access) => access,
+                        Err(end) => return close(&mut socket, end).await,
+                    };
+                    match current(&app, &key.0).await {
+                        Err(end) => return close(&mut socket, end).await,
+                        Ok(chat) if serves(&access, &key) && chat.as_ref() == Some(&key.0) => {}
+                        Ok(_) => return close(&mut socket, REVOKED).await,
                     }
                     if let Err(reason) = send(&mut socket,frame(event.clone(),access.no_download)).await {
                         log::warn(format_args!("Failed to send to websocket: {reason}"));
@@ -211,6 +249,6 @@ async fn run(mut socket: WebSocket, app: Arc<App>, identity: Identity) {
                 }
             }
         }
-    }
-    close(&mut socket, 4001, "Session revoked").await;
+    };
+    close(&mut socket, end).await;
 }

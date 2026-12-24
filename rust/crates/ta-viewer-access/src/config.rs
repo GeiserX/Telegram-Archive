@@ -15,6 +15,8 @@ pub(super) struct Config {
     pub password: String,
     pub anonymous: bool,
     pub proxy: Option<HeaderName>,
+    /// The header as the settings write it, for the log.
+    pub proxy_label: String,
     pub admins: HashSet<String>,
     pub proxy_all: bool,
     pub trust_forwarded: bool,
@@ -63,6 +65,7 @@ impl Config {
             } else {
                 Some(header.parse().ok()?)
             },
+            proxy_label: header,
             admins: get("AUTH_PROXY_ADMIN_USERS")
                 .split(',')
                 .map(str::trim)
