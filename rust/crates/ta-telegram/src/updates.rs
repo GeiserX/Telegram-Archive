@@ -393,6 +393,12 @@ impl Capture {
         self.check()?;
         Ok(self.sent)
     }
+
+    // The number of captured updates, once the writer has handled them all.
+    fn caught_up(&mut self) -> Result<Option<usize>> {
+        let captured = self.snapshot()?;
+        Ok((!self.blocked && self.written >= captured).then_some(captured))
+    }
 }
 
 // There is one consumer, first attach and then batch. A dedicated wake
@@ -435,6 +441,16 @@ impl Original {
 struct Intake {
     heads: Baseline,
     queue: VecDeque<Original>,
+}
+
+impl Intake {
+    async fn retire_guards(&self, store: &Store, captured: usize) -> Result<()> {
+        let ids: Vec<_> = self.heads.channels.keys().copied().collect();
+        store
+            .finish_startup(self.heads.account > 0, &ids, captured)
+            .await
+            .map_err(|_| Error::Store)
+    }
 }
 
 #[derive(Clone)]
@@ -901,11 +917,7 @@ impl Inbox {
         self.check()?;
         if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
             let intake = relay.intake.lock().await;
-            let ids: Vec<_> = intake.heads.channels.keys().copied().collect();
-            store
-                .finish_startup(intake.heads.account > 0, &ids, captured)
-                .await
-                .map_err(|_| Error::Store)?;
+            intake.retire_guards(store, captured).await?;
         }
         Ok(())
     }
@@ -1010,6 +1022,7 @@ impl Inbox {
         let baseline = std::mem::take(&mut inbox.baseline);
         let mut live = std::mem::replace(&mut inbox.live, mpsc::channel(1).1);
         let relay = inbox.relay.clone();
+        let startup = relay.clone();
         let notify = inbox.notify.clone();
         let late = inbox.late.clone();
         let store = inbox.store.clone();
@@ -1048,6 +1061,7 @@ impl Inbox {
             receiver,
             backup,
             replay: store.is_some(),
+            startup,
             check_writer: false,
             store,
             early: queued,
@@ -1080,6 +1094,8 @@ pub struct Listener<'a> {
     backup: Backup<'a>,
     store: Option<Arc<Store>>,
     replay: bool,
+    // Until the updates captured at startup are handled.
+    startup: Option<Relay>,
     check_writer: bool,
     early: VecDeque<(i64, Vec<u8>)>,
     late: Wakes,
@@ -1143,14 +1159,27 @@ impl Listener<'_> {
         while self.pending.is_none() {
             // Read one row at a time. Keep a failed read retryable and avoid
             // an extra SQLite query on ordinary live batches once drained.
-            if self.replay && self.early.is_empty() {
+            if (self.replay || self.startup.is_some()) && self.early.is_empty() {
                 let store = self.store.as_ref().ok_or(Error::Store)?;
+                // Look at the writer first: its last row is then in the journal.
+                let captured = match &self.startup {
+                    Some(relay) => relay.capture.lock().unwrap().caught_up()?,
+                    None => None,
+                };
                 match store.pending().await.map_err(|_| Error::Store)? {
                     Some(row) => self.early.push_back(row),
                     None => {
                         // A wake describes a past write attempt. Check the
                         // writer only after replaying every committed row.
                         self.replay = false;
+                        // The caller has stored every captured update. A crash
+                        // from here on resumes at the saved positions.
+                        if let (Some(relay), Some(captured)) = (self.startup.clone(), captured)
+                            && let Ok(intake) = relay.intake.try_lock()
+                        {
+                            intake.retire_guards(store, captured).await?;
+                            self.startup = None;
+                        }
                         if std::mem::take(&mut self.check_writer)
                             && self.capture.lock().unwrap().blocked
                         {
@@ -1244,7 +1273,11 @@ mod tests {
     use super::*;
     use crate::{Retry, Wire, store};
     use grammers_client::sender::{SenderPool, UpdatesConfiguration};
-    use grammers_session::{BoxFuture, storages::erase};
+    use grammers_session::{
+        BoxFuture,
+        storages::erase,
+        types::{PeerAuth, PeerInfo},
+    };
     use std::time::Duration;
 
     struct Head;
@@ -2923,5 +2956,148 @@ mod tests {
         );
         db.acknowledge(id).await.unwrap();
         assert!(db.pending().await.unwrap().is_none());
+    }
+
+    /// Telegram without a missed update. It tells when the listener asks, so
+    /// after its journal.
+    struct NothingMissed(Arc<Notify>);
+    impl Wire for NothingMissed {
+        fn send(&self, _: i32, body: Vec<u8>) -> BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            use tl::{Identifiable, functions::updates::GetChannelDifference};
+            self.0.notify_one();
+            let channel = GetChannelDifference::CONSTRUCTOR_ID.to_le_bytes();
+            let reply = if body[..4] == channel {
+                let empty = types::updates::ChannelDifferenceEmpty {
+                    r#final: true,
+                    pts: 4,
+                    timeout: None,
+                };
+                tl::enums::updates::ChannelDifference::from(empty).to_bytes()
+            } else {
+                let empty = types::updates::DifferenceEmpty { date: 123, seq: 0 };
+                tl::enums::updates::Difference::from(empty).to_bytes()
+            };
+            Box::pin(std::future::ready(Ok(reply)))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Crash {
+        BeforeAck,
+        BeforeJournal,
+        Quiet,
+        AfterLive,
+    }
+
+    /// The first run of a new login. It ends without a clean stop, and the next
+    /// one opens the store.
+    async fn crash_first_run(crash: Crash) -> (i32, Vec<ChannelState>, bool) {
+        let limit = Duration::from_secs(60);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("first");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(8);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(backup).await.unwrap();
+            // Without its hash the listener would forget the channel.
+            let peer = PeerInfo::Channel {
+                id: 2,
+                auth: Some(PeerAuth::from_hash(1)),
+                kind: None,
+            };
+            session.cache_peer(peer).await.unwrap();
+            // The dialog walk already reports the position of this deletion.
+            tx.try_send(envelope(vec![channel_deletion(2, 3)])).unwrap();
+            let heads = [ChannelState { id: 2, pts: 4 }];
+            inbox.seed(backup, &heads).await.unwrap();
+            let relay = inbox.relay.clone().unwrap();
+            let asked = Arc::new(Notify::new());
+            let mut slot = Some(inbox);
+            let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+                let wire = NothingMissed(asked.clone());
+                let config = UpdatesConfiguration { catch_up: true };
+                UpdatesReceiver::create(wire, session.clone(), rx, config)
+            })
+            .await
+            .unwrap();
+            let batch = tokio::time::timeout(limit, listener.batch()).await;
+            let (events, ..) = batch.unwrap().unwrap();
+            assert!(matches!(&events[0].0, Update::DeleteChannelMessages(d) if d.pts == 3));
+            if crash != Crash::BeforeAck {
+                // The writer waits for this lock with an update in memory.
+                let mut held = None;
+                if crash == Crash::BeforeJournal {
+                    held = Some(relay.intake.lock().await);
+                    tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
+                }
+                listener.ack().await.unwrap();
+                // What is left of the first envelope comes without an event.
+                loop {
+                    tokio::select! {
+                        batch = listener.batch() => assert!(batch.unwrap().0.is_empty()),
+                        asked = tokio::time::timeout(limit, asked.notified()) => {
+                            asked.unwrap();
+                            break;
+                        }
+                    }
+                    listener.ack().await.unwrap();
+                }
+                if crash == Crash::AfterLive {
+                    let live = types::Updates {
+                        updates: vec![channel_deletion(2, 5)],
+                        users: vec![],
+                        chats: vec![],
+                        date: 123,
+                        seq: 0,
+                    };
+                    tx.try_send(UpdatesLike::Updates(live.into())).unwrap();
+                    // An envelope without an event can come first.
+                    loop {
+                        let batch = tokio::time::timeout(limit, listener.batch()).await;
+                        let empty = batch.unwrap().unwrap().0.is_empty();
+                        listener.ack().await.unwrap();
+                        if !empty {
+                            break;
+                        }
+                    }
+                }
+                drop(listener);
+                drop(slot);
+                drop(held);
+            }
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        let state = db.updates_state().await.unwrap();
+        let journal = db.pending().await.unwrap().is_some();
+        (state.pts, state.channels, journal)
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_startup_updates_were_stored_keeps_the_positions() {
+        for (crash, pts) in [(Crash::Quiet, 4), (Crash::AfterLive, 5)] {
+            assert_eq!(
+                crash_first_run(crash).await,
+                (42, vec![ChannelState { id: 2, pts }], false),
+                "{crash:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_startup_updates_were_stored_replays_them() {
+        for crash in [Crash::BeforeAck, Crash::BeforeJournal] {
+            assert_eq!(
+                crash_first_run(crash).await,
+                (
+                    1,
+                    vec![ChannelState { id: 2, pts: 1 }],
+                    crash == Crash::BeforeAck
+                ),
+                "{crash:?}"
+            );
+        }
     }
 }
