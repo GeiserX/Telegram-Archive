@@ -861,3 +861,77 @@ async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_head
         );
     }
 }
+
+/// A provider that publishes `keys` and signs its ID token with `secret`. The
+/// token names `algorithm` in its header.
+fn shared_secret(
+    db: &Database,
+    keys: Value,
+    algorithm: &str,
+    secret: &str,
+) -> (Router, Arc<Provider>) {
+    let provider = Arc::new(Provider::default());
+    let p = provider.clone();
+    let secret = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let header = B64.encode(json!({"alg":algorithm}).to_string());
+    let mut cfg = settings(&[("OIDC_CLIENT_SECRET", CLIENT_SECRET)]);
+    cfg.oidc.as_mut().unwrap().mock(move |req| {
+        response(match req.uri().path() {
+            "/tenant/.well-known/openid-configuration" => {
+                let mut metadata = document();
+                metadata["id_token_signing_alg_values_supported"] = json!(["HS256", "RS256"]);
+                metadata
+            }
+            "/keys" => keys.clone(),
+            "/token" => {
+                let now = now() as u64;
+                let claims = json!({
+                    "iss": ISSUER, "sub":"subject", "aud":"viewer", "exp": now+180, "iat": now,
+                    "nonce": p.authorization.lock().unwrap()["nonce"], "email":"new@example.test"
+                });
+                let body = format!("{header}.{}", B64.encode(claims.to_string()));
+                let mac = ring::hmac::sign(&secret, body.as_bytes());
+                json!({"id_token":format!("{body}.{}", B64.encode(mac))})
+            }
+            other => panic!("unexpected path {other}"),
+        })
+    });
+    (app(db, cfg), provider)
+}
+
+const CLIENT_SECRET: &str = "synthetic-client-secret-of-42-characters-x";
+
+/// A provider without a signing key publishes `{}`. 9.x never reads the
+/// document.
+#[tokio::test]
+async fn a_key_document_without_keys_is_an_empty_key_set() {
+    let db = memory().await;
+    for keys in [json!({}), json!({"keys":[]})] {
+        let (a, p) = shared_secret(&db, keys.clone(), "HS256", CLIENT_SECRET);
+        session(&finish(&a, &p, json!({}), false).await);
+        for (algorithm, secret) in [
+            ("HS256", "another-client-secret-of-42-characters-xxx"),
+            ("RS256", CLIENT_SECRET),
+            ("none", CLIENT_SECRET),
+        ] {
+            let (a, p) = shared_secret(&db, keys.clone(), algorithm, secret);
+            failed(&finish(&a, &p, json!({}), false).await, "invalid_token");
+        }
+    }
+    for keys in [
+        json!([]),
+        json!("keys"),
+        json!(null),
+        json!({"keys":null}),
+        json!({"keys":{}}),
+        json!({"keys":"none"}),
+    ] {
+        let (a, _) = shared_secret(&db, keys.clone(), "HS256", CLIENT_SECRET);
+        let reply = request(&a, START, "", &[], 302).await;
+        assert_eq!(
+            reply.headers[header::LOCATION],
+            "/?sso_error=provider_unavailable",
+            "{keys}"
+        );
+    }
+}
