@@ -877,6 +877,22 @@ impl Listener<'_> {
                     }));
                 }
             }
+            // A channel post, an anonymous admin's message or a message sent as
+            // a channel comes from a chat. The update can leave its details out.
+            if sender_name.is_none()
+                && let Some(from) = sender.filter(|id| *id < 0)
+            {
+                let title: Option<(Option<String>,)> = rows!(
+                    &mut tx,
+                    fetch_optional,
+                    "SELECT title FROM chats WHERE account_id=$1 AND id=$2",
+                    a,
+                    from
+                );
+                sender_name = title.and_then(|(title,)| {
+                    ta_messages::sender_display_name(&json!({"title": title}))
+                });
+            }
             write!(&mut tx,"INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,reply_to_msg_id,
                     reply_to_top_id,edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0)",a,c,id,sender,sender_name.as_deref(),

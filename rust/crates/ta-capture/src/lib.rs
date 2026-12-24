@@ -108,6 +108,21 @@ fn batch_size(setting: i64) -> Option<NonZeroUsize> {
 /// after it fails in two runs, so every repeat inside one run shares this.
 pub type Held = HashSet<(i64, i64)>;
 
+/// The archive as the settings of this account describe it.
+async fn open(
+    db: Database,
+    config: &AccountScopedConfig<'_>,
+    owner: i64,
+) -> ta_backup::Result<Archive> {
+    let index = u32::try_from(config.account.index).map_err(|_| Error::Invalid)?;
+    let media = config.base.media_path.clone();
+    let archive = Archive::open(db, media, owner, index, &config.account.label).await?;
+    Ok(archive
+        .deduplicate_media(config.base.deduplicate_media)
+        .thumbnail_cache(config.base.thumbnail_cache.clone())
+        .backup_path(config.base.backup_path.clone()))
+}
+
 /// Run once per account, serially. The caller owns the authorized account and
 /// migrated database. The account's retry policy applies to every page/chunk.
 pub async fn sweep(
@@ -122,18 +137,8 @@ pub async fn sweep(
     if me.bot || me.id <= 0 {
         return Err(Error::Invalid.into());
     }
-    let index = u32::try_from(config.account.index).map_err(|_| Error::Invalid)?;
     let batch = batch_size(config.base.batch_size).ok_or(Error::Invalid)?;
-    let archive = Archive::open(
-        db.clone(),
-        config.base.media_path.clone(),
-        me.id,
-        index,
-        &config.account.label,
-    )
-    .await?
-    .deduplicate_media(config.base.deduplicate_media)
-    .thumbnail_cache(config.base.thumbnail_cache.clone());
+    let archive = open(db.clone(), &config, me.id).await?;
     let store = Store {
         db,
         account: archive.account_id(),

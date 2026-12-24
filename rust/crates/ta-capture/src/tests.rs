@@ -596,6 +596,46 @@ pub(super) async fn run_filter_sweep(
     client.run(archive).await
 }
 
+/// The size of everything in BACKUP_PATH, as 9.x counts it.
+#[tokio::test]
+async fn a_backup_counts_the_whole_backup_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    std::fs::create_dir(temp.path().join("media")).unwrap();
+    for name in ["telegram_backup.db", "media/a.bin"] {
+        std::fs::write(temp.path().join(name), vec![0; 1024 * 1024]).unwrap();
+    }
+    let config = Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
+    let scope = config.for_account(1).unwrap();
+    let archive = open(db.clone(), &scope, OWNER).await.unwrap();
+    let mut dialog = forum_dialog();
+    dialog.forum = false;
+    dialog.peer.id = PeerId::from_bot_api_dialog_id(-7).unwrap();
+    let mut catalog = Catalog::default();
+    catalog.insert(-7, dialog);
+    let store = Store {
+        db: db.clone(),
+        account: archive.account_id(),
+    };
+    let mut report = run_filter_sweep(&archive, store, scope, catalog, -7, None)
+        .await
+        .unwrap();
+    let now = || Utc::now().naive_utc();
+    let running = report.running.as_ref().unwrap();
+    running.statistics(now).await.unwrap();
+    report.end().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let stats: String = sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["total_size_mb"], 2.0);
+}
+
 // 9.x tries the next chat after any FloodWait in a chat's history. A chat that
 // gets a long wait on every run must not keep the chats after it out.
 #[tokio::test]

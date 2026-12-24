@@ -151,6 +151,13 @@ fn first_sight(_seen: &mut HashSet<Seen>, _path: &Path, _meta: &fs::Metadata) ->
     true
 }
 
+/// The size of the archive at `BACKUP_PATH`, media, SQLite database and
+/// everything else in it, as 9.x counts it. The backup and the viewer show
+/// the same figure because both ask here.
+pub fn archive_size(backup_path: &Path) -> u64 {
+    disk_size(backup_path, &backup_path.join("media"))
+}
+
 /// Whether a link named `name` directly in the media root is a chat folder.
 /// It mirrors the rule of `ta_export::media::readable_in`: only a link whose
 /// name is a chat id, directly in the root, may lead to another disk. Every
@@ -159,7 +166,9 @@ fn chat_folder_link(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| n.parse::<i64>().is_ok())
 }
 
-pub(super) fn disk_size(root: &Path) -> u64 {
+/// The size of the files under `root`. `media` is the media folder, `root`
+/// itself or a folder in it, which may be a link to another disk.
+pub(super) fn disk_size(root: &Path, media: &Path) -> u64 {
     let mut seen = HashSet::new();
     let Ok(meta) = fs::metadata(root) else {
         return 0;
@@ -167,13 +176,29 @@ pub(super) fn disk_size(root: &Path) -> u64 {
     if !meta.is_dir() {
         return 0;
     }
-    if let Some(id) = id_of(root, &meta) {
-        seen.insert(id);
-    }
-    walk_disk_size(root, true, &mut seen)
+    // The media folder can be a link to a folder that the walk also meets under
+    // its own path, in any order, so it is known by its identity.
+    let media_id = fs::metadata(media).ok().and_then(|m| id_of(media, &m));
+    let id = id_of(root, &meta);
+    let in_media = id.is_some() && id == media_id;
+    seen.extend(id);
+    walk_disk_size(root, in_media, media, media_id.as_ref(), &mut seen)
 }
 
-fn walk_disk_size(dir: &Path, top: bool, seen: &mut HashSet<Seen>) -> u64 {
+/// `in_media`: `dir` is the media folder, whose links may be chat folders.
+fn walk_disk_size(
+    dir: &Path,
+    in_media: bool,
+    media: &Path,
+    media_id: Option<&Seen>,
+    seen: &mut HashSet<Seen>,
+) -> u64 {
+    let enter = |path: &Path, meta: &fs::Metadata, seen: &mut HashSet<Seen>| {
+        let id = id_of(path, meta)?;
+        let in_media = Some(&id) == media_id;
+        seen.insert(id)
+            .then(|| walk_disk_size(path, in_media, media, media_id, seen))
+    };
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -185,13 +210,12 @@ fn walk_disk_size(dir: &Path, top: bool, seen: &mut HashSet<Seen>) -> u64 {
                 let meta = entry.metadata().ok()?;
                 first_sight(seen, &path, &meta).then_some(meta.len())
             } else if kind.is_dir() {
-                let meta = entry.metadata().ok()?;
-                seen.insert(id_of(&path, &meta)?)
-                    .then(|| walk_disk_size(&path, false, seen))
-            } else if kind.is_symlink() && top && chat_folder_link(&entry.file_name()) {
+                enter(&path, &entry.metadata().ok()?, seen)
+            } else if kind.is_symlink()
+                && (path == media || in_media && chat_folder_link(&entry.file_name()))
+            {
                 let meta = fs::metadata(&path).ok()?;
-                (meta.is_dir() && seen.insert(id_of(&path, &meta)?))
-                    .then(|| walk_disk_size(&path, false, seen))
+                meta.is_dir().then(|| enter(&path, &meta, seen)).flatten()
             } else {
                 None
             }
@@ -1041,7 +1065,102 @@ mod tests {
         std::os::unix::fs::symlink(&linked, media.join("44")).unwrap();
         // Arbitrary file links must stay excluded (confinement).
         std::os::unix::fs::symlink(&outside, media.join("10").join("escape.bin")).unwrap();
-        assert_eq!(disk_size(&media), (2 * MIB) as u64);
+        assert_eq!(disk_size(&media, &media), (2 * MIB) as u64);
+    }
+
+    /// 9.x walks BACKUP_PATH, so the SQLite file counts too. The media folder
+    /// and a chat folder can be on another disk, and no other link is followed.
+    #[cfg(unix)]
+    #[test]
+    fn archive_size_counts_the_database_and_linked_media() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let [backup, disk, chat, other] =
+            ["backup", "disk", "chat", "other"].map(|name| dir.path().join(name));
+        for folder in [&backup, &disk.join("10"), &chat, &other] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(backup.join("telegram_backup.db"), [0; 1000]).unwrap();
+        fs::write(disk.join("10/a.bin"), [0; 200]).unwrap();
+        fs::write(chat.join("b.bin"), [0; 30]).unwrap();
+        fs::write(other.join("c.bin"), [0; 4]).unwrap();
+        symlink(&chat, disk.join("44")).unwrap();
+        symlink(&other, disk.join("avatars")).unwrap();
+        symlink(&other, backup.join("45")).unwrap();
+        symlink(&disk, backup.join("media")).unwrap();
+        assert_eq!(archive_size(&backup), 1230);
+        fs::remove_file(backup.join("media")).unwrap();
+        fs::rename(&disk, backup.join("media")).unwrap();
+        assert_eq!(archive_size(&backup), 1230);
+        assert_eq!(archive_size(&dir.path().join("absent")), 0);
+    }
+
+    /// `media` links to a folder in BACKUP_PATH, which the walk meets under its
+    /// own path before or after the link. Its linked chat folder always counts.
+    #[test]
+    fn archive_size_does_not_depend_on_the_order_of_the_media_link() {
+        let mut orders = HashSet::new();
+        for n in 0.. {
+            // APFS lists `media` first for about one name in a hundred.
+            assert!(n < 4000, "one order never came up");
+            let dir = tempfile::tempdir().unwrap();
+            let [backup, chat, other] =
+                ["backup", "chat", "other"].map(|name| dir.path().join(name));
+            // The order of a folder's entries can follow their names, a hash of
+            // them, or their creation.
+            let own = format!("{}{n}", if n % 4 < 2 { 'a' } else { 'z' });
+            let (disk, media) = (backup.join(&own), backup.join("media"));
+            for folder in [&backup, &chat, &other] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            if n % 2 == 0 {
+                fs::create_dir(&disk).unwrap();
+                folder_link(&disk, &media);
+            } else {
+                // A link needs no target yet, except on Windows.
+                #[cfg(unix)]
+                folder_link(&disk, &media);
+                fs::create_dir(&disk).unwrap();
+                #[cfg(not(unix))]
+                folder_link(&disk, &media);
+            }
+            fs::write(disk.join("a.bin"), [0; 200]).unwrap();
+            fs::write(chat.join("b.bin"), [0; 30]).unwrap();
+            fs::write(other.join("c.bin"), [0; 4]).unwrap();
+            folder_link(&chat, &disk.join("44"));
+            // Only the media folder has chat folders.
+            folder_link(&other, &backup.join("45"));
+            let first = fs::read_dir(&backup)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .find(|name| name == "media" || *name == *own)
+                .unwrap();
+            orders.insert(first == "media");
+            assert_eq!(archive_size(&backup), 230, "{first:?} first");
+            if orders.len() == 2 {
+                break;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn folder_link(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    // A directory junction needs no privilege, unlike a directory symlink, so
+    // the Windows CI job always runs these.
+    #[cfg(windows)]
+    fn folder_link(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {}", link.display());
     }
 
     #[cfg(unix)]
@@ -1056,7 +1175,7 @@ mod tests {
         fs::write(target.join("a.bin"), vec![1u8; MIB]).unwrap();
         std::os::unix::fs::symlink(&target, media.join("44")).unwrap();
         std::os::unix::fs::symlink(&target, media.join("45")).unwrap();
-        assert_eq!(disk_size(&media), MIB as u64);
+        assert_eq!(disk_size(&media, &media), MIB as u64);
     }
 
     #[cfg(unix)]
@@ -1072,7 +1191,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, media.join("44")).unwrap();
         std::os::unix::fs::symlink(&target, target.join("self_loop")).unwrap();
         std::os::unix::fs::symlink(&media, target.join("root_loop")).unwrap();
-        assert_eq!(disk_size(&media), MIB as u64);
+        assert_eq!(disk_size(&media, &media), MIB as u64);
     }
 
     #[cfg(unix)]
@@ -1095,7 +1214,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, media.join("avatars")).unwrap();
         // A numeric link in the root is a linked chat folder and still counts.
         std::os::unix::fs::symlink(&linked, media.join("-1001")).unwrap();
-        assert_eq!(disk_size(&media), (2 * MIB) as u64);
+        assert_eq!(disk_size(&media, &media), (2 * MIB) as u64);
     }
 
     #[cfg(unix)]
@@ -1106,7 +1225,7 @@ mod tests {
         fs::create_dir_all(media.join("10")).unwrap();
         fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
         std::os::unix::fs::symlink(dir.path().join("gone"), media.join("44")).unwrap();
-        assert_eq!(disk_size(&media), 100);
+        assert_eq!(disk_size(&media, &media), 100);
     }
 
     #[cfg(unix)]
@@ -1145,11 +1264,9 @@ mod tests {
             media.join("11").join("a.bin"),
         )
         .unwrap();
-        assert_eq!(disk_size(&media), 100);
+        assert_eq!(disk_size(&media, &media), 100);
     }
 
-    // A directory junction needs no privilege, unlike a directory symlink, so
-    // the Windows CI job always runs this.
     #[cfg(windows)]
     #[test]
     fn disk_size_counts_a_junctioned_chat_folder_once() {
@@ -1163,21 +1280,10 @@ mod tests {
         fs::write(media.join("10").join("a.bin"), [1u8; 100]).unwrap();
         fs::write(linked.join("b.bin"), [2u8; 200]).unwrap();
         fs::write(outside.join("c.bin"), [3u8; 400]).unwrap();
-        let junction = |link: &Path, target: &Path| {
-            let status = std::process::Command::new("cmd")
-                .arg("/C")
-                .arg("mklink")
-                .arg("/J")
-                .arg(link)
-                .arg(target)
-                .status()
-                .unwrap();
-            assert!(status.success(), "mklink /J {}", link.display());
-        };
-        junction(&media.join("44"), &linked);
-        junction(&media.join("45"), &linked);
-        junction(&media.join("avatars"), &outside);
-        junction(&media.join("10").join("sub"), &outside);
-        assert_eq!(disk_size(&media), 300);
+        folder_link(&linked, &media.join("44"));
+        folder_link(&linked, &media.join("45"));
+        folder_link(&outside, &media.join("avatars"));
+        folder_link(&outside, &media.join("10").join("sub"));
+        assert_eq!(disk_size(&media, &media), 300);
     }
 }

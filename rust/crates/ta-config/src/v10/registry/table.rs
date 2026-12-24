@@ -410,15 +410,11 @@ pub(super) static SETTINGS: &[Setting] = &[
     )
     .backup(),
     row(
-        "LOG_FORMAT",
-        None,
-        "Set to json for one JSON object per log line. Unset writes text lines.",
-    ),
-    row(
         "LOG_LEVEL",
         Some("INFO"),
-        "Least severe level written: DEBUG, INFO, WARNING, ERROR or CRITICAL.",
-    ),
+        "Least severe level written: DEBUG, INFO, WARNING, ERROR or CRITICAL. An unknown value prints a warning and counts as INFO. The viewer always logs at INFO.",
+    )
+    .backup(),
     row(
         "MASS_OPERATION_BUFFER_DELAY",
         None,

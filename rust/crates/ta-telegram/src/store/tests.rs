@@ -563,3 +563,34 @@ async fn a_new_login_works_beside_a_refused_one() {
         assert!(home(&store).auth_key == Some([8; 256]), "{name}");
     }
 }
+
+/// SQLite cannot lock the file, as on an SMB share without `nobrl`. The error
+/// names the folder, SQLite's words and the mount option.
+#[tokio::test]
+async fn a_store_that_sqlite_cannot_lock_names_its_path_and_the_fix() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    open(&dir, true).await.unwrap().close().await.unwrap();
+    let options = SqliteConnectOptions::new().filename(dir.join(DATABASE));
+    let mut other = options.connect().await.unwrap();
+    sqlx::query("BEGIN EXCLUSIVE")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    // An import opens its staged store for the permanent path.
+    let wanted = root.path().join("permanent");
+    let error = open_at(&dir, false, &wanted).await.err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot use the account store at {}: database is locked (SQLite error 5). Stop any other program that uses it. If there is none, its file system cannot lock files: mount an SMB/CIFS share with nobrl.",
+            wanted.display()
+        )
+    );
+    assert_eq!(
+        error.describe(),
+        "cannot use the account store: database is locked (SQLite error 5)"
+    );
+    other.close().await.unwrap();
+    open(&dir, false).await.unwrap();
+}

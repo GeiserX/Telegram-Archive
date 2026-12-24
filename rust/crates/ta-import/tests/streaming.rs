@@ -470,7 +470,7 @@ fn missing_export_empty_zero_and_late_identity() {
     };
     assert!(matches!(
         import(&mut db, root, root, &opts),
-        Err(Error::MissingExport)
+        Err(Error::MissingExport(_))
     ));
     let path = root.join("result.json");
     fs::write(&path, r#"{"chats":{"list":[]}}"#).unwrap();
@@ -515,6 +515,137 @@ fn nested_arrays_and_missing_or_late_owner() {
     })
     .unwrap();
     assert_eq!(events, "[mm][]");
+}
+
+/// 9.x reads a chat without a `name` as "Unknown" (telegram_import.py:1082).
+/// Desktop writes none for Saved Messages. A null name is no name.
+#[test]
+fn a_chat_without_a_name_key_gets_a_title() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let text = message(1);
+    let chats = [
+        r#""id":11,"type":"saved_messages""#,
+        r#""id":12,"type":"replies""#,
+        r#""id":13,"type":"private_group""#,
+        r#""id":14,"type":"personal_chat""#,
+        r#""id":15,"name":null,"type":"saved_messages""#,
+        r#""id":16,"name":null,"type":"private_group""#,
+    ]
+    .map(|fields| format!(r#"{{{fields},"messages":[{text}]}}"#));
+    // These names come after the messages, or there is no type.
+    let late = [
+        format!(r#"{{"id":17,"type":"private_group","messages":[{text}],"name":"Late"}}"#),
+        format!(r#"{{"id":18,"messages":[{text}]}}"#),
+        format!(r#"{{"id":19,"type":"personal_chat","messages":[{text}],"name":null}}"#),
+    ];
+    let list = [&chats[..], &late[..]].concat().join(",");
+    fs::write(
+        root.join("result.json"),
+        format!(r#"{{"chats":{{"list":[{list}]}}}}"#),
+    )
+    .unwrap();
+    let expected = [
+        Some("Saved Messages"),
+        Some("Unknown"),
+        Some("Unknown"),
+        Some("Unknown"),
+        None,
+        None,
+        Some("Late"),
+        Some("Unknown"),
+        None,
+    ];
+    for dry_run in [true, false] {
+        let mut db = MemoryStore::default();
+        let options = Options {
+            account_id: 2,
+            dry_run,
+            ..Default::default()
+        };
+        let summary = import(&mut db, root, &root.join("media"), &options).unwrap();
+        let names: Vec<_> = summary
+            .details
+            .iter()
+            .map(|chat| chat.chat_name.as_deref())
+            .collect();
+        assert_eq!(names, expected);
+        if dry_run {
+            continue;
+        }
+        let stored: Vec<_> = summary
+            .details
+            .iter()
+            .map(|chat| {
+                let names = db.chat_names(key(chat.chat_id)).unwrap().unwrap();
+                names.title.or(names.first_name)
+            })
+            .collect();
+        assert_eq!(stored, expected.map(|name| name.map(str::to_owned)));
+    }
+}
+
+/// Our own "Unknown" gives way to the name of a later export. A name never
+/// gives way to it, or to another export's name for a person.
+#[test]
+fn a_later_name_replaces_only_our_own_placeholder() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut db = MemoryStore::default();
+    let options = Options {
+        account_id: 2,
+        merge: true,
+        ..Default::default()
+    };
+    for (n, (name, stored)) in [
+        ("", "Unknown"),
+        (r#""name":"  ","#, "Unknown"),
+        (r#""name":null,"#, "Unknown"),
+        (r#""name":"Real","#, "Real"),
+        ("", "Real"),
+        (r#""name":"Other","#, "Real"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = message(1 + n as i64);
+        fs::write(
+            root.join("result.json"),
+            format!(r#"{{{name}"id":14,"type":"personal_chat","messages":[{text}]}}"#),
+        )
+        .unwrap();
+        import(&mut db, root, &root.join("media"), &options).unwrap();
+        let names = db.chat_names(key(14)).unwrap().unwrap();
+        assert_eq!(names.first_name.as_deref(), Some(stored), "{name}");
+        assert_eq!(names.title, None);
+    }
+}
+
+/// The text of 9.x (telegram_import.py:910), with the folder of the user.
+#[test]
+fn a_folder_without_an_export_is_named() {
+    let tmp = tempdir().unwrap();
+    let file = tmp.path().join("file");
+    fs::write(&file, "").unwrap();
+    for folder in [tmp.path().to_owned(), tmp.path().join("absent"), file] {
+        let error = import(
+            &mut MemoryStore::default(),
+            &folder,
+            &tmp.path().join("media"),
+            &Options {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "No result.json or messages.html found in {}. Expected a Telegram Desktop export directory.",
+                folder.display()
+            )
+        );
+    }
 }
 
 #[test]
@@ -685,7 +816,7 @@ fn omitted_and_late_names_and_missing_chat_id() {
         (
             r#"{"id":5,"type":"private_group","messages":[]}"#,
             "Existing",
-            None,
+            Some("Unknown"),
         ),
         (
             r#"{"id":5,"type":"private_group","messages":[

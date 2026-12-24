@@ -238,3 +238,10 @@ async fn postgres_stored_texts_name_only_whom_the_update_names() {
     let (_cluster, db) = cluster().await;
     stored_texts_name_only_whom_the_update_names(db).await;
 }
+
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn chat_senders_take_the_archived_title_on_postgres() {
+    let (_cluster, db) = cluster().await;
+    super::names::chat_senders_take_the_archived_title(db).await;
+}

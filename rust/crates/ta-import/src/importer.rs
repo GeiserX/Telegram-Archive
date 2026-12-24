@@ -16,7 +16,7 @@ use crate::{
 pub const BATCH_SIZE: usize = 500;
 
 /// The name of an HTML chat whose pages have no header, as in 9.x.
-const UNKNOWN: &str = "Unknown";
+pub(crate) const UNKNOWN: &str = "Unknown";
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -165,6 +165,16 @@ fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
 }
 
 impl<S: Storage> Run<'_, S> {
+    /// Write the type of a chat, and its name if that may enter the archive.
+    fn name_chat(&mut self, key: ChatKey, meta: &ChatMeta) -> Result<()> {
+        let existing = self.db.chat_names(key)?;
+        let kind = meta.kind.as_deref().unwrap_or("personal_chat");
+        let kept = meta.placeholder && existing.as_ref().is_some_and(|names| !names.blank());
+        let name = meta.name.clone().filter(|_| !kept);
+        self.db
+            .upsert_chat(key, ChatPatch::new(kind, name, existing.as_ref()))
+    }
+
     fn begin(&mut self, meta: ChatMeta) -> Result<Option<Chat>> {
         let options = self.options;
         let kind = meta.kind.as_deref().unwrap_or("personal_chat");
@@ -241,11 +251,7 @@ impl<S: Storage> Run<'_, S> {
             if let Some(resume) = &mut self.resume {
                 resume.checkpoint(self.db, Some(id))?;
             }
-            let existing = self.db.chat_names(key)?;
-            self.db.upsert_chat(
-                key,
-                ChatPatch::new(kind, meta.name.clone(), existing.as_ref()),
-            )?;
+            self.name_chat(key, &meta)?;
         }
         if !media_only {
             ta_say::say!(
@@ -396,7 +402,7 @@ impl<S: Storage> Run<'_, S> {
         self.flush(&mut chat)?;
         let mut stats = chat.stats;
         let late_name = meta.name != stats.chat_name;
-        stats.chat_name = meta.name;
+        stats.chat_name = meta.name.clone();
         if !self.options.dry_run {
             if chat.media_only
                 && let Some(resume) = &mut self.resume
@@ -410,12 +416,7 @@ impl<S: Storage> Run<'_, S> {
                 resume.checkpoint(self.db, resume.progress.started)?;
             } else {
                 if late_name {
-                    let existing = self.db.chat_names(chat.key)?;
-                    let kind = meta.kind.as_deref().unwrap_or("personal_chat");
-                    self.db.upsert_chat(
-                        chat.key,
-                        ChatPatch::new(kind, stats.chat_name.clone(), existing.as_ref()),
-                    )?;
+                    self.name_chat(chat.key, &meta)?;
                 }
                 // Never cross a rejected ID. A trailing rejection is still
                 // reachable from the last successfully imported message.
@@ -503,7 +504,7 @@ fn page_name(number: u64) -> String {
 
 fn read_page(export: &Path, name: &str) -> Result<String> {
     if !is_control(export, name)? {
-        return Err(Error::MissingExport);
+        return Err(Error::UnreadableExport);
     }
     Ok(io::read_to_string(open_export(export, name)?)?)
 }
@@ -511,7 +512,14 @@ fn read_page(export: &Path, name: &str) -> Result<String> {
 /// The numbered pages in the folder. Pages are read later, one at a time.
 fn html_pages(export: &Path) -> Result<BTreeSet<u64>> {
     let entries = match std::fs::read_dir(export) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::MissingExport),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(Error::MissingExport(export.to_owned()));
+        }
         entries => entries?,
     };
     let mut numbers = BTreeSet::new();
@@ -543,7 +551,7 @@ fn import_html(
 ) -> Result<Summary> {
     let numbers = html_pages(export)?;
     if numbers.is_empty() {
-        return Err(Error::MissingExport);
+        return Err(Error::MissingExport(export.to_owned()));
     }
     if options.chat_id_override.unwrap_or_default() == 0 {
         return Err(Error::MissingId);
@@ -558,6 +566,7 @@ fn import_html(
         id: None,
         kind: Some("html_export".into()),
         name: None,
+        placeholder: false,
     };
     let mut run = Run {
         db,
@@ -631,7 +640,7 @@ fn import_html(
         }
     }
     let Some(mut chat) = chat else {
-        return Err(Error::MissingExport);
+        return Err(Error::UnreadableExport);
     };
     // A last page that links to a page the folder lacks.
     if linked >= next {

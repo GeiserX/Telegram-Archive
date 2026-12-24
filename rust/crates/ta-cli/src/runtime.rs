@@ -1092,6 +1092,8 @@ fn login_failure(
             "the session folder cannot be used (I/O error ({:?})). Check that it is writable.",
             e.kind()
         ),
+        // This account has no other store, and its path is no secret here.
+        Error::StoreUnusable { .. } => error.to_string(),
         Error::Disconnected | Error::Stopped => "no connection to Telegram.".into(),
         Error::Attempts => "three wrong codes or passwords.".into(),
         Error::WrongAccount => format!(

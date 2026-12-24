@@ -67,8 +67,11 @@ pub enum Error {
     InvalidId,
     #[error("chat {chat_id} already has {count} {noun}. Use --merge to import into it", noun = if *count == 1 { "message" } else { "messages" })]
     AlreadyImported { chat_id: i64, count: i64 },
+    #[error("No result.json or messages.html found in {}. Expected a Telegram Desktop export directory.", .0.display())]
+    MissingExport(std::path::PathBuf),
+    /// The folder has numbered pages, and none of them can be read.
     #[error("expected a regular result.json or messages.html inside the export directory")]
-    MissingExport,
+    UnreadableExport,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

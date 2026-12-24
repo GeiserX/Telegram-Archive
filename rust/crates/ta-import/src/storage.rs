@@ -49,6 +49,14 @@ impl Names {
             .into_iter()
             .all(|name| name.as_deref().is_none_or(|s| s.trim().is_empty()))
     }
+
+    /// Only our own name for a private chat whose export had none.
+    fn unnamed(&self) -> bool {
+        self.first_name.as_deref() == Some(crate::importer::UNKNOWN)
+            && [&self.last_name, &self.title]
+                .into_iter()
+                .all(|name| name.as_deref().is_none_or(|s| s.trim().is_empty()))
+    }
 }
 
 /// Only Some fields are written on conflict. Never replace captured user
@@ -64,6 +72,7 @@ impl ChatPatch {
     pub fn new(kind: &str, name: Option<String>, existing: Option<&Names>) -> Self {
         let mut patch = Self::default();
         let fill = existing.is_none_or(Names::blank);
+        let named = name.as_deref().is_some_and(|s| !s.trim().is_empty());
         if kind == "html_export" {
             if existing.is_none() {
                 patch.title = name;
@@ -78,10 +87,10 @@ impl ChatPatch {
             _ => "unknown",
         });
         if matches!(kind, "personal_chat" | "bot_chat") {
-            if fill {
+            if fill || named && existing.is_some_and(Names::unnamed) {
                 patch.first_name = name;
             }
-        } else if fill || name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        } else if fill || named {
             patch.title = name;
         }
         patch

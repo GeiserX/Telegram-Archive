@@ -48,7 +48,7 @@ ta-db/src/migrate.rs err!("Could not build index {name} on {table}. The name is 
 ta-db/src/viewer_log.rs err!("{line}")
 ta-export/src/cli.rs writeln!(stderr, "Chat not found.")
 ta-export/src/cli.rs writeln!(stderr, "Chat not found.")
-ta-export/src/cli.rs writeln!(stderr, "Export failed: OSError")
+ta-export/src/cli.rs writeln!(stderr, "Export failed: {}", os_error_type(&e))
 ta-export/src/cli.rs writeln!(stderr, "Export failed: {error}")
 ta-export/src/cli.rs writeln!(stderr, "Export failed: {e}")
 ta-export/src/cli.rs writeln!(stderr, "Export refused: --output - writes JSON only; give a file name for --format html")

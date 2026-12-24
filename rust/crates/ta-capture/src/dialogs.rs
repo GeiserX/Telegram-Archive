@@ -242,6 +242,8 @@ pub(crate) struct Catalog {
     primary: Ids,
     /// Chats that Telegram lists as regular and as archived. Regular wins.
     pub in_both_lists: Ids,
+    /// CHAT_IDS entries corrected from the session, before any scan.
+    corrected: usize,
 }
 
 impl Catalog {
@@ -483,15 +485,18 @@ impl Catalog {
         let candidate = matches.next()?;
         // A followed channel also reserves its bare ID. Even a failed or
         // excluded follow lookup must not let a third peer satisfy CHAT_IDS.
-        (matches.next().is_none()
-            && !peer_forms(id).any(|other| {
-                other != id
-                    && (wanted.contains(&other)
-                        || self.followed.contains(&other)
-                        || self.included_alternates.contains(&other)
-                        || self.excluded_alternates.contains(&other))
-            }))
-        .then_some(candidate)
+        (matches.next().is_none() && !self.reserved(id, wanted)).then_some(candidate)
+    }
+
+    /// Another setting uses a different form of this number.
+    fn reserved(&self, id: i64, wanted: &Ids) -> bool {
+        peer_forms(id).any(|other| {
+            other != id
+                && (wanted.contains(&other)
+                    || self.followed.contains(&other)
+                    || self.included_alternates.contains(&other)
+                    || self.excluded_alternates.contains(&other))
+        })
     }
 
     // Only classify possible duplicate spellings after discovery. The other
@@ -512,7 +517,7 @@ impl Catalog {
 
     fn complete_whitelist(&mut self, wanted: &Ids) {
         self.primary = wanted.clone();
-        let mut corrected = 0;
+        let mut corrected = self.corrected;
         for &id in wanted {
             if self.duplicate_form(id, wanted) {
                 self.primary.remove(&id);
@@ -588,9 +593,12 @@ impl Catalog {
     ) -> std::result::Result<ScanEnd, CaptureError> {
         // A new miss pays for one scan. Previously suppressed IDs can recover
         // in that same pass. A migration only matches its marked channel ID.
+        // A number that is found, also under another form, is settled, as in
+        // 9.16.2: the scan must not add a second chat for it.
         let candidates: Ids = wanted
             .iter()
             .copied()
+            .filter(|id| !self.peers.contains_key(id))
             .flat_map(peer_forms)
             .chain(additions.iter().copied())
             .collect();
@@ -660,7 +668,7 @@ impl Catalog {
             if !proof.ids.is_empty() {
                 Proof {
                     limit,
-                    ids: Ids::new(),
+                    ..Proof::default()
                 }
                 .save(store)
                 .await;
@@ -675,7 +683,8 @@ impl Catalog {
             proof.ids.clear();
         }
         let mut completed = None;
-        if needs_followed || !missing.is_subset(&proof.ids) {
+        let scanned = needs_followed || !missing.is_subset(&proof.ids);
+        if scanned {
             completed = self.bounded_scan(source, wanted, additions, limit).await;
             if completed.is_none() {
                 ta_say::say!(
@@ -693,11 +702,21 @@ impl Catalog {
             .filter(|id| !self.peers.contains_key(id))
             .collect();
         if !pending.is_empty() {
-            source.retry(self, &pending).await;
+            source.retry(self, &pending, wanted).await;
             pending.retain(|id| !self.peers.contains_key(id));
         }
         self.complete_whitelist(wanted);
-        let advice = " or raise WHITELIST_RESOLVE_DIALOG_LIMIT";
+        // A larger limit helps only when the scan stopped at it: this one, or
+        // the earlier one whose result still stands.
+        let limited = match &completed {
+            Some(end) => *end == ScanEnd::Limited,
+            None => !scanned && proof.limited,
+        };
+        let advice = if limited {
+            " or raise WHITELIST_RESOLVE_DIALOG_LIMIT"
+        } else {
+            ""
+        };
         self.report_missing(&pending, wanted, advice);
         // An admitted alternate spelling may not have a chats row yet.
         // A restart must be able to discover it again before normalization.
@@ -710,6 +729,7 @@ impl Catalog {
         if completed.is_some() {
             proof = Proof {
                 limit,
+                limited,
                 ids: pending,
             };
         } else {
@@ -824,7 +844,7 @@ type ScanPage = Page<e::messages::Dialogs, DialogCursor>;
 
 trait WhitelistSource {
     async fn fetch(&self, cursor: DialogCursor) -> ta_telegram::Result<ScanPage>;
-    async fn retry(&self, catalog: &mut Catalog, pending: &Ids);
+    async fn retry(&self, catalog: &mut Catalog, pending: &Ids, wanted: &Ids);
 }
 
 impl WhitelistSource for Backup<'_> {
@@ -832,10 +852,16 @@ impl WhitelistSource for Backup<'_> {
         self.with_retry(Retry::ONCE).dialogs(cursor).await
     }
 
-    async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
+    async fn retry(&self, catalog: &mut Catalog, pending: &Ids, wanted: &Ids) {
         // Isolate failures so a bad peer cannot prevent later retries.
         for &id in pending {
             let _ = direct(self, catalog, &Ids::from([id])).await;
+            // The scan may have taught the session another form of the number.
+            if !catalog.peers.contains_key(&id)
+                && let Ok(Some(form)) = known_form(self, catalog, id, wanted).await
+            {
+                let _ = direct(self, catalog, &Ids::from([form])).await;
+            }
         }
     }
 }
@@ -968,6 +994,55 @@ async fn direct(
     Ok(())
 }
 
+/// The one other form of a configured number that this account's session knows,
+/// as 9.16.2 looks it up. None when the session knows the number as written, or
+/// more than one other form, or when another setting uses a form of it.
+async fn known_form(
+    source: &impl DirectSource,
+    catalog: &Catalog,
+    id: i64,
+    wanted: &Ids,
+) -> ta_telegram::Result<Option<i64>> {
+    if catalog.reserved(id, wanted) {
+        return Ok(None);
+    }
+    let mut found = None;
+    for form in peer_forms(id) {
+        let Some(peer) = PeerId::from_bot_api_dialog_id(form) else {
+            continue;
+        };
+        if source.peer(peer).await?.is_some() && (form == id || found.replace(form).is_some()) {
+            return Ok(None);
+        }
+    }
+    Ok(found)
+}
+
+/// Read the configured chats that the session knows under another form of
+/// their number. Returns the IDs to look for, with those entries corrected.
+async fn direct_forms(
+    source: &impl DirectSource,
+    catalog: &mut Catalog,
+    configured: &Ids,
+) -> std::result::Result<Ids, CaptureError> {
+    let mut forms = HashMap::new();
+    for &id in configured {
+        if !catalog.peers.contains_key(&id)
+            && let Some(form) = known_form(source, catalog, id, configured).await?
+        {
+            forms.insert(id, form);
+        }
+    }
+    direct(source, catalog, &forms.values().copied().collect()).await?;
+    forms.retain(|_, form| catalog.peers.contains_key(form));
+    catalog.corrected = forms.len();
+    catalog.direct_admissions.extend(forms.values());
+    Ok(configured
+        .iter()
+        .map(|id| *forms.get(id).unwrap_or(id))
+        .collect())
+}
+
 fn not_fetched(error: &ta_telegram::Error) {
     ta_say::say!(
         Warn,
@@ -1043,11 +1118,12 @@ pub(crate) async fn discover(
         let additions = migrations::additions(config, &catalog.followed);
         let limit = config.base.whitelist_resolve_dialog_limit;
         direct(&source, &mut catalog, &config.chat_ids).await?;
+        let wanted = direct_forms(&source, &mut catalog, &config.chat_ids).await?;
         if limit > 0 {
             catalog.lookup_followed(&source, &additions).await?;
         }
         catalog
-            .fallback(&source, store, &config.chat_ids, &additions, limit)
+            .fallback(&source, store, &wanted, &additions, limit)
             .await;
         catalog.count_unresolved();
         // The normal admission step retries missing followed peers separately.
@@ -1226,13 +1302,17 @@ mod tests {
         bad: HashMap<i64, (i32, &'static str)>,
         flood: Ids,
         hidden: Ids,
+        /// What the session knows. None: every peer.
+        known: Option<Ids>,
         batches: std::cell::RefCell<Vec<usize>>,
         lookups: std::cell::RefCell<Vec<i64>>,
     }
 
     impl DirectSource for Direct {
         async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>> {
-            Ok(Some(id.to_ambient_ref()))
+            let marked = id.bot_api_dialog_id().unwrap();
+            let known = self.known.as_ref().is_none_or(|k| k.contains(&marked));
+            Ok(known.then(|| id.to_ambient_ref()))
         }
 
         async fn peer_dialogs(
@@ -1282,13 +1362,7 @@ mod tests {
         async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
             let id = peer.id.bot_api_dialog_id().unwrap();
             self.lookups.borrow_mut().push(id);
-            if id > 0 && self.hidden.contains(&id) {
-                let mut raw = vec![0; 8];
-                raw.extend(id.to_bytes());
-                let user = t::User::from_bytes(&raw).unwrap();
-                return Ok(Dialog::entity(&peer.id.into(), &[user.into()], &[]));
-            }
-            Ok(self.hidden.contains(&id).then(|| group(-id)))
+            Ok(self.hidden.contains(&id).then(|| test_peer(id)))
         }
     }
 
@@ -1306,6 +1380,118 @@ mod tests {
             "cached user missing"
         );
         assert_eq!(source.lookups.take(), [123456789]);
+    }
+
+    /// A number in the wrong form is found through the session, as in 9.16.2:
+    /// no dialog scan, so its limit does not matter.
+    #[tokio::test]
+    async fn a_form_that_the_session_knows_needs_no_scan() {
+        let channel = -1_000_000_000_007;
+        for (written, real) in [(7, channel), (-7, channel), (channel, 7), (7, -7)] {
+            let cfg = Config::from_map([("CHAT_IDS", written.to_string())]).unwrap();
+            let scope = cfg.for_account(1).unwrap();
+            for limit in [0, 1] {
+                let direct_source = Direct {
+                    known: Some(Ids::from([real])),
+                    hidden: Ids::from([real]),
+                    ..Default::default()
+                };
+                let mut catalog = Catalog::default();
+                catalog.resolve(&scope);
+                let wanted = direct_forms(&direct_source, &mut catalog, &scope.chat_ids)
+                    .await
+                    .unwrap();
+                // Without a page in the script a scan panics.
+                let store = store().await;
+                let log = ta_say::capture();
+                catalog
+                    .fallback(&Script::default(), &store, &wanted, &Ids::new(), limit)
+                    .await;
+                let seen: Ids = catalog.list(false, &scope).iter().map(|d| d.id).collect();
+                assert_eq!(seen, Ids::from([real]), "CHAT_IDS={written}");
+                catalog.count_unresolved();
+                assert_eq!(catalog.unresolved, 0);
+                assert_eq!(
+                    log.take(),
+                    [
+                        "WARNING - telegram_archive.telegram_backup - Whitelist: auto-corrected 1 configured ID(s) during dialog discovery."
+                    ]
+                );
+            }
+        }
+    }
+
+    /// 9.16.2 keeps the chat that the session knows, also when the scan for
+    /// another entry meets a chat with the number exactly as written.
+    #[tokio::test]
+    async fn a_scan_for_another_entry_adds_no_second_chat_for_a_corrected_number() {
+        let cfg = Config::from_map([("CHAT_IDS", "7,8")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        let session = Direct {
+            known: Some(Ids::from([-7])),
+            hidden: Ids::from([-7]),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        catalog.resolve(&scope);
+        let wanted = direct_forms(&session, &mut catalog, &scope.chat_ids)
+            .await
+            .unwrap();
+        let source = Script::default();
+        source.pages.borrow_mut().push_back(Ok(user_page(7, true)));
+        source.pages.borrow_mut().push_back(Ok(user_page(8, false)));
+        let store = store().await;
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 10)
+            .await;
+        assert!(source.pages.borrow().is_empty(), "the scan must read both");
+        let seen: Ids = [false, true]
+            .into_iter()
+            .flat_map(|archived| catalog.list(archived, &scope))
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(seen, Ids::from([-7, 8]));
+        assert_eq!(catalog.primary, Ids::from([-7, 8]));
+    }
+
+    #[tokio::test]
+    async fn a_form_that_the_session_knows_is_refused_when_it_is_ambiguous() {
+        let channel = -1_000_000_000_007;
+        for (settings, known) in [
+            // Two other forms, or the number exactly as written.
+            (vec![("CHAT_IDS", "7")], vec![-7, channel]),
+            (vec![("CHAT_IDS", "7")], vec![7, channel]),
+            // Another setting uses a form of the number.
+            (vec![("CHAT_IDS", "7,-7")], vec![channel]),
+            (
+                vec![("CHAT_IDS", "7"), ("GROUPS_EXCLUDE_CHAT_IDS", "-7")],
+                vec![-7],
+            ),
+        ] {
+            let cfg = Config::from_map(settings.clone()).unwrap();
+            let scope = cfg.for_account(1).unwrap();
+            let source = Direct {
+                known: Some(known.into_iter().collect()),
+                ..Default::default()
+            };
+            let mut catalog = Catalog::default();
+            catalog.resolve(&scope);
+            let wanted = direct_forms(&source, &mut catalog, &scope.chat_ids)
+                .await
+                .unwrap();
+            assert_eq!(wanted, scope.chat_ids, "{settings:?}");
+            assert!(catalog.peers.is_empty(), "{settings:?}");
+        }
+        // A known form that Telegram refuses stays with the scan.
+        let source = Direct {
+            known: Some(Ids::from([-7])),
+            bad: HashMap::from([(-7, (406, "CHANNEL_PRIVATE"))]),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        let wanted = direct_forms(&source, &mut catalog, &Ids::from([7])).await;
+        assert_eq!(wanted.unwrap(), Ids::from([7]));
+        assert_eq!(catalog.corrected, 0);
     }
 
     #[tokio::test]
@@ -1445,7 +1631,7 @@ mod tests {
                 .expect("unexpected scan")
         }
 
-        async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
+        async fn retry(&self, catalog: &mut Catalog, pending: &Ids, _: &Ids) {
             self.retries.borrow_mut().push(pending.clone());
             for &id in pending.intersection(&self.recovered) {
                 catalog.insert(id, test_peer(id));
@@ -1848,11 +2034,11 @@ mod tests {
             );
         }
         // Only the first sweep actually saw the excluded group or channel.
-        // A dormant user on the next sweep still deserves the scan advice.
+        // A dormant user on the next sweep still deserves a warning.
         assert_eq!(
-            err.matches("raise WHITELIST_RESOLVE_DIALOG_LIMIT").count(),
+            err.matches("remain unresolvable").count(),
             2,
-            "an unobserved exclusion suppressed scan advice: {err}"
+            "an unobserved exclusion suppressed the warning: {err}"
         );
         assert_eq!(err.matches("in an exclude list").count(), 2, "{err}");
         assert_eq!(err.matches("full ID in CHAT_IDS").count(), 2, "{err}");
@@ -1908,6 +2094,7 @@ mod tests {
         };
         Proof {
             limit: 20,
+            limited: false,
             ids: wanted.clone(),
         }
         .save(&store)
@@ -1924,6 +2111,7 @@ mod tests {
             Proof::load(&store).await,
             Proof {
                 limit: 20,
+                limited: false,
                 ids: Ids::from([-1])
             }
         );
@@ -1942,6 +2130,7 @@ mod tests {
         let wanted = Ids::from([-2, -3]);
         let old = Proof {
             limit: 1,
+            limited: false,
             ids: wanted.clone(),
         };
         old.save(&store).await;
@@ -1971,6 +2160,7 @@ mod tests {
             Proof::load(&store).await,
             Proof {
                 limit: 2,
+                limited: true,
                 ids: Ids::from([-3])
             }
         );
@@ -1981,6 +2171,7 @@ mod tests {
         let store = store().await;
         Proof {
             limit: 10,
+            limited: false,
             ids: Ids::from([-1]),
         }
         .save(&store)
@@ -2185,6 +2376,7 @@ mod tests {
         let store = store().await;
         Proof {
             limit: 10,
+            limited: false,
             ids: Ids::from([7]),
         }
         .save(&store)
@@ -2263,6 +2455,7 @@ mod tests {
         ] {
             Proof {
                 limit: 20,
+                limited: false,
                 ids: Ids::from([-1, -2, -4]),
             }
             .save(&store)
@@ -2282,6 +2475,7 @@ mod tests {
                 Proof::load(&store).await,
                 Proof {
                     limit: 20,
+                    limited: false,
                     ids: Ids::from([-2])
                 }
             );
@@ -2294,6 +2488,7 @@ mod tests {
         let wanted = Ids::from([-2]);
         Proof {
             limit: 5,
+            limited: false,
             ids: wanted.clone(),
         }
         .save(&store)
@@ -2415,6 +2610,7 @@ mod tests {
             Proof::load(&store).await,
             Proof {
                 limit: 1,
+                limited: true,
                 ids: Ids::from([7])
             }
         );
@@ -2560,13 +2756,16 @@ mod tests {
             );
             for sweep in reports.chunks(each) {
                 for line in sweep {
-                    assert!(
-                        line.contains(if mode == "disabled" {
-                            "dialog scan disabled"
-                        } else {
-                            "raise WHITELIST_RESOLVE_DIALOG_LIMIT"
-                        }),
-                        "missing scan advice: {line}"
+                    assert_eq!(
+                        line.contains("dialog scan disabled"),
+                        mode == "disabled",
+                        "{line}"
+                    );
+                    // Also on the second sweep, which does not scan again.
+                    assert_eq!(
+                        line.contains("raise WHITELIST_RESOLVE_DIALOG_LIMIT"),
+                        mode == "limited",
+                        "{mode}: {line}"
                     );
                 }
                 assert!(
@@ -2633,7 +2832,14 @@ mod tests {
             if missing {
                 ids.insert(987654321);
             }
-            assert_eq!(Proof::load(&store).await, Proof { limit: 1000, ids });
+            assert_eq!(
+                Proof::load(&store).await,
+                Proof {
+                    limit: 1000,
+                    limited: false,
+                    ids,
+                }
+            );
         }
 
         // A third, unconfigured peer sharing the bare ID is never selected.
@@ -2645,7 +2851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whitelist_limit_advice_also_covers_a_finished_scan() {
+    async fn whitelist_limit_advice_needs_a_scan_that_stopped_at_the_limit() {
         const CHILD: &str = "TA_TEST_SCAN_MORE";
         if let Ok(more) = std::env::var(CHILD) {
             let source = Script::default();
@@ -2662,7 +2868,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "dialogs::tests::whitelist_limit_advice_also_covers_a_finished_scan",
+                    "dialogs::tests::whitelist_limit_advice_needs_a_scan_that_stopped_at_the_limit",
                     "--nocapture",
                 ])
                 .env(CHILD, more)
@@ -2673,8 +2879,9 @@ mod tests {
                 output.status.success() && err.contains("Check CHAT_IDS"),
                 "{err}"
             );
-            assert!(
+            assert_eq!(
                 err.contains("raise WHITELIST_RESOLVE_DIALOG_LIMIT"),
+                more == "yes",
                 "{err}"
             );
         }

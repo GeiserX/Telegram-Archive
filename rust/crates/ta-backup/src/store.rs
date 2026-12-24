@@ -1364,11 +1364,12 @@ impl Archive {
     pub(super) async fn statistics(
         db: &Database,
         account: i32,
+        storage: &std::path::Path,
         media: &std::path::Path,
         clock: impl FnOnce() -> Time,
     ) -> Result<()> {
-        let root = media.to_owned();
-        let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root))
+        let (root, media) = (storage.to_owned(), media.to_owned());
+        let bytes = tokio::task::spawn_blocking(move || crate::media::disk_size(&root, &media))
             .await
             .map_err(|_| Error::Storage)?;
         // The count of a large archive takes long. Read without the write
