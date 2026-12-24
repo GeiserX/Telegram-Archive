@@ -44,6 +44,16 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     console.log(name, count, 'chat headings')
     assert.ok(count >= 14)
     await shot('chats')
+    // Only the lists scroll. Hidden text in a row below the first screen must
+    // not make the page itself scroll and push the header out of the window.
+    const layout = await page.evaluate(() => {
+      const app = document.querySelector('#app')
+      const names = [...document.querySelectorAll('.chat-row-chips .sr-only')]
+      return { overflow: app.scrollHeight - app.clientHeight,
+        below: names.filter(el => el.closest('.chat-row').getBoundingClientRect().top > innerHeight).length }
+    })
+    assert.ok(layout.below > 0, 'the demo has a chat of several accounts below the first screen')
+    assert.equal(layout.overflow, 0, name + ': the page scrolls')
     await hikers.click()
     await page.locator('.message-row').first().waitFor({ timeout: CI_TIMEOUT })
     const album = page.locator('.message-row').filter({has: page.locator('.album-grid')}).filter({hasText: 'A few shots from the ridge loop'}).first()

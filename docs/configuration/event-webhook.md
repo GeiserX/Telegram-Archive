@@ -229,7 +229,7 @@ Delivery is best effort: up to 3 attempts, then the event is lost. The listener 
 - When 100 deliveries are already in flight, new events are dropped. An event that waited for a name or a long text waits for a free place instead. At most 8,192 such events can be undelivered at once. Past that they are dropped too.
 - After a restart the listener [replays what it missed](listener.md#catching-up-after-a-disconnect), so the events arrive in one burst. With `message_new`, that includes new messages from the outage that the backup has not stored yet. Their `date` is the time they were sent. Past 100 in flight the rest are dropped, logged only at DEBUG.
 - Nothing is stored for redelivery. A failed or dropped event is gone, and the archive itself is unaffected.
-- Shutdown cancels any delivery still in flight.
+- Shutdown gives running deliveries up to 2 seconds and then cancels them.
 
 After the last attempt fails, the log shows one line with the event and the HTTP status or the error type:
 

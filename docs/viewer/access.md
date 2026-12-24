@@ -236,7 +236,7 @@ With `AUTH_PROXY_HEADER` set, the viewer takes the username from that request he
 | `AUTH_PROXY_ADMIN_USERS` | unset | Comma-separated usernames that get the master role. Exact match. |
 | `AUTH_PROXY_DEFAULT_ACCESS` | `none` | `all` gives new proxy users every chat. Any other value gives them no chats until the master login grants some. |
 
-On first visit, the viewer creates a viewer account for each proxy user who is not an admin. That account lives in the database, so these requests get HTTP 503 if the database is unreachable. The master login edits its grants in **Viewer Accounts**, the same as any other account. Read the warning in [Viewer accounts](#viewer-accounts) first. A disabled account gets HTTP 403.
+On first visit, the viewer creates a viewer account for each proxy user who is not an admin. That account lives in the database, so these requests get HTTP 503 if the database is unreachable. The master login edits its grants in **Viewers**, the same as any other account. Read the warning in [Viewer accounts](#viewer-accounts) first. A disabled account gets HTTP 403.
 
 A request without the header falls back to the session cookie, so password logins keep working next to the proxy when the master login is also set.
 

@@ -624,7 +624,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 10. One log format, no query strings
 
 - Today: logger names are Python module paths, and they change with Rust anyway. The viewer's access log includes query strings, so search terms reach the container log, against the log privacy fixes of [#272](https://github.com/GeiserX/Archive-TG/issues/272) and [#274](https://github.com/GeiserX/Archive-TG/issues/274).
-- Change: RFC 3339 time with offset, a stable target such as `telegram_archive.backup`, the level and the message. The access log records method, path without query, status and duration. `LOG_FORMAT=json` for log collectors. Keep the message texts the troubleshooting docs quote, or update those docs in the same release.
+- Change: RFC 3339 time with offset, a stable target such as `telegram_archive.backup`, the level and the message. The access log records method, path without query, status and duration. Keep the message texts the troubleshooting docs quote, or update those docs in the same release.
 
 ### 11. Store viewer session tokens hashed
 

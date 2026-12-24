@@ -55,7 +55,7 @@ The backup works in one of two modes. [CHAT_IDS] decides which one.
 
 ### Whitelist mode
 
-Whitelist mode applies when [CHAT_IDS] is not empty. The backup captures only those chats. It fetches each one directly. It lists your dialogs only in the fallback scan described below.
+Whitelist mode applies when [CHAT_IDS] is not empty. The backup captures only those chats. It fetches each one directly. It lists your dialogs only in the fallback scan described below. When the listener is on, it also lists all dialogs of the account once at each start, whatever [WHITELIST_RESOLVE_DIALOG_LIMIT] says, to learn the current position of each channel.
 
 For exact [CHAT_IDS] entries, the backup ignores the following settings.
 
@@ -71,9 +71,11 @@ These settings still apply:
 
 Whitelist mode ignores the exclude lists, so `EXCLUDE_DELETE_EXISTING` does nothing here. The other delete options still apply: `SKIP_MEDIA_DELETE_EXISTING` and `YOUTUBE_VIDEOS_DELETE_EXISTING` delete on whitelisted chats too.
 
+When an id is not found as written, the backup first looks for the other forms of the number in the account's session. A chat found there needs no dialog scan, so [WHITELIST_RESOLVE_DIALOG_LIMIT] does not apply to it.
+
 Telegram sometimes cannot resolve an id the session has not seen yet. This is usually a private chat the account has not opened since logging in. The backup then scans up to [WHITELIST_RESOLVE_DIALOG_LIMIT] dialogs once to find it. The default is 1000, and 0 turns the scan off. The scan stops after 300 seconds whatever the limit.
 
-The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan. An interrupted scan does not put new ids on that list.
+The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan. The warning about missing ids advises a higher limit only when the scan stopped at the limit. An interrupted scan does not put new ids on that list.
 
 The backup looks for each [CHAT_IDS] entry. When only one other form of the number matches, it can use it unless a different form of the number appears in [CHAT_IDS], in an include or exclude list, or among followed migrations. An exact [CHAT_IDS] match still wins over an exclusion. [PRIORITY_CHAT_IDS] and [SKIP_MEDIA_CHAT_IDS] do not prevent a correction. The log gives a count for corrections during discovery. On every run, it reports missing entries that share a number with another configured chat separately from other misses, using counts only.
 
