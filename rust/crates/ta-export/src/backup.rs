@@ -148,7 +148,7 @@ pub fn write_backup(
     let (mut total, mut versions, mut transcripts, mut snapshots) =
         (0usize, 0usize, 0usize, 0usize);
     let rows = crate::checked_rows(source.messages(query)?, None, query.chat_id);
-    let rows = spool(rows, |row| {
+    let rows = spool(rows, true, |row| {
         total += 1;
         versions += array(&row["versions"]).len();
         transcripts += array(&row["transcripts"]).len();
