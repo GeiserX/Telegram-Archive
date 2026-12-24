@@ -12,7 +12,7 @@ use p256::{
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde_json::json;
 use sha2::Sha256;
-use ta_db::Database;
+use ta_db::{Database, viewer_log::PUSH};
 
 pub struct Keys {
     private: SigningKey,
@@ -61,12 +61,15 @@ impl Keys {
     // Keys that fail to parse are a stable outcome and return Ok(None).
     async fn load(app: &App) -> sqlx::Result<Option<Self>> {
         if let Some((secret, public)) = &app.settings.keys {
+            PUSH.info("Using VAPID keys from environment variables");
             return Ok(Self::parse(secret, public));
         }
         let pair = query!(&app.db, fetch_optional, (String,String),
             "SELECT a.value,b.value FROM metadata a CROSS JOIN metadata b
              WHERE a.key='vapid_private_key' AND b.key='vapid_public_key' AND a.value IS NOT NULL AND b.value IS NOT NULL")?;
+        const STORED: &str = "Loaded VAPID keys from database";
         if let Some((secret, public)) = pair {
+            PUSH.info(STORED);
             return Ok(Self::parse(&secret, &public));
         }
         let key = SecretKey::generate();
@@ -90,6 +93,12 @@ impl Keys {
                              ON CONFLICT(key) DO UPDATE SET value=excluded.value")
                     .bind(&keys.public).execute(&mut *tx).await?;
                 tx.commit().await?;
+                // Another viewer, or an older one, can have stored its key.
+                PUSH.info(if private == pem.as_str() {
+                    "Generated and stored new VAPID keys"
+                } else {
+                    STORED
+                });
                 keys
             }};
         }
@@ -126,7 +135,7 @@ impl App {
             .get_or_try_init(async || {
                 let keys = Keys::load(self).await?;
                 if keys.is_none() {
-                    ta_db::viewer_log::PUSH.error(
+                    PUSH.error(
                         "Failed to initialize VAPID: the private key is not readable or does not belong to the public key",
                     );
                 }
@@ -140,7 +149,7 @@ impl App {
         match self.try_keys().await {
             Ok(keys) => keys,
             Err(err) => {
-                ta_db::viewer_log::PUSH.error(format_args!(
+                PUSH.error(format_args!(
                     "viewer push keys unavailable: {}",
                     ta_db::describe_sqlx_error(&err)
                 ));

@@ -278,14 +278,20 @@ async fn a_new_sso_account_drops_the_channels_left_under_its_name() {
         "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
         VALUES ('https://example.invalid/left','sample','sample','new@example.test')"
     );
-    session(&finish(&a, &p, json!({}), true).await);
+    let created = async || {
+        let lines = crate::log::capture(async || {
+            session(&finish(&a, &p, json!({}), true).await);
+        });
+        lines.await
+    };
+    assert_eq!(created().await, ["INFO - Auto-created oidc viewer account"]);
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
     execute!(
         &db,
         "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
         VALUES ('https://example.invalid/own','sample','sample','new@example.test')"
     );
-    session(&finish(&a, &p, json!({}), true).await);
+    assert_eq!(created().await, Vec::<String>::new());
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 1);
 }
 
@@ -769,17 +775,16 @@ async fn oidc_logs_redact_provider_body_credentials_and_untrusted_forwarded_head
         let _ = build(db.clone(), Router::new(), cred_cfg);
     })
     .await;
-    assert_eq!(startup_lines.len(), 1, "{startup_lines:?}");
+    assert_eq!(startup_lines.len(), 2, "{startup_lines:?}");
     assert!(
-        startup_lines[0].contains("https://issuer.example/tenant"),
+        startup_lines[1].contains("https://issuer.example/tenant"),
         "expected sanitized issuer host/path, got: {:?}",
-        startup_lines[0]
+        startup_lines[1]
     );
     for forbidden in ["SYNTHETIC_URL_SECRET_777", "oidcuser", "SYNTHETIC_QS_666"] {
         assert!(
-            !startup_lines[0].contains(forbidden),
-            "credential {forbidden:?} leaked in OIDC startup log: {:?}",
-            startup_lines[0]
+            !startup_lines.concat().contains(forbidden),
+            "credential {forbidden:?} leaked in OIDC startup log: {startup_lines:?}"
         );
     }
 

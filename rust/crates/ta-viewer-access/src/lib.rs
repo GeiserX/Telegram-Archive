@@ -645,6 +645,17 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
         );
     } else if cfg.unconfigured() {
         log::warn("Viewer authentication is DISABLED by explicit ALLOW_ANONYMOUS_VIEWER=true");
+    } else if cfg.passwords() {
+        log::info(format_args!(
+            "Viewer authentication is ENABLED (Master: {}, Session: {} days)",
+            cfg.master,
+            cfg.lifetime / 86400
+        ));
+    } else {
+        log::info(format_args!(
+            "Trusted proxy authentication is ENABLED (Header: {})",
+            cfg.proxy_label
+        ));
     }
     if let Some(oidc) = &cfg.oidc {
         log::info(format!(

@@ -1813,6 +1813,7 @@ async fn vapid_key_load_retries_after_a_database_error() {
     assert_eq!(
         lines,
         [
+            "INFO - Loaded VAPID keys from database",
             "ERROR - Failed to initialize VAPID: the private key is not readable or does not belong to the public key"
         ]
     );
@@ -2891,6 +2892,7 @@ async fn push_logs_a_failed_subscription_lookup() {
         .await
         .unwrap();
 
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
             .await;
@@ -2930,6 +2932,7 @@ async fn push_logs_a_failed_name_lookup() {
         .await
         .unwrap();
 
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         push::deliver_with_transport(&app, notice, |_ep, _auth, _body| async move { Some(201) })
             .await;
@@ -2973,6 +2976,7 @@ async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
     )
     .unwrap();
 
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         push::deliver_with_transport(&app, notice, |ep, _auth, _body| async move {
             if ep.ends_with("/201") {
@@ -2993,9 +2997,11 @@ async fn push_delivery_path_logs_sent_count_warnings_and_prunes_404_410() {
 
     assert_eq!(
         lines.len(),
-        4,
-        "expected 3 warnings + 1 sent summary, got: {lines:?}"
+        6,
+        "expected 3 warnings, 2 removals and 1 sent summary, got: {lines:?}"
     );
+    let removed = "INFO - Push subscription removed: the push service no longer has it";
+    assert_eq!(lines.iter().filter(|l| *l == removed).count(), 2);
     assert!(
         lines
             .iter()
@@ -3312,6 +3318,7 @@ async fn a_refused_push_endpoint_is_one_line_without_the_endpoint() {
     let (app, _pool) = fixture().await;
     let mut data = body();
     data["endpoint"] = "https://127.0.0.1/secret".into();
+    app.keys().await.unwrap();
     let lines = crate::log::capture(|| async {
         let refused = request(&app, Some(user("reader")), SUB, &data.to_string()).await;
         assert_eq!(refused.0, 400);
@@ -3321,8 +3328,81 @@ async fn a_refused_push_endpoint_is_one_line_without_the_endpoint() {
     .await;
     assert_eq!(
         lines,
-        ["WARNING - Rejected push subscription with invalid endpoint"]
+        [
+            "WARNING - Rejected push subscription with invalid endpoint",
+            "INFO - Push subscription stored for reader",
+        ]
     );
+    // web/push.py:298. The second time there is nothing left to remove.
+    let lines = crate::log::capture(|| async {
+        for _ in 0..2 {
+            let gone = request(&app, Some(user("reader")), UNSUB, &body().to_string()).await;
+            assert_eq!(gone.0, 200);
+        }
+    })
+    .await;
+    assert_eq!(lines, ["INFO - Push subscription removed for reader"]);
+}
+
+/// web/push.py:136 and web/main.py:736.
+#[tokio::test]
+async fn the_push_mode_and_the_source_of_the_keys_are_in_the_log() {
+    let lines = async |settings: Settings, db: &Database| {
+        crate::log::capture(|| async {
+            let app = App::new(db.clone(), settings);
+            app.log_mode();
+            let _ = app.keys().await;
+            let _ = app.keys().await;
+        })
+        .await
+    };
+    let (app, pool) = fixture().await;
+    for mode in ["basic", "off"] {
+        let mut settings = settings();
+        settings.mode = mode.into();
+        let expected = format!("INFO - Push notifications mode: {mode}");
+        assert_eq!(lines(settings, &app.db).await, [expected]);
+    }
+    let full = "INFO - Initializing Web Push notifications (PUSH_NOTIFICATIONS=full)";
+    for source in [
+        "Generated and stored new VAPID keys",
+        "Loaded VAPID keys from database",
+    ] {
+        let expected = [full.to_owned(), format!("INFO - {source}")];
+        assert_eq!(lines(settings(), &app.db).await, expected);
+    }
+    let stored = "SELECT a.value,b.value FROM metadata a, metadata b
+         WHERE a.key='vapid_private_key' AND b.key='vapid_public_key'";
+    let pair: (String, String) = sqlx::query_as(stored).fetch_one(&pool).await.unwrap();
+    let mut given = settings();
+    given.keys = Some(pair);
+    let expected = "INFO - Using VAPID keys from environment variables";
+    assert_eq!(lines(given, &app.db).await, [full, expected]);
+}
+
+/// web/main.py:5087. The reason names a place in the body, not its text.
+#[tokio::test]
+async fn a_refused_internal_push_body_says_why() {
+    use axum::extract::ConnectInfo;
+    let (app, _pool) = fixture().await;
+    let routes = bridge::routes_with_secret(app, None);
+    for (data, reason) in [
+        ("{private", "key must be a string at line 1 column 2"),
+        ("[\"private\"]", "the body is not a JSON object"),
+    ] {
+        let lines = crate::log::capture(|| async {
+            let mut request = Request::post("/internal/push")
+                .body(Body::from(data))
+                .unwrap();
+            let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            let reply = routes.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), 500);
+        })
+        .await;
+        let expected = format!("WARNING - Error handling internal push: {reason}");
+        assert_eq!(lines, [expected]);
+    }
 }
 
 /// web/main.py:393 and the check of the open sessions. An outage meets every

@@ -140,6 +140,15 @@ impl App {
             read_failed: Default::default(),
         })
     }
+
+    /// Say at the start which notifications the viewer sends.
+    fn log_mode(&self) {
+        match self.settings.mode.as_str() {
+            "full" => ta_db::viewer_log::PUSH
+                .info("Initializing Web Push notifications (PUSH_NOTIFICATIONS=full)"),
+            mode => log::info(format_args!("Push notifications mode: {mode}")),
+        }
+    }
 }
 
 /// Construct the three push endpoints and the updates socket. Only push
@@ -179,6 +188,7 @@ pub struct Prepared {
 
 pub async fn prepare(db: Database) -> Result<Prepared, String> {
     let app = App::new(db, Settings::from_env());
+    app.log_mode();
     let enabled = ta_db::optional_viewer_startup("Viewer push keys unavailable", || app.try_keys())
         .await?
         .flatten()

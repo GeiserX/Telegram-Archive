@@ -2511,6 +2511,48 @@ async fn a_proxy_on_this_machine_without_its_setting_is_one_warning() {
     assert_eq!(lines, Vec::<String>::new());
 }
 
+/// web/main.py:910. One line says how people sign in.
+#[tokio::test]
+async fn the_login_mode_is_one_line_at_the_start() {
+    let db = memory().await;
+    let start = async |set: &[(&str, &str)]| {
+        let cfg = Config::from_vars(|key| {
+            let found = set.iter().find(|(k, _)| *k == key);
+            found.map_or("", |(_, value)| value).to_owned()
+        });
+        logged(async { drop(app(&db, cfg.unwrap())) }).await
+    };
+    let login = [
+        ("VIEWER_USERNAME", "demo"),
+        ("VIEWER_PASSWORD", "fixture-operator-token-0000"),
+    ];
+    let password = |days| {
+        format!("INFO - Viewer authentication is ENABLED (Master: demo, Session: {days} days)")
+    };
+    let proxy = ("AUTH_PROXY_HEADER", "X-Remote-User");
+    assert_eq!(start(&login).await, [password(30)]);
+    let both = [login[0], login[1], proxy, ("AUTH_SESSION_DAYS", "7")];
+    assert_eq!(start(&both).await, [password(7)]);
+    assert_eq!(
+        start(&[proxy]).await,
+        ["INFO - Trusted proxy authentication is ENABLED (Header: X-Remote-User)"]
+    );
+}
+
+/// web/main.py:1578, once and without the name.
+#[tokio::test]
+async fn a_new_proxy_account_is_one_line_without_its_name() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let lines = logged(async {
+        for _ in 0..2 {
+            request(&a, "/private", "", &[("x-identity", "newperson")], 200).await;
+        }
+    })
+    .await;
+    assert_eq!(lines, ["INFO - Auto-created proxy-auth viewer account"]);
+}
+
 /// One failed wait of the database in these tests. A login that waits twice
 /// takes at least double.
 const WAIT: Duration = Duration::from_secs(3);

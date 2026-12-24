@@ -134,6 +134,9 @@ pub(super) async fn proxy(db: &Database, username: &str, all: bool) -> Result<Id
                 ta_db::purge_channels(&mut *tx, username).await?;
             }
             tx.commit().await?;
+            if created == 1 {
+                log::info("Auto-created proxy-auth viewer account");
+            }
         });
         // Concurrent provisioning must use the winning row's grants.
         row = viewer(db, username).await?;
@@ -188,6 +191,7 @@ pub(super) async fn issue(
     let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
         ($tx:ident, $row_lock:literal, $lock:ident) => {{
+            let mut new_account = false;
             let (user, source) = match login {
                 Login::Master(name) => (Identity::new(name, "master"), None),
                 Login::Viewer { username, hash, salt } => {
@@ -210,6 +214,7 @@ pub(super) async fn issue(
                     // may reach the new owner.
                     if created == 1 {
                         ta_db::purge_channels(&mut *$tx, username).await?;
+                        new_account = true;
                     }
                     let row: OidcGrant =
                         sqlx::query_as(concat!("SELECT is_active,allowed_accounts,allowed_chat_refs,allowed_chat_ids,no_download
@@ -255,6 +260,9 @@ pub(super) async fn issue(
                  ORDER BY created_at DESC,token DESC LIMIT 9) RETURNING token")
                 .bind(&user.username).bind(key).fetch_all(&mut *$tx).await?;
             $tx.commit().await?;
+            if new_account {
+                log::info("Auto-created oidc viewer account");
+            }
             Ok((user, timestamp, pruned))
         }};
     }
