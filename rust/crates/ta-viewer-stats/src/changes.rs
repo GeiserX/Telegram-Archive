@@ -279,9 +279,9 @@ fn source(db: &Database, kind: Kind, lower: bool, few: bool) -> String {
         // owner by primary key. A join against the union of both tables made
         // SQLite read every media row to index the union first.
         Kind::Transcript => {
-            let owner = |id: &str, current: u8, join: &str| {
+            let owner = |id: &str, current: u8, account: &str, join: &str| {
                 format!(
-                    "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
+                    "SELECT {account}.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
                     {} AS event_at,
                     t.id AS k0, o.chat_id AS k1, o.message_id AS k2, t.text AS detail,
                     t.language, NULL AS emoji, NULL AS previous_count, NULL AS count,
@@ -302,6 +302,7 @@ fn source(db: &Database, kind: Kind, lower: bool, few: bool) -> String {
                 return owner(
                     "id",
                     1,
+                    "t",
                     if sqlite {
                         "FROM media o CROSS JOIN media_transcripts t"
                     } else {
@@ -324,12 +325,16 @@ fn source(db: &Database, kind: Kind, lower: bool, few: bool) -> String {
                         WHERE account_id=t.account_id AND media_id=t.media_id
                     ) o WHERE t.status='done' AND t.completed_at IS NOT NULL".into();
             }
+            // The chat index of media_versions starts with the account, so the
+            // accounts of a few chats must reach that table. PostgreSQL before
+            // 18 reads the whole index without them.
             format!(
                 "{} UNION ALL {}",
-                owner("id", 1, "FROM media_transcripts t JOIN media o"),
+                owner("id", 1, "t", "FROM media_transcripts t JOIN media o"),
                 owner(
                     "media_id",
                     0,
+                    if few { "o" } else { "t" },
                     "FROM media_transcripts t JOIN media_versions o"
                 )
             )
@@ -488,14 +493,15 @@ async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>
 }
 
 /// The events of one kind, read from a few chats first and by walking all
-/// events. `None` keys must not change them.
+/// events: the newest page, then the page after the middle one of three events
+/// with the same time.
 #[cfg(test)]
 pub(crate) async fn both_ways(
     db: &Database,
     principal: &Principal,
     chat_ref: Option<&str>,
     kind: Kind,
-) -> (Vec<Value>, Vec<Value>) {
+) -> [(Vec<Value>, Vec<Value>); 2] {
     let Ok((chat, private_account)) = (match chat_ref {
         Some(chat_ref) => resolve(db, principal, chat_ref)
             .await
@@ -516,24 +522,33 @@ pub(crate) async fn both_ways(
         after: None,
         limit: 50,
     };
-    assert!(filter.keys.is_some());
-    let mut pages = Vec::new();
-    for _ in 0..2 {
-        let events = stream(db, &filter, kind)
-            .await
-            .unwrap_or_else(|_| panic!("events"));
-        let order = |e: &Event| format!("{} {} {}", e.k0, e.k1, e.k2);
-        pages.push(
-            events
-                .into_iter()
-                .map(|e| {
-                    let place = order(&e);
-                    e.change(kind, place)
-                })
-                .collect(),
-        );
-        filter.keys = None;
+    let mut keys = filter.keys.take();
+    assert!(keys.is_some());
+    let mut pages = [const { (Vec::new(), Vec::new()) }; 2];
+    for page in &mut pages {
+        let mut tied = None;
+        for changes in [&mut page.1, &mut page.0] {
+            let events = stream(db, &filter, kind)
+                .await
+                .unwrap_or_else(|_| panic!("events"));
+            tied = events
+                .windows(3)
+                .find(|e| e[0].at == e[2].at)
+                .map(|e| Position {
+                    date: e[1].at,
+                    kind: Reverse(kind),
+                    keys: [e[1].k0, e[1].k1, e[1].k2],
+                });
+            for e in events {
+                let place = format!("{} {} {}", e.k0, e.k1, e.k2);
+                changes.push(e.change(kind, place));
+            }
+            std::mem::swap(&mut filter.keys, &mut keys);
+        }
+        if tied.is_none() {
+            break;
+        }
+        filter.after = tied;
     }
-    let all = pages.pop().unwrap();
-    (pages.pop().unwrap(), all)
+    pages
 }

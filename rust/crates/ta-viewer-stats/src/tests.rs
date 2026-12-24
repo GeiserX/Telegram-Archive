@@ -1225,8 +1225,20 @@ async fn changes_of_a_few_chats_start_from_the_chats(db: &Database, pg: &sqlx::P
             cursor::Kind::Transcript,
             cursor::Kind::Reaction,
         ] {
-            let (few, all) = changes::both_ways(db, &principal, chat_ref, kind).await;
+            let [(few, all), (next, all_next)] =
+                changes::both_ways(db, &principal, chat_ref, kind).await;
             assert_eq!(few, all, "{name} {}", json!(kind));
+            // The cursor is the middle one of three events with one time.
+            assert_eq!(next, all_next, "{name} {}, next page", json!(kind));
+            assert_eq!(next.is_empty(), few.is_empty(), "{name}, next page");
+            if let Some(first) = next.first() {
+                let at = few.iter().position(|e| e == first).unwrap();
+                assert!(at > 1, "{name}, next page");
+                for before in 1..=2 {
+                    assert_eq!(few[at - before]["date"], first["date"], "{name}, next page");
+                }
+                assert!(next.starts_with(&few[at..]), "{name}, next page");
+            }
             for event in &few {
                 let held = event["chat"]["ref"].as_str().unwrap();
                 let (account, id): (i64, i64) =
