@@ -257,7 +257,7 @@ On a photo with nothing else, the header rides the top corner of the picture. An
 
 === "Phone"
 
-    ![The deleted messages on a phone](../images/screenshots/chat-deleted-mobile.png){ width="300" }
+    ![A deleted message on a phone, opened to show its text](../images/screenshots/chat-deleted-mobile.png){ width="300" }
 
 To see every deletion of a chat, open **More actions**, the three dots in the chat header, and choose **Deleted messages**. The item shows the chat's count and is hidden when the chat has none. It opens the chat search in a **Deleted only** mode: the chat shows only its deleted messages, open, with their days, and the search field narrows them further. Each one has **Show in chat**, which leaves the mode and goes to the message in the chat around it. The pressed **Deleted only** chip under the header removes the filter; the search's close button and <kbd>Esc</kbd> leave too. On a phone, the **Deleted messages** row of the chat's info panel does the same.
 

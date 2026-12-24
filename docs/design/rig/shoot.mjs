@@ -549,10 +549,11 @@ async function openExportDialog(page, mobile) {
 // Both kept deletions in view, at the end of the chat. A deleted message is
 // folded to one line until it is opened: the deleted photo is opened (Show)
 // and the deleted text above it stays folded, so the picture has one of each.
-async function openDeleted(page) {
+// A phone has no room for the open photo, so it opens the text instead.
+async function openDeleted(page, opened = 'Deleted photo') {
     await open(page)
     await openGroup(page)
-    const pill = page.locator('.deleted-pill').filter({ hasText: 'Deleted photo' }).first()
+    const pill = page.locator('.deleted-pill').filter({ hasText: opened }).first()
     await pill.waitFor({ state: 'attached', timeout: 15000 })
     if (CSS || JS) {
         // A design mockup styles the open bubble, so every native fold is
@@ -865,7 +866,7 @@ const mobileViews = {
     '37-replaced-media-mobile': (page) => openReplacedMediaHistory(page),
     '13-avatar-history-mobile': (page) => openAvatarHistory(page),
     '14-export-dialog-mobile': (page) => openExportDialog(page, true),
-    '15-deleted-mobile': (page) => openDeleted(page),
+    '15-deleted-mobile': (page) => openDeleted(page, 'Deleted message'),
     '16-archived-chats-mobile': (page) => openArchivedChats(page),
     '17-date-picker-mobile': (page) => openDatePicker(page),
     '19-main-menu-mobile': (page) => openMainMenu(page),
