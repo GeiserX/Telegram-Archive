@@ -99,9 +99,11 @@ class _EndsWithThisProcess:
             # PROCESS_SET_QUOTA | PROCESS_TERMINATE
             process = self._kernel32.OpenProcess(0x0101, False, pid)
             if process:
-                # Refused when the parent's own job does not allow a nested one.
-                self._kernel32.AssignProcessToJobObject(self._job, process)
-                self._kernel32.CloseHandle(process)
+                try:
+                    # Refused when the parent's own job does not allow a nested one.
+                    self._kernel32.AssignProcessToJobObject(self._job, process)
+                finally:
+                    self._kernel32.CloseHandle(process)
 
     def close(self):
         """Call it after the program has ended."""
