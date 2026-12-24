@@ -158,20 +158,19 @@ fn profile(user: &Value) -> SenderProfile {
     }
 }
 
-/// Put the name of `user` into these rows, and return which ones took it. One
-/// statement per row requires the very row that waits, not deleted, and fills
-/// an empty sender name and an unedited line that still lacks the name.
+/// Put `name`, of the one in `people` or of a channel, into these rows, and
+/// return which ones took it. One statement per row requires the very row that
+/// waits, not deleted, and fills an empty sender name and an unedited line that
+/// still lacks the name.
 pub(super) async fn name_rows(
     db: &Database,
     account: i32,
     owner: i64,
-    user: &ta_telegram::tl::types::User,
+    name: Option<&str>,
+    people: &[ta_telegram::tl::enums::User],
     rows: &[Unnamed],
 ) -> Result<Vec<bool>> {
-    let name = ta_messages::sender_display_name(&crate::wire::user(user));
-    let user = [user.clone().into()];
     let pg = db.is_postgres();
-    let name = name.map(|n| clean::text(pg, &n, usize::MAX).into_owned());
     let line = |m, users| {
         let mut row = Message::Service(m).snapshot(&Peers::new(users, &[]), owner);
         clean::json(pg, &mut row);
@@ -180,9 +179,9 @@ pub(super) async fn name_rows(
     let mut tx = writer(db, account).await?;
     let mut filled = Vec::new();
     for r in rows {
-        let name = name.as_deref().filter(|_| r.user == r.sender);
+        let name = name.filter(|_| r.user == r.sender);
         let stored = r.service.as_ref().and_then(|m| line(m, &[]));
-        let named = r.service.as_ref().and_then(|m| line(m, &user));
+        let named = r.service.as_ref().and_then(|m| line(m, people));
         let named = named.filter(|n| Some(n) != stored.as_ref());
         let rows = changed!(
             &mut tx,

@@ -104,6 +104,9 @@ impl Client {
 }
 
 impl Senders for Client {
+    async fn title(&self, _: i64) -> ta_telegram::Result<Option<String>> {
+        panic!("unexpected title request")
+    }
     async fn sender(&self, chat: i64, message: i32, user: i64) -> Reply {
         self.requests.lock().unwrap().push((chat, message, user));
         if let Some(pool) = &self.idle {
@@ -497,28 +500,36 @@ async fn a_redelivered_message_without_a_name_gets_one() {
     assert_eq!(names(&p).await, [named(1, "Test User")]);
 }
 
-/// Control for the rules that stay: a deleted account the update carries, a
-/// channel sender and an anonymous admin are never asked for.
+/// Control for the rules that stay: a deleted account or a channel the update
+/// carries, and an anonymous admin, are never asked for.
 #[tokio::test]
-async fn deleted_accounts_channels_and_anonymous_admins_are_not_asked_for() {
+async fn carried_senders_and_anonymous_admins_are_not_asked_for() {
     let cfg = config(&[]);
     let (mut l, p) = setup(&cfg).await;
     let mut deleted = user(USER, "");
     deleted.first_name = None;
     deleted.deleted = true;
-    let mut channel = msg(GROUP, 2, "as a channel");
-    channel.from_id = Some(t::PeerChannel { channel_id: 12 }.into());
     let mut envelope = batch(vec![
         new(from(1, USER)),
-        new(channel),
+        as_channel(2, 12),
         new(msg(GROUP, 3, "anonymous")),
     ]);
     envelope.1.push(deleted.into());
+    // Flags, flags2, id, title, photo and date.
+    let mut carried = 0i32.to_bytes();
+    carried.extend(0i32.to_bytes());
+    carried.extend(12i64.to_bytes());
+    carried.extend("Test Channel".to_owned().to_bytes());
+    carried.extend(e::ChatPhoto::Empty.to_bytes());
+    carried.extend(40i32.to_bytes());
+    let carried = t::Channel::from_bytes(&carried).unwrap();
+    envelope.2.push(carried.into());
     l.apply(&mut Offline, &envelope).await.unwrap();
     let client = Client::default();
     l.sender_lookup().unwrap().settle(&client).await;
     assert!(client.users().is_empty());
-    assert_eq!(names(&p).await, [(1, None), (2, None), (3, None)]);
+    let expected = [(1, None), named(2, "Test Channel"), (3, None)];
+    assert_eq!(names(&p).await, expected);
 }
 
 /// Telegram marks the sender as deleted in its reply. The message gets no
@@ -1782,9 +1793,17 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
         // A chat that the archive does not know has no name to give.
         new(msg(-10, 4, "unknown")),
         new(sent_as(5, 12)),
+        // Channels that only Telegram knows, and one that it refuses.
         new(sent_as(6, 14)),
+        new(sent_as(7, 14)),
+        new(sent_as(8, 15)),
     ];
     l.apply(&mut Offline, &batch(admins)).await.unwrap();
+    let client = Titles::default();
+    l.sender_lookup().unwrap().settle(&client).await;
+    let mut asked = client.0.into_inner().unwrap();
+    asked.sort();
+    assert_eq!(asked, [-1_000_000_000_015, -1_000_000_000_014]);
     l.close_delivery().await;
     let stored = "SELECT id,sender_name FROM messages ORDER BY id";
     let rows: Vec<(i64, Option<String>)> = match &db {
@@ -1799,7 +1818,9 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
             named(3, "Test Group"),
             (4, None),
             named(5, "Test Channel"),
-            (6, None)
+            named(6, "Other Channel"),
+            named(7, "Other Channel"),
+            (8, None)
         ]
     );
     let mut events: Vec<_> = delivery::bodies(&server, "/events")
@@ -1816,7 +1837,9 @@ pub(super) async fn chat_senders_take_the_archived_title(db: Database) {
             (Some(3), json!("Test Group")),
             (Some(4), json!("")),
             (Some(5), json!("Test Channel")),
-            (Some(6), json!(""))
+            (Some(6), json!("Other Channel")),
+            (Some(7), json!("Other Channel")),
+            (Some(8), json!(""))
         ]
     );
 }
@@ -1826,4 +1849,77 @@ async fn chat_senders_take_the_archived_title_on_sqlite() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.migrate().await.unwrap();
     chat_senders_take_the_archived_title(db).await;
+}
+
+/// Knows the title of channel 14 and records the requests for titles. In a
+/// flood wait it answers nobody.
+#[derive(Default)]
+struct Titles(Mutex<Vec<i64>>, AtomicBool);
+
+impl Senders for Titles {
+    async fn sender(&self, _: i64, _: i32, _: i64) -> Reply {
+        panic!("a channel is no person")
+    }
+    async fn title(&self, channel: i64) -> ta_telegram::Result<Option<String>> {
+        self.0.lock().unwrap().push(channel);
+        if self.1.load(Ordering::SeqCst) {
+            return Err(Error::Flood {
+                seconds: 30,
+                premium: false,
+            });
+        }
+        if channel == -1_000_000_000_014 {
+            return Ok(Some("Other Channel".into()));
+        }
+        Err(Error::Rpc {
+            code: 400,
+            name: "CHANNEL_PRIVATE".into(),
+            value: None,
+        })
+    }
+}
+
+fn as_channel(id: i32, channel_id: i64) -> e::Update {
+    let mut m = msg(GROUP, id, "sent as a channel");
+    m.from_id = Some(t::PeerChannel { channel_id }.into());
+    new(m)
+}
+
+/// Its messages keep coming, and none of them can get a name.
+#[tokio::test]
+async fn a_refused_channel_is_asked_for_again_only_after_an_hour() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut lookup = l.sender_lookup().unwrap();
+    let client = Titles::default();
+    for (id, wait, asked) in [(1, 0, 1), (2, 0, 1), (3, 3500, 1), (4, 200, 2)] {
+        skip(wait).await;
+        let update = batch(vec![as_channel(id, 15)]);
+        l.apply(&mut Offline, &update).await.unwrap();
+        lookup.settle(&client).await;
+        assert_eq!(client.0.lock().unwrap().len(), asked, "message {id}");
+    }
+    assert_eq!(scalar(&p, "SELECT count(*) FROM messages").await, 4);
+}
+
+#[tokio::test]
+async fn a_flood_wait_for_a_channel_delays_no_message() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let mut lookup = l.sender_lookup().unwrap();
+    let client = Titles::default();
+    client.1.store(true, Ordering::SeqCst);
+    for id in [1, 2] {
+        let update = batch(vec![as_channel(id, 14)]);
+        l.apply(&mut Offline, &update).await.unwrap();
+        lookup.settle(&client).await;
+    }
+    assert_eq!(names(&p).await, [(1, None), (2, None)]);
+    assert_eq!(client.0.lock().unwrap().len(), 1);
+    client.1.store(false, Ordering::SeqCst);
+    skip(60).await;
+    lookup.settle(&client).await;
+    let both = [named(1, "Other Channel"), named(2, "Other Channel")];
+    assert_eq!(names(&p).await, both);
+    assert_eq!(client.0.lock().unwrap().len(), 2);
 }

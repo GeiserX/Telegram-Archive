@@ -2,7 +2,10 @@ use crate::{Backup, Error, PeerId, PeerRef, Result, Retry, retry::Call, tl};
 use grammers_session::types::PeerKind;
 use std::time::Duration;
 use tl::{
-    enums::{Message, Peer, messages::Messages},
+    enums::{
+        Chat, Message, Peer,
+        messages::{Chats, Messages},
+    },
     functions::{channels, messages},
     types,
 };
@@ -202,6 +205,28 @@ impl Backup<'_> {
             tl::enums::User::User(found) if found.id == user => Some(found),
             _ => None,
         }))
+    }
+
+    /// The title of a channel, by its marked id. It sends one request, once,
+    /// and none without a cached access hash.
+    pub async fn title(&self, channel: i64) -> Result<Option<String>> {
+        let id = PeerId::from_bot_api_dialog_id(channel).ok_or(Error::Invalid("channel"))?;
+        let Some(peer) = self.peer(id).await? else {
+            return Ok(None);
+        };
+        let request = channels::GetChannels {
+            id: vec![peer.into()],
+        };
+        let chats = match self.with_retry(Retry::ONCE).read(&request).await? {
+            Chats::Chats(r) => r.chats,
+            Chats::Slice(r) => r.chats,
+        };
+        self.cache(&[], &chats).await?;
+        let title = chats.into_iter().find_map(|found| match found {
+            Chat::Channel(c) if Some(c.id) == id.bare_id() => Some(c.title),
+            _ => None,
+        });
+        title.ok_or(Error::Reply("no such channel")).map(Some)
     }
 
     /// Fetch IDs strictly above after and strictly below before. Telegram

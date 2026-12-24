@@ -1,5 +1,5 @@
 - A chat in `CHAT_IDS` whose number is written in the wrong form is found again without a dialog scan when the account's session knows it, as in 9.x. In the 10.0 previews it was skipped when it was older than the newest `WHITELIST_RESOLVE_DIALOG_LIMIT` dialogs.
 - The warning about chats that were not found advises a higher `WHITELIST_RESOLVE_DIALOG_LIMIT` only when the dialog scan stopped at that limit (#925).
-- A channel post, a message of an anonymous admin and a message sent as an archived channel keep that chat's title as their sender name, in the archive and in the event webhook, also when Telegram leaves the chat's details out of the update.
+- A channel post, a message of an anonymous admin and a message sent as a channel keep that chat's title as their sender name, in the archive and in the event webhook, also when Telegram leaves the chat's details out of the update. For a channel that is not archived, the listener asks Telegram.
 - When 10.0 cannot reach Telegram, the log says why, such as "Network is unreachable", and whether it was the proxy that failed. It never shows the proxy's address, login or secret.
 - When the account store cannot be locked, as on an SMB share mounted without `nobrl`, the error names the folder, the cause and the mount option.

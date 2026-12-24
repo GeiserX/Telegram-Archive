@@ -13,7 +13,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
 };
 use ta_db::{Database, clean};
@@ -27,8 +27,10 @@ use tokio::{
 pub(crate) const LIMIT: usize = 4096;
 /// The rows named in one transaction. It holds the account's write lock.
 const BATCH: usize = 100;
+/// How long a channel that Telegram refused is not asked for again.
+const REFUSED: Duration = Duration::from_secs(3600);
 
-/// Looks up one person through the receiving account's own client.
+/// Looks up one sender through the receiving account's own client.
 pub trait Senders: Sync {
     fn sender(
         &self,
@@ -36,6 +38,11 @@ pub trait Senders: Sync {
         message: i32,
         user: i64,
     ) -> impl Future<Output = Result<Option<types::User>>> + Send;
+
+    /// The title of a channel that a message was sent as.
+    fn title(&self, _channel: i64) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
 }
 
 impl Senders for Backup<'_> {
@@ -44,6 +51,10 @@ impl Senders for Backup<'_> {
             return Ok(None);
         };
         Backup::sender(self, chat, message, user).await
+    }
+
+    async fn title(&self, channel: i64) -> Result<Option<String>> {
+        Backup::title(self, channel).await
     }
 }
 
@@ -128,6 +139,8 @@ pub struct SenderLookup {
     waiting: IndexMap<i64, Person>,
     // Telegram's flood wait ends here. Nothing is sent before.
     paused: Option<Instant>,
+    // The channels Telegram refused, and until when none is asked for.
+    refused: HashMap<i64, Instant>,
     retry: Retry,
 }
 
@@ -151,6 +164,7 @@ pub(crate) fn queue(
         rows,
         waiting: IndexMap::new(),
         paused: None,
+        refused: HashMap::new(),
         retry: Retry::from_env(),
     };
     (queue, lookup)
@@ -183,6 +197,7 @@ impl SenderLookup {
         loop {
             self.receive();
             let paused = self.paused.filter(|end| *end > Instant::now());
+            self.refused.retain(|_, end| *end > Instant::now());
             for (&user, person) in &mut self.waiting {
                 if paused.is_some() || !(person.held || open.is_empty()) {
                     continue;
@@ -193,11 +208,15 @@ impl SenderLookup {
                 (row.request, person.request) = (last, last);
                 let (request, chat, message) = (last, row.chat, row.message);
                 new.for_each(|r| r.request = request);
+                let refused = self.refused.contains_key(&user);
                 open.push(async move {
-                    match message.try_into() {
-                        Ok(message) => (user, request, source.sender(chat, message, user).await),
-                        Err(_) => (user, request, Ok(None)),
-                    }
+                    let reply = match message.try_into() {
+                        _ if refused => Ok((None, None)),
+                        _ if user < 0 => source.title(user).await.map(|t| (None, t)),
+                        Ok(id) => source.sender(chat, id, user).await.map(|u| (u, None)),
+                        Err(_) => Ok((None, None)),
+                    };
+                    (user, request, reply)
                 });
             }
             let (user, request, reply) = tokio::select! {
@@ -237,15 +256,22 @@ impl SenderLookup {
                     continue;
                 }
             }
-            let profile = reply.ok().flatten().filter(|u| u.id == user);
+            // As in 9.x, the next message of a person asks again.
+            if let Err(Error::Reply(_) | Error::Rpc { code: 400..500, .. }) = reply
+                && user < 0
+            {
+                self.refused.insert(user, Instant::now() + REFUSED);
+            }
+            let (profile, title) = reply.unwrap_or_default();
+            let profile = profile.filter(|u| u.id == user);
             // Without a name, a row with a request of its own waits for that one.
-            let all = flood || profile.is_some();
+            let all = flood || profile.is_some() || title.is_some();
             let rows = person.rows.extract_if(.., |r| all || r.request == request);
             let rows = rows.collect();
             if person.rows.is_empty() {
                 self.waiting.shift_remove(&user);
             }
-            self.finish(rows, profile).await;
+            self.finish(rows, profile, title).await;
         }
     }
 
@@ -275,23 +301,34 @@ impl SenderLookup {
     /// the name for a row that has one by now, and the end of the wait for any
     /// other. A backup may have stored the name during the lookup.
     /// A failed write leaves the rows without a name.
-    async fn finish(&self, mut rows: Vec<Unnamed>, profile: Option<types::User>) {
+    async fn finish(
+        &self,
+        mut rows: Vec<Unnamed>,
+        profile: Option<types::User>,
+        title: Option<String>,
+    ) {
         if let Some(user) = &profile
             && rows.iter().any(|r| r.service.is_none())
         {
             let _ = store::fill_user(&self.db, self.account, &wire::user(user)).await;
         }
-        let named = profile.filter(|u| !u.deleted);
-        let name = named.as_ref().map(wire::user);
-        let name = name.and_then(|user| ta_messages::sender_display_name(&user));
+        // A deleted account has no name.
+        let name = match &profile {
+            Some(user) => wire::user(user),
+            None => json!({ "title": title }),
+        };
+        let name = ta_messages::sender_display_name(&name);
         let pg = self.db.is_postgres();
         let name = name.map(|n| clean::text(pg, &n, usize::MAX).into_owned());
+        let name = name.as_deref();
+        let people: Vec<_> = profile.into_iter().map(Into::into).collect();
+        let (db, account, owner) = (&self.db, self.account, self.owner);
         let held: Vec<_> = rows.extract_if(.., |r| r.held).collect();
         // A media download can still hold back the row's other entry, whose own
         // lookup may find no name. So this one is stored now.
-        if let Some(user) = &named {
+        if name.is_some() {
             for batch in held.chunks(BATCH) {
-                let _ = store::name_rows(&self.db, self.account, self.owner, user, batch).await;
+                let _ = store::name_rows(db, account, owner, name, &people, batch).await;
             }
         }
         for row in held {
@@ -299,19 +336,18 @@ impl SenderLookup {
             if name.is_none() {
                 stored = self.shown(&row, false).await;
             }
-            let name = name.as_deref().or(stored.as_ref().and_then(sender_name));
+            let name = name.or(stored.as_ref().and_then(sender_name));
             let mut outlet = self.outlet.lock().unwrap_or_else(PoisonError::into_inner);
             outlet.named((row.chat, row.message), name);
         }
         // A message that came twice waits twice. One event gives its name.
         let mut told = HashSet::new();
         for batch in rows.chunks(BATCH) {
-            let filled = match &named {
-                Some(user) => store::name_rows(&self.db, self.account, self.owner, user, batch)
-                    .await
-                    .unwrap_or_default(),
-                None => vec![],
-            };
+            let mut filled = vec![];
+            if name.is_some() {
+                let named = store::name_rows(db, account, owner, name, &people, batch).await;
+                filled = named.unwrap_or_default();
+            }
             for (i, row) in batch.iter().enumerate().filter(|(_, r)| r.shown) {
                 let mut event = None;
                 if !told.contains(&(row.chat, row.message)) {
