@@ -483,6 +483,50 @@ fn a_refused_output_is_named_and_never_its_staging_file() {
     assert_eq!(left, ["file", "folder"]);
 }
 
+/// 9.x opens the output and writes, so a pipe or a device takes the export and
+/// stays what it is.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_no_file_takes_the_export_itself() {
+    use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap()["chats"][0]["id"].clone();
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    // Open at both ends, so that no side waits for the other.
+    let mut open = fs::File::options();
+    let mut reader = open.read(true).write(true).open(&pipe).unwrap();
+    let (code, err) = save(&mut db, &pipe);
+    assert_eq!(code, 0, "{err}");
+    assert!(pipe.metadata().unwrap().file_type().is_fifo());
+    let mut got = vec![0; 65536];
+    let n = io::Read::read(&mut reader, &mut got).unwrap();
+    assert_eq!(read(std::str::from_utf8(&got[..n]).unwrap()), -3);
+    // What `-o /dev/stdout > file` opens.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = PathBuf::from(format!("/dev/fd/{}", file.as_file().as_raw_fd()));
+    let (code, err) = save(&mut db, &path);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read(&fs::read_to_string(file.path()).unwrap()), -3);
+    #[cfg(target_os = "linux")]
+    {
+        // Through a link, so that a fault cannot replace the device itself.
+        let full = dir.path().join("full");
+        std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+        let expected = format!(
+            "Export failed: No space left on device (os error 28): '{}'\n",
+            full.display()
+        );
+        assert_eq!(save(&mut db, &full), (1, expected));
+        assert!(full.is_symlink());
+    }
+}
+
 /// A disk that takes no more bytes, without a full disk: the system refuses to
 /// let a file of this process grow past a limit. A large export fails while it
 /// is written and a small one when its buffer is flushed.

@@ -168,6 +168,13 @@ fn atomic<T>(
     Ok(Ok(result))
 }
 
+/// A device or a pipe takes the bytes itself: a rename would put a file in its
+/// place. `/dev/stdout` can lead to a regular file and still is no name to
+/// replace.
+fn takes_bytes(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| !m.is_dir() && (!m.is_file() || path.starts_with("/dev")))
+}
+
 /// Writes to the first and fails once the second does: nobody waits for the
 /// export then, and its unfinished file must go.
 struct Watched<'a, F, W>(&'a mut F, &'a mut W);
@@ -434,13 +441,23 @@ impl BackupArgs {
                 // An error of the archive or of its temporary copy is not
                 // about the output.
                 let mut unread = false;
-                let count = atomic(output, true, |out| {
+                let mut write = |out: &mut BufWriter<&mut fs::File>| {
                     let mut refused = false;
                     let out = &mut Noted(out, &mut refused);
                     let count = backup::write_backup(source, &filters, out);
                     unread = count.is_err() && !refused;
                     count
-                })
+                };
+                let count = if takes_bytes(output) {
+                    fs::File::create(output).and_then(|mut file| {
+                        let mut out = BufWriter::new(&mut file);
+                        let count = write(&mut out)?;
+                        out.flush()?;
+                        Ok(Ok(count))
+                    })
+                } else {
+                    atomic(output, true, write)
+                }
                 .map_err(|e| if unread { e } else { at_output(e, output) })?
                 .map_err(|Exists| io::Error::from(io::ErrorKind::AlreadyExists))?;
                 writeln!(stderr, "Exported {count} messages to {}", output.display())?;
