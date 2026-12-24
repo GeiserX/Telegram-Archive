@@ -538,9 +538,8 @@ impl Report {
                     }
                     if self.role == Role::Backup
                         && !config.listener.enable_listener
-                        && self.values.get("EVENT_WEBHOOK_ENABLED").is_some_and(|v| {
-                            matches!(boolean("EVENT_WEBHOOK_ENABLED", v, false), Ok(true))
-                        })
+                        // Off when its own settings were refused.
+                        && config.event_webhook.enabled
                     {
                         self.warnings.push(
                             "EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER to deliver live events."
