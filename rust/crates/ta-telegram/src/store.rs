@@ -667,7 +667,7 @@ impl Store {
         // crash the heads of that list apply, as on a first start.
         sqlx::query(
             "UPDATE OR REPLACE startup_guard SET kind = 'interrupted' WHERE kind = 'discovering'
-                     AND EXISTS (SELECT 1 FROM startup_guard WHERE kind = 'account')",
+                     AND NOT EXISTS (SELECT 1 FROM ta_session WHERE pts > 0)",
         )
         .execute(&mut *recovery)
         .await?;

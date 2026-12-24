@@ -449,6 +449,8 @@ impl Intake {
     async fn retire_guards(&self, store: &Store, complete: bool) -> Result<()> {
         let ids: Vec<_> = self.heads.channels.keys().copied().collect();
         // In order, so the lowest position of a channel comes first.
+        // UpdateChannelTooLong gives none: from 1, the replay of a busy channel is
+        // too long and skips even more. The backup stores what its head hides.
         let mut starts = BTreeSet::new();
         for original in self.queue.iter().filter(|_| complete) {
             let update = match original {
@@ -1550,6 +1552,31 @@ mod tests {
             reopen_and_seed(&dir).await,
             [
                 ChannelState { id: 2, pts: 3 },
+                ChannelState { id: 3, pts: 9 },
+            ]
+        );
+    }
+
+    /// A login that ends between its first position and the channel list.
+    #[tokio::test]
+    async fn a_crash_after_the_first_account_position_starts_unseen_channels_at_the_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("login");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(local_backup(&*session)).await.unwrap();
+            tx.try_send(envelope(vec![channel_deletion(3, 7)])).unwrap();
+            drop(inbox);
+        }
+        // A second crash before the list changes nothing.
+        drop(resume_discovery(&dir, false).await);
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 4 },
                 ChannelState { id: 3, pts: 9 },
             ]
         );
