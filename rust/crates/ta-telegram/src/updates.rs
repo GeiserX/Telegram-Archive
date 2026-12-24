@@ -9,7 +9,7 @@ use grammers_session::{
 };
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     future::poll_fn,
     pin::pin,
     sync::{
@@ -444,10 +444,28 @@ struct Intake {
 }
 
 impl Intake {
-    async fn retire_guards(&self, store: &Store, captured: usize) -> Result<()> {
+    /// `complete`: every captured update is still queued. The first one of a
+    /// channel without a position then gives the start of its next replay.
+    async fn retire_guards(&self, store: &Store, complete: bool) -> Result<()> {
         let ids: Vec<_> = self.heads.channels.keys().copied().collect();
+        // In order, so the lowest position of a channel comes first.
+        let mut starts = BTreeSet::new();
+        for original in self.queue.iter().filter(|_| complete) {
+            let update = match original {
+                Original::Memory(update) => &**update,
+                Original::Spilled(id) => &Original::read(store, *id).await?,
+            };
+            let events = match update {
+                UpdatesLike::Updates(Updates::Updates(u)) => &u.updates[..],
+                UpdatesLike::Updates(Updates::Combined(u)) => &u.updates[..],
+                UpdatesLike::Updates(Updates::UpdateShort(u)) => std::slice::from_ref(&u.update),
+                _ => continue,
+            };
+            let start = |u| Some((crate::receiver::channel(u)?, replay_order(u).max(1)));
+            starts.extend(events.iter().filter_map(start));
+        }
         store
-            .finish_startup(self.heads.account > 0, &ids, captured)
+            .finish_startup(self.heads.account > 0, &ids, complete, starts)
             .await
             .map_err(|_| Error::Store)
     }
@@ -910,6 +928,9 @@ impl Inbox {
         {
             joined = joined.and(task.await);
         }
+        if let (Some(store), Err(_)) = (&self.store, self.check()) {
+            store.lost_updates().await.map_err(|_| Error::Store)?;
+        }
         runner?;
         seed?;
         let captured = drain?;
@@ -917,7 +938,8 @@ impl Inbox {
         self.check()?;
         if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
             let intake = relay.intake.lock().await;
-            intake.retire_guards(store, captured).await?;
+            let complete = captured == 0 || self.forwarder.is_none();
+            intake.retire_guards(store, complete).await?;
         }
         Ok(())
     }
@@ -1180,7 +1202,7 @@ impl Listener<'_> {
                             // writer cannot take another one under this lock.
                             && relay.capture.lock().unwrap().caught_up()? == Some(captured)
                         {
-                            intake.retire_guards(store, captured).await?;
+                            intake.retire_guards(store, captured == 0).await?;
                             self.startup = None;
                         }
                         if std::mem::take(&mut self.check_writer)
@@ -1465,8 +1487,70 @@ mod tests {
         assert_eq!(
             reopen_and_seed(&dir).await,
             [
-                ChannelState { id: 2, pts: 1 },
-                ChannelState { id: 3, pts: 1 },
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 6 },
+            ]
+        );
+    }
+
+    /// The login check of an import ends before any channel list is read.
+    /// What it received must not send every channel back to its beginning.
+    #[tokio::test]
+    async fn a_login_check_that_received_updates_leaves_only_their_channels_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("check");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            db.begin_capture(true).await.unwrap();
+            let session = erase(db.clone());
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(local_backup(&*session)).await.unwrap();
+            // More than fit in memory, and the first position comes last.
+            for update in [
+                deletion(1, 43),
+                channel_deletion(3, 8),
+                channel_deletion(3, 9),
+                deletion(2, 44),
+                deletion(3, 45),
+                channel_deletion(3, 7),
+            ] {
+                while tx.capacity() <= 1 {
+                    tokio::task::yield_now().await;
+                }
+                tx.try_send(envelope(vec![update])).unwrap();
+            }
+            inbox.shutdown_after(Ok(())).await.unwrap();
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 6 },
+            ]
+        );
+        // Private chats and basic groups still replay from the login.
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().pts, 42);
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_channel_list_starts_unseen_channels_at_its_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("crash");
+        {
+            let (db, tx, inbox) = resume_discovery(&dir, true).await;
+            db.set_update_state(UpdateState::Channel { id: 2, pts: 3 })
+                .await
+                .unwrap();
+            tx.try_send(envelope(vec![deletion(1, 43)])).unwrap();
+            drop(inbox);
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 3 },
+                ChannelState { id: 3, pts: 9 },
             ]
         );
     }

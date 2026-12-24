@@ -662,6 +662,15 @@ impl Store {
         .execute(&mut db)
         .await?;
         let mut recovery = db.begin().await?;
+        // Before the account had a position, nothing is known about its
+        // channels. Rewind them once the next list names them. After a later
+        // crash the heads of that list apply, as on a first start.
+        sqlx::query(
+            "UPDATE OR REPLACE startup_guard SET kind = 'interrupted' WHERE kind = 'discovering'
+                     AND EXISTS (SELECT 1 FROM startup_guard WHERE kind = 'account')",
+        )
+        .execute(&mut *recovery)
+        .await?;
         // Zero would sample another head and skip the very updates we lost.
         // Use a positive difference cursor, even if GetState never returned.
         sqlx::query(
@@ -673,13 +682,6 @@ impl Store {
         sqlx::query("DELETE FROM startup_guard WHERE kind = 'account'")
             .execute(&mut *recovery)
             .await?;
-        // A previous sender ran before the dialog walk supplied channel
-        // IDs. Defer that recovery until the next list of IDs is known.
-        sqlx::query(
-            "UPDATE OR REPLACE startup_guard SET kind = 'interrupted' WHERE kind = 'discovering'",
-        )
-        .execute(&mut *recovery)
-        .await?;
         sqlx::query("INSERT OR REPLACE INTO channel (id, pts) SELECT id, 1 FROM seed_guard")
             .execute(&mut *recovery)
             .await?;
@@ -810,18 +812,38 @@ impl Store {
         Ok(())
     }
 
+    /// Updates were lost before the channel list, nobody knows of which
+    /// channels. The next list rewinds each one without a position.
+    pub(crate) async fn lost_updates(&self) -> Result<()> {
+        sqlx::query(
+            "UPDATE OR REPLACE startup_guard SET kind = 'interrupted' WHERE kind = 'discovering'",
+        )
+        .execute(&mut *self.db.lock().await)
+        .await?;
+        Ok(())
+    }
+
     // Only retire heads the relay actually adopted. A failed seed can
     // leave additional guards which must still rewind on the next open.
     pub(crate) async fn finish_startup(
         &self,
         account: bool,
         ids: &[i64],
-        captured: usize,
+        complete: bool,
+        starts: impl IntoIterator<Item = (i64, i32)>,
     ) -> Result<()> {
         let mut db = self.db.lock().await;
         let mut tx = db.begin().await?;
-        if captured == 0 {
-            // An empty relay cannot strand an update for an unseen channel.
+        // The first one of a channel stays.
+        for (id, pts) in starts {
+            sqlx::query("INSERT OR IGNORE INTO channel (id, pts) VALUES (?, ?)")
+                .bind(id)
+                .bind(pts)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if complete {
+            // No update for an unseen channel is left without a position.
             // Only a channel list can resolve an earlier interruption.
             sqlx::query("DELETE FROM startup_guard WHERE kind = 'discovering'")
                 .execute(&mut *tx)

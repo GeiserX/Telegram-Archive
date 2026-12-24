@@ -139,7 +139,7 @@ pub(crate) struct UpdatesReceiver {
 }
 
 /// The channel whose position this update moves.
-fn channel(update: &Update) -> Option<i64> {
+pub(crate) fn channel(update: &Update) -> Option<i64> {
     let message = match update {
         Update::NewChannelMessage(u) => &u.message,
         Update::EditChannelMessage(u) => &u.message,
