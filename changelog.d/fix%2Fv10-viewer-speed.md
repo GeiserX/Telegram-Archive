@@ -1,0 +1,4 @@
+- On PostgreSQL, search across all chats is fast again for a login or share link limited to some chats. It read every match in the archive first and then dropped the chats outside the login. It now starts from the chats of the login, as 9.x does.
+- On PostgreSQL, a search for a common word across all chats no longer takes twice as long as in 9.x after the first few searches. The viewer now asks PostgreSQL to plan each search for its own words.
+- On PostgreSQL, the change list of one small chat no longer reads the changes of the whole archive.
+- The chat list opens faster when many chats have a profile photo and the media folder is on a slow disk or a network share. The viewer no longer checks each photo file again for every request.
