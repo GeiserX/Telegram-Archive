@@ -3,7 +3,7 @@ use crate::{Archive, Client, Document, Error, Prepared, Result, download_failed,
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -190,39 +190,49 @@ impl DatabaseFile {
 
 /// How the walk knows the database and the files SQLite keeps beside it.
 struct Own {
-    dir: PathBuf,
-    main: OsString,
-    beside: [OsString; 3],
+    main: PathBuf,
+    beside: Vec<PathBuf>,
     size: u64,
 }
 
 impl Own {
     fn new(file: &DatabaseFile) -> Option<Self> {
-        let name = file.path.file_name()?;
-        // The folder lists the name as it is on the disk, whose case can differ.
-        let real = fs::canonicalize(&file.path).ok()?;
+        // The file itself, spelled as its folder lists it.
+        let main = fs::canonicalize(&file.path).ok()?;
+        // SQLite names the files beside it from the path it was given: on
+        // Windows that can be a link, and the case can differ from the disk.
+        // Another program can have opened the file by its real name.
+        let given = fs::canonicalize(file.path.parent()?)
+            .ok()?
+            .join(file.path.file_name()?);
+        let beside = [&given, &main]
+            .into_iter()
+            .flat_map(|path| {
+                ["-wal", "-shm", "-journal"].map(|suffix| {
+                    let mut path = path.clone().into_os_string();
+                    path.push(suffix);
+                    path.into()
+                })
+            })
+            .collect();
         Some(Self {
-            dir: fs::canonicalize(file.path.parent()?).ok()?,
-            main: real.file_name()?.to_owned(),
-            beside: ["-wal", "-shm", "-journal"].map(|suffix| {
-                let mut name = name.to_owned();
-                name.push(suffix);
-                name
-            }),
+            main,
+            beside,
             size: file.size,
         })
     }
 
     /// What `name` in `dir` counts when it belongs to the database.
     fn size_of(&self, dir: &Path, name: &OsStr) -> Option<u64> {
-        let size = if name == self.main {
-            self.size
-        } else if self.beside.iter().any(|own| own == name) {
-            0
-        } else {
+        let named = |path: &PathBuf| path.file_name() == Some(name);
+        if !named(&self.main) && !self.beside.iter().any(named) {
             return None;
-        };
-        (fs::canonicalize(dir).ok()? == self.dir).then_some(size)
+        }
+        let path = fs::canonicalize(dir).ok()?.join(name);
+        if path == self.main {
+            return Some(self.size);
+        }
+        self.beside.contains(&path).then_some(0)
     }
 }
 
@@ -1219,6 +1229,68 @@ mod tests {
         fs::write(&outside, [0; 1000]).unwrap();
         assert_eq!(size(outside), 151_031);
         assert_eq!(archive_size(&backup), 151_031);
+    }
+
+    /// SQLite on Windows names its files after the link, on Unix after the file
+    /// behind it. The database is the file, and a file of the user that only
+    /// shares a name with one of them counts as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_size_knows_the_database_behind_a_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let [backup, other] = ["backup", "other"].map(|name| dir.path().join(name));
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let write = |path: PathBuf, size: usize| fs::write(path, vec![0; size]).unwrap();
+        let size = |path| super::archive_size(&backup, Some(&DatabaseFile { path, size: 4000 }));
+        // Out of BACKUP_PATH: `real.db` in it is a file of the user.
+        write(other.join("real.db"), 1000);
+        symlink(other.join("real.db"), backup.join("archive.db")).unwrap();
+        write(backup.join("real.db"), 1);
+        write(backup.join("real.db-wal"), 2);
+        write(backup.join("archive.db-wal"), 50_000);
+        assert_eq!(size(backup.join("archive.db")), 3);
+        // Into BACKUP_PATH: the files beside the link are not in it.
+        fs::remove_file(backup.join("archive.db")).unwrap();
+        fs::remove_file(backup.join("archive.db-wal")).unwrap();
+        symlink(backup.join("real.db"), other.join("link.db")).unwrap();
+        write(backup.join("link.db-wal"), 8);
+        assert_eq!(size(other.join("link.db")), 4008);
+        // The path SQLite itself gives for a link.
+        let url = format!("sqlite:///{}", other.join("new.db").display());
+        symlink(backup.join("target.db"), other.join("new.db")).unwrap();
+        write(backup.join("target.db"), 0);
+        let db = ta_db::Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let file = DatabaseFile::of(&db).await.unwrap().unwrap();
+        assert!(backup.join("target.db-wal").exists());
+        assert!(!other.join("new.db-wal").exists());
+        // Both real.db files, link.db-wal and the database.
+        assert_eq!(super::archive_size(&backup, Some(&file)), 11 + file.size);
+        db.close().await;
+    }
+
+    /// A disk that ignores case, as on macOS and Windows: the setting, the disk
+    /// and an earlier program can each spell the name in their own way.
+    #[test]
+    fn archive_size_knows_the_database_by_another_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("archive.db"), [0; 1000]).unwrap();
+        if !path("ARCHIVE.db").exists() {
+            return;
+        }
+        fs::write(path("notes.db-wal"), [0; 7]).unwrap();
+        for wal in ["archive.db-wal", "ARCHIVE.db-wal"] {
+            fs::write(path(wal), [0; 50_000]).unwrap();
+            let file = DatabaseFile {
+                path: path("ARCHIVE.db"),
+                size: 4000,
+            };
+            assert_eq!(super::archive_size(dir.path(), Some(&file)), 4007, "{wal}");
+            fs::remove_file(path(wal)).unwrap();
+        }
     }
 
     /// `media` links to a folder in BACKUP_PATH, which the walk meets under its
