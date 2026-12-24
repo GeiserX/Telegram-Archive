@@ -1194,6 +1194,7 @@ impl Listener<'_> {
                 }
                 Ok(None) => attempts.answered(),
                 Err(error) => {
+                    attempts.because(self.backup.cause(&error));
                     let error = self.backup.read_error(error);
                     let lost = matches!(error, Error::Disconnected);
                     attempts.wait(error, lost).await?;
