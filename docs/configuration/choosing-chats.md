@@ -55,7 +55,7 @@ The backup works in one of two modes. [CHAT_IDS] decides which one.
 
 ### Whitelist mode
 
-Whitelist mode applies when [CHAT_IDS] is not empty. The backup captures only those chats. It fetches each one directly. It lists your dialogs only in the fallback scan described below.
+Whitelist mode applies when [CHAT_IDS] is not empty. The backup captures only those chats. It fetches each one directly. It lists your dialogs only in the fallback scan described below. When the listener is on, it also lists all dialogs of the account once at each start, whatever [WHITELIST_RESOLVE_DIALOG_LIMIT] says, to learn the current position of each channel.
 
 For exact [CHAT_IDS] entries, the backup ignores the following settings.
 
