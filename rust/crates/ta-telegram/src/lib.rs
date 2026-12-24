@@ -61,6 +61,15 @@ pub enum Error {
     MissingStore,
     #[error("cannot access the account store")]
     Store,
+    /// The store did not open because its file could not be locked, read or written.
+    #[error(
+        "Cannot use the account store at {}: {cause}. Another program may be using it, or its file system cannot lock files. Mount an SMB/CIFS share with nobrl.",
+        path.display()
+    )]
+    StoreUnusable {
+        path: std::path::PathBuf,
+        cause: String,
+    },
     /// Another process holds the account store's lock. Only one process can
     /// use a session at a time; stop the other one or run it through it.
     #[error("the session file {} is in use by another process", .0.display())]
@@ -135,6 +144,7 @@ impl Error {
             Self::File(e) => format!("I/O error ({:?})", e.kind()),
             Self::StoreHeld(_) => "the session file is in use".into(),
             Self::SessionCandidate { source, .. } => source.describe(),
+            Self::StoreUnusable { cause, .. } => format!("cannot use the account store: {cause}"),
             Self::Flood { seconds, .. } => format!("FloodWait of {seconds}s"),
             // Their texts are fixed. Each one is named, so that a new variant
             // needs a decision here.

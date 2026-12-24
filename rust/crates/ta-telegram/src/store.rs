@@ -58,11 +58,15 @@ pub(crate) async fn create(dir: &Path) -> crate::Result<(NewStore, Store)> {
 async fn open_owned(
     dir: &Path,
     fresh: bool,
-    _destination: &Path,
+    destination: &Path,
 ) -> crate::Result<(Store, Option<NewStore>)> {
     let dir = dir.to_owned();
+    let unusable = |cause| Error::StoreUnusable {
+        path: destination.to_owned(),
+        cause,
+    };
     #[cfg(unix)]
-    let destination = _destination.to_owned();
+    let destination = destination.to_owned();
     let (path, lock, new) = tokio::task::spawn_blocking(move || {
         let prepared = prepare(&dir, fresh)?;
         #[cfg(unix)]
@@ -70,10 +74,14 @@ async fn open_owned(
         Ok::<_, Error>(prepared)
     })
     .await
-    .map_err(|_| Error::Store)??;
+    .map_err(|_| Error::Store)?
+    .map_err(|e| match e {
+        Error::StoreUnusable { cause, .. } => unusable(cause),
+        e => e,
+    })?;
     let store = Store::connect(&path, lock, fresh)
         .await
-        .map_err(|_| Error::Store)?;
+        .map_err(|e| e.lock_failure().map_or(Error::Store, unusable))?;
     Ok((store, new))
 }
 
@@ -331,7 +339,12 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, Lease, Option<New
         Err(fs::TryLockError::WouldBlock) => return Err(Error::StoreHeld(db)),
         // As 9.x does: run without the lock, and say so once per folder.
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => warn_unlocked(dir),
-        Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(Error::StoreUnusable {
+                path: dir.to_owned(),
+                cause: e.to_string(),
+            });
+        }
     }
     let lock = Lease(lock);
     still_at(&lock.0, &marker)?;
@@ -474,6 +487,39 @@ impl From<sqlx::Error> for StoreError {
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+/// Why a store did not open.
+#[derive(Debug)]
+enum OpenError {
+    Sqlite(sqlx::Error),
+    Invalid,
+}
+
+impl From<sqlx::Error> for OpenError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+impl From<StoreError> for OpenError {
+    fn from(_: StoreError) -> Self {
+        Self::Invalid
+    }
+}
+
+impl OpenError {
+    /// SQLite's words when it could not lock, read or write the file, as on a
+    /// network share without working locks. None for a damaged or foreign file.
+    fn lock_failure(&self) -> Option<String> {
+        let Self::Sqlite(sqlx::Error::Database(e)) = self else {
+            return None;
+        };
+        let code: i32 = e.code()?.parse().ok()?;
+        // SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_PROTOCOL, SQLITE_NOLFS.
+        matches!(code & 0xff, 5 | 6 | 10 | 15 | 22)
+            .then(|| format!("{} (SQLite error {code})", e.message()))
+    }
+}
+
 // Release the lease before a caller can reopen the store. Relying on the
 // final close can leave a lock alive while another descriptor still refers
 // to the same open file description. Keep this field last in Store.
@@ -525,7 +571,11 @@ impl Store {
         Ok(())
     }
 
-    async fn connect(path: &Path, lock: Lease, fresh: bool) -> Result<Self> {
+    async fn connect(
+        path: &Path,
+        lock: Lease,
+        fresh: bool,
+    ) -> std::result::Result<Self, OpenError> {
         let mut db = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
@@ -1246,7 +1296,14 @@ mod lock_tests {
         LOCK_ERROR.with(|e| e.set(Some(libc::EACCES)));
         let opened = prepare(&dir, false);
         LOCK_ERROR.with(|e| e.set(None));
-        assert!(matches!(opened, Err(Error::Store)), "{:?}", opened.err());
+        // The error names the folder and the system's words.
+        let error = opened.err().unwrap();
+        assert!(matches!(error, Error::StoreUnusable { .. }), "{error:?}");
+        let error = error.to_string();
+        let cause = std::io::Error::from_raw_os_error(libc::EACCES);
+        for part in [&dir.display().to_string(), &cause.to_string(), "nobrl"] {
+            assert!(error.contains(part), "{error}");
+        }
         assert!(!unlocked(&dir));
     }
 
