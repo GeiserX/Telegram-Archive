@@ -235,7 +235,7 @@ To see every edited message of a chat, open **More actions** and choose **Edited
 
 === "The menu"
 
-    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Export chat and Expand all transcripts](../images/screenshots/edited-menu.png)
+    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Copy chat link, Export chat and Expand all transcripts](../images/screenshots/edited-menu.png)
 
 ### Deleted messages
 
@@ -249,7 +249,7 @@ On a photo with nothing else, the header rides the top corner of the picture. An
 
 === "Telegram Day"
 
-    ![A folded deleted message above an opened deleted photo that reads "Deleted · 10:38" at its head](../images/screenshots/chat-deleted.png)
+    ![A folded deleted message above an opened deleted photo that reads "Deleted · 03:06" at its head](../images/screenshots/chat-deleted.png)
 
 === "Telegram Night"
 
@@ -263,7 +263,7 @@ To see every deletion of a chat, open **More actions**, the three dots in the ch
 
 === "The menu"
 
-    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Export chat and Expand all transcripts](../images/screenshots/deleted-menu.png)
+    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Copy chat link, Export chat and Expand all transcripts](../images/screenshots/deleted-menu.png)
 
 === "Deleted only"
 
@@ -305,7 +305,7 @@ At the top of the loaded history the pane says "Nothing older in the archive", a
 
 ### Links to a message
 
-An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**.
+An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**. On a phone, copy the link from the address bar.
 
 Every message also has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
 
