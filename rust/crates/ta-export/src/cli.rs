@@ -168,11 +168,14 @@ fn atomic<T>(
     Ok(Ok(result))
 }
 
-/// A device or a pipe takes the bytes itself: a rename would put a file in its
-/// place. `/dev/stdout` can lead to a regular file and still is no name to
-/// replace.
+/// A device, a pipe or a link is opened and written, as in 9.x: a rename would
+/// put a file in its place. Opening a link follows it, creates a missing target
+/// and refuses a folder. A name in `/dev` can lead to a regular file and still
+/// is no name to replace.
 fn takes_bytes(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| !m.is_dir() && (!m.is_file() || path.starts_with("/dev")))
+    path.is_symlink()
+        || fs::metadata(path)
+            .is_ok_and(|m| !m.is_dir() && (!m.is_file() || path.starts_with("/dev")))
 }
 
 /// Writes to the first and fails once the second does: nobody waits for the

@@ -527,6 +527,41 @@ fn an_output_that_is_no_file_takes_the_export_itself() {
     }
 }
 
+/// 9.x opens the output, so a link stays and its target gets the export.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_a_link_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    fs::write(dir.path().join("old"), "x".repeat(10_000)).unwrap();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    let mut wrong = Vec::new();
+    for target in ["old", "missing", "folder"] {
+        let link = dir.path().join(format!("to-{target}"));
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let (code, err) = save(&mut db, &link);
+        let refused = format!(
+            "Export failed: Is a directory (os error 21): '{}'\n",
+            link.display()
+        );
+        let good = if target == "folder" {
+            (code, err) == (1, refused)
+        } else {
+            let text = fs::read_to_string(dir.path().join(target)).unwrap_or_default();
+            code == 0 && serde_json::from_str::<Value>(&text).is_ok()
+        };
+        if !good || !link.is_symlink() {
+            wrong.push((target, code, link.is_symlink()));
+        }
+    }
+    assert_eq!(wrong, []);
+    let left = fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 6);
+}
+
 /// A disk that takes no more bytes, without a full disk: the system refuses to
 /// let a file of this process grow past a limit. A large export fails while it
 /// is written and a small one when its buffer is flushed.
