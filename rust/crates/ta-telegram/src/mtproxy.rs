@@ -104,8 +104,8 @@ impl Drop for Bridge {
     }
 }
 
-/// Why the last connection to the proxy failed. grammers only sees its
-/// loopback connection close.
+/// Why the last failed connection to the proxy was not made. grammers only sees
+/// its loopback connection close.
 type Failure = Arc<std::sync::Mutex<Option<String>>>;
 
 type Resolve = dyn Fn(SocketAddr) -> Option<i32> + Send + Sync;
@@ -160,7 +160,7 @@ impl Bridge {
     }
 
     pub(crate) fn failure(&self) -> Option<String> {
-        self.failure.lock().ok()?.take()
+        self.failure.lock().ok()?.clone()
     }
 }
 
@@ -199,22 +199,16 @@ impl Adapter {
     }
 
     async fn serve(&self, mut local: TcpStream) -> io::Result<()> {
-        let failed = |text: Option<String>| {
-            if let Ok(mut failure) = self.failure.lock() {
-                *failure = text;
-            }
-        };
-        // The cause is set while the loopback connection is still open, so
-        // grammers never learns of the failure first.
+        let text = |e: io::Error| crate::io_text(&e);
         let connected = timeout(Duration::from_secs(15), async {
-            let (dc, target) = self.negotiate(&mut local).await?;
+            let (dc, target) = self.negotiate(&mut local).await.map_err(text)?;
             let connection = match &self.endpoint {
                 Route::Mt(endpoint) => {
-                    let (header, send, receive) = initialize(dc, &endpoint.secret)?;
+                    let (header, send, receive) = initialize(dc, &endpoint.secret).map_err(text)?;
                     let mut remote = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
                         .await
-                        .inspect_err(|e| failed(Some(crate::proxy_text(e))))?;
-                    remote.write_all(&header).await?;
+                        .map_err(|e| crate::proxy_text(&e))?;
+                    remote.write_all(&header).await.map_err(text)?;
                     (remote, Some((send, receive)))
                 }
                 Route::Socks(endpoint) => {
@@ -225,20 +219,26 @@ impl Adapter {
                         &endpoint.password,
                     )
                     .await
-                    .map_err(|e| {
-                        failed(Some(crate::socks_text(&e)));
-                        INVALID
-                    })?;
+                    .map_err(|e| crate::socks_text(&e))?;
                     (remote.into_inner(), None)
                 }
             };
-            failed(None);
-            local.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            Ok::<_, io::Error>(connection)
+            let connected = local.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            connected.map_err(text).map(|()| connection)
         })
         .await
-        .inspect_err(|_| failed(Some(io::ErrorKind::TimedOut.to_string())))?;
-        let (mut remote, ciphers) = connected?;
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.to_string()));
+        let (mut remote, ciphers) = match connected {
+            Ok(connection) => connection,
+            Err(cause) => {
+                // Every failure is recorded, and the loopback connection is
+                // still open: grammers never reads the cause of an earlier one.
+                if let Ok(mut failure) = self.failure.lock() {
+                    *failure = Some(cause);
+                }
+                return Err(INVALID.into());
+            }
+        };
         let Some((send, receive)) = ciphers else {
             tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
             return Ok(());

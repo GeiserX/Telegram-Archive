@@ -358,6 +358,14 @@ async fn reject_login(error: Error, sign_out: impl Future) -> Error {
     error
 }
 
+/// Whether a proxy URL has a host name, not an IP address.
+fn names_host(url: &str) -> bool {
+    let url = url::Url::parse(url).ok();
+    // A URL of this scheme keeps an IPv4 address as a name.
+    matches!(url.as_ref().and_then(url::Url::host), Some(url::Host::Domain(name))
+        if name.parse::<std::net::Ipv4Addr>().is_err())
+}
+
 /// One account owns a single sender pool. Borrow backup handles freely and
 /// consume updates in order from one listener.
 pub struct Account {
@@ -365,7 +373,8 @@ pub struct Account {
     handle: SenderPoolFatHandle,
     runner: Option<JoinHandle<()>>,
     bridge: Option<Bridge>,
-    pub(crate) proxied: bool,
+    /// grammers itself looks up the proxy's host name.
+    pub(crate) looks_up_proxy: bool,
     // The account's own handle on the store, so a shutdown can close it.
     pub(crate) store: Option<Arc<Store>>,
     updates: Mutex<Option<Inbox>>,
@@ -610,7 +619,7 @@ impl Account {
             client,
             handle,
             runner: Some(runner),
-            proxied: options.proxy_url.is_some() || bridge.is_some(),
+            looks_up_proxy: options.proxy_url.as_deref().is_some_and(names_host),
             bridge,
             store: Some(session.clone()),
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
@@ -1129,7 +1138,7 @@ pub(crate) mod tests {
             handle: pool.handle,
             runner: None,
             bridge: None,
-            proxied: false,
+            looks_up_proxy: false,
             store: None,
             updates: Mutex::new(Some(Inbox::new(pool.updates))),
             needs_baseline: false,
@@ -1166,7 +1175,7 @@ pub(crate) mod tests {
             handle: pool.handle,
             runner: None,
             bridge: None,
-            proxied: false,
+            looks_up_proxy: false,
             store: Some(store),
             updates: Mutex::new(None),
             needs_baseline: false,

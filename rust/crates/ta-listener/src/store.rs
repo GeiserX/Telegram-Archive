@@ -877,15 +877,17 @@ impl Listener<'_> {
                     }));
                 }
             }
-            // A channel post or an anonymous admin's message comes from the chat
-            // itself. The update can leave the chat's details out.
-            if sender_name.is_none() && c < 0 && sender == Some(c) {
+            // A channel post, an anonymous admin's message or a message sent as
+            // a channel comes from a chat. The update can leave its details out.
+            if sender_name.is_none()
+                && let Some(from) = sender.filter(|id| *id < 0)
+            {
                 let title: Option<(Option<String>,)> = rows!(
                     &mut tx,
                     fetch_optional,
                     "SELECT title FROM chats WHERE account_id=$1 AND id=$2",
                     a,
-                    c
+                    from
                 );
                 sender_name = title.and_then(|(title,)| {
                     ta_messages::sender_display_name(&json!({"title": title}))
