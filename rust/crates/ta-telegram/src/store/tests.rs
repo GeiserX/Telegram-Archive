@@ -583,7 +583,7 @@ async fn a_store_that_sqlite_cannot_lock_names_its_path_and_the_fix() {
     assert_eq!(
         error.to_string(),
         format!(
-            "Cannot use the account store at {}: database is locked (SQLite error 5). Another program may be using it, or its file system cannot lock files. Mount an SMB/CIFS share with nobrl.",
+            "Cannot use the account store at {}: database is locked (SQLite error 5). Stop any other program that uses it. If there is none, its file system cannot lock files: mount an SMB/CIFS share with nobrl.",
             wanted.display()
         )
     );

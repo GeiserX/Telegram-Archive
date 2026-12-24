@@ -64,7 +64,7 @@ pub enum Error {
     Store,
     /// The store did not open because its file could not be locked, read or written.
     #[error(
-        "Cannot use the account store at {}: {cause}. Another program may be using it, or its file system cannot lock files. Mount an SMB/CIFS share with nobrl.",
+        "Cannot use the account store at {}: {cause}. Stop any other program that uses it. If there is none, its file system cannot lock files: mount an SMB/CIFS share with nobrl.",
         path.display()
     )]
     StoreUnusable {

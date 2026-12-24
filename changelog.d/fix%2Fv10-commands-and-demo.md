@@ -1,4 +1,4 @@
-- An imported chat whose export has no name gets a title again: "Saved Messages" for your saved messages, "Unknown" for any other chat.
+- An imported chat whose export has no name gets a title again: "Saved Messages" for your saved messages, "Unknown" for any other chat. A later import that has the name of the chat replaces "Unknown".
 - `import` names the folder when it finds no Telegram Desktop export in it: `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
 - An HTML export plays the same audio files as the viewer. Recordings sent as `.3gp`, `.3gpp`, `.3g2` or `.amr` files get an audio player.
 - When `export` cannot write its output, the error names the path you gave, not a temporary file. `export-chat` says again what kind of error it was, such as `PermissionError`.
