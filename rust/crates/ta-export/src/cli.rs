@@ -182,6 +182,23 @@ impl<F: Write, W: Write> Write for Watched<'_, F, W> {
     }
 }
 
+/// Notes whether the last write to the output failed, to tell that error from
+/// one of the archive.
+struct Noted<'a, W>(&'a mut W, &'a mut bool);
+
+impl<W: Write> Write for Noted<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let result = self.0.write(bytes);
+        *self.1 = result.is_err();
+        result
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.0.flush();
+        *self.1 = result.is_err();
+        result
+    }
+}
+
 impl ChatArgs {
     fn lookup(&self, db: &mut dyn ChatLookup) -> io::Result<Vec<Value>> {
         if let Some(name) = self.chat.strip_prefix('@') {
@@ -416,13 +433,15 @@ impl BackupArgs {
                 }
                 // An error of the archive or of its temporary copy is not
                 // about the output.
-                let mut unwritten = false;
+                let mut unread = false;
                 let count = atomic(output, true, |out| {
+                    let mut refused = false;
+                    let out = &mut Noted(out, &mut refused);
                     let count = backup::write_backup(source, &filters, out);
-                    unwritten = count.is_err();
+                    unread = count.is_err() && !refused;
                     count
                 })
-                .map_err(|e| if unwritten { e } else { at_output(e, output) })?
+                .map_err(|e| if unread { e } else { at_output(e, output) })?
                 .map_err(|Exists| io::Error::from(io::ErrorKind::AlreadyExists))?;
                 writeln!(stderr, "Exported {count} messages to {}", output.display())?;
                 writeln!(

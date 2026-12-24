@@ -1,7 +1,7 @@
 - An imported chat whose export has no name gets a title again: "Saved Messages" for your saved messages, "Unknown" for any other chat. A later import that has the name of the chat replaces "Unknown".
 - `import` names the folder when it finds no Telegram Desktop export in it: `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
 - An HTML export plays the same audio files as the viewer. Recordings sent as `.3gp`, `.3gpp`, `.3g2` or `.amr` files get an audio player.
-- When `export` cannot write its output, the error names the path you gave, not a temporary file. `export-chat` says again what kind of error it was, such as `PermissionError`.
+- When `export` cannot write its output, on a full disk too, the error names the path you gave, not a temporary file. `export-chat` says again what kind of error it was, such as `PermissionError`.
 - The demo archive shows its chat folders as tabs without a `migrate` first.
 - The storage size in the statistics is the size of everything in `BACKUP_PATH` again, database file included. The `-wal`, `-shm` and `-journal` files that SQLite keeps beside the open database do not count. A backup, gap-fill, the daily job of the viewer and a refresh now all give the same figure.
 - After you restore a SQLite database to the same path, on the same disk or another one, `migrate` records the restored file, and the viewer stops warning that it reads a different database. A database at a different path still gets the warning.

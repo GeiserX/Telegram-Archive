@@ -483,6 +483,61 @@ fn a_refused_output_is_named_and_never_its_staging_file() {
     assert_eq!(left, ["file", "folder"]);
 }
 
+/// A disk that takes no more bytes, without a full disk: the system refuses to
+/// let a file of this process grow past a limit. A large export fails while it
+/// is written and a small one when its buffer is flushed.
+#[cfg(unix)]
+#[test]
+fn an_output_that_cannot_grow_is_named() {
+    let test = "an_output_that_cannot_grow_is_named";
+    let limited = "TA_TEST_LIMITED_FILES";
+    if std::env::var_os(limited).is_none() {
+        let run = std::process::Command::new("sh")
+            .args(["-c", r#"trap "" XFSZ && ulimit -f 1 && exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test])
+            .env(limited, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && out.contains("1 passed"),
+            "{out}{err}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.json");
+    for size in [20_000, 3_000] {
+        let mut db = Fixture {
+            chats: vec![json!({"id":-3,"title":"x".repeat(size)})],
+            ..Default::default()
+        };
+        assert_eq!(
+            save(&mut db, &output),
+            (
+                1,
+                format!(
+                    "Export failed: File too large (os error 27): '{}'\n",
+                    output.display()
+                )
+            ),
+            "{size}"
+        );
+    }
+    // The temporary copy of the messages is not the output.
+    let mut db = Fixture {
+        messages: vec![json!({"id":1,"account_id":1,"chat_id":-3,"text":"x".repeat(200_000)})],
+        ..Default::default()
+    };
+    assert_eq!(
+        save(&mut db, &output),
+        (1, "Export failed: File too large (os error 27)\n".into())
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_without_permission_keeps_its_type() {
