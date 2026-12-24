@@ -375,10 +375,12 @@ fn identity(db: &Database, kind: Kind) -> &'static str {
 // cursor instead of reading every newer row (adapter.py:215-236).
 //
 // `few` binds the keys of a few chats after the limit and puts them inside the
-// event source.
+// event source. Sorted there, the lookups below run for the events of the page
+// only, not for every event of a large chat.
 pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool, few: bool) -> String {
     let keys = if few {
-        "WHERE src.account_id=ANY($14::bigint[]) AND src.chat_id=ANY($15::bigint[])"
+        "WHERE src.account_id=ANY($14::bigint[]) AND src.chat_id=ANY($15::bigint[])
+            ORDER BY src.event_at DESC, src.k0 DESC, src.k1 DESC, src.k2 DESC"
     } else {
         ""
     };
@@ -483,11 +485,24 @@ async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>
     Ok(match db {
         Database::Sqlite(pool) => query!(ta_db::Stamp).fetch_all(pool).await?,
         Database::Postgres(pool) => {
-            let mut query = query!(std::convert::identity);
-            if let Some(keys) = &filter.keys {
-                query = query.bind(&keys.accounts).bind(&keys.chats);
-            }
-            query.fetch_all(pool).await?
+            let query = query!(std::convert::identity);
+            let Some(keys) = &filter.keys else {
+                return Ok(query.fetch_all(pool).await?);
+            };
+            let mut tx = pool.begin().await?;
+            // For a large chat every request would start parallel workers that
+            // hash its media in shared memory. A few requests at once then
+            // fill a container's 64 MB /dev/shm.
+            sqlx::query("SET LOCAL max_parallel_workers_per_gather = 0")
+                .execute(&mut *tx)
+                .await?;
+            let events = query
+                .bind(&keys.accounts)
+                .bind(&keys.chats)
+                .fetch_all(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            events
         }
     })
 }

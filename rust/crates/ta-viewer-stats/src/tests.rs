@@ -1293,7 +1293,12 @@ async fn changes_of_a_few_chats_start_from_the_chats(db: &Database, pg: &sqlx::P
         (cursor::Kind::Edited, "idx_message_versions_captured_at"),
         (cursor::Kind::Reaction, "ix_reaction_history_"),
     ] {
-        let sql = format!("EXPLAIN {}", changes::stream_sql(db, kind, false, true));
+        let sql = changes::stream_sql(db, kind, false, true);
+        // The events are sorted before the lookups, so the limit ends those
+        // after one page.
+        let (events, _) = sql.split_once("eligible AS").unwrap();
+        assert!(events.contains("ORDER BY src.event_at DESC"), "{sql}");
+        let sql = format!("EXPLAIN {sql}");
         let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
         for _ in 0..3 {
             query = query.bind(None::<String>);
@@ -1317,6 +1322,42 @@ async fn changes_of_a_few_chats_start_from_the_chats(db: &Database, pg: &sqlx::P
             .join("\n");
         assert!(!plan.contains(&format!("Backward using {index}")), "{plan}");
     }
+
+    // These streams use no parallel workers, and the pooled connections keep
+    // their own setting. The view stops a query that may start workers.
+    sqlx::raw_sql(
+        "CREATE FUNCTION no_workers() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+             IF current_setting('max_parallel_workers_per_gather')<>'0' THEN
+                 RAISE 'parallel workers are allowed';
+             END IF;
+             RETURN true;
+         END $$;
+         ALTER TABLE media_versions RENAME TO media_versions_kept;
+         CREATE VIEW media_versions AS SELECT * FROM media_versions_kept WHERE no_workers();",
+    )
+    .execute(pg)
+    .await
+    .unwrap();
+    let principal = Principal {
+        scope: scope(None, Some(r#"["quiet"]"#)),
+        ..viewer()
+    };
+    let page = get(&app(db), "/api/changes?limit=100", principal).await;
+    let spoken = page["changes"].as_array().unwrap().iter();
+    assert_eq!(spoken.filter(|c| c["kind"] == "transcript").count(), 12);
+    let workers: String = sqlx::query_scalar("SHOW max_parallel_workers_per_gather")
+        .fetch_one(pg)
+        .await
+        .unwrap();
+    assert_ne!(workers, "0");
+    sqlx::raw_sql(
+        "DROP VIEW media_versions;
+         ALTER TABLE media_versions_kept RENAME TO media_versions;
+         DROP FUNCTION no_workers();",
+    )
+    .execute(pg)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
