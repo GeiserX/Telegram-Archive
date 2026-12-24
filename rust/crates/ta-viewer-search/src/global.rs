@@ -47,7 +47,7 @@ pub(super) async fn search(
             } else {
                 fts_match_query(q).expect("search has words")
             };
-            let chats = Chats::granted(&db, &user.scope).await?;
+            let chats = Chats::granted(&db, &user.scope, q).await?;
             let query = Search {
                 pg,
                 term,
@@ -129,8 +129,12 @@ impl Search {
     // the transcribed attachment into media_versions. `next` is the first
     // parameter after the caller's own, for the keys of the granted chats.
     fn sides(&self, tail: &str, next: usize) -> String {
+        let words = match self.chats {
+            Some(_) => "$1::text::tsquery",
+            None => PG_TSQUERY_FROM_SEARCH,
+        };
         let predicate = if self.pg {
-            format!("m.text_search @@ {PG_TSQUERY_FROM_SEARCH}")
+            format!("m.text_search @@ {words}")
         } else {
             "m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $1)".into()
         };
@@ -148,6 +152,14 @@ impl Search {
             _ => String::new(),
         };
         let (body, voice) = (keys("m"), keys("o"));
+        // The transcripts of a few chats are read whole and sorted. Newest
+        // first, PostgreSQL would walk every message of a large chat when the
+        // word is common in the archive but not in this chat's voice notes.
+        let voice_tail = if self.chats.is_some() && tail.starts_with("ORDER") {
+            ""
+        } else {
+            tail
+        };
         let mut sql = format!(
             "{}, body_hits AS (
             SELECT m.account_id, m.chat_id, m.id, m.date, 0 AS via
@@ -157,36 +169,88 @@ impl Search {
         );
         if self.transcripts {
             let predicate = if self.pg {
-                format!("t.text_search @@ {PG_TSQUERY_FROM_SEARCH}")
+                format!("t.text_search @@ {words}")
             } else {
                 "t.id IN (SELECT rowid FROM media_transcripts_fts WHERE media_transcripts_fts MATCH $1)".into()
             };
-            sql.push_str(&format!(", voice_hits AS (
-                SELECT DISTINCT m.account_id, m.chat_id, m.id, m.date, 1 AS via
-                FROM media_transcripts t JOIN (
+            let spoken = "media_transcripts t JOIN (
                     SELECT account_id, id AS media_id, chat_id, message_id FROM media
                     UNION ALL
                     SELECT account_id, media_id, chat_id, message_id FROM media_versions
-                ) o ON o.account_id=t.account_id AND o.media_id=t.media_id
-                JOIN messages m ON m.account_id=o.account_id AND m.chat_id=o.chat_id AND m.id=o.message_id
-                {CHAT} WHERE {voice}{predicate} AND {FOLD} {tail}
-            )"));
+                ) o ON o.account_id=t.account_id AND o.media_id=t.media_id";
+            let message = "m.account_id=o.account_id AND m.chat_id=o.chat_id AND m.id=o.message_id";
+            // Of a few chats, find the transcripts first, then look up only
+            // their messages. Each OFFSET 0 keeps PostgreSQL to that order:
+            // otherwise it can read every message of a chat, or of the archive.
+            let (found, rest) = if self.chats.is_some() {
+                (
+                    format!(
+                        "(SELECT o.* FROM {spoken} WHERE {voice}{predicate} OFFSET 0) o
+                        CROSS JOIN LATERAL (
+                            SELECT account_id, chat_id, id, date FROM messages m
+                            WHERE {message} OFFSET 0
+                        ) m"
+                    ),
+                    String::new(),
+                )
+            } else {
+                (
+                    format!("{spoken}\n                JOIN messages m ON {message}"),
+                    format!("{voice}{predicate} AND "),
+                )
+            };
+            sql.push_str(&format!(
+                ", voice_hits AS (
+                SELECT DISTINCT m.account_id, m.chat_id, m.id, m.date, 1 AS via
+                FROM {found}
+                {CHAT} WHERE {rest}{FOLD} {voice_tail}
+            )"
+            ));
         }
         sql
     }
 
-    async fn count(&self, db: &Database) -> sqlx::Result<i64> {
+    // Parallel workers share their hash tables in /dev/shm. A few searches of
+    // a large chat at once could fill a container's 64 MB of it, so a login
+    // with a few chats searches without them.
+    async fn begin(&self, pool: &sqlx::PgPool) -> sqlx::Result<sqlx::PgTransaction<'static>> {
+        let mut tx = pool.begin().await?;
+        if self.chats.is_some() {
+            sqlx::query("SET LOCAL max_parallel_workers_per_gather = 0")
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx)
+    }
+
+    // The search as $1: finished for a few chats, otherwise as typed.
+    fn words(&self) -> &str {
+        self.chats.as_ref().map_or(&self.term, |chats| &chats.query)
+    }
+
+    fn count_sql(&self) -> String {
         let sides = self.sides(&format!("LIMIT {CAP}"), 5);
-        let union = if self.transcripts {
-            "UNION SELECT account_id, chat_id, id FROM voice_hits"
-        } else {
-            ""
+        // Once the text alone reaches the cap, PostgreSQL never starts the
+        // transcript side.
+        let union = match (self.transcripts, self.pg) {
+            (true, true) => {
+                format!(
+                    "UNION SELECT account_id, chat_id, id FROM voice_hits
+                     WHERE (SELECT COUNT(*) FROM body_hits) < {CAP}"
+                )
+            }
+            (true, false) => "UNION SELECT account_id, chat_id, id FROM voice_hits".into(),
+            (false, _) => String::new(),
         };
-        let sql = format!(
+        format!(
             "{sides} SELECT COUNT(*) FROM (
             SELECT account_id, chat_id, id FROM body_hits {union} LIMIT {CAP}
         ) counted"
-        );
+        )
+    }
+
+    async fn count(&self, db: &Database) -> sqlx::Result<i64> {
+        let sql = self.count_sql();
         let (count,) = match db {
             Database::Sqlite(pool) => {
                 scoped_query!(sqlite, (i64,), sql, &self.term, self.grants)
@@ -194,11 +258,14 @@ impl Search {
                     .await?
             }
             Database::Postgres(pool) => {
-                let mut query = scoped_query!(pg, (i64,), sql, &self.term, self.grants);
+                let mut query = scoped_query!(pg, (i64,), sql, self.words(), self.grants);
                 if let Some(chats) = &self.chats {
                     query = query.bind(&chats.accounts).bind(&chats.ids);
                 }
-                query.fetch_one(pool).await?
+                let mut tx = self.begin(pool).await?;
+                let count = query.fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                count
             }
         };
         Ok(count)
@@ -263,7 +330,7 @@ impl Search {
             Database::Postgres(pool) => {
                 let query = |walk| {
                     let query =
-                        scoped_query!(pg, Hit, self.page_sql(walk), &self.term, self.grants)
+                        scoped_query!(pg, Hit, self.page_sql(walk), self.words(), self.grants)
                             .bind(limit)
                             .bind(offset);
                     match &self.chats {
@@ -271,14 +338,15 @@ impl Search {
                         None => query,
                     }
                 };
+                let mut tx = self.begin(pool).await?;
                 if dense {
-                    let mut tx = pool.begin().await?;
                     sqlx::query("SET LOCAL statement_timeout = 2000")
                         .execute(&mut *tx)
                         .await?;
                     match query(true).fetch_all(&mut *tx).await {
                         Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014") => {
-                            tx.rollback().await?
+                            tx.rollback().await?;
+                            tx = self.begin(pool).await?;
                         }
                         Err(error) => return Err(error),
                         Ok(rows) => {
@@ -287,7 +355,9 @@ impl Search {
                         }
                     }
                 }
-                query(false).fetch_all(pool).await
+                let rows = query(false).fetch_all(&mut *tx).await?;
+                tx.commit().await?;
+                Ok(rows)
             }
         }
     }
@@ -346,6 +416,7 @@ impl Hit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::FEW;
     use ta_scope::ChatScope;
 
     #[test]
@@ -435,7 +506,11 @@ mod tests {
                 pg: true,
                 grants: Grants::from(&scope),
                 term: "hello".into(),
-                chats: Some(Chats { accounts, ids }),
+                chats: Some(Chats {
+                    accounts,
+                    ids,
+                    query: "'hello':*".into(),
+                }),
                 transcripts: true,
                 history: true,
             };
@@ -451,6 +526,14 @@ mod tests {
                 assert_eq!(sql.matches(&keys).count(), 1, "{keys} {sql}");
                 let owner = keys.replace("m.", "o.");
                 assert_eq!(sql.matches(&owner).count(), 1, "{owner} {sql}");
+                // PostgreSQL gets the finished query, so it knows how common
+                // the words are before it picks where to start.
+                assert_eq!(sql.matches("text_search @@ $1::text::tsquery").count(), 2);
+                assert!(!sql.contains("to_tsquery"));
+                // The transcripts are found before their messages are read.
+                assert_eq!(sql.matches("OFFSET 0").count(), 2);
+                // Only the text side walks from the newest message.
+                assert!(sql.matches("LIMIT ($5 + $6)").count() <= 1);
                 // The access rule stays, with every grant.
                 assert!(sql.matches(CHAT).count() >= 2);
                 for grant in ["$2 IS NULL", "$3 IS NULL", "$4 IS NULL"] {
@@ -555,17 +638,20 @@ mod tests {
             (2,-7,'only2','channel','Second',0,0),
             (2,-9,'forum2','supergroup','Topics',0,1),
             (1,-10,'busy','channel','Busy',0,0),
-            (1,-11,'quiet','channel','Quiet',0,0);
+            (1,-11,'quiet','channel','Quiet',0,0),
+            (1,-12,'voices','group','Voices',0,0);
             INSERT INTO forum_topics (account_id,chat_id,id,title) VALUES (2,-9,3,'Topic');
             INSERT INTO messages (account_id,chat_id,id,date,text,reply_to_top_id,is_outgoing,is_pinned,is_deleted)
             SELECT c.account_id,c.id,100+n,timestamp '2026-02-01'+(n%7)*interval '1 day',
                    'lantern '||n,CASE WHEN c.is_forum=1 AND n%2=0 THEN 3 END,0,0,n%2
-            FROM chats c CROSS JOIN generate_series(1,9) n WHERE c.ref<>'busy';
+            FROM chats c CROSS JOIN generate_series(1,9) n WHERE c.ref NOT IN ('busy','voices');
             INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned,is_deleted)
-            SELECT 1,-10,n,timestamp '2025-01-01'+n*interval '1 minute','lantern busy '||n,0,0,0
+            SELECT 1,-10,n,timestamp '2025-01-01'+n*interval '1 minute','lantern busy w'||n%200,0,0,0
             FROM generate_series(1,30000) n;
+            INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted)
+            SELECT 1,-12,n,timestamp '2025-01-01'+n*interval '1 hour',0,0,n%5/4 FROM generate_series(1,3000) n;
             INSERT INTO media(account_id,id,message_id,chat_id,downloaded)
-            SELECT account_id,'v'||chat_id||'_'||id,id,chat_id,1 FROM messages WHERE id%3=0 AND (id>100 OR chat_id=-10);
+            SELECT account_id,'v'||chat_id||'_'||id,id,chat_id,1 FROM messages WHERE id%3=0 AND (id>100 OR chat_id IN (-10,-12));
             INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
             SELECT account_id,chat_id,id,'old'||chat_id||'_'||id,1,now(),now() FROM messages WHERE id=104;
             INSERT INTO media_transcripts(account_id,media_id,text,status,requested_at,created_at)
@@ -591,6 +677,12 @@ mod tests {
         .await
         .unwrap();
         let refs = |refs| ChatScope::from_columns([], None, Some(refs), false);
+        // Longer than a short list, so it keeps the plan of an unlimited login.
+        let many: Vec<_> = (0..FEW)
+            .map(|n| format!("gone{n}"))
+            .chain(["quiet", "room2", "voices"].map(String::from))
+            .collect();
+        let many = json!(many).to_string();
         for (name, scope) in [
             ("main login", ChatScope::from_columns([], None, None, false)),
             (
@@ -599,6 +691,7 @@ mod tests {
             ),
             ("one chat", refs(r#"["quiet"]"#)),
             ("busy chat", refs(r#"["busy"]"#)),
+            ("voice chat", refs(r#"["voices"]"#)),
             ("private chat", refs(r#"["one2"]"#)),
             ("topics", refs(r#"["forum2"]"#)),
             // The upper copy shows when the lower one is not granted.
@@ -609,6 +702,7 @@ mod tests {
             ("several", refs(r#"["one","only2","quiet","forum2"]"#)),
             ("revoked", refs(r#"["gone"]"#)),
             ("one revoked", refs(r#"["gone","quiet"]"#)),
+            ("many", refs(&many)),
             ("empty", refs("[]")),
             ("unreadable", refs("not json")),
             (
@@ -648,8 +742,9 @@ mod tests {
                 .filter(|r| shown.contains(&(r.0.into(), r.1)))
                 .map(|r| (r.0, r.1, r.2))
                 .collect();
-            let chats = Chats::granted(db, &scope).await.unwrap();
-            assert_eq!(chats.is_some(), scope.allowed_chat_refs().is_some());
+            let chats = Chats::granted(db, &scope, "lantern").await.unwrap();
+            let refs = scope.allowed_chat_refs();
+            assert_eq!(chats.is_some(), refs.is_some_and(|r| r.len() <= FEW));
             let mut answers = Vec::new();
             for chats in [chats, None] {
                 let query = Search {
@@ -681,29 +776,122 @@ mod tests {
             let (keyed, plain) = answers.split_at(4);
             assert_eq!(keyed, plain, "{name}");
         }
-        // A small chat is read from the chat, not from every hit of the word.
-        let scope = refs(r#"["quiet"]"#);
+        // A chat is read from the chat, not from every hit of a common word:
+        // its messages for the text, its media for the transcripts.
+        let side = async |chat, word, hits| {
+            let refs = json!([chat]).to_string();
+            plan(db, pool, &refs, word, |query| {
+                format!("EXPLAIN {} SELECT * FROM {hits}", query.sides("", 5))
+            })
+            .await
+        };
+        let text = side("quiet", "lantern", "body_hits").await;
+        assert!(text.contains("chat_id = '-11'"), "{text}");
+        assert!(!text.contains("idx_messages_text_search"), "{text}");
+        let common = side("voices", "lantern", "voice_hits").await;
+        assert!(common.contains("chat_id = '-12'"), "{common}");
+        assert!(
+            !common.contains("idx_media_transcripts_text_search"),
+            "{common}"
+        );
+        // Only the found transcripts look up their message.
+        assert!(!common.contains("Seq Scan on messages"), "{common}");
+        // PostgreSQL can only choose well when it knows that one word is
+        // common and another one rare. It needs a hundred words for that.
+        let common = side("busy", "lantern", "body_hits").await;
+        let rare = side("busy", "before", "body_hits").await;
+        let expected = |plan: &str| -> u64 {
+            let (_, rows) = plan.split_once("rows=").unwrap();
+            rows.split_once(' ').unwrap().0.parse().unwrap()
+        };
+        assert!(expected(&common) > 10 * expected(&rare), "{common}\n{rare}");
+        // When the text alone reaches the cap, no transcript is read, for a
+        // short list of chats and for a long one.
+        let long: Vec<_> = (0..FEW)
+            .map(|n| format!("gone{n}"))
+            .chain(["busy".into()])
+            .collect();
+        for refs in [json!(["busy"]), json!(long)] {
+            let count = plan(db, pool, &refs.to_string(), "lantern", |query| {
+                format!("EXPLAIN ANALYZE {}", query.count_sql())
+            })
+            .await;
+            let mut transcripts = count.lines().filter(|l| l.contains("on media_transcripts"));
+            let first = transcripts.next().unwrap();
+            assert!(first.contains("never executed"), "{count}");
+            assert!(transcripts.all(|l| l.contains("never executed")), "{count}");
+        }
+
+        // These searches use no parallel workers, and the pooled connections
+        // keep their own setting.
+        sqlx::raw_sql(
+            "CREATE FUNCTION no_workers() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+                IF current_setting('max_parallel_workers_per_gather')<>'0' THEN
+                    RAISE 'parallel workers are allowed';
+                END IF;
+                RETURN true;
+            END $$;
+            ALTER TABLE media_versions RENAME TO media_versions_kept;
+            CREATE VIEW media_versions AS SELECT * FROM media_versions_kept WHERE no_workers();",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let scope = refs(r#"["forum2"]"#);
         let query = Search {
             pg: true,
             term: "lantern".into(),
             grants: Grants::from(&scope),
-            chats: Chats::granted(db, &scope).await.unwrap(),
-            transcripts: false,
+            chats: Chats::granted(db, &scope, "lantern").await.unwrap(),
+            transcripts: true,
             history: true,
         };
-        let chats = query.chats.as_ref().unwrap();
-        let sql = format!("EXPLAIN {} SELECT * FROM body_hits", query.sides("", 5));
-        let plan = scoped_query!(pg, (String,), sql, &query.term, query.grants)
-            .bind(&chats.accounts)
-            .bind(&chats.ids)
-            .fetch_all(pool)
+        assert_eq!(query.count(db).await.unwrap(), 9);
+        let page = Page {
+            limit: 4,
+            offset: 0,
+        };
+        for dense in [true, false] {
+            assert_eq!(query.rows(db, &page, dense).await.unwrap().len(), 5);
+        }
+        let workers: String = sqlx::query_scalar("SHOW max_parallel_workers_per_gather")
+            .fetch_one(pool)
             .await
             .unwrap();
-        let plan: Vec<_> = plan.into_iter().map(|line| line.0).collect();
-        assert!(
-            plan.iter()
-                .any(|line| line.contains("Index Cond") && line.contains("chat_id = '-11'")),
-            "{plan:#?}"
-        );
+        assert_ne!(workers, "0");
+        sqlx::raw_sql(
+            "DROP VIEW media_versions;
+            ALTER TABLE media_versions_kept RENAME TO media_versions;
+            DROP FUNCTION no_workers();",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // The plan of one statement of a search by a login with `refs`.
+    async fn plan(
+        db: &Database,
+        pool: &sqlx::PgPool,
+        refs: &str,
+        word: &str,
+        sql: impl Fn(&Search) -> String,
+    ) -> String {
+        let scope = ChatScope::from_columns([], None, Some(refs), false);
+        let query = Search {
+            pg: true,
+            term: word.into(),
+            grants: Grants::from(&scope),
+            chats: Chats::granted(db, &scope, word).await.unwrap(),
+            transcripts: true,
+            history: true,
+        };
+        let mut plan = scoped_query!(pg, (String,), sql(&query), query.words(), query.grants);
+        if let Some(chats) = &query.chats {
+            plan = plan.bind(&chats.accounts).bind(&chats.ids);
+        }
+        let plan = plan.fetch_all(pool).await.unwrap();
+        let lines: Vec<_> = plan.into_iter().map(|line| line.0).collect();
+        lines.join("\n")
     }
 }
