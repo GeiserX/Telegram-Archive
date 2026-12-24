@@ -337,6 +337,7 @@ Each item is fixed or answered before the cut-over. The numbers are stable: revi
 | 175 | The log lines about a stored or removed push subscription do not show the endpoint (`ta-viewer-events` `src/push.rs`). 9.16.2 prints its first 50 characters. | `telegram_archive/web/push.py:278`, `:298` at tag `v9.16.2` | changed on purpose |
 | 176 | A database outage closes `/ws/updates` with 1013. 4001 means that the session ended or lost access to a followed chat (`ta-viewer-events` `src/socket.rs`). | — | v10 only. Test: `ta-viewer-events: an_outage_closes_a_socket_with_try_again_later` |
 | 177 | Importing an export without a chat `name` into a chat that already has a name keeps the archived name (`ta-import` `src/importer.rs`, `name_chat`). 9.16.2 replaces a group's title with `Unknown`. | `telegram_archive/telegram_import.py:1082`, `:1125-1126` at tag `v9.16.2` | deliberate divergence. Tests: `ta-import: tests/streaming.rs: omitted_and_late_names_and_missing_chat_id`, `ta-import-store: tests/archive.rs: unchanged_text_advances_edit_time_without_versioning_or_dropping_metadata` |
+| 178 | While PostgreSQL does not answer, a password or share login waits up to 5 seconds, so that a login during a short restart still succeeds (`ta-viewer-access` `src/store.rs`, `Waits::first`). 9.16.2 answers at once when the connection is refused. SQLite logins wait up to `DATABASE_TIMEOUT`, as in 9.16.2. | `telegram_archive/web/main.py`, `login`, at tag `v9.16.2` | differs from 9.16.2 (kept) |
 
 ## Decisions (2026-12-13)
 
