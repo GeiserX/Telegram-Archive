@@ -788,13 +788,15 @@ mod tests {
         let text = side("quiet", "lantern", "body_hits").await;
         assert!(text.contains("chat_id = '-11'"), "{text}");
         assert!(!text.contains("idx_messages_text_search"), "{text}");
-        let common = side("voices", "lantern", "voice_hits").await;
-        assert!(common.contains("chat_id = '-12'"), "{common}");
+        // The chat has four transcripts, the archive eleven thousand hits.
+        let voice = side("quiet", "lantern", "voice_hits").await;
+        assert!(voice.contains("chat_id = '-11'"), "{voice}");
         assert!(
-            !common.contains("idx_media_transcripts_text_search"),
-            "{common}"
+            !voice.contains("idx_media_transcripts_text_search"),
+            "{voice}"
         );
         // Only the found transcripts look up their message.
+        let common = side("voices", "lantern", "voice_hits").await;
         assert!(!common.contains("Seq Scan on messages"), "{common}");
         // PostgreSQL can only choose well when it knows that one word is
         // common and another one rare. It needs a hundred words for that.
