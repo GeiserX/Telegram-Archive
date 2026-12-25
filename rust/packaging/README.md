@@ -77,3 +77,13 @@ The Linux upgrade job installs the published 9.14.2 package, then installs
 each candidate package over it. It also installs each one in an empty
 environment. The stable release workflow requires those jobs. It then uploads
 `telegram-archive` first and `archive-tg` second through Trusted Publishing.
+
+## Release downloads
+
+`release_archives.py build vX.Y.Z --out DIR dist/*.whl` checks the full set of
+wheels and packs each program for the GitHub Release page: `linux-amd64`,
+`linux-arm64`, `macos-amd64` and `macos-arm64` as `.tar.gz`, `windows-amd64` as
+`.zip`, and `checksums.txt`. It compiles nothing. Each archive keeps `_bin/`
+beside `web/`, because the program finds the viewer page only in that layout.
+`release_archives.py smoke ARCHIVE` unpacks one, migrates a temporary archive
+and opens the viewer.

@@ -1,0 +1,2 @@
+- Each GitHub Release now has the program as a download for Linux, macOS and Windows, with `checksums.txt`. No Docker or Python is needed. Keep the `_bin` and `web` folders of the archive together.
+- Every link in the release notes now opens the right page.
