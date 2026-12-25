@@ -2070,15 +2070,31 @@ async fn a_folder_that_refuses_a_file_is_named_once() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let bucket = format!("_shared/{}", &hex::encode(Sha256::digest([1, 2, 3]))[..2]);
-    for (locked, place) in [
-        ("", ""),
-        ("_shared", "/_shared"),
-        (bucket.as_str(), &format!("/{bucket}")),
-        ("44", ""),
+    // A first archive tells the name of the shared file.
+    let (_, _, dir, archive) = setup().await;
+    let mut client = Transport::new(vec![attachment(7, 71)]);
+    client.metadata = Some(metadata(71, None));
+    archive
+        .sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let mut shared = std::fs::read_dir(dir.path().join(&bucket)).unwrap();
+    let name = shared.next().unwrap().unwrap().file_name();
+    let in_bucket = format!("/{bucket}");
+    for (locked, place, short) in [
+        ("", "", false),
+        ("_shared", "/_shared", false),
+        (bucket.as_str(), in_bucket.as_str(), false),
+        // The empty file of a killed run is there and cannot be filled.
+        (bucket.as_str(), in_bucket.as_str(), true),
+        ("44", "", false),
     ] {
         let (_, _, dir, archive) = setup().await;
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(locked)).unwrap();
+        if short {
+            std::fs::write(root.join(locked).join(&name), b"").unwrap();
+        }
         let mode = |n| {
             std::fs::set_permissions(root.join(locked), std::fs::Permissions::from_mode(n)).unwrap()
         };
@@ -2111,7 +2127,7 @@ async fn a_folder_that_refuses_a_file_is_named_once() {
             [format!(
                 "ERROR - telegram_archive.telegram_backup - Error downloading media: I/O error (PermissionDenied) in {place}. This program runs as UID {uid}, and that user must be able to read and write this folder and its files."
             )],
-            "{locked}"
+            "{locked} {short}"
         );
     }
 }

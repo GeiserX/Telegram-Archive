@@ -393,7 +393,11 @@ mod tests {
             ),
             ("_shared/.download-x.part", format!("{}", shared.display())),
         ] {
-            let error = denied(&root.join(dir), system());
+            // One part at a time, so that Windows shows its own separator.
+            let path = dir
+                .split('/')
+                .fold(root.to_path_buf(), |p, part| p.join(part));
+            let error = denied(&path, system());
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             // The first folder named stays.
             let error = denied(root, error);

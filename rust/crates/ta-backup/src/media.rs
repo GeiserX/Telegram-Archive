@@ -852,10 +852,10 @@ impl Destination {
             if let Err(e) = stage.publish(&target)
                 && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
                 // 9.x fills an empty shared file, for example after a power cut.
-                && complete(&target, &stage.path()).is_err()
+                && let Err(late) = complete(&target, &stage.path())
             {
-                return Err(match e {
-                    Error::Denied(_) => e,
+                return Err(match (e, late) {
+                    (e @ Error::Denied(_), _) | (_, e @ Error::Denied(_)) => e,
                     _ => Error::Storage,
                 });
             }
