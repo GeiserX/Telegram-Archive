@@ -13,7 +13,7 @@ use jiff::tz::TimeZone;
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -111,22 +111,54 @@ fn os_error_type(e: &io::Error) -> &'static str {
     }
 }
 
+/// An open file, or a path that the first bytes open and empty, as in 9.x: an
+/// export that fails before them leaves the old content.
+struct Output<'a>(Option<fs::File>, &'a Path);
+
+impl Write for Output<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Some(file) => file,
+            none => none.insert(fs::File::create(self.1)?),
+        }
+        .write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn written<T>(
+    output: Output<'_>,
+    write: impl FnOnce(&mut BufWriter<Output<'_>>) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut out = BufWriter::new(output);
+    let result = write(&mut out)?;
+    out.flush()?;
+    Ok(result)
+}
+
 /// Write through a staging file, then publish it at `path`. The staging file is
 /// owner-only while it is written. A replaced file keeps its own mode and
-/// group; a new file gets 0o666 less the umask.
+/// group; a new file gets 0o666 less the umask. With `in_place`, an existing
+/// file takes the bytes itself where its folder takes no staging file or the
+/// file cannot be replaced, such as one that is mounted.
 fn atomic<T>(
     path: &Path,
     force: bool,
-    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<T>,
+    in_place: bool,
+    write: impl FnOnce(&mut BufWriter<Output<'_>>) -> io::Result<T>,
 ) -> io::Result<Result<T, Exists>> {
+    use io::ErrorKind as K;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let mut temp = staged(dir, ".part", 0o600)?;
-    let result = {
-        let mut out = BufWriter::new(temp.as_file_mut());
-        let result = write(&mut out)?;
-        out.flush()?;
-        result
+    let in_place = in_place && path.is_file();
+    let temp = match staged(dir, ".part", 0o600) {
+        Err(e) if in_place && matches!(e.kind(), K::PermissionDenied | K::ReadOnlyFilesystem) => {
+            return written(Output(None, path), write).map(Ok);
+        }
+        temp => temp?,
     };
+    let result = written(Output(Some(temp.as_file().try_clone()?), path), write)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -148,7 +180,17 @@ fn atomic<T>(
         temp.as_file().set_permissions(mode)?;
     }
     if force {
-        temp.persist(path).map_err(|e| e.error)?;
+        if let Err(mut e) = temp.persist(path) {
+            // A sticky folder refuses the rename and still takes a new file.
+            let kinds = [K::ResourceBusy, K::CrossesDevices, K::PermissionDenied];
+            if !in_place || !kinds.contains(&e.error.kind()) {
+                return Err(e.error);
+            }
+            let mut file = fs::File::options().write(true).open(path)?;
+            e.file.rewind()?;
+            file.set_len(0)?;
+            io::copy(e.file.as_file_mut(), &mut file)?;
+        }
     } else if let Err(e) = temp.persist_noclobber(path) {
         if e.error.kind() == io::ErrorKind::AlreadyExists {
             return Ok(Err(Exists));
@@ -328,7 +370,7 @@ impl ChatArgs {
             writeln!(stderr, "{exists}")?;
             return Ok(2);
         }
-        let result = atomic(&path, self.force, |out| {
+        let result = atomic(&path, self.force, false, |out| {
             let out = &mut Watched(out, stdout);
             if let Some(options) = &options {
                 HtmlExport {
@@ -441,10 +483,9 @@ impl BackupArgs {
                 if let Some(parent) = output.parent() {
                     fs::create_dir_all(parent).map_err(|e| at_output(e, output))?;
                 }
-                // An error of the archive or of its temporary copy is not
-                // about the output.
+                // An error of the archive is not about the output.
                 let mut unread = false;
-                let mut write = |out: &mut BufWriter<&mut fs::File>| {
+                let write = |out: &mut BufWriter<Output<'_>>| {
                     let mut refused = false;
                     let out = &mut Noted(out, &mut refused);
                     let count = backup::write_backup(source, &filters, out);
@@ -452,14 +493,9 @@ impl BackupArgs {
                     count
                 };
                 let count = if takes_bytes(output) {
-                    fs::File::create(output).and_then(|mut file| {
-                        let mut out = BufWriter::new(&mut file);
-                        let count = write(&mut out)?;
-                        out.flush()?;
-                        Ok(Ok(count))
-                    })
+                    written(Output(None, output), write).map(Ok)
                 } else {
-                    atomic(output, true, write)
+                    atomic(output, true, true, write)
                 }
                 .map_err(|e| if unread { e } else { at_output(e, output) })?
                 .map_err(|Exists| io::Error::from(io::ErrorKind::AlreadyExists))?;

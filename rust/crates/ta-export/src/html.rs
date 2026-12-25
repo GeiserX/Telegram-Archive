@@ -230,6 +230,7 @@ impl HtmlExport<'_> {
         let rows = source.messages(query, true)?;
         let rows = spool(
             crate::checked_rows(rows, Some(query.account_id), Some(query.chat_id)),
+            false,
             |_| {},
         )?;
         let (title, safe) = export_names(chat);

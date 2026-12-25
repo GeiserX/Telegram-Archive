@@ -562,32 +562,157 @@ fn an_output_that_is_a_link_is_followed() {
     assert_eq!(left, 6);
 }
 
+/// 9.x reads the archive before it opens the output, so a failed export leaves
+/// the file behind a link as it was and creates no missing one.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_archive_leaves_the_file_behind_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        error: Some(io::ErrorKind::PermissionDenied),
+        ..Default::default()
+    };
+    let old = dir.path().join("old");
+    fs::write(&old, "previous").unwrap();
+    for target in ["old", "missing"] {
+        let link = dir.path().join(format!("to-{target}"));
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let expected = (1, "Export failed: permission denied\n".into());
+        assert_eq!(save(&mut db, &link), expected, "{target}");
+    }
+    assert_eq!(fs::read(&old).unwrap(), b"previous");
+    assert!(!dir.path().join("missing").exists());
+}
+
+/// 9.x writes into the file, so the folder needs no write permission. Only an
+/// existing file is written this way, and `export-chat` never writes so.
+#[cfg(unix)]
+#[test]
+fn a_file_in_a_folder_that_takes_no_new_file_is_written() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let output = dir.path().join("out.json");
+    fs::write(&output, "previous").unwrap();
+    mode(&output, 0o640);
+    mode(dir.path(), 0o555);
+    if tempfile::tempfile_in(dir.path()).is_ok() {
+        return; // The superuser may write everywhere.
+    }
+    let before = output.metadata().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        error: Some(io::ErrorKind::PermissionDenied),
+        ..Default::default()
+    };
+    let previous = || assert_eq!(fs::read(&output).unwrap(), b"previous");
+    let unread = (1, "Export failed: permission denied\n".into());
+    assert_eq!(save(&mut db, &output), unread);
+    previous();
+    db.error = None;
+    let chat = ["--chat", "abc", "-o", output.to_str().unwrap(), "--force"];
+    assert_eq!(run(&mut db, &chat).2, "Export failed: PermissionError\n");
+    previous();
+    let denied = |path: &std::path::Path| {
+        let path = path.display();
+        (
+            1,
+            format!("Export failed: Permission denied (os error 13): '{path}'\n"),
+        )
+    };
+    mode(&output, 0o440);
+    assert_eq!(save(&mut db, &output), denied(&output));
+    previous();
+    mode(&output, 0o640);
+    let new = dir.path().join("new.json");
+    assert_eq!(save(&mut db, &new), denied(&new));
+    let (code, err) = save(&mut db, &output);
+    assert_eq!(code, 0, "{err}");
+    let text = fs::read_to_string(&output).unwrap();
+    assert!(serde_json::from_str::<Value>(&text).is_ok());
+    let after = output.metadata().unwrap();
+    assert_eq!(
+        (after.ino(), after.mode()),
+        (before.ino(), before.mode()),
+        "the file itself is written"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    mode(dir.path(), 0o755);
+}
+
+/// Runs `test` again with files that cannot grow past `blocks`. True in that run.
+#[cfg(unix)]
+fn limited(test: &str, blocks: u32, temporary: Option<&str>) -> bool {
+    let limited = "TA_TEST_LIMITED_FILES";
+    if std::env::var_os(limited).is_some() {
+        return true;
+    }
+    let mut run = std::process::Command::new("sh");
+    let script = format!(r#"trap "" XFSZ && ulimit -f {blocks} && exec "$0" "$@""#);
+    run.args(["-c", &script])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", test])
+        .env(limited, "1");
+    if let Some(folder) = temporary {
+        run.env("TMPDIR", folder);
+    }
+    let run = run.output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && out.contains("1 passed"),
+        "{out}{err}"
+    );
+    false
+}
+
+/// 9.x needs no temporary folder for this export, so one that is full or
+/// missing must not fail it. The output is a pipe, which has no size limit.
+#[cfg(unix)]
+#[test]
+fn a_full_or_missing_temporary_folder_does_not_stop_the_export() {
+    let test = "a_full_or_missing_temporary_folder_does_not_stop_the_export";
+    // The first takes one part of the copy at least and never all of it.
+    let full = limited(test, 3000, None);
+    if !full {
+        limited(test, 3000, Some("/missing"));
+        return;
+    }
+    let pipe = PathBuf::from(format!("/tmp/ta-export-{}", std::process::id()));
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || fs::read(pipe).unwrap()
+    });
+    let mut db = Fixture {
+        messages: (1..=7)
+            .map(|id| json!({"id":id,"account_id":1,"chat_id":-3,"text":id.to_string().repeat(700_000)}))
+            .collect(),
+        ..Default::default()
+    };
+    let (code, err) = save(&mut db, &pipe);
+    fs::remove_file(&pipe).unwrap();
+    assert_eq!(code, 0, "{err}");
+    let got: Value = serde_json::from_slice(&reader.join().unwrap()).unwrap();
+    assert_eq!(got["statistics"]["total_messages"], 7);
+    assert!(got["messages"] == json!(db.messages), "rows differ");
+}
+
 /// A disk that takes no more bytes, without a full disk: the system refuses to
 /// let a file of this process grow past a limit. A large export fails while it
-/// is written and a small one when its buffer is flushed.
+/// is written and a small one when its buffer is flushed. The old file stays.
 #[cfg(unix)]
 #[test]
 fn an_output_that_cannot_grow_is_named() {
-    let test = "an_output_that_cannot_grow_is_named";
-    let limited = "TA_TEST_LIMITED_FILES";
-    if std::env::var_os(limited).is_none() {
-        let run = std::process::Command::new("sh")
-            .args(["-c", r#"trap "" XFSZ && ulimit -f 1 && exec "$0" "$@""#])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture", test])
-            .env(limited, "1")
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&run.stdout);
-        let err = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            run.status.success() && out.contains("1 passed"),
-            "{out}{err}"
-        );
+    if !limited("an_output_that_cannot_grow_is_named", 1, None) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.json");
+    fs::write(&output, "previous").unwrap();
     for size in [20_000, 3_000] {
         let mut db = Fixture {
             chats: vec![json!({"id":-3,"title":"x".repeat(size)})],
@@ -605,16 +730,8 @@ fn an_output_that_cannot_grow_is_named() {
             "{size}"
         );
     }
-    // The temporary copy of the messages is not the output.
-    let mut db = Fixture {
-        messages: vec![json!({"id":1,"account_id":1,"chat_id":-3,"text":"x".repeat(200_000)})],
-        ..Default::default()
-    };
-    assert_eq!(
-        save(&mut db, &output),
-        (1, "Export failed: File too large (os error 27)\n".into())
-    );
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(fs::read(&output).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[cfg(unix)]
