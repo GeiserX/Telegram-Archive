@@ -28,6 +28,8 @@ class TestViewerSurfaces:
         body = html[html.index("const mediaPlaceholder = (msg) => {") :]
         body = body[: body.index("\n                }\n")]
         assert "const reason = t(MISSING_REASONS[kind])" in body
+        # The status window counts the skipped rows too.
+        assert "statusData.media.skipped" in html
 
 
 class TestNoDownloadSessionKeepsTheReason:
