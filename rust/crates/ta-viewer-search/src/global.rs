@@ -863,14 +863,6 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-            let one = refs(r#"["only1"]"#);
-            assert!(
-                Chats::granted(db, &one, "x")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .few_media
-            );
             let chats = Chats::granted(db, &two, "lantern").await.unwrap();
             assert_eq!(chats.as_ref().unwrap().few_media, few, "{files}");
             let query = Search {
@@ -887,6 +879,17 @@ mod tests {
             assert_eq!(answer.0, answer.1.len() as i64);
             assert_eq!(before.get_or_insert_with(|| answer.clone()), &answer);
         }
+        // This chat alone is now over the limit too.
+        sqlx::query(
+            "INSERT INTO media(account_id,id,message_id,chat_id,downloaded)
+             SELECT 1,'more'||n,101,-6,1 FROM generate_series(1,$1) n",
+        )
+        .bind(FEW_MEDIA as i64)
+        .execute(pool)
+        .await
+        .unwrap();
+        let one = Chats::granted(db, &refs(r#"["only1"]"#), "x").await;
+        assert!(one.unwrap().unwrap().few_media);
         // When the text alone reaches the cap, no transcript is read, for a
         // short list of chats and for a long one.
         let long: Vec<_> = (0..FEW)
