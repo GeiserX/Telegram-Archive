@@ -143,3 +143,30 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/writer.log"
           cargo test --locked --manifest-path rust/Cargo.toml -p ta-merge --test backends postgres_target_ -- --ignored | tee "$RUNNER_TEMP/merge.log"
           grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/merge.log"
+      - name: Verify settings and database identity without modifying an archive
+        working-directory: .
+        run: |
+          pg_bin=$(pg_config --bindir)
+          export PATH="$pg_bin:$PATH"
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
+          export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
+          export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
+          bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
+          python -m unittest -v rust.parity.upgrade.test_v10_config
+      - name: Browse a generated archive and play its attachments
+        working-directory: .
+        env:
+          CHROME_CHANNEL: chrome
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db --bin telegram-archive-viewer
+          rust/target/debug/generate-dummy-db --data-dir "$RUNNER_TEMP/sample"
+          npm ci --ignore-scripts --prefix rust/parity/browser
+          python rust/parity/browser/demo.py "$RUNNER_TEMP/sample" "$RUNNER_TEMP/screens" rust/target/debug/telegram-archive-viewer
+      - name: Keep the dark-mode screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-dark
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: warn
+          retention-days: 7

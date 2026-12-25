@@ -20,7 +20,7 @@ repos:
         args: [--maxkb=500]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    # Keep in step with the ruff version in uv.lock, which is what CI runs.
+    # Keep in step with the version in .github/workflows/lint.yml.
     rev: v0.17.8
     hooks:
       - id: ruff
