@@ -1,0 +1,66 @@
+{
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Sergio Fernández",
+    "email": "sergio@geiser.cloud",
+    "description": "Independent open source developer. I created Archive-TG in 2025 and maintain it. I have also maintained genieacs-container, a Docker image and Helm chart for the GenieACS device management server, since 2019. I publish as GeiserX on GitHub.",
+    "webpageUrl": {
+      "url": "https://github.com/GeiserX"
+    }
+  },
+  "projects": [
+    {
+      "guid": "archive-tg",
+      "name": "Archive-TG",
+      "description": "Archive-TG backs up Telegram accounts to a machine the user hosts. It saves messages, media, edits and deletions to SQLite or PostgreSQL on the user's own disk. A web viewer lets people read and search the archive, and the viewer never talks to Telegram.\n\nTelegram Desktop's own export is a one-off file, without earlier versions or deleted messages. Archive-TG runs on a schedule, keeps both, and can import that export too. People can keep a full record of their conversations without giving it to another company.\n\nThe project started in November 2025 as Telegram Archive. In December 2026 it has 274 GitHub stars, 52 forks and code from 19 outside contributors. Docker Hub counts about 238,000 pulls across its two images. It runs on amd64 and arm64 with Docker, or from pip, and the licence is GPL-3.0-or-later.",
+      "webpageUrl": {
+        "url": "https://github.com/GeiserX/Archive-TG"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/GeiserX/Archive-TG"
+      },
+      "licenses": ["spdx:GPL-3.0-or-later"],
+      "tags": ["backup", "archiving", "telegram", "self-hosted", "privacy", "data", "database"]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank",
+        "type": "bank",
+        "address": "",
+        "description": "Bank transfer. I send the account details privately to a funder."
+      },
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/GeiserX",
+        "description": "GitHub Sponsors, for one-time or monthly support."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "maintenance-year",
+        "status": "active",
+        "name": "One year of maintenance",
+        "description": "Pays for maintainer time over one year: fixes and releases, support for users, and review of outside contributions. It also pays for three items on the public roadmap: encrypting the Telegram session file on disk, checking saved media by checksum, and importing backups made by other Telegram backup tools.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": ["bank"]
+      },
+      {
+        "guid": "any-amount",
+        "status": "active",
+        "name": "Support in any amount",
+        "description": "Goes to the same maintenance work.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "other",
+        "channels": ["github-sponsors"]
+      }
+    ]
+  }
+}
