@@ -6,7 +6,7 @@ Start with the newest section that applies to you. Save a recovery point before 
 
 ### What changed { #changes-100 }
 
-Archive-TG (formerly Telegram Archive) keeps your existing archive folders, database schema and Telegram API settings. The Docker image names did not change: change only the tags, and keep the same folders. To get 10.0, use the `10` or `10.0.0` tag, because `latest` [stays on 9.x at first](#image-tags). We recommend one change to the mounts: give the viewer only the archive folder, because the 9.x Compose file also gave it your Telegram logins. [Step 3](#settings-100) shows how. The 9.x command aliases retire in v11.
+Archive-TG (formerly Telegram Archive) keeps your existing archive folders, database schema and Telegram API settings. The Docker image names did not change: change only the tags, and keep the same folders. To get 10.x, use the `10` tag. The [`latest` tag](#image-tags) is now 10.x too, so set `9` if you are not ready. We recommend one change to the mounts: give the viewer only the archive folder, because the 9.x Compose file also gave it your Telegram logins. [Step 3](#settings-100) shows how. The 9.x command aliases retire in v11.
 
 On PyPI the package is still `telegram-archive`. It holds the native program, both command names and the `telegram_archive` import. The new package `archive-tg` only installs it. [Upgrade in place](#upgrading-a-pip-install) or use a fresh environment.
 
@@ -73,7 +73,7 @@ A few results differ on unusual archives.
 
 ### Unraid { #unraid-100 }
 
-Unraid keeps the saved template of each installed container, so the new Community Applications templates (pinned to `:9`) only change new installs. An existing install keeps its own tag. `:latest` stays on 9.x at first and moves to 10.x later, so set one of these tags to choose the moment yourself.
+Unraid keeps the saved template of each installed container, so the new Community Applications templates (pinned to `:9`) only change new installs. An existing install keeps its own tag. `:latest` is now 10.x, so the next update of a container on `:latest` installs 10.x. Set one of these tags to choose the moment yourself.
 
 - To stay on 9.x: open **Docker**, click the container, choose **Edit**, and set **Repository** to `drumsergio/telegram-archive:9` for the archiver and `drumsergio/telegram-archive-viewer:9` for every viewer.
 - To move to 10.0: set both to `:10` the same way, after you follow the steps below.
@@ -392,7 +392,7 @@ docker compose exec telegram-backup alembic current
 | `10.0` | The latest stable 10.0.x release. |
 | `9` | The latest stable 9.x release. 9.x is the Python maintenance and rollback line for people who are moving from 9.x. It gets critical and security fixes only, and no new features. We have not set an end date and promise none. For a rollback, use the exact release you recorded. |
 | `edge` | A test build from the main branch. |
-| `latest` | The latest stable 9.x release for now. It moves to 10.x later, so use `10` or `10.0.0` to get 10.0. Candidates and manual rebuilds leave this tag unchanged. |
+| `latest` | The latest stable 10.x release. Use `9` to stay on 9.x. Candidates and manual rebuilds leave this tag unchanged. |
 | `dev` | A manually published test image for `linux/amd64` only. |
 
 ## Upgrading a pip install

@@ -5,9 +5,9 @@ import os
 import re
 import subprocess
 
-# The major that owns `latest`. 10.0 is new, so `latest` stays on 9.x at first.
+# The major that owns `latest`. The 9.x branch holds the same constant.
 # RENAME-CHECKLIST.md lists the steps for moving it.
-LATEST_MAJOR = 9
+LATEST_MAJOR = 10
 
 NUMBER = r"(0|[1-9][0-9]*)"
 STABLE = re.compile(rf"refs/tags/v{NUMBER}\.{NUMBER}\.{NUMBER}")
