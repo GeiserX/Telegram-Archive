@@ -25,15 +25,7 @@ jobs:
           persist-credentials: false
       - name: Test locked Rust workspace and media encoders
         shell: bash
-        env:
-          REPUBLISH: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
         run: |
-          # A manual republish of a historical Python release builds that
-          # checkout's original Dockerfiles and runs its Python suite.
-          if [[ "$REPUBLISH" == true ]] && ! grep -q '^FROM rust:' Dockerfile; then
-            echo 'Rebuilding a pre-cutover Python release.'
-            exit 0
-          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
           rustup update stable --no-self-update

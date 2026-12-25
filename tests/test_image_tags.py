@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import subprocess
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -407,7 +406,7 @@ def test_publish_workflow_shape(publish):
     build_job, promote = workflow.split("  promote:\n", 1)
     assert "concurrency:" not in build_job
     assert "digest: ${{ steps.build.outputs.digest }}" in build_job
-    assert build_job.index("ref: ${{ needs.test.outputs.resolved_sha }}") < build_job.index("id: meta")
+    assert build_job.index("ref: ${{ needs.resolve.outputs.resolved_sha }}") < build_job.index("id: meta")
     assert "needs: build-and-push" in promote
     assert "DIGEST: ${{ needs.build-and-push.outputs.digest }}" in promote
     role = "viewer" if name.endswith("viewer") else "backup"
@@ -416,9 +415,8 @@ def test_publish_workflow_shape(publish):
     assert promote.index("release_aliases.py)") < promote.index("imagetools create")
     # Read-backs carry the digest; a raw read-back has none to compare.
     assert "inspect --raw" not in workflow
-    if role == "viewer" and "      - 'telegram_archive/config.py'" in build_job:
-        for source in ("telegram_archive/status.py", "scripts/healthcheck_viewer.py"):
-            assert f"      - '{source}'" in build_job.split("jobs:", 1)[0]
+    if role == "viewer":
+        assert "      - 'web/**'\n" in workflow.split("jobs:", 1)[0]
     assert workflow.index("Verify every pushed tag") < workflow.index("Promote the verified digest")
 
 
@@ -443,7 +441,7 @@ def test_each_architecture_builds_on_its_own_runner_without_a_tag(workflow):
     assert push.count("scope=publish-${{ matrix.arch }}") == 2
     # Both jobs read one set of tag rules.
     assert "- &metadata\n" in build and "- *metadata\n" in join
-    assert "needs: [test, build]\n" in join
+    assert "needs: [resolve, build]\n" in join
 
 
 def run_join(workflow, tmp_path, digests, tags):
@@ -528,19 +526,23 @@ def test_both_publish_workflows_share_the_registry_steps():
         "v9.14",
         "9.14.2",
         "v9.14.2",
+        "v9.99.0-rc.1",
+        "v08.0.0",
+        "v10.0.0",
         "v10.0.0-rc.1",
         "v10.0.0-rc.1.build-7",
+        "v11.2.3",
     ],
 )
 def test_manual_dispatch_versions(workflow, tag, tmp_path):
-    resolve = workflow.split("id: resolve\n", 1)[1].split("run: |\n", 1)[1].split("\n      - uses:", 1)[0]
+    resolve = run_block(workflow, "id: resolve\n")
     resolve = resolve.replace("${{ github.repository }}", "owner/repo").replace("${{ github.sha }}", "main")
     git = tmp_path / "git"
     git.write_text('#!/bin/sh\necho "abc\trefs/tags/$DISPATCH_TAG^{}"\n')
     git.chmod(0o755)
     output = tmp_path / "output"
     result = subprocess.run(
-        ["/bin/bash", "-eu", "-c", textwrap.dedent(resolve)],
+        ["/bin/bash", "-eu", "-c", resolve],
         env={
             "DISPATCH_TAG": tag,
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
@@ -550,10 +552,13 @@ def test_manual_dispatch_versions(workflow, tag, tmp_path):
         text=True,
         capture_output=True,
     )
-    if tag in {"v9.14.2", "v10.0.0-rc.1", "v10.0.0-rc.1.build-7"}:
+    if tag.startswith(("v10.", "v11.")):
         assert result.returncode == 0 and output.read_text().strip() == "sha=abc"
-    else:
-        assert result.returncode == 1 and "Choose a version tag" in result.stdout
+        return
+    # The 9.x images are built from Python, which only release/9.x has.
+    old = tag in {"v9.14.2", "v9.99.0-rc.1", "v08.0.0"}
+    assert result.returncode == 1 and not output.exists()
+    assert ("from release/9.x" if old else "Choose a version tag") in result.stdout
 
 
 DEV = (WORKFLOWS / "docker-publish-dev.yml").read_text(encoding="utf-8")

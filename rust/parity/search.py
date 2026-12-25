@@ -1,14 +1,20 @@
-"""Compare the Rust search builder with the Python reference from the repository root."""
+"""Compare the Rust search builder with the released Python one.
 
+TA_PYTHON_REFERENCE names a checkout of Python 9.14.2. Only its search module
+is loaded, so no packages are needed. Use Python 3.14, as 9.14.2 did: the
+Unicode tables differ between Python versions.
+"""
+
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(os.environ["TA_PYTHON_REFERENCE"]).resolve() / "telegram_archive/db"))
 
-from telegram_archive.db.fts import PG_TSQUERY_FROM_SEARCH, fts_match_query, search_has_words  # noqa: E402
+from fts import PG_TSQUERY_FROM_SEARCH, fts_match_query, search_has_words  # noqa: E402
 
 
 def cases():

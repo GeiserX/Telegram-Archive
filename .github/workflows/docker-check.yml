@@ -14,13 +14,9 @@ on:
       - '.github/workflows/rust-images.yml'
       - '.github/workflows/docker-check.yml'
       - 'Dockerfile'
-      - 'requirements.txt'
       - 'pyproject.toml'
-      - 'uv.lock'
-      - 'scripts/**'
-      - 'telegram_archive/**'
+      - 'scripts/prepare_viewer_rollback.py'
       - 'web/**'
-      - 'src/**'
       - '.github/workflows/docker-publish*.yml'
       - '.github/workflows/native-release.yml'
 
@@ -74,11 +70,14 @@ jobs:
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
             --file Dockerfile --target viewer --tag "$VIEWER" .
           chmod -R go+rX web/{templates,static}
-      - name: Build Python rollback images on the same architecture
+      # Pinned by digest: the last 9.x release, which people roll back to.
+      - name: Fetch the published 9.16.2 images for the rollback check
         run: |
-          docker buildx build --platform "linux/$ARCH" --load --target python-rollback \
-            --file Dockerfile --tag "$BACKUP-rollback" .
-          docker buildx build --platform "linux/$ARCH" --load --target python-viewer-rollback \
-            --file Dockerfile --tag "$VIEWER-rollback" .
+          backup=drumsergio/telegram-archive@sha256:76f1c96cc81c1b16f2b1b744fd668d266a56b568b60d1d73dc006593b807b916
+          viewer=drumsergio/telegram-archive-viewer@sha256:8daf8737c1647b559c7392af778f3eb75980e60a7ef4c991c976388a515fc94b
+          docker pull --platform "linux/$ARCH" "$backup"
+          docker pull --platform "linux/$ARCH" "$viewer"
+          docker tag "$backup" "$BACKUP-rollback"
+          docker tag "$viewer" "$VIEWER-rollback"
       - name: Check native images, migration and Python recovery on separate copies
         run: bash rust/docker/smoke.sh --rollback

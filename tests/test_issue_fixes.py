@@ -345,16 +345,15 @@ class TestDockerDefaultCommand(unittest.TestCase):
     container that exited at once with nothing that looked like an error.
     """
 
-    def _default_cmd(self, stage="backup"):
+    def _default_cmd(self):
         import json
         import pathlib
 
         dockerfile = pathlib.Path(__file__).parent.parent / "Dockerfile"
         contents = dockerfile.read_text(encoding="utf-8")
-        target, _, remaining = contents.split(f" AS {stage}\n", 1)[1].partition("\nFROM ")
-        if stage == "backup":
-            self.assertFalse(remaining, "Native must be the default build target")
-            self.assertIn('ENTRYPOINT ["/usr/local/bin/start-archive"]', target)
+        target, _, remaining = contents.split(" AS backup\n", 1)[1].partition("\nFROM ")
+        self.assertFalse(remaining, "backup must be the default build target")
+        self.assertIn('ENTRYPOINT ["/usr/local/bin/start-archive"]', target)
         cmd_lines = [line for line in target.splitlines() if line.startswith("CMD ")]
         # HEALTHCHECK's own CMD is indented, so only the image default matches.
         self.assertEqual(len(cmd_lines), 1, "Dockerfile must declare exactly one default CMD")
@@ -362,11 +361,3 @@ class TestDockerDefaultCommand(unittest.TestCase):
 
     def test_default_command_runs_the_scheduler(self):
         self.assertEqual(self._default_cmd(), ["archive-tg", "schedule"])
-        self.assertEqual(self._default_cmd("python-rollback"), ["python", "-m", "telegram_archive", "schedule"])
-
-    def test_default_command_is_a_subcommand_the_cli_still_has(self):
-        """Renaming or dropping the subcommand must fail here, not in a user's log."""
-        from telegram_archive.__main__ import create_parser
-
-        args = create_parser().parse_args(self._default_cmd("python-rollback")[3:])
-        self.assertEqual(args.command, "schedule")

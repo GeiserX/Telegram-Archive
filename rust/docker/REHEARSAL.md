@@ -203,9 +203,7 @@ For a Docker deployment, repeat the rehearsal on Linux amd64 and arm64.
 Use an isolated host with UID 1000, local Docker and both recorded Python
 images already loaded for that platform. Allow only local container traffic
 and loopback for the published viewer port. Keep the same shell and synthetic
-files. The example uses the pinned images. For a checkout that includes
-`python-rollback` stages, repeat on fresh copies with the local tags built
-from `Dockerfile` using `--target python-rollback` and `--target python-viewer-rollback`.
+files. The example uses the pinned images.
 Leave the backup entrypoint and the viewer command intact.
 
 ```bash

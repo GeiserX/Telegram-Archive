@@ -119,7 +119,6 @@ jobs:
         with:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv sync --locked --extra dev --no-install-project
       - name: Use local PostgreSQL tools
         run: |
           pg_bin=$(pg_config --bindir)
@@ -142,7 +141,7 @@ jobs:
         run: |
           reference="$RUNNER_TEMP/python-9.14.2"
           mkdir "$reference"
-          git archive 47ba67af12a1dfc44c9a6dc0ea8549036fdb1d82 telegram_archive scripts tests pyproject.toml |
+          git archive 47ba67af12a1dfc44c9a6dc0ea8549036fdb1d82 telegram_archive scripts tests pyproject.toml uv.lock |
             tar -x -C "$reference"
           mkdir "$reference/rust"
           cp -R rust/parity "$reference/rust/"
@@ -154,12 +153,15 @@ jobs:
           # compare.py reads V10_COLUMNS from the ta-db list when it imports.
           mkdir -p "$reference/rust/crates/ta-db/tests"
           cp rust/crates/ta-db/tests/parity.py "$reference/rust/crates/ta-db/tests/"
+          # The packages 9.14.2 was released with, from its own lock file.
+          uv sync --project "$reference" --locked --extra dev --no-install-project
       - name: Seed in each released image and compare the upgrades
         run: |
           read -ra tags <<< "$SHARD_TAGS"
           mapfile -t source_pins < <(jq -r 'to_entries[] | "--source-commit=\(.key)=\(.value)"' "$SHARD_DIR/trust.json")
           set +e
-          uv run --no-sync python -m rust.parity.upgrade.images \
+          python -m rust.parity.upgrade.images \
+            --python "$RUNNER_TEMP/python-9.14.2/.venv/bin/python" \
             --rust "$RUNNER_TEMP/bin/telegram-archive" \
             --viewer "$RUNNER_TEMP/bin/telegram-archive-viewer" \
             --reference "$RUNNER_TEMP/python-9.14.2" \

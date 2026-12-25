@@ -135,7 +135,7 @@ class TestHeartbeatLoop:
 
 
 class TestImageWiring:
-    def test_each_native_and_rollback_target_has_its_own_healthcheck(self):
+    def test_each_target_has_its_own_healthcheck(self):
         dockerfile = (REPO / "Dockerfile").read_text()
 
         def target(stage):
@@ -143,9 +143,6 @@ class TestImageWiring:
             assert section.count("HEALTHCHECK ") == 1, stage
             return section
 
-        assert "healthcheck_backup.py" in target("python-rollback")
-        assert "COPY scripts/healthcheck_viewer.py" in target("python-viewer-rollback")
-        assert 'CMD ["python3", "/app/scripts/healthcheck_viewer.py"]' in target("python-viewer-rollback")
         assert 'CMD ["archive-tg", "check-health"]' in target("backup")
         assert 'CMD ["/usr/local/bin/check-viewer"]' in target("viewer")
         assert 'CMD ["archive-tg", "viewer"]' in target("viewer")
