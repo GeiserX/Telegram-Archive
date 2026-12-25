@@ -532,7 +532,7 @@ impl Drop for Lease {
 }
 
 pub(crate) struct Store {
-    db: Mutex<SqliteConnection>,
+    pub(super) db: Mutex<SqliteConnection>,
     defer_login: AtomicBool,
     /// Opened, not created: its key may be the only one of a login, also when
     /// no start has checked it yet, as after an import.

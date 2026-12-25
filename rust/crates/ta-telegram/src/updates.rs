@@ -3174,13 +3174,16 @@ mod tests {
                 }
                 listener.ack().await.unwrap();
                 if crash == Crash::DuringCheck {
+                    let store = listener.store.clone().unwrap();
+                    let busy = store.db.lock().await;
                     let mut batch = pin!(tokio::task::unconstrained(listener.batch()));
                     let mut asked = pin!(asked.notified());
                     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     assert!(batch.as_mut().poll(&mut cx).is_pending());
-                    // It reads the journal now. No other task runs before the
+                    // It waits to read the journal. No other task runs before the
                     // crash, so the writer never sees this update.
                     tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
+                    drop(busy);
                     let end = std::time::Instant::now() + limit;
                     while batch.as_mut().poll(&mut cx).is_pending()
                         && asked.as_mut().poll(&mut cx).is_pending()
