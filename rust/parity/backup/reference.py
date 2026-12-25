@@ -63,7 +63,10 @@ class Traffic:
 
     def message(self, item):
         post = isinstance(self.peer, types.Channel) and self.peer.broadcast
-        if item.get("out"):
+        if item.get("anonymous"):
+            # An anonymous group admin: no from_id and no sender entity (#862).
+            sender = None
+        elif item.get("out"):
             sender = self.owner
         elif post or isinstance(self.peer, types.User):
             sender = self.peer
@@ -120,10 +123,11 @@ class Traffic:
         msg = types.Message(
             id=item["id"],
             peer_id=utils.get_peer(self.peer),
-            from_id=None if post else utils.get_peer(sender),
+            from_id=None if post or sender is None else utils.get_peer(sender),
             post=post,
             date=date,
-            out=sender is self.owner,
+            out=bool(item.get("out")),
+            post_author=item.get("post_author"),
             message=item["text"],
             media=media,
             rich_message=rich,

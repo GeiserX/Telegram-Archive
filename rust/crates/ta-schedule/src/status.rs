@@ -1,8 +1,7 @@
 //! Shared viewer snapshot and CLI health checks. No raw update data is returned.
-use crate::cron::{Cron, CronError};
+use crate::cron::{Cron, CronError, Zone};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
-use chrono_tz::Tz;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -170,7 +169,7 @@ pub fn heartbeat_fresh(
     now: DateTime<Utc>,
     max_age: Duration,
 ) -> bool {
-    modified.is_some_and(|t| now - t < max_age)
+    modified.is_some_and(|t| t <= now && now - t < max_age)
 }
 
 /// Use file metadata so a stale file with plausible contents cannot pass.
@@ -180,8 +179,9 @@ pub fn heartbeat_file_fresh(
     max_age: Duration,
 ) -> bool {
     let modified = std::fs::metadata(path)
-        .and_then(|m| m.modified())
         .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
         .map(DateTime::from);
     heartbeat_fresh(modified, now, max_age)
 }
@@ -190,7 +190,7 @@ pub fn health_problems(
     status: &Status,
     schedule: &str,
     now: DateTime<Utc>,
-    zone: Tz,
+    zone: impl Into<Zone>,
     listener_accounts: usize,
 ) -> Result<Vec<String>, HealthError> {
     let trigger = Cron::parse(schedule, zone)?;
@@ -315,7 +315,7 @@ pub fn format_status(status: &Status, problems: &[String]) -> String {
     }
     let m = &status.media;
     lines.push(format!(
-        "  Media files:          {} downloaded, {} pending, {} exhausted, {} skipped",
+        "  Media rows:           {} downloaded, {} pending, {} exhausted, {} skipped",
         m.downloaded, m.pending, m.exhausted, m.skipped
     ));
     let backend = match status.database.backend {

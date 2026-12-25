@@ -1,5 +1,6 @@
-use crate::db::{Sql, Stamp, Tx, checked, civil, execute, rows};
+use crate::db::{Sql, Tx, checked, civil, execute, from_civil, rows};
 use chrono::NaiveDateTime;
+use ta_db::clean;
 use ta_import::{ChatKey, media::Media};
 
 // Pending backup rows can have no path, filename, type or size. They must
@@ -16,17 +17,32 @@ type Row = (
     Option<i32>,
     i32,
     Option<NaiveDateTime>,
+    Option<String>,
 );
 
 pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<Media>> {
     let found: Vec<Row> = rows!(tx, fetch_all,
-        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date
+        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date,
+            content_hash
          FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id",
          checked::<_, i32>(key.account_id)?, key.chat_id, message_id);
     found
         .into_iter()
         .map(
-            |(id, kind, name, path, size, mime_type, width, height, duration, downloaded, date)| {
+            |(
+                id,
+                kind,
+                name,
+                path,
+                size,
+                mime_type,
+                width,
+                height,
+                duration,
+                downloaded,
+                date,
+                hash,
+            )| {
                 Ok(Media {
                     id,
                     message_id,
@@ -40,13 +56,22 @@ pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<
                     duration: duration.map(checked).transpose()?,
                     downloaded: downloaded != 0,
                     download_date: date.map(civil).transpose()?,
+                    content_hash: hash,
                 })
             },
         )
         .collect()
 }
 
-pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<bool> {
+/// `seen` is the row as the import read it, for a refresh or for new bytes
+/// over a file that was reusable then. It must still be the archived row.
+pub(super) async fn publish(
+    tx: &mut Tx,
+    key: ChatKey,
+    row: &Media,
+    mode: Write,
+    seen: Option<&Media>,
+) -> Sql<bool> {
     let account: i32 = checked(key.account_id)?;
     // SQLite holds BEGIN IMMEDIATE. On PostgreSQL backup's foreign key
     // takes a key-share lock on this message when inserting its media.
@@ -73,7 +98,39 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<bool>
     if occupied {
         return Ok(false);
     }
-    save(tx, key, row, Write::Replacement).await?;
+    // A refresh writes back the type and path the import verified, and a
+    // replacement writes new bytes there. Backup may have changed either
+    // since, a repair may have requeued or replaced the file (new size or
+    // hash), or cleanup may have removed the row; keep what they wrote.
+    // Lock the row on PostgreSQL, since those updates need not touch the
+    // message lock.
+    if let Some(seen) = seen {
+        if let Tx::Pg(t) = tx {
+            sqlx::query("SELECT 1 FROM media WHERE account_id=$1 AND id=$2 FOR UPDATE")
+                .bind(account)
+                .bind(&seen.id)
+                .fetch_optional(&mut **t)
+                .await?;
+        }
+        let changed: Option<(bool,)> = rows!(
+            tx,
+            fetch_optional,
+            "SELECT type IS DISTINCT FROM $3 OR file_path IS DISTINCT FROM $4 OR downloaded<>1
+                OR COALESCE(file_size,0)<>$5 OR content_hash IS DISTINCT FROM $6
+             FROM media WHERE account_id=$1 AND id=$2",
+            account,
+            &seen.id,
+            &seen.kind,
+            &seen.file_path,
+            checked::<_, i64>(seen.file_size)?,
+            &seen.content_hash
+        );
+        // A row removed since verification stays removed.
+        if changed.is_none_or(|(changed,)| changed) {
+            return Ok(false);
+        }
+    }
+    save(tx, key, row, mode).await?;
     Ok(true)
 }
 
@@ -86,6 +143,11 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) ->
     let size: Option<i64> = (row.file_size != 0 || row.downloaded)
         .then(|| checked(row.file_size))
         .transpose()?;
+    // Unknown, as in 9.x, rather than a false number.
+    let number = |n: Option<u64>| n.and_then(|n| i32::try_from(n).ok());
+    let text = |s, limit| clean::text(tx.pg(), s, limit);
+    let mime = row.mime_type.as_deref().map(|s| text(s, 100));
+    let name = text(&row.file_name, 255);
     execute!(
         tx,
         "INSERT INTO media(account_id,id,chat_id,message_id,type,file_name,file_path,file_size,
@@ -119,15 +181,15 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) ->
         key.chat_id,
         row.message_id,
         &row.kind,
-        (!row.file_name.is_empty()).then_some(&row.file_name),
+        (!name.is_empty()).then_some(&*name),
         (!row.file_path.is_empty()).then_some(&row.file_path),
         size,
-        &row.mime_type,
-        row.width.map(checked::<_, i32>).transpose()?,
-        row.height.map(checked::<_, i32>).transpose()?,
-        row.duration.map(checked::<_, i32>).transpose()?,
+        mime.as_deref(),
+        number(row.width),
+        number(row.height),
+        number(row.duration),
         i32::from(row.downloaded),
-        row.download_date.map(Stamp::from_civil).transpose()?,
+        row.download_date.map(from_civil).transpose()?,
         matches!(mode, Write::Replacement)
     );
     Ok(())

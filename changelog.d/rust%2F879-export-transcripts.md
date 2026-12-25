@@ -1,0 +1,1 @@
+- Speed up chat exports on SQLite archives with transcripts: each page now looks its transcripts up by the media ids it already read, instead of joining every transcript of the account. A page with a very long media history is looked up in batches, so it stays below SQLite's limit on query parameters.

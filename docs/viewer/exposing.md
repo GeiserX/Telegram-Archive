@@ -31,17 +31,17 @@ Work through each item before the viewer leaves `127.0.0.1`.
 | Forward the WebSocket upgrade | Live updates arrive over the WebSocket at `/ws/updates`. | Forward the `Upgrade` and `Connection` headers for that path. The socket's `Origin` must match the `Host` header the viewer receives, so pass the browser's `Host` through. |
 | Set CORS only for split origins | The default `CORS_ORIGINS=*` disables credentials for cross-origin requests and admits no cross-origin WebSocket. A same-origin setup needs nothing. | When the page and the API live on different origins, list the exact origin, for example `CORS_ORIGINS=https://archive.example.com`. |
 | Block `/internal/push` | This is the backup's route for pushing live events to the viewer. The viewer accepts it from any loopback or private address. A proxy on the same Docker network has a private address, so the requests it forwards pass that check. | Block it at the proxy. Also make sure a secret exists: set `INTERNAL_PUSH_SECRET` on both containers. On SQLite both containers share an automatic secret file named `.push-secret` next to the database, so the stock stack already has one. |
-| Decide on the API schema pages | `/openapi.json`, `/docs` and `/redoc` need no login. The schema lists every API route except the transcription callback. | Block all three at the proxy if you do not want that list public. The `/docs` and `/redoc` pages load their scripts from a CDN, and the viewer's Content-Security-Policy blocks that, so the pages render blank. |
+| Decide on the API schema pages | `/openapi.json`, `/docs`, `/docs/assets/*` and `/redoc` need no login. In 10.0, `/docs` and `/redoc` serve a working API browser from local assets under `/docs/assets/*` (9.15.1 loaded them from a CDN blocked by CSP). The schema lists every API route except the transcription callback. | Block `/openapi.json`, `/docs`, `/docs/assets/*` and `/redoc` at the proxy if you do not want the route list and API browser public. |
 | Expose the transcription callback only if you use it | `/api/transcriptions/callback` receives finished transcripts from your akou transcription server. It checks the signature of every request. | The route exists only when `TRANSCRIPTION_ENABLED` is true and `TRANSCRIPTION_WEBHOOK_SECRET` holds a `whsec_` secret. Leave it reachable if your transcription server calls back through the proxy. Otherwise block it. See [Voice transcription](../configuration/transcription.md). |
 
 !!! warning "The viewer container only sees listed variables"
-    The stock compose file passes an explicit list of variables to the viewer. `SECURE_COOKIES`, `TRUST_PROXY_HEADERS`, `CORS_ORIGINS`, `INTERNAL_PUSH_SECRET` and the `AUTH_PROXY_*` variables are on that list. `TRANSCRIPTION_WEBHOOK_SECRET` is on the list but commented out, so uncomment it to install the callback route. A viewer variable you add yourself must also go in the viewer's `environment:` block, or setting it in `.env` has no effect.
+    The stock Compose file passes an explicit list of variables to the viewer. `SECURE_COOKIES`, `TRUST_PROXY_HEADERS`, `CORS_ORIGINS`, `INTERNAL_PUSH_SECRET` and the `AUTH_PROXY_*` variables are on that list. For signed callbacks, uncomment either `TRANSCRIPTION_WEBHOOK_SECRET` or `TRANSCRIPTION_WEBHOOK_SECRET_FILE` in the main viewer's `environment:` block. If you use a file, mount it in the viewer too. Both lines are commented out by default. Setting either variable in `.env` alone leaves the callback disabled.
 
 ## Cookies and client IPs
 
 `SECURE_COOKIES=true` forces the Secure flag on the session cookie, and `false` turns it off. With any other value, empty included, the viewer sets the flag when `X-Forwarded-Proto` or the request scheme is `https`. The viewer reads `X-Forwarded-Proto` whatever `TRUST_PROXY_HEADERS` says, so have the proxy overwrite it.
 
-With `TRUST_PROXY_HEADERS=true`, the viewer takes the client IP from the first `X-Forwarded-For` entry, then from `X-Real-IP`. A proxy that appends to `X-Forwarded-For` lets clients pick their own IP. Only `true`, in any letter case, turns the setting on. `1` and `yes` count as false.
+With `TRUST_PROXY_HEADERS=true`, the viewer takes the client IP from the first `X-Forwarded-For` entry, then from `X-Real-IP`. A proxy that appends to `X-Forwarded-For` lets clients pick their own IP. Set `true` or `false`, in any letter case. With `1`, `yes` or `on`, 10.0 stops at start with `9.x read this value as false; set true or false explicitly`.
 
 ## Routes that answer without a login
 
@@ -57,11 +57,12 @@ Every route not listed here needs a session, a share-token session or a proxy lo
 | `/api/login` | Password login. |
 | `/api/logout` | Ends the current session. |
 | `/auth/token` | Share token login. |
+| `/api/oidc/login`, `/api/oidc/callback` | OpenID Connect sign-in start and callback (available only when OIDC is configured). |
 | `/api/push/config` | The notification mode and the public Web Push key. |
 | `/api/notifications/settings` | Whether notifications are on. |
 | `/internal/push` | Live events from the backup. Loopback and private addresses only. |
 | `/api/transcriptions/callback` | Signed transcription results, when the route is installed. |
-| `/openapi.json`, `/docs`, `/docs/oauth2-redirect`, `/redoc` | The API schema and its viewer pages. |
+| `/openapi.json`, `/docs`, `/docs/assets/*`, `/docs/oauth2-redirect`, `/redoc` | The API schema, its viewer pages and their local JS/CSS assets. |
 
 ## Built-in protections
 
@@ -100,7 +101,7 @@ Web Push works only on HTTPS pages or on `localhost`. Serve the viewer over HTTP
 
 `MEDIA_OPEN_CMD` and `MEDIA_OPEN_PATH_CMD` add the **Open** and **Show in folder** buttons to the info panel. They are shown only to the master login. Each click runs a shell command on the machine that serves the viewer. Before running it, the viewer removes environment variables whose names look like secrets.
 
-They are meant for a viewer you run natively on your own computer. The stock compose file deliberately does not pass them to the container. Do not set them on a viewer that other people can reach.
+They are meant for a viewer you run natively on your own computer. The stock Compose file omits both commands from the main and restricted viewers, even when you set them in `.env`. Do not set them on a viewer that other people can reach.
 
 ## Example nginx server block
 
@@ -161,8 +162,8 @@ Administer the viewer through a second server block that does not set it, for ex
 
 ## A native viewer behind a local proxy
 
-When the viewer runs natively with `uvicorn` and the proxy runs on the same host, every request from the proxy comes from loopback. On PostgreSQL without `INTERNAL_PUSH_SECRET`, no secret exists. The viewer then accepts `/internal/push` from loopback with no further check. Anyone who can reach the proxy could push fake live events to open browsers. Block the route at the proxy, as in the [example](#example-nginx-server-block) and the [checklist](#checklist).
+When the viewer runs natively and the proxy runs on the same host, every request from the proxy comes from loopback. The loopback address alone does not open `/internal/push`. When a secret exists, every caller must send it. Without a secret, the viewer refuses the route on PostgreSQL. On SQLite it accepts only a direct loopback request, one without the headers that a proxy adds, such as `X-Forwarded-For`. Your proxy may add none of them, so block the route at the proxy, as in the [example](#example-nginx-server-block) and the [checklist](#checklist).
 
 ## Reporting a vulnerability
 
-Do not open a public issue. Follow the steps in [SECURITY.md](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md).
+Do not open a public issue. Follow the steps in [SECURITY.md](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md).

@@ -49,6 +49,14 @@ impl Names {
             .into_iter()
             .all(|name| name.as_deref().is_none_or(|s| s.trim().is_empty()))
     }
+
+    /// Only our own name for a private chat whose export had none.
+    fn unnamed(&self) -> bool {
+        self.first_name.as_deref() == Some(crate::importer::UNKNOWN)
+            && [&self.last_name, &self.title]
+                .into_iter()
+                .all(|name| name.as_deref().is_none_or(|s| s.trim().is_empty()))
+    }
 }
 
 /// Only Some fields are written on conflict. Never replace captured user
@@ -64,6 +72,7 @@ impl ChatPatch {
     pub fn new(kind: &str, name: Option<String>, existing: Option<&Names>) -> Self {
         let mut patch = Self::default();
         let fill = existing.is_none_or(Names::blank);
+        let named = name.as_deref().is_some_and(|s| !s.trim().is_empty());
         if kind == "html_export" {
             if existing.is_none() {
                 patch.title = name;
@@ -78,10 +87,10 @@ impl ChatPatch {
             _ => "unknown",
         });
         if matches!(kind, "personal_chat" | "bot_chat") {
-            if fill {
+            if fill || named && existing.is_some_and(Names::unnamed) {
                 patch.first_name = name;
             }
-        } else if fill || name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        } else if fill || named {
             patch.title = name;
         }
         patch
@@ -100,14 +109,39 @@ pub struct SyncStatus {
 pub trait Storage {
     fn metadata(&mut self, key: &str) -> Result<Option<String>>;
     fn set_metadata(&mut self, key: &str, value: &str) -> Result<()>;
-    fn has_messages(&mut self, key: ChatKey) -> Result<bool>;
+    fn message_count(&mut self, key: ChatKey) -> Result<i64>;
+    fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
+        Ok(self.message_count(key)? > 0)
+    }
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>>;
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()>;
+    /// Set the chat's title only while it still is `placeholder`, as one
+    /// step, so a title another writer set since is kept. Durable adapters
+    /// must check and write in one statement.
+    fn replace_placeholder_title(
+        &mut self,
+        key: ChatKey,
+        placeholder: &str,
+        title: &str,
+    ) -> Result<()> {
+        if self
+            .chat_names(key)?
+            .is_some_and(|names| names.title.as_deref() == Some(placeholder))
+        {
+            let patch = ChatPatch {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            self.upsert_chat(key, patch)?;
+        }
+        Ok(())
+    }
     fn user_names(&mut self, id: i64) -> Result<Option<Names>>;
     fn set_first_name(&mut self, id: i64, name: &str) -> Result<()>;
     /// Upsert by (account, chat, id), using [`Message::merge_into`] on
     /// conflict. Skip unchanged rows. Keep any unrelated archive columns.
-    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()>;
+    /// Return the IDs the database refused for their value.
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<Vec<i64>>;
     /// Return all rows for this message, irrespective of id or type.
     fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>>;
     /// Upsert by (account, opaque media id), retaining unrelated columns.
@@ -115,6 +149,46 @@ pub trait Storage {
     /// Publish a copied attachment only if no other ID owns this message.
     /// Serialize the check and write with backup. False means backup won.
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool>;
+    /// Apply the same publication guard to a verified metadata refresh.
+    /// False also means the row is gone, changed type or path, was
+    /// requeued, or now records other bytes (size or hash) than the import
+    /// verified.
+    /// Durable adapters must also preserve byte-specific columns outside Media.
+    fn refresh_media(&mut self, key: ChatKey, mut row: Media) -> Result<bool> {
+        let Some(old) = self.unchanged_media(key, &row)? else {
+            return Ok(false);
+        };
+        row.mime_type = row.mime_type.or(old.mime_type);
+        row.width = row.width.or(old.width);
+        row.height = row.height.or(old.height);
+        row.duration = row.duration.or(old.duration);
+        self.publish_media(key, row)
+    }
+    /// Publish new bytes over a row whose file was reusable when read, as
+    /// `seen`. Apply refresh_media's guard to `seen`: false also means the
+    /// row was removed or changed since. The old hash is not kept.
+    fn replace_media(&mut self, key: ChatKey, seen: &Media, row: Media) -> Result<bool> {
+        if self.unchanged_media(key, seen)?.is_none() {
+            return Ok(false);
+        }
+        self.publish_media(key, row)
+    }
+    #[doc(hidden)]
+    /// The archived row, if it still has the type, path, size and hash of
+    /// `seen` and is downloaded. A row removed since stays removed.
+    fn unchanged_media(&mut self, key: ChatKey, seen: &Media) -> Result<Option<Media>> {
+        Ok(self
+            .media_rows(key, seen.message_id)?
+            .into_iter()
+            .find(|old| {
+                old.id == seen.id
+                    && old.kind == seen.kind
+                    && old.file_path == seen.file_path
+                    && old.downloaded
+                    && old.file_size == seen.file_size
+                    && old.content_hash == seen.content_hash
+            }))
+    }
     /// Recount distinct archived messages even when a merge fills a gap
     /// at or below the existing cursor. Never move the cursor backwards.
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()>;
@@ -142,8 +216,8 @@ impl Storage for MemoryStore {
         Ok(())
     }
 
-    fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
-        Ok(self.messages.get(&key).is_some_and(|rows| !rows.is_empty()))
+    fn message_count(&mut self, key: ChatKey) -> Result<i64> {
+        Ok(self.messages.get(&key).map_or(0, |rows| rows.len() as i64))
     }
 
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>> {
@@ -173,7 +247,7 @@ impl Storage for MemoryStore {
         Ok(())
     }
 
-    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()> {
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<Vec<i64>> {
         let rows = self.messages.entry(key).or_default();
         for message in messages {
             if let Some(old) = rows.get_mut(&message.id) {
@@ -182,7 +256,7 @@ impl Storage for MemoryStore {
                 rows.insert(message.id, message);
             }
         }
-        Ok(())
+        Ok(vec![])
     }
 
     fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>> {

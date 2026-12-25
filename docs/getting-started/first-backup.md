@@ -1,6 +1,6 @@
 # Your first backup
 
-This page shows how to follow the first run and how to check that it worked.
+This page shows what the first run does, what it writes to the log and how to follow it. It starts where [Run with Docker](docker.md) ends: you are logged in to Telegram and both containers run.
 
 ## What the first run does
 
@@ -28,7 +28,66 @@ The archive does not wait out a FloodWait longer than 3600 seconds. It retries t
 docker compose logs -f telegram-backup
 ```
 
-By default, the logs do not contain chat names, message text, account names or phone numbers. The per-chat progress lines show a position such as `[12/40] Backing up`, not the chat. Archived chats show as `[Archived 3/7]`. To add the chat title to those lines, set `LOG_CHAT_TITLES=true`. The archive replaces control and formatting characters in the title with spaces and cuts it to 64 characters. Private chats still show only as `private chat`, never by name. The same setting also names the channel, by title and id, in the listener's warning about a replay dropped as too long. With it on, remove titles and ids from logs before you paste them anywhere.
+Each log line has the time, the part of the program, the level and the text. The start of the log names the database and the main settings. These are some of its lines:
+
+```text
+Created a new, empty archive at /data/backups/telegram_backup.db.
+Database schema is up to date.
+2026-12-23 11:53:05 - telegram_archive.config - INFO - Configuration loaded successfully
+2026-12-23 11:53:05 - telegram_archive.db.base - INFO - Database: /data/backups/telegram_backup.db
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Schedule: 0 3 * * *
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Backup path: /data/backups
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Download media: True
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Chat types: private, groups, channels
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Capture scope [account 1]: type-based (private, groups, channels), +0 include / -0 exclude
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Capture mode: real time; full pass on SCHEDULE (0 3 * * *)
+2026-12-23 11:53:05 - telegram_archive.scheduler - INFO - Establishing shared Telegram connection...
+```
+
+Then the run goes through the chats. This example has two regular chats and one archived chat:
+
+```text
+2026-12-23 13:09:17 - telegram_archive.telegram_backup - INFO - Backing up 2 dialogs after filtering
+2026-12-23 13:09:17 - telegram_archive.telegram_backup - INFO - [1/2] Backing up
+2026-12-23 13:09:17 - telegram_archive.telegram_backup - INFO -   → Processed 100 messages...
+2026-12-23 13:09:17 - telegram_archive.telegram_backup - INFO -   → Processed 200 messages...
+2026-12-23 13:09:17 - telegram_archive.telegram_backup - INFO -   → Backed up 240 new messages
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO - [2/2] Backing up
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO -   → Backed up 19 new messages
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO - Backing up 1 additional archived dialogs...
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO -   [Archived 1/1]
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO -   → Processed 100 messages...
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO -     → Backed up 180 new messages
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO - Checking for forum topics...
+2026-12-23 13:09:18 - telegram_archive.telegram_backup - INFO - Backing up chat folders...
+```
+
+`[1/2]` is the position in the list. The line does not name the chat. A `Processed` line comes after each full batch (`BATCH_SIZE`, 100 by default). Archived chats come last and show as `[Archived 1/1]`. An archived chat without new messages has no `Backed up` line.
+
+The end of the run gives the number of new messages and the totals of the whole archive:
+
+```text
+2026-12-23 13:12:17 - telegram_archive.telegram_backup - INFO - Backup completed successfully!
+2026-12-23 13:12:17 - telegram_archive.telegram_backup - INFO - New messages: 439
+2026-12-23 13:12:17 - telegram_archive.telegram_backup - INFO - Total chats: 3
+2026-12-23 13:12:17 - telegram_archive.telegram_backup - INFO - Total messages: 439
+2026-12-23 13:12:17 - telegram_archive.telegram_backup - INFO - Total media files: 0
+2026-12-23 13:12:17 - telegram_archive.telegram_backup - INFO - Total storage: 0.0 MB
+```
+
+`Initial backup completed` follows. The scheduler then waits for the next time in `SCHEDULE`.
+
+By default, the logs do not contain chat names, message text, account names or phone numbers. To add the chat title to the progress lines, set `LOG_CHAT_TITLES=true`. The archive replaces control and formatting characters in the title with spaces and cuts it to 64 characters. Private chats still show only as `private chat`, never by name. The same setting also names the channel, by title and id, in the listener's warning about a replay dropped as too long. With it on, remove titles and ids from logs before you paste them anywhere.
+
+### Lines that need a look
+
+| Line | What it means |
+|---|---|
+| `FloodWait: sleeping ...` | Telegram asked for a pause. The archive waits and goes on. You do not need to do anything. |
+| `FloodWait: required wait ...s exceeds MAX_FLOOD_WAIT_SECONDS=3600 ...` | The pause is longer than the limit. The chat or file waits for the next run. |
+| `Skipped (no access): ...` | Telegram refuses this chat, for example because you were removed from it. The archive keeps what it has. |
+| `Error backing up chat: ...` | This chat stopped. The other chats go on, and the next run continues this one from its last saved batch. |
+| `Initial backup failed: ...` | The run of this account stopped. The line gives the cause. With several accounts, the line is `account <N> failed: ...`. |
 
 ## Watch from the viewer
 
@@ -39,7 +98,7 @@ Open the viewer while the backup runs. You will see the following:
 - **Statistics**, in the main menu (the three lines at the top of the sidebar), shows cached totals and a **Backup running** marker from the last page load. While a run is active, the sidebar's status line reads "Backing up…". On a new archive the totals show what the viewer saw when it started. The run recalculates them when it finishes. Reload the page to see the new totals or a change in the marker.
 - Only the master login sees [Archive status](../viewer/using-the-viewer.md#archive-status), in the viewer's main menu.
 
-When the run has finished, Archive status says so. This is what a healthy archive looks like:
+When the run has finished, Archive status says so. Then open a few chats and compare them with your Telegram app. This is what a healthy archive looks like:
 
 ![Archive status in the main menu after a finished run, with the last run, the listener state per account, media counts and the database size](../images/screenshots/archive-status.png){ width="480" }
 

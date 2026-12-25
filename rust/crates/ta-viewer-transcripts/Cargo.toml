@@ -1,0 +1,29 @@
+[package]
+name = "ta-viewer-transcripts"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ta-config = { path = "../ta-config" }
+ta-clock = { path = "../ta-clock" }
+axum = "0.8"
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "derive"] }
+ta-db = { path = "../ta-db" }
+ta-scope = { path = "../ta-scope" }
+ta-transcription = { path = "../ta-transcription" }
+tokio = { version = "1", features = ["sync"] }
+url = "2"
+
+[dev-dependencies]
+ta-db = { path = "../ta-db", features = ["test-log"] }
+base64 = "0.23"
+hmac = "0.13"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }

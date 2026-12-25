@@ -1,11 +1,13 @@
-//! Streaming Telegram Desktop JSON import.
+//! Telegram Desktop JSON and HTML import.
 //!
-//! Call [`import`] with a directory containing `result.json`, an archive media
-//! directory and an implementation of [`Storage`]. Both parsing and storage
-//! calls are synchronous. Run on a blocking worker in async applications.
+//! Call [`import`] with an export directory, an archive media directory and an
+//! implementation of [`Storage`]. A regular `result.json` takes precedence.
+//! Per-chat HTML pages require a nonzero [`Options::chat_id_override`].
+//! Parsing and storage are synchronous. Use a blocking worker in async applications.
 //! [`stream_export`] and [`convert_message`] are available independently.
 //! An export owner determines direction only. The caller chooses the archive
-//! account. New attachments use an account-qualified directory.
+//! account. The default account keeps the original chat path. Additional
+//! accounts use a separate directory per account and chat.
 //!
 //! ```
 //! use ta_import::{MemoryStore, Options, import};
@@ -22,7 +24,8 @@
 //! # Ok::<(), ta_import::Error>(())
 //! ```
 //!
-//! Regular exports require memory for the current message, a batch of up to
+//! HTML imports hold the pages and parsed messages in memory.
+//! JSON exports require memory for the current message, a batch of up to
 //! 500 converted rows by default, the current chat's sender ids, and summary
 //! and checkpoint entries per chat and failed attachment. [`MemoryStore`]
 //! also retains all rows. Use durable [`Storage`] across process restarts.
@@ -33,13 +36,16 @@
 //! or unsafe files and copy failures contribute to [`ChatSummary::skipped_media`].
 
 mod convert;
+mod html;
 mod importer;
+mod json;
 pub mod media;
 mod storage;
 mod stream;
 
 pub use convert::*;
 pub use importer::*;
+pub use json::archive_json;
 pub use storage::*;
 pub use stream::*;
 
@@ -55,14 +61,17 @@ pub enum Error {
     NoChats,
     #[error("chat id/type appeared after messages")]
     LateIdentity,
-    #[error("missing chat id. Provide a chat ID override with --chat-id")]
+    #[error("missing chat id. Provide a nonzero chat ID override with --chat-id")]
     MissingId,
     #[error("chat id is out of range")]
     InvalidId,
-    #[error("chat already has messages. Enable merge to import into it")]
-    AlreadyImported,
-    #[error("expected a regular result.json inside the export directory")]
-    MissingExport,
+    #[error("chat {chat_id} already has {count} {noun}. Use --merge to import into it", noun = if *count == 1 { "message" } else { "messages" })]
+    AlreadyImported { chat_id: i64, count: i64 },
+    #[error("No result.json or messages.html found in {}. Expected a Telegram Desktop export directory.", .0.display())]
+    MissingExport(std::path::PathBuf),
+    /// The folder has numbered pages, and none of them can be read.
+    #[error("expected a regular result.json or messages.html inside the export directory")]
+    UnreadableExport,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

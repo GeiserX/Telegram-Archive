@@ -4,6 +4,8 @@ Each login to the viewer has a role and a set of granted chats. TLS, proxy setup
 
 ## The viewer starts closed
 
+Run `telegram-archive viewer config show` to review settings that differ from their defaults. Each row shows the value and its source. Passwords and the OIDC client secret appear as `<set>`. The rows show configured values. For example, `ALLOW_ANONYMOUS_VIEWER=true` grants anonymous access only when neither password nor proxy login is configured.
+
 The viewer serves no archive data until you choose how people log in. You have three options:
 
 - `VIEWER_USERNAME` plus `VIEWER_PASSWORD` for a master login.
@@ -118,7 +120,7 @@ The master login manages accounts in the viewer itself. Open the main menu, **Ad
 | Password | At least 8 characters. When editing, leave it empty to keep the current one. |
 | Allowed chats | The chats this user may open, as a list with a filter field on top and a count of the chats you ticked. |
 | Allowed accounts | **All accounts**, or only the Telegram accounts you tick. Ticking none means the user sees no chats. |
-| Active | Switch it off to block the account without deleting it. |
+| Active | Switch it off to block the account without deleting it. A switched-off account cannot sign in: password sign-in shows "Invalid username or password" (HTTP 401 `Invalid credentials`), the same as a wrong password, so the message does not reveal that the account exists. A proxy identity whose viewer account is switched off receives HTTP 403 `Account disabled`. |
 | Allow downloads | Switch it off to make this a [no-download login](#no-download-logins). |
 
 ![Admin settings with the viewer accounts](../images/screenshots/admin-settings.png)
@@ -183,41 +185,22 @@ You can run more than one viewer container against the same archive, for example
 
 - Both read the same database, so viewer accounts, share tokens, sessions, the audit log and the generated Web Push keys are shared. Each viewer applies its own `DISPLAY_CHAT_IDS`, master login and display settings.
 - Browsers send a cookie to every port of a host name. On one host name, a master login on the main viewer is also a master login on the second viewer, and the second viewer only narrows it with its own `DISPLAY_CHAT_IDS`. Give the second viewer its own host name behind the reverse proxy, or use it only for other people.
-- Ending sessions reaches every viewer, the other one within 60 seconds. Editing or deleting an account, revoking a token or [ending every session](#end-every-session) removes the sessions from the database and from the memory of the viewer you use. The other viewer checks each session it holds against the database again once that check is 60 seconds old. The next request after that fails, and the browser returns to the login. A browser there that only keeps a live connection open, with no requests, is closed by the sweep that runs every 900 seconds. If the database cannot be read, the viewer keeps the session and checks again 10 seconds later.
+- Ending sessions reaches every viewer, the other one within 60 seconds. Editing or deleting an account, revoking a token or [ending every session](#end-every-session) removes the sessions from the database and from the memory of the viewer you use. The other viewer checks each session it holds against the database again once that check is 60 seconds old. The next request after that fails, and the browser returns to the login. A browser there that only keeps a live connection open, with no requests, is closed by the sweep that runs every 900 seconds. If the database cannot be read, the viewer accepts a session it holds only within 30 seconds of its last successful check. After that it answers 503 and keeps the cookie, so nobody is signed out, and an ended session is refused.
 - On SQLite the backup sends live events to one address, `VIEWER_HOST` and `VIEWER_PORT`. The second viewer gets none. An open chat there picks up new messages through its 3-second poll only, and it sends no notifications. On PostgreSQL both viewers receive every event.
 
-The shipped example publishes port 8001 on every interface. It has no database variables, no time zone and none of the hardening of the stock services. Use this service block under `services:` instead:
+Upgrade every viewer that shares the database together. A 9.x viewer cannot use the 10.0 session format.
 
-```yaml
-services:
-  telegram-channel-viewer:
-    image: drumsergio/telegram-archive-viewer:9.16.2
-    container_name: telegram-channel-viewer
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8001:8000"
-    environment:
-      BACKUP_PATH: /data/backups
-      DB_TYPE: ${DB_TYPE:-sqlite}
-      DB_PATH: ${DB_PATH:-/data/backups/telegram_backup.db}
-      DISPLAY_CHAT_IDS: "-1001234567890,-1009876543210"
-      VIEWER_USERNAME: public_viewer
-      VIEWER_PASSWORD: choose-another-long-password
-      VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
-    volumes:
-      - ./data:/data
-    networks:
-      - telegram-network
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-```
+1. In the 10.0 Compose file, uncomment `telegram-channel-viewer` under `services`. Keep `drumsergio/telegram-archive-viewer:10.0.0`, the same tag as the main viewer. The example binds `127.0.0.1:8001:8000` and shares only `./data/backups`.
+2. Set `DISPLAY_CHAT_IDS` and `VIEWER_USERNAME`. Create a separate password file at `./secrets/channel_viewer_password` readable by UID 1000. Enable the top-level `secrets` block and its `channel_viewer_password` entry. Keep `VIEWER_PASSWORD_FILE` in the service.
+3. The example takes only viewer and database settings from the project environment. It never reads backup credentials or the main viewer's login. Keep its database settings identical to the main viewer's. Copy any [extra database mount](../getting-started/docker.md#shared-settings) and grant access to any database secret it needs.
+4. After migration, check the settings and start the second viewer.
 
-With PostgreSQL, add the `POSTGRES_*` variables as well, the same as on `telegram-viewer`. Put a reverse proxy in front before you open the port to other machines. See [Exposing the viewer safely](exposing.md).
+    ```bash
+    docker compose run --rm --no-deps telegram-channel-viewer config check
+    docker compose up -d telegram-channel-viewer
+    ```
+
+Use a [reverse proxy](exposing.md) before exposing the second viewer to other machines.
 
 ## How visibility combines
 
@@ -227,17 +210,19 @@ Three rules apply to every request, in this order:
 2. The user's account grant limits it further.
 3. The chat grant of the user or token limits it last.
 
-If you write a chat id in `DISPLAY_CHAT_IDS` without its `-100` prefix and only the prefixed form exists in the archive, the viewer corrects it at start. The viewer drops live updates for chats outside the list.
+If you write a bare positive chat id in `DISPLAY_CHAT_IDS` without any other form of the same number (neither its negative id nor its `-100` prefixed id) in the list, and the bare id is absent from the archive while exactly one other form (either its negative group id or its `-100` channel id) is archived, the viewer corrects it at start; if both other forms are archived, it keeps the id as written. The viewer drops live updates for chats outside the list.
 
 A grant that is not set means no restriction. A grant set to an empty list denies everything. See [No chats ticked means all chats](#viewer-accounts) for how the **Admin settings** form saves an empty **Allowed chats** list. A chat you may not see answers the same 404 `Chat not found` as a chat that does not exist, so a restricted user cannot probe for chats.
 
 A restricted user never learns about accounts outside its grant. The account list and the account tags on messages hide them, and the statistics are recomputed from that user's own chats.
 
+In an archive with more than one account, a restricted user and a share link see the sender details that the message's own account stored. That is the name kept with the message, or else the name, username and deletion date of that account's private chat with the sender. The viewer shows a profile photo only when that account recorded it, and initials otherwise. An unrestricted login still sees the newest details the archive holds for each sender.
+
 Numeric chat and sender ids stay visible to every login. See [What logged-in users can see](exposing.md#what-logged-in-users-can-see).
 
 ## Anonymous mode
 
-`ALLOW_ANONYMOUS_VIEWER=true` opens the viewer to anyone who can reach it. The value must be `true`, in any letter case. Other values such as `1` or `yes` leave it off. It takes effect only when neither the master login nor proxy identity is configured.
+`ALLOW_ANONYMOUS_VIEWER=true` opens the viewer to anyone who can reach it. Set `true` or `false`, in any letter case. With `1`, `yes` or `on`, 10.0 stops at start with `9.x read this value as false; set true or false explicitly`. It takes effect only when neither the master login nor proxy identity is configured.
 
 Every visitor is logged in as a read-only user named `anonymous` without master rights. It can read every chat allowed by `DISPLAY_CHAT_IDS` and download files. It can also subscribe to push notifications and ask for a voice transcript, which queues a transcription. Transcript asks are limited per client IP by `TRANSCRIPTION_ASK_RATE_LIMIT`, and `TRANSCRIPTION_ASK_MAX_OPEN` caps how many asked files may wait at once. A file that was already transcribed or skipped is not queued again. See [Voice transcription](../configuration/transcription.md#the-button).
 
@@ -251,7 +236,7 @@ With `AUTH_PROXY_HEADER` set, the viewer takes the username from that request he
 | `AUTH_PROXY_ADMIN_USERS` | unset | Comma-separated usernames that get the master role. Exact match. |
 | `AUTH_PROXY_DEFAULT_ACCESS` | `none` | `all` gives new proxy users every chat. Any other value gives them no chats until the master login grants some. |
 
-On first visit, the viewer creates a viewer account for each proxy user who is not an admin. That account lives in the database, so these requests get HTTP 503 if the database is unreachable. The master login edits its grants in **Viewer Accounts**, the same as any other account. Read the warning in [Viewer accounts](#viewer-accounts) first. A disabled account gets HTTP 403.
+On first visit, the viewer creates a viewer account for each proxy user who is not an admin. That account lives in the database, so these requests get HTTP 503 if the database is unreachable. The master login edits its grants in **Viewers**, the same as any other account. Read the warning in [Viewer accounts](#viewer-accounts) first. A disabled account gets HTTP 403.
 
 A request without the header falls back to the session cookie, so password logins keep working next to the proxy when the master login is also set.
 
@@ -287,7 +272,16 @@ With the `email` claim, an address is refused only when the provider sends `emai
 !!! danger "The provider decides who may sign in"
     The viewer does not keep its own list of who may sign in. Every identity the issuer authenticates gets an account, so the provider's access policy for this client is the only gate: an Authentik application policy, a Keycloak client role, a Cloudflare Access policy or a Google Workspace app set to Internal. With a public issuer such as `https://accounts.google.com` and `OIDC_DEFAULT_ACCESS=all`, anyone with an account at that provider can read every chat.
 
-The viewer reads the ID token straight from the provider's token endpoint over TLS and does not check its signature. It does check issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie.
+In 10.0, the viewer checks the ID token signature in addition to issuer, audience, expiry and the per-login nonce, and the login state travels in a signed, short-lived cookie. Your provider must advertise `jwks_uri` together with `id_token_signing_alg_values_supported`, or, without a `jwks_uri`, sign with `HS256` using an `OIDC_CLIENT_SECRET` of at least 32 bytes (32 ASCII characters) (9.15.1 did not verify the ID token signature and accepted providers without those fields or with shorter secrets).
+
+10.0 is also stricter about the content of the ID token than 9.x:
+
+- `sub` and `iat` are required.
+- `iss` must match the issuer in the provider's discovery document exactly, a final `/` included. In `OIDC_ISSUER` itself a final `/` makes no difference.
+- `azp`, when present, must be the client id of the viewer. 9.x checked it only in a token with several audiences.
+- The standard claims must have the types of the OpenID Connect specification, even when the viewer does not use them. For example, `amr` is a list, `address` is an object, and `email_verified` is `true` or `false`. The times `exp`, `iat`, `auth_time` and `updated_at` may be a number of seconds or a date text such as `2026-06-01T05:59:55Z`.
+
+The usual providers follow these rules. If a sign-in that worked in 9.x fails, compare the provider's ID token with the list.
 
 ## The audit log
 

@@ -53,10 +53,22 @@ async fn sanitized_failures_and_warning_recovery() {
     let mock = async {
         for status in [500, 500, 200, 500, 404] {
             let (mut peer, _) = server.accept().await.unwrap();
+            // Read the whole request. Closing a socket with unread bytes
+            // sends a reset, and Windows then drops the response unread.
             let mut request = Vec::new();
-            while !request.ends_with(b"}") {
+            while !request.ends_with(b"\r\n\r\n") {
                 request.push(peer.read_u8().await.unwrap());
             }
+            let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            peer.read_exact(&mut body).await.unwrap();
             let response = format!(
                 "HTTP/1.1 {status} mock\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture"
             );
@@ -96,7 +108,28 @@ async fn sanitized_failures_and_warning_recovery() {
     })
     .await
     .unwrap();
+    // realtime.py:453: this server ends the connection at once.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .port(port)
+        .username("fixture")
+        .database("fixture-archive")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let pool = sqlx::PgPool::connect_lazy_with(options);
+    let mut listener = RealtimeNotifier::postgres(pool).listen(|_| async {});
+    drop(free.accept().await.unwrap());
+    let ended = |logs: &[(Level, String)]| logs.iter().any(|(level, _)| *level == Level::Error);
+    // Without the line the test fails, and does not wait forever.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ended(&LOG.0.lock().unwrap()) && std::time::Instant::now() < limit {
+        tokio::task::yield_now().await;
+    }
+    listener.stop().await;
     let logs = LOG.0.lock().unwrap();
+    let (_, last) = logs.last().unwrap();
+    assert!(last.starts_with("PostgreSQL LISTEN error: "), "{last}");
     assert!(
         logs.iter().all(|(_, s)| !s.contains("fixture")
             && !s.contains("-101")
@@ -110,7 +143,8 @@ async fn sanitized_failures_and_warning_recovery() {
             Level::Debug,
             Level::Info,
             Level::Warn,
-            Level::Warn
+            Level::Warn,
+            Level::Error
         ]
     );
 }

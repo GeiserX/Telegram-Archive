@@ -5,7 +5,7 @@ was three releases ahead (#417): nothing made the pins move with a release,
 so they drifted until an arm64 user hit the one tag that could not run on
 his machine. A release bumps telegram_archive/__init__.py; these assertions make the
 same commit move every shipped pin with it, so the release PR goes red
-until compose, README and the migration helper all point at the release.
+until compose and README both point at the release. The one-off Python migration helper requires the final compatible Python image.
 
 docs/UPGRADING-8.0.md is deliberately not covered: it documents the one-off
 7.x -> 8.0 migration and its 8.0.1 pins are the point.
@@ -18,23 +18,26 @@ from telegram_archive import __version__
 
 REPO = Path(__file__).resolve().parent.parent
 
-# A drumsergio/telegram-archive[-viewer] reference immediately followed by a
-# tag. Bare-name references (Docker Hub URLs, badge links, image tables)
-# carry no ":" and are exempt by construction; every tagged reference in the
-# covered files is whitespace-delimited.
-PIN = re.compile(r"drumsergio/telegram-archive(?:-viewer)?:(\S+)")
+# Any drumsergio/*archive* reference immediately followed by a tag. Bare-name references (Docker Hub
+# URLs, badge links, image tables) carry no ":" and are exempt by
+# construction; every tagged reference in the covered files is
+# whitespace-delimited.
+PIN = re.compile(r"drumsergio/([\w.-]*archive[\w.-]*):(\S+)")
 
 PINNED_FILES = (
     "docker-compose.yml",
     "README.md",
-    "scripts/migrate-sqlite-to-postgres.py",
 )
 
 
 def _pins(name: str) -> list[tuple[str, int, str]]:
+    return [(name, lineno, tag) for name, lineno, _, tag in _named_pins(name)]
+
+
+def _named_pins(name: str) -> list[tuple[str, int, str, str]]:
     text = (REPO / name).read_text(encoding="utf-8")
     return [
-        (name, lineno, match.group(1))
+        (name, lineno, match.group(1), match.group(2))
         for lineno, line in enumerate(text.splitlines(), start=1)
         for match in PIN.finditer(line)
     ]
@@ -52,3 +55,18 @@ def test_shipped_image_pins_match_the_released_version():
     assert not stale, (
         f"image pins must equal telegram_archive.__version__ ({__version__}); stale (file, line, tag): {stale}"
     )
+
+
+def test_legacy_migration_script_stays_on_a_python_image():
+    pins = _pins("scripts/migrate-sqlite-to-postgres.py")
+    assert len(pins) == 2
+    assert {tag for _, _, tag in pins} == {"9.16.2"}
+
+
+def test_pins_name_only_the_two_image_repositories():
+    for name in PINNED_FILES:
+        assert {repo for _, _, repo, _ in _named_pins(name)} == {"telegram-archive", "telegram-archive-viewer"}
+
+
+def test_legacy_migration_script_names_the_backup_repository():
+    assert {repo for _, _, repo, _ in _named_pins("scripts/migrate-sqlite-to-postgres.py")} == {"telegram-archive"}

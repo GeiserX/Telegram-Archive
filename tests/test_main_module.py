@@ -14,9 +14,9 @@ class TestCreateParser(unittest.TestCase):
     """Tests for create_parser argument parser configuration."""
 
     def test_parser_has_correct_prog_name(self):
-        """Parser uses 'telegram-archive' as program name."""
+        """Parser uses 'archive-tg' as program name."""
         parser = create_parser()
-        self.assertEqual(parser.prog, "telegram-archive")
+        self.assertEqual(parser.prog, "archive-tg")
 
     def test_parser_has_data_dir_option(self):
         """Parser accepts --data-dir top-level option."""

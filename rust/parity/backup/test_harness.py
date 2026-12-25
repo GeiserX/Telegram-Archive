@@ -36,6 +36,7 @@ def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
     # Freeze the required stories independently of the directory scan. Losing
     # the final step of a fixture must fail even if the remaining rows match.
     stories = {
+        "anonymous": ["anonymous-history", "anonymous-live", "anonymous-resume"],
         "accounts": ["first-owner", "second-owner", "second-only", "first-resumes", "second-resumes"],
         "channel": ["broadcast", "channel-updates"],
         "forum": ["thread-history", "live-reply", "thread-overlap"],
@@ -45,6 +46,7 @@ def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
         "restart": ["before-first-commit", "at-commit", "buffered-file", "recover-file", "no-repeats"],
         "rich": ["blocks-and-spans", "live-formatting", "same-second-edits", "rich-overlap"],
         "shared_document": ["shared-file", "reuse-on-delivery", "overlap"],
+        "short_live": ["before-attachment", "short-live-download", "recover-on-overlap"],
     }
     candidate = tmp_path.resolve() / "replay"
     monkeypatch.setattr(sys, "argv", ["backup", "--candidate", str(candidate), "--all", "--backend", "both"])
@@ -65,7 +67,7 @@ def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
             for pg in (False, True):
                 expected[story, step, pg, "reference", True] += 1
                 expected[story, step, pg, "candidate", False] += 1
-                if story in {"channel", "forum", "group"}:
+                if story in {"anonymous", "channel", "forum", "group"}:
                     expected[story, step, pg, "reference", True] += 1
                     expected[story, step, pg, "candidate", True] += 1
     assert calls == expected
@@ -159,6 +161,44 @@ def test_reference_binding_survives_restart(tmp_path):
         db.commit()
         with pytest.raises(ValueError, match="changed or reused"):
             harness.snapshot(tmp_path, [], refs)
+
+
+def test_only_a_bound_v10_folder_ref_is_left_out(tmp_path):
+    def folders(path, *extra):
+        with closing(sqlite3.connect(path / harness.DATABASE)) as db:
+            db.execute(f"CREATE TABLE chat_folders (account_id, id, title{''.join(f', {c}' for c in extra)})")
+            db.execute(f"INSERT INTO chat_folders VALUES (1, 2, 'Work'{', NULL' * len(extra)})")
+            db.commit()
+
+    python, rust = tmp_path / "python", tmp_path / "rust"
+    python.mkdir()
+    rust.mkdir()
+    folders(python)
+    folders(rust, "ref")
+    expected = harness.snapshot(python, [], {})
+    # 9.x wrote the row since v10 last ran: no ref yet.
+    assert harness.snapshot(rust, [], {}) == expected
+    with pytest.raises(ValueError, match="malformed chat_folders.ref"):
+        harness.snapshot(rust, [], {}, rust=True)
+    refs = {}
+    with closing(sqlite3.connect(rust / harness.DATABASE)) as db:
+        db.execute("UPDATE chat_folders SET ref=?", ("a" * 22,))
+        db.commit()
+        assert harness.snapshot(rust, [], refs, rust=True) == expected
+        for bad in ("short", "a" * 21 + "!"):
+            db.execute("UPDATE chat_folders SET ref=?", (bad,))
+            db.commit()
+            with pytest.raises(ValueError, match="malformed chat_folders.ref"):
+                harness.snapshot(rust, [], {})
+        db.execute("UPDATE chat_folders SET ref=?", ("b" * 22,))
+        db.commit()
+        with pytest.raises(ValueError, match="changed or reused chat_folders.ref"):
+            harness.snapshot(rust, [], refs)
+    # Any other column 9.x lacks still differs.
+    other = tmp_path / "other"
+    other.mkdir()
+    folders(other, "color")
+    assert harness.snapshot(other, [], {}) != expected
 
 
 def test_request_order_and_types(tmp_path):
@@ -364,6 +404,30 @@ def test_shared_dialog_controls(tmp_path, name, chat, kind, title, username, par
                 )
 
 
+def test_anonymous_admin_is_archived_as_the_group(tmp_path):
+    """9.15.1 stores an anonymous admin's message with the group as its sender (#862)."""
+    fixture = harness.DEFAULT_FIXTURE.with_name("anonymous.json")
+    root = tmp_path.resolve() / "reference"
+    root.mkdir()
+    refs = {}
+    chat = -1000000000808
+    history = [
+        (3, 606, "Member", 0, None),
+        (5, chat, "Commons", 0, "Moderator"),
+        (8, chat, "Commons", 1, None),
+    ]
+    live = (10, chat, "Commons", 0, "Moderator")
+    for index, _ in enumerate(json.loads(fixture.read_bytes())["steps"]):
+        harness.run(harness.REFERENCE, fixture, index, root, refs)
+        with closing(sqlite3.connect(root / harness.DATABASE)) as db:
+            rows = db.execute(
+                "SELECT id, sender_id, sender_name, is_outgoing, json_extract(raw_data, '$.post_author') "
+                "FROM messages ORDER BY id"
+            ).fetchall()
+            assert db.execute("SELECT id FROM users").fetchall() == [(606,)]
+        assert rows == history + ([live] if index else [])
+
+
 def test_unstable_shared_dialog_stops_before_candidate(monkeypatch):
     fixture = harness.DEFAULT_FIXTURE.with_name("forum.json")
     calls = []
@@ -429,3 +493,44 @@ def test_short_live_download_is_retried_by_overlapping_history(tmp_path):
     assert len(rows) == 1
     assert Path(rows[0][0]).read_bytes() == bytes.fromhex(data["history"][1]["document"]["hex"])
     assert harness.encode(["traffic", ["download", 2, 12345, 3]]) in resumed
+
+
+@pytest.mark.parametrize("first", ["rust", "python"])
+def test_handoff_reuses_the_same_archive_and_detects_drift(tmp_path, monkeypatch, first, capsys):
+    fixture = tmp_path / "switch.json"
+    fixture.write_text(json.dumps({"version": 1, "steps": [{"name": str(i)} for i in range(3)]}))
+    candidate = ["candidate"]
+    writers = []
+
+    def run(command, path, index, root, refs, socket):
+        del path, socket
+        counter = root / "writes"
+        assert (int(counter.read_text()) if counter.is_file() else 0) == index
+        assert refs.setdefault("root", root) == root
+        assert refs.setdefault("next", 0) == index
+        refs["next"] += 1
+        counter.write_text(str(index + 1))
+        if root.name == "reference":
+            assert command == harness.REFERENCE
+        else:
+            writers.append(command)
+            if index == 1:
+                return ["drift"]
+        return ["stable"]
+
+    monkeypatch.setattr(harness, "run", run)
+    assert harness.compare(fixture, candidate, first=first) == 1
+    assert "1 different, 0 skipped" in capsys.readouterr().out
+    py = harness.REFERENCE
+    assert writers == ([candidate, py, candidate] if first == "rust" else [py, candidate, py])
+
+
+def test_handoff_cannot_pass_without_two_writers_and_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["backup", "--handoff"])
+    with pytest.raises(SystemExit) as exc:
+        harness.main()
+    assert exc.value.code == 2
+    fixture = tmp_path / "one.json"
+    fixture.write_text(json.dumps({"version": 1, "steps": [{"name": "start"}]}))
+    with pytest.raises(ValueError, match="two checkpoints"):
+        harness.compare(fixture, ["candidate"], first="python")

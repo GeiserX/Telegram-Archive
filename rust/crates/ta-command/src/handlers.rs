@@ -19,6 +19,9 @@ pub enum Failure {
     Refused(String),
     /// The handler already reported the problem.
     Reported,
+    /// A write failed because its reader went away, as with `| head`. The
+    /// command ends quietly with `ta_say::CLOSED`.
+    Closed,
 }
 
 impl Failure {
@@ -39,13 +42,17 @@ pub struct MediaReport {
     pub restore_failed: u64,
     pub refetch_failed: u64,
     pub recover_failed: u64,
+    pub dimensions_fill_failed: u64,
 }
 
 impl MediaReport {
     pub fn failed(&self, repair: bool) -> bool {
         self.media_root_not_visible
             || if repair {
-                self.restore_failed != 0 || self.refetch_failed != 0 || self.recover_failed != 0
+                self.restore_failed != 0
+                    || self.refetch_failed != 0
+                    || self.recover_failed != 0
+                    || self.dimensions_fill_failed != 0
             } else {
                 self.broken_links != 0
                     || self.missing_files != 0
@@ -59,15 +66,26 @@ impl MediaReport {
 /// always fails. Handlers own connections, cleanup and report rendering.
 #[allow(async_fn_in_trait)]
 pub trait Handlers {
-    /// Upgrade the database selected by the supplied environment.
-    async fn migrate(&mut self, _env: &Environment) -> Result {
+    /// Report its current stamp without creating or upgrading the database.
+    async fn migration_status(&mut self, _env: &Environment) -> Result<String> {
         unavailable()
     }
-    /// Commit the cursor reset and return the number of matching chat rows.
-    async fn reset_chat_sync_cursor(&mut self, _env: &Environment, _chat_id: i64) -> Result<u64> {
+    /// Upgrade the database selected by the supplied environment. Returns
+    /// warnings for the operator, such as optional work a read-only archive
+    /// could not take.
+    async fn migrate(&mut self, _env: &Environment) -> Result<Vec<String>> {
         unavailable()
     }
-    /// Called before a one-shot backup or scheduler starts.
+    /// Re-sweep one chat text-only. Take the store of every configured
+    /// account first, then reset the chat's cursor, run the shared media
+    /// maintenance and run the backup with those accounts. Return `false`,
+    /// after changing nothing, when the chat is not in the archive. A run
+    /// refused because a store is held changes nothing, media included.
+    async fn backfill_topics(&mut self, _ctx: Context<'_>, _chat_id: i64) -> Result<bool> {
+        unavailable()
+    }
+    /// Called before a one-shot backup or scheduler starts. backfill-topics
+    /// runs the same maintenance itself, after it holds the stores.
     async fn migrate_shared_media(&mut self, _ctx: Context<'_>) -> Result {
         unavailable()
     }

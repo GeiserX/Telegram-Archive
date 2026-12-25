@@ -1,0 +1,1 @@
+- Check v10 environment settings together and translate legacy names before opening storage.

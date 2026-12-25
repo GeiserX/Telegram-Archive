@@ -8,6 +8,7 @@ use sqlx::{Row, SqlitePool};
 use std::{
     fs,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use ta_db::Database;
 use ta_jobs::{Ask, CallbackError, LocalUpdates, Runner};
@@ -115,8 +116,9 @@ impl Archive {
     }
 }
 
-fn stamp(at: i64) -> chrono::NaiveDateTime {
-    DateTime::from_timestamp(at, 0).unwrap().naive_utc()
+// Archive times are stored as 9.x writes them: six fractional digits on SQLite.
+fn stamp(at: i64) -> ta_db::Stamp {
+    ta_db::Stamp(DateTime::from_timestamp(at, 0).unwrap().naive_utc())
 }
 fn identity() -> RequestIdentity {
     RequestIdentity {
@@ -313,9 +315,14 @@ async fn signed_callback_fans_out_once_and_cannot_consume_a_repeat_press() {
     let (first, second) = tokio::join!(deliver(), deliver());
     let mut ids = first.unwrap();
     ids.extend(second.unwrap());
-    assert_eq!(ids, [1, 2]);
-    // A late submission response cannot reopen the completed twin.
+    assert_eq!(ids, [1]);
+    // Row 2 shares the audio but holds no job, so it may be a later attempt:
+    // the delivery leaves it open for its own submission to answer.
+    assert!(r.open_jobs(2).await.unwrap().is_empty());
     r.attach(2, "j1", OpenStatus::Running).await.unwrap();
+    assert!(deliver().await.unwrap().is_empty());
+    assert_eq!(r.open_jobs(2).await.unwrap()[0].job_id, "j1");
+    assert!(r.finish(2, Some("j1"), &done()).await.unwrap());
     assert!(r.open_jobs(2).await.unwrap().is_empty());
     assert_eq!(r.open_jobs(3).await.unwrap()[0].job_id, "j2");
     assert_eq!(r.cursor().await.unwrap().unwrap(), "009");
@@ -342,7 +349,7 @@ async fn signed_callback_fans_out_once_and_cannot_consume_a_repeat_press() {
         rows,
         [
             (1, "hello".into(), "2".into(), Some("j1".into())),
-            (2, "hello".into(), "2".into(), Some("j1".into())),
+            (2, "synthetic".into(), "2".into(), Some("j1".into())),
             (4, "synthetic".into(), "2".into(), None)
         ]
     );
@@ -972,4 +979,114 @@ async fn polling_without_a_submission_key_only_shares_by_job_metadata() {
         ]
     );
     assert_eq!(a.updates.0.lock().unwrap().len(), 3);
+}
+
+// F039: an edit can replace a message's media while its transcript waits.
+// The completion still reaches the chat through the historical copy.
+#[tokio::test]
+async fn completion_of_replaced_media_still_names_its_chat() {
+    let a = Archive::new().await;
+    a.seed(1, 10, "current", "voice", Some("digest")).await;
+    sqlx::raw_sql(
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,10,1,'replaced',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(account_id,media_id,status,idempotency_key,job_id,requested_at,created_at)
+         VALUES (1,'replaced','running','digest','jv',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .execute(a.pool())
+    .await
+    .unwrap();
+    let r = a.runner();
+    assert_eq!(r.fill_job("jv", &done()).await.unwrap(), [1]);
+    let events = a.updates.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        [
+            json!({"account_id":1,"chat_id":10,"message_id":1,"media_id":"replaced","transcript_id":1,"status":"done"})
+        ]
+    );
+}
+
+/// Another program locks the archive while the provider works on the audio, for
+/// longer than one lock wait (100 ms) after the answer. Ten minutes later the
+/// worker runs again. Return how often the audio was sent, and what is stored.
+async fn audio_sent_with_a_lock_at_the_answer(
+    provider: Provider,
+    route: &str,
+    answer: Value,
+) -> (usize, Vec<(String, Option<String>)>) {
+    let a = Archive::new().await;
+    a.seed(1, 7, "said", "voice", None).await;
+    fs::write(a.file(1, "said"), AUDIO).unwrap();
+    let server = MockServer::start().await;
+    let info = json!({"name":"akou","version":"9","capabilities":{"jobs":true}});
+    let finished = json!({"id":"job-1","status":"done","result":{"text":"said once"}});
+    for (verb, at, body, delay) in [
+        ("GET", "/v1/server", info, 0),
+        ("GET", "/v1/events", json!({"events":[]}), 0),
+        ("GET", "/v1/jobs/job-1", finished, 0),
+        ("POST", route, answer, 500),
+    ] {
+        let reply = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(reply.set_delay(Duration::from_millis(delay)))
+            .mount(&server)
+            .await;
+    }
+    let sent = async || {
+        let all = server.received_requests().await.unwrap();
+        all.iter().filter(|r| r.url.path() == route).count()
+    };
+    let options = a.pool().connect_options().as_ref().clone();
+    let options = options.busy_timeout(Duration::from_millis(100));
+    let pool = SqlitePool::connect_with(options).await.unwrap();
+    let worker = Runner::new(Database::Sqlite(pool), a.dir.path().join("media"));
+    let options = ProviderOptions {
+        provider,
+        ..Default::default()
+    };
+    let mut client = TranscriptionClient::new(&server.uri(), "", options).unwrap();
+    let settings = DrainSettings::default();
+    let (first, ()) = tokio::join!(worker.drain(1, &mut client, &settings), async {
+        let arrived = async {
+            while sent().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), arrived)
+            .await
+            .unwrap();
+        let held = a.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        held.rollback().await.unwrap();
+    });
+    println!("first run: {first:?}");
+    sqlx::query("UPDATE media_transcripts SET requested_at=$1, job_stored_at=$1")
+        .bind(stamp(Utc::now().timestamp() - STALE_SECONDS - 60))
+        .execute(a.pool())
+        .await
+        .unwrap();
+    worker.drain(1, &mut client, &settings).await.unwrap();
+    let rows = sqlx::query_as("SELECT status, text FROM media_transcripts")
+        .fetch_all(a.pool())
+        .await
+        .unwrap();
+    (sent().await, rows)
+}
+
+#[tokio::test]
+async fn a_long_lock_loses_no_answer_and_sends_no_audio_twice() {
+    let answer = json!({"text":"said once"});
+    let result =
+        audio_sent_with_a_lock_at_the_answer(Provider::OpenAi, "/v1/audio/transcriptions", answer)
+            .await;
+    assert_eq!(result, (1, vec![("done".into(), Some("said once".into()))]));
+}
+
+#[tokio::test]
+async fn a_long_lock_loses_no_job_and_submits_none_twice() {
+    let answer = json!({"id":"job-1","status":"queued"});
+    let result = audio_sent_with_a_lock_at_the_answer(Provider::Akou, "/v1/jobs", answer).await;
+    assert_eq!(result, (1, vec![("done".into(), Some("said once".into()))]));
 }

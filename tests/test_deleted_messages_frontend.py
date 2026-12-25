@@ -482,6 +482,7 @@ const CALLS = []
 const closePinnedView = () => CALLS.push('closePinned')
 const searchMessages = async () => CALLS.push(`search:${deletedOnly.value}`)
 const openChatSearch = async () => { chatSearchOpen.value = true; CALLS.push('openSearch') }
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async (id) => CALLS.push(`jump:${id}:${deletedOnly.value}:${messageSearchQuery.value}`)
 """
         out = _run_setup_program(

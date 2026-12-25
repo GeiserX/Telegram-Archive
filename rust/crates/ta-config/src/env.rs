@@ -14,10 +14,37 @@ static FILE: OnceLock<Result<(Env, Vec<&'static str>)>> = OnceLock::new();
 /// Process overrides take priority over startup defaults. No process-wide
 /// mutation is required when starting the async runtime or loading routes.
 pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
+    if let Some(loaded) = crate::v10::startup() {
+        return loaded.get(key).map(Into::into);
+    }
     env::var_os(key).or_else(|| {
         let (file, _) = FILE.get()?.as_ref().ok()?;
         file.get(key).map(Into::into)
     })
+}
+
+/// The value of the first of `keys` that is set, such as both spellings of a
+/// proxy variable. A set but empty value means none and hides the later
+/// keys, as in Python's urllib. Every process value wins over every `.env`
+/// value, so a file's other spelling never replaces an explicit process setting.
+pub fn first_var(keys: &[&str]) -> Option<String> {
+    let set = |v: String| (!v.is_empty()).then_some(v);
+    if let Some(loaded) = crate::v10::startup() {
+        return keys
+            .iter()
+            .find_map(|k| loaded.get(k))
+            .cloned()
+            .and_then(set);
+    }
+    // As in the snapshot: any process spelling, even empty, hides the file's.
+    if let Some(value) = keys.iter().find_map(env::var_os) {
+        return value.into_string().ok().and_then(set);
+    }
+    let (file, _) = FILE.get()?.as_ref().ok()?;
+    keys.iter()
+        .find_map(|k| file.get(k))
+        .map(str::to_owned)
+        .and_then(set)
 }
 
 pub fn var(key: &str) -> std::result::Result<String, env::VarError> {
@@ -29,6 +56,9 @@ pub fn var(key: &str) -> std::result::Result<String, env::VarError> {
 
 impl Env {
     pub fn process() -> Result<(Self, Vec<&'static str>)> {
+        if let Some(loaded) = crate::v10::startup() {
+            return Ok((Self(loaded.report.values.clone()), vec![]));
+        }
         // Rust processes can already be multithreaded when configuration is
         // requested. Keep dotenv defaults local instead of mutating environ.
         let process = Self(
@@ -47,10 +77,7 @@ impl Env {
     }
 
     fn discover(&self) -> Result<(Self, Vec<&'static str>)> {
-        if !matches!(
-            self.raw("PYTHON_DOTENV_DISABLED").to_lowercase().as_str(),
-            "1" | "true" | "t" | "yes" | "y"
-        ) {
+        if !dotenv_disabled(self.raw("PYTHON_DOTENV_DISABLED")) {
             // In source and packaged installs, start beside the configuration
             // module even when the caller has another working directory.
             let exe = env::current_exe()?;
@@ -68,7 +95,7 @@ impl Env {
         Ok((Self::default(), vec![]))
     }
 
-    fn dotenv(&self, input: &str) -> (Self, Vec<&'static str>) {
+    pub(crate) fn dotenv(&self, input: &str) -> (Self, Vec<&'static str>) {
         static KEY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^(?:export[^\S\n]+)?(?:'([^']+)'|([^'=#\s][^=#\s]*))[^\S\n]*").unwrap()
         });
@@ -221,6 +248,7 @@ pub(crate) fn boolean(key: &str, raw: &str, default: bool) -> Result<bool> {
 }
 
 fn number(raw: &str) -> Option<String> {
+    let raw: String = raw.chars().map(crate::decimal::ascii).collect();
     let bytes = raw.as_bytes();
     for (i, _) in raw.match_indices('_') {
         if i == 0
@@ -233,10 +261,19 @@ fn number(raw: &str) -> Option<String> {
     Some(raw.replace('_', ""))
 }
 
+/// A placeholder left in an API ID is a common first mistake.
+pub(crate) fn not_a_number(key: &str) -> &'static str {
+    if key.ends_with("_API_ID") {
+        "expected the numeric API ID from https://my.telegram.org/apps"
+    } else {
+        "expected an integer"
+    }
+}
+
 pub(crate) fn integer(key: &str, raw: &str) -> Result<i64> {
     number(raw.trim())
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ConfigError::invalid(key, "expected an integer"))
+        .ok_or_else(|| ConfigError::invalid(key, not_a_number(key)))
 }
 
 pub(crate) fn csv(raw: &str) -> impl Iterator<Item = &str> {
@@ -272,4 +309,11 @@ ROOT
     assert_eq!(env.get("FIRST"), Some(""));
     assert_eq!(env.get("SECOND"), Some("ok"));
     assert_eq!(env.get("ROOT"), None);
+}
+
+pub fn dotenv_disabled(value: &str) -> bool {
+    matches!(
+        value.to_lowercase().as_str(),
+        "1" | "true" | "t" | "yes" | "y"
+    )
 }

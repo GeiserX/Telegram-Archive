@@ -1,0 +1,1 @@
+- Archive-TG stays `telegram-archive` on PyPI. The new package `archive-tg` only installs the same version of it. The Docker images keep their names. Upgrade an existing pip install with `python -m pip install -U "telegram-archive<11"`.

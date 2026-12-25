@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -17,7 +18,34 @@ from legacy_cases import LEGACY, prepare, rows, violations
 CRATE = Path(__file__).resolve().parents[1]
 ROOT = CRATE.parents[2]
 sys.path.insert(0, str(ROOT))
+
+# The only columns v10 adds to a 9.x table (ta_db::migrate V10_COLUMNS).
+# 9.x never makes them, so every Rust result has each one and no Python
+# reference has it. Other checks read this list, so it cannot drift.
+V10_COLUMNS = (("chat_folders", "ref"),)
+
+
+def without_v10_additions(diff, rust_side, where):
+    """A schema diff between a Python and a Rust archive, after it showed
+    every v10 column on the Rust side ("orm" left, "alembic" right)."""
+    for table, column in V10_COLUMNS:
+        assert diff.pop(f"column-only-in-{rust_side}:{table}.{column}", None), (where, f"no v10 {table}.{column}")
+    if where.startswith("postgresql"):
+        key = f"index-only-in-{rust_side}:media_transcripts.ix_media_transcripts_event_at"
+        assert diff.pop(key, None), (where, "no PostgreSQL transcript event index")
+    return diff
+
+
 NAMES = ("orm", "alembic", "fresh", "early", "avatar", "partial", "reference")
+# The SQLite indexes v10 may add to a 9.x archive: expression indexes for
+# the change feed. Reflection skips expression indexes, so they are listed by
+# name from sqlite_schema.
+V10_INDEXES = {
+    "ix_message_versions_event_at",
+    "ix_reaction_history_event_at",
+    "ix_messages_deleted_event_at",
+    "ix_media_transcripts_event_at",
+}
 
 
 def run(*args):
@@ -92,6 +120,56 @@ def verify(url, seeded=False, avatar=False, carried=()):
     engine.dispose()
 
 
+def sqlite_indexes(url):
+    engine = sa.create_engine(url)
+    with engine.connect() as conn:
+        names = {name for (name,) in conn.exec_driver_sql("SELECT name FROM sqlite_schema WHERE type='index'")}
+    engine.dispose()
+    return names
+
+
+def added_indexes(url, reference):
+    """Fail on any SQLite index a Rust result has that the 9.x reference lacks, outside the v10 allow-list."""
+    if url.startswith("sqlite"):
+        extra = sqlite_indexes(url) - sqlite_indexes(reference)
+        assert extra <= V10_INDEXES, (url, sorted(extra - V10_INDEXES))
+
+
+def rollback(directory):
+    """Python 9.x writes to every table v10 indexes and to chat_folders, then v10 opens the archive again."""
+    from sqlalchemy.orm import Session
+
+    from telegram_archive.db import models
+
+    url = f"sqlite:///{directory}/fresh.db"
+    assert sqlite_indexes(url) >= V10_INDEXES, sorted(V10_INDEXES - sqlite_indexes(url))
+    at = datetime(2024, 1, 1, 12, 0, 0, 123456)
+    engine = sa.create_engine(url)
+    with Session(engine) as session, session.begin():
+        session.add(models.Chat(account_id=1, id=-100, type="group", title="rollback"))
+        session.flush()
+        session.add(
+            models.Message(account_id=1, chat_id=-100, id=1, date=at, text="rollback", is_deleted=1, deleted_at=at)
+        )
+        session.add(models.Media(account_id=1, id="rollback", message_id=1, chat_id=-100, type="voice"))
+        session.flush()
+        session.add(
+            models.MessageVersion(
+                account_id=1, chat_id=-100, message_id=1, date=at, change_hash="0" * 64, captured_at=at
+            )
+        )
+        session.add(
+            models.ReactionHistory(
+                account_id=1, chat_id=-100, message_id=1, emoji="x", count=0, previous_count=1, observed_at=at
+            )
+        )
+        session.add(models.MediaTranscript(account_id=1, media_id="rollback", status="completed", completed_at=at))
+        # 9.x knows no folder ref, so its folder has none until v10 reopens.
+        session.add(models.ChatFolder(account_id=1, id=2, title="rollback"))
+    engine.dispose()
+    run("cargo", "test", "--test", "rollback", "--", "--ignored")
+
+
 def exercise(directory, sqlite_only):
     parity = runpy.run_path(str(ROOT / "tests/test_schema_parity.py"))
     upgrade = parity["_build_alembic_schema"]
@@ -140,16 +218,22 @@ def exercise(directory, sqlite_only):
             url = urls[name]
             reference = urls["replay" if name == "unstamped021" else f"oracle{rev:03}"]
             diff = parity["_diff"](parity["_snapshot"](reference), parity["_snapshot"](url))
+            without_v10_additions(diff, "alembic", url)
             assert not diff, (name, diff)
             assert rows(url) == rows(reference), name
             carried = violations(reference)
             if url.startswith("sqlite") and rev >= 6:
                 assert ("chat_folder_members", "chat_folders") in carried, name
             verify(url, carried=carried)
+            added_indexes(url, reference)
             upgrade(url)
+        # Rust upgraded the Alembic archive too, so the expected schema holds
+        # the v10 columns. Only "reference" stays a Python archive.
         for name in NAMES:
             url = urls[name]
             diff = parity["_diff"](expected, parity["_snapshot"](url))
+            if name == "reference":
+                without_v10_additions(diff, "orm", url)
             assert not diff, (name, diff)
             if name == "orm":
                 engine = sa.create_engine(url)
@@ -158,8 +242,11 @@ def exercise(directory, sqlite_only):
                 engine.dispose()
             else:
                 verify(url, name in {"early", "avatar", "reference"}, name == "avatar")
+            added_indexes(url, urls["reference"])
             upgrade(url)  # Python Alembic must reopen every Rust result.
         print(urls["fresh"].split(":")[0], "ORM, Alembic and Rust schemas and fixture rows agree")
+    rollback(directory)
+    print("sqlite 9.x wrote to a v10 archive and v10 reopened it")
 
 
 def main():

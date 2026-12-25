@@ -1,8 +1,8 @@
-//! Offline-capable scheduling and operator health for Telegram Archive.
+//! Offline-capable scheduling and operator health for Archive-TG.
 //! All instants at the API boundary are UTC. Only cron operates in wall time.
 //!
 //! Parse the configured expression once with [cron::Cron::parse] and the
-//! deployment's [cron::local_timezone] or an explicit [Tz]. Implement
+//! deployment's [cron::Zone::local] or an explicit [Tz]. Implement
 //! [runtime::BackupJobs] with an ordered set of shared client handles.
 //! Configuration indexes start at one. Resolve each authenticated identity
 //! through storage before passing its [runtime::Account] to a scoped job.

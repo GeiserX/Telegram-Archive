@@ -1,10 +1,8 @@
-"""The shipped compose file, .env.example and the settings reference agree with the code.
+"""Check the shipped defaults against the Python rollback implementation.
 
-9.2.0 turned the listener on by default and made the full pass daily. A Docker
-install reads its defaults from docker-compose.yml and .env.example, not from
-config.py, so a default changed in one place and not the others is a default
-that changed only for pip installs. These tests read the three files and
-compare each value with what ``Config()`` resolves when nothing is set.
+Compose keeps selected 9.x defaults for blank settings. Check that these
+match the application and that the example leaves them unset.
+The reference page is generated from the Rust settings registry.
 """
 
 import os
@@ -39,15 +37,16 @@ def _config(**env: str) -> Config:
         return Config()
 
 
-def _compose_default(name: str, *, commented: bool = False) -> str:
-    """The ``${NAME:-default}`` fallback the backup service gives NAME."""
-    prefix = r"#\s*" if commented else ""
-    matches = re.findall(rf"^\s*{prefix}{name}: \$\{{{name}:-([^}}]*)\}}$", COMPOSE, re.MULTILINE)
-    assert len(matches) == 1, f"{name}: expected one compose line, found {matches}"
-    return matches[0]
+def _compose_default(name: str, value: str):
+    assert f"      {name}: ${{{name}:-{value}}}" in COMPOSE.splitlines()
 
 
-def _env_example_value(name: str, *, commented: bool = False) -> str:
+def _no_compose_override(name: str):
+    """The shipped stack leaves the setting unset, so the program picks its default."""
+    assert not re.search(rf"^\s*{name}:", COMPOSE, re.MULTILINE), name
+
+
+def _env_example_value(name: str, *, commented: bool = True) -> str:
     prefix = r"#\s*" if commented else ""
     matches = re.findall(rf"^{prefix}{name}=([^#\n]*?)\s*(?:#.*)?$", ENV_EXAMPLE, re.MULTILINE)
     assert len(matches) == 1, f"{name}: expected one .env.example line, found {matches}"
@@ -56,7 +55,7 @@ def _env_example_value(name: str, *, commented: bool = False) -> str:
 
 def _reference_default(name: str) -> str:
     """The Default cell of NAME's row in the settings reference."""
-    matches = re.findall(rf"^\| <span id=\"{name.lower()}\"></span>`{name}` \| ([^|]*) \|", REFERENCE, re.MULTILINE)
+    matches = re.findall(rf"^\| `{name}` \| ([^|]*) \|", REFERENCE, re.MULTILINE)
     assert len(matches) == 1, f"{name}: expected one reference row, found {matches}"
     return matches[0]
 
@@ -70,7 +69,7 @@ class TestShippedDefaults(unittest.TestCase):
     def test_the_listener_is_on_everywhere(self):
         default = _config().enable_listener
         self.assertIs(default, True)
-        self.assertIs(_bool(_compose_default("ENABLE_LISTENER")), default)
+        _compose_default("ENABLE_LISTENER", "true")
         self.assertIs(_bool(_env_example_value("ENABLE_LISTENER")), default)
         self.assertEqual(_reference_default("ENABLE_LISTENER"), f"`{str(default).lower()}`")
 
@@ -79,13 +78,13 @@ class TestShippedDefaults(unittest.TestCase):
         for name, attr in LISTENER_FLAGS.items():
             with self.subTest(name=name):
                 default = getattr(config, attr)
-                self.assertIs(_bool(_compose_default(name, commented=True)), default)
+                _no_compose_override(name)
                 self.assertIs(_bool(_env_example_value(name, commented=True)), default)
                 self.assertEqual(_reference_default(name), f"`{str(default).lower()}`")
 
     def test_compose_leaves_the_schedule_to_the_code(self):
-        """An empty fallback, so the code picks daily or 6-hourly from ENABLE_LISTENER."""
-        self.assertEqual(_compose_default("SCHEDULE"), "")
+        """The code picks daily or six-hourly based on ENABLE_LISTENER."""
+        _compose_default("SCHEDULE", "")
         self.assertEqual(_config(SCHEDULE="").schedule, "0 3 * * *")
         self.assertEqual(_config(SCHEDULE="", ENABLE_LISTENER="false").schedule, "0 */6 * * *")
 
@@ -96,13 +95,15 @@ class TestShippedDefaults(unittest.TestCase):
 
     def test_the_reference_names_both_schedule_defaults(self):
         cell = _reference_default("SCHEDULE")
-        self.assertTrue(cell.startswith(f"`{_config().schedule}`"), cell)
-        self.assertIn(f"`{_config(ENABLE_LISTENER='false').schedule}` with `ENABLE_LISTENER=false`", cell)
+        self.assertEqual(cell, "unset")
+        (row,) = [row for row in REFERENCE.splitlines() if row.startswith("| `SCHEDULE` |")]
+        self.assertIn(f"{_config().schedule} with the listener on", row)
+        self.assertIn(f"{_config(ENABLE_LISTENER='false').schedule} with it off", row)
 
     def test_the_drain_interval_matches_the_code(self):
         default = str(_config().transcription_drain_interval_minutes)
         self.assertEqual(default, "15")
-        self.assertEqual(_compose_default("TRANSCRIPTION_DRAIN_INTERVAL_MINUTES", commented=True), default)
+        _no_compose_override("TRANSCRIPTION_DRAIN_INTERVAL_MINUTES")
         self.assertEqual(_env_example_value("TRANSCRIPTION_DRAIN_INTERVAL_MINUTES", commented=True), default)
         self.assertEqual(_reference_default("TRANSCRIPTION_DRAIN_INTERVAL_MINUTES"), f"`{default}`")
 
@@ -110,7 +111,7 @@ class TestShippedDefaults(unittest.TestCase):
         """SYNC_DELETIONS_EDITS_DAYS (#608): 0, every stored message, in all four places."""
         default = _config().sync_deletions_edits_days
         self.assertEqual(default, 0.0)
-        self.assertEqual(float(_compose_default("SYNC_DELETIONS_EDITS_DAYS")), default)
+        _compose_default("SYNC_DELETIONS_EDITS_DAYS", "0")
         self.assertEqual(float(_env_example_value("SYNC_DELETIONS_EDITS_DAYS")), default)
         self.assertEqual(_reference_default("SYNC_DELETIONS_EDITS_DAYS"), "`0`")
 
@@ -118,6 +119,11 @@ class TestShippedDefaults(unittest.TestCase):
         """SYNC_DELETIONS_EDITS_OLDER_PER_RUN (#641): 0, off, in all four places."""
         default = _config().sync_deletions_edits_older_per_run
         self.assertEqual(default, 0)
-        self.assertEqual(int(_compose_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN")), default)
+        _compose_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", "0")
         self.assertEqual(int(_env_example_value("SYNC_DELETIONS_EDITS_OLDER_PER_RUN")), default)
         self.assertEqual(_reference_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN"), "`0`")
+
+    def test_compose_sets_no_non_empty_oidc_defaults(self):
+        """Stock compose must not give OIDC_* keys non-empty defaults (#945)."""
+        bad = [line.strip() for line in COMPOSE.splitlines() if re.match(r"^\s*OIDC_[A-Z0-9_]+:\s*\S", line)]
+        self.assertEqual(bad, [], f"stock compose sets non-empty OIDC_* defaults: {bad}")

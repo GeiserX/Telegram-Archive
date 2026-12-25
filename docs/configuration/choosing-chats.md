@@ -39,12 +39,15 @@ Every chat falls into one of four types:
 | `groups` | Basic groups and supergroups |
 | `channels` | Broadcast channels |
 
-[CHAT_TYPES] takes a comma-separated list of these four tokens. Any other token stops startup with an error. Bots have no include or exclude lists of their own. They use the `PRIVATE_` lists.
+[CHAT_TYPES] takes a comma-separated list of the four types above, or `none`. An unknown type stops startup. Bots use the `PRIVATE_` include and exclude lists.
 
-If you set [CHAT_TYPES] to an empty value, no type matches. Only chats named in an include list are then captured.
+Without Compose, a blank `CHAT_TYPES=` selects no types, and `config check` and `config migrate` warn about it. Write `CHAT_TYPES=none` to make that choice explicit. A whitelist or an include list can still select chats.
 
-!!! warning "An empty `CHAT_TYPES` under Docker Compose"
-    The stock `docker-compose.yml` passes `CHAT_TYPES` with a fallback to `private,groups,channels`. An empty value in `.env` therefore becomes the default, not "no types". See [Run with Docker](../getting-started/docker.md) for how the compose file handles `.env`.
+The stock Compose file replaces a blank or missing value with `private,groups,channels`, as in 9.x. Only `CHAT_TYPES=none` selects no types there. Set `CHAT_TYPES` in `.env`: Compose hides a value in `telegram.env`. Add `,bots` to include all four types.
+
+## Check each account
+
+Run `telegram-archive config check` with the backup settings to see validation errors, warnings and their totals. Then run `telegram-archive config show` and compare the `TG_ACCOUNT_<N>_*` rows with the global settings. Each row shows the value and its source. For ID lists, the count tells you how many entries you supplied. Neither command counts chats after applying [per-account filters](multiple-accounts.md#per-account-filters).
 
 ## Two filter modes
 
@@ -52,12 +55,12 @@ The backup works in one of two modes. [CHAT_IDS] decides which one.
 
 ### Whitelist mode
 
-Whitelist mode applies when [CHAT_IDS] is not empty. The backup captures only those chats. It fetches each one directly. It lists your dialogs only in the fallback scan described below.
+Whitelist mode applies when [CHAT_IDS] is not empty. The backup captures only those chats. It fetches each one directly. It lists your dialogs only in the fallback scan described below. When the listener is on, it also lists all dialogs of the account once at each start, whatever [WHITELIST_RESOLVE_DIALOG_LIMIT] says, to learn the current position of each channel.
 
-In this mode the backup ignores:
+For exact [CHAT_IDS] entries, the backup ignores the following settings.
 
 - [CHAT_TYPES]
-- every include and exclude list
+- include and exclude lists (they still reserve ids during correction)
 - every folder variable
 
 These settings still apply:
@@ -68,9 +71,13 @@ These settings still apply:
 
 Whitelist mode ignores the exclude lists, so `EXCLUDE_DELETE_EXISTING` does nothing here. The other delete options still apply: `SKIP_MEDIA_DELETE_EXISTING` and `YOUTUBE_VIDEOS_DELETE_EXISTING` delete on whitelisted chats too.
 
+When an id is not found as written, the backup first looks for the other forms of the number in the account's session. A chat found there needs no dialog scan, so [WHITELIST_RESOLVE_DIALOG_LIMIT] does not apply to it.
+
 Telegram sometimes cannot resolve an id the session has not seen yet. This is usually a private chat the account has not opened since logging in. The backup then scans up to [WHITELIST_RESOLVE_DIALOG_LIMIT] dialogs once to find it. The default is 1000, and 0 turns the scan off. The scan stops after 300 seconds whatever the limit.
 
-The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan.
+The backup remembers ids that still fail after a full scan, so it does not repeat the scan on every run. Raising the limit clears that memory and allows a new scan. The warning about missing ids advises a higher limit only when the scan stopped at the limit. An interrupted scan does not put new ids on that list.
+
+The backup looks for each [CHAT_IDS] entry. When only one other form of the number matches, it can use it unless a different form of the number appears in [CHAT_IDS], in an include or exclude list, or among followed migrations. An exact [CHAT_IDS] match still wins over an exclusion. [PRIORITY_CHAT_IDS] and [SKIP_MEDIA_CHAT_IDS] do not prevent a correction. The log gives a count for corrections during discovery. On every run, it reports missing entries that share a number with another configured chat separately from other misses, using counts only.
 
 ### Type-based mode
 
@@ -78,14 +85,14 @@ Type-based mode applies when [CHAT_IDS] is empty. The backup lists your regular 
 
 1. A chat in [GLOBAL_EXCLUDE_CHAT_IDS] is skipped.
 2. A chat in the exclude list for its type is skipped. The lists are [PRIVATE_EXCLUDE_CHAT_IDS], [GROUPS_EXCLUDE_CHAT_IDS] and [CHANNELS_EXCLUDE_CHAT_IDS].
-3. If [GLOBAL_INCLUDE_CHAT_IDS] or [GLOBAL_INCLUDE_FOLDER_IDS] is set, a chat is captured only when it is in one of them. [CHAT_TYPES] and the per-type include lists are ignored.
+3. If [GLOBAL_INCLUDE_CHAT_IDS] or [GLOBAL_INCLUDE_FOLDER_IDS] is set, a chat is captured only when it is in one of them. [CHAT_TYPES] and the per-type include lists are ignored. Unlike 9.15.1, this rule also applies to archived dialogs and chats fetched directly by id.
 4. If the include list for the chat's type is set, only the chats in that list are captured for that type. This holds even when the type is missing from [CHAT_TYPES]. The per-type lists are [PRIVATE_INCLUDE_CHAT_IDS], [GROUPS_INCLUDE_CHAT_IDS] and [CHANNELS_INCLUDE_CHAT_IDS], plus the matching folder variables.
 5. Otherwise [CHAT_TYPES] decides.
 
 !!! warning "An include list narrows capture"
     Setting `GROUPS_INCLUDE_CHAT_IDS` to one group means that group is the only group captured.
 
-The real-time listener uses the same filter. [Real-time listener](listener.md) covers chats it has never seen.
+These exclusions also stop [live updates](listener.md) and automatic gap filling for stored chats, but `fill-gaps -c <id>` still checks the chat you name and prints a warning.
 
 ## Recipes
 
@@ -170,10 +177,19 @@ To find an id, run one backup first. Then use any of these:
 - The viewer's chat list shows `ID:` on each chat.
 - The chat info panel in the viewer shows the id as **Telegram ID**.
 
-At the start of each backup, the backup rewrites a positive id in your lists to its `-100` form when the archive already holds that chat. The log reports only counts: how many ids it rewrote and how many configured ids are not in the archive yet. It never prints the ids.
+The backup first looks for a unique archived match for each missing id. For example, if only group `-7` exists, `GLOBAL_INCLUDE_CHAT_IDS=7` with `SKIP_MEDIA_CHAT_IDS=-7` backs up the group without downloading its media. Unlike 9.15.1, the backup checks the other lists for this account before changing an id.
+
+| Where you wrote the id | When the backup corrects it | What happens if it cannot |
+| --- | --- | --- |
+| `CHAT_IDS` or any include list | No different form of the number appears in `CHAT_IDS` or any include or exclude list. | Each run warns how many requested chats it could not find. They are not backed up. Enter their full ids. |
+| Any exclude list | No different form appears in `CHAT_IDS`, any include list or this same exclude list. Other exclude lists, media skips and priority settings do not block it. The id as written stays excluded too. | A warning counts conflicts that can leave chats eligible for backup. |
+| `SKIP_MEDIA_CHAT_IDS` or `PRIORITY_CHAT_IDS` | No different form appears in any of the account’s chat id lists. | A warning counts conflicting entries. The matching chat may still download media or miss priority. |
+| Deleting stored data | Never. Only the exact id in the applicable exclude or media skip list can authorize deletion. | A warning counts the chats whose data was kept when deletion was enabled. |
+
+Repeating the same id in several lists still allows correction. The log gives counts without listing ids. When a global include list overrides per-type includes, the log counts the ignored ids. After looking up the active include lists, every backup, including scheduled runs, warns how many entries still match no chat. Those chats are not backed up. Enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group).
 
 !!! danger "A typo in an id list stops startup"
-    Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup with Python's generic `invalid literal for int()` error. The error does not say which variable is wrong, so check every id list when you see it.
+    Every id list must contain whole numbers separated by commas. A single entry that is not an integer stops startup. In 10.0, the error names the variable (`error: <VAR>: expected an integer.`). In 9.x, Python stops with a generic `invalid literal for int()` error that does not name the variable, so check every id list when you see it.
 
 ## Archived chats
 
@@ -236,7 +252,9 @@ A chat that becomes excluded keeps what the archive already holds. To delete it,
 EXCLUDE_DELETE_EXISTING=true
 ```
 
-On each run, the backup checks every chat in an exclude list. If the chat appears in that run's dialog lists, the backup deletes:
+Only an exact chat id in this account's global or matching per-type exclude list can delete data. A corrected exclusion covers both the id you wrote and its archived match. The backup skips the match, keeps its data and warns once per run. Unlike 9.15.1, an unmatched exclude entry stays separate from a different form of the same number in [CHAT_IDS] or any include list. The other chat can still be backed up. A warning gives the count, even when deletion is off. To delete it, enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group).
+
+If an exactly excluded chat appears in that run's dialog lists, the backup deletes:
 
 - its messages, message versions, reactions and reaction history
 - its media rows and their transcripts

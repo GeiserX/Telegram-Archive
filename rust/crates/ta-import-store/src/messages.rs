@@ -1,8 +1,9 @@
-use crate::db::{Sql, Stamp, Tx, civil, execute, rows};
+use crate::db::{Sql, Stamp, Tx, civil, execute, from_civil, now, rows};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use ta_import::Message;
+use ta_db::clean;
+use ta_import::{Message, archive_json};
 
 type Object = Map<String, Value>;
 type Archived = (
@@ -17,19 +18,33 @@ type Archived = (
     Option<String>,
 );
 
-pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) -> Sql<()> {
+pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, mut m: Message) -> Sql<()> {
+    let pg = tx.pg();
+    clean::fix(pg, &mut m.text, usize::MAX);
+    if let Some(name) = &mut m.sender_name {
+        clean::fix(pg, name, usize::MAX);
+    }
+    let mut raw = Value::Object(std::mem::take(&mut m.raw_data));
+    clean::json(pg, &mut raw);
+    if let Value::Object(raw) = raw {
+        m.raw_data = raw;
+    }
+    if let Tx::Pg(t) = tx {
+        clean::fit(t, &mut m.text).await?;
+    }
+    let m = &m;
     let sender = m
         .sender_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let sent = Stamp::from_civil(m.date)?;
-    let edited = m.edit_date.map(Stamp::from_civil).transpose()?;
+    let sent = from_civil(m.date)?;
+    let edited = m.edit_date.map(from_civil).transpose()?;
     let inserted = execute!(
         tx,
         "INSERT INTO messages(account_id,chat_id,id,date,sender_id,sender_name,text,
-            reply_to_msg_id,edit_date,raw_data,is_outgoing,is_pinned)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0)
+            reply_to_msg_id,edit_date,raw_data,is_outgoing,is_pinned,created_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,$12)
         ON CONFLICT(account_id,chat_id,id) DO NOTHING",
         account,
         chat,
@@ -40,8 +55,9 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
         &m.text,
         m.reply_to_msg_id,
         edited,
-        serde_json::to_string(&m.raw_data).expect("JSON object"),
-        i32::from(m.is_outgoing.unwrap_or(false))
+        archive_json(&m.raw_data).expect("JSON object"),
+        i32::from(m.is_outgoing.unwrap_or(false)),
+        now()
     );
     if inserted != 0 {
         return Ok(());
@@ -88,11 +104,11 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
     incoming.raw_data.clear();
     incoming.merge_into(&mut merged);
     let changed = merged.text != text.as_deref().unwrap_or_default();
-    let new_edit = merged.edit_date.map(Stamp::from_civil).transpose()?;
+    let new_edit = merged.edit_date.map(from_civil).transpose()?;
     let new_outgoing = i32::from(merged.is_outgoing.unwrap_or(false));
     let old = match raw.as_deref() {
         None | Some("") => Some(Object::new()),
-        Some(s) => serde_json::from_str::<Object>(s).ok(),
+        Some(s) => serde_json::from_str::<Object>(&clean::json_text(pg, s)).ok(),
     };
     let mut fill_poll = false;
     if old.as_ref().is_some_and(|o| !o.contains_key("poll"))
@@ -200,7 +216,7 @@ fn extras(
         out.remove("entities");
         out.remove("rich_message");
     }
-    (&out != old).then(|| serde_json::to_string(&out).expect("JSON object"))
+    (&out != old).then(|| archive_json(&out).expect("JSON object"))
 }
 
 struct Version<'a> {
@@ -213,7 +229,23 @@ struct Version<'a> {
 }
 
 impl Version<'_> {
+    /// As in 9.x, a version that cannot be stored costs only itself.
     async fn record(&self, tx: &mut Tx) -> Sql<()> {
+        execute!(tx, "SAVEPOINT message_version");
+        if self.write(tx).await.is_err() {
+            execute!(tx, "ROLLBACK TO SAVEPOINT message_version");
+            // Driver errors can contain private archive values.
+            ta_say::say!(
+                Warn,
+                "db.adapter",
+                "Could not record a message version; message update continues"
+            );
+        }
+        execute!(tx, "RELEASE SAVEPOINT message_version");
+        Ok(())
+    }
+
+    async fn write(&self, tx: &mut Tx) -> Sql<()> {
         let entities = self
             .raw
             .and_then(|o| o.get("entities"))
@@ -231,7 +263,7 @@ impl Version<'_> {
             let added = execute!(tx, "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
                     captured_at,entities,source,rich_message)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,change_hash) DO NOTHING",
-                self.account, self.chat, self.id, self.text, Stamp(self.since), &hash, Stamp::now(),
+                self.account, self.chat, self.id, self.text, Stamp(self.since), &hash, now(),
                 entities.map(Value::to_string), Message::VERSION_SOURCE, rich.map(Value::to_string));
             if added != 0 {
                 break;

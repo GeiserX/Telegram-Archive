@@ -1,0 +1,2 @@
+- Match command help, numeric arguments and the original formatting of cached statistics.
+- In the container, every command upgrades the database schema first, as 9.x does. The exceptions are `auth`, the `config` commands, `check-health` and `migrate --status`. A read on a fresh volume creates the archive at the current schema with its version recorded, so 9.x can open it after a rollback.

@@ -78,6 +78,10 @@ struct Record {
     text: String,
     #[serde(default)]
     out: bool,
+    /// An anonymous group admin: no from_id, so the group is the sender (#862).
+    #[serde(default)]
+    anonymous: bool,
+    post_author: Option<String>,
     sender: Option<i64>,
     edit_date: Option<DateTime<Utc>>,
     reply_to: Option<i64>,
@@ -265,7 +269,18 @@ impl Replay {
         } else {
             None
         };
-        let (sender, profile) = if item.out {
+        let (sender, profile) = if item.anonymous {
+            // Match the capture transport: a group message without from_id
+            // comes from the group, under its title, also when outgoing.
+            let title = self.dialog.as_ref().ok_or(Error::Invalid)?.title.clone();
+            (
+                User {
+                    id: self.peer.id,
+                    first_name: title,
+                },
+                None,
+            )
+        } else if item.out {
             (
                 self.owner.clone(),
                 Some(SenderProfile {
@@ -302,8 +317,13 @@ impl Replay {
         // cannot distinguish incoming from outgoing in that case.
         self.metadata =
             (self.dialog.is_some() || sender.id == self.owner.id && !item.out).then(|| {
+                let mut raw = self.formatting.raw();
+                // The capture transport keeps the signature after the formatting keys.
+                if let Some(author) = item.post_author.as_deref().filter(|a| !a.is_empty()) {
+                    raw["post_author"] = author.into();
+                }
                 HistoryMetadata {
-                    raw: self.formatting.raw(),
+                    raw,
                     sender: profile.or_else(|| {
                         self.dialog.is_none().then(|| SenderProfile {
                             first: Some(sender.first_name.clone()),
@@ -502,7 +522,10 @@ async fn replay(
             }
         };
         client.with_reactions.extend(ids);
-        match archive.sweep(&mut client, now, 2.try_into().unwrap()).await {
+        match archive
+            .sweep_with_clock(&mut client, now, 2.try_into().unwrap(), || now)
+            .await
+        {
             Ok(()) if step.interrupt_after.is_some() => return Err(Error::Invalid),
             Err(Error::Interrupted) if client.interrupted => {}
             other => other?,
@@ -679,6 +702,26 @@ mod tests {
 #[cfg(test)]
 mod replay_record_tests {
     use super::*;
+    #[tokio::test]
+    async fn replay_statistics_use_the_step_clock() {
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../../parity/backup/fixtures/shared_document.json"
+        ))
+        .unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        replay(&db, root.path(), fixture, 0).await.unwrap();
+        let Database::Sqlite(pool) = db else {
+            unreachable!()
+        };
+        let stamp: String =
+            sqlx::query_scalar("SELECT value FROM metadata WHERE key='stats_calculated_at'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stamp, "2025-08-01T09:01:00");
+    }
+
     #[tokio::test]
     async fn private_owner_and_reused_document_keep_their_record_flags() {
         let mut fixture: Fixture = serde_json::from_str(include_str!(

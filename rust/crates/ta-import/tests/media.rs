@@ -75,13 +75,21 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     let media = root.join("media");
     write(root, vec![row(1)]);
     let mut db = MemoryStore::default();
+    let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let source = fs::File::options()
+        .write(true)
+        .open(root.join("files/item.bin"));
+    source.unwrap().set_modified(date).unwrap();
     import(&mut db, root, &media, &Options::default()).unwrap();
     let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
     assert_eq!(file.id, "import_4_1");
     assert_eq!(file.viewer_key().as_deref(), Some("1_video"));
-    assert_eq!(file.file_path, "account_1_4/import_4_1_item.bin");
+    assert_eq!(file.file_path, "4/import_4_1_item.bin");
     let abs = media.join(&file.file_path);
     assert_eq!(fs::read(&abs).unwrap(), b"test");
+    assert_eq!(abs.metadata().unwrap().modified().unwrap(), date);
+    #[cfg(unix)]
+    ta_files::testing::assert_plain_mode(&abs);
     assert!(file.reusable(&media));
     assert_eq!(
         resolve_stored_media_path(root, abs.to_str().unwrap()),
@@ -140,6 +148,68 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     assert_eq!(db.media[&(key(), 1)].len(), 1);
 }
 
+/// The export can be larger than /tmp, so its working copy is in the archive.
+#[test]
+fn an_import_needs_no_temporary_folder() {
+    let name = "TA_IMPORT_TEST_ROOT";
+    if let Some(root) = std::env::var_os(name) {
+        let root = Path::new(&root);
+        assert!(tempfile::tempfile().is_err());
+        write(root, vec![row(1)]);
+        let media = root.join("media");
+        let mut db = MemoryStore::default();
+        import(&mut db, root, &media, &Options::default()).unwrap();
+        let left: Vec<_> = fs::read_dir(media).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        return;
+    }
+    let root = tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "an_import_needs_no_temporary_folder"])
+        .env(name, root.path())
+        .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &gone)))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_follow_the_umask() {
+    ta_files::testing::under_umasks(&["imported_bytes_natural_keys_and_adoption_are_scoped"]);
+}
+
+#[test]
+fn replay_refreshes_download_time_only_for_verified_media() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    write(root, vec![row(1)]);
+    let mut db = MemoryStore::default();
+    let options = Options {
+        merge: true,
+        ..Default::default()
+    };
+    import(&mut db, root, &media, &options).unwrap();
+    let old = "2000-01-01T00:00:00".parse().unwrap();
+    db.media.get_mut(&(key(), 1)).unwrap()[0].download_date = Some(old);
+    assert_eq!(
+        import(&mut db, root, &media, &options).unwrap().total_media,
+        1
+    );
+    let saved = db.media[&(key(), 1)][0].clone();
+    assert!(saved.download_date.unwrap() > old);
+    fs::write(root.join("files/item.bin"), b"diff").unwrap();
+    assert_eq!(
+        import(&mut db, root, &media, &options).unwrap().total_media,
+        0
+    );
+    assert_eq!(fs::read(media.join(&saved.file_path)).unwrap(), b"test");
+    assert_eq!(db.media[&(key(), 1)], vec![saved]);
+}
+
 #[test]
 fn missing_unsafe_and_unwritable_files_leave_messages_intact() {
     let tmp = tempdir().unwrap();
@@ -161,8 +231,8 @@ fn missing_unsafe_and_unwritable_files_leave_messages_intact() {
     messages
         .push(json!({"id":8,"date_unixtime":1,"file":"files/item.bin","file_name":"../CON.bin"}));
     write(root, messages);
-    fs::create_dir_all(media.join("account_1_4")).unwrap();
-    let existing = media.join("account_1_4/import_4_7_item.bin");
+    fs::create_dir_all(media.join("4")).unwrap();
+    let existing = media.join("4/import_4_7_item.bin");
     fs::write(&existing, b"kept").unwrap();
     let mut db = MemoryStore::default();
     let summary = import(&mut db, root, &media, &Options::default()).unwrap();
@@ -195,7 +265,7 @@ fn rejects_symlinked_control_source_components_and_destination() {
     symlink(outside.path().join("export"), &control).unwrap();
     assert!(matches!(
         import(&mut db, root, &media, &options),
-        Err(Error::MissingExport)
+        Err(Error::MissingExport(_))
     ));
     fs::remove_file(control).unwrap();
     write(
@@ -209,17 +279,17 @@ fn rejects_symlinked_control_source_components_and_destination() {
     symlink(root.join("files"), root.join("link")).unwrap();
     symlink(root.join("files/item.bin"), root.join("linked.bin")).unwrap();
     fs::create_dir(&media).unwrap();
-    symlink(outside.path(), media.join("account_1_4")).unwrap();
+    symlink(outside.path(), media.join("4")).unwrap();
     assert_eq!(
         import(&mut db, root, &media, &options).unwrap().total_media,
         0
     );
     assert!(!outside.path().join("import_4_1_item.bin").exists());
-    fs::remove_file(media.join("account_1_4")).unwrap();
-    fs::create_dir(media.join("account_1_4")).unwrap();
+    fs::remove_file(media.join("4")).unwrap();
+    fs::create_dir(media.join("4")).unwrap();
     symlink(
         outside.path().join("missing"),
-        media.join("account_1_4/import_4_1_item.bin"),
+        media.join("4/import_4_1_item.bin"),
     )
     .unwrap();
     assert_eq!(
@@ -229,7 +299,7 @@ fn rejects_symlinked_control_source_components_and_destination() {
         0
     );
     assert!(!outside.path().join("missing").exists());
-    fs::remove_file(media.join("account_1_4/import_4_1_item.bin")).unwrap();
+    fs::remove_file(media.join("4/import_4_1_item.bin")).unwrap();
     assert_eq!(
         import(&mut MemoryStore::default(), root, &media, &options)
             .unwrap()
@@ -309,8 +379,8 @@ fn shared_root_separates_accounts_and_keeps_legacy_paths() {
     assert_eq!(fs::read(media.join(&first.file_path)).unwrap(), b"test");
     assert_eq!(fs::read(media.join(&second.file_path)).unwrap(), b"second");
 
-    let legacy = format!("4/{}", first.file_name);
-    fs::create_dir(media.join("4")).unwrap();
+    let legacy = format!("other/{}", first.file_name);
+    fs::create_dir(media.join("other")).unwrap();
     fs::rename(media.join(&first.file_path), media.join(&legacy)).unwrap();
     first.file_path = legacy;
     db.upsert_media(key(), first.clone()).unwrap();
@@ -328,4 +398,142 @@ fn shared_root_separates_accounts_and_keeps_legacy_paths() {
     assert!(db.media_rows(key(), 1).unwrap().is_empty());
     assert_eq!(db.media_rows(moved, 2).unwrap(), vec![first]);
     assert_eq!(db.media_rows(other, 1).unwrap(), vec![second]);
+}
+
+#[test]
+fn unclaimed_truncated_copy_is_recovered_without_overwriting_the_old_path() {
+    for existing in [b"".as_slice(), b"te", b"bad"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let media = root.join("media");
+        write(root, vec![row(1)]);
+        let path = media.join("4/import_4_1_item.bin");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, existing).unwrap();
+        let mut db = MemoryStore::default();
+        import(&mut db, root, &media, &Options::default()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), existing);
+        let saved = lookup(&mut db, key(), "1_video").unwrap();
+        if existing == b"bad" {
+            assert!(saved.is_none());
+            continue;
+        }
+        let file = saved.unwrap();
+        assert_eq!(file.id, "import_4_1");
+        assert_eq!(file.file_size, 4);
+        assert_ne!(path, media.join(&file.file_path));
+        assert_eq!(fs::read(media.join(&file.file_path)).unwrap(), b"test");
+        let merge = Options {
+            merge: true,
+            ..Default::default()
+        };
+        import(&mut db, root, &media, &merge).unwrap();
+        assert_eq!(
+            lookup(&mut db, key(), "1_video")
+                .unwrap()
+                .unwrap()
+                .file_path,
+            file.file_path
+        );
+        assert_eq!(fs::read(&path).unwrap(), existing);
+        assert_eq!(fs::read_dir(media.join("4")).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn a_missing_recovered_copy_is_restored_at_its_recorded_path() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    write(root, vec![row(1)]);
+    let path = media.join("4/import_4_1_item.bin");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"te").unwrap();
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &Options::default()).unwrap();
+    let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
+    let recovered = media.join(&file.file_path);
+    assert_ne!(path, recovered);
+    fs::remove_file(&recovered).unwrap();
+
+    let merge = Options {
+        merge: true,
+        ..Default::default()
+    };
+    import(&mut db, root, &media, &merge).unwrap();
+    assert_eq!(fs::read(&recovered).unwrap(), b"test");
+    assert_eq!(fs::read(&path).unwrap(), b"te");
+    let restored = lookup(&mut db, key(), "1_video").unwrap().unwrap();
+    assert_eq!(restored.file_path, file.file_path);
+    assert!(restored.downloaded);
+}
+
+#[test]
+fn recovery_name_differs_when_the_stem_is_truncated() {
+    // The original name already starts like a recovery name, so cutting
+    // the stem to the byte budget must not give the original name back.
+    let long = format!("{}.bin", "recovered_import_4_1_".repeat(5));
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    write(
+        root,
+        vec![
+            json!({"id":1,"date_unixtime":0,"file":"files/item.bin","file_name":long,"media_type":"video_file"}),
+        ],
+    );
+    let path = media
+        .join("4")
+        .join(build_media_filename("import_4_1", &long, 143));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"").unwrap();
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &Options::default()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
+    assert_eq!(file.id, "import_4_1");
+    assert_ne!(path, media.join(&file.file_path));
+    assert_eq!(fs::read(media.join(&file.file_path)).unwrap(), b"test");
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_collects_only_abandoned_import_copies() {
+    use std::{
+        os::unix::fs::symlink,
+        time::{Duration, SystemTime},
+    };
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    fs::create_dir(&media).unwrap();
+    write(root, vec![row(1)]);
+    let path = |n: u8| media.join(format!(".ta-import-v1-{n:020}.part"));
+    let other = media.join(".ta-import-v1-receipt.part");
+    let old = SystemTime::now() - Duration::from_secs(90000);
+    for file in [path(1), path(2), other.clone()] {
+        fs::File::create(file).unwrap().set_modified(old).unwrap();
+    }
+    let locked = fs::File::open(path(2)).unwrap();
+    locked.try_lock().unwrap();
+    fs::write(path(3), b"fresh").unwrap();
+    symlink(&other, path(4)).unwrap();
+    let mut db = MemoryStore::default();
+    import(
+        &mut db,
+        root,
+        &media,
+        &Options {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(path(1).exists());
+    import(&mut db, root, &media, &Options::default()).unwrap();
+    assert!(!path(1).exists());
+    for preserved in [path(2), path(3), path(4), other] {
+        assert!(preserved.exists());
+    }
+    drop(locked);
 }

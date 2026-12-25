@@ -7,22 +7,42 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
+use ta_config::v10::{Loaded, Role};
 
+use crate::{Command, HandlerResult};
+
+/// The settings of one invocation: [crate::run] consumes them. Build a new
+/// one for the next command.
 #[derive(Default)]
 pub struct Environment {
     values: BTreeMap<String, String>,
-    discover_from: Option<PathBuf>,
+    source: Source,
+}
+
+/// Where the values came from. A loaded configuration is final, so it never
+/// takes a .env file on top.
+#[derive(Default)]
+enum Source {
+    #[default]
+    Given,
+    /// Look for a .env file from this folder upwards at startup.
+    Dotenv(PathBuf),
+    /// The loader has read every source. These are its warnings.
+    Loaded {
+        all: Vec<String>,
+        database: Vec<String>,
+    },
 }
 
 impl Environment {
     /// Use the process environment and defer dotenv discovery until startup.
     pub fn process() -> Self {
-        Self::from_map(
+        Self::with_dotenv(
             env::vars_os().filter_map(|(k, v)| {
                 Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))
             }),
+            ".",
         )
-        .with_dotenv_from(".")
     }
 
     /// An isolated invocation. No implicit environment reads or file discovery.
@@ -34,13 +54,51 @@ impl Environment {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
-            discover_from: None,
+            source: Source::Given,
         }
     }
 
-    pub fn with_dotenv_from(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.discover_from = Some(directory.into());
-        self
+    /// The given values, and the nearest .env file from `directory` upwards
+    /// for the names they leave out.
+    pub fn with_dotenv(
+        values: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+        directory: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            source: Source::Dotenv(directory.into()),
+            ..Self::from_map(values)
+        }
+    }
+
+    /// The settings and the warnings of a loaded configuration. [crate::run]
+    /// prints those warnings, so the caller must not.
+    pub fn from_loaded(loaded: &Loaded) -> Self {
+        Self {
+            source: Source::Loaded {
+                all: loaded.report.warnings.clone(),
+                database: loaded.database_warnings(),
+            },
+            ..Self::from_map(loaded.effective())
+        }
+    }
+
+    /// The loader's warnings that apply to this command: none for help, and
+    /// only those about the database for a migration. Given values go through
+    /// the loader's own validation here, so both ways to start report the same.
+    pub(crate) fn warnings(&self, command: &HandlerResult<Option<Command>>) -> Vec<String> {
+        if matches!(command, Ok(None)) {
+            return vec![];
+        }
+        let database_only = matches!(command, Ok(Some(Command::Migrate { .. })));
+        match &self.source {
+            Source::Loaded { database, .. } if database_only => database.clone(),
+            Source::Loaded { all, .. } => all.clone(),
+            Source::Given | Source::Dotenv(_) => {
+                Loaded::from_values(Role::Backup, self.values.clone(), database_only)
+                    .report
+                    .warnings
+            }
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -51,66 +109,36 @@ impl Environment {
         &self.values
     }
 
-    pub(crate) fn data_dir(&mut self, path: &str) -> io::Result<()> {
-        let mut root = PathBuf::new();
-        for part in std::path::absolute(path)?.components() {
-            if part == Component::ParentDir {
-                root.pop();
-            } else {
-                root.push(part);
-                match fs::canonicalize(&root) {
-                    Ok(existing) => root = existing,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        let backup = root.join("backups");
-        let session = root.join("session");
+    /// Select and create the folders of `--data-dir`.
+    pub(crate) fn data_dir(&mut self, path: &str) -> Result<(), (PathBuf, io::Error)> {
+        let (backup, session) =
+            data_dir_paths(path).map_err(|error| (PathBuf::from(path), error))?;
         self.values
             .insert("BACKUP_PATH".into(), backup.to_string_lossy().into_owned());
         self.values
             .insert("SESSION_DIR".into(), session.to_string_lossy().into_owned());
-        fs::create_dir_all(backup)?;
-        fs::create_dir_all(session)
+        fs::create_dir_all(&backup).map_err(|error| (backup, error))?;
+        fs::create_dir_all(&session).map_err(|error| (session, error))
     }
 
-    /// An invocation-local copy for backfill-topics. Both the cursor reset
-    /// and its follow-up backup see these overrides; later commands on the
-    /// caller's Environment do not.
-    pub(crate) fn topics(&self, chat_id: String) -> Self {
-        let mut values = self.values.clone();
+    /// The settings of backfill-topics: only this chat, and only its history.
+    pub(crate) fn topics(&mut self, chat_id: String) {
         for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
-            values.insert(key.into(), "false".into());
+            self.values.insert(key.into(), "false".into());
         }
-        values.insert("CHAT_IDS".into(), chat_id);
-        Self {
-            values,
-            discover_from: None,
-        }
+        self.values.insert("CHAT_IDS".into(), chat_id);
     }
 
-    // Keep discovery pending until it succeeds or is disabled, so a failed
-    // startup (unreadable or invalid UTF-8 .env) is retried by the next run.
     pub(crate) fn load_defaults(&mut self, err: &mut dyn io::Write) -> io::Result<()> {
-        let Some(start) = self.discover_from.clone() else {
+        let Source::Dotenv(start) = &self.source else {
             return Ok(());
         };
-        let result = self.discover(start, err);
-        if result.is_ok() {
-            self.discover_from = None;
-        }
-        result
+        let start = start.clone();
+        self.discover(start, err)
     }
 
     fn discover(&mut self, start: PathBuf, err: &mut dyn io::Write) -> io::Result<()> {
-        if matches!(
-            self.get("PYTHON_DOTENV_DISABLED")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "t" | "yes" | "y"
-        ) {
+        if ta_config::dotenv_disabled(self.get("PYTHON_DOTENV_DISABLED").unwrap_or_default()) {
             return Ok(());
         }
         for dir in fs::canonicalize(start)?.ancestors() {
@@ -187,7 +215,10 @@ impl Environment {
             file.insert(name.to_string(), expanded.into_owned());
         }
         for (name, value) in file {
-            self.values.entry(name).or_insert(value);
+            // Only the launcher can opt into automatic schema changes.
+            if name != "TA_CONTAINER_MIGRATE" {
+                self.values.entry(name).or_insert(value);
+            }
         }
         Ok(())
     }
@@ -219,4 +250,167 @@ fn unescape(value: &str, double: bool) -> String {
         out.push(decoded);
     }
     out
+}
+
+/// The archive and session folders that `--data-dir <path>` selects, as
+/// plain absolute paths. Existing parts resolve through their links; the
+/// rest stay as written. Nothing is created.
+pub fn data_dir_paths(path: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let mut root = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == Component::ParentDir {
+            root.pop();
+        } else {
+            root.push(part);
+            match fs::canonicalize(&root) {
+                Ok(existing) => root = existing,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let root = plain(root);
+    Ok((root.join("backups"), root.join("session")))
+}
+
+/// `fs::canonicalize` on Windows returns a verbatim path (`\\?\C:\…`). In that
+/// form Windows no longer reads `/` as a separator, so a value joined with `/`
+/// later, such as `${BACKUP_PATH}/custom.db` in a dotenv file, names no file.
+/// 9.14.2's `Path.resolve()` gives the plain form; keep that where it names
+/// the same path.
+fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(without_verbatim) {
+        return PathBuf::from(plain);
+    }
+    path
+}
+
+/// The longest fixed path the archive derives from its root: the default
+/// database's SQLite rollback journal.
+const LONGEST_DERIVED: &str = r"\backups\telegram_backup.db-journal";
+
+/// The plain form of a verbatim disk (`\\?\C:\…`) or network
+/// (`\\?\UNC\server\share\…`) path. None when Windows would read the plain
+/// form as another path: too long, or a component it rewrites or rejects.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_verbatim(path: &str) -> Option<String> {
+    let (plain, body) = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        let mut parts = rest.split('\\');
+        // A network path needs its server and share.
+        if parts.next()?.is_empty() || parts.next()?.is_empty() {
+            return None;
+        }
+        (format!(r"\\{rest}"), rest)
+    } else {
+        let rest = path.strip_prefix(r"\\?\")?;
+        let drive = rest.as_bytes();
+        if drive.len() < 3 || !drive[0].is_ascii_alphabetic() || &drive[1..3] != b":\\" {
+            return None;
+        }
+        (rest.to_owned(), &rest[3..])
+    };
+    // Windows refuses a plain path of MAX_PATH (260) UTF-16 units or more.
+    // The archive's own files sit below the root, so the root keeps room for
+    // the longest of them.
+    if plain.encode_utf16().count() + LONGEST_DERIVED.len() >= 260 {
+        return None;
+    }
+    let reserved = |part: &str| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end();
+        let upper = stem.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+    };
+    let readable = |part: &str| {
+        !part.is_empty()
+            && !part.ends_with(['.', ' '])
+            && !part.contains(|c: char| c < ' ' || r#"<>:"/|?*"#.contains(c))
+            && !reserved(part)
+    };
+    // The drive root (`C:\`) has no components.
+    (body.is_empty() || body.split('\\').all(readable)).then_some(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_verbatim;
+
+    #[test]
+    fn a_verbatim_disk_path_becomes_plain() {
+        let plain = |p: &str| without_verbatim(p);
+        assert_eq!(
+            plain(r"\\?\C:\Users\me\data").as_deref(),
+            Some(r"C:\Users\me\data")
+        );
+        assert_eq!(plain(r"\\?\d:\").as_deref(), Some(r"d:\"));
+        assert_eq!(
+            plain(r"\\?\C:\Users\me\my data.v2").as_deref(),
+            Some(r"C:\Users\me\my data.v2")
+        );
+    }
+
+    #[test]
+    fn a_network_data_dir_keeps_its_server_and_share() {
+        assert_eq!(
+            without_verbatim(r"\\?\UNC\nas\archive\data").as_deref(),
+            Some(r"\\nas\archive\data")
+        );
+        assert_eq!(
+            without_verbatim(r"\\?\UNC\nas\archive").as_deref(),
+            Some(r"\\nas\archive")
+        );
+        assert_eq!(without_verbatim(r"\\?\UNC\nas"), None);
+        assert_eq!(without_verbatim(r"\\?\UNC\\archive"), None);
+    }
+
+    #[test]
+    fn a_path_the_plain_form_would_change_stays_verbatim() {
+        for path in [
+            r"C:\already\plain",
+            r"\\?\Volume{0f3d7c2e-1b2a-4c5d-8e9f-001122334455}\data",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\data",
+            r"\\?\C:\data\trailing.",
+            r"\\?\C:\data\trailing ",
+            r"\\?\C:\data\CON",
+            r"\\?\C:\data\nul.txt",
+            r"\\?\C:\data\com1",
+            r"\\?\C:\data\a?b",
+            r"\\?\C:\data\\double",
+        ] {
+            assert_eq!(without_verbatim(path), None, "{path}");
+        }
+        let long = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(without_verbatim(&long), None);
+    }
+
+    #[test]
+    fn a_plain_root_leaves_room_for_the_database_journal() {
+        // 3 units for `C:\`, so 221 more make a root of 224 units.
+        let fits = format!(r"C:\{}", "a".repeat(221));
+        let full = format!(r"C:\{}", "a".repeat(222));
+        assert_eq!(fits.encode_utf16().count(), 224);
+        assert_eq!(fits.len() + super::LONGEST_DERIVED.len(), 259);
+        assert_eq!(
+            without_verbatim(&format!(r"\\?\{fits}")).as_deref(),
+            Some(fits.as_str())
+        );
+        assert_eq!(without_verbatim(&format!(r"\\?\{full}")), None);
+    }
+
+    #[test]
+    fn the_length_limit_counts_utf16_units_not_bytes() {
+        // 89 UTF-16 units, but 261 UTF-8 bytes.
+        let plain = format!(r"C:\{}", "中".repeat(86));
+        assert_eq!(plain.encode_utf16().count(), 89);
+        assert_eq!(plain.len(), 261);
+        assert_eq!(
+            without_verbatim(&format!(r"\\?\{plain}")).as_deref(),
+            Some(plain.as_str())
+        );
+    }
 }

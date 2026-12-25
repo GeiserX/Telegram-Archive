@@ -17,6 +17,8 @@ struct Fixture {
     failure: bool,
     race: Option<PathBuf>,
     error: Option<io::ErrorKind>,
+    // Only the unix staging-mode test reads it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     staging: Option<(PathBuf, Vec<u32>)>,
 }
 impl Fixture {
@@ -72,9 +74,17 @@ impl ChatLookup for Fixture {
     }
 }
 impl BackupSource for Fixture {
+    fn has_chat(&mut self, id: i64) -> io::Result<bool> {
+        Ok(self.chats.iter().any(|c| c["id"] == id)
+            || self.messages.iter().any(|m| m["chat_id"] == id))
+    }
+
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
         self.backup_query = Some(query);
         self.probe();
+        if let Some(kind) = self.error {
+            return Err(kind.into());
+        }
         Ok(Box::new(self.messages.iter().cloned().map(Ok)))
     }
     fn chats(&mut self) -> io::Result<Vec<Value>> {
@@ -297,7 +307,7 @@ fn recovery_snapshot_counts_and_dates() {
     assert_eq!(out, serde_json::to_vec_pretty(&data).unwrap());
     assert_eq!(
         data["statistics"],
-        json!({"total_messages":2,"total_chats":1,"total_message_versions":1,"total_transcripts":1,"total_message_snapshots":2})
+        json!({"total_messages":2,"total_chats":2,"total_message_versions":1,"total_transcripts":1,"total_message_snapshots":2})
     );
     assert_eq!(data["filters"]["changed_since"], "2026-03-01T00:00:00");
     assert_eq!(
@@ -406,6 +416,350 @@ fn source_error_is_not_reported_as_an_existing_destination() {
     let (code, _, err) = run(&mut db, &["--chat", "abc", "-o", path.to_str().unwrap()]);
     assert_eq!((code, err.as_str()), (1, "Export failed: OSError\n"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+fn save(db: &mut Fixture, output: &std::path::Path) -> (i32, String) {
+    let output = output.to_str().unwrap();
+    let args = BackupArgs::try_parse_from(["backup", "export", "-o", output]).unwrap();
+    let mut err = Vec::new();
+    let code = args.run(db, &mut Vec::new(), &mut err);
+    let err = String::from_utf8(err).unwrap();
+    (
+        code,
+        err.strip_prefix("Starting export...\n").unwrap().to_owned(),
+    )
+}
+
+/// 9.x names the path of the user, and `export-chat` the type of the error.
+#[test]
+fn a_refused_output_is_named_and_never_its_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let below = file.join("out.json");
+    for output in [&folder, &below] {
+        let (code, err) = save(&mut db, output);
+        assert_eq!(code, 1);
+        assert!(err.starts_with("Export failed: "), "{err}");
+        assert!(
+            err.ends_with(&format!(": '{}'\n", output.display())),
+            "{err}"
+        );
+        assert!(
+            err.contains("(os error ") && !err.contains(".export-"),
+            "{err}"
+        );
+    }
+    // The folder that would hold the file does not exist.
+    let absent = dir.path().join("absent").join("out.json");
+    let (code, _, err) = run(&mut db, &["--chat", "abc", "-o", absent.to_str().unwrap()]);
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "Export failed: FileNotFoundError\n")
+    );
+    #[cfg(unix)]
+    {
+        let out = folder.to_str().unwrap();
+        let err = run(&mut db, &["--chat", "abc", "-o", out, "--force"]).2;
+        assert_eq!(err, "Export failed: IsADirectoryError\n");
+        let err = run(&mut db, &["--chat", "abc", "-o", below.to_str().unwrap()]).2;
+        assert_eq!(err, "Export failed: NotADirectoryError\n");
+    }
+    // An error of the archive is not about the output.
+    db.error = Some(io::ErrorKind::PermissionDenied);
+    let (_, err) = save(&mut db, &dir.path().join("out.json"));
+    assert_eq!(err, "Export failed: permission denied\n");
+    let mut left: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["file", "folder"]);
+}
+
+/// 9.x opens the output and writes, so a pipe or a device takes the export and
+/// stays what it is.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_no_file_takes_the_export_itself() {
+    use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap()["chats"][0]["id"].clone();
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    // Open at both ends, so that no side waits for the other.
+    let mut open = fs::File::options();
+    let mut reader = open.read(true).write(true).open(&pipe).unwrap();
+    let (code, err) = save(&mut db, &pipe);
+    assert_eq!(code, 0, "{err}");
+    assert!(pipe.metadata().unwrap().file_type().is_fifo());
+    let mut got = vec![0; 65536];
+    let n = io::Read::read(&mut reader, &mut got).unwrap();
+    assert_eq!(read(std::str::from_utf8(&got[..n]).unwrap()), -3);
+    // What `-o /dev/stdout > file` opens.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = PathBuf::from(format!("/dev/fd/{}", file.as_file().as_raw_fd()));
+    let (code, err) = save(&mut db, &path);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read(&fs::read_to_string(file.path()).unwrap()), -3);
+    #[cfg(target_os = "linux")]
+    {
+        // Through a link, so that a fault cannot replace the device itself.
+        let full = dir.path().join("full");
+        std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+        let expected = format!(
+            "Export failed: No space left on device (os error 28): '{}'\n",
+            full.display()
+        );
+        assert_eq!(save(&mut db, &full), (1, expected));
+        assert!(full.is_symlink());
+    }
+}
+
+/// 9.x opens the output, so a link stays and its target gets the export.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_a_link_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    fs::write(dir.path().join("old"), "x".repeat(10_000)).unwrap();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    let mut wrong = Vec::new();
+    for target in ["old", "missing", "folder"] {
+        let link = dir.path().join(format!("to-{target}"));
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let (code, err) = save(&mut db, &link);
+        let refused = format!(
+            "Export failed: Is a directory (os error 21): '{}'\n",
+            link.display()
+        );
+        let good = if target == "folder" {
+            (code, err) == (1, refused)
+        } else {
+            let text = fs::read_to_string(dir.path().join(target)).unwrap_or_default();
+            code == 0 && serde_json::from_str::<Value>(&text).is_ok()
+        };
+        if !good || !link.is_symlink() {
+            wrong.push((target, code, link.is_symlink()));
+        }
+    }
+    assert_eq!(wrong, []);
+    let left = fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 6);
+}
+
+/// 9.x reads the archive before it opens the output, so a failed export leaves
+/// the file behind a link as it was and creates no missing one.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_archive_leaves_the_file_behind_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Fixture {
+        error: Some(io::ErrorKind::PermissionDenied),
+        ..Default::default()
+    };
+    let old = dir.path().join("old");
+    fs::write(&old, "previous").unwrap();
+    for target in ["old", "missing"] {
+        let link = dir.path().join(format!("to-{target}"));
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let expected = (1, "Export failed: permission denied\n".into());
+        assert_eq!(save(&mut db, &link), expected, "{target}");
+    }
+    assert_eq!(fs::read(&old).unwrap(), b"previous");
+    assert!(!dir.path().join("missing").exists());
+}
+
+/// 9.x writes into the file, so the folder needs no write permission. Only an
+/// existing file is written this way, and `export-chat` never writes so.
+#[cfg(unix)]
+#[test]
+fn a_file_in_a_folder_that_takes_no_new_file_is_written() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let output = dir.path().join("out.json");
+    fs::write(&output, "previous").unwrap();
+    mode(&output, 0o640);
+    mode(dir.path(), 0o555);
+    if tempfile::tempfile_in(dir.path()).is_ok() {
+        return; // The superuser may write everywhere.
+    }
+    let before = output.metadata().unwrap();
+    let mut db = Fixture {
+        chats: vec![chat()],
+        error: Some(io::ErrorKind::PermissionDenied),
+        ..Default::default()
+    };
+    let previous = || assert_eq!(fs::read(&output).unwrap(), b"previous");
+    let unread = (1, "Export failed: permission denied\n".into());
+    assert_eq!(save(&mut db, &output), unread);
+    previous();
+    db.error = None;
+    let chat = ["--chat", "abc", "-o", output.to_str().unwrap(), "--force"];
+    assert_eq!(run(&mut db, &chat).2, "Export failed: PermissionError\n");
+    previous();
+    let denied = |path: &std::path::Path| {
+        let path = path.display();
+        (
+            1,
+            format!("Export failed: Permission denied (os error 13): '{path}'\n"),
+        )
+    };
+    mode(&output, 0o440);
+    assert_eq!(save(&mut db, &output), denied(&output));
+    previous();
+    mode(&output, 0o640);
+    let new = dir.path().join("new.json");
+    assert_eq!(save(&mut db, &new), denied(&new));
+    let (code, err) = save(&mut db, &output);
+    assert_eq!(code, 0, "{err}");
+    let text = fs::read_to_string(&output).unwrap();
+    assert!(serde_json::from_str::<Value>(&text).is_ok());
+    let after = output.metadata().unwrap();
+    assert_eq!(
+        (after.ino(), after.mode()),
+        (before.ino(), before.mode()),
+        "the file itself is written"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    mode(dir.path(), 0o755);
+}
+
+/// Runs `test` again with files that cannot grow past `blocks`. True in that run.
+#[cfg(unix)]
+fn limited(test: &str, blocks: u32, temporary: Option<&str>) -> bool {
+    let limited = "TA_TEST_LIMITED_FILES";
+    if std::env::var_os(limited).is_some() {
+        return true;
+    }
+    let mut run = std::process::Command::new("sh");
+    let script = format!(r#"trap "" XFSZ && ulimit -f {blocks} && exec "$0" "$@""#);
+    run.args(["-c", &script])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", test])
+        .env(limited, "1");
+    if let Some(folder) = temporary {
+        run.env("TMPDIR", folder);
+    }
+    let run = run.output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && out.contains("1 passed"),
+        "{out}{err}"
+    );
+    false
+}
+
+/// 9.x needs no temporary folder for this export, so one that is full or
+/// missing must not fail it. The output is a pipe, which has no size limit.
+#[cfg(unix)]
+#[test]
+fn a_full_or_missing_temporary_folder_does_not_stop_the_export() {
+    let test = "a_full_or_missing_temporary_folder_does_not_stop_the_export";
+    // The first takes one part of the copy at least and never all of it.
+    let full = limited(test, 3000, None);
+    if !full {
+        limited(test, 3000, Some("/missing"));
+        return;
+    }
+    let pipe = PathBuf::from(format!("/tmp/ta-export-{}", std::process::id()));
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || fs::read(pipe).unwrap()
+    });
+    let mut db = Fixture {
+        messages: (1..=7)
+            .map(|id| json!({"id":id,"account_id":1,"chat_id":-3,"text":id.to_string().repeat(700_000)}))
+            .collect(),
+        ..Default::default()
+    };
+    let (code, err) = save(&mut db, &pipe);
+    fs::remove_file(&pipe).unwrap();
+    assert_eq!(code, 0, "{err}");
+    let got: Value = serde_json::from_slice(&reader.join().unwrap()).unwrap();
+    assert_eq!(got["statistics"]["total_messages"], 7);
+    assert!(got["messages"] == json!(db.messages), "rows differ");
+}
+
+/// A disk that takes no more bytes, without a full disk: the system refuses to
+/// let a file of this process grow past a limit. A large export fails while it
+/// is written and a small one when its buffer is flushed. The old file stays.
+#[cfg(unix)]
+#[test]
+fn an_output_that_cannot_grow_is_named() {
+    if !limited("an_output_that_cannot_grow_is_named", 1, None) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.json");
+    fs::write(&output, "previous").unwrap();
+    for size in [20_000, 3_000] {
+        let mut db = Fixture {
+            chats: vec![json!({"id":-3,"title":"x".repeat(size)})],
+            ..Default::default()
+        };
+        assert_eq!(
+            save(&mut db, &output),
+            (
+                1,
+                format!(
+                    "Export failed: File too large (os error 27): '{}'\n",
+                    output.display()
+                )
+            ),
+            "{size}"
+        );
+    }
+    assert_eq!(fs::read(&output).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_without_permission_keeps_its_type() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = locked.join("out.json");
+    // Root writes anywhere.
+    if fs::File::create(&output).is_ok() {
+        return;
+    }
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    assert_eq!(
+        save(&mut db, &output).1,
+        format!(
+            "Export failed: Permission denied (os error 13): '{}'\n",
+            output.display()
+        )
+    );
+    let err = run(&mut db, &["--chat", "abc", "-o", output.to_str().unwrap()]).2;
+    assert_eq!(err, "Export failed: PermissionError\n");
 }
 
 #[cfg(unix)]
@@ -519,7 +873,7 @@ fn recovery_preserves_previous_file_on_misaligned_transcript() {
 fn backup_cli() {
     let mut db = Fixture {
         chats: vec![
-            json!({"id":1,"type":"private","first_name":"First","last_name":"Last","updated_at":"2026-01-02T01:02:03.456"}),
+            json!({"account_id":1,"id":1,"type":"private","first_name":"First","last_name":"Last","updated_at":"2026-01-02T01:02:03.456"}),
         ],
         ..Default::default()
     };
@@ -540,12 +894,12 @@ fn backup_cli() {
     assert!(
         table.contains("First Last")
             && table.contains("2026-01-02T01:02:03 ")
-            && table.ends_with("Total: 1 chats\n\n")
+            && table.ends_with("Total: 1 account-chat pair\n\n")
     );
     assert!(
-        execute(&["stats"])
-            .1
-            .contains("Total messages:     5\nMedia files:        1\nTotal storage:      3.25 MB")
+        execute(&["stats"]).1.contains(
+            "Total messages:      5\nDownloaded media:    1\nTotal storage:       3.25 MB"
+        )
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/backup.json");
@@ -585,4 +939,39 @@ fn export_day_bounds_cover_basic_dates_and_the_final_microsecond() {
         bound("9999-12-31T23:59:59.999999").to_string(),
         "9999-12-31T23:59:59.999999"
     );
+}
+
+#[test]
+fn per_account_chats_and_downloaded_media_are_labeled() {
+    let mut db = Fixture {
+        chats: [1, 2]
+            .map(|id| json!({"id":123456789,"account_id":id,"type":"group","title":"Shared"}))
+            .into(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    list_chats(&db.chats, &mut out).unwrap();
+    let table = String::from_utf8(out).unwrap();
+    assert!(table.contains("Account"));
+    let rows: Vec<_> = table
+        .lines()
+        .filter(|line| line.contains("123456789"))
+        .map(|line| line.split_whitespace().take(2).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(rows, [["1", "123456789"], ["2", "123456789"]]);
+    assert!(table.contains("2 account-chat pairs"));
+
+    let mut out = Vec::new();
+    write_backup(&mut db, &BackupFilters::default(), &mut out).unwrap();
+    let data: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        data["statistics"]["total_chats"],
+        data["chats"].as_array().unwrap().len()
+    );
+
+    let mut out = Vec::new();
+    show_statistics(Statistics::default(), &mut out).unwrap();
+    let stats = String::from_utf8(out).unwrap();
+    assert!(stats.contains("Chats (per account)"));
+    assert!(stats.contains("Downloaded media"));
 }

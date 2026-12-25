@@ -132,7 +132,7 @@ async fn unauthorized_and_unmapped_sockets_never_reach_the_endpoint() {
         };
         assert!(
             timeout(
-                Duration::from_secs(3),
+                crate::HANG_GUARD,
                 Sender::connect(Padded, Plain::new(), route)
             )
             .await

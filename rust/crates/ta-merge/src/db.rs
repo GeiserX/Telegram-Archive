@@ -12,6 +12,7 @@ use sqlx::{
 };
 
 use crate::{MergeError, Result, refused};
+use ta_db::clean;
 
 pub(crate) type Record = serde_json::Map<String, Value>;
 pub(crate) const BATCH: usize = 1000;
@@ -48,7 +49,18 @@ impl Location {
                 file(path.split('?').next().unwrap_or_default())
             }
             Some("postgres" | "postgresql") => {
-                let options = format!("postgresql://{rest}").parse::<PgConnectOptions>()?;
+                // The archive's own parser: asyncpg's ssl= becomes sslmode=,
+                // and keys SQLx does not read are dropped before SQLx could
+                // log their values.
+                let options =
+                    ta_db::postgres_options(&format!("postgresql://{rest}")).map_err(|error| {
+                        match error {
+                            ta_db::Error::InvalidSsl | ta_db::Error::AmbiguousUrl => {
+                                refused(error.to_string())
+                            }
+                            _ => MergeError::Database,
+                        }
+                    })?;
                 Ok(Self::Postgres(Box::new(options)))
             }
             _ => Err(refused("only SQLite and PostgreSQL archives can be merged")),
@@ -68,9 +80,13 @@ impl Location {
                 a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
             }
             (Self::Postgres(a), Self::Postgres(b)) => {
-                a.get_host().eq_ignore_ascii_case(b.get_host())
-                    && a.get_port() == b.get_port()
-                    && a.get_database() == b.get_database()
+                // Two socket directories are two servers. A socket against a
+                // TCP host stays the same: it may be the same local server.
+                let server = match (a.get_socket(), b.get_socket()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => a.get_host().eq_ignore_ascii_case(b.get_host()),
+                };
+                server && a.get_port() == b.get_port() && a.get_database() == b.get_database()
             }
             _ => false,
         }
@@ -184,6 +200,75 @@ fn pg_record(row: PgRow) -> Result<Record> {
         fields.insert(col.name().to_owned(), value);
     }
     Ok(fields)
+}
+
+fn rejected(table: &str) -> MergeError {
+    refused(format!(
+        "the target database rejected a {table} row. Nothing was written to the target database"
+    ))
+}
+
+/// The rows as a PostgreSQL table can hold them, by its own column types.
+async fn storable(c: &mut PgConnection, table: &str, rows: &[Record]) -> Result<Vec<Record>> {
+    let columns: Vec<(String, String, Option<i32>, bool)> = sqlx::query_as(
+        "SELECT column_name::text,data_type::text,character_maximum_length::int4,is_nullable='YES'
+         FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1",
+    )
+    .bind(table)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut rows = rows.to_vec();
+    for row in &mut rows {
+        for (column, kind, limit, nullable) in &columns {
+            let limit = limit.map_or(usize::MAX, |n| n as usize);
+            match row.get_mut(column) {
+                // These say WHAT a row is, and a grant names chats and folders by
+                // their ref: never changed. PostgreSQL refuses a value that does
+                // not fit, but cuts spaces at its end without an error.
+                Some(value)
+                    if matches!(column.as_str(), "id" | "ref" | "key")
+                        || column.ends_with("_id") =>
+                {
+                    if value.as_str().is_some_and(|s| s.chars().count() > limit) {
+                        return Err(rejected(table));
+                    }
+                }
+                Some(Value::String(s))
+                    if ["raw_data", "entities", "rich_message", "payload"]
+                        .contains(&column.as_str()) =>
+                {
+                    *s = clean::json_text(true, s).into_owned();
+                }
+                Some(Value::String(s)) if kind.starts_with("char") || kind == "text" => {
+                    clean::fix(true, s, limit);
+                }
+                Some(value) if !value.is_null() && ["integer", "bigint"].contains(&&**kind) => {
+                    let highest = if kind == "integer" {
+                        i32::MAX.into()
+                    } else {
+                        i64::MAX
+                    };
+                    let highest = i128::from(highest);
+                    let float = |v: &Value| v.as_f64().map(|n| n.round_ties_even() as i128);
+                    let number = value.as_i64().map(i128::from).or(float(value));
+                    let held = number.unwrap_or(0).clamp(-highest - 1, highest);
+                    // Unknown rather than a false number, where the column allows it.
+                    *value = match number == Some(held) || !nullable {
+                        true => (held as i64).into(),
+                        false => Value::Null,
+                    };
+                }
+                _ => {}
+            }
+        }
+        // Only these two tables have a search column.
+        if matches!(table, "messages" | "media_transcripts")
+            && let Some(Value::String(text)) = row.get_mut("text")
+        {
+            clean::fit(c, text).await?;
+        }
+    }
+    Ok(rows)
 }
 
 fn quote(name: &str) -> String {
@@ -332,7 +417,8 @@ impl Db {
                 let sql = format!(
                     "{prefix}SELECT {columns} FROM json_populate_recordset(NULL::{table}, $1::json)"
                 );
-                let json = serde_json::to_string(rows).map_err(|_| MergeError::Database)?;
+                let rows = storable(c, table, rows).await?;
+                let json = serde_json::to_string(&rows).map_err(|_| MergeError::Database)?;
                 if returning {
                     sqlx::query_scalar(AssertSqlSafe(format!("{sql} RETURNING id::bigint")))
                         .bind(json)
@@ -350,7 +436,7 @@ impl Db {
         };
         result.map_err(|err| {
             if matches!(err, sqlx::Error::Database(_)) {
-                refused(format!("the target database rejected a {table} row. Nothing was written to the target database"))
+                rejected(table)
             } else {
                 MergeError::Database
             }
@@ -408,6 +494,63 @@ fn sequence_needs_advance(last: i64, called: bool, floor: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SQLx logs a URL key it does not read, with its value, once a logger
+    // is set. Only this test sets one in this binary.
+    #[test]
+    fn a_postgres_url_keeps_tls_and_logs_no_unknown_value() {
+        use sqlx::postgres::PgSslMode;
+        use std::str::FromStr;
+        static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                let line = format!("{} {}", record.target(), record.args());
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let seen = |text: &str| {
+            RECORDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.contains(text))
+        };
+        // Positive control: SQLx's own parser does reach the logger.
+        let _ = PgConnectOptions::from_str("postgresql://u@db.invalid/a?control-key=control-value");
+        assert!(seen("control-value"));
+        let secret = format!("pw-{}", std::process::id());
+        let url = format!("postgresql+asyncpg://u@db.invalid/a?ssl=require&sslpassword={secret}");
+        let Location::Postgres(options) = Location::parse(&url).unwrap() else {
+            panic!("not PostgreSQL")
+        };
+        assert!(matches!(options.get_ssl_mode(), PgSslMode::Require));
+        assert!(!seen(&secret));
+        assert!(matches!(
+            Location::parse("postgresql://u@db.invalid/a?ssl=true"),
+            Err(MergeError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn socket_directories_tell_postgres_servers_apart() {
+        let same = |a: &str, b: &str| {
+            Location::parse(a)
+                .unwrap()
+                .same(&Location::parse(b).unwrap())
+        };
+        let a = "postgresql://role@/archive?host=%2Ftmp%2Fa";
+        assert!(!same(a, "postgresql://role@/archive?host=%2Ftmp%2Fb"));
+        assert!(same(a, "postgresql://other@/archive?host=%2Ftmp%2Fa"));
+        assert!(same(a, "postgresql://role@localhost/archive"));
+        assert!(!same(a, "postgresql://role@/other?host=%2Ftmp%2Fa"));
+    }
 
     #[test]
     fn sequences_never_move_backwards() {

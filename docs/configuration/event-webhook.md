@@ -23,7 +23,7 @@ The webhook never fires for:
 
 An album is several messages in Telegram, one per photo or video, so it fires `message_new` once for each item.
 
-`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet.
+`message_new` fires as soon as the message is saved. It does not wait for the media download, so the file may not be in the archive yet. Two cases wait a little longer. When Telegram names the sender only by id, the event waits until the archive has asked Telegram for the name. If that message is edited or deleted meanwhile, those events wait behind it. They go out without the name when Telegram does not answer with one, or when about 2,000 messages already wait for a name. The event of a very long formatted message also waits, because Telegram first sends only the start of its text. The event goes out with the whole text, or with the start if the request for the rest fails. An edit with such a text waits the same way. A restart can lose an event that waits.
 
 ## Prerequisites
 
@@ -37,10 +37,10 @@ The webhook runs inside the [real-time listener](listener.md), so it needs:
 When a prerequisite is missing, startup logs the matching warning or warnings and the backup keeps running. The `ENABLE_LISTENER=false` warning is logged on its own. Otherwise startup logs one line for each selected event whose `LISTEN_*` flag is off. These warnings appear only when the webhook settings themselves are valid.
 
 ```text
-EVENT_WEBHOOK_ENABLED has no effect: ENABLE_LISTENER=false
-message_deleted webhooks will never fire: LISTEN_DELETIONS=false
-message_edited webhooks will never fire: LISTEN_EDITS=false
-message_new webhooks will never fire: LISTEN_NEW_MESSAGES=false
+EVENT_WEBHOOK_ENABLED has no effect with ENABLE_LISTENER=false
+message_deleted webhooks cannot fire with LISTEN_DELETIONS=false
+message_edited webhooks cannot fire with LISTEN_EDITS=false
+message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false
 ```
 
 !!! warning "Message content leaves the archive"
@@ -55,7 +55,7 @@ Set these in the backup service's environment, for example in `.env`.
 | `EVENT_WEBHOOK_ENABLED` | `false` | Turns the webhook on. Accepts `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`. Any other value stops startup with an error. |
 | `EVENT_WEBHOOK_URL` | empty | Target URL. Required. Must be `http://` or `https://` with a hostname. With `http://` the message text and your headers, tokens included, travel in cleartext. Use it only on a trusted, isolated network, and `https://` everywhere else. |
 | `EVENT_WEBHOOK_METHOD` | `POST` | `POST` or `PUT`, in any case. |
-| `EVENT_WEBHOOK_HEADERS` | empty | A JSON object whose values are all strings, sent unchanged on every request. When the object has no `Content-Type`, the backup adds `Content-Type: application/json; charset=utf-8`. |
+| `EVENT_WEBHOOK_HEADERS` | empty | A JSON object whose values are all strings, sent unchanged on every request. When the object has no `Content-Type`, the backup adds `Content-Type: application/json; charset=utf-8`. Requests name themselves `User-Agent: Archive-TG/<version>` unless the object has a `User-Agent`. |
 | `EVENT_WEBHOOK_EVENTS` | `message_edited,message_deleted` | Which events fire, comma-separated, in any case: `message_new`, `message_edited`, `message_deleted`. The list replaces the default, so name every event you want. |
 | `EVENT_WEBHOOK_CHAT_IDS` | empty | Comma-separated chat ids to fire for. Empty means every chat the listener processes. |
 | `EVENT_WEBHOOK_BODY_TEMPLATE` | empty | Request body with placeholders. Empty means the [default body](#default-body). |
@@ -222,12 +222,14 @@ Delivery is best effort: up to 3 attempts, then the event is lost. The listener 
 - Each attempt has a 5-second timeout.
 - There are up to 3 attempts. The second waits 1 second and the third waits 4 seconds.
 - The backup retries three kinds of failure: transport errors, such as a timeout or a refused connection, HTTP 429, and any 5xx response.
+- A retry can deliver the same event twice, for example when your receiver handled the request but answered too late.
+- Each delivery runs on its own. While one is retried, a later edit or deletion of the same message can arrive first.
 - Any status below 300 counts as success.
 - A 3xx or any other 4xx response is a permanent failure. Redirects are never followed, so set `EVENT_WEBHOOK_URL` to the final URL.
-- When 100 deliveries are already in flight, new events are dropped.
-- After a restart the listener [replays what it missed](listener.md#catching-up-after-a-disconnect), so the events arrive in one burst. With `message_new`, that includes new messages from the outage that the backup has not stored yet. Their `date` is the time they were sent. Past 100 in flight the rest are dropped, logged only at DEBUG.
+- When 100 deliveries are already in flight, new events are dropped. An event that waited for a name or a long text waits for a free place instead. At most 8,192 such events can be undelivered at once. Past that they are dropped too.
+- After a restart the listener [replays what it missed](listener.md#catching-up-after-a-disconnect), so the events arrive in one burst. Edits and deletions made in supergroups and channels during the outage are not replayed, so they fire no event. With `message_new`, that includes new messages from the outage that the backup has not stored yet. Their `date` is the time they were sent. Past 100 in flight the rest are dropped, logged only at DEBUG.
 - Nothing is stored for redelivery. A failed or dropped event is gone, and the archive itself is unaffected.
-- Shutdown cancels any delivery still in flight.
+- Shutdown gives running deliveries up to 2 seconds and then cancels them.
 
 After the last attempt fails, the log shows one line with the event and the HTTP status or the error type:
 

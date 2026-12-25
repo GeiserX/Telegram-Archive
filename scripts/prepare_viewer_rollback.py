@@ -1,19 +1,25 @@
-"""Sign every viewer out before a rollback from v10 to 9.14.2.
+"""Sign every viewer out before a rollback from v10 to the 9.x release you ran before.
+
+That is one exact release, 9.14.2 or later.
 
 v10 stores SHA-256 of each viewer cookie in ``viewer_sessions``. A 9.x viewer
 compares the cookie with that column as is, so after a rollback a stored digest
 would work as a cookie. This script deletes every row of ``viewer_sessions``
-and nothing else. Share links (``viewer_tokens``) and the archive stay as they
-are. Users sign in again after the rollback.
+and v10's clean-stop record (``viewer_clean_stop`` in ``metadata``), and
+nothing else. Share links (``viewer_tokens``) and the archive stay as they
+are. Users sign in again after the rollback. A later return to v10 clears the
+stored push subscriptions at its first start.
 
-Run it once, with both containers stopped, in the restored 9.14.2 viewer
+Run it once, with both containers stopped, in the restored 9.x viewer
 service, so it reads that service's database settings::
 
     docker compose run --no-deps --rm -T --entrypoint python telegram-viewer \\
         - --revoke-all < scripts/prepare_viewer_rollback.py
 
-The script runs from standard input and imports only SQLAlchemy and the
-database driver the viewer image already has. It:
+The script runs from standard input and imports only SQLAlchemy, the
+database driver and python-dotenv, which the viewer image already has. Like the
+9.x viewer, it first loads a ``.env`` file without overriding variables that
+are already set. It:
 
 - refuses any command other than ``--revoke-all`` (exit 2);
 - refuses a database whose Alembic revision is not exactly ``044``;
@@ -21,7 +27,7 @@ database driver the viewer image already has. It:
   SQLite opens an existing file in read-write mode only (SQLite itself may
   add its usual ``-wal``/``-shm``/``-journal`` files next to it);
 - after the commit, checks on a new connection that ``viewer_sessions`` is
-  empty, that the revision is still ``044`` and that every share link row is
+  empty, that the clean-stop record is gone, that the revision is still ``044`` and that every share link row is
   unchanged;
 - prints fixed messages only: no URL, path, host, token or user name.
 
@@ -40,7 +46,8 @@ from urllib.parse import quote, quote_plus, urlsplit
 
 EXPECTED_REVISION = "044"
 COMMAND = "--revoke-all"
-USAGE = f"usage: python - {COMMAND} < scripts/prepare_viewer_rollback.py"
+CLEAN_STOP_KEY = "viewer_clean_stop"
+USAGE = f"usage: python scripts/prepare_viewer_rollback.py {COMMAND}"
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -52,7 +59,7 @@ class RollbackCheckFailed(Exception):
 
 
 def resolve_database_url(environ: Mapping[str, str]) -> str:
-    """Return the URL the 9.14.2 viewer would open, without touching the disk.
+    """Return the URL the restored 9.x viewer would open, without touching the disk.
 
     Mirrors ``DatabaseManager._build_database_url`` in
     ``telegram_archive/db/base.py`` (unchanged since 9.14.2), minus its
@@ -102,9 +109,22 @@ _FALSE = frozenset({"false", "0", "no", "off"})
 _UNSUPPORTED = "this SQLite database setting is not supported here"
 
 
-def _file_uri(path: str) -> str:
+def _file_uri(path: str, *, path_module=None, windows: bool | None = None) -> str:
     """A SQLite URI for ``path`` as written: SQLite, not this script, resolves it."""
-    if os.path.isabs(path):
+    if path_module is None:
+        path_module = os.path
+    if windows is None:
+        windows = os.name == "nt"
+    if windows and path_module.isabs(path):
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        path = path.replace("\\", "/")
+        if not path.startswith("/"):
+            path = "/" + path
+        return "file://" + quote(path, safe="/:")
+    if path_module.isabs(path):
         return "file://" + quote(path)
     return "file:" + quote(path)
 
@@ -157,20 +177,33 @@ def _identity(path: str) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+_HOT_ROLLBACK_MESSAGE = "a hot rollback journal is present: with the backup and viewer stopped, run one query on the database read-write with sqlite3 (for example `PRAGMA quick_check;`), then run this script again"
+
+
+def _sqlite_open_error_message(error) -> str:
+    """Classify SQLite's read-only hot-journal error without exposing driver details."""
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return _HOT_ROLLBACK_MESSAGE if code == 776 else "the SQLite database file does not exist"
+    if "attempt to write a readonly database" in str(error).lower():
+        return _HOT_ROLLBACK_MESSAGE
+    return "the SQLite database file does not exist"
+
+
 def _open_viewer_file(viewer_uri: str) -> tuple[str, tuple[int, int]]:
     """Ask SQLite which file the viewer's URL opens, read-only, so nothing is created."""
     import sqlite3
 
     try:
         conn = sqlite3.connect(f"{viewer_uri}?mode=ro", uri=True)
-    except sqlite3.Error:
-        raise RollbackCheckFailed("the SQLite database file does not exist") from None
+    except sqlite3.Error as error:
+        raise RollbackCheckFailed(_sqlite_open_error_message(error)) from None
     try:
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
         path = _main_file(conn)
         return path, _identity(path)
-    except sqlite3.Error:
-        raise RollbackCheckFailed("the SQLite database file does not exist") from None
+    except sqlite3.Error as error:
+        raise RollbackCheckFailed(_sqlite_open_error_message(error)) from None
     finally:
         conn.close()
 
@@ -233,24 +266,31 @@ def _check_revision(revisions: Sequence[str]) -> None:
 
 
 async def revoke_all(engine) -> None:
-    """Delete every viewer session in one transaction, then verify on a new connection."""
+    """Delete every viewer session and the clean-stop record in one transaction, then verify."""
     from sqlalchemy import text
 
     async with engine.begin() as conn:
         revisions, _, links_before = await _read_state(conn)
         _check_revision(revisions)
         await conn.execute(text("DELETE FROM viewer_sessions"))
+        await conn.execute(text("DELETE FROM metadata WHERE key = :key"), {"key": CLEAN_STOP_KEY})
     await verify(engine, links_before)
 
 
 async def verify(engine, links_before: str) -> None:
     """The post-commit check. Raises unless the revocation holds and nothing else moved."""
+    from sqlalchemy import text
+
     async with engine.connect() as conn:
         revisions, sessions, links_after = await _read_state(conn)
+        query = text("SELECT COUNT(*) FROM metadata WHERE key = :key")
+        records = (await conn.execute(query, {"key": CLEAN_STOP_KEY})).scalar_one()
     if list(revisions) != [EXPECTED_REVISION]:
         raise RollbackCheckFailed(f"the revision changed from {EXPECTED_REVISION} during the run")
     if sessions != 0:
         raise RollbackCheckFailed("viewer_sessions is not empty after the commit; is a viewer still running?")
+    if records != 0:
+        raise RollbackCheckFailed("the clean-stop record is still there after the commit; is a viewer still running?")
     if links_after != links_before:
         raise RollbackCheckFailed("share links changed during the run; is a viewer still running?")
 
@@ -276,11 +316,65 @@ async def run(argv: Sequence[str], environ: Mapping[str, str]) -> int:
     finally:
         if engine is not None:
             await engine.dispose()
-    print("prepare_viewer_rollback: every viewer login is revoked; share links and the archive are unchanged.")
+    print(
+        "prepare_viewer_rollback: every viewer login is revoked and the clean-stop record is removed; "
+        "share links and the archive are unchanged."
+    )
     return EXIT_OK
 
 
+def _viewer_dotenv_dir() -> str:
+    """The folder where the 9.x viewer starts its search for ``.env``.
+
+    9.x calls ``load_dotenv()`` when ``telegram_archive/config.py`` is
+    imported. python-dotenv then searches upwards from the folder of that
+    file. Without an importable 9.x package, start in the current folder,
+    which the rollback guide sets to the restored project.
+    """
+    import importlib.util
+
+    try:
+        spec = importlib.util.find_spec("telegram_archive")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.submodule_search_locations:
+        return os.path.abspath(list(spec.submodule_search_locations)[0])
+    return os.getcwd()
+
+
+def _find_dotenv(start: str) -> str | None:
+    """The first ``.env`` file from ``start`` upwards, as python-dotenv finds it."""
+    current = os.path.abspath(start)
+    while True:
+        candidate = os.path.join(current, ".env")
+        if os.path.isfile(candidate):
+            return candidate
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+def load_viewer_dotenv() -> None:
+    """Load the ``.env`` the 9.x viewer loads. Variables already set win, as in 9.x."""
+    path = _find_dotenv(_viewer_dotenv_dir())
+    if path is None:
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        raise RollbackCheckFailed(
+            "a .env file is present but python-dotenv is missing; run this in the 9.x viewer environment"
+        ) from None
+    load_dotenv(path)
+
+
 def main() -> None:
+    try:
+        load_viewer_dotenv()
+    except RollbackCheckFailed as e:
+        print(f"prepare_viewer_rollback: FAILED: {e}. Do not start the viewer.", file=sys.stderr)
+        sys.exit(EXIT_FAILED)
     sys.exit(asyncio.run(run(sys.argv[1:], os.environ)))
 
 

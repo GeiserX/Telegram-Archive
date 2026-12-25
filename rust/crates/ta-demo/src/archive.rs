@@ -24,6 +24,11 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(buf)
 }
 
+/// The public id of a chat or a folder, as the archive's migration makes it.
+fn reference() -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(random::<16>()?))
+}
+
 pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i64)> {
     let root = backup.join("media");
     let users: Users = serde_json::from_str(include_str!("../fixtures/users.json"))?;
@@ -56,7 +61,7 @@ pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i6
     }
     media::emoji(&mut tx, &root, now).await?;
     for (i, chat) in chats.iter().enumerate() {
-        let reference = URL_SAFE_NO_PAD.encode(random::<16>()?);
+        let reference = reference()?;
         let person = users.get(&chat.id);
         let photo = chat.avatar.as_ref().map(|_| 5550000 + i as i64);
         sqlx::query(
@@ -178,10 +183,11 @@ pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i6
         (3, "Hobbies", "🎨", &[HIKERS, MAKERS, HARBOR, BOOKS][..]),
     ] {
         sqlx::query(
-            "INSERT INTO chat_folders(account_id,id,title,emoticon,sort_order)
-             VALUES (1,?,?,?,?)",
+            "INSERT INTO chat_folders(account_id,id,ref,title,emoticon,sort_order)
+             VALUES (1,?,?,?,?,?)",
         )
         .bind(id)
+        .bind(reference()?)
         .bind(title)
         .bind(icon)
         .bind(id - 2)
@@ -531,14 +537,13 @@ async fn statistics(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, 
     let stats = json!({"chats":chats,"messages":total,"media_files":counts.values().sum::<i64>(),
         "total_size_mb":(size*100.0/1048576.0).round_ties_even()/100.0,
         "per_account_chat_message_counts":messages,"per_account_chat_media_counts":counts,"per_account_chat_media_bytes":bytes});
-    let since = format!("{:?}", now - Duration::minutes(25));
-    let heartbeat = format!("{:?}Z", now + Duration::days(365));
+    // A finished backup 25 minutes ago and no listener: nothing runs in a
+    // demo, so the viewer must not show Live. 9.15.1 wrote a listener
+    // heartbeat a year ahead for each account (scripts/generate_dummy_db.py
+    // :1983-1994) and the demo read Live for a year (#1009).
+    let backup = format!("{:?}Z", now - Duration::minutes(25));
     for (key, value) in [
-        ("last_backup_time", format!("{since}Z")),
-        ("listener_active_since", since.clone()),
-        ("listener_heartbeat", heartbeat.clone()),
-        ("listener_active_since_account_2", since),
-        ("listener_heartbeat_account_2", heartbeat),
+        ("last_backup_time", backup),
         ("cached_stats", stats.to_string()),
         (
             "stats_calculated_at",

@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 clap = { version = "4.6", features = ["derive"] }
 num-bigint = "0.5"
 regex = "1"
@@ -15,4 +16,5 @@ time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
 futures-executor = "0.3"
+ta-say = { path = "../ta-say", features = ["test-log"] }
 tempfile = "3"

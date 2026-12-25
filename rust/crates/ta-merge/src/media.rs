@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -68,16 +67,16 @@ pub(crate) fn emoji_file(root: &Path, name: &str) -> Option<PathBuf> {
 
 fn hash(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
-    // sha2 0.11 no longer implements io::Write, so feed the hasher by hand.
     let mut digest = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        match file.read(&mut buf) {
+        let n = match std::io::Read::read(&mut file, &mut buf) {
             Ok(0) => break,
-            Ok(n) => digest.update(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        digest.update(&buf[..n]);
     }
     Ok(hex::encode(digest.finalize()))
 }
@@ -99,8 +98,8 @@ fn copy_new_file(source: &Path, dest: &Path) -> Result<()> {
     let meta = file.metadata()?;
     tmp.as_file().set_modified(meta.modified()?)?;
     tmp.as_file().set_permissions(meta.permissions())?;
-    tmp.persist_noclobber(dest).map_err(|err| {
-        if err.error.kind() == io::ErrorKind::AlreadyExists {
+    ta_files::publish(tmp.into_temp_path(), dest).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
             refused("a media file appeared in the target while the merge was copying it")
         } else {
             MergeError::File

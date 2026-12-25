@@ -1,17 +1,18 @@
 use crate::{
     Backup, Error, Listener, Result, Retry,
     mtproxy::{Bridge, Endpoint, Padded, Route, Socks},
+    receiver::UpdatesReceiver,
+    store::{NewStore, Store},
     tl,
     updates::Inbox,
 };
 use grammers_client::{
     Client, SenderPool, SignInError,
     client::PasswordToken,
-    sender::{
-        ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration, UpdatesReceiver,
-    },
+    sender::{ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration},
 };
 use grammers_session::{Session, types::ChannelState};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use ta_config::TelegramProxy;
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -184,7 +185,7 @@ fn digits(value: &str) -> Zeroizing<String> {
     digits
 }
 
-fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
+pub(crate) fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
     let expected = digits(expected);
     !expected.is_empty() && returned.is_some_and(|s| digits(s) == expected)
 }
@@ -211,12 +212,16 @@ struct PhoneLogin<'a> {
     hash: Zeroizing<String>,
 }
 
-fn code_hash(reply: tl::enums::auth::SentCode) -> Result<Zeroizing<String>> {
+fn code_hash(reply: tl::enums::auth::SentCode, pending: &AtomicBool) -> Result<Zeroizing<String>> {
     use tl::enums::auth::SentCode;
     match reply {
         SentCode::Code(code) => Ok(Zeroizing::new(code.phone_code_hash)),
         SentCode::PaymentRequired(_) => Err(Error::PaidLogin),
-        SentCode::Success(_) => Err(Error::Reply("unexpected immediate login")),
+        SentCode::Success(_) => {
+            // The store is signed in now.
+            pending.store(true, Relaxed);
+            Err(Error::Reply("unexpected immediate login"))
+        }
     }
 }
 
@@ -268,8 +273,23 @@ impl Login for PhoneLogin<'_> {
     }
 }
 
+/// `pending` is set before anything that can complete a login. Clear it only
+/// when Telegram's answer rules a login out: after a lost connection or a
+/// server error the request may still have signed in.
+fn settle<T>(pending: &AtomicBool, reply: Result<T>, open: fn(&T) -> bool) -> Result<T> {
+    let ruled_out = match &reply {
+        Ok(answer) => open(answer),
+        Err(Error::Rpc { code, .. }) => (400..500).contains(code),
+        Err(Error::Flood { .. } | Error::CodeExpired | Error::Unauthorized | Error::SignUp) => true,
+        Err(_) => false,
+    };
+    pending.fetch_and(!ruled_out, Relaxed);
+    reply
+}
+
 async fn interactive<L: Login, F: Future<Output = Option<String>>>(
     login: L,
+    pending: &AtomicBool,
     mut password: Option<L::Token>,
     mut prompt: impl FnMut(Prompt) -> F,
 ) -> Result<()> {
@@ -282,7 +302,9 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
         };
         let answer = Zeroizing::new(prompt(kind).await.ok_or(Error::Cancelled)?);
         attempts += 1;
-        match login.submit(password.take(), &answer).await? {
+        pending.store(true, Relaxed);
+        let step = login.submit(password.take(), &answer).await;
+        match settle(pending, step, |step| !matches!(step, Step::Done))? {
             Step::Done => return Ok(()),
             Step::RetryCode if kind == Prompt::Code => {}
             Step::RetryCode => return Err(Error::Protocol),
@@ -299,34 +321,33 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
 
 // One line per import, without key material or the phone number. 9.x logs
 // the same session file name at startup.
-async fn adopt_telethon(session_path: &Path) -> Result<bool> {
-    let Some(imported) = crate::telethon::import_if_missing(session_path).await? else {
-        return Ok(false);
+fn report_import(session_path: &Path, imported: crate::telethon::Imported) {
+    let name = session_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let state = if imported.update_state {
+        "with its update state"
+    } else {
+        "without saved update state"
     };
-    {
-        let name = session_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let state = if imported.update_state {
-            "with its update state"
-        } else {
-            "without saved update state"
-        };
-        eprintln!(
-            "Imported the 9.x Telethon session of {name} (data center {}, {state}). The Telethon file is unchanged.",
-            imported.dc_id
-        );
-    }
-    Ok(true)
+    ta_say::say!(
+        Info,
+        "connection",
+        "Imported the 9.x Telethon session of {name} (data center {}, {state}). The Telethon file is unchanged.",
+        imported.dc_id
+    );
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Runs once a discard has moved the store away from its path, while
-    /// this process still holds it and before it is deleted.
-    pub(crate) static AFTER_DISCARD: std::cell::RefCell<Option<fn(&Path)>> =
-        const { std::cell::RefCell::new(None) };
+async fn until<T>(
+    stop: impl Future<Output = ()>,
+    login: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = stop => Err(Error::Cancelled),
+        result = login => result,
+    }
 }
 
 // A silent peer must not delay reporting a rejected identity indefinitely.
@@ -337,6 +358,14 @@ async fn reject_login(error: Error, sign_out: impl Future) -> Error {
     error
 }
 
+/// Whether a proxy URL has a host name, not an IP address.
+fn names_host(url: &str) -> bool {
+    let url = url::Url::parse(url).ok();
+    // A URL of this scheme keeps an IPv4 address as a name.
+    matches!(url.as_ref().and_then(url::Url::host), Some(url::Host::Domain(name))
+        if name.parse::<std::net::Ipv4Addr>().is_err())
+}
+
 /// One account owns a single sender pool. Borrow backup handles freely and
 /// consume updates in order from one listener.
 pub struct Account {
@@ -344,54 +373,82 @@ pub struct Account {
     handle: SenderPoolFatHandle,
     runner: Option<JoinHandle<()>>,
     bridge: Option<Bridge>,
+    /// grammers itself looks up the proxy's host name.
+    pub(crate) looks_up_proxy: bool,
+    // The account's own handle on the store, so a shutdown can close it.
+    pub(crate) store: Option<Arc<Store>>,
     updates: Mutex<Option<Inbox>>,
     needs_baseline: bool,
     retry: Retry,
     me: tl::enums::User,
-    // This start built the store from a Telethon file.
-    imported: bool,
+    /// When Telegram takes requests for whole rich messages again.
+    pub(crate) rich_pause: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Account {
     /// Initial authorization and explicit reauthorization both require a NEW
-    /// directory. Never pass an existing session as a login source.
+    /// directory. Never pass an existing session as a login source. A failed or
+    /// stopped login deletes it, unless Telegram may have accepted the login.
+    /// `stop` ends the login with `Error::Cancelled` once the store is complete:
+    /// SQLite can still write into one that is cut off while it is created.
     pub async fn authorize_new<F: Future<Output = Option<String>>>(
         dir: &Path,
         options: Options,
         phone: &str,
         api_hash: &str,
+        stop: impl Future<Output = ()>,
         prompt: impl FnMut(Prompt) -> F,
     ) -> Result<Self> {
-        let account = Self::fresh(dir, options, phone, api_hash).await?;
-        let hash = account.request_code(phone, api_hash).await?;
-        interactive(
-            PhoneLogin {
-                client: &account.client,
-                phone,
-                hash,
-            },
-            None,
-            prompt,
-        )
-        .await?;
-        account.finish_login(phone).await
+        let (store, account) = Self::fresh(dir, options, phone, api_hash).await?;
+        let login = async {
+            let hash = account
+                .request_code(phone, api_hash, &store.pending)
+                .await?;
+            interactive(
+                PhoneLogin {
+                    client: &account.client,
+                    phone,
+                    hash,
+                },
+                &store.pending,
+                None,
+                prompt,
+            )
+            .await?;
+            account.finish_login(dir, phone).await
+        };
+        until(stop, login).await
     }
 
-    async fn fresh(dir: &Path, options: Options, phone: &str, api_hash: &str) -> Result<Self> {
+    async fn fresh(
+        dir: &Path,
+        options: Options,
+        phone: &str,
+        api_hash: &str,
+    ) -> Result<(NewStore, Self)> {
         if api_hash.is_empty() {
             return Err(Error::Invalid("API hash"));
         }
-        Self::start(dir, options, phone, true).await
+        Self::check(&options, phone)?;
+        let dir = crate::telethon::store_dir(dir);
+        let (store, session) = crate::store::create(&dir).await?;
+        Ok((store, Self::start_prepared(session, &options).await?))
     }
 
-    async fn finish_login(mut self, phone: &str) -> Result<Self> {
+    async fn finish_login(mut self, dir: &Path, phone: &str) -> Result<Self> {
         if let Err(e) = self.verify(phone).await {
             return Err(reject_login(e, self.client.sign_out()).await);
         }
+        self.keep_copy(dir, phone).await;
         Ok(self)
     }
 
-    async fn request_code(&self, phone: &str, api_hash: &str) -> Result<Zeroizing<String>> {
+    async fn request_code(
+        &self,
+        phone: &str,
+        api_hash: &str,
+        pending: &AtomicBool,
+    ) -> Result<Zeroizing<String>> {
         let request = tl::functions::auth::SendCode {
             phone_number: phone.to_owned(),
             api_id: self.handle.api_id,
@@ -424,11 +481,12 @@ impl Account {
                     .set_home_dc_id(target)
                     .await
                     .map_err(|_| Error::Store)?;
-                self.client.invoke(&request).await?
+                let again = self.client.invoke(&request).await;
+                again.map_err(|e| self.backup().login_error(e))?
             }
-            other => other?,
+            other => other.map_err(|e| self.backup().login_error(e))?,
         };
-        code_hash(reply)
+        code_hash(reply, pending)
     }
 
     /// Resume only. An unauthorized store never triggers a new code. On the
@@ -436,47 +494,108 @@ impl Account {
     /// from the Telethon session beside it (`<dir>.session`), which is left
     /// untouched. The phone check below still applies to the imported login.
     pub async fn resume(dir: &Path, options: Options, phone: &str) -> Result<Self> {
-        let mut account = Self::start(dir, options, phone, false).await?;
-        if let Err(e) = account.verify(phone).await {
-            // A store just imported from another account's Telethon file
-            // would block the next import. Drop it; the file stays as it was.
-            // Move it away while this process still holds its lock, so no
-            // other start can open it before it is deleted.
-            if matches!(e, Error::WrongAccount) && account.imported {
-                let store = crate::telethon::store_dir(dir);
-                let moved = crate::telethon::discard(&store);
-                #[cfg(test)]
-                if moved.is_ok() {
-                    AFTER_DISCARD.with(|hook| hook.borrow().as_ref().map(|f| f(&store)));
-                }
-                if moved.is_err() {
-                    // Only the session name, as for the import line.
-                    let name = store.file_name().unwrap_or_default().to_string_lossy();
-                    eprintln!(
-                        "Could not remove the store {name} imported from another account's Telethon session. Delete it to import again."
-                    );
-                }
-                let _ = account.shutdown().await;
-                drop(moved);
-            }
-            return Err(e);
-        }
-        Ok(account)
+        Self::resume_until(dir, options, phone, std::future::pending()).await
     }
 
-    async fn start(dir: &Path, options: Options, phone: &str, fresh: bool) -> Result<Self> {
-        // Callers pass the configured session path; see telethon::store_dir.
-        let session_path = dir;
-        let dir = &crate::telethon::store_dir(dir);
+    /// [`Account::resume`] that `stop` can end at any point until the login is
+    /// verified. After that it only writes the small copy of the store and
+    /// returns the account, which the caller shuts down. A stop returns
+    /// `Error::Cancelled` after every client this start ran has shut down,
+    /// its runner joined. An imported store is published only once its login
+    /// is verified, so a stop or a wrong phone leaves nothing at `dir` and the
+    /// next start imports again.
+    pub async fn resume_until(
+        dir: &Path,
+        options: Options,
+        phone: &str,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Self> {
+        Self::check(&options, phone)?;
+        let mut stop = std::pin::pin!(stop);
+        if let Some(staged) = crate::telethon::stage_if_missing(dir, stop.as_mut()).await? {
+            // The trial client never outlives this block. It runs on the
+            // staged store, which cannot move while open.
+            let session =
+                crate::store::open_at(&staged.path(), false, &crate::telethon::store_dir(dir))
+                    .await?;
+            let mut trial = Self::start_prepared(session, &options).await?;
+            let checked = tokio::select! {
+                biased;
+                checked = trial.verify(phone) => checked,
+                () = stop.as_mut() => Err(Error::Cancelled),
+            };
+            // Close, not drop: the staged folder is renamed or deleted next.
+            let stopped = trial.shutdown_and_close().await;
+            checked?;
+            stopped?;
+            #[cfg(test)]
+            AFTER_TRIAL.with(|hook| hook.get().map(|f| f()));
+            // A stop during the trial's shutdown publishes nothing either.
+            let late = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(stop.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            if late {
+                return Err(Error::Cancelled);
+            }
+            match staged.publish() {
+                Ok(imported) => report_import(dir, imported),
+                // Another start published the same import first.
+                Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let store = crate::store::resume(&crate::telethon::store_dir(dir), phone).await?;
+        let mut account = Self::start_prepared(store, &options).await?;
+        let checked = tokio::select! {
+            biased;
+            checked = account.verify(phone) => checked,
+            () = stop.as_mut() => Err(Error::Cancelled),
+        };
+        match checked {
+            Ok(()) => {
+                account.keep_copy(dir, phone).await;
+                Ok(account)
+            }
+            Err(e) => {
+                let _ = account.shutdown().await;
+                Err(e)
+            }
+        }
+    }
+
+    fn check(options: &Options, phone: &str) -> Result<()> {
         if digits(phone).is_empty() {
             return Err(Error::Invalid("phone"));
         }
         if options.api_id <= 0 {
             return Err(Error::Invalid("API ID"));
         }
+        options.validate_proxy()
+    }
+
+    #[cfg(test)]
+    async fn start(dir: &Path, options: &Options, fresh: bool) -> Result<Self> {
+        // Callers pass the configured session path; see telethon::store_dir.
+        let dir = &crate::telethon::store_dir(dir);
+        // Refuse an unsupported proxy before any store is created.
         options.validate_proxy()?;
-        let imported = !fresh && adopt_telethon(session_path).await?;
-        let session = Arc::new(crate::store::open(dir, fresh).await?);
+        Self::start_prepared(crate::store::open(dir, fresh).await?, options).await
+    }
+
+    async fn start_prepared(session: Store, options: &Options) -> Result<Self> {
+        let session = Arc::new(session);
+        match Self::start_on(session.clone(), options).await {
+            Ok(account) => Ok(account),
+            Err(e) => {
+                // A staged store is deleted next: let SQLite release it first.
+                let _ = close_last(Some(session)).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_on(session: Arc<Store>, options: &Options) -> Result<Self> {
         let routing = Arc::downgrade(&session);
         let bridge = options
             .bridge(move |target| routing.upgrade()?.dc_for(target))
@@ -500,22 +619,19 @@ impl Account {
             client,
             handle,
             runner: Some(runner),
+            looks_up_proxy: options.proxy_url.as_deref().is_some_and(names_host),
             bridge,
+            store: Some(session.clone()),
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
             needs_baseline,
-            imported,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
+            rich_pause: Default::default(),
         })
     }
 
     async fn verify(&mut self, phone: &str) -> Result<()> {
-        let users = self
-            .backup()
-            .read(&tl::functions::users::GetUsers {
-                id: vec![tl::enums::InputUser::UserSelf],
-            })
-            .await?;
+        let users = self.backup().get_me().await?;
         let [tl::enums::User::User(user)] = users.as_slice() else {
             return Err(Error::Unauthorized);
         };
@@ -540,6 +656,30 @@ impl Account {
         }
         self.me = users.into_iter().next().unwrap();
         Ok(())
+    }
+
+    pub(crate) fn key_refused(&self) -> bool {
+        let store = self.store.as_ref();
+        store.is_some_and(|store| store.key_refused.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Best effort: a login that works must not fail for its copy.
+    async fn keep_copy(&self, dir: &Path, phone: &str) {
+        let dir = crate::telethon::store_dir(dir);
+        let Some(store) = &self.store else { return };
+        if store.keep_copy(&dir, phone).await.is_err() {
+            ta_say::say!(
+                Warn,
+                "connection",
+                "Could not save a copy of the session in {}. The login works without it.",
+                dir.display()
+            );
+        }
+    }
+
+    /// Why our own adapter could not reach the proxy.
+    pub(crate) fn proxy_failure(&self) -> Option<String> {
+        self.bridge.as_ref()?.failure()
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -605,6 +745,32 @@ impl Account {
         let inbox = self.updates.get_mut().as_mut().ok_or(Error::Stopped)?;
         inbox.shutdown_after(runner).await
     }
+
+    /// [`Account::shutdown`], then close the store and wait until its files
+    /// are released, so its folder can be moved or deleted at once: Windows
+    /// refuses both while a file in the folder is open. Fails with
+    /// `Error::Store` while anything else still holds the store.
+    pub(crate) async fn shutdown_and_close(mut self) -> Result<()> {
+        let store = self.store.take();
+        let bridge = self.bridge.take();
+        let stopped = self.shutdown().await;
+        // The proxy's accept loop resolves routes through the store.
+        if let Some(bridge) = bridge {
+            bridge.stop().await;
+        }
+        let closed = close_last(store).await;
+        stopped.and(closed)
+    }
+}
+
+/// Close a store nothing else holds, and wait until SQLite has released its
+/// file. A dropped store closes the file later, on the driver's thread.
+async fn close_last(store: Option<Arc<Store>>) -> Result<()> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let store = Arc::try_unwrap(store).map_err(|_| Error::Store)?;
+    store.close().await.map_err(|_| Error::Store)
 }
 
 impl Drop for Account {
@@ -616,9 +782,10 @@ impl Drop for Account {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::future::ready;
+    use crate::store::tests::{home, logged_in};
+    use std::{future::ready, sync::atomic::Ordering};
 
     #[test]
     fn paid_login_is_an_error_and_ordinary_challenges_keep_the_code_hash() {
@@ -631,14 +798,40 @@ mod tests {
             currency: "USD".into(),
             amount: 1,
         };
-        assert!(matches!(code_hash(paid.into()), Err(Error::PaidLogin)));
+        assert!(matches!(
+            code_hash(paid.into(), &AtomicBool::new(false)),
+            Err(Error::PaidLogin)
+        ));
+        // An immediate login keeps its store.
+        let user = tl::types::UserEmpty { id: 1 };
+        let done = tl::types::auth::SentCodeSuccess {
+            authorization: tl::types::auth::Authorization {
+                setup_password_required: false,
+                otherwise_relogin_days: None,
+                tmp_sessions: None,
+                future_auth_token: None,
+                user: user.into(),
+            }
+            .into(),
+        };
+        let pending = AtomicBool::new(false);
+        assert!(matches!(
+            code_hash(done.into(), &pending),
+            Err(Error::Reply(_))
+        ));
+        assert!(pending.into_inner());
         let ordinary = tl::types::auth::SentCode {
             r#type: tl::types::auth::SentCodeTypeApp { length: 5 }.into(),
             phone_code_hash: "synthetic".into(),
             next_type: None,
             timeout: None,
         };
-        assert_eq!(code_hash(ordinary.into()).unwrap().as_str(), "synthetic");
+        assert_eq!(
+            code_hash(ordinary.into(), &AtomicBool::new(false))
+                .unwrap()
+                .as_str(),
+            "synthetic"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -654,7 +847,7 @@ mod tests {
     #[tokio::test]
     async fn expiration_ends_the_challenge_immediately() {
         let mut prompts = 0;
-        let result = interactive(FakeLogin, None, |_| {
+        let result = interactive(FakeLogin, &AtomicBool::new(false), None, |_| {
             prompts += 1;
             ready(Some("expired".into()))
         })
@@ -689,7 +882,7 @@ mod tests {
     #[tokio::test]
     async fn password_only_login_never_prompts_for_a_code() {
         let mut attempts = 0;
-        let result = interactive(FakeLogin, Some(false), |kind| {
+        let result = interactive(FakeLogin, &AtomicBool::new(false), Some(false), |kind| {
             assert_eq!(kind, Prompt::Password);
             attempts += 1;
             ready(Some("invalid".into()))
@@ -698,7 +891,10 @@ mod tests {
         assert!(matches!(result, Err(Error::Attempts)));
         assert_eq!(attempts, 3);
         assert!(matches!(
-            interactive(FakeLogin, Some(false), |_| ready(None)).await,
+            interactive(FakeLogin, &AtomicBool::new(false), Some(false), |_| ready(
+                None
+            ))
+            .await,
             Err(Error::Cancelled)
         ));
     }
@@ -712,7 +908,7 @@ mod tests {
             (Prompt::Password, " padded "),
         ]
         .into_iter();
-        interactive(FakeLogin, None, |kind| {
+        interactive(FakeLogin, &AtomicBool::new(false), None, |kind| {
             let (want, answer) = replies.next().unwrap();
             assert_eq!(kind, want);
             ready(Some(answer.into()))
@@ -721,11 +917,14 @@ mod tests {
         .unwrap();
         assert_eq!(replies.len(), 0);
         assert!(matches!(
-            interactive(FakeLogin, None, |_| ready(None)).await,
+            interactive(FakeLogin, &AtomicBool::new(false), None, |_| ready(None)).await,
             Err(Error::Cancelled)
         ));
         assert!(matches!(
-            interactive(FakeLogin, None, |_| ready(Some("invalid".into()))).await,
+            interactive(FakeLogin, &AtomicBool::new(false), None, |_| ready(Some(
+                "invalid".into()
+            )))
+            .await,
             Err(Error::Attempts)
         ));
     }
@@ -740,6 +939,7 @@ mod tests {
             Options::new(1),
             "123",
             "synthetic",
+            std::future::pending(),
             |_| -> std::future::Ready<Option<String>> {
                 panic!("an existing store must never start a login")
             },
@@ -750,23 +950,207 @@ mod tests {
         crate::store::open(&dir, false).await.unwrap();
     }
 
+    // A route that refuses every connection, so nothing reaches Telegram.
+    async fn fresh(dir: &Path) -> (NewStore, Account) {
+        let mut options = Options::new(1);
+        options.proxy_url = Some("socks5://127.0.0.1:1".into());
+        let made = Account::fresh(dir, options, "123", "synthetic").await;
+        let made = made.unwrap();
+        assert!(dir.join("session.sqlite").exists());
+        made
+    }
+
+    /// Fails with the given error, or never answers.
+    struct Failing(Option<fn() -> Error>);
+
+    impl Login for Failing {
+        type Token = bool;
+        async fn submit(&self, _: Option<bool>, _: &str) -> Result<Step<bool>> {
+            match self.0 {
+                Some(error) => Err(error()),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn listener_slot_is_exclusive_only_after_success() {
+    async fn a_login_that_cannot_be_signed_in_leaves_its_name_free() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        // Every attempt creates the same folder, so the one before deleted it.
+        for (password, answer) in [
+            (None, Some("invalid")),
+            (None, Some("expired")),
+            (None, None),
+            (Some(false), Some("invalid")),
+            (Some(false), None),
+        ] {
+            let (store, _account) = fresh(&dir).await;
+            let answer = |_| ready(answer.map(str::to_owned));
+            let failed = interactive(FakeLogin, &store.pending, password, answer).await;
+            assert!(failed.is_err());
+        }
+        // Ctrl+C at a prompt, also after a correct code.
+        for answers in [0, 1] {
+            let (store, _account) = fresh(&dir).await;
+            let mut left = answers;
+            let login = interactive(FakeLogin, &store.pending, None, |_| {
+                left -= 1;
+                async move {
+                    if left < 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Some("code".into())
+                }
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), login)
+                    .await
+                    .is_err()
+            );
+        }
+        let (_store, _account) = fresh(&dir).await;
+        drop((_account, _store));
+        assert!(!dir.exists());
+        // The real login without a network, twice with one name.
+        for _ in 0..2 {
+            let mut options = Options::new(1);
+            options.proxy_url = Some("socks5://127.0.0.1:1".into());
+            let no_prompt =
+                |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
+            let never = std::future::pending();
+            let error =
+                Account::authorize_new(&dir, options, "123", "synthetic", never, no_prompt).await;
+            assert!(!matches!(error, Err(Error::File(_)) | Ok(_)));
+            assert!(!dir.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_deletes_only_the_files_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        let (store, account) = fresh(&dir).await;
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder/foreign"), "kept").unwrap();
+        std::fs::write(dir.join("foreign"), "kept").unwrap();
+        drop((account, store));
+        assert!(dir.join("foreign").exists() && dir.join("folder/foreign").exists());
+        assert!(!dir.join("session.sqlite").exists());
+        assert!(!dir.join("ta-telegram-sqlx-v1").exists());
+    }
+
+    /// A stop that comes first waits until the store is complete.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_the_store_is_created_leaves_its_name_free() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        for _ in 0..2 {
+            let mut options = Options::new(1);
+            options.proxy_url = Some("socks5://127.0.0.1:1".into());
+            let no_prompt =
+                |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
+            let stop = ready(());
+            let ended = Account::authorize_new(&dir, options, "123", "synthetic", stop, no_prompt);
+            assert!(matches!(ended.await, Err(Error::Cancelled)));
+            assert!(!dir.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_never_deletes_a_store_that_existed_before() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        drop(crate::store::open(&dir, true).await.unwrap());
+        std::fs::write(dir.join("sentinel"), "kept").unwrap();
+        let mut options = Options::new(1);
+        options.proxy_url = Some("socks5://127.0.0.1:1".into());
+        let no_prompt = |_| -> std::future::Ready<Option<String>> { panic!("no code was sent") };
+        let never = std::future::pending();
+        let result =
+            Account::authorize_new(&dir, options, "123", "synthetic", never, no_prompt).await;
+        assert!(dir.join("sentinel").exists(), "deleted");
+        assert!(
+            matches!(result, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_login_that_telegram_may_have_accepted_keeps_its_store() {
+        let root = tempfile::tempdir().unwrap();
+        let server = || Error::Rpc {
+            code: 500,
+            name: "INTERNAL".into(),
+            value: None,
+        };
+        for (name, failure) in [
+            ("lost", Some((|| Error::Disconnected) as fn() -> Error)),
+            ("server", Some(server)),
+            ("interrupted", None),
+        ] {
+            let dir = root.path().join(name);
+            let (store, account) = fresh(&dir).await;
+            let login = interactive(Failing(failure), &store.pending, None, |_| {
+                ready(Some("code".into()))
+            });
+            let ended = tokio::time::timeout(Duration::from_millis(50), login).await;
+            assert!(!matches!(ended, Ok(Ok(()))));
+            account.shutdown_and_close().await.unwrap();
+            drop(store);
+            crate::store::open(&dir, false).await.unwrap();
+        }
+        let dir = root.path().join("accepted");
+        let (store, account) = fresh(&dir).await;
+        interactive(FakeLogin, &store.pending, Some(true), |_| {
+            ready(Some(" padded ".into()))
+        })
+        .await
+        .unwrap();
+        account.shutdown_and_close().await.unwrap();
+        drop(store);
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_login_leaves_a_store_that_replaced_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        let (store, account) = fresh(&dir).await;
+        std::fs::rename(&dir, root.path().join("moved")).unwrap();
+        drop(crate::store::open(&dir, true).await.unwrap());
+        drop((account, store));
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    /// An account without a connection.
+    pub(crate) fn offline() -> Account {
         let pool = SenderPool::new(
             Arc::new(grammers_session::storages::MemorySession::default()),
             1,
         );
-        let account = Account {
+        Account {
             client: Client::new(pool.handle.clone()),
             handle: pool.handle,
             runner: None,
             bridge: None,
+            looks_up_proxy: false,
+            store: None,
             updates: Mutex::new(Some(Inbox::new(pool.updates))),
             needs_baseline: false,
             retry: Retry::ONCE,
             me: tl::types::UserEmpty { id: 0 }.into(),
-            imported: false,
-        };
+            rich_pause: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_slot_is_exclusive_only_after_success() {
+        let account = offline();
         assert!(matches!(
             account.listen(&[ChannelState { id: 1, pts: 0 }]).await,
             Err(Error::Invalid("channel state"))
@@ -776,6 +1160,73 @@ mod tests {
             account.listen(&[]).await,
             Err(Error::Invalid("second listener"))
         ));
+    }
+
+    /// The names a reply carries stay in this account's own store.
+    #[tokio::test]
+    async fn a_reply_leaves_its_names_in_the_accounts_own_store() {
+        use tl::{Deserializable, Serializable, types as t};
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::open(&root.path().join("account"), true).await;
+        let store = Arc::new(store.unwrap());
+        let pool = SenderPool::new(store.clone(), 1);
+        let account = Account {
+            client: Client::new(pool.handle.clone()),
+            handle: pool.handle,
+            runner: None,
+            bridge: None,
+            looks_up_proxy: false,
+            store: Some(store),
+            updates: Mutex::new(None),
+            needs_baseline: false,
+            retry: Retry::ONCE,
+            me: t::UserEmpty { id: 0 }.into(),
+            rich_pause: Default::default(),
+        };
+        let user = |id: i64, first: &str, last: Option<&str>, min| {
+            let mut bytes = vec![0; 8];
+            bytes.extend(id.to_bytes());
+            let mut user = t::User::from_bytes(&bytes).unwrap();
+            user.first_name = Some(first.into());
+            user.last_name = last.map(str::to_owned);
+            user.username = Some(format!("sample{id}"));
+            user.min = min;
+            tl::enums::User::from(user)
+        };
+        let forbidden = t::ChannelForbidden {
+            broadcast: true,
+            megagroup: false,
+            id: 7,
+            access_hash: 1,
+            title: "Closed".into(),
+            until_date: None,
+            monoforum: false,
+        };
+        let backup = account.backup();
+        let first = [
+            user(5, "Sample", Some("Person"), false),
+            user(6, " ", None, false),
+            user(7, "Partial", None, true),
+        ];
+        backup.cache(&first, &[forbidden.into()]).await.unwrap();
+        // A partial object never replaces the name of a complete one.
+        let second = [user(5, "Sample", None, true)];
+        backup.cache(&second, &[]).await.unwrap();
+        for (id, name) in [
+            (5, Some("Sample Person")),
+            (6, Some("sample6")),
+            (7, None),
+            (-1_000_000_000_007, None),
+        ] {
+            assert_eq!(
+                backup.known_name(id).await.unwrap().as_deref(),
+                name,
+                "{id}"
+            );
+        }
+        let renamed = [user(5, "Renamed", None, false)];
+        backup.cache(&renamed, &[]).await.unwrap();
+        assert_eq!(backup.known_name(5).await.unwrap().unwrap(), "Renamed");
     }
 
     #[test]
@@ -882,6 +1333,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_account_store_folder_can_be_moved_and_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("staged");
+        let account = Account::start(&dir, &Options::new(1), true).await.unwrap();
+        account.shutdown_and_close().await.unwrap();
+        let moved = root.path().join("published");
+        std::fs::rename(&dir, &moved).unwrap();
+        // Another holder keeps the store: closing refuses instead of leaving
+        // the file open behind a drop, and the last holder closes it.
+        let account = Account::start(&moved, &Options::new(1), false)
+            .await
+            .unwrap();
+        let held = account.store.clone();
+        assert!(matches!(
+            account.shutdown_and_close().await,
+            Err(Error::Store)
+        ));
+        close_last(held).await.unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+    }
+
+    #[tokio::test]
     async fn unsupported_proxy_stops_before_store_creation() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("account");
@@ -894,9 +1367,133 @@ mod tests {
         ] {
             let mut options = Options::new(1);
             options.proxy_url = Some(proxy.into());
-            let result = Account::start(&dir, options, "123", true).await;
+            let result = Account::start(&dir, &options, true).await;
             assert!(matches!(result, Err(Error::Invalid(_))));
             assert!(!dir.exists());
         }
     }
+
+    /// A login that was started and never finished leaves a key without a
+    /// login. `auth` refuses that folder and takes a new one, where error 404
+    /// still brings a new key.
+    #[tokio::test]
+    async fn an_unfinished_login_never_keeps_a_new_login_from_a_new_key() {
+        use crate::telethon::tests::mock;
+        const PHONE: &str = "15550100";
+        let root = tempfile::tempdir().unwrap();
+        let (port, _) = mock::start([8; 256], mock::Reply::Authorized { phone: PHONE }).await;
+        let mut options = Options::new(1);
+        options.retry = Retry::quick(1, Duration::from_millis(10));
+        let dead = async |dir: &Path| {
+            let account = Account::start(dir, &options, true).await.unwrap();
+            let store = account.store.as_ref().unwrap();
+            let mut dc = home(store);
+            dc.ipv4 = std::net::SocketAddrV4::new([127, 0, 0, 1].into(), port);
+            dc.auth_key = Some([7; 256]);
+            store.set_dc_option(&dc).await.unwrap();
+            account
+        };
+        let dir = root.path().join("unfinished");
+        dead(&dir).await.shutdown_and_close().await.unwrap();
+        crate::NEW_KEYS.set(vec![[8; 256]; 2]);
+        let store = crate::store::resume(&dir, PHONE).await.unwrap();
+        let mut account = Account::start_prepared(store, &options).await.unwrap();
+        let start = account.verify(PHONE).await;
+        assert!(matches!(start, Err(Error::Disconnected)), "{start:?}");
+        assert!(crate::NEW_KEYS.take().is_empty());
+        account.shutdown_and_close().await.unwrap();
+        let again = Account::fresh(&dir, Options::new(1), PHONE, "synthetic").await;
+        assert!(
+            matches!(again, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        let dir = root.path().join("new");
+        let account = dead(&dir).await;
+        crate::NEW_KEYS.set(vec![[8; 256]]);
+        let account = account.finish_login(&dir, PHONE).await.unwrap();
+        assert!(crate::NEW_KEYS.take().is_empty());
+        account.shutdown_and_close().await.unwrap();
+        let account = Account::resume(&dir, options, PHONE).await.unwrap();
+        assert!(home(account.store.as_ref().unwrap()).auth_key == Some([8; 256]));
+        account.shutdown_and_close().await.unwrap();
+    }
+
+    /// Does what grammers does after the transport error 404: it stores a new key
+    /// before it uses the connection (`create_connection` in its sender pool).
+    struct NotFound {
+        store: Arc<Store>,
+        /// How many of the next connections meet the error.
+        times: std::sync::atomic::AtomicUsize,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::Wire for NotFound {
+        fn send(
+            &self,
+            dc: i32,
+            _: Vec<u8>,
+        ) -> futures_util::future::BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            Box::pin(async move {
+                let sent = self.sent.fetch_add(1, Ordering::AcqRel);
+                if sent < self.times.load(Ordering::Acquire) {
+                    let mut dc = self.store.dc_option(dc).unwrap().unwrap();
+                    dc.auth_key = Some([100 + sent as u8; 256]);
+                    let saved = self.store.set_dc_option(&dc).await;
+                    saved.map_err(|e| grammers_client::InvocationError::Session(e.into()))?;
+                    panic!("a new key replaced the login");
+                }
+                Ok(crate::tl::Serializable::to_bytes(&Vec::<
+                    crate::tl::enums::User,
+                >::new()))
+            })
+        }
+    }
+
+    /// Error 404 once: the next attempt uses the old key. Every time: the read
+    /// ends as a lost connection does, after the same number of waits.
+    #[tokio::test]
+    async fn a_refused_key_is_tried_again_with_the_waits_of_a_lost_connection() {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+        let root = tempfile::tempdir().unwrap();
+        for (times, attempts) in [(1, 2), (usize::MAX, 4)] {
+            let dir = root.path().join(attempts.to_string());
+            let store = logged_in(&dir, 7, "+10000000001").await;
+            let before = home(&store).auth_key;
+            store.close().await.unwrap();
+            let account = Account::start(&dir, &Options::new(1), false).await.unwrap();
+            let wire = NotFound {
+                store: account.store.clone().unwrap(),
+                times: times.into(),
+                sent: 0.into(),
+            };
+            let backup = crate::Backup {
+                wire: &wire,
+                session: &*account.handle.session,
+                retry: Retry::quick(3, WAIT),
+                account: Some(&account),
+            };
+            let start = std::time::Instant::now();
+            let read = backup
+                .read(&crate::tl::functions::users::GetUsers { id: vec![] })
+                .await;
+            match read {
+                Ok(_) => assert_eq!(times, 1),
+                Err(e) => assert!(matches!(e, Error::Disconnected), "{e:?}"),
+            }
+            assert_eq!(wire.sent.load(Ordering::Acquire), attempts);
+            assert!(start.elapsed() >= WAIT * (attempts as u32 - 1));
+            assert!(home(&wire.store).auth_key == before);
+            drop(wire);
+            account.shutdown_and_close().await.unwrap();
+            let store = crate::store::open(&dir, false).await.unwrap();
+            assert!(home(&store).auth_key == before);
+            store.close().await.unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once a first-start import's trial client has shut down.
+    pub(crate) static AFTER_TRIAL: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
 }

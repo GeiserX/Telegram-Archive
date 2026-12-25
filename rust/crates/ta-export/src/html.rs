@@ -121,7 +121,7 @@ impl Summary {
             ),
             r#"<div class="page_body index">"#.into(),
             format!(
-                "<p>Exported {} UTC by Telegram-Archive {}.</p>",
+                "<p>Exported {} UTC by Archive-TG {}.</p>",
                 at.strftime("%Y-%m-%d %H:%M:%S"),
                 esc(version)
             ),
@@ -230,6 +230,7 @@ impl HtmlExport<'_> {
         let rows = source.messages(query, true)?;
         let rows = spool(
             crate::checked_rows(rows, Some(query.account_id), Some(query.chat_id)),
+            false,
             |_| {},
         )?;
         let (title, safe) = export_names(chat);
@@ -246,7 +247,14 @@ impl HtmlExport<'_> {
             let id = msg["id"]
                 .as_i64()
                 .ok_or_else(|| invalid("Missing message id"))?;
-            let plans = media::plan(&msg, id, query.chat_id, self.options, self.media);
+            let plans = media::plan(
+                &msg,
+                id,
+                query.account_id,
+                query.chat_id,
+                self.options,
+                self.media,
+            );
             let players = plans.iter().filter(|p| p.has_player()).count();
             if page.info.count > 0
                 && (page.info.count >= MAX_MESSAGES_PER_PAGE

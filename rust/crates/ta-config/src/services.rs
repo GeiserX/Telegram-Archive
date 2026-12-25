@@ -77,15 +77,15 @@ impl EventWebhook {
 
     fn validate(&mut self, env: &Env, valid_url: bool) -> std::result::Result<(), &'static str> {
         if !valid_url {
-            return Err("EVENT_WEBHOOK_URL requires an HTTP(S) hostname, webhook disabled");
+            return Err("EVENT_WEBHOOK_URL requires an HTTP(S) hostname - event webhook disabled");
         }
         if !matches!(self.method.as_str(), "POST" | "PUT") {
-            return Err("EVENT_WEBHOOK_METHOD must be POST or PUT, webhook disabled");
+            return Err("EVENT_WEBHOOK_METHOD must be POST or PUT - event webhook disabled");
         }
         let headers = env.trimmed("EVENT_WEBHOOK_HEADERS");
         if !headers.is_empty() {
             self.headers = serde_json::from_str(headers)
-                .map_err(|_| "EVENT_WEBHOOK_HEADERS must be a JSON object with string values, webhook disabled")?;
+                .map_err(|_| "EVENT_WEBHOOK_HEADERS must be a JSON object with string values - event webhook disabled")?;
         }
         if !self
             .headers
@@ -106,14 +106,14 @@ impl EventWebhook {
                     .all(|event| WEBHOOK_EVENTS.contains(&event.as_str()))
             {
                 return Err(
-                    "EVENT_WEBHOOK_EVENTS requires message_new, message_edited or message_deleted, webhook disabled",
+                    "EVENT_WEBHOOK_EVENTS requires message_new, message_edited or message_deleted - event webhook disabled",
                 );
             }
             self.events = requested;
         }
         self.chat_ids = env
             .ids("EVENT_WEBHOOK_CHAT_IDS")
-            .map_err(|_| "EVENT_WEBHOOK_CHAT_IDS requires integer IDs, webhook disabled")?;
+            .map_err(|_| "EVENT_WEBHOOK_CHAT_IDS requires integer IDs - event webhook disabled")?;
         Ok(())
     }
 }

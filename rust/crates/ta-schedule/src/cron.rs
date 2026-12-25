@@ -1,130 +1,99 @@
 //! Five-field APScheduler 3.x semantics, including Monday zero and conjunctive
 //! day constraints. Set fields in wall time, but carry exhausted fields in UTC.
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone,
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone,
     Timelike, Utc,
 };
-use chrono_tz::{GapInfo, Tz};
-use thiserror::Error;
+use chrono_tz::Tz;
+use std::{fmt, fs, io, path::Path};
+pub use ta_config::cron::CronError;
+use ta_config::cron::{Field, Fields};
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum CronError {
-    #[error("Wrong number of fields; got {0}, expected 5")]
-    FieldCount(usize),
-    #[error("Invalid cron expression for field {0}")]
-    Invalid(&'static str),
-    #[error("Unknown time zone")]
-    TimeZone,
+/// The rules of local time.
+#[derive(Debug, Clone)]
+pub enum Zone {
+    Named(Tz),
+    /// The content of the system's zone file.
+    File(jiff::tz::TimeZone),
 }
 
-pub fn local_timezone() -> Result<Tz, CronError> {
-    let zone = std::env::var("TZ")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| iana_time_zone::get_timezone().ok())
-        .ok_or(CronError::TimeZone)?;
-    zone.trim_start_matches(':')
-        .parse()
-        .map_err(|_| CronError::TimeZone)
+impl From<Tz> for Zone {
+    fn from(zone: Tz) -> Self {
+        Self::Named(zone)
+    }
 }
 
-const MONTHS: [&str; 12] = [
-    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-];
-const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Field {
-    bits: u64,
-    last_day: bool,
-}
-
-impl Field {
-    fn parse(
-        raw: &str,
-        field: &'static str,
-        min: u32,
-        max: u32,
-        names: &[&str],
-    ) -> Result<Self, CronError> {
-        let mut out = Self::default();
-        let error = || CronError::Invalid(field);
-        let number = |s: &str| {
-            if s.is_empty() {
-                return Err(error());
-            }
-            s.chars().try_fold(0u32, |acc, c| {
-                let digit = decimal(c).ok_or_else(error)?;
-                acc.checked_mul(10)
-                    .and_then(|n| n.checked_add(digit))
-                    .ok_or_else(error)
-            })
-        };
-        for item in raw.split(',') {
-            let lower = item.to_ascii_lowercase();
-            if field == "day" && lower.starts_with("last") {
-                out.last_day = true;
-                continue;
-            }
-            let (first, last, step) =
-                if !names.is_empty() && lower.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                    // The 3.x name matchers consume only the name or name range.
-                    // In particular mon-fri/2 matches every weekday.
-                    let named = |s: &str| {
-                        let end = s
-                            .find(|c: char| !c.is_ascii_alphabetic())
-                            .unwrap_or(s.len());
-                        names
-                            .iter()
-                            .position(|n| *n == &s[..end])
-                            .map(|i| (i as u32 + min, end))
-                            .ok_or_else(error)
-                    };
-                    let (first, end) = named(&lower)?;
-                    let rest = &lower[end..];
-                    let last = match rest.strip_prefix('-') {
-                        Some(s) if s.starts_with(|c: char| c.is_ascii_alphabetic()) => named(s)?.0,
-                        _ => first,
-                    };
-                    (first, last, None)
-                } else {
-                    let (base, step) = match item.split_once('/') {
-                        Some((base, s)) => (base, Some(number(s)?)),
-                        None => (item, None),
-                    };
-                    let (first, last) = if base == "*" {
-                        (min, max)
-                    } else if let Some((a, b)) = base.split_once('-') {
-                        (number(a)?, number(b)?)
-                    } else {
-                        let n = number(base)?;
-                        (n, if step.is_some() { max } else { n })
-                    };
-                    (first, last, step)
-                };
-            if first < min
-                || last > max
-                || first > last
-                || step.is_some_and(|n| n == 0 || n > (if last == 0 { max } else { last }) - first)
-            {
-                return Err(error());
-            }
-            for n in (first..=last).step_by(step.unwrap_or(1) as usize) {
-                out.bits |= 1 << n;
-            }
+impl fmt::Display for Zone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(zone) => write!(f, "{zone}")?,
+            Self::File(_) => write!(f, "the system's local time")?,
         }
-        Ok(out)
+        match self.offset(Utc::now()) {
+            Some(offset) => write!(f, ", now UTC{offset}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Zone {
+    /// The zone in `tz`, the value of TZ: a name, or the full path of a zone
+    /// file. Without one, the content of `file`, which is /etc/localtime. Its
+    /// name proves nothing: a container can mount the file of its host over
+    /// the target of a link that still says UTC.
+    pub fn local(tz: Option<&str>, file: &Path) -> Result<Self, CronError> {
+        let named = |name: &str| {
+            let zone = name.parse().map(Self::Named);
+            zone.map_err(|_| CronError::TimeZone)
+        };
+        let path = match tz.filter(|name| !name.is_empty()) {
+            Some(name) => match name.trim_start_matches(':') {
+                path if path.starts_with('/') => Some(Path::new(path)),
+                name => return named(name),
+            },
+            None => None,
+        };
+        match fs::read(path.unwrap_or(file)) {
+            Ok(rules) => jiff::tz::TimeZone::tzif("", &rules)
+                .map(Self::File)
+                .map_err(|_| CronError::TimeZone),
+            Err(error) if path.is_none() && error.kind() == io::ErrorKind::NotFound => {
+                named(&iana_time_zone::get_timezone().map_err(|_| CronError::TimeZone)?)
+            }
+            Err(_) => Err(CronError::TimeZone),
+        }
     }
 
-    fn next(self, from: u32) -> Option<u32> {
-        let bits = self.bits >> from;
-        (bits != 0).then(|| from + bits.trailing_zeros())
+    fn offset(&self, at: DateTime<Utc>) -> Option<FixedOffset> {
+        match self {
+            Self::Named(zone) => Some(zone.offset_from_utc_datetime(&at.naive_utc()).fix()),
+            Self::File(zone) => {
+                let at = jiff::Timestamp::from_second(at.timestamp()).ok()?;
+                FixedOffset::east_opt(zone.to_offset(at).seconds())
+            }
+        }
+    }
+
+    /// The instant of a wall time. `fold` takes the second of two, and in a
+    /// gap the offset after it. No zone changes twice within two days.
+    fn resolve(&self, wall: NaiveDateTime, fold: bool) -> Option<DateTime<Utc>> {
+        let day = Duration::days(1);
+        let before = self.offset(wall.checked_sub_signed(day)?.and_utc())?;
+        let after = self.offset(wall.checked_add_signed(day)?.and_utc())?;
+        let at = |offset| Some(wall.checked_sub_offset(offset)?.and_utc());
+        let fits = |offset| Some(self.offset(at(offset)?)? == offset);
+        at(match (fits(before)?, fits(after)?) {
+            (true, false) => before,
+            (false, true) => after,
+            _ if fold => after,
+            _ => before,
+        })
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Cron {
-    zone: Tz,
+    zone: Zone,
     minute: Field,
     hour: Field,
     day: Field,
@@ -133,21 +102,23 @@ pub struct Cron {
 }
 
 impl Cron {
-    pub fn parse(schedule: &str, zone: Tz) -> Result<Self, CronError> {
-        let parts: Vec<_> = schedule.split_whitespace().collect();
-        let [minute, hour, day, month, weekday] = parts.as_slice() else {
-            return Err(CronError::FieldCount(parts.len()));
-        };
+    pub fn parse(schedule: &str, zone: impl Into<Zone>) -> Result<Self, CronError> {
+        let Fields {
+            minute,
+            hour,
+            day,
+            month,
+            weekday,
+        } = Fields::parse(schedule)?;
         Ok(Self {
-            zone,
-            month: Field::parse(month, "month", 1, 12, &MONTHS)?,
-            day: Field::parse(day, "day", 1, 31, &[])?,
-            weekday: Field::parse(weekday, "day_of_week", 0, 6, &DAYS)?,
-            hour: Field::parse(hour, "hour", 0, 23, &[])?,
-            minute: Field::parse(minute, "minute", 0, 59, &[])?,
+            zone: zone.into(),
+            minute,
+            hour,
+            day,
+            month,
+            weekday,
         })
     }
-
     /// Inclusive. None if no calendar date can satisfy all fields.
     pub fn next_at_or_after(&self, start: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let mut cursor = start.with_nanosecond(0)?;
@@ -157,16 +128,18 @@ impl Cron {
         // A full Gregorian cycle covers every weekday/month combination.
         let end_year = (cursor.year() + 400).clamp(2370, 9999);
         while cursor.year() <= end_year {
-            let local = cursor.with_timezone(&self.zone);
-            let mut wall = local.naive_local();
-            let fold = matches!(self.zone.from_local_datetime(&wall), LocalResult::Ambiguous(_, late) if late == cursor);
+            let mut wall = cursor
+                .with_timezone(&self.zone.offset(cursor)?)
+                .naive_local();
+            let fold = self.zone.resolve(wall, false)? != cursor;
             // Keep imaginary local times intact while setting lower fields.
             loop {
                 match self.advance(wall)? {
-                    Advance::Fire => return self.resolve(wall, fold),
+                    Advance::Fire => return self.zone.resolve(wall, fold),
                     Advance::Set(target) => wall = target,
                     Advance::Carry(target) => {
                         cursor = self
+                            .zone
                             .resolve(wall, fold)?
                             .checked_add_signed(target - wall)?;
                         break;
@@ -175,22 +148,6 @@ impl Cron {
             }
         }
         None
-    }
-
-    fn resolve(&self, wall: NaiveDateTime, fold: bool) -> Option<DateTime<Utc>> {
-        match self.zone.from_local_datetime(&wall) {
-            LocalResult::Single(t) => Some(t.to_utc()),
-            LocalResult::Ambiguous(a, b) => Some(if fold { b } else { a }.to_utc()),
-            LocalResult::None => {
-                let gap = GapInfo::new(&wall, &self.zone)?;
-                let offset = if fold {
-                    gap.end?.offset().fix()
-                } else {
-                    gap.begin?.1.fix()
-                };
-                Some(wall.checked_sub_offset(offset)?.and_utc())
-            }
-        }
     }
 
     fn advance(&self, wall: NaiveDateTime) -> Option<Advance> {
@@ -298,7 +255,7 @@ pub fn capture_mode_lines(
     schedule: &str,
     listener: bool,
     now: DateTime<Utc>,
-    zone: Tz,
+    zone: impl Into<Zone>,
 ) -> Vec<String> {
     if !listener {
         return vec![format!(
@@ -315,23 +272,4 @@ pub fn capture_mode_lines(
         }
     }
     lines
-}
-
-// Unicode Nd digits form consecutive sequences of 0 through 9. Some
-// adjacent alphabets have no separator, hence the modulo operation.
-fn decimal(c: char) -> Option<u32> {
-    if c.is_ascii() {
-        return c.to_digit(10);
-    }
-    static DIGIT: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{Nd}$").unwrap());
-    let is_digit = |ch: char| DIGIT.is_match(ch.encode_utf8(&mut [0; 4]));
-    if !is_digit(c) {
-        return None;
-    }
-    let mut start = c as u32;
-    while start > 0 && char::from_u32(start - 1).is_some_and(is_digit) {
-        start -= 1;
-    }
-    Some((c as u32 - start) % 10)
 }

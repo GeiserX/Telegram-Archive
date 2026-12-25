@@ -1,0 +1,205 @@
+name: Wheels
+
+# Test each wheel on its native runner. The release workflow publishes the checked set.
+on:
+  # Every pull request, so stacked release branches build all five platforms too.
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'telegram_archive/web/templates/**'
+      - 'telegram_archive/web/static/**'
+      - 'pyproject.toml'
+      - 'README.md'
+      - 'LICENSE'
+      - '.github/workflows/wheels.yml'
+      - '.github/workflows/release.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'telegram_archive/web/templates/**'
+      - 'telegram_archive/web/static/**'
+      - 'pyproject.toml'
+      - 'README.md'
+      - 'LICENSE'
+      - '.github/workflows/wheels.yml'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Preserve manual comparisons across commits even when the branch advances.
+  group: wheels-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  packaging-tests:
+    name: Packaging tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Test the wheel builder and the Python shim offline
+        run: python -m unittest discover -s rust/packaging/tests -v
+
+      # The archive-tg wheel holds no program, so one build serves every platform.
+      - name: Build the archive-tg wheel
+        run: |
+          python rust/packaging/wheel.py wrapper --out dist
+          python rust/packaging/wheel.py check dist/*.whl
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Check its metadata as PyPI will
+        run: uvx twine@7.0.0 check --strict dist/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-archive-tg
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Wheel ${{ matrix.target }}
+    needs: packaging-tests
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners only, so the smoke test runs the program it just built.
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, macos: '10.12' }
+          - { os: macos-15, target: aarch64-apple-darwin, macos: '11.0' }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      # Must match the wheel's macosx_* tag; wheel.py refuses a newer minimum.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust for ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
+
+      - name: Install the musl C toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools cmake
+          target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
+          echo "CC_${target_env}=musl-gcc" >> "$GITHUB_ENV"
+
+      # build.rs reads ../../../pyproject.toml, so the version comes from this checkout.
+      - name: Build the program
+        working-directory: rust
+        run: cargo build --locked --release --bin telegram-archive --target "${{ matrix.target }}"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Build the wheel
+        run: |
+          exe=telegram-archive
+          if [ "${{ runner.os }}" = Windows ]; then exe=telegram-archive.exe; fi
+          python rust/packaging/wheel.py build --target "${{ matrix.target }}" \
+            --binary "rust/target/${{ matrix.target }}/release/$exe" --out dist
+
+      - name: Check the wheel against the release source
+        run: python rust/packaging/wheel.py check dist/*.whl
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Check the metadata as PyPI will
+        run: uvx twine@7.0.0 check --strict dist/*.whl
+
+      # The Linux test jobs only see Windows paths as relative names and never run
+      # the Windows process cleanup, so test both here. A filter that matches no
+      # test must fail, not pass.
+      - name: Test Windows archive paths and process cleanup
+        if: runner.os == 'Windows'
+        run: |
+          # Each crate must run at least one test: ta-db names the file, and
+          # ta-cli must open the file BACKUP_PATH names, drive letter included.
+          for crate in ta-db ta-cli; do
+            (cd rust && cargo test --locked -p "$crate" --lib sqlite_url_) | tee "$RUNNER_TEMP/sqlite-url-$crate.log"
+            grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/sqlite-url-$crate.log"
+          done
+          python -m unittest discover -s rust/packaging/tests -k ProcessCleanup -k CleanEnv -v
+
+      - name: Install the wheel in a clean venv and use it
+        run: python rust/packaging/wheel.py smoke dist/*.whl --real
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  upgrade:
+    name: Install ${{ matrix.package }} over telegram-archive 9.14.2
+    needs: [packaging-tests, build]
+    # A failure on another platform must not hide the Linux upgrade result.
+    if: ${{ !cancelled() && needs.packaging-tests.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [telegram-archive, archive-tg]
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-{x86_64-unknown-linux-musl,archive-tg}
+          path: dist
+          merge-multiple: true
+      # No checkout here. Imports must come from the installed wheel.
+      - name: Upgrade a real PyPI installation using only the candidate wheels
+        run: |
+          python -m venv venv
+          source venv/bin/activate
+          python -m pip install telegram-archive==9.14.2
+          export PIP_NO_INDEX=1
+          # A release candidate must also win over the stable 9.x install.
+          export PIP_PRE=1
+          if [ "${{ matrix.package }}" = telegram-archive ]; then
+            python -m pip install -U --find-links dist telegram-archive
+          else
+            python -m pip install --find-links dist archive-tg
+          fi
+          telegram-archive --help
+          archive-tg --help
+          python -m telegram_archive --help
+          python -c "import telegram_archive"
+          for package in telegram-archive "${{ matrix.package }}"; do
+            version=$(python -c "from importlib.metadata import version; print(version('$package'))")
+            test "$(archive-tg --version)" = "Archive-TG $version"
+          done
+          python -m pip check
+      - name: Install the candidate in an empty environment
+        run: |
+          python -m venv fresh
+          source fresh/bin/activate
+          python -m pip install --no-index --pre --find-links dist "${{ matrix.package }}"
+          archive-tg --version
+          telegram-archive --version
+          python -m pip check

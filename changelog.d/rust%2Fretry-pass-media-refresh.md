@@ -1,0 +1,1 @@
+- Pending downloads and verification read `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS`, as 9.x does. The media retry pass at the end of a run and `VERIFY_MEDIA` no longer use fixed limits of 3 attempts and 120 seconds.

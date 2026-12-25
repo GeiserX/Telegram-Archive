@@ -10,6 +10,8 @@ import base64
 import hashlib
 import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -90,6 +92,37 @@ async def test_revokes_every_session_and_keeps_share_links_and_archive(archive, 
     assert "revoked" in out and err == ""
     for value in (V9_TOKEN, V10_ROW, SHARE_SESSION, "synthetic-admin", archive["DATABASE_URL"]):
         assert value not in out
+
+
+async def _metadata(manager) -> dict[str, str]:
+    async with manager.engine.connect() as conn:
+        return dict((await conn.execute(text("SELECT key, value FROM metadata"))).all())
+
+
+async def test_removes_the_v10_clean_stop_record_and_no_other_metadata(archive, real_db):
+    """A return to v10 after the rollback must not trust a record from before it."""
+    async with real_db.engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO metadata (key, value) VALUES ('viewer_clean_stop', 'digest'), ('other', 'kept')")
+        )
+
+    assert await rollback.run(["--revoke-all"], archive) == 0
+
+    assert await _metadata(real_db) == {"other": "kept"}
+
+
+async def test_post_commit_check_fails_when_the_clean_stop_record_comes_back(archive, real_db, monkeypatch, capsys):
+    original_verify = rollback.verify
+
+    async def viewer_writes_after_commit(engine, links_before):
+        async with real_db.engine.begin() as conn:
+            await conn.execute(text("INSERT INTO metadata (key, value) VALUES ('viewer_clean_stop', 'digest')"))
+        await original_verify(engine, links_before)
+
+    monkeypatch.setattr(rollback, "verify", viewer_writes_after_commit)
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+    assert "clean-stop record is still there" in capsys.readouterr().err
 
 
 async def test_second_run_on_an_empty_table_passes(archive, real_adapter):
@@ -243,10 +276,11 @@ def _sessions_in(path) -> int:
 async def test_a_symlink_before_dotdot_reaches_the_file_the_viewer_opens(archive, real_adapter, tmp_path, form):
     """``link/../x.db`` names the file the viewer's own SQLAlchemy opens.
 
-    SQLAlchemy normalises a plain path as text, so it names root/x.db; a
-    ``file:`` URI goes to SQLite unchanged, and the OS resolves ``..`` after
-    the link, so it names the real archive. The script must follow the viewer
-    in both cases.
+    SQLAlchemy normalises a plain path as text, so it names root/x.db; on
+    POSIX a ``file:`` URI goes to SQLite unchanged and the OS resolves ``..``
+    after the link, so it names the real archive, while Windows collapses ``..``
+    as text before it follows the link, so both forms name root/x.db. The script
+    must follow the viewer in both cases.
     """
     url = archive["DATABASE_URL"]
     if not url.startswith("sqlite"):
@@ -271,7 +305,7 @@ async def test_a_symlink_before_dotdot_reaches_the_file_the_viewer_opens(archive
     with viewer_engine.connect() as conn:
         viewer_file = Path(conn.exec_driver_sql("PRAGMA database_list").fetchall()[0][2])
     viewer_engine.dispose()
-    expected = real if form.endswith("uri=true") else other
+    expected = real if form.endswith("uri=true") and os.name != "nt" else other
     assert viewer_file.resolve() == expected.resolve()
     untouched = other if expected == real else real
     left = _sessions_in(untouched)
@@ -409,3 +443,181 @@ async def test_viewer_accepts_its_own_rows(archive, real_adapter):
     async with real_adapter.db_manager.engine.begin() as conn:
         await conn.execute(text("DELETE FROM viewer_sessions WHERE token = :t"), {"t": V10_ROW})
     web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (r"C:\x\y.db", "file:///C:/x/y.db"),
+        (r"C:/x/y.db", "file:///C:/x/y.db"),
+        (r"\\server\share\x.db", "file:////server/share/x.db"),
+        (r"\\?\C:\x.db", "file:///C:/x.db"),
+        (r"\\?\UNC\server\share\x.db", "file:////server/share/x.db"),
+        (r"c:\x\y.db", "file:///c:/x/y.db"),
+        (r"C:\a b\#?%\ñ.db", "file:///C:/a%20b/%23%3F%25/%C3%B1.db"),
+    ],
+)
+def test_file_uri_normalizes_native_windows_paths(path, expected):
+    import ntpath
+
+    assert rollback._file_uri(path, path_module=ntpath, windows=True) == expected
+
+
+async def test_missing_file_reports_the_generic_message(tmp_path, capsys):
+    status = await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{tmp_path / 'missing.db'}"})
+    assert status == 1
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_sqlite_error_code_eight_is_not_a_hot_journal():
+    from types import SimpleNamespace
+
+    error = SimpleNamespace(sqlite_errorcode=8)
+    assert "hot rollback journal" not in rollback._sqlite_open_error_message(error)
+
+
+def test_file_uri_opens_a_real_temp_sqlite_file(tmp_path):
+    import sqlite3
+
+    target = tmp_path / "archive with spaces.db"
+    conn = sqlite3.connect(target)
+    conn.execute("CREATE TABLE marker (value TEXT)")
+    conn.commit()
+    conn.close()
+
+    uri = rollback._file_uri(str(target))
+    conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+    try:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'marker'").fetchone() == ("marker",)
+    finally:
+        conn.close()
+
+
+def _make_hot_journal(tmp_path):
+    import os
+    import sqlite3
+
+    database = tmp_path / "hot.db"
+    conn = sqlite3.connect(database)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.execute("CREATE TABLE items (value TEXT)")
+    conn.executemany("INSERT INTO items VALUES (?)", [("a" * 500,) for _ in range(5000)])
+    conn.commit()
+    conn.close()
+
+    pid = os.fork()
+    if pid == 0:
+        conn = sqlite3.connect(database, isolation_level=None)
+        conn.execute("PRAGMA cache_size=5")
+        conn.execute("BEGIN")
+        conn.execute("UPDATE items SET value = 'b' || value")
+        os._exit(0)
+    os.waitpid(pid, 0)
+    journal = Path(f"{database}-journal")
+    assert journal.exists()
+    return database, journal
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="hot-journal test requires os.fork")
+async def test_hot_rollback_journal_has_a_specific_recovery_message(tmp_path, capsys):
+    database, journal = _make_hot_journal(tmp_path)
+    database_before = database.read_bytes()
+    journal_before = journal.read_bytes()
+
+    status = await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{database}"})
+
+    assert status == 1
+    assert (
+        "a hot rollback journal is present: with the backup and viewer stopped, run one query on the database read-write with sqlite3 (for example `PRAGMA quick_check;`), then run this script again"
+        in capsys.readouterr().err
+    )
+    assert database.read_bytes() == database_before
+    assert journal.read_bytes() == journal_before
+
+
+# 9.x calls load_dotenv() when telegram_archive/config.py is imported
+# (telegram_archive/config.py:25 in 9.14.2 to 9.16.2). python-dotenv looks for
+# .env from the directory of that file upwards, and a variable already set in
+# the environment wins. The native rollback runs the script from the restored
+# project folder, next to that .env.
+
+
+def _native_project(tmp_path, archive, env_lines):
+    """A restored 9.x checkout: telegram_archive/ and .env, plus a copy of the archive."""
+    import sqlite3
+
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite paths only")
+    project = tmp_path / "project"
+    (project / "telegram_archive").mkdir(parents=True)
+    (project / "telegram_archive" / "__init__.py").write_text("")
+    backups = tmp_path / "data" / "backups"
+    backups.mkdir(parents=True)
+    copy = backups / "telegram_backup.db"
+    source, target = sqlite3.connect(url.split(":///", 1)[1]), sqlite3.connect(copy)
+    source.backup(target)
+    source.close(), target.close()
+    assert _sessions_in(copy) == 3
+    (project / ".env").write_text("".join(f"{line}\n" for line in env_lines(backups)))
+    return project, copy
+
+
+def _run_main(project, **extra):
+    """Run the script as the guide does: python ../ta-rollback/<script> --revoke-all."""
+    env = {name: value for name, value in os.environ.items() if name not in _DB_ENV}
+    env["PYTHONPATH"] = str(project)
+    env.update(extra)
+    return subprocess.run(
+        [sys.executable, str(_SCRIPT), "--revoke-all"],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+async def test_main_reads_the_env_file_the_viewer_reads(archive, tmp_path):
+    project, copy = _native_project(tmp_path, archive, lambda backups: [f"BACKUP_PATH={backups}"])
+
+    result = _run_main(project)
+
+    assert result.returncode == 0, result.stderr
+    assert _sessions_in(copy) == 0
+
+
+async def test_exported_settings_win_over_the_env_file(archive, tmp_path):
+    project, copy = _native_project(tmp_path, archive, lambda backups: [f"BACKUP_PATH={tmp_path / 'absent'}"])
+
+    result = _run_main(project, BACKUP_PATH=str(copy.parent))
+
+    assert result.returncode == 0, result.stderr
+    assert _sessions_in(copy) == 0
+    assert not (tmp_path / "absent").exists()
+
+
+def test_env_file_search_starts_where_the_viewer_starts():
+    import telegram_archive.config
+
+    assert rollback._viewer_dotenv_dir() == os.path.dirname(os.path.abspath(telegram_archive.config.__file__))
+
+
+def test_env_file_search_starts_in_the_project_folder_without_a_9x_package(monkeypatch, tmp_path):
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    monkeypatch.chdir(tmp_path)
+    assert rollback._viewer_dotenv_dir() == os.getcwd()
+
+
+def test_help_names_the_9x_release_you_ran_before():
+    """The rollback target is the 9.x release run before 10.0, not only 9.14.2."""
+    module_doc, url_doc = rollback.__doc__, rollback.resolve_database_url.__doc__
+    assert "9.x release you ran before" in module_doc.splitlines()[0]
+    assert "9.14.2 or later" in module_doc
+    for doc in (module_doc, url_doc):
+        assert "to 9.14.2." not in doc
+        assert "restored 9.14.2" not in doc
+        assert "the 9.14.2 viewer" not in doc

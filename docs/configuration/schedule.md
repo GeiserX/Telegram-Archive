@@ -15,12 +15,22 @@ The `schedule` command opens one shared Telegram connection per account and keep
 
 ### The backup command
 
-The `backup` command runs one backup over every account and exits. It fails only when every account failed. It runs no gap-fill, starts no listener and writes no heartbeat.
+The `backup` command runs one backup over every account and exits. It runs no gap-fill, starts no listener and writes no heartbeat. For multi-account backups, Python reports failure if all accounts fail. Rust reports a failure if any account cannot resume or its backup fails. Check each account’s result.
 
 !!! warning "Stop the scheduler before a one-shot backup"
     Stop the `schedule` process first and start it again afterwards. See [One client per session](../getting-started/telegram-login.md#one-client-per-session).
 
-=== "Docker"
+=== "Rust images"
+
+    With the [Rust services](../getting-started/docker.md#rust-services), stop the scheduler first. Review the backup result before restarting it.
+
+    ```bash
+    docker compose stop telegram-backup
+    docker compose run --rm telegram-backup backup
+    docker compose start telegram-backup
+    ```
+
+=== "Python images"
 
     ```bash
     docker compose stop telegram-backup
@@ -62,7 +72,7 @@ At startup the scheduler logs one line that says which mode it runs, for example
 
 The listener does not see everything, so the full pass is still needed:
 
-- Telegram replays only a limited window of missed updates after a disconnect. After a long outage, the pass fetches what the listener could not.
+- Telegram replays only a limited window of missed updates after a disconnect. After a long outage, the pass fetches the new messages that the listener could not. It brings missed edits and deletions only with [`SYNC_DELETIONS_EDITS=true`](#sync_deletions_edits). In supergroups and channels, the listener misses them after a short outage too. See [Catching up after a disconnect](listener.md#catching-up-after-a-disconnect).
 - Reactions you add from another device are not always pushed to the listener.
 - A chat you join while the backup is down is picked up by the next pass.
 - Gap-fill (`FILL_GAPS`) and the [reaction re-sweep](#reaction-re-sweep) run as part of the pass.
@@ -71,15 +81,30 @@ The listener does not see everything, so the full pass is still needed:
 !!! tip "Use day names"
     In the day-of-week field, `0` means Monday, not Sunday as in crontab. Names such as `mon`, `sun` or `mon-fri` avoid the confusion.
 
-The schedule uses the local time of the backup process. The images run in UTC unless you set `TZ` on the backup service. [`VIEWER_TIMEZONE`](../reference/environment-variables.md#viewer_timezone) does not change it. The stock compose file passes the whole `.env` to the backup service, so one line there is enough:
+The schedule uses the local time of the backup process. `TZ` is a zone name, such as `Europe/Berlin`, or the full path of a zone file. Without `TZ`, the schedule follows `/etc/localtime`. The images run in UTC unless you set `TZ` on the backup service or mount your own `/etc/localtime`. [`VIEWER_TIMEZONE`](../reference/environment-variables.md#viewer_timezone) does not change it. The stock compose file passes the whole `.env` to the backup service, so one line there is enough:
 
 ```bash
 TZ=Europe/Berlin
 ```
 
+With the stock Compose file, a `TZ` exported in your shell wins over `.env` for the viewer only, so keep both equal. Otherwise the viewer converts the backup's local times with the wrong zone.
+
 A run that starts late, for example after the machine was asleep, still runs if it is less than 3600 seconds late. Several missed runs collapse into one. With the daily default, a pass missed by more than an hour waits for the next day. When a tick arrives while a backup is still running, the scheduler skips that tick and logs a warning.
 
 Accounts are backed up one after another, in configuration order. With several accounts, one run takes as long as all the accounts' runs added together. See [Multiple accounts](multiple-accounts.md).
+
+## Settings that can delete data
+
+Check these settings before you start the backup. At `LOG_LEVEL=INFO`, `DEBUG` or `NOTSET`, the startup summary lists each enabled `*_DELETE_EXISTING` switch on a separate line. A standalone `backup` omits `DELETION_MODE`. Only `schedule` and `listener` show it, and only when both `ENABLE_LISTENER` and `LISTEN_DELETIONS` are on.
+
+| Setting | What it can remove |
+| --- | --- |
+| `DELETION_MODE=hard` | Messages that Telegram reports as deleted, including their history and media. Use `soft` to keep and mark them. |
+| `EXCLUDE_DELETE_EXISTING=true` | Archived data for the chats whose exact ID is in an [exclude list](choosing-chats.md). |
+| `SKIP_MEDIA_DELETE_EXISTING=true` | Previously downloaded media for chats in `SKIP_MEDIA_CHAT_IDS`. |
+| `YOUTUBE_VIDEOS_DELETE_EXISTING=true` | Saved YouTube previews when `DOWNLOAD_YOUTUBE_VIDEOS=false`. |
+
+To keep existing data, use `DELETION_MODE=soft` and set all three `*_DELETE_EXISTING` switches to `false`. Each switch works independently of `DELETION_MODE`.
 
 ## What one run does
 
@@ -116,7 +141,7 @@ The last backup time is taken at the start of the run. The archive stores one va
 
 Each chat has a stored position per account: the id of the newest message already archived. A run fetches only messages with a higher id. A chat with no position starts from its first message, so the first run fetches the whole history. The position never moves back.
 
-Messages are written in batches of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) messages, 100 by default. The position is saved every [`CHECKPOINT_INTERVAL`](../reference/environment-variables.md#checkpoint_interval) batches. The default is 1, which is also the minimum. It is saved once more at the end of each chat. After a crash, only the messages since the last saved position are fetched again.
+The backup writes messages in batches of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) (100 by default). `CHECKPOINT_INTERVAL` sets how many batches it writes before saving the position. The default is one batch. The backup also saves any remaining progress when it finishes the chat. After a crash it fetches messages since the last saved position again.
 
 A message that fails to process holds the position just before it. The rest of the chat is still stored, and the failed message is tried again on the next run. Once the same message has failed on 2 separate runs, the position moves past it. The backup records its id in the metadata.
 
@@ -136,6 +161,16 @@ Older messages are never read again by a normal run. Edits and deletions of mess
 With [`SYNC_DELETIONS_EDITS=true`](../reference/environment-variables.md#sync_deletions_edits), every run re-reads every archived message of every chat, or only the recent ones (see [Checking only recent messages](#sync-window)), 100 ids per request. The sync applies an edit when Telegram reports a different edit date. It also reconciles reactions.
 
 A message counts as deleted only when Telegram's answer matches the requested ids one for one. If the answer does not match, no message from that request is marked deleted in this run. A deletion follows [`DELETION_MODE`](../reference/environment-variables.md#deletion_mode). The default, `soft`, marks the message deleted and keeps it. `hard` removes the row.
+
+A missing message also counts as deleted only when the account can read that part of the chat:
+
+- Telegram gives the id of the last message a group or channel hides from the account. Only missing messages above it are deletions. The sync trusts this id: if Telegram sends one that is too low, messages that the account may not read count as deleted.
+- In a group that hides its history from new members and gives no such id, the sync records no deletions, because it cannot tell them from messages the account may not read.
+- In a public group or channel that the account has not joined, deletions are recorded. The sync trusts the public name and the last message that Telegram returns, and does not prove that the account can read every older message. In a private channel that it left, they are not.
+- In a chat that Telegram restricts for the account, no deletions are recorded.
+
+!!! warning "Clear history looks like a deletion"
+    In a private chat or a basic group, Telegram does not tell "Clear history" from a deletion. When a new message arrives after you clear such a chat, the next sync marks all its cleared messages as deleted, or removes them with `DELETION_MODE=hard`. 9.x does the same.
 
 This sync fires no [event webhook](event-webhook.md).
 
@@ -178,19 +213,41 @@ Each run still checks the window of every chat. After all chats are backed up, t
 
 Only the chats that this run backed up take part. A chat that leaves `CHAT_IDS` or is excluded keeps its place, and continues from there if it comes back. A chat added to the selection has never finished a check, so it goes first. Each account keeps its own progress per chat.
 
-The progress is saved after every request. If the run stops, for example after a crash, at most 100 messages are checked again. If Telegram asks for a longer wait than the [retry](#rate-limits-and-retries) allows, the rotation stops for this run, and the next run continues from the same message. Any other error skips that request's 100 messages, the same way the window pass does: the check carries on below them, the run log counts them, and the next pass of that chat tries them again. A database error for one chat keeps its progress, and the other chats still get the rest of the budget.
+The progress is saved after every request. If the run stops, for example after a crash, at most 100 messages are checked again. If Telegram asks for a longer wait than the [retry](#rate-limits-and-retries) allows, the rotation stops for this run, and the next run continues from the same message. Any other error skips that request's 100 messages, the same way the window pass does: the check carries on below them, the run log counts the failed request, and the next pass of that chat tries them again. A database error for one chat keeps its progress, and the other chats still get the rest of the budget.
 
-The run log ends the step with one line, for example:
+The run log ends the step with one line for each account. It counts the window check and the rotation together, for example:
 
 ```text
-Older-message rotation: re-checked 20000 older messages in 3 chat(s), 2 deleted, 5 updated; 1 chat(s) finished a pass, 40 of 120 have not finished one yet
+Message reconciliation checked 23500, edited 5, deleted 2, unknown 0, skipped chats 0, failed batches 0, deferred 0, rotation flood false.
 ```
 
-When a request failed, the line adds `N skipped after errors, re-checked next pass`. The count "have not finished one yet" covers only the chats this run backs up. When it reaches 0, each of those chats has finished one check. Messages of a skipped request, and ids that a misaligned answer from Telegram left out, wait for that chat's next check. A message that leaves the window while its chat's check is under way, above the point the check has reached, waits for the next check of that chat. The window pass checked it until then.
+| Count | Meaning |
+|---|---|
+| `checked` | Messages the run asked Telegram about, failed requests included. |
+| `unknown` | Messages with no clear answer. They stay as they are. |
+| `skipped chats` | Chats that this run did not back up in full or could not find again, so it did not check them. |
+| `failed batches` | Steps that failed. Most are requests of up to 100 messages. |
+| `deferred` | Chats whose reaction check waits for a later run. |
+| `rotation flood` | `true` when Telegram asked for a longer wait and the rotation stopped for this run. |
+
+The line does not say how many chats have finished a full check. Most failures have their own line above it, with the cause:
+
+| Line in the log | What it means |
+|---|---|
+| `Error syncing batch for chat:` | The window check skipped a request. |
+| `Older-message rotation: skipped a batch after an error:` | The rotation skipped a request. |
+| `Older-message rotation stopped for this run:` | Telegram asked for a longer wait. The next run continues from the same message. |
+| `Error checking the reactions of a chat:` | New reactions of this chat could not be stored. |
+| `Error checking a chat:` | The rest of this chat's check was skipped. |
+| `Error checking older messages of a chat:` | The rotation ended early in this chat. Its progress is kept. |
+
+Some failures show only in the counts: a reaction request that Telegram refused, deletions that the run could not confirm, and a chat that it could not find again. If the whole step fails, `Error checking for deleted and edited messages:` with the cause takes the place of the line with the counts.
+
+Messages of a skipped request, and ids that a misaligned answer from Telegram left out, wait for that chat's next check. A message that leaves the window while its chat's check is under way, above the point the check has reached, waits for the next check of that chat. The window pass checked it until then.
 
 **How to size it.** Telegram takes about 100 seconds per 1000 messages, so 20,000 messages add about 35 minutes to a run for each account. Size it per account: to re-check an account's history once per period, divide its messages older than the window by the number of runs in that period, and use the largest result. `Total messages` at the end of a run counts every account together, so split it first. For example, an account with 1,500,000 older messages and one run a day re-checks every message once a month with about 50,000 per run, which adds about 85 minutes. With a run every 6 hours, 12,500 per run is enough, about 20 minutes each. Each account adds its own time, so two accounts that each use the whole budget take twice as long. An account with fewer older messages than the budget gets a full check on every run. Because a request counts as 100 (step 2), an archive with many small chats takes more runs per cycle than this division gives. The window's messages come on top of this.
 
-Deletions follow `DELETION_MODE`, the same as on a run with `SYNC_DELETIONS_EDITS_DAYS=0`. With `hard`, a message Telegram no longer returns is removed from the archive, and the rotation now reaches older messages on routine runs. A chat whose old history the account can no longer read, while the chat itself is still backed up, has those older messages marked deleted, or removed with `hard`. A group that hides its history from new members, left and joined again, is one example.
+Deletions follow `DELETION_MODE`, the same as on a run with `SYNC_DELETIONS_EDITS_DAYS=0`. With `hard`, a message Telegram no longer returns is removed from the archive, and the rotation now reaches older messages on routine runs. In a group or channel, messages that Telegram reports as hidden from the account are not deletions. See [what counts as a deletion](#sync_deletions_edits).
 
 Turning it off (`0`) stops the rotation and keeps the saved progress; turning it on again continues from there. With `SYNC_DELETIONS_EDITS_DAYS=0` every run already checks every message, so the rotation does not run.
 

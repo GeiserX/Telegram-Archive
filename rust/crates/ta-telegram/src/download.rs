@@ -1,4 +1,4 @@
-use crate::{Backup, Error, Options, Result, Retry, tl};
+use crate::{Backup, Error, Options, Result, Retry, retry::together, tl};
 use futures_util::{StreamExt, stream};
 use std::{
     io::{ErrorKind, SeekFrom},
@@ -133,6 +133,20 @@ impl Backup<'_> {
             .await
     }
 
+    /// Read a small file, such as a thumbnail, whole. One plain read, with
+    /// no reference refresh and no retry. Any failure is None.
+    pub async fn read_small(&self, source: &Download) -> Option<Vec<u8>> {
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("small");
+        // A still is optional: one request, never the reader's retry loop.
+        match self.with_retry(Retry::ONCE).download(source, &path).await {
+            Ok(FileOutcome::Saved { bytes }) if Some(bytes) == source.expected_bytes => {}
+            _ => return None,
+        }
+        let bytes = tokio::fs::read(&path).await.ok()?;
+        (Some(bytes.len() as u64) == source.expected_bytes).then_some(bytes)
+    }
+
     /// All transports share one private staging path. Dropping this future
     /// drops outstanding reads and unlinks the staging path before publication.
     pub async fn download_with(
@@ -143,9 +157,7 @@ impl Backup<'_> {
     ) -> Result<FileOutcome> {
         if source.max_bytes == 0
             || source.max_bytes > i64::MAX as u64
-            || source
-                .expected_bytes
-                .is_some_and(|n| n == 0 || n > source.max_bytes)
+            || source.expected_bytes.is_some_and(|n| n > source.max_bytes)
         {
             return Err(Error::Size);
         }
@@ -165,7 +177,7 @@ impl Backup<'_> {
             Err(e) => return Err(e.into()),
         }
         let parent = destination.parent().ok_or(Error::Invalid("destination"))?;
-        let (file, temp) = tempfile::Builder::new()
+        let (file, temp) = ta_files::builder()
             .suffix(".part")
             .tempfile_in(parent)?
             .into_parts();
@@ -173,14 +185,14 @@ impl Backup<'_> {
         let dc = source
             .dc
             .unwrap_or(self.session.home_dc_id().map_err(|_| Error::Store)?);
-        let mut complete = None;
+        // As in 9.x, a file declared as 0 bytes is an empty file. There is
+        // nothing to read, so Telegram is not asked.
+        let mut complete = (source.expected_bytes == Some(0)).then_some(0);
         if let (Some(p), Some(size)) = (options.parallel, source.expected_bytes)
             && size >= p.min_bytes.max(MIB)
         {
-            if self
-                .parallel(source, dc, size, p, options.cdn.is_some(), &mut file)
-                .await?
-            {
+            let parts = self.parallel(source, dc, size, p, options.cdn.is_some(), &mut file);
+            if together(parts).await? {
                 complete = Some(size);
             } else {
                 // Never let preallocation or out-of-order writes count as serial coverage.
@@ -193,10 +205,16 @@ impl Backup<'_> {
             None => self.serial(source, dc, options.cdn, &mut file).await?,
         };
         file.flush().await?;
-        if bytes == 0
-            || source.expected_bytes.is_some_and(|n| bytes != n)
-            || file.metadata().await?.len() != bytes
+        if source.expected_bytes.is_some_and(|n| bytes > n) || file.metadata().await?.len() != bytes
         {
+            return Err(Error::Size);
+        }
+        // An empty transfer of a file with a known size is short, as in 9.x
+        // (message_utils.py:562-577), so it is retried like any other.
+        if source.expected_bytes.is_some_and(|n| bytes < n) {
+            return Err(Error::Short);
+        }
+        if bytes == 0 && source.expected_bytes != Some(0) {
             return Err(Error::Size);
         }
         file.sync_all().await?;
@@ -206,6 +224,7 @@ impl Backup<'_> {
             destination,
             bytes,
             rename_new,
+            link_new,
             unlink_temp,
             sync_directory,
         )
@@ -348,6 +367,41 @@ impl Download {
         })
     }
 
+    /// Telegram's own thumbnail for a video, animation or round video: the
+    /// largest plain or progressive size at least 200 px on its longer side.
+    /// Stripped and smaller sizes are placeholders too soft for a still.
+    /// A progressive size's largest byte offset is its length.
+    pub fn video_thumb(document: &tl::types::Document) -> Option<Self> {
+        use tl::enums::PhotoSize;
+        let (_, size, thumb_size) = document
+            .thumbs
+            .iter()
+            .flatten()
+            .filter_map(|item| {
+                let (w, h, size) = match item {
+                    PhotoSize::Size(s) => (s.w, s.h, s.size),
+                    PhotoSize::Progressive(s) => (s.w, s.h, *s.sizes.iter().max()?),
+                    _ => return None,
+                };
+                let side = w.max(h);
+                (side >= 200 && size > 0).then(|| (side, size as u64, item.r#type()))
+            })
+            // The first of equal sizes, as 9.x's max() picks it.
+            .reduce(|best, next| if next.0 > best.0 { next } else { best })?;
+        Some(Self {
+            location: tl::types::InputDocumentFileLocation {
+                id: document.id,
+                access_hash: document.access_hash,
+                file_reference: document.file_reference.clone(),
+                thumb_size,
+            }
+            .into(),
+            dc: Some(document.dc_id),
+            expected_bytes: Some(size),
+            max_bytes: size,
+        })
+    }
+
     /// Select the largest remotely downloadable size. A progressive size
     /// stores cumulative byte offsets, with the final offset giving its length.
     pub fn photo(photo: &tl::types::Photo, max_bytes: u64) -> Result<Self> {
@@ -429,7 +483,7 @@ type Directory = std::fs::File;
 #[cfg(not(unix))]
 struct Directory;
 
-use publication::{link_new, rename_new, unlink_temp};
+use publication::{link_new, rename_new, rename_vacant, unlink_temp};
 
 #[cfg(unix)]
 fn publication_parent(destination: &Path) -> &Path {
@@ -446,6 +500,7 @@ async fn publish(
     destination: &Path,
     bytes: u64,
     rename: impl FnOnce(&Directory, &Path, &Path) -> std::io::Result<()>,
+    link: impl FnOnce(&Directory, &Path, &Path) -> std::io::Result<()>,
     unlink: impl FnOnce(&Directory, &Path) -> std::io::Result<()>,
     sync: impl FnOnce(&Directory) -> std::io::Result<()> + Send + 'static,
 ) -> Result<FileOutcome> {
@@ -459,12 +514,16 @@ async fn publish(
     // Keep publication and cleanup synchronous so dropping the download
     // cannot leave a worker about to rename a cancelled transfer.
     // A no-replace rename also works on filesystems without hard links (e.g. VFAT).
-    let result = rename(&dir, &temp, destination);
-    let renamed = result.is_ok();
-    let result = match result {
-        Err(e) if e.kind() == ErrorKind::Unsupported => link_new(&dir, &temp, destination),
-        result => result,
-    };
+    // Some FUSE mounts have neither: look, then rename.
+    let mut result = rename(&dir, &temp, destination);
+    let mut renamed = result.is_ok();
+    if matches!(&result, Err(e) if e.kind() == ErrorKind::Unsupported) {
+        result = link(&dir, &temp, destination);
+        if matches!(&result, Err(e) if ta_files::refused(e)) {
+            result = rename_vacant(&dir, &temp, destination);
+            renamed = result.is_ok();
+        }
+    }
     let outcome = match result {
         Ok(()) => FileOutcome::Saved { bytes },
         Err(e) if e.kind() == ErrorKind::AlreadyExists => FileOutcome::Exists,
@@ -531,17 +590,19 @@ mod publication {
             #[cfg(target_vendor = "apple")]
             Err(Errno::NOTSUP) => Err(ErrorKind::Unsupported.into()),
             // The kernel may lack the syscall or the filesystem may reject the flag.
-            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+            // EPERM is also the answer of some FUSE mounts and container
+            // profiles. A missing permission fails the later ways as well.
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP | Errno::PERM) => {
                 Err(ErrorKind::Unsupported.into())
             }
             result => result.map_err(Into::into),
         }
     }
 
-    #[cfg(all(test, target_vendor = "apple"))]
+    #[cfg(test)]
     #[test]
-    fn both_darwin_unsupported_codes_allow_fallback_but_collisions_do_not() {
-        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP] {
+    fn unsupported_codes_allow_fallback_but_collisions_do_not() {
+        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::PERM] {
             assert_eq!(
                 rename_result(Err(errno)).unwrap_err().kind(),
                 ErrorKind::Unsupported
@@ -551,6 +612,10 @@ mod publication {
             rename_result(Err(Errno::EXIST)).unwrap_err().kind(),
             ErrorKind::AlreadyExists
         );
+    }
+
+    pub(super) fn rename_vacant(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        ta_files::rename_new_at(dir, name(src)?.as_ref(), dir, name(dst)?.as_ref())
     }
 
     pub(super) fn link_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -566,8 +631,35 @@ mod publication {
 mod publication {
     use super::{Directory, ErrorKind, Path};
 
+    #[cfg(windows)]
+    pub(super) fn rename_new(_: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        // tempfile passes NUL-terminated paths to MoveFileExW on Windows.
+        if src.as_os_str().as_encoded_bytes().contains(&0)
+            || dst.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // On Windows persist_noclobber uses MoveFileExW with flags zero.
+        // Keep cleanup with publish, including when the destination exists.
+        let mut staged = tempfile::TempPath::try_from_path(src)?;
+        staged.disable_cleanup(true);
+        // tempfile passes long paths to Win32 as-is. Let std's hard-link
+        // fallback retry with extended paths when the move cannot publish.
+        staged
+            .persist_noclobber(dst)
+            .map_err(|e| match e.error.kind() {
+                ErrorKind::AlreadyExists => e.error,
+                _ => ErrorKind::Unsupported.into(),
+            })
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn rename_new(_: &Directory, _: &Path, _: &Path) -> std::io::Result<()> {
         Err(ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn rename_vacant(_: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        ta_files::rename_new(src, dst)
     }
 
     pub(super) fn link_new(_dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -590,9 +682,69 @@ mod publication {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_publication_does_not_need_hard_links() {
+    let parent = tempfile::tempdir().unwrap();
+    let src = parent.path().join("staged");
+    let dst = parent.path().join("vídeo");
+    std::fs::write(&src, b"first").unwrap();
+    rename_new(&Directory, &src, &dst).unwrap();
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+
+    std::fs::write(&src, b"later").unwrap();
+    let err = rename_new(&Directory, &src, &dst).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+    assert_eq!(std::fs::read(&src).unwrap(), b"later");
+
+    // Force a failed move even where the OS accepts long paths. The
+    // publisher still needs the staged bytes for its hard-link fallback.
+    let missing = parent.path().join("missing").join("file");
+    let err = rename_new(&Directory, &src, &missing).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    assert_eq!(std::fs::read(&src).unwrap(), b"later");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_publication_preserves_the_winner_beyond_max_path() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("archive".repeat(6));
+    std::fs::create_dir(&parent).unwrap();
+    let dest = parent.join("d".repeat(230));
+    assert!(dest.as_os_str().encode_wide().count() > 260);
+
+    for (data, expected) in [
+        (b"first", FileOutcome::Saved { bytes: 5 }),
+        (b"later", FileOutcome::Exists),
+    ] {
+        let temp = NamedTempFile::new_in(&parent).unwrap().into_temp_path();
+        std::fs::write(&temp, data).unwrap();
+        let staging = temp.to_path_buf();
+        let outcome = publish(
+            temp,
+            &dest,
+            5,
+            rename_new,
+            link_new,
+            unlink_temp,
+            sync_directory,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        assert!(!staging.exists());
+    }
+}
+
 #[tokio::test]
 async fn publication_saves_once_and_preserves_the_winner() {
-    for force_link in [false, true] {
+    for (force_link, force_last) in [(false, false), (true, false), (true, true)] {
         let parent = tempfile::tempdir().unwrap();
         let dest = parent.path().join("finished");
         for (data, expected) in [
@@ -615,6 +767,13 @@ async fn publication_saves_once_and_preserves_the_winner() {
                         Err(ErrorKind::Unsupported.into())
                     } else {
                         rename_new(dir, source, destination)
+                    }
+                },
+                |dir, source, destination| {
+                    if force_last {
+                        Err(ErrorKind::Unsupported.into())
+                    } else {
+                        link_new(dir, source, destination)
                     }
                 },
                 |dir, path| {
@@ -645,6 +804,7 @@ async fn publication_preserves_directory_only_destinations() {
             &root.path().join(suffix),
             5,
             rename_new,
+            link_new,
             unlink_temp,
             sync_directory,
         )
@@ -691,6 +851,7 @@ async fn publication_and_sync_follow_the_open_directory_across_rotation() {
                     }
                     Ok(())
                 },
+                link_new,
                 |dir, path| {
                     if !rotate_before {
                         rotate();
@@ -739,6 +900,7 @@ async fn publication_requires_a_durable_directory_entry() {
                     rename_new(dir, from, to)
                 }
             },
+            link_new,
             unlink_temp,
             move |_| {
                 assert!(!staging.exists());
@@ -769,6 +931,7 @@ async fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
             &dest,
             5,
             |_, _, _| Err(ErrorKind::Unsupported.into()),
+            link_new,
             |_, _| Err(ErrorKind::PermissionDenied.into()),
             sync_directory,
         )

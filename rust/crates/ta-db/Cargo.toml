@@ -5,18 +5,26 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+test-log = []
+
 [dependencies]
+tempfile = "3"
 ta-config = { path = "../ta-config" }
+ta-say = { path = "../ta-say" }
+ta-scope = { path = "../ta-scope" }
 base64 = "0.23"
 chrono = "0.4"
 fs2 = "0.4"
 getrandom = "0.4"
+libsqlite3-sys = { version = "0.40", default-features = false }
+log = "0.4"
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "chrono"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time"] }
+percent-encoding = "2"
 url = "2"
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

@@ -409,6 +409,7 @@ const waitForMessagesIdle = async () => {};
 const waitForNewerIdle = async () => {};
 const contexts = [];
 const scrolls = [];
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async id => { contexts.push(id); };
 const scrollToMessage = async (id, instant) => { scrolls.push([id, instant]); };
 """
@@ -483,6 +484,7 @@ const loadNewerMessages = async () => {};
 const waitForMessagesIdle = async () => { while (loading.value) await new Promise(r => setTimeout(r, 2)); };
 const waitForNewerIdle = async () => {};
 let contextLoads = 0;
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async () => { contextLoads++; };
 const scrolls = [];
 const scrollToMessage = async (id, instant) => { scrolls.push([id, instant]); };
@@ -637,6 +639,7 @@ const loadMoreMessages = async () => {};
 const loadNewerMessages = async () => {};
 const waitForMessagesIdle = async () => {};
 const waitForNewerIdle = async () => {};
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async () => { throw new Error('no window swap expected'); };
 const scrolled = [];
 const scrollToMessage = async (id) => { scrolled.push(id); };
@@ -1043,6 +1046,7 @@ const loadMoreMessages = async () => {};
 const loadNewerMessages = async () => {};
 const waitForMessagesIdle = async () => {};
 const waitForNewerIdle = async () => {};
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async () => { throw new Error('no window swap expected'); };
 const scrolled = [];
 const scrollToMessage = async (id) => { scrolled.push(id); };
@@ -1407,6 +1411,7 @@ const fetch = async () => {
     await pause();
     return { ok: true, json: async () => [{ id: 22, reply_to_top_id: 3 }] };
 };
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async (id, current) => {
     if (id === 22 && stage === 'window') await pause();
     if (current && !current()) return;
@@ -1873,9 +1878,17 @@ def test_selected_chat_hit_reveals_its_transcript(already_loaded: bool) -> None:
         _hit_jump_script(
             html,
             "\n"
-            + _functions(html, (("resetMessagePagination", False), ("loadMessagesAroundId", True)))
+            + _functions(
+                html,
+                (
+                    ("resetMessagePagination", False),
+                    ("loadMessagesAroundDate", False),
+                    ("loadMessagesAroundId", True),
+                ),
+            )
             + f"\nconst alreadyLoaded = {str(already_loaded).lower()};\n"
             + """
+const jumpDateById = new Map();
 let chatVersion = 0;
 let viewEpoch = 0;
 const page = ref(0);
@@ -1923,6 +1936,7 @@ def test_stale_chat_search_window_cannot_replace_the_timeline(change: str) -> No
             f"\nconst change = '{change}';\n"
             + """
 let finish;
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async (id, current) => {
     await new Promise(resolve => { finish = resolve; });
     if (!current || current()) messages.value = [{ id }];
@@ -1947,6 +1961,7 @@ def test_this_chat_tag_hit_uses_its_topic_context() -> None:
         _hit_jump_script(
             html,
             """
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async id => opened.push(['window', id]);
 (async () => {
     messageSearchQuery.value = '#news';
@@ -2029,6 +2044,7 @@ const selectTopic = async (chat, topic) => {
     chatSearchHitsSeq++;
 };
 // The window keeps the pane, but jumps into it only under its epoch.
+const loadMessagesAroundDate = (id, date, ...rest) => loadMessagesAroundId(id, ...rest);
 const loadMessagesAroundId = async (id, current) => {
     const epoch = viewEpoch;
     if (stage === 'window') await pause();

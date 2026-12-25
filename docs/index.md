@@ -3,22 +3,26 @@ hide:
   - navigation
 ---
 
-# Telegram Archive { .ta-visually-hidden }
+# Archive-TG { .ta-visually-hidden }
 
 <p align="center">
-  <img src="images/banner.svg" alt="Telegram Archive" width="100%">
+  <img src="images/banner.svg" alt="Archive-TG" width="100%">
 </p>
 
 <p align="center">
   <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/GeiserX/Telegram-Archive?style=flat-square&logo=github"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GeiserX/Telegram-Archive?style=flat-square"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/github/license/GeiserX/Telegram-Archive?style=flat-square"></a>
+  <a href="https://github.com/GeiserX/Archive-TG/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/GeiserX/Archive-TG?style=flat-square&logo=github"></a>
+  <a href="https://github.com/GeiserX/Archive-TG/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GeiserX/Archive-TG?style=flat-square"></a>
+  <a href="https://github.com/GeiserX/Archive-TG/blob/main/LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/github/license/GeiserX/Archive-TG?style=flat-square"></a>
 </p>
 
 ---
 
-**Telegram Archive** backs up one or more Telegram accounts to a machine you host, in Docker or from the [Python package](getting-started/pip.md). Telegram Desktop's own export is a file you make by hand: it holds no earlier version of an edited message, no deleted message, and nothing reads it like the app. Telegram Archive runs on a schedule, fetches only what is new, keeps every edit and every deletion, and shows the archive in a viewer that reads like Telegram. Start with [Run with Docker](getting-started/docker.md), then [Using the viewer](viewer/using-the-viewer.md). Only the backup talks to Telegram; the viewer only reads the archive.
+**Archive-TG** backs up one or more Telegram accounts to a machine you host. Telegram Desktop's one-time export omits earlier versions and deleted messages. Archive-TG runs on a schedule and keeps the edits and deletions it sees. Only the backup talks to Telegram. The [viewer](viewer/using-the-viewer.md) reads the archive and can write viewer state.
+
+In 10.0 the backup and viewer share one native Rust program. [Run with Docker](getting-started/docker.md) or [install the native program from PyPI](getting-started/pip.md). See the [command reference](reference/cli.md#rust-binaries) for both services.
+
+To stay on Python 9.x, pin both images to `:9`. Read [Upgrading to 10.0](operations/upgrading.md#moving-to-rust) before switching.
 
 <div class="grid cards" markdown>
 
@@ -26,7 +30,7 @@ hide:
 
     ---
 
-    [Log in to Telegram](getting-started/telegram-login.md), then start the backup and the viewer with the shipped compose file.
+    Choose the matching backup and viewer, then [log in to Telegram](getting-started/telegram-login.md).
 
 -   :material-play-circle-outline: **[Your first backup](getting-started/first-backup.md)**
 
@@ -76,7 +80,7 @@ The viewer looks and works like the Telegram app, with the archive behind it: ch
 ## What it saves
 
 - Messages with their formatting, replies, forwards, reactions, pinned messages, polls and service messages.
-- Every edit, with the earlier text, and every deletion, kept and marked. See [Catching changes to older messages](configuration/schedule.md#catching-changes-to-older-messages).
+- Edits, with the earlier text. With `LISTEN_DELETIONS=true` also deletions: the message stays and is marked as deleted. See [Catching changes to older messages](configuration/schedule.md#catching-changes-to-older-messages).
 - Photos, videos, voice notes, audio, round videos, GIFs, stickers, documents and link previews, each file stored once. Files over 100 MB are skipped by default. See [Media downloads](configuration/media.md).
 - Forum topics, Telegram folders, archived chats, avatars and earlier profile photos.
 - [Several accounts](configuration/multiple-accounts.md) in one archive, [transcripts](configuration/transcription.md) of voice messages, and [imports](operations/maintenance.md) of Telegram Desktop exports. Bot chats are skipped unless you [add them](configuration/choosing-chats.md).
@@ -112,16 +116,16 @@ flowchart TB
     WEB <--> BR
 ```
 
-- Two images, `drumsergio/telegram-archive` for the backup and `drumsergio/telegram-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
+- The two native images, `drumsergio/telegram-archive` for the backup and `drumsergio/telegram-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
 - The [listener](configuration/listener.md) saves new messages, edits and reactions as they happen. A full backup runs when the container starts, then on a cron [schedule](configuration/schedule.md), once a day by default, to fetch what the listener could not see.
-- The archive is [SQLite by default, or PostgreSQL](configuration/database.md). An [upgrade](operations/upgrading.md) is usually a pin change and a restart; [Backing up the archive](operations/backup-and-restore.md) says how to keep a copy.
+- The archive is [SQLite by default, or PostgreSQL](configuration/database.md). Keep a [recovery copy](operations/backup-and-restore.md) before [upgrading](operations/upgrading.md).
 
 ## What it does not do
 
 - It does not save secret chats.
 - It cannot recover messages deleted before the first backup.
 - It never sends or changes anything in your account. Only the separate restore script posts archived messages back to a chat, as you. See [Command line and Python API](reference/cli.md).
-- The viewer is in English only and has no offline mode.
+- The viewer has no offline mode.
 
 ## Privacy
 
@@ -134,8 +138,8 @@ flowchart TB
 ## Getting help
 
 - Something broken: read [Monitoring and troubleshooting](operations/troubleshooting.md), then open an issue with the details it lists.
-- A security problem: follow the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md), never a public issue.
-- What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
+- A security problem: follow the [security policy](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md), never a public issue.
+- What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
 - Terms these pages use: the [Glossary](reference/glossary.md). Scripting against the viewer: the [HTTP API](reference/api.md). Sending a fix: [Development](development.md).
 
 ## Useful tools & discounts
@@ -144,4 +148,4 @@ Looking for a server to run the backup and the viewer (up to 20% off a Hostinger
 
 ## License
 
-Telegram Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE) license. It is built on [Telethon](https://github.com/LonamiWebs/Telethon).
+Archive-TG is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Archive-TG/blob/main/LICENSE) license. The Rust backup uses grammers.

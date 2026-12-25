@@ -79,7 +79,7 @@ On every run, `YOUTUBE_VIDEOS_DELETE_EXISTING=true` deletes the preview videos t
 
 ### Skip media for some chats
 
-`SKIP_MEDIA_CHAT_IDS` lists chats whose text is archived without media. `SKIP_MEDIA_DELETE_EXISTING=true` also deletes the media rows and files these chats already have. It runs once per process for each chat and cannot be undone. The backup deletes the rows first, then the recorded files and symlinks in the chat folder, and removes the folder when it is empty. A file or symlink that a row of another account still names stays, because every account's copy of a chat shares one chat folder. It keeps the files in `media/_shared`.
+`SKIP_MEDIA_CHAT_IDS` lists chats whose text is archived without media. `SKIP_MEDIA_DELETE_EXISTING=true` deletes existing media only for a chat whose exact id you entered in this account's skip list and whose backup completed. If the backup corrected a skip entry, it still skips downloads, keeps the existing media and warns once per run. Correcting an include entry does not change what an exact skip entry can delete. To delete the media, enter the full id shown in the archive (`-100...` for a channel or supergroup, `-...` for a basic group). Unlike 9.15.1, the backup does not correct a skip entry to a different id you wrote in another chat list. For example, if only group `-7` exists, `GLOBAL_INCLUDE_CHAT_IDS=-7` with `SKIP_MEDIA_CHAT_IDS=7` still downloads media for that group if enabled. A warning gives the count even when deletion is off. Deletion cannot be undone. The backup deletes the rows first, then the recorded files and symlinks in the chat folder, and removes the folder when it is empty. A file or symlink that a row of another account still names stays, because every account's copy of a chat shares one chat folder. It keeps the files in `media/_shared`.
 
 ### Chat descriptions
 
@@ -162,19 +162,26 @@ Before 7.11.3, a download could keep a temporary suffix, so a file was saved as 
 
 ### Within a run
 
-A single file gets up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts in one run, `3` by default, including the first. This covers:
+10.0 reads `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS`, as 9.x does. The download while messages are archived, the retry pass at the end of the run and the re-download of `VERIFY_MEDIA` all use them.
 
-- When Telegram's download link for the file has expired, the backup fetches the message again and retries at once.
-- When Telegram reports that the file is stored elsewhere, the backup fetches the message again and retries after a wait that grows with each try.
-- When a download times out, the backup retries it.
+A file is downloaded first while its messages are archived. The backup makes up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts, the first included. The default is `3`.
 
-Three settings limit the time spent on one file:
+- When Telegram's download link for the file has expired, the backup fetches the message again and retries. Fetching the message is limited to `MEDIA_REFRESH_TIMEOUT_SECONDS`, `120` by default. When the fetch fails or finds no message, the backup retries with the link it has.
+- A timeout or a short file is retried at once.
+- A file that still fails after the last attempt stays pending for the retry pass.
+
+The [retry pass](#across-runs) at the end of the same run makes up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts per pending file:
+
+- A timeout or a short file is retried at once.
+- When the download link has expired, the backup fetches the message again and retries. Fetching the message is limited to `MEDIA_REFRESH_TIMEOUT_SECONDS`. When the fetch fails or finds no message, the backup retries with the link it has.
+- Any other failure, or a file that still fails after the last attempt, stays pending for the next run.
+
+Two settings limit the time spent on one file:
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | Limit for one download attempt. `0` disables it. |
-| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | Limit for fetching the message again. |
-| `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | The backup waits out a FloodWait of up to this many seconds without stopping the transfer. |
+| `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | Limit for one download attempt by the backup. `0` disables it. Live listener downloads have no limit, as in 9.x. |
+| `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | The backup and the live listener wait out a FloodWait of up to this many seconds without stopping the transfer. |
 
 Time spent waiting out a FloodWait during a download counts toward `DOWNLOAD_TIMEOUT_SECONDS`. If your account hits FloodWaits often, raise both together.
 
@@ -188,7 +195,7 @@ The run logs a warning with the number of files that gave up. Archive status in 
 
 `VERIFY_MEDIA=true` checks every downloaded file after the retry pass:
 
-- A file that is missing, empty, or more than 1% off its recorded size is downloaded again.
+- A file that is missing, empty, or more than 1% off its recorded size is downloaded again, within `MEDIA_REFRESH_MAX_ATTEMPTS`. When a later fetch of the message fails or finds no message, the backup retries with the link it has.
 - A missing file, a broken link included, is first restored from a copy on disk. See [A missing shared file](#a-missing-shared-file).
 - A symlink into `_shared` whose shared file is gone is a missing file. Other symlinks are trusted and not checked.
 - A damaged file is moved aside to `.verify-bak` and put back if the new download fails.
@@ -272,4 +279,4 @@ The listener saves new messages as they arrive and downloads their media at once
 
 ## Round videos in older archives
 
-Archives captured before 8.5.0 stored round video messages as ordinary videos. The `telegram-archive reclassify-round-videos` command corrects them in place without downloading anything. See [Import and maintenance tasks](../operations/maintenance.md).
+Archives captured before 8.5.0 stored round video messages as ordinary videos. The `archive-tg reclassify-round-videos` command corrects them in place without downloading anything. See [Import and maintenance tasks](../operations/maintenance.md).

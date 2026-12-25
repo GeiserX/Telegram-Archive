@@ -8,7 +8,8 @@
 //!
 //! A JSON writer reads the next row only after writing the previous one.
 //! [html::HtmlExport::write] and [backup::write_backup] require temporary disk
-//! space for the selected rows. The ZIP writer retains one page of markup,
+//! space for the selected rows. A recovery file keeps in memory what that space
+//! does not take. The ZIP writer retains one page of markup,
 //! a message-to-page index, file identities and the ZIP directory.
 //!
 //! ```
@@ -33,6 +34,8 @@
 
 /// Application release printed in HTML exports from both public entry points.
 pub const APP_VERSION: &str = env!("TA_APP_VERSION");
+/// Names the program in requests to other servers.
+pub const USER_AGENT: &str = concat!("Archive-TG/", env!("TA_APP_VERSION"));
 
 pub mod backup;
 pub mod cli;
@@ -47,7 +50,7 @@ mod zip;
 pub use filters::*;
 pub use json::{export_chat_metadata, write_chat_json};
 pub use serde_json::Value;
-use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 pub use text::{render_text, safe_href};
 
 pub const CHUNK: usize = 1 << 20;
@@ -132,18 +135,45 @@ fn checked_rows(rows: Rows<'_>, account: Option<i64>, chat: Option<i64>) -> Rows
 }
 
 /// Line-delimited JSON keeps the snapshot independent of downstream backpressure.
-fn spool(rows: Rows<'_>, mut visit: impl FnMut(&Value)) -> io::Result<Rows<'static>> {
-    let mut file = BufWriter::with_capacity(CHUNK, tempfile::tempfile()?);
+/// With `in_memory`, rows stay there once the temporary folder takes no more.
+fn spool(
+    rows: Rows<'_>,
+    in_memory: bool,
+    mut visit: impl FnMut(&Value),
+) -> io::Result<Rows<'static>> {
+    let mut file = match tempfile::tempfile() {
+        Err(_) if in_memory => None,
+        file => Some(file?),
+    };
+    let (mut saved, mut rest, mut full) = (0, Vec::new(), file.is_none());
     for row in rows {
         let row = row?;
         visit(&row);
-        serde_json::to_writer(&mut file, &row)?;
-        file.write_all(b"\n")?;
+        serde_json::to_writer(&mut rest, &row)?;
+        rest.push(b'\n');
+        if rest.len() >= CHUNK
+            && !full
+            && let Some(file) = &mut file
+        {
+            match file.write_all(&rest) {
+                Ok(()) => {
+                    saved += rest.len() as u64;
+                    rest.clear();
+                }
+                Err(_) if in_memory => full = true,
+                Err(e) => return Err(e),
+            }
+        }
     }
-    let mut file = file.into_inner().map_err(|e| e.into_error())?;
-    file.rewind()?;
+    let file: Box<dyn Read> = match file {
+        Some(mut file) => {
+            file.rewind()?;
+            Box::new(file.take(saved))
+        }
+        None => Box::new(io::empty()),
+    };
     Ok(Box::new(
-        BufReader::with_capacity(CHUNK, file)
+        BufReader::with_capacity(CHUNK, file.chain(io::Cursor::new(rest)))
             .lines()
             .map(|line| Ok(serde_json::from_str(&line?)?)),
     ))

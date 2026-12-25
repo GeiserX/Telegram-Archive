@@ -7,15 +7,17 @@ publish = false
 description = "Async event webhooks and realtime archive notifications"
 
 [dependencies]
+ta-config = { path = "../ta-config" }
 log = "0.4"
 percent-encoding = "2"
 regex = "1"
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+ta-http = { path = "../ta-http" }
+reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
 ta-db = { path = "../ta-db" }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 getrandom = "0.4"
@@ -23,4 +25,7 @@ libc = "0.2"
 tempfile = "3"
 
 [dev-dependencies]
+ta-export = { path = "../ta-export" }
+ta-say = { path = "../ta-say" }
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "sync"] }

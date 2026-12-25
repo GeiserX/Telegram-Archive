@@ -1,0 +1,41 @@
+[package]
+name = "ta-viewer-events"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ta-config = { path = "../ta-config" }
+ta-notify = { path = "../ta-notify" }
+subtle = "2"
+ta-clock = { path = "../ta-clock" }
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+chrono = "0.4"
+futures-util = "0.3"
+hkdf = "0.13"
+p256 = { version = "0.14", features = ["ecdh", "getrandom", "pem"] }
+ta-http = { path = "../ta-http" }
+reqwest.workspace = true
+ring = "0.17"
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "derive"] }
+ta-db = { path = "../ta-db" }
+ta-scope = { path = "../ta-scope" }
+ta-viewer-shape = { path = "../ta-viewer-shape" }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+url = "2"
+
+[dev-dependencies]
+ta-db = { path = "../ta-db", features = ["test-log"] }
+ta-clock = { path = "../ta-clock", features = ["test-clock"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tokio-tungstenite = "0.30"
+tower = { version = "0.5", features = ["util"] }
+ta-viewer-access = { path = "../ta-viewer-access" }
+ta-viewer-admin = { path = "../ta-viewer-admin" }
+tokio = { version = "1", features = ["io-util", "rt-multi-thread", "test-util"] }

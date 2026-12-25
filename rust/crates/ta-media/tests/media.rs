@@ -864,6 +864,26 @@ fn dedup_reuses_only_verified_same_account_downloads() {
     assert_eq!(deduplicate_shared_file(&shared, 2, &digest, &twin), None);
 }
 
+// A reused blob is named as the caller names the media folder, as a new
+// blob is, and not by its resolved path.
+#[cfg(unix)]
+#[test]
+fn dedup_names_the_blob_below_a_linked_media_folder() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    put(&real, "_shared/saved", b"abcdef");
+    let root = dir.path().join("media");
+    symlink(&real, &root).unwrap();
+    let shared = root.join("_shared");
+    let mut twin = row("8/saved");
+    let digest = compute_file_hash(&shared.join("saved")).unwrap();
+    twin.content_hash = Some(digest.clone());
+    assert_eq!(
+        deduplicate_shared_file(&shared, 2, &digest, &twin),
+        Some(shared.join("saved"))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn dedup_refuses_an_external_hash_match_and_a_redirected_bucket() {
@@ -1959,4 +1979,176 @@ mod overlapping_links {
             Path::new("../../_shared/aa/photo.jpg")
         );
     }
+}
+
+// 9.14.2 downloads through a media folder or a chat folder that is a link:
+// os.makedirs and the write follow it (telegram_backup.py:5401-5406), and
+// only links into _shared are confined (message_utils.py:330-338, 418-421).
+#[cfg(unix)]
+#[test]
+fn a_linked_media_or_chat_folder_takes_the_download() {
+    for (linked_root, dedup) in [(true, false), (true, true), (false, false), (false, true)] {
+        let dir = tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        fs::create_dir(&disk).unwrap();
+        let root = dir.path().join("media");
+        if linked_root {
+            symlink(&disk, &root).unwrap();
+        } else {
+            fs::create_dir(&root).unwrap();
+            symlink(&disk, root.join("7")).unwrap();
+        }
+        let file = store(&root, dedup, b"abcdef");
+        let case = format!("linked root {linked_root}, dedup {dedup}");
+        assert_eq!(file.path, root.join("7").join("doc.bin"), "{case}");
+        assert_eq!(
+            fs::read(root.join("7/doc.bin")).unwrap(),
+            b"abcdef",
+            "{case}"
+        );
+        // A second download of the same file finds it in place.
+        assert!(
+            matches!(
+                store_download(
+                    &root,
+                    request(dedup),
+                    |_| panic!("downloaded twice: {case}"),
+                    |_, _| None
+                ),
+                Ok(DownloadOutcome::Stored(StoredFile {
+                    publication: Publication::Existing,
+                    ..
+                }))
+            ),
+            "{case}"
+        );
+    }
+}
+
+// 9.14.2's repair restores into the row's chat folder wherever that folder
+// links (media_integrity.py:391-413: os.makedirs and a link or a copy, with
+// no check on the folder). Only links into _shared are confined.
+#[cfg(unix)]
+#[test]
+fn repair_restores_into_a_chat_folder_linked_to_another_disk() {
+    for from_shared in [true, false] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("media");
+        let disk = dir.path().join("disk");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&disk).unwrap();
+        symlink(&disk, root.join("7")).unwrap();
+        let mut item = row("7/doc.bin");
+        item.file_size = Some(6);
+        let source = if from_shared {
+            let blob = put(&root, "_shared/aa/doc.bin", b"abcdef");
+            item.content_hash = Some(compute_file_hash(&blob).unwrap());
+            blob
+        } else {
+            let copy = put(&root, "-7/doc.bin", b"abcdef");
+            item.content_hash = Some(compute_file_hash(&copy).unwrap());
+            copy
+        };
+        let Inspection::Restorable(copy) = inspect_media_row(&root, &item, |_| panic!()) else {
+            panic!("not restorable, from _shared {from_shared}")
+        };
+        assert_eq!(copy.source, source);
+        assert_eq!(
+            restore_from_copy(&root, &copy).unwrap(),
+            RestoreOutcome::Restored,
+            "from _shared {from_shared}"
+        );
+        assert_eq!(fs::read(root.join("7/doc.bin")).unwrap(), b"abcdef");
+        assert_eq!(fs::read(disk.join("doc.bin")).unwrap(), b"abcdef");
+        assert_eq!(root.join("7/doc.bin").is_symlink(), from_shared);
+    }
+}
+
+// A row that names a folder outside the media folder is never written, even
+// with a copy at hand.
+#[test]
+fn repair_never_restores_outside_the_media_folder() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("media");
+    fs::create_dir_all(&root).unwrap();
+    let outside = dir.path().join("outside").join("7").join("doc.bin");
+    let mut item = row("7/doc.bin");
+    item.file_path = Some(outside.clone());
+    item.file_size = Some(6);
+    put(&root, "-7/doc.bin", b"abcdef");
+    if let Inspection::Restorable(copy) = inspect_media_row(&root, &item, |_| panic!()) {
+        assert!(restore_from_copy(&root, &copy).is_err());
+    }
+    assert!(!outside.exists());
+    // Nor through `..` below the media folder.
+    item.file_path = Some(
+        root.join("7")
+            .join("..")
+            .join("..")
+            .join("escape")
+            .join("doc.bin"),
+    );
+    if let Inspection::Restorable(copy) = inspect_media_row(&root, &item, |_| panic!()) {
+        assert!(restore_from_copy(&root, &copy).is_err());
+    }
+    assert!(!dir.path().join("escape").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_file_moves_to_the_shared_store_and_reuses_an_equal_one() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let first = put(root, "7/doc.bin", b"abcdef");
+    let digest = compute_file_hash(&first).unwrap();
+    share(root, &first, |_| vec![]).unwrap();
+    let blob = root.join("_shared").join(&digest[..2]).join("doc.bin");
+    assert_eq!(first.canonicalize().unwrap(), blob.canonicalize().unwrap());
+    assert!(fs::read_link(&first).unwrap().is_relative());
+    // Another name of the same bytes becomes a link to the same file.
+    let second = put(root, "8/other.bin", b"abcdef");
+    share(root, &second, |hash| {
+        assert_eq!(hash, digest);
+        vec!["doc.bin".into()]
+    })
+    .unwrap();
+    assert_eq!(second.canonicalize().unwrap(), blob.canonicalize().unwrap());
+    // A link stays as it is, and a taken shared name changes nothing.
+    share(root, &second, |_| unreachable!()).unwrap();
+    let third = put(root, "9/doc.bin", b"ghijkl");
+    let taken = compute_file_hash(&third).unwrap();
+    put(root, &format!("_shared/{}/doc.bin", &taken[..2]), b"wrong");
+    share(root, &third, |_| vec![]).unwrap_err();
+    assert!(third.symlink_metadata().unwrap().is_file());
+    assert_eq!(fs::read(&third).unwrap(), b"ghijkl");
+    for chat in ["7", "8", "9"] {
+        assert_eq!(root.join(chat).read_dir().unwrap().count(), 1);
+    }
+}
+
+// The line gives the kind of the error and no path.
+#[test]
+fn a_failed_restore_is_logged_and_a_good_one_is_not() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let copied = put(root, "-7/doc.bin", b"abcdef");
+    let mut item = row("7/doc.bin");
+    item.file_size = Some(6);
+    // Without a digest only a file-id name proves a copy.
+    item.content_hash = Some(compute_file_hash(&copied).unwrap());
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
+        panic!("not restorable")
+    };
+    fs::rename(&copied, root.join("away")).unwrap();
+    let log = ta_say::capture();
+    restore_from_copy(root, &copy).unwrap_err();
+    assert_eq!(
+        log.take(),
+        [
+            "WARNING - telegram_archive.media_integrity - Could not restore a media file from its copy: I/O error (NotFound)"
+        ]
+    );
+    fs::rename(root.join("away"), &copied).unwrap();
+    restore_from_copy(root, &copy).unwrap();
+    assert!(log.take().is_empty());
 }

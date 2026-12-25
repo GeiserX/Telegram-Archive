@@ -44,3 +44,80 @@ def test_the_service_worker_has_no_fetch_handler() -> None:
     worker = SERVICE_WORKER.read_text(encoding="utf-8")
     assert "addEventListener('fetch'" not in worker
     assert "cache.put(" not in worker
+
+
+def _main_menu(html: str) -> str:
+    start = html.index("<template v-if=\"mainMenuPage === 'main'\">")
+    return html[start : html.index("<template v-else-if=\"mainMenuPage === 'tools'\">", start)]
+
+
+INSTALL_PRELUDE = """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = (value) => ({ value });
+const computed = (get) => ({ get value() { return get() } });
+let STANDALONE = false;
+let PHONE = true;
+const LISTENERS = {};
+const window = {
+    navigator: {},
+    matchMedia: (query) => ({ matches: query.includes('standalone') ? STANDALONE : PHONE }),
+    addEventListener(type, fn) { (LISTENERS[type] = LISTENERS[type] || []).push(fn); },
+};
+"""
+
+
+def _install_program(epilogue: str, setup: str = "") -> str:
+
+    html = TEMPLATE.read_text(encoding="utf-8")
+    start = html.index("// Install to the home screen (#992).")
+    end = html.index("\n\n", html.index("window.addEventListener('appinstalled'", start))
+    return (
+        INSTALL_PRELUDE
+        + setup
+        + html[start:end]
+        + "\n;(async () => {\n"
+        + epilogue
+        + "\n})().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });\n"
+    )
+
+
+def test_phone_main_menu_offers_install_app() -> None:
+    """#992: a phone user never learned the viewer installs to the home screen."""
+    from test_frontend_audit_fixes import _run_node
+
+    html = TEMPLATE.read_text(encoding="utf-8")
+    menu = _main_menu(html)
+    assert 'v-if="installAppRow"' in menu and '@click="installApp()"' in menu, (
+        "the phone main menu has no Install app row"
+    )
+    assert "{{ t('Install app') }}" in menu
+    # Chrome and Edge on Android: the row opens the browser's own prompt.
+    _run_node(
+        _install_program(
+            """
+            assert.equal(installAppRow.value, true);
+            let prompted = 0;
+            const event = { preventDefault() { this.prevented = true }, prompt: async () => { prompted += 1 }, userChoice: Promise.resolve({ outcome: 'accepted' }) };
+            for (const fn of LISTENERS.beforeinstallprompt) fn(event);
+            assert.equal(event.prevented, true);
+            await installApp();
+            assert.equal(prompted, 1, 'the row did not open the browser install prompt');
+            assert.equal(installHintOpen.value, false);
+            for (const fn of LISTENERS.appinstalled) fn({});
+            assert.equal(installAppRow.value, false, 'the row stayed after the install');
+            """
+        )
+    )
+    # Safari on iOS fires no prompt: the row shows the Share hint.
+    _run_node(
+        _install_program(
+            """
+            await installApp();
+            assert.equal(installHintOpen.value, true, 'without a prompt the row shows no hint');
+            """
+        )
+    )
+    # Already installed, or not a phone: no row.
+    _run_node(_install_program("assert.equal(installAppRow.value, false);", "STANDALONE = true;"))
+    _run_node(_install_program("assert.equal(installAppRow.value, false);", "PHONE = false;"))

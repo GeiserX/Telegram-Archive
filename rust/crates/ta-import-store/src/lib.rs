@@ -8,14 +8,14 @@ mod media;
 mod messages;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use db::{Sql, Stamp, Tx, checked, execute, rows, storage_error, transaction};
-use std::path::Path;
-use ta_db::Database;
+use db::{Sql, Tx, checked, execute, now, rows, storage_error, transaction, unless_refused};
+use std::{borrow::Cow, path::Path};
+use ta_db::{Database, SenderProfile, clean};
 use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, media::Media};
 pub use ta_import::{Options, Summary};
 use tokio::runtime::Handle;
 
-/// Run streaming JSON conversion and file I/O off the async executor. Individual
+/// Run JSON or HTML conversion and file I/O off the async executor. Individual
 /// checkpoints, batches, media rows and cursor advances commit independently.
 pub async fn import(
     db: &Database,
@@ -52,6 +52,11 @@ pub struct ImportStore {
 impl ImportStore {
     pub fn new(db: Database, runtime: Handle) -> Self {
         Self { db, runtime }
+    }
+
+    /// A name or a title, as its column holds it.
+    fn text<'t>(&self, value: &'t str) -> Cow<'t, str> {
+        clean::text(self.db.is_postgres(), value, 255)
     }
 
     fn read<T>(&self, op: impl AsyncFn(&mut Tx) -> Sql<T>) -> Result<T> {
@@ -212,6 +217,19 @@ impl Storage for ImportStore {
         })
     }
 
+    fn message_count(&mut self, key: ChatKey) -> Result<i64> {
+        self.read(async |tx| {
+            let (count,) = rows!(
+                tx,
+                fetch_one,
+                "SELECT COUNT(*) FROM messages WHERE account_id=$1 AND chat_id=$2",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id
+            );
+            Ok(count)
+        })
+    }
+
     fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
         self.read(async |tx| {
             let (found,): (bool,) = rows!(
@@ -240,14 +258,38 @@ impl Storage for ImportStore {
 
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()> {
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+        let first_name = patch.first_name.as_deref().map(|s| self.text(s));
+        let title = patch.title.as_deref().map(|s| self.text(s));
         self.write(async |tx| {
-            execute!(tx, "INSERT INTO chats(account_id,id,ref,type,first_name,title,last_synced_message_id,updated_at)
-                VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,0,$7)
+            execute!(tx, "INSERT INTO chats(account_id,id,ref,type,first_name,title,last_synced_message_id,created_at,updated_at)
+                VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,0,$7,$7)
                 ON CONFLICT(account_id,id) DO UPDATE SET type=COALESCE($4,chats.type),
                 first_name=COALESCE(excluded.first_name,chats.first_name),
                 title=COALESCE(excluded.title,chats.title),updated_at=excluded.updated_at",
                 checked::<_, i32>(key.account_id)?, key.chat_id, &token, patch.kind,
-                &patch.first_name, &patch.title, Stamp::now());
+                first_name.as_deref(), title.as_deref(), now());
+            Ok(())
+        })
+    }
+
+    fn replace_placeholder_title(
+        &mut self,
+        key: ChatKey,
+        placeholder: &str,
+        title: &str,
+    ) -> Result<()> {
+        let (placeholder, title) = (&*self.text(placeholder), &*self.text(title));
+        self.write(async |tx| {
+            execute!(
+                tx,
+                "UPDATE chats SET title=$3,updated_at=$5
+                WHERE account_id=$1 AND id=$2 AND title=$4",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id,
+                title,
+                placeholder,
+                now()
+            );
             Ok(())
         })
     }
@@ -266,21 +308,43 @@ impl Storage for ImportStore {
 
     fn set_first_name(&mut self, id: i64, name: &str) -> Result<()> {
         self.write(async |tx| {
-            execute!(tx, "INSERT INTO users(id,first_name,is_bot,updated_at) VALUES($1,$2,0,$3)
-                ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,updated_at=excluded.updated_at",
-                id, name, Stamp::now());
+            // An export knows no more than one display name.
+            let profile = SenderProfile {
+                first: Some(name.into()),
+                partial: true,
+                ..Default::default()
+            };
+            match tx {
+                Tx::Lite(t) => profile.save(&mut **t, id, now()).await?,
+                Tx::Pg(t) => profile.save(&mut **t, id, now()).await?,
+            }
             Ok(())
         })
     }
 
-    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()> {
-        self.write(async |tx| {
-            let account = checked(key.account_id)?;
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<Vec<i64>> {
+        let save = |messages: &[Message], what: &str| {
+            self.write(async |tx| {
+                let saved = async {
+                    let account = checked(key.account_id)?;
+                    for message in messages {
+                        messages::upsert(tx, account, key.chat_id, message.clone()).await?;
+                    }
+                    Ok(true)
+                };
+                unless_refused(saved.await, false, what)
+            })
+        };
+        let mut refused = vec![];
+        if !save(&messages, "a message, trying each of its batch alone")? {
             for message in &messages {
-                messages::upsert(tx, account, key.chat_id, message).await?;
+                let what = format!("a message, set aside: message {}", message.id);
+                if !save(std::slice::from_ref(message), &what)? {
+                    refused.push(message.id);
+                }
             }
-            Ok(())
-        })
+        }
+        Ok(refused)
     }
 
     fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>> {
@@ -292,7 +356,19 @@ impl Storage for ImportStore {
     }
 
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row).await)
+        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement, None).await)
+    }
+
+    fn refresh_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Metadata, Some(&row)).await
+        })
+    }
+
+    fn replace_media(&mut self, key: ChatKey, seen: &Media, row: Media) -> Result<bool> {
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Replacement, Some(seen)).await
+        })
     }
 
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {
@@ -319,7 +395,7 @@ impl Storage for ImportStore {
                 last_sync_date=CASE WHEN excluded.last_message_id>sync_status.last_message_id
                     THEN excluded.last_sync_date ELSE sync_status.last_sync_date END,
                 message_count=excluded.message_count",
-                account, key.chat_id, last_message_id, Stamp::now());
+                account, key.chat_id, last_message_id, now());
             Ok(())
         })
     }

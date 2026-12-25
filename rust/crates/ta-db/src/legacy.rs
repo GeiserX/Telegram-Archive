@@ -1,6 +1,6 @@
 //! Single-account upgrades through 022. The inferred stamp only selects
 //! pending work. Never infer permission to replace a table from an index.
-use crate::{Capabilities, Error, Result, schema::Session};
+use crate::{Capabilities, Error, Result, migrate::foreign, schema::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sqlx::AssertSqlSafe;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +27,8 @@ const SCOPED: [&str; 9] = [
 const MEDIA: [&str; 3] = ["media_id", "media_type", "media_path"];
 // Table introduction, name, ordered key and remaining columns. A prefix
 // identifies columns added later. Guarded additions can already be present.
-fn validate_legacy(schema: &Capabilities, rev: &str) -> Result<()> {
+// Returns the tables that are no part of any archive.
+fn validate_legacy<'a>(schema: &'a Capabilities, rev: &str) -> Result<Vec<&'a str>> {
     let mut known = BTreeSet::from(["alembic_version", "_messages_media_backup", "accounts"]);
     for line in include_str!("../sql/legacy.txt").lines() {
         let mut fields = line.split_ascii_whitespace();
@@ -79,16 +80,16 @@ fn validate_legacy(schema: &Capabilities, rev: &str) -> Result<()> {
     {
         return Err(Error::Legacy);
     }
-    if schema.columns.keys().any(|t| !known.contains(t.as_str()))
-        || schema.has_table("accounts")
-            && (schema.primary_key("accounts") != ["id"]
-                || !schema.has_column("accounts", "label")
-                || !schema.has_column("accounts", "telegram_user_id"))
+    if schema.has_table("accounts")
+        && (schema.primary_key("accounts") != ["id"]
+            || !schema.has_column("accounts", "label")
+            || !schema.has_column("accounts", "telegram_user_id"))
         || schema.has_table("chat_folder_members") && !schema.has_table("chat_folders")
     {
         return Err(Error::Legacy);
     }
-    Ok(())
+    let tables = schema.columns.keys().map(String::as_str);
+    Ok(tables.filter(|table| !known.contains(table)).collect())
 }
 
 impl Session<'_> {
@@ -120,7 +121,13 @@ impl Session<'_> {
     }
 
     pub(super) async fn legacy(&mut self, schema: &Capabilities, rev: &str) -> Result<()> {
-        validate_legacy(schema, rev)?;
+        let others = validate_legacy(schema, rev)?;
+        if !others.is_empty() {
+            if let Self::Postgres(c) = self {
+                foreign(c, Some(&others)).await?;
+            }
+            return Err(Error::Legacy);
+        }
         let reaction_fk = self.validate_keys(false).await?;
         let sqlite = matches!(self, Self::Sqlite(_));
         if let Self::Sqlite(c) = self {

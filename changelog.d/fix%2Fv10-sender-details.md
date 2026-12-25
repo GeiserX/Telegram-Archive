@@ -1,0 +1,1 @@
+- In an archive with several accounts, a restricted login sees the sender names and profile photos that the message's own account stored.

@@ -153,11 +153,16 @@ pub(crate) fn sync_parents(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A new archive file, still under a temporary name in `dir`.
+pub fn staged_in(dir: &Path) -> io::Result<NamedTempFile> {
+    ta_files::builder().suffix(".part").tempfile_in(dir)
+}
+
 /// Stage beside the destination, sync and publish without replacing anything.
 pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let dir = parent(dest)?;
     ensure_dir(dir)?;
-    let mut tmp = Builder::new().suffix(".part").tempfile_in(dir)?;
+    let mut tmp = staged_in(dir)?;
     write(tmp.as_file_mut())?;
     publish_new(tmp, dest)
 }
@@ -166,7 +171,7 @@ pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -
 /// vacant name. The directory entry is durable when this returns Ok.
 pub fn publish_new(staged: NamedTempFile, dest: &Path) -> io::Result<()> {
     sync_file(staged.as_file(), staged.path())?;
-    staged.persist_noclobber(dest).map_err(|e| e.error)?;
+    ta_files::publish(staged.into_temp_path(), dest)?;
     sync_dir(parent(dest)?)
 }
 
@@ -225,7 +230,28 @@ pub(crate) fn swap_link(link: &Path, expected: &Path, target: &Path) -> io::Resu
     Ok(())
 }
 
-pub(crate) fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<()> {
+/// A relative link to `target`, still under a temporary name in `dir`.
+pub(crate) fn staged_link(target: &Path, dir: &Path) -> io::Result<NamedTempFile<()>> {
+    let target = relative_to(target, dir)?;
+    Builder::new()
+        .suffix(".relink")
+        .make_in(dir, |path| symlink(&target, path))
+}
+
+/// Put `link` in the place of `path` while that still is the file `seen`.
+pub(crate) fn swap_file(path: &Path, seen: &Metadata, link: NamedTempFile<()>) -> io::Result<()> {
+    let dir = parent(path)?;
+    let _lock = publish_lock(dir)?;
+    if !same_file(&path.symlink_metadata()?, seen)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    link.into_temp_path().persist(path).map_err(|e| e.error)?;
+    sync_dir(dir)
+}
+
+/// Atomically replace a short regular file only if all its bytes match the
+/// beginning of a verified file. Recheck the prefix under the directory lock.
+pub fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<()> {
     let real = complete.canonicalize()?;
     let dir = parent(old)?;
     let tmp = Builder::new()
@@ -234,7 +260,7 @@ pub(crate) fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::R
     let staged = match tmp {
         Ok(link) => link.into_temp_path(),
         Err(_) => {
-            let mut file = Builder::new().suffix(".part").tempfile_in(dir)?;
+            let mut file = staged_in(dir)?;
             io::copy(&mut File::open(real)?, &mut file)?;
             file.as_file().sync_all()?;
             file.into_temp_path()
@@ -319,12 +345,22 @@ pub fn replace_backup(dest: &Path) -> PathBuf {
 /// caller inspected; the replacement happens only while `dest` still is that
 /// file. The new entry is durable before `commit` runs. If `commit` fails,
 /// the original is restored only while `dest` is still the file this call
-/// published. The backup is a hard link, so a crash at any point leaves the
-/// original bytes under `dest` or under [`replace_backup`].
+/// published. The backup is a hard link, or a copy where the disk has none,
+/// so a crash at any point leaves the original bytes under `dest` or under [`replace_backup`].
 pub fn replace_committed<E>(
     dest: &Path,
     staged: NamedTempFile,
     expected: &Metadata,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> io::Result<Replaced<E>> {
+    replace_by(dest, staged, expected, |a, b| fs::hard_link(a, b), commit)
+}
+
+fn replace_by<E>(
+    dest: &Path,
+    staged: NamedTempFile,
+    expected: &Metadata,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
     commit: impl FnOnce() -> Result<(), E>,
 ) -> io::Result<Replaced<E>> {
     let dir = parent(dest)?;
@@ -339,7 +375,16 @@ pub fn replace_committed<E>(
         // Known limit: a real attachment named `<x>.verify-bak` that is a
         // hard link to `<x>` is taken for such a leftover. 9.x uses the
         // same backup name.
-        Some(old) if identity(&old).is_some() && same_file(&old, &current)? => {
+        // Where the disk has no hard links it is a copy with the same bytes. So
+        // another file of that name goes only when dest holds the same bytes;
+        // 9.x replaces it whatever it holds.
+        Some(old)
+            if identity(&old).is_some() && same_file(&old, &current)?
+                || old.is_file()
+                    && current.is_file()
+                    && old.len() == current.len()
+                    && compute_file_hash(&backup)? == compute_file_hash(dest)? =>
+        {
             fs::remove_file(&backup)?;
             sync_dir(dir)?;
         }
@@ -348,7 +393,15 @@ pub fn replace_committed<E>(
     if !same_file(&current, expected)? {
         return Ok(Replaced::Changed);
     }
-    fs::hard_link(dest, &backup)?;
+    match link(dest, &backup) {
+        // Copy, not rename: the original stays at dest until it is replaced.
+        Err(e) if ta_files::refused(&e) => copy_new(dest, &backup).inspect_err(|e| {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&backup);
+            }
+        })?,
+        linked => linked?,
+    }
     let ours = match staged.persist(dest) {
         Ok(file) => identity(&file.metadata()?),
         Err(e) => {
@@ -390,17 +443,10 @@ pub fn replace_committed<E>(
 }
 
 pub(crate) fn rename_new(source: &Path, dest: &Path) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE)?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-    {
-        fs::hard_link(source, dest)?;
-        fs::remove_file(source)
-    }
+    let mut source = tempfile::TempPath::try_from_path(source)?;
+    // It is an archived file: keep it when it cannot get the new name.
+    source.disable_cleanup(true);
+    ta_files::publish(source, dest)
 }
 
 pub(crate) fn marker(path: &Path, text: &[u8]) -> io::Result<()> {
@@ -430,7 +476,8 @@ impl Staged {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        File::open(&path)?.sync_all()?;
+        // Windows flushes only a handle opened for writing.
+        File::options().write(true).open(&path)?.sync_all()?;
         Ok(Self { _dir: dir, path })
     }
 }
@@ -603,6 +650,36 @@ mod tests {
     }
 
     #[test]
+    fn replacement_keeps_a_backup_copy_on_a_disk_without_links() {
+        let root = tempfile::tempdir().unwrap();
+        // The second round finds the copy of a run that was killed.
+        for left in [None, Some(b"old")] {
+            for fails in [false, true] {
+                let (dest, expected, staged) = replacement(root.path(), b"old", b"new");
+                let backup = replace_backup(&dest);
+                if let Some(left) = left {
+                    fs::write(&backup, left).unwrap();
+                }
+                let no_link = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
+                let outcome = replace_by(&dest, staged, &expected, no_link, || {
+                    assert_eq!(fs::read(&dest).unwrap(), b"new");
+                    assert_eq!(fs::read(&backup).unwrap(), b"old");
+                    if fails { Err(()) } else { Ok(()) }
+                })
+                .unwrap();
+                assert_eq!(matches!(outcome, Replaced::Committed), !fails);
+                // Without a file identity nothing is restored over dest.
+                if !fails || matches!(outcome, Replaced::RolledBack(())) {
+                    let kept = if fails { b"old" } else { b"new" };
+                    assert_eq!(fs::read(&dest).unwrap(), kept);
+                    assert!(!backup.exists());
+                }
+                let _ = fs::remove_file(&backup);
+            }
+        }
+    }
+
+    #[test]
     fn failed_commit_restores_only_after_locked_publishers_wait() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_owned();
@@ -655,6 +732,24 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, Replaced::Changed));
         assert_eq!(fs::read(&dest).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_copy_gets_the_mode_of_any_new_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::write(&from, b"data").unwrap();
+        copy_new(&from, &to).unwrap();
+        ta_files::testing::assert_plain_mode(&to);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_follow_the_umask() {
+        ta_files::testing::under_umasks(&[
+            "atomic::tests::a_new_copy_gets_the_mode_of_any_new_file",
+        ]);
     }
 
     #[test]
@@ -882,5 +977,33 @@ mod tests {
         assert!(migrate_shared_media(&root).marker_written);
         assert!(!flat.exists());
         assert_eq!(fs::read(&link).unwrap(), b"data");
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_written_is_an_error_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("_shared");
+        fs::create_dir(&shared).unwrap();
+        let log = ta_say::capture();
+        fail_next_sync(&shared);
+        assert_eq!(migrate_shared_media(&root).deferred, 1);
+        let said = log.take();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with(
+            "ERROR - telegram_archive.migrate_shared_media - Failed to write migration marker: I/O error ("
+        ));
+        fail_next_sync(&shared);
+        let report = repair_media_extensions(
+            &root,
+            std::iter::empty::<Result<MediaRow, ()>>(),
+            |_, _| panic!(),
+        );
+        assert_eq!(report.deferred, 1);
+        let said = log.take();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with(
+            "ERROR - telegram_archive.repair_media_extensions - Failed to write repair marker (I/O error ("
+        ));
     }
 }

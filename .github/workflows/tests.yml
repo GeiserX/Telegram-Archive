@@ -31,6 +31,11 @@ jobs:
       postgres:
         # Same pin as docker-compose.yml. Never :latest.
         image: postgres:18-alpine
+        # Docker Hub refuses many anonymous pulls from hosted runners. Fork
+        # pull requests get no secrets, and an empty username or password is
+        # rejected, so credentials are set only when both secrets exist. Without
+        # them the runner pulls anonymously, as before.
+        credentials: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' && fromJSON(format('{{"username":{0},"password":{1}}}', toJSON(secrets.DOCKERHUB_USERNAME), toJSON(secrets.DOCKERHUB_TOKEN))) || fromJSON('{}') }}
         env:
           POSTGRES_USER: telegram
           POSTGRES_PASSWORD: ci-not-a-secret
@@ -52,6 +57,9 @@ jobs:
       # tests/conftest.py, which never touch the database named here: they
       # create their own telegram_archive_pytest / _parity_* databases on it.
       TEST_POSTGRES_URL: postgresql://telegram:ci-not-a-secret@localhost:5432/telegram_archive_ci
+      # The rollback script's host block runs on a real Python 3.6. Skipping is
+      # correct on a laptop without Docker; here it is a failure.
+      TG_ARCHIVE_REQUIRE_PYTHON36: "1"
 
     steps:
       - uses: actions/checkout@v7
@@ -75,7 +83,21 @@ jobs:
       # real media files with it (video thumbnails, the transcription audio
       # check) skip without it.
       - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      # tests/test_rollback_scripts_python_floor.py runs the host block of
+      # scripts/rollback-viewer.sh in this image. Same tag as in the test.
+      - name: Pull Python 3.6 for the rollback script
+        run: |
+          for attempt in 1 2 3; do
+            docker pull python:3.6.15-slim && exit 0
+            echo "Pull attempt $attempt of 3 failed."
+            sleep 15
+          done
+          echo "::error::Python 3.6 is not available, so the rollback script's host block cannot be tested."
+          exit 1
 
       # -rs prints skip reasons, which the next step reads. pipefail keeps a
       # pytest failure from being swallowed by tee.
@@ -187,3 +209,10 @@ jobs:
             echo "::error::The UNC path test was skipped."
             exit 1
           fi
+
+      # Keep this log separate so the UNC guard above only checks the session
+      # copy tests. Pytest -rs records the reason for every expected Windows skip.
+      - name: Run the rollback helper tests
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m pytest tests/test_prepare_viewer_rollback.py -v -rs | tee prepare-viewer-rollback.log

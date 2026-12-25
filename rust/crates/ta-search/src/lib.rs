@@ -5,6 +5,8 @@
 //! words, per-chat search falls back to a substring match. Global search
 //! declines unindexed searches and returns no matches for punctuation.
 
+pub mod display;
+
 use unicode_general_category::{GeneralCategory as Category, get_general_category};
 
 fn word_character(c: char) -> bool {

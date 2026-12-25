@@ -9,18 +9,22 @@ publish = false
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
-hex = "0.4"
 hmac = "0.13"
+hex = "0.4"
 mime_guess = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
+ta-config = { path = "../ta-config" }
+ta-http = { path = "../ta-http" }
+ta-say = { path = "../ta-say" }
+reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "process", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 wiremock = "0.6"

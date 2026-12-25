@@ -1,5 +1,5 @@
 use crate::{
-    Backup, Error, PeerId, PeerRef, Result, cache,
+    Backup, Error, PeerId, PeerRef, Result,
     messages::{date, origin},
     tl,
 };
@@ -26,7 +26,8 @@ pub enum Folder {
 
 #[derive(Clone, Copy)]
 pub struct DialogCursor {
-    folder: Folder,
+    folder: Option<Folder>,
+    limit: i32,
     offset: Option<(PeerRef, i32, i32)>,
     exclude_pinned: bool,
 }
@@ -34,10 +35,25 @@ pub struct DialogCursor {
 impl DialogCursor {
     pub fn first(folder: Folder) -> Self {
         Self {
-            folder,
+            folder: Some(folder),
+            limit: 100,
             offset: None,
             exclude_pinned: false,
         }
+    }
+
+    /// Leave folder_id unset to include archived dialogs in the same ordering.
+    pub fn all() -> Self {
+        Self {
+            folder: None,
+            ..Self::first(Folder::Main)
+        }
+    }
+
+    /// Cap this request at the remaining positive dialog budget.
+    pub fn with_limit(mut self, remaining: usize) -> Self {
+        self.limit = remaining.clamp(1, 100) as i32;
+        self
     }
 }
 
@@ -74,7 +90,7 @@ impl Backup<'_> {
             .unwrap_or((enums::InputPeer::Empty, 0, 0));
         let raw = self
             .read(&messages::GetDialogs {
-                folder_id: Some(match cursor.folder {
+                folder_id: cursor.folder.map(|folder| match folder {
                     Folder::Main => 0,
                     Folder::Archived => 1,
                 }),
@@ -82,18 +98,18 @@ impl Backup<'_> {
                 offset_date,
                 offset_id,
                 offset_peer,
-                limit: 100,
+                limit: cursor.limit,
                 hash: 0,
             })
             .await?;
         let next = match &raw {
             Dialogs::NotModified(_) => return Err(Error::Reply("uncached dialogs")),
             Dialogs::Dialogs(r) => {
-                cache(self.session, &r.users, &r.chats).await?;
+                self.cache(&r.users, &r.chats).await?;
                 None
             }
             Dialogs::Slice(r) => {
-                cache(self.session, &r.users, &r.chats).await?;
+                self.cache(&r.users, &r.chats).await?;
                 if r.dialogs.is_empty() || r.dialogs.len() as i32 >= r.count {
                     None
                 } else {
@@ -152,7 +168,7 @@ impl Backup<'_> {
             })
             .await?;
         let enums::messages::PeerDialogs::Dialogs(r) = &raw;
-        cache(self.session, &r.users, &r.chats).await?;
+        self.cache(&r.users, &r.chats).await?;
         Ok(raw)
     }
 
@@ -171,7 +187,7 @@ impl Backup<'_> {
             })
             .await?;
         let ForumTopics::Topics(r) = &raw;
-        cache(self.session, &r.users, &r.chats).await?;
+        self.cache(&r.users, &r.chats).await?;
         // Deleting topics already seen can shrink later counts without
         // reducing the number of topics still beyond the cursor.
         let initial_count = cursor.initial_count.unwrap_or(r.count);
@@ -246,14 +262,14 @@ impl Backup<'_> {
             })
             .await?;
         let enums::contacts::ResolvedPeer::Peer(r) = &raw;
-        cache(self.session, &r.users, &r.chats).await?;
+        self.cache(&r.users, &r.chats).await?;
         Ok(raw)
     }
 
     pub async fn contacts(&self) -> Result<enums::contacts::Contacts> {
         let raw = self.read(&contacts::GetContacts { hash: 0 }).await?;
         if let enums::contacts::Contacts::Contacts(c) = &raw {
-            cache(self.session, &c.users, &[]).await?;
+            self.cache(&c.users, &[]).await?;
         }
         Ok(raw)
     }

@@ -1,15 +1,21 @@
-use crate::{Backup, ChannelState, Error, PeerId, Result, cache, store::Store, tl};
-use grammers_client::sender::UpdatesReceiver;
+use crate::{
+    Backup, ChannelState, Error, PeerId, Result, receiver::UpdatesReceiver, retry::Call,
+    store::Store, tl,
+};
 use grammers_session::{
     Session,
     types::{UpdateState, UpdatesState},
     updates::{MessageBoxes, State, UpdateAndPeers, UpdatesLike},
 };
+use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     future::poll_fn,
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
 };
 use tl::{
@@ -387,6 +393,12 @@ impl Capture {
         self.check()?;
         Ok(self.sent)
     }
+
+    // The number of captured updates, once the writer has handled them all.
+    fn caught_up(&mut self) -> Result<Option<usize>> {
+        let captured = self.snapshot()?;
+        Ok((!self.blocked && self.written >= captured).then_some(captured))
+    }
 }
 
 // There is one consumer, first attach and then batch. A dedicated wake
@@ -429,6 +441,36 @@ impl Original {
 struct Intake {
     heads: Baseline,
     queue: VecDeque<Original>,
+}
+
+impl Intake {
+    /// `complete`: every captured update is still queued. The first one of a
+    /// channel without a position then gives the start of its next replay.
+    async fn retire_guards(&self, store: &Store, complete: bool) -> Result<()> {
+        let ids: Vec<_> = self.heads.channels.keys().copied().collect();
+        // In order, so the lowest position of a channel comes first.
+        // UpdateChannelTooLong gives none: from 1, the replay of a busy channel is
+        // too long and skips even more. The backup stores what its head hides.
+        let mut starts = BTreeSet::new();
+        for original in self.queue.iter().filter(|_| complete) {
+            let update = match original {
+                Original::Memory(update) => &**update,
+                Original::Spilled(id) => &Original::read(store, *id).await?,
+            };
+            let events = match update {
+                UpdatesLike::Updates(Updates::Updates(u)) => &u.updates[..],
+                UpdatesLike::Updates(Updates::Combined(u)) => &u.updates[..],
+                UpdatesLike::Updates(Updates::UpdateShort(u)) => std::slice::from_ref(&u.update),
+                _ => continue,
+            };
+            let start = |u| Some((crate::receiver::channel(u)?, replay_order(u).max(1)));
+            starts.extend(events.iter().filter_map(start));
+        }
+        store
+            .finish_startup(self.heads.account > 0, &ids, complete, starts)
+            .await
+            .map_err(|_| Error::Store)
+    }
 }
 
 #[derive(Clone)]
@@ -888,6 +930,9 @@ impl Inbox {
         {
             joined = joined.and(task.await);
         }
+        if let (Some(store), Err(_)) = (&self.store, self.check()) {
+            store.lost_updates().await.map_err(|_| Error::Store)?;
+        }
         runner?;
         seed?;
         let captured = drain?;
@@ -895,11 +940,8 @@ impl Inbox {
         self.check()?;
         if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
             let intake = relay.intake.lock().await;
-            let ids: Vec<_> = intake.heads.channels.keys().copied().collect();
-            store
-                .finish_startup(intake.heads.account > 0, &ids, captured)
-                .await
-                .map_err(|_| Error::Store)?;
+            let complete = captured == 0 || self.forwarder.is_none();
+            intake.retire_guards(store, complete).await?;
         }
         Ok(())
     }
@@ -1004,6 +1046,7 @@ impl Inbox {
         let baseline = std::mem::take(&mut inbox.baseline);
         let mut live = std::mem::replace(&mut inbox.live, mpsc::channel(1).1);
         let relay = inbox.relay.clone();
+        let startup = relay.clone();
         let notify = inbox.notify.clone();
         let late = inbox.late.clone();
         let store = inbox.store.clone();
@@ -1042,11 +1085,15 @@ impl Inbox {
             receiver,
             backup,
             replay: store.is_some(),
+            startup,
             check_writer: false,
             store,
             early: queued,
             late,
             pending: None,
+            held: None,
+            titles: false,
+            dropped: None,
         })
     }
 }
@@ -1054,6 +1101,13 @@ impl Inbox {
 enum Wake {
     Journal,
     Memory(Vec<u8>),
+}
+
+static ENVELOPES: AtomicU64 = AtomicU64::new(1);
+
+/// A new envelope identity. No other envelope in this process shares it.
+pub fn envelope_id() -> u64 {
+    ENVELOPES.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Keep whole update envelopes together. A checkpoint for one message from
@@ -1064,14 +1118,56 @@ pub struct Listener<'a> {
     backup: Backup<'a>,
     store: Option<Arc<Store>>,
     replay: bool,
+    // Until the updates captured at startup are handled.
+    startup: Option<Relay>,
     check_writer: bool,
     early: VecDeque<(i64, Vec<u8>)>,
     late: Wakes,
     pending: Option<UpdateAndPeers>,
+    // The identity of `pending`, kept until ack, also across cancellation.
+    held: Option<u64>,
     delivered: bool,
+    /// LOG_CHAT_TITLES: name the channel of a dropped replay.
+    pub titles: bool,
+    /// The replay that the library dropped for `pending`.
+    dropped: Option<ta_say::Dropped>,
 }
 
 impl Listener<'_> {
+    /// The warning of update_state.py:131-152.
+    async fn log_dropped(&self, dropped: ta_say::Dropped, chats: &[tl::enums::Chat]) {
+        // The last ack stored the state from before the gap.
+        let state = self.backup.session.updates_state().await;
+        let state = state.unwrap_or_default();
+        let (whose, before, after) = match dropped {
+            ta_say::Dropped::Account(pts) => {
+                let whose = "the account replay as too long".into();
+                (whose, Some(state.pts), pts.to_string())
+            }
+            ta_say::Dropped::Channel(id) => {
+                let title = chats.iter().find_map(|chat| match chat {
+                    tl::enums::Chat::Channel(c) if c.id == id => Some(&c.title),
+                    tl::enums::Chat::ChannelForbidden(c) if c.id == id => Some(&c.title),
+                    _ => None,
+                });
+                let config = json!({ "log_chat_titles": self.titles });
+                let title = ta_messages::chat_title_for_log(&json!({ "title": title }), &config);
+                let marked = ta_messages::chat_id_for_log(&json!(-1_000_000_000_000 - id), &config);
+                let saved = state.channels.iter().find(|c| c.id == id);
+                let whose = format!("a channel's replay as too long{title}{marked}");
+                // The record has the end only among texts, so it stays unknown.
+                (whose, saved.map(|c| c.pts), "?".into())
+            }
+        };
+        let before = before.filter(|&pts| pts != 0);
+        let before = before.map_or("?".into(), |pts| pts.to_string());
+        ta_say::say!(
+            Warn,
+            "update_state",
+            "Telegram dropped {whose} (pts {before}→{after}); new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost"
+        );
+    }
+
     /// Repeats the current batch until ack succeeds, including after cancellation.
     pub async fn batch(&mut self) -> Result<&UpdateAndPeers> {
         if !self.delivered {
@@ -1083,18 +1179,34 @@ impl Listener<'_> {
     }
 
     async fn prepare(&mut self) -> Result<()> {
-        let mut failures = 0;
+        let mut attempts = self.backup.retry.attempts(Call::Named("get_difference"));
         while self.pending.is_none() {
             // Read one row at a time. Keep a failed read retryable and avoid
             // an extra SQLite query on ordinary live batches once drained.
-            if self.replay && self.early.is_empty() {
+            if (self.replay || self.startup.is_some()) && self.early.is_empty() {
                 let store = self.store.as_ref().ok_or(Error::Store)?;
+                // Look at the writer first: its last row is then in the journal.
+                let captured = match &self.startup {
+                    Some(relay) => relay.capture.lock().unwrap().caught_up()?,
+                    None => None,
+                };
                 match store.pending().await.map_err(|_| Error::Store)? {
                     Some(row) => self.early.push_back(row),
                     None => {
                         // A wake describes a past write attempt. Check the
                         // writer only after replaying every committed row.
                         self.replay = false;
+                        // The caller has stored every captured update. A crash
+                        // from here on resumes at the saved positions.
+                        if let (Some(relay), Some(captured)) = (self.startup.clone(), captured)
+                            && let Ok(intake) = relay.intake.try_lock()
+                            // An update can arrive during the read above. The
+                            // writer cannot take another one under this lock.
+                            && relay.capture.lock().unwrap().caught_up()? == Some(captured)
+                        {
+                            intake.retire_guards(store, captured == 0).await?;
+                            self.startup = None;
+                        }
                         if std::mem::take(&mut self.check_writer)
                             && self.capture.lock().unwrap().blocked
                         {
@@ -1111,13 +1223,27 @@ impl Listener<'_> {
             // when grammers suppresses the only event on the live connection.
             let mut next = pin!(self.receiver.next());
             let mut late = self.late.lock().await;
+            // The guards can wait for the writer. On a quiet account nothing
+            // else wakes this loop once it is done.
+            let mut check = tokio::time::interval(std::time::Duration::from_secs(1));
+            check.reset();
             let result = poll_fn(|cx| {
+                while let Some(relay) = &self.startup
+                    && check.poll_tick(cx).is_ready()
+                {
+                    if matches!(relay.capture.lock().unwrap().caught_up(), Ok(Some(_)))
+                        && relay.intake.try_lock().is_ok()
+                    {
+                        return Poll::Ready(Ok(Some(Ok(Wake::Journal))));
+                    }
+                }
                 if let Poll::Ready(Some(item)) = late.poll_recv(cx) {
                     return Poll::Ready(Ok(Some(item)));
                 }
                 next.as_mut().poll(cx).map(|result| {
                     result.map(|batch| {
                         self.pending = Some(batch);
+                        self.dropped = ta_say::dropped_replay();
                         None
                     })
                 })
@@ -1135,18 +1261,28 @@ impl Listener<'_> {
                         Err(error) => return Err(error),
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => attempts.answered(),
                 Err(error) => {
-                    self.backup
-                        .retry
-                        .wait(failures, self.backup.read_error(error))
-                        .await?;
-                    failures += 1;
+                    attempts.because(self.backup.cause(&error));
+                    let error = self.backup.read_error(error);
+                    let lost = matches!(error, Error::Disconnected);
+                    attempts.wait(error, lost).await?;
                 }
             }
         }
+        self.held.get_or_insert_with(envelope_id);
         let batch = self.pending.as_ref().unwrap();
-        cache(self.backup.session, &batch.1, &batch.2).await
+        if let Some(dropped) = self.dropped {
+            self.log_dropped(dropped, &batch.2).await;
+            self.dropped = None;
+        }
+        self.backup.cache(&batch.1, &batch.2).await
+    }
+
+    /// The identity of the batch last returned, the same on every repeat of
+    /// it until ack. Zero before the first batch.
+    pub fn pending_id(&self) -> u64 {
+        self.held.unwrap_or(0)
     }
 
     /// Call only after all effects of the current batch have been committed.
@@ -1166,6 +1302,7 @@ impl Listener<'_> {
                 .map_err(|_| Error::Store)?;
         }
         self.pending = None;
+        self.held = None;
         self.delivered = false;
         Ok(())
     }
@@ -1176,7 +1313,11 @@ mod tests {
     use super::*;
     use crate::{Retry, Wire, store};
     use grammers_client::sender::{SenderPool, UpdatesConfiguration};
-    use grammers_session::{BoxFuture, storages::erase};
+    use grammers_session::{
+        BoxFuture,
+        storages::erase,
+        types::{PeerAuth, PeerInfo},
+    };
     use std::time::Duration;
 
     struct Head;
@@ -1348,8 +1489,95 @@ mod tests {
         assert_eq!(
             reopen_and_seed(&dir).await,
             [
-                ChannelState { id: 2, pts: 1 },
-                ChannelState { id: 3, pts: 1 },
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 6 },
+            ]
+        );
+    }
+
+    /// The login check of an import ends before any channel list is read.
+    /// What it received must not send every channel back to its beginning.
+    #[tokio::test]
+    async fn a_login_check_that_received_updates_leaves_only_their_channels_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("check");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            db.begin_capture(true).await.unwrap();
+            let session = erase(db.clone());
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(local_backup(&*session)).await.unwrap();
+            // More than fit in memory, and the first position comes last.
+            for update in [
+                deletion(1, 43),
+                channel_deletion(3, 8),
+                channel_deletion(3, 9),
+                deletion(2, 44),
+                deletion(3, 45),
+                channel_deletion(3, 7),
+            ] {
+                while tx.capacity() <= 1 {
+                    tokio::task::yield_now().await;
+                }
+                tx.try_send(envelope(vec![update])).unwrap();
+            }
+            inbox.shutdown_after(Ok(())).await.unwrap();
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 6 },
+            ]
+        );
+        // Private chats and basic groups still replay from the login.
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().pts, 42);
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_channel_list_starts_unseen_channels_at_its_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("crash");
+        {
+            let (db, tx, inbox) = resume_discovery(&dir, true).await;
+            db.set_update_state(UpdateState::Channel { id: 2, pts: 3 })
+                .await
+                .unwrap();
+            tx.try_send(envelope(vec![deletion(1, 43)])).unwrap();
+            drop(inbox);
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 3 },
+                ChannelState { id: 3, pts: 9 },
+            ]
+        );
+    }
+
+    /// A login that ends between its first position and the channel list.
+    #[tokio::test]
+    async fn a_crash_after_the_first_account_position_starts_unseen_channels_at_the_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("login");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(local_backup(&*session)).await.unwrap();
+            tx.try_send(envelope(vec![channel_deletion(3, 7)])).unwrap();
+            drop(inbox);
+        }
+        // A second crash before the list changes nothing.
+        drop(resume_discovery(&dir, false).await);
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 9 },
             ]
         );
     }
@@ -2364,6 +2592,123 @@ mod tests {
         assert_eq!(db.updates_state().await.unwrap().seq, 19);
     }
 
+    /// update_state.py:131-152. The account record comes from the real library.
+    #[tokio::test]
+    async fn a_dropped_replay_gives_its_range_and_names_a_channel_only_on_request() {
+        use sqlx::Connection as _;
+        ta_say::log_archive("INFO");
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("long");
+        let db = Arc::new(store::open(&dir, true).await.unwrap());
+        let state = UpdatesState {
+            pts: 42,
+            channels: vec![ChannelState { id: 7, pts: 40 }],
+            ..Default::default()
+        };
+        db.set_update_state(UpdateState::All(state.clone()))
+            .await
+            .unwrap();
+        let pool = SenderPool::new(db.clone(), 1);
+        drop(pool.runner);
+        let session = pool.handle.session;
+        let backup = Backup {
+            wire: &Head,
+            session: &*session,
+            retry: Retry::ONCE,
+            account: None,
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let mut slot = Some(Inbox::new(rx));
+        let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+            let config = UpdatesConfiguration { catch_up: false };
+            UpdatesReceiver::create(pool.handle.thin, session.clone(), rx, config)
+        })
+        .await
+        .unwrap();
+        let line = |text: &str| {
+            format!(
+                "WARNING - telegram_archive.update_state - Telegram dropped {text}; new messages arrive with the next backup; edits and deletions in the gap only with SYNC_DELETIONS_EDITS=true within SYNC_DELETIONS_EDITS_DAYS; a message posted and deleted in the gap is lost"
+            )
+        };
+        let update = |updates, chats| {
+            // No sequence number: the library must not look for a gap.
+            UpdatesLike::Updates(Updates::Updates(types::Updates {
+                updates,
+                users: vec![],
+                chats,
+                date: 123,
+                seq: 0,
+            }))
+        };
+        let limit = Duration::from_secs(20);
+        let log = ta_say::capture();
+        let long = types::updates::DifferenceTooLong { pts: 900 };
+        let _ = MessageBoxes::load(state.clone()).apply_difference(long.into());
+        tx.try_send(update(vec![], vec![])).unwrap();
+        for _ in 0..2 {
+            let batch = tokio::time::timeout(limit, listener.batch());
+            batch.await.unwrap().unwrap();
+        }
+        let account = line("the account replay as too long (pts 42→900)");
+        assert_eq!(log.take(), [account]);
+        listener.ack().await.unwrap();
+        tx.try_send(update(vec![], vec![])).unwrap();
+        let batch = tokio::time::timeout(limit, listener.batch());
+        batch.await.unwrap().unwrap();
+        assert_eq!(log.take(), Vec::<String>::new());
+
+        let chats = [types::ChannelForbidden {
+            broadcast: true,
+            megagroup: false,
+            monoforum: false,
+            id: 7,
+            access_hash: 1,
+            title: "Demo \n\"News\"".into(),
+            until_date: None,
+        }
+        .into()];
+        let replay = ta_say::Dropped::Channel;
+        listener.log_dropped(replay(7), &chats).await;
+        listener.titles = true;
+        listener.log_dropped(replay(7), &chats).await;
+        listener.log_dropped(replay(8), &chats).await;
+        let expected = [
+            line("a channel's replay as too long (pts 40→?)"),
+            line("a channel's replay as too long: \"Demo 'News'\" (id -1000000000007) (pts 40→?)"),
+            line("a channel's replay as too long: untitled chat (id -1000000000008) (pts ?→?)"),
+        ];
+        assert_eq!(log.take(), expected);
+
+        // The store fails: the line comes on receipt, once, without its start.
+        listener.ack().await.unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new();
+        let options = options.filename(dir.join("session.sqlite"));
+        let mut sql = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let mut run = async |text: &'static str| {
+            sqlx::raw_sql(text).execute(&mut sql).await.unwrap();
+        };
+        run("ALTER TABLE ta_session RENAME TO a; ALTER TABLE peer RENAME TO b").await;
+        let long = types::updates::DifferenceTooLong { pts: 901 };
+        let _ = MessageBoxes::load(state).apply_difference(long.into());
+        tx.try_send(update(vec![channel_deletion(7, 41)], chats.to_vec()))
+            .unwrap();
+        let mut batch = async || {
+            let batch = tokio::time::timeout(limit, listener.batch());
+            batch.await.unwrap().map(drop)
+        };
+        assert!(matches!(batch().await, Err(Error::Store)));
+        let account = line("the account replay as too long (pts ?→901)");
+        assert_eq!(log.take(), [account]);
+        assert!(matches!(batch().await, Err(Error::Store)));
+        run("ALTER TABLE b RENAME TO peer").await;
+        batch().await.unwrap();
+        assert!(matches!(listener.ack().await, Err(Error::Store)));
+        listener.batch().await.unwrap();
+        assert_eq!(log.take(), Vec::<String>::new());
+    }
+
     #[tokio::test]
     async fn dialog_seed_journals_only_newly_covered_channel_events() {
         let root = tempfile::tempdir().unwrap();
@@ -2738,5 +3083,201 @@ mod tests {
         );
         db.acknowledge(id).await.unwrap();
         assert!(db.pending().await.unwrap().is_none());
+    }
+
+    /// Telegram without a missed update. It tells when the listener asks, so
+    /// after its journal.
+    struct NothingMissed(Arc<Notify>);
+    impl Wire for NothingMissed {
+        fn send(&self, _: i32, body: Vec<u8>) -> BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            use tl::{Identifiable, functions::updates::GetChannelDifference};
+            self.0.notify_one();
+            let channel = GetChannelDifference::CONSTRUCTOR_ID.to_le_bytes();
+            let reply = if body[..4] == channel {
+                let empty = types::updates::ChannelDifferenceEmpty {
+                    r#final: true,
+                    pts: 4,
+                    timeout: None,
+                };
+                tl::enums::updates::ChannelDifference::from(empty).to_bytes()
+            } else {
+                let empty = types::updates::DifferenceEmpty { date: 123, seq: 0 };
+                tl::enums::updates::Difference::from(empty).to_bytes()
+            };
+            Box::pin(std::future::ready(Ok(reply)))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Crash {
+        BeforeAck,
+        BeforeJournal,
+        DuringCheck,
+        Quiet,
+        QuietBusyWriter,
+        AfterLive,
+    }
+
+    /// The first run of a new login. It ends without a clean stop, and the next
+    /// one opens the store.
+    async fn crash_first_run(crash: Crash) -> (i32, Vec<ChannelState>, bool) {
+        let limit = Duration::from_secs(60);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("first");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(8);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(backup).await.unwrap();
+            // Without its hash the listener would forget the channel.
+            let peer = PeerInfo::Channel {
+                id: 2,
+                auth: Some(PeerAuth::from_hash(1)),
+                kind: None,
+            };
+            session.cache_peer(peer).await.unwrap();
+            // The dialog walk already reports the position of this deletion.
+            tx.try_send(envelope(vec![channel_deletion(2, 3)])).unwrap();
+            let heads = [ChannelState { id: 2, pts: 4 }];
+            inbox.seed(backup, &heads).await.unwrap();
+            let relay = inbox.relay.clone().unwrap();
+            let asked = Arc::new(Notify::new());
+            let mut slot = Some(inbox);
+            let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+                let wire = NothingMissed(asked.clone());
+                let config = UpdatesConfiguration { catch_up: true };
+                UpdatesReceiver::create(wire, session.clone(), rx, config)
+            })
+            .await
+            .unwrap();
+            let batch = tokio::time::timeout(limit, listener.batch()).await;
+            let (events, ..) = batch.unwrap().unwrap();
+            assert!(matches!(&events[0].0, Update::DeleteChannelMessages(d) if d.pts == 3));
+            if crash != Crash::BeforeAck {
+                // The writer waits for this lock with an update in memory.
+                let mut held = None;
+                if crash == Crash::BeforeJournal {
+                    held = Some(relay.intake.lock().await);
+                    tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
+                }
+                if crash == Crash::QuietBusyWriter {
+                    // The first envelope is on its way, so no other follows.
+                    let mut intake = relay.intake.lock().await;
+                    while !intake.queue.is_empty() {
+                        drop(intake);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        intake = relay.intake.lock().await;
+                    }
+                    held = Some(intake);
+                }
+                listener.ack().await.unwrap();
+                if crash == Crash::DuringCheck {
+                    let store = listener.store.clone().unwrap();
+                    let busy = store.db.lock().await;
+                    let mut batch = pin!(tokio::task::unconstrained(listener.batch()));
+                    let mut asked = pin!(asked.notified());
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(batch.as_mut().poll(&mut cx).is_pending());
+                    // It waits to read the journal. No other task runs before the
+                    // crash, so the writer never sees this update.
+                    tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
+                    drop(busy);
+                    let end = std::time::Instant::now() + limit;
+                    while batch.as_mut().poll(&mut cx).is_pending()
+                        && asked.as_mut().poll(&mut cx).is_pending()
+                    {
+                        assert!(std::time::Instant::now() < end);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    // What is left of the first envelope comes without an event.
+                    loop {
+                        tokio::select! {
+                            batch = listener.batch() => assert!(batch.unwrap().0.is_empty()),
+                            asked = tokio::time::timeout(limit, asked.notified()) => {
+                                asked.unwrap();
+                                break;
+                            }
+                        }
+                        listener.ack().await.unwrap();
+                    }
+                }
+                if crash == Crash::QuietBusyWriter {
+                    let pause = Duration::from_secs(2);
+                    while let Ok(batch) = tokio::time::timeout(pause, listener.batch()).await {
+                        assert!(batch.unwrap().0.is_empty());
+                        listener.ack().await.unwrap();
+                    }
+                    assert!(listener.startup.is_some());
+                    // The writer ends while one call waits. A new call would
+                    // look at the guards by itself.
+                    let batch = tokio::time::timeout(pause * 5, listener.batch());
+                    let (batch, ()) = tokio::join!(batch, async {
+                        tokio::time::sleep(pause).await;
+                        held = None;
+                    });
+                    assert!(batch.is_err(), "an update came");
+                    assert!(listener.startup.is_none(), "the guards are still there");
+                }
+                if crash == Crash::AfterLive {
+                    let live = types::Updates {
+                        updates: vec![channel_deletion(2, 5)],
+                        users: vec![],
+                        chats: vec![],
+                        date: 123,
+                        seq: 0,
+                    };
+                    tx.try_send(UpdatesLike::Updates(live.into())).unwrap();
+                    // An envelope without an event can come first.
+                    loop {
+                        let batch = tokio::time::timeout(limit, listener.batch()).await;
+                        let empty = batch.unwrap().unwrap().0.is_empty();
+                        listener.ack().await.unwrap();
+                        if !empty {
+                            break;
+                        }
+                    }
+                }
+                drop(listener);
+                drop(slot);
+                drop(held);
+            }
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        let state = db.updates_state().await.unwrap();
+        let journal = db.pending().await.unwrap().is_some();
+        (state.pts, state.channels, journal)
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_startup_updates_were_stored_keeps_the_positions() {
+        for (crash, pts) in [
+            (Crash::Quiet, 4),
+            (Crash::QuietBusyWriter, 4),
+            (Crash::AfterLive, 5),
+        ] {
+            assert_eq!(
+                crash_first_run(crash).await,
+                (42, vec![ChannelState { id: 2, pts }], false),
+                "{crash:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_startup_updates_were_stored_replays_them() {
+        for crash in [Crash::BeforeAck, Crash::BeforeJournal, Crash::DuringCheck] {
+            assert_eq!(
+                crash_first_run(crash).await,
+                (
+                    1,
+                    vec![ChannelState { id: 2, pts: 1 }],
+                    crash == Crash::BeforeAck
+                ),
+                "{crash:?}"
+            );
+        }
     }
 }

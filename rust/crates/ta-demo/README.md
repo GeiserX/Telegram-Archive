@@ -27,7 +27,7 @@ calendar anchor at 09:00 UTC.
 
 The standalone schema in [fixtures/schema.sql](fixtures/schema.sql)
 contains the DDL from a fresh Python SQLite archive at Alembic revision
-044. SQLite creates the FTS5 shadow tables itself. Replace `create_empty`
+044 and the four SQLite change-feed indexes added by 10.0. SQLite creates the FTS5 shadow tables itself. Replace `create_empty`
 in [src/main.rs](src/main.rs) when integrating shared migrations. The
 seeder takes an open connection and a UTC timestamp.
 

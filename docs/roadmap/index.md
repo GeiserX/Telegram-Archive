@@ -1,6 +1,6 @@
 # Roadmap
 
-This page lists what Telegram Archive does not do yet, written as what you will get once it lands. Entries have no dates and no target versions, and none is promised for a particular release. Some entries are partly built; those say what works today. The last section lists roadmap items that shipped in recent releases, and the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md) has everything else.
+This page lists what Archive-TG does not do yet, written as what you will get once it lands. Entries have no dates and no target versions, and none is promised for a particular release. Some entries are partly built; those say what works today. The last section lists roadmap items that shipped in recent releases, and the [changelog](https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md) has everything else.
 
 ## Security
 
@@ -12,7 +12,7 @@ This page lists what Telegram Archive does not do yet, written as what you will 
 - **A Links tab in shared media.** A fourth tab next to Photos & Videos, Voice and Files lists every URL shared in the chat.
 - **Voice waveforms.** Voice messages show a real waveform you can scrub. Today the bubble shows a play button, the file name and the duration, and the [audio player](../viewer/using-the-viewer.md#audio-player) has a plain seek bar.
 - **Single-key shortcuts.** Keys such as `j` and `k` move between messages and chats. Today <kbd>Esc</kbd>, the arrow keys and <kbd>Enter</kbd> work in search, the info panel, dialogs and the lightbox, as listed under [Keyboard](../viewer/using-the-viewer.md#keyboard).
-- **More languages.** The interface is available in languages other than English. Today it is English only.
+- **More languages.** The interface is available in more languages. Today it has English, Arabic, Spanish, Simplified Chinese and Traditional Chinese.
 - **Offline reading.** Chats you already opened stay readable in the installed app without a connection. Today the app needs the viewer to be reachable.
 - **Swipe gestures on phones.** For example, a swipe takes you back to the chat list. Today the [phone layout](../viewer/using-the-viewer.md#on-a-phone) uses a back button.
 - **Archive counts in Statistics.** Statistics also counts the messages deleted in Telegram, edited and transcribed, and each count opens What changed for that kind. Today those counts are per chat, in the chat's info panel.
@@ -39,9 +39,9 @@ This page lists what Telegram Archive does not do yet, written as what you will 
 
 ## Integrations and export
 
-- **API tokens for scripts.** Scripts call the viewer's HTTP API with an API token, and the `/docs` page renders. Today a script logs in the way the browser does and sends the session cookie, as the [HTTP API](../reference/api.md) page shows, and the `/docs` and `/redoc` pages render blank.
+- **API tokens for scripts.** Scripts call the viewer's HTTP API with an API token. Today a script logs in the way the browser does and sends the session cookie, as the [HTTP API](../reference/api.md) page shows.
 - **PDF export.** Export a chat as a PDF. Today [export](../viewer/using-the-viewer.md#export-a-chat) writes JSON, or HTML pages that open offline with their media.
-- **Import from other tools.** Import backups made by other Telegram backup tools. Today `telegram-archive import` reads Telegram Desktop exports, and two archives can be [merged](../operations/maintenance.md#merge-two-archives).
+- **Import from other tools.** Import backups made by other Telegram backup tools. Today `archive-tg import` reads Telegram Desktop exports, and two archives can be [merged](../operations/maintenance.md#merge-two-archives).
 - **Object storage for media.** Media is stored in S3-compatible object storage. Today it is stored on the local file system.
 
 ## Sign-in
@@ -55,7 +55,7 @@ This page lists what Telegram Archive does not do yet, written as what you will 
 
 ## Suggest a feature
 
-Search the [open issues](https://github.com/GeiserX/Telegram-Archive/issues) first, then open a feature request if yours is not there. To build something yourself, read [Development](../development.md).
+Search the [open issues](https://github.com/GeiserX/Archive-TG/issues) first, then open a feature request if yours is not there. To build something yourself, read [Development](../development.md).
 
 ## Recently shipped
 

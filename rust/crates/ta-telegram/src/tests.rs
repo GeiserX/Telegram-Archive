@@ -1,6 +1,6 @@
 use super::*;
-use crate::updates::Inbox;
-use grammers_client::sender::{SenderPool, UpdatesConfiguration, UpdatesReceiver};
+use crate::{receiver::UpdatesReceiver, updates::Inbox};
+use grammers_client::sender::{SenderPool, UpdatesConfiguration};
 use grammers_session::{
     storages::{MemorySession, erase},
     updates::UpdatesLike,
@@ -293,6 +293,26 @@ fn settings() -> enums::PeerNotifySettings {
         stories_other_sound: None,
     }
     .into()
+}
+
+#[tokio::test]
+async fn whitelist_requests_all_folders_with_a_bounded_page_size() {
+    let end = enums::messages::Dialogs::Dialogs(t::messages::Dialogs {
+        dialogs: vec![],
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    let mock = Mock::new([Ok(end.to_bytes()), Ok(end.to_bytes())]);
+    for (i, budget) in [103, 3].into_iter().enumerate() {
+        mock.backup()
+            .dialogs(DialogCursor::all().with_limit(budget))
+            .await
+            .unwrap();
+        let request: messages::GetDialogs = mock.request(i);
+        assert_eq!(request.folder_id, None);
+        assert_eq!(request.limit, budget.min(100) as i32);
+    }
 }
 
 #[tokio::test]
@@ -665,6 +685,37 @@ async fn download_migration_and_flood_retry_resume_same_chunk_without_clobber() 
     assert_eq!(calls[2], calls[3]);
 }
 
+// 9.x raises ShortDownloadError for any file shorter than its declared size,
+// an empty one included (message_utils.py:562-577).
+// As in 9.x, a file declared as 0 bytes is saved as an empty file. There is
+// nothing to read, so no request reaches Telegram.
+#[tokio::test]
+async fn a_file_declared_as_empty_is_saved_without_a_request() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let mock = Mock::new([]);
+    let result = mock.backup().download(&source(Some(0)), &dest).await;
+    assert!(
+        matches!(result, Ok(FileOutcome::Saved { bytes: 0 })),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
+    assert!(mock.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_transfer_of_a_known_size_is_short() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let mock = Mock::new([chunk(vec![]), chunk(vec![])]);
+    let backup = mock.backup();
+    let result = backup.download(&source(Some(2)), &dest).await;
+    assert!(matches!(result, Err(Error::Short)), "{result:?}");
+    let result = backup.download(&source(None), &dest).await;
+    assert!(matches!(result, Err(Error::Size)), "{result:?}");
+    assert!(!dest.exists());
+}
+
 #[tokio::test]
 async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
     let root = tempfile::tempdir().unwrap();
@@ -684,11 +735,13 @@ async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
         Ok(redirect.to_bytes()),
     ]);
     let backup = mock.backup();
-    for size in [None, Some(2), Some(2)] {
-        assert!(matches!(
-            backup.download(&source(size), &dest).await,
-            Err(Error::Size)
-        ));
+    for (size, short) in [(None, false), (Some(2), true), (Some(2), false)] {
+        let result = backup.download(&source(size), &dest).await;
+        if short {
+            assert!(matches!(result, Err(Error::Short)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(Error::Size)), "{result:?}");
+        }
     }
     assert!(matches!(
         backup.download(&source(None), &dest).await,
@@ -759,6 +812,89 @@ async fn replies_and_rich_messages_keep_companion_tables() {
     assert_eq!(rich.topics.len(), 1);
     assert_eq!(mock.request::<messages::GetReplies>(0).offset_id, 5);
     assert_eq!(mock.request::<messages::GetRichMessage>(1).id, 2);
+}
+
+/// Answers after the other tasks had a turn, as a network does.
+struct Slow(Mock);
+
+impl Wire for Slow {
+    fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, Response> {
+        let reply = self.0.send(dc, body);
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            reply.await
+        })
+    }
+}
+
+/// The listener and a sweep read through handles of one account
+/// (telegram_backup.py:801-825).
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_rich_messages_holds_for_every_reader_of_the_account() {
+    let account = crate::account::tests::offline();
+    let wires = [(); 2].map(|()| Slow(Mock::new([rpc(420, "FLOOD_WAIT_60")])));
+    let ask = async |reader: usize| {
+        let backup = Backup {
+            wire: &wires[reader],
+            ..account.backup().with_retry(Retry::ONCE)
+        };
+        backup.rich_message(chat(), 2).await
+    };
+    let asked = || [0, 1].map(|i: usize| wires[i].0.sent.lock().unwrap().len());
+    let unknown = async || {
+        let chat = PeerId::channel(4711).unwrap();
+        account.backup().rich_message_in(chat, 2).await
+    };
+    let log = ta_say::capture();
+    let lines = |seconds: &[u32]| {
+        let line = |s| {
+            format!(
+                "WARNING - telegram_archive.telegram_backup - Partial rich messages stay partial for {s}s after a FloodWait"
+            )
+        };
+        let expected: Vec<String> = seconds.iter().map(line).collect();
+        assert_eq!(log.take(), expected);
+    };
+    let silent = |answer| matches!(answer, Ok(Messages::NotModified(_)));
+    for (first, second, sent) in [(0, 1, [1, 0]), (1, 0, [1, 1])] {
+        let answer = ask(first).await;
+        assert!(matches!(answer, Err(Error::Flood { seconds: 60, .. })));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(silent(ask(second).await) && silent(ask(first).await));
+        // The listener does not even look for the chat.
+        assert!(silent(unknown().await));
+        assert_eq!(asked(), sent);
+        // One line for the answer, and none for a request that was not sent.
+        lines(&[60]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            unknown().await,
+            Err(Error::Invalid("unknown peer"))
+        ));
+    }
+    // Two requests at once: the later end counts, in either order of answers.
+    let mut order = vec![];
+    for long in [0, 1] {
+        for (reader, wait) in [(long, "FLOOD_WAIT_600"), (1 - long, "FLOOD_WAIT_5")] {
+            *wires[reader].0.replies.lock().unwrap() = [rpc(420, wait), messages(vec![])].into();
+        }
+        let answers = tokio::join!(ask(0), ask(1));
+        assert!(matches!(
+            answers,
+            (Err(Error::Flood { .. }), Err(Error::Flood { .. }))
+        ));
+        // Each line has the time until the later end.
+        order.push(log.take());
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(silent(ask(0).await) && silent(ask(1).await));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(ask(long).await, Ok(Messages::Messages(_))));
+        lines(&[]);
+    }
+    order.sort();
+    let seconds = order.concat();
+    let seconds: Vec<_> = seconds.iter().map(|l| l.split(' ').nth(10)).collect();
+    assert_eq!(seconds, ["5s", "600s", "600s", "600s"].map(Some));
 }
 
 #[tokio::test]
@@ -953,4 +1089,478 @@ async fn short_floods_are_local_to_one_reader_and_obey_retry_limits() {
         Err(Error::Flood { seconds: 3, .. })
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(4));
+}
+
+fn sender_user(id: i64) -> t::User {
+    // Flags (access_hash, first_name), flags2, id, hash and the name.
+    let mut bytes = 3_i32.to_bytes();
+    bytes.extend(0_i32.to_bytes());
+    bytes.extend(id.to_bytes());
+    bytes.extend(77_i64.to_bytes());
+    bytes.extend("Test User".to_owned().to_bytes());
+    t::User::from_bytes(&bytes).unwrap()
+}
+
+// 9.x's Telethon asks users.getUsers when it holds the access hash
+// (sendergetter.py `get_sender`), once per lookup.
+#[tokio::test]
+async fn a_sender_with_a_known_access_hash_is_fetched_by_id() {
+    let mock = Mock::new([Ok(vec![enums::User::from(sender_user(5))].to_bytes())]);
+    cache(&*mock.session, &[sender_user(5).into()], &[])
+        .await
+        .unwrap();
+    let user = mock.backup().sender(chat().id, 8, 5).await.unwrap();
+    assert_eq!(user.unwrap().first_name.as_deref(), Some("Test User"));
+    let request: tl::functions::users::GetUsers = mock.request(0);
+    let expected = t::InputUser {
+        user_id: 5,
+        access_hash: 77,
+    };
+    assert_eq!(request.id, [expected.into()]);
+    assert_eq!(mock.sent.lock().unwrap().len(), 1);
+}
+
+// Without the hash, also when only a min constructor was seen, Telethon reads
+// the message again and takes the sender from that reply (message.py
+// `_refetch_sender`). The reply may itself hold a min sender.
+#[tokio::test]
+async fn a_sender_without_an_access_hash_is_read_from_its_message() {
+    let mut min = sender_user(5);
+    min.min = true;
+    let reply = Messages::Messages(t::messages::Messages {
+        messages: vec![service(chat(), 8)],
+        topics: vec![],
+        chats: vec![],
+        users: vec![sender_user(6).into(), min.clone().into()],
+    });
+    let mock = Mock::new([Ok(reply.to_bytes())]);
+    cache(&*mock.session, &[min.clone().into()], &[])
+        .await
+        .unwrap();
+    let user = mock.backup().sender(chat().id, 8, 5).await.unwrap();
+    assert_eq!(user, Some(min));
+    let request: messages::GetMessages = mock.request(0);
+    assert_eq!(request.id, [t::InputMessageId { id: 8 }.into()]);
+    assert_eq!(mock.sent.lock().unwrap().len(), 1);
+}
+
+// A missing name must not cost more requests than in 9.x, so a lookup is one
+// attempt. The caller decides what a flood wait or an interruption means.
+#[tokio::test(start_paused = true)]
+async fn a_sender_request_is_sent_once() {
+    let failures = || {
+        [
+            rpc(420, "FLOOD_WAIT_9"),
+            Err(InvocationError::Io(io::ErrorKind::ConnectionReset.into())),
+            rpc(500, "INTERNAL"),
+        ]
+    };
+    // By id, and through the message.
+    for known in [true, false] {
+        for (i, failure) in failures().into_iter().enumerate() {
+            let mock = Mock::new([failure]);
+            if known {
+                cache(&*mock.session, &[sender_user(5).into()], &[])
+                    .await
+                    .unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let error = mock.backup().sender(chat().id, 8, 5).await.unwrap_err();
+            assert_eq!(matches!(error, Error::Flood { seconds: 9, .. }), i == 0);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(mock.sent.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+// The lookup shares the account's connection. While its request is open, and
+// after Telegram refused it with a flood wait, history goes on at once.
+#[tokio::test(start_paused = true)]
+async fn a_sender_request_delays_no_other_read() {
+    struct Busy(Mock);
+    impl Wire for Busy {
+        fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, Response> {
+            let users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+            if body[..4] == users.to_le_bytes() {
+                // Telegram answers this one only after a while.
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    rpc(420, "FLOOD_WAIT_3000")
+                });
+            }
+            self.0.send(dc, body)
+        }
+    }
+    let busy = Busy(Mock::new([messages(vec![]), messages(vec![])]));
+    cache(&*busy.0.session, &[sender_user(5).into()], &[])
+        .await
+        .unwrap();
+    let backup = Backup {
+        wire: &busy,
+        ..busy.0.backup()
+    };
+    let start = tokio::time::Instant::now();
+    let lookup = backup.sender(chat().id, 8, 5);
+    tokio::pin!(lookup);
+    tokio::select! {
+        biased;
+        _ = &mut lookup => unreachable!(),
+        page = backup.history(chat(), 3, None, 10) => drop(page.unwrap()),
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(matches!(lookup.await, Err(Error::Flood { .. })));
+    let refused = start.elapsed();
+    backup.history(chat(), 3, None, 10).await.unwrap();
+    assert_eq!(start.elapsed(), refused);
+}
+
+// Telethon reads a message outside a channel by its id alone
+// (`get_messages(None, ids=...)`), so a short update, which carries no peers,
+// is enough. A channel needs its own access hash.
+#[tokio::test]
+async fn only_a_channel_must_be_known_to_read_the_sender_from_a_message() {
+    let reply = Messages::Messages(t::messages::Messages {
+        messages: vec![],
+        topics: vec![],
+        chats: vec![],
+        users: vec![sender_user(5).into()],
+    });
+    let mock = Mock::new([Ok(reply.to_bytes())]);
+    let private = PeerId::user(9).unwrap();
+    let user = mock.backup().sender(private, 8, 5).await.unwrap();
+    assert_eq!(user.map(|u| u.id), Some(5));
+    let request: messages::GetMessages = mock.request(0);
+    assert_eq!(request.id, [t::InputMessageId { id: 8 }.into()]);
+
+    let mock = Mock::new([]);
+    let channel = PeerId::channel(2).unwrap();
+    assert_eq!(mock.backup().sender(channel, 8, 5).await.unwrap(), None);
+    assert!(mock.sent.lock().unwrap().is_empty());
+}
+
+// A message sent as a channel names only its id. Telethon asks
+// channels.getChannels with the stored access hash.
+#[tokio::test]
+async fn a_channels_title_is_fetched_once_with_its_access_hash() {
+    let channel = |id: i64| -> enums::Chat {
+        // Flags (access_hash), flags2, id, hash, title, photo and date.
+        let mut bytes = (1_i32 << 13).to_bytes();
+        bytes.extend(0_i32.to_bytes());
+        bytes.extend(id.to_bytes());
+        bytes.extend(77_i64.to_bytes());
+        bytes.extend("Demo News".to_owned().to_bytes());
+        bytes.extend(enums::ChatPhoto::Empty.to_bytes());
+        bytes.extend(40_i32.to_bytes());
+        t::Channel::from_bytes(&bytes).unwrap().into()
+    };
+    let reply = |chats| -> Response {
+        Ok(enums::messages::Chats::Chats(t::messages::Chats { chats }).to_bytes())
+    };
+    let forbidden = t::ChannelForbidden {
+        broadcast: true,
+        megagroup: false,
+        monoforum: false,
+        id: 12,
+        access_hash: 77,
+        title: "Closed News".into(),
+        until_date: None,
+    };
+    let marked = -1_000_000_000_012;
+    let mock = Mock::new([
+        reply(vec![channel(12)]),
+        reply(vec![]),
+        rpc(400, "CHANNEL_PRIVATE"),
+        rpc(420, "FLOOD_WAIT_9"),
+        reply(vec![forbidden.into()]),
+    ]);
+    // Without an access hash no request goes out.
+    assert_eq!(mock.backup().title(marked).await.unwrap(), None);
+    assert!(mock.sent.lock().unwrap().is_empty());
+    cache(&*mock.session, &[], &[channel(12)]).await.unwrap();
+    let title = mock.backup().title(marked).await.unwrap();
+    assert_eq!(title.as_deref(), Some("Demo News"));
+    let request: tl::functions::channels::GetChannels = mock.request(0);
+    let expected = t::InputChannel {
+        channel_id: 12,
+        access_hash: 77,
+    };
+    assert_eq!(request.id, [expected.into()]);
+    for sent in 2..=4 {
+        let error = mock.backup().title(marked).await.unwrap_err();
+        assert!(match sent {
+            2 => matches!(error, Error::Reply(_)),
+            3 => matches!(error, Error::Rpc { code: 400, .. }),
+            _ => matches!(error, Error::Flood { seconds: 9, .. }),
+        });
+        assert_eq!(mock.sent.lock().unwrap().len(), sent);
+    }
+    // As in 9.x, a channel that is closed to the account still has its title.
+    let title = mock.backup().title(marked).await.unwrap();
+    assert_eq!(title.as_deref(), Some("Closed News"));
+}
+
+/// The numbers of a wait are random. Compare the words around them.
+fn without_times(lines: Vec<String>) -> Vec<String> {
+    let number = |c: char| c.is_ascii_digit() || c == '.';
+    let word = |word: &str| match word.split_once("jitter=") {
+        Some((start, _)) => format!("{start}jitter=#s)"),
+        None if word.ends_with('s') && word[..word.len() - 1].chars().all(number) => "#s".into(),
+        None => word.to_owned(),
+    };
+    let line = |line: String| line.split(' ').map(word).collect::<Vec<_>>().join(" ");
+    lines.into_iter().map(line).collect()
+}
+
+fn lost() -> Response {
+    Err(InvocationError::Io(std::io::Error::other("10.0.0.1:443")))
+}
+
+// 9.x: telegram_backup.py:517-548.
+#[tokio::test(start_paused = true)]
+async fn each_flood_wait_of_a_call_is_logged_with_its_end() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_1"),
+        rpc(420, "FLOOD_WAIT_7"),
+        rpc(420, "FLOOD_WAIT_7"),
+        rpc(420, "FLOOD_WAIT_3601"),
+    ]);
+    let policy = Retry {
+        retries: 2,
+        ..Default::default()
+    };
+    let backup = mock.backup().with_retry(policy);
+    assert!(backup.dialog_filters().await.is_err());
+    assert!(backup.dialog_filters().await.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 2.00s (wait=1s, backoff=2s, jitter=0.00s) before retrying get_dialog_filters (retry=1/2)",
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 7.00s (wait=7s, backoff=4s, jitter=0.00s) before retrying get_dialog_filters (retry=2/2)",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: exceeded 2 retries on get_dialog_filters, giving up",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600 on get_dialog_filters",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// 9.x: telegram_backup.py:478-482, 579-601. No line carries the address.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_is_logged_once_and_so_is_its_return() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        lost(),
+        lost(),
+        Ok(t::messages::DialogFilters {
+            tags_enabled: false,
+            filters: vec![],
+        }
+        .into())
+        .map(|r: enums::messages::DialogFilters| r.to_bytes()),
+        rpc(500, "RPC_CALL_FAIL"),
+        lost(),
+    ]);
+    let policy = Retry {
+        retries: 2,
+        ..Default::default()
+    };
+    mock.backup()
+        .with_retry(policy)
+        .dialog_filters()
+        .await
+        .unwrap();
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 2.00s before retrying get_dialog_filters (retry=1/2): Telegram connection interrupted",
+        "WARNING - telegram_archive.telegram_backup - Connection is down — reconnecting before retrying get_dialog_filters",
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 4.00s before retrying get_dialog_filters (retry=2/2): Telegram connection interrupted",
+        "INFO - telegram_archive.telegram_backup - Reconnected to Telegram before retrying get_dialog_filters",
+    ];
+    assert_eq!(log.take(), expected);
+    let policy = Retry {
+        retries: 1,
+        ..policy
+    };
+    let failed = mock.backup().with_retry(policy).dialog_filters().await;
+    assert!(failed.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ServerError): sleeping 2.00s before retrying get_dialog_filters (retry=1/1): Telegram RPC 500: RPC_CALL_FAIL",
+        "ERROR - telegram_archive.telegram_backup - Transient Error: exceeded 1 retries on get_dialog_filters, giving up: Telegram connection interrupted",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// 9.x: telegram_backup.py:726-782.
+#[tokio::test(start_paused = true)]
+async fn the_history_hides_only_a_first_short_wait() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_9"),
+        rpc(420, "FLOOD_WAIT_9"),
+        messages(vec![]),
+        rpc(420, "FLOOD_WAIT_10"),
+        lost(),
+        rpc(420, "FLOOD_WAIT_3601"),
+        rpc(420, "FLOOD_WAIT_9"),
+    ]);
+    let policy = Retry {
+        retries: 3,
+        ..Default::default()
+    };
+    let backup = mock.backup().with_retry(policy);
+    backup.history(chat(), 41, None, 10).await.unwrap();
+    assert!(backup.history(chat(), 41, None, 10).await.is_err());
+    let none = Retry {
+        retries: 0,
+        ..Default::default()
+    };
+    let backup = mock.backup().with_retry(none);
+    assert!(backup.history(chat(), 41, None, 10).await.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 9.00s (wait=9s, backoff=4s, jitter=0.00s) before resuming (last_msg_id=41, retry=2/3)",
+        "WARNING - telegram_archive.telegram_backup - FloodWait: sleeping 10.00s (wait=10s, backoff=2s, jitter=0.00s) before resuming (last_msg_id=41, retry=1/3)",
+        "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 4.00s before resuming iteration (retry=2/3): Telegram connection interrupted",
+        "WARNING - telegram_archive.telegram_backup - Connection is down — reconnecting before retrying iter_messages",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: required wait 3601s exceeds MAX_FLOOD_WAIT_SECONDS=3600; aborting (last_msg_id=41)",
+        "ERROR - telegram_archive.telegram_backup - FloodWait: exceeded 0 retries without progress, giving up (last_msg_id=41)",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+/// connection.py:454 and telegram_backup.py:5120.
+#[tokio::test(start_paused = true)]
+async fn the_self_lookup_and_a_transfer_have_the_logger_and_name_of_9x() {
+    let log = ta_say::capture();
+    let own = Ok(vec![enums::User::from(sender_user(5))].to_bytes());
+    let flood = || rpc(420, "FLOOD_WAIT_5");
+    let mock = Mock::new([flood(), own, flood(), rpc(400, "X"), flood(), rpc(400, "X")]);
+    assert_eq!(mock.backup().get_me().await.unwrap().len(), 1);
+    let part = tl::functions::upload::GetFile {
+        precise: false,
+        cdn_supported: false,
+        location: enums::InputFileLocation::InputTakeoutFileLocation,
+        offset: 0,
+        limit: 4096,
+    };
+    assert!(mock.backup().read(&part).await.is_err());
+    let media = mock.backup().with_short_floods(1);
+    assert!(media.read(&part).await.is_err());
+    let line = |logger, name| {
+        format!(
+            "WARNING - telegram_archive.{logger} - FloodWait: sleeping 5.00s (wait=5s, backoff=2s, jitter=0.00s) before retrying {name} (retry=1/5)"
+        )
+    };
+    let expected = [
+        line("connection", "get_me"),
+        line("telegram_backup", "download_media"),
+        line("telegram_backup", "_fetch_media_bytes_bounded"),
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// 9.x absorbs short waits inside Telethon, whose INFO lines are hidden. A
+// single attempt is reported by its caller.
+#[tokio::test(start_paused = true)]
+async fn absorbed_waits_and_single_attempts_are_silent() {
+    let log = ta_say::capture();
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_60"),
+        messages(vec![]),
+        rpc(420, "FLOOD_WAIT_60"),
+        rpc(420, "FLOOD_WAIT_61"),
+    ]);
+    let short = mock.backup().with_short_floods(60);
+    short.history(chat(), 3, None, 10).await.unwrap();
+    let once = mock.backup().with_retry(Retry::ONCE);
+    assert!(once.dialog_filters().await.is_err());
+    assert_eq!(log.take(), Vec::<String>::new());
+    // A pass that leaves a long wait to a later run does not name the setting.
+    let pass = mock.backup().with_retry(Retry {
+        max_wait: Duration::from_secs(60),
+        ..Default::default()
+    });
+    assert!(pass.dialog_filters().await.is_err());
+    let expected = [
+        "WARNING - telegram_archive.telegram_backup - FloodWait: required wait 61s exceeds the 60s that this pass waits on get_dialog_filters, leaving it for later",
+    ];
+    assert_eq!(log.take(), expected);
+}
+
+// Two to eight parts of one file wait at the same time.
+#[tokio::test(start_paused = true)]
+async fn parts_that_wait_together_log_one_wait() {
+    let log = ta_say::capture();
+    let mut replies: Vec<_> = (0..4).map(|_| rpc(420, "FLOOD_WAIT_30")).collect();
+    replies.extend((0..4).map(|_| lost()));
+    let mock = Mock::new(replies);
+    let backup = mock.backup().with_retry(Retry {
+        retries: 1,
+        ..Default::default()
+    });
+    let read = || backup.dialog_filters();
+    let parts = crate::retry::together(async { tokio::join!(read(), read(), read(), read()) });
+    let (a, b, c, d) = parts.await;
+    assert!([a, b, c, d].iter().all(Result::is_err));
+    let lines = without_times(log.take());
+    let waits = lines.iter().filter(|l| l.contains("sleeping")).count();
+    assert_eq!(waits, 1, "{lines:?}");
+}
+
+// A wait without a line, or with one of another kind, hides no lost connection.
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_of_one_part_hides_no_lost_connection_of_another() {
+    let answer = || {
+        let filters = t::messages::DialogFilters {
+            tags_enabled: false,
+            filters: vec![],
+        };
+        Ok(enums::messages::DialogFilters::from(filters).to_bytes())
+    };
+    for (flood, own_line) in [("FLOOD_WAIT_5", 0), ("FLOOD_WAIT_30", 1)] {
+        let log = ta_say::capture();
+        let mock = Mock::new([rpc(420, flood), lost(), answer(), answer()]);
+        let backup = mock.backup().with_short_floods(10);
+        let read = || backup.dialog_filters();
+        let (a, b) = crate::retry::together(async { tokio::join!(read(), read()) }).await;
+        assert!(a.is_ok() && b.is_ok());
+        let mut lines = log.take();
+        let floods = lines.iter().filter(|l| l.contains("FloodWait")).count();
+        assert_eq!(floods, own_line, "{lines:?}");
+        lines.retain(|l| !l.contains("FloodWait"));
+        let expected = [
+            "WARNING - telegram_archive.telegram_backup - Transient Error (ConnectionError): sleeping 2.00s before retrying get_dialog_filters (retry=1/5): Telegram connection interrupted",
+            "WARNING - telegram_archive.telegram_backup - Connection is down — reconnecting before retrying get_dialog_filters",
+            "INFO - telegram_archive.telegram_backup - Reconnected to Telegram before retrying get_dialog_filters",
+        ];
+        assert_eq!(lines, expected, "{flood}");
+    }
+}
+
+/// The text for a log names no path and no words that Telegram chose.
+#[test]
+fn a_described_error_holds_no_path_and_no_text_of_telegram() {
+    let held = || Error::StoreHeld("/home/secret/one.session".into());
+    let rpc = |name: &str| Error::Rpc {
+        code: 400,
+        name: name.into(),
+        value: None,
+    };
+    let candidate = |source| Error::SessionCandidate {
+        path: "/home/secret/one.session".into(),
+        source: Box::new(source),
+    };
+    for (error, expected) in [
+        (held(), "the session file is in use"),
+        (candidate(held()), "the session file is in use"),
+        (candidate(Error::MissingStore), "no account store found"),
+        (
+            Error::File(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "/home/secret",
+            )),
+            "I/O error (NotFound)",
+        ),
+        (rpc("PEER_ID_INVALID"), "Telegram RPC 400: PEER_ID_INVALID"),
+        (rpc("EXAMPLE_PERSON"), "Telegram RPC 400"),
+        (rpc("PEER_ID"), "Telegram RPC 400"),
+        (rpc("secret words"), "Telegram RPC 400"),
+    ] {
+        assert_eq!(error.describe(), expected);
+    }
 }

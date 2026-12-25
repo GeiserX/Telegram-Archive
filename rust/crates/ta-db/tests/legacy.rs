@@ -53,6 +53,29 @@ async fn preserve_account_rows_refs_and_grants() {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     );
+    let folder_refs: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT ref FROM chat_folders ORDER BY account_id,id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(folder_refs.len(), 1);
+    let folder_ref = folder_refs[0].as_deref().unwrap();
+    assert_eq!(folder_ref.len(), 22);
+    assert!(
+        folder_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM chat_folders WHERE ref IS NOT NULL
+             AND ref IN (SELECT ref FROM chat_folders GROUP BY ref HAVING COUNT(*) > 1)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
     db.migrate().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT ref FROM chats WHERE id=-42")
@@ -153,6 +176,91 @@ async fn assert_late_rollback(url: &str) {
         .execute(&pool)
         .await
         .unwrap();
+    db.migrate().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_upgrade_waits_for_returning_wal_readers() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    use tokio::time::{Duration, timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry.db");
+    let url = ta_db::sqlite_url(&path).unwrap();
+    let (setup, _) = fixture(&url).await;
+    setup.close().await;
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .after_release({
+            let (entered, release) = (entered.clone(), release.clone());
+            move |_, _| {
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    entered.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    Ok(true)
+                })
+            }
+        })
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool.clone());
+
+    // Both reads have finished, but neither WAL handle is idle yet.
+    for _ in 0..2 {
+        sqlx::query("SELECT count(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    }
+    entered.acquire_many(2).await.unwrap().forget();
+    assert_eq!((pool.size(), pool.num_idle()), (2, 0));
+
+    // Keep polling the same upgrade while the two readers return separately.
+    let mut upgrade = std::pin::pin!(db.migrate());
+    for _ in 0..2 {
+        if let Ok(early) = timeout(Duration::from_millis(30), &mut upgrade).await {
+            panic!("upgrade finished with a WAL reader still returning: {early:?}");
+        }
+        release.add_permits(1);
+    }
+    assert_eq!(upgrade.await, Ok(()));
+}
+
+#[tokio::test]
+async fn checked_out_wal_reader_cannot_stall_upgrade_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&dir.path().join("held.db")).unwrap();
+    let (db, pool) = fixture(&url).await;
+    let mut reader = pool.acquire().await.unwrap();
+    sqlx::query("SELECT id FROM chats")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), db.migrate())
+        .await
+        .expect("upgrade waited indefinitely for its own reader");
+    assert_eq!(result, Err(Error::UpgradeBusy));
+    reader.close().await.unwrap();
+    db.migrate().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_wal_connection_still_blocks_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = ta_db::sqlite_url(&dir.path().join("reader.db")).unwrap();
+    let (db, _) = fixture(&url).await;
+    let reader = Database::connect(&url).await.unwrap();
+    assert_eq!(db.migrate().await, Err(Error::UpgradeBusy));
+    assert_eq!(
+        reader.capabilities().await.unwrap().revision.as_deref(),
+        Some("021")
+    );
+    reader.close().await;
     db.migrate().await.unwrap();
 }
 
@@ -479,7 +587,7 @@ async fn occupied_wal_archive_stays_at_021() {
         .fetch_one(&mut *snapshot)
         .await
         .unwrap();
-    assert!(db.migrate().await.is_err());
+    assert_eq!(db.migrate().await, Err(Error::UpgradeBusy));
     snapshot.rollback().await.unwrap();
     assert_eq!(
         reader.capabilities().await.unwrap().revision.as_deref(),

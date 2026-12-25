@@ -1,34 +1,10 @@
-use crate::{Integer, decimal};
+use crate::{Integer, decimal, help};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 
-const GUIDE: &str = "GETTING STARTED:
-
-  telegram-archive auth                Authenticate (or use auth --qr)
-  telegram-archive migrate             Create the schema or upgrade it after installation
-  telegram-archive backup              Run one backup
-  telegram-archive schedule            Run continuous scheduled backups
-  telegram-archive list-chats          List archived chats
-  telegram-archive stats               Show backup statistics
-  telegram-archive status              Check archive health
-  telegram-archive check-media         Check files before running with --repair
-  telegram-archive export -o file.json
-  telegram-archive export-chat --chat @name --format html --media photo,video
-  telegram-archive import -p ./export
-  telegram-archive import -p ./chat -c -1001234567890 --merge
-
-LOCAL DEVELOPMENT:
-
-  telegram-archive --data-dir ./data list-chats
-  python -m telegram_archive --data-dir ./data backup
-
-DOCKER USAGE:
-
-  The image upgrades the database on startup and defaults to schedule.
-  Run auth first with the same environment and data volume.";
-
 #[derive(Parser)]
-#[command(name = "telegram-archive", about = "Telegram Archive - Automated Telegram Backup", after_help = GUIDE)]
+#[command(name = "archive-tg", about = "Archive-TG - Automated Telegram Backup")]
 pub struct Cli {
     /// Base data directory (default /data). Sets BACKUP_PATH and SESSION_DIR.
     #[arg(long, value_name = "PATH")]
@@ -116,7 +92,11 @@ pub enum Command {
         chat_id: Integer,
     },
     /// Create or upgrade the database schema to the newest migration
-    Migrate,
+    Migrate {
+        /// Print the current schema revision without starting a migration
+        #[arg(long)]
+        status: bool,
+    },
     /// Merge another archive's accounts into this archive
     #[command(
         long_about = "Copy source accounts, chats, history, media and sync state under new account IDs. The source is read only. Viewer accounts, sessions, share tokens and push subscriptions are excluded. Stop both installs first."
@@ -247,7 +227,6 @@ pub struct Merge {
 }
 
 fn integer(text: &str) -> Result<Integer, &'static str> {
-    // As int(), accept Unicode decimal digits and count them after mapping.
     let text: String = text.trim().chars().map(decimal::ascii).collect();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(&text);
     if digits.bytes().filter(u8::is_ascii_digit).count() > 4300 {
@@ -264,13 +243,14 @@ fn integer(text: &str) -> Result<Integer, &'static str> {
         .map_err(|_| "invalid int value")
 }
 
-fn settings(command: clap::Command) -> clap::Command {
+fn settings(command: clap::Command, export_only: bool) -> clap::Command {
+    let text = help::text(export_only, command.get_name());
     command
         .args_override_self(true)
         .infer_long_args(true)
         .disable_help_subcommand(true)
         .color(clap::ColorChoice::Never)
-        .help_template("usage: {usage}\n\n{about}\n\n{all-args}{after-help}")
+        .override_help(text)
 }
 
 pub(crate) fn parser(export_only: bool) -> clap::Command {
@@ -285,23 +265,70 @@ pub(crate) fn parser(export_only: bool) -> clap::Command {
     } else {
         Cli::command()
     };
-    settings(root).mut_subcommands(settings)
+    settings(root, export_only).mut_subcommands(|cmd| settings(cmd, export_only))
 }
 
 /// Parse the arguments following the program name, without startup side effects.
 /// Help is returned as a clap display request with exit code zero.
 pub fn parse(args: impl IntoIterator<Item = impl Into<OsString>>) -> Result<Cli, clap::Error> {
-    parse_with(false, args)
+    parse_with(false, args).map_err(|failure| failure.error)
+}
+
+// Keep the public clap error (including its kind and typed context) separate
+// from the argparse diagnostic written by the executable.
+pub(crate) struct ParseFailure {
+    pub error: clap::Error,
+    pub message: String,
+}
+
+impl From<clap::Error> for ParseFailure {
+    fn from(error: clap::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            error,
+        }
+    }
 }
 
 pub(crate) fn parse_with(
     export_only: bool,
     args: impl IntoIterator<Item = impl Into<OsString>>,
-) -> Result<Cli, clap::Error> {
+) -> Result<Cli, ParseFailure> {
     let mut root = parser(export_only);
-    let program = OsString::from(root.get_name());
-    let args = normalize(&mut root, args.into_iter().map(Into::into).collect())?;
-    let matches = root.try_get_matches_from(std::iter::once(program).chain(args))?;
+    root.build();
+    let mut scope = Scope {
+        root: &root,
+        cmd: &root,
+        export_only,
+    };
+    let mut extras = Vec::new();
+    let mut argv = vec![OsString::from(root.get_name())];
+    let syntax = scope.normalize(args.into_iter().map(Into::into), &mut extras, &mut argv);
+    // argparse converts each value before consuming the next option. Even
+    // when normalization stopped early, check the completed prefix once.
+    // Required options are checked only after all syntax has been consumed.
+    let parsed = root.clone().try_get_matches_from(argv);
+    if let Err(failure) = syntax {
+        if let Err(error) = parsed
+            && matches!(
+                error.kind(),
+                ErrorKind::InvalidValue | ErrorKind::ValueValidation
+            )
+        {
+            return Err(scope.validation(error));
+        }
+        return Err(failure);
+    }
+    let matches = parsed.map_err(|error| scope.validation(error))?;
+    // argparse checks extras only after help, value parsing and required
+    // options, and always reports them against the top-level parser.
+    if !extras.is_empty() {
+        scope.cmd = &root;
+        return Err(scope.syntax(
+            ErrorKind::UnknownArgument,
+            format!("unrecognized arguments: {}", extras.join(" ")),
+        ));
+    }
     if export_only {
         Ok(Cli {
             data_dir: None,
@@ -311,91 +338,335 @@ pub(crate) fn parse_with(
                 .transpose()?,
         })
     } else {
-        Cli::from_arg_matches(&matches)
+        Ok(Cli::from_arg_matches(&matches)?)
     }
 }
 
-fn is_help(arg: &str) -> bool {
-    matches!(arg, "-h" | "--h" | "--he" | "--hel" | "--help")
+struct Scope<'a> {
+    root: &'a clap::Command,
+    cmd: &'a clap::Command,
+    export_only: bool,
 }
 
-fn matching_option<'a>(cmd: &'a clap::Command, word: &str) -> Option<&'a clap::Arg> {
-    let key = word.split_once('=').map_or(word, |(key, _)| key);
-    if let Some(long) = key.strip_prefix("--") {
-        // Prefer an exact match even when it is also a prefix (--source).
-        return cmd
-            .get_arguments()
-            .filter(|arg| arg.get_long().is_some_and(|name| name.starts_with(long)))
-            .min_by_key(|arg| arg.get_long() != Some(long));
+impl<'a> Scope<'a> {
+    // Python's help table covers only the root and its direct children.
+    // For nested commands, let clap describe the actual command path.
+    fn nested(&self) -> bool {
+        self.cmd.get_name() != self.root.get_name()
+            && self.root.find_subcommand(self.cmd.get_name()).is_none()
     }
-    let short = key.strip_prefix('-')?.chars().next()?;
-    cmd.get_arguments()
-        .find(|arg| arg.get_short() == Some(short))
-}
 
-// argparse treats a value starting with -[.]digit as positional even when
-// it has separators or a nonnumeric suffix. Its \d is any Unicode decimal.
-fn looks_like_option(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix('-') else {
-        return false;
-    };
-    let numeric = rest
-        .strip_prefix('.')
-        .unwrap_or(rest)
-        .starts_with(|c: char| decimal::ascii(c).is_ascii_digit());
-    !rest.is_empty() && !numeric && !value.contains(' ')
-}
-
-// Attach separate values to their options. Clap still checks ambiguity,
-// parses values and enforces required options.
-fn normalize(root: &mut clap::Command, args: Vec<OsString>) -> Result<Vec<OsString>, clap::Error> {
-    let help = args.iter().any(|a| a.to_str().is_some_and(is_help));
-    let mut subcommand: Option<&clap::Command> = None;
-    let mut result = Vec::with_capacity(args.len());
-    let mut tokens = args.into_iter().peekable();
-    while let Some(mut token) = tokens.next() {
-        let word = token.to_str().unwrap_or_default();
-        if is_help(word) {
-            result.push(token);
-            break;
+    fn diagnostic(&self, reason: &str) -> String {
+        if self.nested() {
+            let usage = self.cmd.clone().render_usage().to_string();
+            let usage = usage.replacen("Usage: ", "usage: ", 1);
+            let program = self.cmd.get_bin_name().unwrap_or(self.cmd.get_name());
+            return format!("{usage}\n{program}: error: {reason}");
         }
-        if word == "--" {
-            if subcommand.is_none()
-                && tokens
-                    .peek()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| root.find_subcommand(s).is_some())
+        let text = help::text(self.export_only, self.cmd.get_name());
+        let usage = text.split_once("\n\n").unwrap().0;
+        let program = usage
+            .strip_prefix("usage: ")
+            .unwrap()
+            .split_once(" [-h]")
+            .unwrap()
+            .0;
+        format!("{usage}\n{program}: error: {reason}")
+    }
+
+    fn syntax(&self, kind: ErrorKind, reason: String) -> ParseFailure {
+        ParseFailure {
+            error: clap::Error::raw(kind, &reason),
+            message: self.diagnostic(&reason),
+        }
+    }
+
+    fn validation(&self, error: clap::Error) -> ParseFailure {
+        if self.nested() && error.kind() == ErrorKind::ArgumentConflict {
+            let message = error.to_string().replacen("Usage: ", "usage: ", 1);
+            return ParseFailure { error, message };
+        }
+        let reason = match error.get(ContextKind::InvalidArg) {
+            Some(ContextValue::Strings(names))
+                if error.kind() == ErrorKind::MissingRequiredArgument =>
             {
-                continue;
+                let missing = names
+                    .iter()
+                    .map(|name| self.option_name(name))
+                    .collect::<Vec<_>>();
+                format!(
+                    "the following arguments are required: {}",
+                    missing.join(", ")
+                )
             }
-            return Err(root.error(
-                clap::error::ErrorKind::UnknownArgument,
-                "unrecognized arguments: --",
-            ));
-        }
-        // Descend into nested subcommands too (auth import-telethon).
-        if let Some(sub) = subcommand.unwrap_or(&*root).find_subcommand(word) {
-            subcommand = Some(sub);
-        } else if let Some(arg) = matching_option(subcommand.unwrap_or(root), word) {
-            let separate = !word.contains('=') && (word.starts_with("--") || word.len() == 2);
-            if separate
-                && arg.get_action().takes_values()
-                && let Some(value) = tokens.peek().and_then(|s| s.to_str())
+            Some(ContextValue::String(name))
+                if let Some(ContextValue::String(value)) = error.get(ContextKind::InvalidValue) =>
             {
-                if looks_like_option(value) {
-                    // Let clap diagnose a missing value before any later help.
-                    result.push(token);
-                    result.extend(tokens);
+                let name = self.option_name(name);
+                let reason = match error.get(ContextKind::ValidValue) {
+                    Some(ContextValue::Strings(values)) if !values.is_empty() => {
+                        invalid_choice(value, values.iter().map(String::as_str))
+                    }
+                    _ => format!("invalid int value: {}", quoted(value)),
+                };
+                format!("argument {name}: {reason}")
+            }
+            _ => return error.into(),
+        };
+        ParseFailure {
+            error,
+            message: self.diagnostic(&reason),
+        }
+    }
+
+    fn option_name(&self, rendered: &str) -> String {
+        self.cmd
+            .get_arguments()
+            .find(|arg| arg.to_string() == rendered)
+            .map(label)
+            .unwrap_or_else(|| rendered.to_owned())
+    }
+
+    fn matching_option(&self, word: &str) -> Result<Option<&'a clap::Arg>, ParseFailure> {
+        let key = word.split_once('=').map_or(word, |(key, _)| key);
+        if let Some(long) = key.strip_prefix("--") {
+            let mut matches = Vec::new();
+            for arg in self.cmd.get_arguments() {
+                if let Some(name) = arg.get_long() {
+                    if name == long {
+                        return Ok(Some(arg));
+                    }
+                    if name.starts_with(long) {
+                        matches.push(arg);
+                    }
+                }
+            }
+            if matches.len() > 1 {
+                let choices = matches
+                    .iter()
+                    .map(|arg| format!("--{}", arg.get_long().unwrap()))
+                    .collect::<Vec<_>>();
+                return Err(self.syntax(
+                    ErrorKind::UnknownArgument,
+                    format!(
+                        "ambiguous option: {word} could match {}",
+                        choices.join(", ")
+                    ),
+                ));
+            }
+            return Ok(matches.pop());
+        }
+        Ok(self
+            .cmd
+            .get_arguments()
+            .find(|arg| arg.get_short().is_some_and(|c| key[1..].starts_with(c))))
+    }
+
+    /// Walk a short-flag cluster such as `-hoout` the way argparse does.
+    /// An unknown letter ends it, and a value option takes the rest of the
+    /// token or the next one. True when it holds help and parses cleanly.
+    fn cluster_asks_for_help(
+        &self,
+        first: &clap::Arg,
+        mut rest: &str,
+        next: Option<&OsString>,
+    ) -> Result<bool, ParseFailure> {
+        let mut help = first.get_long() == Some("help");
+        while let Some(c) = rest.chars().next() {
+            let Some(arg) = self
+                .cmd
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(c))
+            else {
+                break;
+            };
+            rest = &rest[c.len_utf8()..];
+            if arg.get_action().takes_values() {
+                if rest.is_empty()
+                    && next.is_none_or(|v| self.looks_like_option(&v.to_string_lossy()))
+                {
+                    return Err(self.syntax(
+                        ErrorKind::InvalidValue,
+                        format!("argument {}: expected one argument", label(arg)),
+                    ));
+                }
+                break;
+            }
+            help |= arg.get_long() == Some("help");
+        }
+        Ok(help)
+    }
+
+    fn looks_like_option(&self, value: &str) -> bool {
+        let Some(rest) = value.strip_prefix('-') else {
+            return false;
+        };
+        // argparse treats -[.]digit as positional even with a suffix.
+        let numeric = rest
+            .strip_prefix('.')
+            .unwrap_or(rest)
+            .starts_with(|c: char| decimal::ascii(c).is_ascii_digit());
+        let key = value.split_once('=').map_or(value, |(key, _)| key);
+        // argparse recognizes an attached short value before checking for
+        // spaces in an otherwise unknown option (e.g. "-omy file.json").
+        !rest.is_empty()
+            && !numeric
+            && (!key.contains(' ')
+                || self.cmd.get_arguments().any(|arg| {
+                    arg.get_action().takes_values()
+                        && arg.get_short().is_some_and(|c| rest.starts_with(c))
+                }))
+    }
+
+    // Attach values so clap accepts negative IDs, paths and other values
+    // with argparse's token boundaries. Leave type checks to clap.
+    fn normalize(
+        &mut self,
+        args: impl Iterator<Item = OsString>,
+        extras: &mut Vec<String>,
+        result: &mut Vec<OsString>,
+    ) -> Result<(), ParseFailure> {
+        let mut invalid_paths = Vec::<(&str, usize, OsString)>::new();
+        let mut tokens = args.peekable();
+        while let Some(mut token) = tokens.next() {
+            let root = self.cmd.get_name() == self.root.get_name();
+            let after_separator = token == "--";
+            if after_separator {
+                if !root || tokens.peek().is_none() {
+                    extras.push("--".into());
+                    extras.extend(tokens.map(|v| v.to_string_lossy().into_owned()));
                     break;
                 }
-                token.push("=");
-                token.push(tokens.next().unwrap());
+                token = tokens.next().unwrap();
             }
-        } else if help && (word.starts_with('-') || subcommand.is_some()) {
-            // argparse checks leftover arguments only after processing help.
-            continue;
+            let word = token.to_string_lossy();
+            if !after_separator && self.looks_like_option(&word) {
+                let Some(arg) = self.matching_option(&word)? else {
+                    extras.push(word.into_owned());
+                    continue;
+                };
+                let separate = !word.contains('=') && (word.starts_with("--") || word.len() == 2);
+                if arg.get_action().takes_values() {
+                    if separate {
+                        if tokens
+                            .peek()
+                            .is_none_or(|v| self.looks_like_option(&v.to_string_lossy()))
+                        {
+                            return Err(self.syntax(
+                                ErrorKind::InvalidValue,
+                                format!("argument {}: expected one argument", label(arg)),
+                            ));
+                        }
+                        token.push("=");
+                        token.push(tokens.next().unwrap());
+                    }
+                    // An unused path need not fit the public String fields.
+                    // Keep the original bytes for clap to reject if the path
+                    // survives. Never substitute a lossy filesystem target.
+                    if let Some(
+                        name @ ("data-dir" | "output" | "path" | "source" | "source-media"),
+                    ) = arg.get_long()
+                    {
+                        invalid_paths.retain(|(key, ..)| *key != name);
+                        if token.to_str().is_none() {
+                            invalid_paths.push((name, result.len(), token));
+                            continue;
+                        }
+                    }
+                } else if !word.starts_with("--")
+                    && word.len() > 2
+                    && !word[2..].starts_with('=')
+                    && self.cluster_asks_for_help(arg, &word[2..], tokens.peek())?
+                {
+                    // argparse reads the rest of a short flag's token as more
+                    // short options: -hoout=path is -h -o out=path.
+                    result.push("--help".into());
+                    return Ok(());
+                } else if let Some((_, value)) = word.split_once('=') {
+                    return Err(self.syntax(
+                        ErrorKind::TooManyValues,
+                        format!(
+                            "argument {}: ignored explicit argument {}",
+                            label(arg),
+                            quoted(value)
+                        ),
+                    ));
+                } else if arg.get_long() == Some("help") {
+                    result.push("--help".into());
+                    return Ok(());
+                }
+            } else if root {
+                self.cmd = self.root.find_subcommand(word.as_ref()).ok_or_else(|| {
+                    let name = if self.export_only {
+                        "command"
+                    } else {
+                        "<command>"
+                    };
+                    let choice = invalid_choice(
+                        &word,
+                        self.root
+                            .get_subcommands()
+                            .map(clap::Command::get_name)
+                            .chain(
+                                ["config", "viewer"]
+                                    .into_iter()
+                                    .filter(|_| !self.export_only),
+                            ),
+                    );
+                    self.syntax(
+                        ErrorKind::InvalidSubcommand,
+                        format!("argument {name}: {choice}"),
+                    )
+                })?;
+            } else if let Some(child) = self.cmd.find_subcommand(word.as_ref()) {
+                self.cmd = child;
+            } else {
+                extras.push(word.into_owned());
+                continue;
+            }
+            result.push(token);
         }
-        result.push(token);
+        // Restore in reverse order so each original insertion index stays valid.
+        for (_, index, token) in invalid_paths.into_iter().rev() {
+            result.insert(index, token);
+        }
+        Ok(())
     }
-    Ok(result)
+}
+
+fn label(arg: &clap::Arg) -> String {
+    let short = arg
+        .get_short()
+        .map_or_else(String::new, |c| format!("-{c}/"));
+    format!("{short}--{}", arg.get_long().unwrap())
+}
+
+fn invalid_choice<'a>(value: &str, choices: impl Iterator<Item = &'a str>) -> String {
+    let choices = choices.map(quoted).collect::<Vec<_>>().join(", ");
+    format!("invalid choice: {} (choose from {choices})", quoted(value))
+}
+
+fn quoted(value: &str) -> String {
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut result = String::from(quote);
+    for c in value.chars() {
+        match c {
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            '\\' => result.push_str("\\\\"),
+            c if c == quote => {
+                result.push('\\');
+                result.push(c);
+            }
+            c if c.is_control() => result.push_str(&format!("\\x{:02x}", c as u32)),
+            c => result.push(c),
+        }
+    }
+    result.push(quote);
+    result
 }

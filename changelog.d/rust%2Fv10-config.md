@@ -1,0 +1,1 @@
+- Read the viewer settings through the same loader as the backup, and accept the decimal digits Python accepts in numeric settings and chat IDs.

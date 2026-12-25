@@ -18,7 +18,7 @@ The viewer has three panes:
 - The **chat pane** in the middle shows the messages of the open chat.
 - The **info panel** on the right opens when you click the chat's name or the chat information button in the chat header.
 
-The viewer only reads the archive. It never contacts Telegram. The interface is in English only.
+The viewer only reads the archive. It never contacts Telegram. The interface is in English, Arabic, Spanish, Simplified Chinese and Traditional Chinese. See [Main menu](#main-menu).
 
 `VIEWER_TIMEZONE` sets the time zone for every time the viewer shows. It defaults to `Europe/Madrid`. If the zone name is unknown, the viewer logs a warning and uses UTC.
 
@@ -55,7 +55,7 @@ Chats load 50 at a time. Scroll down and the next 50 load. Each row shows the ch
 
 The preview shows only what you could open in the chat: a viewer limited to some accounts or chats, a share link and a login without downloads see the preview of the chats they can open. A chat with no message to show keeps the line it had before 9.0: a group or a channel shows what kind of chat it is and its member count, for example `group · 24 members`, and a private chat shows the person's username, or `private chat` when there is none. On every other row that line is the tooltip of the preview, and the info panel shows the member count or the kind of chat under the chat's name. A group's username and the chat's Telegram id are in the info panel.
 
-When you can see more than one Telegram account, each row carries a tag with the account's label, in the style of Telegram's folder tags: each account keeps its own colour. The chat header names the account after the member count. In a group or channel that more than one archived account holds or writes in, a message from one of those accounts names it before its time, in the colour of its tag. A private chat between two archived accounts is one row per account, each drawn from that account's side, as in the Telegram apps. See [Multiple accounts](../configuration/multiple-accounts.md).
+When you can see more than one Telegram account, each row carries a tag with the account's label, in the style of Telegram's folder tags: each account keeps its own colour. A chat held by several accounts shows the first account's badge plus a `+N` count; the other account names are in the tooltip. The chat header names the account after the member count. In a group or channel that more than one archived account holds or writes in, a message from one of those accounts names it before its time, in the colour of its tag. A private chat between two archived accounts is one row per account, each drawn from that account's side, as in the Telegram apps. See [Multiple accounts](../configuration/multiple-accounts.md).
 
 ![The chat list with a tag per account](../images/screenshots/chat-list-desktop.png)
 
@@ -141,7 +141,7 @@ Photos, videos and GIFs take the size Telegram Desktop gives them. The picture i
 
 The box comes from the size the archive stored with the file, so the chat does not move while pictures load. A picture that would lose more than a quarter of its height to fill its box, or any of its width, is drawn whole on a plain tint instead of cut: a panorama, or a small picture in a 200 px bubble. A photo stored without its size, which releases before 7.32.0 did for photos from the full pass, shows a 4:3 box until the file loads, and then takes its real shape; [`check-media --repair`](../reference/cli.md#check-media) stores the size from the file. An album is 400 px wide.
 
-- **Round videos** play in place as a circle, muted, while they are on screen. Click one to turn the sound on or off. They never open in the lightbox.
+- **Round videos** play in place in the chat as a circle, muted, while they are on screen. Click one to turn the sound on or off. From Shared media, a round video tile opens in the lightbox.
 - **GIFs** loop while they are on screen and pause when you scroll away.
 - **Stickers** show at Telegram's size, at most 200 px wide and 192 px tall, with no bubble. A `.webp` sticker is a picture. An animated sticker (`.tgs`) and a video sticker (`.webm`) loop while they are on screen and stop when you scroll away, as in the Telegram apps. At most four animated stickers play at once. The newest to come into view play first, and the others hold still until one stops. Click, tap or hover a sticker that holds still to play it, or focus it and press Enter. With reduced motion turned on in your system, stickers hold their first frame and a click plays one once. Safari and every browser on iPhone and iPad cannot draw the clear background of a video sticker, so there it shows the text "Video sticker". An animated sticker in a browser too old to unpack it shows "Animated sticker". When your login may download files, that text is a link that downloads the sticker.
 - **Polls and quizzes** show each answer with a percentage bar and the total votes, as the archive last saw them. A closed poll reads **Final results**. When the votes differ from the first capture, a quiet "updated" and the time the archive saw them follow the poll's kind; hover it for the full date. The first capture is kept.
@@ -235,7 +235,7 @@ To see every edited message of a chat, open **More actions** and choose **Edited
 
 === "The menu"
 
-    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Export chat and Expand all transcripts](../images/screenshots/edited-menu.png)
+    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Copy chat link, Export chat and Expand all transcripts](../images/screenshots/edited-menu.png)
 
 ### Deleted messages
 
@@ -249,7 +249,7 @@ On a photo with nothing else, the header rides the top corner of the picture. An
 
 === "Telegram Day"
 
-    ![A folded deleted message above an opened deleted photo that reads "Deleted · 10:38" at its head](../images/screenshots/chat-deleted.png)
+    ![A folded deleted message above an opened deleted photo that reads "Deleted · 03:06" at its head](../images/screenshots/chat-deleted.png)
 
 === "Telegram Night"
 
@@ -257,13 +257,13 @@ On a photo with nothing else, the header rides the top corner of the picture. An
 
 === "Phone"
 
-    ![The deleted messages on a phone](../images/screenshots/chat-deleted-mobile.png){ width="300" }
+    ![A deleted message on a phone, opened to show its text](../images/screenshots/chat-deleted-mobile.png){ width="300" }
 
 To see every deletion of a chat, open **More actions**, the three dots in the chat header, and choose **Deleted messages**. The item shows the chat's count and is hidden when the chat has none. It opens the chat search in a **Deleted only** mode: the chat shows only its deleted messages, open, with their days, and the search field narrows them further. Each one has **Show in chat**, which leaves the mode and goes to the message in the chat around it. The pressed **Deleted only** chip under the header removes the filter; the search's close button and <kbd>Esc</kbd> leave too. On a phone, the **Deleted messages** row of the chat's info panel does the same.
 
 === "The menu"
 
-    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Export chat and Expand all transcripts](../images/screenshots/deleted-menu.png)
+    ![More actions with Deleted messages and Edited messages, each with its count, then What changed in this chat, Copy chat link, Export chat and Expand all transcripts](../images/screenshots/deleted-menu.png)
 
 === "Deleted only"
 
@@ -305,9 +305,11 @@ At the top of the loaded history the pane says "Nothing older in the archive", a
 
 ### Links to a message
 
-Every message has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. The viewer takes the link out of the address bar as the page loads. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
+An open chat writes `?chat=<ref>` to the address bar (and `&msg=<id>` while on an opened message link), so reloading or sharing the URL returns to that chat. To copy the chat's address, open **More actions** in the chat header and click **Copy chat link**. On a phone, copy the link from the address bar, without `&msg=...` if it has one.
 
-To get the link, select the message with the info panel open, or open the sender's details, and click **Copy message link**. A notice says "Link copied". On a plain `http` address the browser does not allow copying, so the link appears in the notice instead.
+Every message also has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
+
+To get a message link, select the message with the info panel open, or open the sender's details, and click **Copy message link**. A notice says "Link copied". On a plain `http` address the browser does not allow copying, so the link appears in the notice instead.
 
 The link names the chat by its chat ref, not its Telegram chat id. A chat ref is a random 22-character handle that never changes.
 
@@ -333,7 +335,7 @@ Items load 50 at a time, and the next 50 load as you reach the end. A **Load mor
 
 A photo or video whose message was deleted in Telegram carries a dark pill in its tile's bottom left corner, the same pill a photo's time uses in the chat, with a trash and the word "deleted". Small tiles show the trash alone. Hover the tile to see when it was deleted.
 
-Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile jumps to its message. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan, as far as its edges. While a picture is zoomed on a phone, a tap on its sides does not move to the next item. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
+Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile opens in the lightbox like other videos, so the counter matches the **Photos & Videos** tab total; **Show in chat** goes to its message. In the chat itself, round videos still play in place. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan, as far as its edges. While a picture is zoomed on a phone, a tap on its sides does not move to the next item. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
 
 How thumbnails are made and cached is on [Media downloads](../configuration/media.md).
 
@@ -388,9 +390,24 @@ The master login also sees each file's **Archive path** with a copy button. Othe
 
 ### Open and Show in folder
 
-Two more buttons, **Open** and **Show in folder**, appear for the master login when the viewer host sets `MEDIA_OPEN_CMD` or `MEDIA_OPEN_PATH_CMD`. Use them only when the viewer runs directly on your own computer, outside Docker.
+Both buttons are optional and only appear for the master login. Use them only when the viewer runs directly on your own computer, outside Docker. Pass each command explicitly to the viewer in its environment. The stock Compose file does not pass these settings through.
 
-Each variable holds a shell command. The viewer replaces `%PATH%`, `%DIR%` and `%FILENAME%` with the shell-quoted file path, its folder and its name. **Open** only accepts images, videos, audio and PDF files.
+- `MEDIA_OPEN_CMD` enables **Open** for images, videos, audio and PDF files.
+- `MEDIA_OPEN_PATH_CMD` enables **Show in folder** for any file type.
+
+The viewer runs the command with `/bin/sh -c` on Unix or `cmd /d /v:on /c` on Windows. It passes file names through environment variables. Each placeholder becomes a reference to the corresponding variable in the command.
+
+| Placeholder | Environment variable | Value |
+| --- | --- | --- |
+| `%PATH%` | `TA_OPEN_PATH` | Full file path |
+| `%DIR%` | `TA_OPEN_DIR` | Folder that contains the file |
+| `%FILENAME%` | `TA_OPEN_FILENAME` | File name without the folder |
+
+Pass each placeholder as a file argument, as in `xdg-open %PATH%` or `explorer.exe /select,"%PATH%"`. Only path characters and quotes can share a word with a placeholder. The viewer rejects pipes in commands with placeholders and redirects that use a placeholder as the target.
+
+At startup, the viewer checks for commands that could run a file name as code. It rejects a placeholder as the program name, as code for an option such as `-c` or `/c`, or as an argument to `eval`. The viewer logs the reason at startup and the button returns an error.
+
+The check cannot catch every way a program might treat a file name as code. For more complex commands, call your own script and have it read the environment variables directly.
 
 ```bash
 # macOS example for a native run
@@ -516,6 +533,7 @@ Below 768 px wide, the layout changes:
 - The info panel covers the whole screen.
 - A long press opens the same message actions as the desktop right-click, as a bottom sheet.
 - Header buttons get 44 px touch targets, and the menus and dialogs open as bottom sheets.
+- The main menu adds an **Install app** row that opens the browser's install prompt, or shows the **Share -> Add to Home Screen** hint when the browser does not offer one.
 - The resize handles are hidden.
 
 === "Chat list"

@@ -187,6 +187,131 @@ async fn every_schema_version_and_data_center_keeps_the_key_and_route() {
 }
 
 #[tokio::test]
+async fn cached_whitelist_peers_survive_without_channel_checkpoints() {
+    for head in [
+        "INSERT INTO update_state VALUES (0, 1, 0, 0, 0)",
+        "INSERT INTO update_state VALUES (0, 0, 0, 0, 0)",
+        "DROP TABLE update_state",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("acct.session");
+        let key = random_key();
+        let mut db = telethon(
+            &source,
+            Fixture {
+                version: 8,
+                dc: 2,
+                address: "149.154.167.51",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(head))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO entities (id, hash) VALUES
+             (123456789, -111), (-1001234567890, 222), (-100555, 333),
+             (456, 0), (789, 'invalid'), (-321, 0), (0, 444);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        let dir = root.path().join("acct");
+        import(&source, &dir).await.unwrap();
+        let (_, _, state, store) = native(&dir).await;
+        assert!(state.channels.is_empty());
+        for (id, hash) in [
+            (PeerId::user(123456789), -111),
+            (PeerId::channel(1234567890), 222),
+            (PeerId::channel(555), 333),
+        ] {
+            let peer = store.peer_ref(id.unwrap()).await.unwrap();
+            assert_eq!(
+                peer.map(|p| p.auth.hash()),
+                Some(hash),
+                "cached whitelist hash missing"
+            );
+        }
+        assert!(
+            store
+                .peer_ref(PeerId::chat(321).unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for id in [456, 789] {
+            assert!(
+                store
+                    .peer(PeerId::user(id).unwrap())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_names_of_a_session_file_are_kept() {
+    let mut db = connect(Path::new(":memory:")).await;
+    assert!(known_names(&mut db).await.is_err());
+    sqlx::raw_sql(
+        "CREATE TABLE entities (id INTEGER PRIMARY KEY, hash INTEGER NOT NULL,
+                                username TEXT, phone INTEGER, name TEXT, date INTEGER);
+         INSERT INTO entities VALUES (0, 42, NULL, NULL, NULL, 1),
+                                     (5, 1, 'sample', NULL, 'Sample Person', 1),
+                                     (6, 2, 'only_username', NULL, NULL, 1),
+                                     (7, 3, NULL, NULL, NULL, 1),
+                                     (-9, 0, NULL, NULL, 'Group', 1),
+                                     (-100555, 4, NULL, NULL, 'Old mark', 1),
+                                     (-1000000000008, 5, NULL, NULL, 'Channel', 1);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let names = BTreeMap::from_iter(known_names(&mut db).await.unwrap());
+    let expected = [
+        (-1_000_000_000_008, "Channel"),
+        (-9, "Group"),
+        (5, "Sample Person"),
+        (6, "only_username"),
+    ];
+    assert_eq!(names, expected.map(|(id, n)| (id, n.to_owned())).into());
+}
+
+#[tokio::test]
+async fn long_legacy_channel_marks_keep_the_modern_hash_when_both_exist() {
+    let mut db = connect(Path::new(":memory:")).await;
+    sqlx::raw_sql(
+        "CREATE TABLE entities (id INTEGER PRIMARY KEY, hash INTEGER);
+         INSERT INTO entities VALUES (-10012345678901, 111),
+                                     (-10012345678902, 222),
+                                     (-1012345678902, 333);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let peers: HashMap<_, _> = entities(&mut db)
+        .await
+        .into_iter()
+        .map(|p| (p.id(), p.auth().unwrap().hash()))
+        .collect();
+    assert_eq!(
+        peers.get(&PeerId::channel(12345678901).unwrap()),
+        Some(&111),
+        "long legacy mark missing"
+    );
+    assert_eq!(
+        peers.get(&PeerId::channel(12345678902).unwrap()),
+        Some(&333)
+    );
+}
+
+#[tokio::test]
 async fn update_state_and_channel_hashes_carry_over() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("acct.session");
@@ -282,6 +407,41 @@ async fn an_account_head_of_zero_takes_a_fresh_baseline() {
 }
 
 #[tokio::test]
+async fn refuses_hot_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("archive");
+    let [live, backup, _] = telethon_files(&dir);
+    fs81_session(&live, &random_key()).await;
+    fs::copy(&live, backup).unwrap();
+    let journal = root.path().join("archive.session-journal");
+    fs::write(&journal, b"pending rollback").unwrap();
+
+    let err = import_if_missing(&dir).await.map(|_| ()).unwrap_err();
+    let message = err.to_string();
+    assert!(!message.starts_with("invalid"), "{message}");
+    assert!(message.contains("-journal"), "{message}");
+    assert!(message.contains("start and stop 9.x once"), "{message}");
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&journal).unwrap(), b"pending rollback");
+
+    // An empty journal is safe, but its disappearance during import is a change.
+    fs::write(&journal, []).unwrap();
+    let staged = stage_if_missing(&dir, std::future::pending())
+        .await
+        .unwrap()
+        .unwrap();
+    fs::remove_file(&journal).unwrap();
+    assert!(matches!(
+        staged.publish(),
+        Err(Error::SessionInUse(CHANGED))
+    ));
+    assert!(!dir.exists());
+
+    fs::write(&journal, []).unwrap();
+    assert!(import_if_missing(&dir).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_closes() {
     let root = tempfile::tempdir().unwrap();
     let sessions = root.path().join("session");
@@ -312,10 +472,9 @@ async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_cl
     );
     let dir = sessions.join("telegram_backup");
     // The log means the writer still has the file open: nothing is copied.
-    assert!(matches!(
-        import_if_missing(&dir).await,
-        Err(Error::Invalid(WAL_PRESENT))
-    ));
+    let error = import_if_missing(&dir).await.unwrap_err();
+    assert!(!error.to_string().starts_with("invalid"), "{error}");
+    assert!(matches!(error, Error::SessionInUse(WAL_PRESENT)));
     assert!(!dir.exists());
     assert_eq!(listing(&sessions), before);
     // The writer closes: SQLite folds the log into the file and removes it.
@@ -330,7 +489,10 @@ async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_cl
     let names: Vec<_> = fs::read_dir(&sessions)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|n| !n.to_string_lossy().starts_with("telegram_backup.session") && n != LOCK_FILE)
+        .filter(|n| {
+            !n.to_string_lossy().starts_with("telegram_backup.session")
+                && !fs81_is_lock(Path::new(n))
+        })
         .collect();
     assert_eq!(names, ["telegram_backup"]);
 }
@@ -427,7 +589,7 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
     fs::write(&main, b"").unwrap();
     assert!(matches!(
         import_if_missing(&dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     assert!(!dir.exists());
     // Only logged-out files: resume reports that a login is needed.
@@ -452,10 +614,10 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
         Err(Error::Unauthorized)
     ));
     assert!(!dir.exists());
-    assert!(matches!(
-        crate::Account::resume(&dir, crate::Options::new(1), "15550100").await,
-        Err(Error::Unauthorized)
-    ));
+    let error = crate::Account::resume(&dir, crate::Options::new(1), "15550100")
+        .await
+        .err();
+    assert!(matches!(error, Some(Error::Unauthorized)), "{error:?}");
     assert!(!dir.exists());
 }
 
@@ -498,7 +660,10 @@ async fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup()
     DURING_COPY.with(|hook| *hook.borrow_mut() = Some(append));
     let result = import_if_missing(&dir).await;
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
-    assert!(matches!(result, Err(Error::Invalid(CHANGED))), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::SessionInUse(CHANGED))),
+        "{result:?}"
+    );
     assert!(!dir.exists());
 }
 
@@ -670,54 +835,14 @@ fn a_test_session_on_ipv6_keeps_only_test_routes() {
         port: 443,
         auth_key: Zeroizing::new([7; 256]),
         state: None,
-        channels: vec![],
+        peers: vec![],
+        names: vec![],
     });
     assert_eq!(options.len(), 3);
     assert_eq!(options[&2].ipv6, SocketAddrV6::new(address, 443, 0, 0));
     assert_eq!(options[&2].ipv4, v4(149, 154, 167, 40));
     assert_eq!(options[&1].ipv4, v4(149, 154, 175, 10));
     assert!(options[&2].auth_key.is_some() && options[&1].auth_key.is_none());
-}
-
-#[tokio::test]
-async fn a_discarded_store_leaves_its_path_while_still_locked() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("store");
-    let held = store::open(&dir, true).await.unwrap();
-    let moved = discard(&dir).unwrap();
-    // Nothing is left at the path for another start to open.
-    assert!(!dir.exists());
-    let inside = moved.path().join("store");
-    assert!(inside.is_dir());
-    // The moved store is still locked by this process.
-    assert!(store::open(&inside, false).await.is_err());
-    drop(held);
-    drop(store::open(&inside, false).await.unwrap());
-    drop(moved);
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_failed_discard_moves_nothing_and_reports_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    let parent = root.path().join("sessions");
-    fs::create_dir(&parent).unwrap();
-    let dir = parent.join("store");
-    drop(store::open(&dir, true).await.unwrap());
-    // No room for the private holder beside the store.
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
-    if fs::create_dir(parent.join("probe")).is_ok() {
-        // Root ignores the mode, so this failure cannot be staged here.
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        return;
-    }
-    let result = discard(&dir);
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(result.is_err());
-    assert!(dir.is_dir());
-    drop(store::open(&dir, false).await.unwrap());
 }
 
 #[cfg(unix)]
@@ -828,7 +953,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     fs::write(&source, b"not a database").unwrap();
     assert!(matches!(
         import(&source, &dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     fs::remove_file(&source).unwrap();
     // A key of the wrong length.
@@ -848,7 +973,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     .unwrap();
     assert!(matches!(
         import(&source, &dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     fs::remove_file(&source).unwrap();
     // Two keyed rows leave the account ambiguous.
@@ -871,7 +996,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     db.close().await.unwrap();
     assert!(matches!(
         import(&source, &dir).await,
-        Err(Error::Invalid(_))
+        Err(Error::InvalidSession(_))
     ));
     fs::remove_file(&source).unwrap();
     // A bad address or port.
@@ -896,7 +1021,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
         .unwrap();
         assert!(matches!(
             import(&source, &dir).await,
-            Err(Error::Invalid(_))
+            Err(Error::InvalidSession(_))
         ));
         fs::remove_file(&source).unwrap();
     }
@@ -924,7 +1049,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     let names: Vec<_> = fs::read_dir(root.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|n| n != LOCK_FILE)
+        .filter(|n| !fs81_is_lock(Path::new(n)))
         .collect();
     assert_eq!(names, ["source.session"]);
 }
@@ -1006,7 +1131,7 @@ use crate::tl;
 /// A loopback data center that knows only the imported key. It decrypts each
 /// MTProto 2.0 packet with that key and answers the calls a resume makes, so
 /// the test proves the client reuses the key instead of logging in again.
-mod mock {
+pub(crate) mod mock {
     use super::*;
     use crate::tl::{Identifiable, Serializable};
     use grammers_mtproto::{
@@ -1026,7 +1151,7 @@ mod mock {
     const INVOKE_WITH_LAYER: u32 = 0xda9b0d0d;
 
     #[derive(Default)]
-    pub(super) struct Seen {
+    pub(crate) struct Seen {
         /// TCP connections accepted, counted before any byte is read.
         pub connections: usize,
         pub key_ids: Vec<u64>,
@@ -1036,15 +1161,38 @@ mod mock {
     }
 
     #[derive(Clone)]
-    pub(super) enum Reply {
+    pub(crate) enum Reply {
         Authorized {
             phone: &'static str,
         },
         /// The key is known but its login was ended (Settings > Devices).
         Revoked,
+        /// As `Authorized`, but the first identity check is held: the mock
+        /// signals `held`, then answers only once `release` is notified.
+        HoldFirst {
+            phone: &'static str,
+            first: Arc<std::sync::atomic::AtomicBool>,
+            held: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        },
     }
 
-    pub(super) async fn start(key: [u8; 256], reply: Reply) -> (u16, Arc<Mutex<Seen>>) {
+    /// A `HoldFirst` reply, with its `held` and `release` signals.
+    pub(crate) fn hold_first(
+        phone: &'static str,
+    ) -> (Reply, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let held = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reply = Reply::HoldFirst {
+            phone,
+            first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            held: held.clone(),
+            release: release.clone(),
+        };
+        (reply, held, release)
+    }
+
+    pub(crate) async fn start(key: [u8; 256], reply: Reply) -> (u16, Arc<Mutex<Seen>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -1268,6 +1416,21 @@ mod mock {
                                     Reply::Authorized { phone },
                                     tl::functions::users::GetUsers::CONSTRUCTOR_ID,
                                 ) => me(phone),
+                                (
+                                    Reply::HoldFirst {
+                                        phone,
+                                        first,
+                                        held,
+                                        release,
+                                    },
+                                    tl::functions::users::GetUsers::CONSTRUCTOR_ID,
+                                ) => {
+                                    if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                        held.notify_one();
+                                        release.notified().await;
+                                    }
+                                    me(phone)
+                                }
                                 (_, tl::functions::updates::GetState::CONSTRUCTOR_ID) => {
                                     tl::enums::updates::State::State(tl::types::updates::State {
                                         pts: 77,
@@ -1423,6 +1586,62 @@ async fn an_imported_session_resumes_against_a_data_center_that_knows_only_its_k
     assert_eq!(seen.lock().unwrap().plain, 0);
 }
 
+fn resumes(retries: u32) -> crate::Options {
+    let mut options = crate::Options::new(1);
+    options.retry = crate::Retry::quick(retries, std::time::Duration::from_millis(10));
+    options
+}
+
+/// `import-session` checks no login, so the first start does. An "unknown key"
+/// answer there must not cost the imported key.
+#[tokio::test]
+async fn an_unknown_key_answer_at_the_first_start_keeps_the_imported_login() {
+    const PHONE: &str = "15550100";
+    let root = tempfile::tempdir().unwrap();
+    for (name, answers) in [("once", 1), ("always", 3)] {
+        let key = random_key();
+        let (port, seen) = mock::start(key, mock::Reply::Authorized { phone: PHONE }).await;
+        let dir = mock_session(root.path(), name, port, &key, None).await;
+        import(&telethon_files(&dir)[0], &dir).await.unwrap();
+        crate::NEW_KEYS.set(vec![[9; 256]; answers]);
+        let first = crate::Account::resume(&dir, resumes(2), PHONE).await;
+        assert!(crate::NEW_KEYS.take().is_empty(), "{name}");
+        match first {
+            Ok(account) => {
+                assert_eq!(answers, 1);
+                account.shutdown_and_close().await.unwrap();
+            }
+            Err(e) => assert!(
+                answers == 3 && matches!(e, Error::Disconnected),
+                "{name}: {e:?}"
+            ),
+        }
+        let (home, dcs, _, store) = native(&store_dir(&dir)).await;
+        assert!(dcs[&home].auth_key == Some(key), "{name}");
+        store.close().await.unwrap();
+        let next = crate::Account::resume(&dir, resumes(0), PHONE).await;
+        next.unwrap().shutdown_and_close().await.unwrap();
+        assert_eq!(seen.lock().unwrap().plain, 0);
+    }
+}
+
+/// The automatic import tries the login before it publishes the store. One
+/// "unknown key" answer in that trial is retried, not reported as logged out.
+#[tokio::test]
+async fn an_unknown_key_answer_in_the_trial_of_an_import_is_tried_again() {
+    const PHONE: &str = "15550100";
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, _) = mock::start(key, mock::Reply::Authorized { phone: PHONE }).await;
+    let dir = mock_session(root.path(), "trial", port, &key, None).await;
+    crate::NEW_KEYS.set(vec![[9; 256]]);
+    let account = crate::Account::resume(&dir, resumes(1), PHONE).await;
+    assert!(crate::NEW_KEYS.take().is_empty());
+    account.unwrap().shutdown_and_close().await.unwrap();
+    let (home, dcs, ..) = native(&store_dir(&dir)).await;
+    assert!(dcs[&home].auth_key == Some(key));
+}
+
 // ---- firststart81: first start against a WAL-only 9.x writer, a wrong
 // phone with a failed discard, and a second start inside the discard ----
 // Synthetic data only: random keys, the loopback mock data center above, and
@@ -1432,14 +1651,23 @@ type Fs81Entry = (PathBuf, Option<Vec<u8>>, std::time::SystemTime);
 
 /// Every entry under `root`, recursively: (relative path, bytes or None for a
 /// directory, mtime). Detects any created, removed or modified file.
-/// The session lock file: an import creates it and never deletes it, as 9.x
-/// does. The lock tests check it on their own.
+/// The session lock file and the v10 queue lock beside it: an import creates
+/// them and never deletes them, as 9.x does its lock. The lock tests check
+/// them on their own.
 fn fs81_is_lock(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == LOCK_FILE)
+    path.file_name()
+        .is_some_and(|n| n == LOCK_FILE || n == IMPORT_LOCK_FILE)
 }
 
 fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<Fs81Entry>) {
+    fs81_tree_unread(root, &[])
+}
+
+/// Like [fs81_tree], but never opens the named files. A live writer holds
+/// byte-range locks on its `-wal` and `-shm`, and Windows refuses to read
+/// locked bytes.
+fn fs81_tree_unread(root: &Path, unread: &[&str]) -> Vec<Fs81Entry> {
+    fn walk(base: &Path, dir: &Path, unread: &[&str], out: &mut Vec<Fs81Entry>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if fs81_is_lock(&path) {
@@ -1447,9 +1675,12 @@ fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
             }
             let meta = path.symlink_metadata().unwrap();
             let rel = path.strip_prefix(base).unwrap().to_owned();
+            if unread.iter().any(|f| rel == Path::new(f)) {
+                continue;
+            }
             if meta.is_dir() {
                 out.push((rel, None, meta.modified().unwrap()));
-                walk(base, &path, out);
+                walk(base, &path, unread, out);
             } else {
                 out.push((
                     rel,
@@ -1460,34 +1691,47 @@ fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
         }
     }
     let mut out = Vec::new();
-    walk(root, root, &mut out);
+    walk(root, root, unread, &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
 /// The tree without the entries under `skip` (component-wise, so the store
 /// `acct` is dropped but the Telethon file `acct.session` is kept) and
-/// without the named files.
+/// without the named files. The walk never enters a skipped folder: an open
+/// store holds an exclusive lock on its marker file, and Windows refuses to
+/// read locked bytes.
 fn fs81_tree_without(root: &Path, skip: &[&str], files: &[&str]) -> Vec<Fs81Entry> {
-    fs81_tree(root)
-        .into_iter()
-        .filter(|(p, ..)| !skip.iter().any(|s| p.starts_with(Path::new(s))))
-        .filter(|(p, ..)| !files.iter().any(|f| p.as_path() == Path::new(f)))
-        .collect()
+    fs81_tree_unread(root, &[skip, files].concat())
 }
 
+/// Staging leftovers, found by name only. A live writer holds byte-range
+/// locks on its `-wal` and `-shm`, and Windows refuses to read locked bytes.
 fn fs81_leftovers(root: &Path) -> Vec<PathBuf> {
-    fs81_tree(root)
-        .into_iter()
-        .map(|(p, ..)| p)
-        .filter(|p| {
-            p.components().any(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .starts_with(".ta-telethon-import-")
-            })
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if fs81_is_lock(&path) {
+                continue;
+            }
+            let rel = path.strip_prefix(base).unwrap().to_owned();
+            if path.symlink_metadata().unwrap().is_dir() {
+                walk(base, &path, out);
+            }
+            out.push(rel);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out.retain(|p| {
+        p.components().any(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .starts_with(".ta-telethon-import-")
         })
-        .collect()
+    });
+    out
 }
 
 /// Files a first start must never touch: a 9.x snapshot, an unrelated file
@@ -1634,7 +1878,7 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
 
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{:?}",
         result.err()
     );
@@ -1732,7 +1976,7 @@ async fn firststart81_a_wrong_phone_discards_only_the_staged_store_and_retries()
 
 /// A loopback relay to the mock that, when armed, takes write permission
 /// away from `parent` as the first connection arrives. By then the import
-/// has published its store, so only the discard needs the room.
+/// has staged its store, so only the cleanup after the check needs the room.
 #[cfg(unix)]
 async fn fs81_relay(
     target: u16,
@@ -1758,9 +2002,26 @@ async fn fs81_relay(
     port
 }
 
+/// Private staging directories an import left beside its store.
+#[cfg(unix)]
+fn fs81_staging_left(parent: &Path) -> Vec<PathBuf> {
+    fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".ta-telethon-import-"))
+        })
+        .collect()
+}
+
+/// A wrong phone is never published, even when the folder turns read-only
+/// during the check and the staged store cannot be deleted. Nothing reaches
+/// the store's path, and a later start imports again.
 #[cfg(unix)]
 #[tokio::test]
-async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_by_path() {
+async fn firststart81_a_wrong_phone_in_a_read_only_folder_publishes_nothing() {
     use std::os::unix::fs::PermissionsExt;
     use tl::Identifiable;
     let get_users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
@@ -1773,7 +2034,7 @@ async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_b
     if root_user {
         // Root ignores the mode, so this failure cannot be staged here. The
         // marker makes the skip visible; the evidence scripts fail on it.
-        println!("FS81-SKIP failed discard: running as root");
+        println!("FS81-SKIP read-only folder: running as root");
         return;
     }
     let key = random_key();
@@ -1782,12 +2043,9 @@ async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_b
     let port = fs81_relay(mock_port, parent.clone(), armed.clone()).await;
     let dir = mock_session(&parent, "keep81", port, &key, None).await;
     fs81_sentinels(&parent, &dir);
-    // The tree of the session directory itself: its own mtime changes with
-    // every entry added or removed, so it is not part of the comparison.
     let before = fs81_tree(&parent);
 
     armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    println!("firststart81: failed discard starts");
     let result = crate::Account::resume(&dir, crate::Options::new(1), "15550199").await;
     let locked = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1797,47 +2055,21 @@ async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_b
         "{:?}",
         result.err()
     );
-    // Nothing moved and nothing was deleted by path: the whole store stays,
-    // still usable, and every original is unchanged.
-    assert!(dir.is_dir());
-    // The start armed a recovery guard for the empty head. The failed
-    // discard keeps it, so the first reopen rewinds the head to 1.
-    let (_, dcs, state, store) = native(&dir).await;
-    assert_eq!(dcs[&2].auth_key, Some(key));
-    assert_eq!(
-        state.pts, 1,
-        "the failed discard dropped the recovery guard"
-    );
-    drop(store);
-    assert!(fs81_leftovers(&parent).is_empty());
-    assert_eq!(fs81_tree_without(&parent, &["keep81"], &[]), before);
+    // The wrong login never reached the store's path.
+    assert!(!dir.exists(), "a wrong account was published");
     assert_eq!(seen.lock().unwrap().requests, [get_users]);
-
-    // The kept store is no longer "just imported": the same wrong phone fails
-    // closed again and keeps it, as for any existing store.
-    let kept = fs81_tree(&parent);
-    assert!(matches!(
-        crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
-        Err(Error::WrongAccount)
-    ));
-    assert!(dir.is_dir());
-    assert_eq!(
-        fs81_tree_without(&parent, &["keep81"], &[]),
-        kept.into_iter()
-            .filter(|(p, ..)| !p.starts_with(Path::new("keep81")))
-            .collect::<Vec<_>>()
-    );
-    // Following the printed hint: delete the store, and the next start
-    // imports again and discards it cleanly.
-    fs::remove_dir_all(&dir).unwrap();
-    assert!(matches!(
-        crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
-        Err(Error::WrongAccount)
-    ));
-    assert!(!dir.exists());
+    // At most the private staging directory the read-only folder kept, with
+    // the originals unchanged. Remove it as an operator would.
+    for left in fs81_staging_left(&parent) {
+        assert_eq!(
+            fs::metadata(&left).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(left).unwrap();
+    }
     assert!(fs81_leftovers(&parent).is_empty());
     assert_eq!(fs81_tree(&parent), before);
-    // And the right phone imports and resumes without a new key.
+    // The next start imports again, and the right phone resumes.
     crate::Account::resume(&dir, crate::Options::new(1), "15550100")
         .await
         .expect("the right phone imports and resumes")
@@ -1848,165 +2080,223 @@ async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_b
     assert_eq!(seen.lock().unwrap().plain, 0);
 }
 
-/// The mock data center on its own thread and runtime, so it keeps answering
-/// while a hook blocks the test's runtime. Dropping it ends that runtime,
-/// with the mock's listener and connections, and joins the thread.
-struct Fs81Mock {
-    port: u16,
-    seen: std::sync::Arc<std::sync::Mutex<mock::Seen>>,
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    /// Gone once the mock thread has dropped its runtime and listener.
-    alive: std::sync::Weak<()>,
-}
+/// A second start with the right phone, begun while a first start with the
+/// wrong phone is still checking its staged import, keeps its own store: the
+/// first start publishes nothing and removes nothing at the store's path.
+#[tokio::test]
+async fn firststart81_a_second_start_during_a_wrong_check_keeps_its_own_store() {
+    use tl::Identifiable;
+    let get_users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+    let get_state = tl::functions::updates::GetState::CONSTRUCTOR_ID;
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (reply, held, release) = mock::hold_first("15550100");
+    let (port, seen) = mock::start(key, reply).await;
+    let dir = mock_session(root.path(), "race81", port, &key, None).await;
+    fs81_sentinels(root.path(), &dir);
+    let before = fs81_tree(root.path());
 
-impl Fs81Mock {
-    fn start(key: [u8; 256]) -> Self {
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let token = std::sync::Arc::new(());
-        let alive = std::sync::Arc::downgrade(&token);
-        let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async move {
-                let started = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
-                started_tx.send(started).unwrap();
-                // Wait off this thread, so the mock keeps serving meanwhile.
-                let _ = tokio::task::spawn_blocking(move || stopped.recv()).await;
-            });
-            drop(runtime);
-            drop(token);
-        });
-        let (port, seen) = started_rx.recv().unwrap();
-        Self {
-            port,
-            seen,
-            alive,
-            stop: Some(stop),
-            thread: Some(thread),
-        }
-    }
+    let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+    super::LOCK_WAIT.with(|wait| *wait.borrow_mut() = Some(waiting.clone()));
+    let first = {
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            crate::Account::resume(&dir, crate::Options::new(1), "15550199")
+                .await
+                .err()
+        })
+    };
+    tokio::time::timeout(crate::HANG_GUARD, held.notified())
+        .await
+        .expect("the first start never reached its identity check");
+    // The first start's check is in flight on its staged store.
+    assert!(!dir.exists());
+    let second = {
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            let account = crate::Account::resume(&dir, crate::Options::new(1), "15550100").await?;
+            account.shutdown().await?;
+            fs::write(dir.join(FS81_SECOND_MARK), b"second").map_err(Error::from)
+        })
+    };
+    tokio::time::timeout(crate::HANG_GUARD, waiting.notified())
+        .await
+        .expect("the second start never waited for the import lock");
+    assert!(!second.is_finished());
+    release.notify_one();
+    let first = tokio::time::timeout(crate::HANG_GUARD, first)
+        .await
+        .expect("the first start hung");
+    assert!(matches!(first.unwrap(), Some(Error::WrongAccount)));
+    tokio::time::timeout(crate::HANG_GUARD, second)
+        .await
+        .expect("the second start hung")
+        .unwrap()
+        .expect("the second start resumes");
+    // The second start's store is at its path, whole, with the key.
+    assert!(dir.join(FS81_SECOND_MARK).is_file());
+    let (_, dcs, _, _store) = native(&dir).await;
+    assert_eq!(dcs[&2].auth_key, Some(key));
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree_without(root.path(), &["race81"], &[]), before);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.plain, 0);
+    // The first check, then the second start's trial check and the fresh
+    // baseline it publishes with the store, then its normal start's check.
+    assert_eq!(seen.requests, [get_users, get_users, get_state, get_users]);
 }
-
-impl Drop for Fs81Mock {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// Whether a discard's private holder with a moved store sits in `parent`.
-fn fs81_moved_store_beside(parent: &Path) -> bool {
-    fs::read_dir(parent).unwrap().flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".ta-telethon-import-")
-            && entry.path().join("store").is_dir()
-    })
-}
-
-/// What the second start saw when it ran inside the first one's discard.
-struct Fs81Second {
-    /// The store had left its path and the first start's holder still had it.
-    in_window: bool,
-    resumed: std::result::Result<(), String>,
-}
-
-static FS81_SECOND: std::sync::Mutex<Vec<Fs81Second>> = std::sync::Mutex::new(Vec::new());
 
 /// A file only the second start's store has.
 const FS81_SECOND_MARK: &str = "fs81-second-start";
 
-/// Hook for AFTER_DISCARD: a second process with the right phone starts on
-/// its own thread and runtime while the first start holds the moved store,
-/// and the first start waits for it to finish.
-fn fs81_second_start_inside_the_discard(store: &Path) {
-    let store = store.to_owned();
-    let parent = store.parent().unwrap().to_owned();
-    let second = std::thread::spawn(move || {
-        let in_window = !store.exists() && fs81_moved_store_beside(&parent);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let resumed = runtime.block_on(async {
-            let account = crate::Account::resume(&store, crate::Options::new(1), "15550100")
-                .await
-                .map_err(|e| format!("{e:?}"))?;
-            account.shutdown().await.map_err(|e| format!("{e:?}"))?;
-            // Both starts import the same key: mark the second one's store,
-            // so a cleanup that swaps the first one back in is seen.
-            fs::write(store.join(FS81_SECOND_MARK), b"second").map_err(|e| e.to_string())
-        });
-        Fs81Second { in_window, resumed }
-    });
-    let seen = second.join().unwrap();
-    FS81_SECOND.lock().unwrap().push(seen);
+/// A stop during the identity check of a first-start import ends the start
+/// with every client shut down and publishes nothing, so the next start
+/// imports again instead of resuming an unverified store.
+#[tokio::test]
+async fn a_stop_during_the_import_check_publishes_nothing_and_the_next_start_imports() {
+    use tl::Identifiable;
+    let get_users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+    let get_state = tl::functions::updates::GetState::CONSTRUCTOR_ID;
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (reply, held, _release) = mock::hold_first("15550100");
+    let (port, seen) = mock::start(key, reply).await;
+    let dir = mock_session(root.path(), "stop81", port, &key, None).await;
+    let before = fs81_tree(root.path());
+
+    let stopped = tokio::time::timeout(
+        crate::HANG_GUARD,
+        crate::Account::resume_until(&dir, crate::Options::new(1), "15550100", held.notified()),
+    )
+    .await
+    .expect("a stop during the identity check did not end the start");
+    assert!(
+        matches!(stopped, Err(Error::Cancelled)),
+        "{:?}",
+        stopped.err()
+    );
+    assert!(!dir.exists(), "a stopped start published its import");
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree(root.path()), before);
+    // The next start does not skip the import: the store is built again,
+    // checked and published.
+    crate::Account::resume(&dir, crate::Options::new(1), "15550100")
+        .await
+        .expect("the next start imports and resumes")
+        .shutdown()
+        .await
+        .unwrap();
+    assert_eq!(native(&dir).await.1[&2].auth_key, Some(key));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.plain, 0);
+    // The stopped check, then the next start's trial check and fresh
+    // baseline, then its normal start's check.
+    assert_eq!(seen.requests, [get_users, get_users, get_state, get_users]);
 }
 
+/// First starts of sessions in different folders do not wait for each other:
+/// the second account finishes while the first one's identity check is held.
 #[tokio::test]
-async fn firststart81_a_second_start_inside_the_discard_keeps_its_own_store() {
-    for round in 0..4 {
-        let root = tempfile::tempdir().unwrap();
-        let key = random_key();
-        let mock = Fs81Mock::start(key);
-        let (port, seen) = (mock.port, mock.seen.clone());
-        let name = format!("race81-{round}");
-        let dir = mock_session(root.path(), &name, port, &key, None).await;
-        fs81_sentinels(root.path(), &dir);
-        let before = fs81_tree(root.path());
-
-        FS81_SECOND.lock().unwrap().clear();
-        crate::account::AFTER_DISCARD
-            .with(|hook| *hook.borrow_mut() = Some(fs81_second_start_inside_the_discard));
-        // The first start has the wrong phone, so it discards what it imported.
-        let first = crate::Account::resume(&dir, crate::Options::new(1), "15550199")
-            .await
-            .err();
-        crate::account::AFTER_DISCARD.with(|hook| *hook.borrow_mut() = None);
-        assert!(
-            matches!(first, Some(Error::WrongAccount)),
-            "round {round}: {first:?}"
-        );
-        // The barrier ran the second start exactly once, inside the window.
-        let second = std::mem::take(&mut *FS81_SECOND.lock().unwrap());
-        assert_eq!(second.len(), 1, "round {round}: the discard never ran");
-        assert!(second[0].in_window, "round {round}");
-        assert_eq!(second[0].resumed, Ok(()), "round {round}");
-        println!(
-            "firststart81 round {round}: first={first:?} second ran inside the discard and resumed"
-        );
-        // The first start's cleanup never removed the second start's store:
-        // it is at its path, whole, with the key, and nothing else changed.
-        assert!(dir.is_dir(), "round {round}");
-        assert!(
-            dir.join(FS81_SECOND_MARK).is_file(),
-            "round {round}: not the second store"
-        );
-        let (_, dcs, _, _store) = native(&dir).await;
-        assert_eq!(dcs[&2].auth_key, Some(key), "round {round}");
-        assert!(fs81_leftovers(root.path()).is_empty(), "round {round}");
-        assert_eq!(
-            fs81_tree_without(root.path(), &[name.as_str()], &[]),
-            before,
-            "round {round}"
-        );
-        assert_eq!(seen.lock().unwrap().plain, 0, "round {round}");
-        // The mock's thread ended, and with it the runtime that held its
-        // listener. Checked without the port, which another test may reuse.
-        let alive = mock.alive.clone();
-        drop(mock);
-        assert!(
-            alive.upgrade().is_none(),
-            "round {round}: the mock thread still serves"
-        );
+async fn an_import_in_another_folder_does_not_wait_for_a_held_check() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (reply, held, release) = mock::hold_first("15550100");
+    let (port, _seen) = mock::start(key, reply).await;
+    for folder in ["a", "b"] {
+        fs::create_dir(root.path().join(folder)).unwrap();
     }
+    let a = mock_session(&root.path().join("a"), "one", port, &key, None).await;
+    let b = mock_session(&root.path().join("b"), "two", port, &key, None).await;
+    let first = tokio::spawn(async move {
+        let account = crate::Account::resume(&a, crate::Options::new(1), "15550100").await?;
+        account.shutdown().await
+    });
+    held.notified().await;
+    let second = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let account = crate::Account::resume(&b, crate::Options::new(1), "15550100").await?;
+        account.shutdown().await
+    })
+    .await;
+    release.notify_one();
+    let second = second.expect("the second account waited for the first one's check");
+    second.expect("the second account resumes");
+    first.await.unwrap().expect("the first account resumes");
+}
+
+/// A start that waits for another import of the same session ends on stop
+/// instead of waiting for that import's identity check.
+#[tokio::test]
+async fn a_start_waiting_for_the_same_import_ends_on_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (reply, held, release) = mock::hold_first("15550100");
+    let (port, _seen) = mock::start(key, reply).await;
+    let dir = mock_session(root.path(), "wait81", port, &key, None).await;
+    let first = {
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            let account = crate::Account::resume(&dir, crate::Options::new(1), "15550100").await?;
+            account.shutdown().await
+        })
+    };
+    held.notified().await;
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::Account::resume_until(
+            &dir,
+            crate::Options::new(1),
+            "15550100",
+            std::future::ready(()),
+        ),
+    )
+    .await;
+    release.notify_one();
+    let second = second.expect("a stopped start kept waiting for the import lock");
+    assert!(
+        matches!(second, Err(Error::Cancelled)),
+        "{:?}",
+        second.err()
+    );
+    first.await.unwrap().expect("the first start resumes");
+}
+
+thread_local! {
+    /// The stop of a start, set by the AFTER_TRIAL hook.
+    static LATE_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A stop that arrives once the import's identity check has passed, while
+/// its trial client shuts down, publishes nothing.
+#[tokio::test]
+async fn a_stop_after_the_import_check_publishes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, _seen) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    let dir = mock_session(root.path(), "late81", port, &key, None).await;
+    let before = fs81_tree(root.path());
+    crate::account::AFTER_TRIAL.with(|hook| hook.set(Some(|| LATE_STOP.with(|s| s.set(true)))));
+    let stop = std::future::poll_fn(|_| {
+        if LATE_STOP.with(std::cell::Cell::get) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    let result = crate::Account::resume_until(&dir, crate::Options::new(1), "15550100", stop)
+        .await
+        .err();
+    crate::account::AFTER_TRIAL.with(|hook| hook.set(None));
+    assert!(
+        LATE_STOP.with(std::cell::Cell::get),
+        "the trial never shut down"
+    );
+    assert!(matches!(result, Some(Error::Cancelled)), "{result:?}");
+    assert!(
+        !dir.exists(),
+        "a start stopped after its check published the import"
+    );
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree(root.path()), before);
 }
 
 /// A live file this process cannot read stops the start with that error. It
@@ -2236,7 +2526,7 @@ async fn firststart81_an_idle_9x_stops_the_first_start_before_any_copy_until_it_
 
     let (result, copies) = fs81_counted_import(&dir).await;
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{result:?}"
     );
     assert_eq!(copies, 0, "nothing is copied from a file 9.x has open");
@@ -2269,7 +2559,7 @@ async fn firststart81_9x_right_after_its_checkpoint_with_an_empty_log_stops_the_
 
     let (result, copies) = fs81_counted_import(&dir).await;
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{result:?}"
     );
     assert_eq!(copies, 0);
@@ -2306,7 +2596,7 @@ async fn firststart81_a_9x_killed_with_the_file_open_stops_the_first_start_until
     // The message says what was seen, then the remedy.
     assert_eq!(
         result.map(|_| ()).unwrap_err().to_string(),
-        "invalid Telethon session: a -wal file is present next to it, so 9.x may still have it \
+        "Telethon session may be in use: a -wal file is present next to it, so 9.x may still have it \
          open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
          the log in, then try again"
     );
@@ -2370,7 +2660,7 @@ async fn firststart81_a_9x_that_opens_the_file_before_publication_stops_the_firs
         .expect("the hook started 9.x");
 
     assert!(
-        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        matches!(result, Err(Error::SessionInUse(WAL_PRESENT))),
         "{result:?}"
     );
     // One copy, which was stable: only the check before publication saw 9.x.
@@ -2447,7 +2737,8 @@ async fn firststart81_a_9x_that_starts_on_the_live_path_while_a_backup_is_import
         let holder = FS81_LATE.with(|late| late.borrow_mut().take());
 
         assert!(
-            matches!(&result, Err(Error::Invalid(m)) if *m == want),
+            matches!(&result, Err(Error::SessionCandidate { path, source })
+                if *path == real_path(&live) && matches!(**source, Error::SessionInUse(m) if m == want)),
             "round {round}: {result:?}"
         );
         assert!(!dir.exists(), "round {round}");
@@ -2525,7 +2816,7 @@ async fn firststart81_a_source_that_changes_after_a_stable_copy_is_not_published
         );
         assert_eq!(after.ino() != before.ino(), what == "inode");
         assert!(
-            matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+            matches!(&result, Err(Error::SessionInUse(m)) if *m == CHANGED),
             "{what}: {result:?}"
         );
         assert!(!dir.exists(), "{what}");
@@ -2555,7 +2846,7 @@ async fn firststart81_a_symlinked_session_is_checked_where_sqlite_keeps_its_log(
 
     let (result, copies) = fs81_counted_import(&dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == WAL_PRESENT),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == WAL_PRESENT),
         "{result:?}"
     );
     assert_eq!(copies, 0);
@@ -2605,6 +2896,11 @@ struct Fs81Lock {
 #[cfg(unix)]
 impl Fs81Lock {
     fn hold(folder: &Path) -> Self {
+        // The name 9.x uses, spelled out: a wrong LOCK_FILE must fail here.
+        Self::hold_named(folder, ".tg-archive.lock")
+    }
+
+    fn hold_named(folder: &Path, name: &str) -> Self {
         use std::io::BufRead;
         let mut child = std::process::Command::new("python3")
             .arg("-c")
@@ -2615,8 +2911,7 @@ impl Fs81Lock {
                  print('locked', flush=True)\n\
                  sys.stdin.readline()\n",
             )
-            // The name 9.x uses, spelled out: a wrong LOCK_FILE must fail here.
-            .arg(folder.join(".tg-archive.lock"))
+            .arg(folder.join(name))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2677,7 +2972,7 @@ async fn firststart81_a_9x_holding_its_session_lock_stops_the_first_start_before
         DURING_COPY.with(|hook| *hook.borrow_mut() = None);
         let copies = FS81_ANY_COPIES.with(|n| n.get());
         assert!(
-            matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+            matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
             "round {round}: {result:?}"
         );
         assert_eq!(copies, 0, "round {round}");
@@ -2690,7 +2985,7 @@ async fn firststart81_a_9x_holding_its_session_lock_stops_the_first_start_before
     let explicit = root.path().join("explicit");
     let result = import(&live, &explicit).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(!explicit.exists());
@@ -2701,6 +2996,26 @@ async fn firststart81_a_9x_holding_its_session_lock_stops_the_first_start_before
     assert_eq!(imported.auth_key_id, key_id(&key));
     // The lock file stays, empty, as 9.x expects.
     assert_eq!(fs::metadata(root.path().join(LOCK_FILE)).unwrap().len(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_never_renames_a_store_over_an_existing_one() {
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("staged");
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("new"), b"new").unwrap();
+    let to = root.path().join("store");
+    fs::create_dir(&to).unwrap();
+    // The plain rename, without the check before it: Windows itself refuses
+    // to rename a directory over an existing, even empty, one.
+    assert!(fs::rename(&from, &to).is_err());
+    assert_eq!(
+        rename_new(&from, &to).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(from.join("new").is_file());
+    assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
 }
 
 #[cfg(unix)]
@@ -2720,7 +3035,7 @@ async fn firststart81_a_symlinked_session_is_locked_in_the_folder_9x_locks() {
 
     let result = import_if_missing(&dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(!dir.exists());
@@ -2880,12 +3195,13 @@ async fn firststart81_a_dangling_session_symlink_stops_the_first_start() {
 
     let result = import_if_missing(&dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == DANGLING),
+        matches!(&result, Err(Error::InvalidSession(m)) if *m == DANGLING),
         "{result:?}"
     );
     let explicit = import(&telethon_files(&dir)[1], &dir).await;
     assert!(
-        matches!(&explicit, Err(Error::Invalid(m)) if *m == DANGLING),
+        matches!(&explicit, Err(Error::SessionCandidate { path, source })
+            if *path == telethon_files(&dir)[0] && matches!(**source, Error::InvalidSession(DANGLING))),
         "{explicit:?}"
     );
     // No store, no staging, no lock file: nothing was created.
@@ -2915,7 +3231,7 @@ async fn firststart81_an_explicit_import_locks_the_folder_of_the_account_live_se
 
     let result = import(&source, &dir).await;
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
         "{result:?}"
     );
     assert!(!dir.exists());
@@ -2971,6 +3287,10 @@ async fn firststart81_the_lock_is_held_across_the_live_file_and_its_backups() {
     );
 }
 
+// Unix limits each name to 255 bytes. On Windows the 260-character path
+// limit comes first, so the fixture cannot create its own file. 9.14.2 on
+// Windows meets the same path limit.
+#[cfg(unix)]
 #[tokio::test]
 async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_live_file() {
     let root = tempfile::tempdir().unwrap();
@@ -2984,6 +3304,24 @@ async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_liv
 
     let result = import_if_missing(&dir).await;
     assert_eq!(result.unwrap().unwrap().auth_key_id, key_id(&key));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn imports_when_only_the_rollback_journal_name_is_too_long() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("n".repeat(241));
+    let [live, _, _] = telethon_files(&dir);
+    // The session and its WAL fit in 255 bytes, but its rollback journal cannot.
+    assert!(sidecar(&live, "-wal").file_name().unwrap().len() <= 255);
+    assert!(sidecar(&live, "-journal").file_name().unwrap().len() > 255);
+    let key = random_key();
+    let short = root.path().join("short.session");
+    fs81_session(&short, &key).await;
+    fs::rename(short, live).unwrap();
+
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
 }
 
 #[cfg(unix)]
@@ -3040,7 +3378,8 @@ async fn firststart81_a_live_file_restored_before_its_backup_is_tried_stops_the_
     BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(FS81_TRIED.with(|n| n.get()), 2);
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+        matches!(&result, Err(Error::SessionCandidate { path, source })
+            if *path == real_path(&live) && matches!(**source, Error::SessionInUse(CHANGED))),
         "{result:?}"
     );
     assert!(!store_dir(&dir).exists());
@@ -3072,8 +3411,370 @@ async fn firststart81_a_live_link_moved_to_another_folder_during_the_import_stop
     let result = import_if_missing(&dir).await;
     BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
     assert!(
-        matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == CHANGED),
         "{result:?}"
     );
     assert!(!store_dir(&dir).exists());
+}
+
+/// Another v10 start holds the folder through a login check longer than any
+/// fixed retry: this start waits for it and does not report a running 9.x.
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_v10_start_holding_the_folder_through_a_slow_login_check_is_waited_for() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("slow81");
+    let [live, ..] = telethon_files(&dir);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+    let import = Fs81Lock::hold_named(root.path(), ".tg-archive.import.lock");
+    let session = Fs81Lock::hold(root.path());
+    let held = std::time::Duration::from_millis(2500);
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(held).await;
+        // As a v10 start ends: the 9.x lock first, then its place in the queue.
+        drop(session);
+        drop(import);
+    });
+    let started = std::time::Instant::now();
+    let imported = import_if_missing(&dir)
+        .await
+        .expect("another v10 start must be waited for, not reported as 9.x")
+        .expect("import should produce a native store");
+    assert!(started.elapsed() >= held);
+    releaser.await.unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+}
+
+/// Only a running 9.x holds `.tg-archive.lock` without the v10 queue lock:
+/// it is refused at once, with nothing copied.
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_9x_lock_holder_is_refused_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("nine81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_session(&live, &random_key()).await;
+    let _nine = Fs81Lock::hold(root.path());
+    let started = std::time::Instant::now();
+    let result = import_if_missing(&dir).await;
+    let message = result.as_ref().unwrap_err().to_string();
+    assert!(!message.starts_with("invalid"), "{message}");
+    assert!(
+        matches!(&result, Err(Error::SessionInUse(m)) if *m == LOCK_HELD),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "a 9.x lock holder must be refused without waiting: {:?}",
+        started.elapsed()
+    );
+    assert!(!store_dir(&dir).exists());
+}
+
+/// `stop` ends the wait for another v10 start, and nothing is staged.
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_stop_ends_the_wait_for_another_v10_start() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("stop81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_session(&live, &random_key()).await;
+    let _import = Fs81Lock::hold_named(root.path(), ".tg-archive.import.lock");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stage_if_missing(
+            &dir,
+            tokio::time::sleep(std::time::Duration::from_millis(200)),
+        ),
+    )
+    .await
+    .expect("stop must end the wait");
+    assert!(
+        matches!(result, Err(Error::Cancelled)),
+        "{:?}",
+        result.err()
+    );
+    assert!(!store_dir(&dir).exists());
+}
+
+#[tokio::test]
+async fn firststart81_concurrent_import_child() {
+    let Some(dir) = std::env::var_os("TA_FS81_CONCURRENT_DIR") else {
+        return;
+    };
+    let result = import_if_missing(Path::new(&dir)).await;
+    assert!(result.is_ok(), "concurrent child import failed: {result:?}");
+}
+
+#[tokio::test]
+async fn firststart81_two_processes_starting_together_in_one_folder_both_succeed() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, same) = (
+        root.path().join("proc_one81"),
+        root.path().join("proc_two81"),
+        root.path().join("proc_same81"),
+    );
+    let (key_a, key_b, key_same) = (random_key(), random_key(), random_key());
+    fs81_session(&telethon_files(&a)[0], &key_a).await;
+    fs81_session(&telethon_files(&b)[0], &key_b).await;
+    fs81_session(&telethon_files(&same)[0], &key_same).await;
+    let exe = std::env::current_exe().unwrap();
+
+    let spawn_pair = |left: &Path, right: &Path| {
+        let mut c1 = std::process::Command::new(&exe);
+        c1.env("TA_FS81_CONCURRENT_DIR", left).args([
+            "--exact",
+            "telethon::tests::firststart81_concurrent_import_child",
+        ]);
+        let mut c2 = std::process::Command::new(&exe);
+        c2.env("TA_FS81_CONCURRENT_DIR", right).args([
+            "--exact",
+            "telethon::tests::firststart81_concurrent_import_child",
+        ]);
+        let mut p1 = c1.spawn().unwrap();
+        let mut p2 = c2.spawn().unwrap();
+        let s1 = p1.wait().unwrap();
+        let s2 = p2.wait().unwrap();
+        assert!(s1.success(), "first concurrent process failed: {s1}");
+        assert!(s2.success(), "second concurrent process failed: {s2}");
+    };
+
+    spawn_pair(&a, &b);
+    let (_, dcs_a, _, _) = native(&a).await;
+    let (_, dcs_b, _, _) = native(&b).await;
+    assert_eq!(dcs_a[&2].auth_key, Some(key_a));
+    assert_eq!(dcs_b[&2].auth_key, Some(key_b));
+
+    spawn_pair(&same, &same);
+    let (_, dcs_same, _, _) = native(&same).await;
+    assert_eq!(dcs_same[&2].auth_key, Some(key_same));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicated_session_descriptor_does_not_impersonate_9x() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("logged-out");
+    let [main, ..] = telethon_files(&dir);
+    telethon(
+        &main,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &[],
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    let live = session_lock(&main, std::future::pending()).await.unwrap();
+    let _duplicate = live._lock.as_ref().unwrap().0.try_clone().unwrap();
+    let result = import_watching(&main, &dir, &live).await;
+    assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
+    drop(live);
+    let error = crate::Account::resume(&dir, crate::Options::new(1), "10000000000")
+        .await
+        .err();
+    assert!(matches!(error, Some(Error::Unauthorized)), "{error:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicated_import_descriptor_does_not_block_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let main = root.path().join("test.session");
+    let live = session_lock(&main, std::future::pending()).await.unwrap();
+    let _duplicate = live._import.as_ref().unwrap().0.try_clone().unwrap();
+    drop(live);
+    let next = lock_file(root.path(), IMPORT_LOCK_FILE).unwrap();
+    next.try_lock().expect("import lock still held after drop");
+}
+
+#[tokio::test]
+async fn unreadable_optional_entities_keep_the_live_login() {
+    const CHILD: &str = "TA_TEST_BAD_ENTITY_QUERY";
+    if std::env::var_os(CHILD).is_some() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("acct");
+        let [live, older, _] = telethon_files(&dir);
+        let key = random_key();
+        fs81_session(&live, &key).await;
+        fs81_session(&older, &random_key()).await;
+        let mut db = connect(&live).await;
+        sqlx::query("ALTER TABLE entities DROP COLUMN hash")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let imported = import_if_missing(&dir).await.unwrap().unwrap();
+        assert!(
+            imported.auth_key_id == key_id(&key),
+            "unreadable peers replaced the live login"
+        );
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "telethon::tests::unreadable_optional_entities_keep_the_live_login",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert_eq!(
+        err.matches("Could not read Telethon entities").count(),
+        1,
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+fn check_mode_output(name: &str, ignore: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            &format!("telethon::tests::{name}"),
+            "--nocapture",
+        ])
+        .env("TA_TEST_MODE_DIR", &dir);
+    if ignore {
+        child.env("TA_TEST_IGNORE_STORE_CHMOD", "1");
+    }
+    let output = child.output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let path = dir.display();
+    let expected = if ignore {
+        format!(
+            "Session store {path} holds the Telegram login key. Use chmod 700 on the directory and chmod 600 on its files, or mount exFAT/NTFS-3g with dmask=0077,fmask=0177 or SMB/CIFS with dir_mode=0700,file_mode=0600."
+        )
+    } else {
+        format!("Tightened session store {path} from 0755 to 0700.")
+    };
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|s| s.to_lowercase().contains("session store"))
+        .collect();
+    assert_eq!(lines, [expected], "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_store_tightens_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(dir) = std::env::var_os("TA_TEST_MODE_DIR").map(PathBuf::from) else {
+        return check_mode_output("owned_store_tightens_once", false);
+    };
+    store::open(&dir, true)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        store::open(&dir, false)
+            .await
+            .expect("0755 must allow startup")
+            .close()
+            .await
+            .unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ignored_chmod_warns_once_and_allows_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(dir) = std::env::var_os("TA_TEST_MODE_DIR").map(PathBuf::from) else {
+        return check_mode_output("ignored_chmod_warns_once_and_allows_startup", true);
+    };
+    store::open(&dir, true)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        store::open(&dir, false)
+            .await
+            .expect("ignored chmod must allow startup")
+            .close()
+            .await
+            .unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exfat_modes_allow_import_and_reopen() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(dir) = std::env::var_os("TA_TEST_MODE_DIR").map(PathBuf::from) else {
+        return check_mode_output("exfat_modes_allow_import_and_reopen", true);
+    };
+    let [live, ..] = telethon_files(&dir);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+    fs::set_permissions(&live, fs::Permissions::from_mode(0o777)).unwrap();
+    let staged = stage_if_missing(&dir, std::future::pending())
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate the mount's mode masks before the trial open and publish.
+    fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    for entry in fs::read_dir(staged.path()).unwrap() {
+        fs::set_permissions(entry.unwrap().path(), fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let trial = store::open_at(&staged.path(), false, &dir).await.unwrap();
+    trial.close().await.unwrap();
+    let imported = staged.publish().unwrap();
+    assert!(imported.auth_key_id == key_id(&key));
+    let (home, dcs, _, store) = native(&dir).await;
+    assert!(dcs[&home].auth_key.as_ref() == Some(&key));
+    store.close().await.unwrap();
+    assert_eq!(live.metadata().unwrap().permissions().mode() & 0o777, 0o777);
+}
+
+#[tokio::test]
+async fn a_changing_authenticated_backup_stops_before_the_older_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("changing");
+    let [_, backup, older] = telethon_files(&dir);
+    fs81_session(&backup, &random_key()).await;
+    fs81_session(&older, &random_key()).await;
+    fn change(path: &Path) {
+        if path.extension().is_some_and(|e| e == "authenticated") {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(&[0])
+                .unwrap();
+        }
+    }
+    for hook in [&BEFORE_PUBLISH, &DURING_COPY] {
+        hook.with(|f| *f.borrow_mut() = Some(change));
+        let result = import_if_missing(&dir).await;
+        hook.with(|f| *f.borrow_mut() = None);
+        assert!(
+            matches!(&result, Err(Error::SessionCandidate { path, source })
+                if *path == real_path(&backup) && matches!(**source, Error::SessionInUse(CHANGED))),
+            "{result:?}"
+        );
+        assert!(!dir.exists());
+    }
 }

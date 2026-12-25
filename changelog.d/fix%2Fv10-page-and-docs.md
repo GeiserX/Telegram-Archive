@@ -1,0 +1,5 @@
+- With several accounts, the viewer page itself no longer scrolls, so the header and the search field stay on the screen. Only the chat list and the messages scroll.
+- The upgrade guide now says to remove the old viewer container before the first start of 10.0. Without that step, Compose kept the old mount and the new viewer still saw the Telegram logins.
+- The docs no longer list `LOG_FORMAT`, which had no effect, and the Compose file no longer passes it.
+- The pictures in the docs show the 10.0 viewer under its new name.
+- The docs describe 10.0 correctly for `LOG_LEVEL`, `CHECKPOINT_INTERVAL`, webhook deliveries at shutdown, live updates after a database restart, refused live connections, and what the listener catches up on after an outage: edits and deletions in supergroups and channels come back only with `SYNC_DELETIONS_EDITS=true`.

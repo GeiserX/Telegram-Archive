@@ -1,0 +1,1 @@
+- On SQLite, the transcript worker again waits up to six times, as in 9.x, when another program holds the write lock of the archive for longer than `DATABASE_TIMEOUT`. In the 10.0 previews it gave up after one wait. The answer of the transcription service was then lost, and the audio was sent a second time, which a paid service charges again.

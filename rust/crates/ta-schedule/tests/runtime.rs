@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use ta_schedule::{Tz, cron::Cron, runtime::*};
 use tokio::time::{Instant, sleep};
 
@@ -71,9 +74,11 @@ fn timer_gate_and_server_backoff() {
 #[derive(Default)]
 struct State {
     events: Vec<String>,
+    steps: Vec<Step>,
     clients: [Connection; 3],
     running: [bool; 3],
     starts: [usize; 3],
+    start_times: Vec<Duration>,
     resolutions: usize,
     beats: usize,
 }
@@ -91,6 +96,18 @@ struct Fake {
     dead: bool,
     fail_cleanup: bool,
     transient_drain: bool,
+    t0: OnceLock<Instant>,
+    always_fail_start: bool,
+    // Account 1 reports a flood wait this long after its first start.
+    retry_at1: Option<Duration>,
+    slow_backup2: bool,
+    dead2: bool,
+    // Account 1 dies once, then its reattach waits forever on its client.
+    stall1: bool,
+    stall_start1: bool,
+    attach_bumps: bool,
+    // Account 1's first listener start never becomes ready.
+    hang_start1: bool,
 }
 impl Fake {
     fn record(&self, s: String) {
@@ -105,6 +122,7 @@ impl Fake {
     }
     async fn run(&self, n: usize, listener: bool, drain: bool, seconds: u64) -> JobResult {
         let start = Instant::now();
+        let _ = self.t0.set(start);
         let now =
             || epoch() + TimeDelta::from_std(start.elapsed()).unwrap() + TimeDelta::seconds(1);
         let settings = Settings {
@@ -122,6 +140,9 @@ impl Fake {
 impl BackupJobs for Fake {
     fn event(&self, e: Event) {
         self.record(format!("{e:?}"));
+    }
+    fn step(&self, step: Step) {
+        self.state.lock().unwrap().steps.push(step);
     }
     async fn heartbeat(&self, t: i64) -> JobResult {
         let mut state = self.state.lock().unwrap();
@@ -180,6 +201,9 @@ impl BackupJobs for Fake {
         if self.long_backup {
             sleep(Duration::from_secs(80)).await;
         }
+        if self.slow_backup2 && a.index == 2 {
+            sleep(Duration::from_secs(600)).await;
+        }
         Ok(())
     }
     async fn fill_gaps(&self, a: Account) -> JobResult<u64> {
@@ -190,21 +214,46 @@ impl BackupJobs for Fake {
         let s = self.state.lock().unwrap();
         if !s.running[i] {
             Listener::Absent
-        } else if self.dead && i == 1 && s.starts[i] == 1 {
+        } else if s.starts[i] == 1 && ((self.dead || self.stall1) && i == 1 || self.dead2 && i == 2)
+        {
             Listener::Dead
         } else {
             Listener::Running
         }
     }
+    fn listener_retry_at(&self, i: usize) -> Option<Instant> {
+        let s = self.state.lock().unwrap();
+        let wait = self.retry_at1.filter(|_| i == 1 && s.starts[1] > 0)?;
+        Some(*self.t0.get().unwrap() + wait)
+    }
     async fn attach(&self, a: Account) -> JobResult {
         self.scoped("attach", a);
+        if self.stall1 && a.index == 1 && self.state.lock().unwrap().starts[1] > 0 {
+            std::future::pending::<()>().await;
+        }
+        if self.attach_bumps {
+            let mut s = self.state.lock().unwrap();
+            let client = &mut s.clients[a.index];
+            client.generation = client.generation.map(|g| g + 1);
+        }
         Ok(())
     }
     async fn start_listener(&self, a: Account) -> JobResult {
         self.scoped("start", a);
+        if self.hang_start1 && a.index == 1 && self.state.lock().unwrap().starts[1] == 0 {
+            self.state.lock().unwrap().starts[1] += 1;
+            std::future::pending::<()>().await;
+        }
+        if self.stall_start1 && a.index == 1 {
+            std::future::pending::<()>().await;
+        }
         let mut s = self.state.lock().unwrap();
         s.starts[a.index] += 1;
-        if self.failed_start && a.index == 1 && s.starts[a.index] == 1 {
+        if a.index == 1 {
+            let at = self.t0.get().unwrap().elapsed();
+            s.start_times.push(at);
+        }
+        if (self.failed_start && s.starts[a.index] == 1 || self.always_fail_start) && a.index == 1 {
             return Err(JobError);
         }
         s.running[a.index] = true;
@@ -514,4 +563,198 @@ async fn failed_drain_open_retries_next_tick_and_reuses_adapter() {
     );
     assert_eq!(count(&e, "open drain"), 2);
     assert_eq!(count(&e, "drain1"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failing_listener_backs_off_instead_of_reconnecting_every_few_seconds() {
+    let fake = Fake {
+        always_fail_start: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 600).await.unwrap();
+    let e = fake.events();
+    // A fixed 1 s + 5 s cadence would make about 100 attempts, each a new
+    // connection and dialog scan. Backoff: 0, 6, 21, 46, 91, 176, 341 s.
+    let at = fake.state.lock().unwrap().start_times.clone();
+    assert_eq!(count(&e, "start1"), at.len());
+    assert!((5..=9).contains(&at.len()), "{at:?}");
+    assert!(at.windows(3).all(|w| w[2] - w[1] > w[1] - w[0]), "{at:?}");
+    assert_eq!(count(&e, "start2"), 1);
+    assert_eq!(count(&e, "ListenerFailed(2)"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flood_wait_defers_listener_restart() {
+    let fake = Fake {
+        always_fail_start: true,
+        retry_at1: Some(Duration::from_secs(120)),
+        ..Default::default()
+    };
+    fake.run(1, true, false, 150).await.unwrap();
+    let at = fake.state.lock().unwrap().start_times.clone();
+    assert!(at[0] < Duration::from_secs(1), "{at:?}");
+    assert!(at.len() >= 2, "{at:?}");
+    assert!(at[1] >= Duration::from_secs(120), "{at:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_listener_is_revived_during_another_accounts_long_initial_sweep() {
+    let fake = Fake {
+        dead: true,
+        slow_backup2: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 30).await.unwrap();
+    let e = fake.events();
+    ordered(
+        &e,
+        &["start1", "start2", "backup2", "close1", "attach1", "start1"],
+    );
+    assert_eq!(count(&e, "start1"), 2);
+    assert_eq!(count(&e, "gap2"), 0, "account 2 is still sweeping");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_accounts_blocked_restart_never_stalls_another() {
+    let fake = Fake {
+        stall1: true,
+        dead2: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 30).await.unwrap();
+    let e = fake.events();
+    assert_eq!(count(&e, "attach1"), 2, "{e:?}");
+    assert_eq!(count(&e, "start1"), 1);
+    assert_eq!(count(&e, "start2"), 2, "{e:?}");
+}
+
+/// The first listener starts run side by side as well: one account whose
+/// listener never becomes ready does not delay another account's listener.
+#[tokio::test(start_paused = true)]
+async fn one_accounts_hung_first_start_never_stalls_another() {
+    let fake = Fake {
+        hang_start1: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 30).await.unwrap();
+    let e = fake.events();
+    assert_eq!(count(&e, "start2"), 1, "{e:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn attach_that_replaces_a_client_is_not_followed_by_a_reattach() {
+    let fake = Fake {
+        attach_bumps: true,
+        ..Default::default()
+    };
+    fake.run(1, true, false, 3).await.unwrap();
+    let e = fake.events();
+    ordered(&e, &["attach1", "heal1", "start1", "close1", "disconnect1"]);
+    assert_eq!(count(&e, "attach1"), 1, "{e:?}");
+    assert_eq!(count(&e, "close1"), 1, "only teardown closes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_first_listener_does_not_delay_the_second_or_the_initial_sweep() {
+    let fake = Fake {
+        stall_start1: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 3).await.unwrap();
+    let events = fake.events();
+    assert_eq!(count(&events, "start1"), 1);
+    assert_eq!(count(&events, "start2"), 1, "{events:?}");
+    assert_eq!(count(&events, "backup2"), 1, "{events:?}");
+    assert_eq!(count(&events, "reload2"), 1, "{events:?}");
+}
+
+/// Every step of a run is told once, in the order 9.16.0 logs it.
+#[tokio::test(start_paused = true)]
+async fn a_run_tells_its_steps_in_order() {
+    let steps = |fake: &Fake| fake.state.lock().unwrap().steps.clone();
+    let quiet = Fake::default();
+    quiet.run(1, true, true, 61).await.unwrap();
+    let minute = Duration::from_secs(60);
+    assert_eq!(
+        steps(&quiet),
+        [
+            Step::Connecting(1),
+            Step::Connected(1),
+            Step::Started,
+            Step::ListenerStarting(1),
+            Step::ListenerStarted(1),
+            Step::DrainEvery(minute),
+            Step::InitialBackup,
+            Step::InitialBackupDone(1),
+            Step::GapFill {
+                index: 1,
+                initial: true
+            },
+            Step::GapFill {
+                index: 1,
+                initial: false
+            },
+            Step::BackupDone {
+                failed: 0,
+                gap_errors: true
+            },
+            Step::DrainDelayed(minute * 2),
+            Step::Shutdown,
+            Step::ListenerStopping(1),
+            Step::ListenerStopped(1),
+        ]
+    );
+}
+
+/// A scheduled backup counts the accounts that failed. The first one does not
+/// say "completed" for them, and the startup backup has no closing line.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_backup_counts_the_failed_accounts() {
+    let fake = Fake {
+        failed_backup: true,
+        ..Default::default()
+    };
+    fake.run(2, false, false, 61).await.unwrap();
+    let steps = fake.state.lock().unwrap().steps.clone();
+    let done: Vec<_> = steps
+        .iter()
+        .filter(|s| matches!(s, Step::BackupDone { .. } | Step::InitialBackupDone(_)))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            &Step::InitialBackupDone(2),
+            &Step::BackupDone {
+                failed: 1,
+                gap_errors: true
+            }
+        ]
+    );
+}
+
+/// "Listener task not running" is for a listener that ended or did not start,
+/// once per attempt, and never for the first start. One that was asked to stop,
+/// to read its chats again, closes without an error and is none.
+#[tokio::test(start_paused = true)]
+async fn only_a_failed_listener_is_told_as_a_retry() {
+    for (dead, failed, failed_start) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let fake = Fake {
+            dead,
+            fail_cleanup: failed,
+            failed_start,
+            ..Default::default()
+        };
+        fake.run(1, true, false, 30).await.unwrap();
+        let steps = fake.state.lock().unwrap().steps.clone();
+        let retries = steps
+            .iter()
+            .filter(|s| **s == Step::ListenerRetry(1))
+            .count();
+        assert_eq!(retries, usize::from(failed || failed_start), "{steps:?}");
+    }
 }

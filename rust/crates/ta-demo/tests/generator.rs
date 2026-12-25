@@ -56,7 +56,7 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(
         String::from_utf8(output.stdout)?.trim(),
-        "Demo archive ready: 16 chats, 409 messages, 49 media"
+        "Demo archive ready: 16 account-chat pairs, 409 messages, 49 media rows"
     );
     assert!(backup.join("keep").exists());
     assert_eq!(fs::read(backup.join("media/_demo/keep"))?, b"old");
@@ -68,11 +68,21 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
             .await?,
         "ok"
     );
+    for name in ta_db::OPTIONAL_INDEXES {
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=$1)",
+        )
+        .bind(name)
+        .fetch_one(&mut *db)
+        .await?;
+        assert!(present, "missing demo index {name}");
+    }
     let checks = [
         ("SELECT count(*) FROM pragma_foreign_key_check", 0),
         ("SELECT count(*) FROM alembic_version WHERE version_num='044'", 1),
         ("SELECT EXISTS(SELECT 1 FROM messages_fts WHERE messages_fts MATCH 'trail')", 1),
         ("SELECT count(DISTINCT ref) FROM chats WHERE length(ref)=22", 16),
+        ("SELECT count(DISTINCT ref) FROM chat_folders WHERE length(ref)=22", 2),
         ("SELECT count(*) FROM sync_status", 16),
         ("SELECT count(*) FROM sync_status WHERE message_count=45 AND last_message_id=337", 1),
         ("SELECT count(*) FROM messages WHERE is_deleted=1 AND deleted_at IS NOT NULL", 3),
@@ -110,6 +120,55 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
         assert_eq!(count(db, sql).await, expected, "{sql}");
     }
     check_files(db, &backup, 35).await?;
+    Ok(())
+}
+
+// #1009: the demo runs no backup and no listener, so it must not say Live.
+// A listener heartbeat stamped a year ahead made the viewer show
+// "Live" for a year. The demo keeps a past backup time instead.
+#[tokio::test]
+async fn demo_claims_no_running_listener() -> Result<()> {
+    let temp = tempdir()?;
+    let started = chrono::Utc::now();
+    let output = generator(temp.path())
+        .env("PATH", "")
+        .env("DATABASE_URL", "invalid")
+        .output()?;
+    assert!(output.status.success(), "{:?}", output);
+    let finished = chrono::Utc::now();
+    let mut db = open(&temp.path().join("demo-data/backups")).await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM metadata ORDER BY key")
+            .fetch_all(&mut db)
+            .await?;
+    let at = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|d| d.to_utc())
+            .or_else(|_| value.parse::<chrono::NaiveDateTime>().map(|d| d.and_utc()))
+            .unwrap_or_else(|_| panic!("not a time: {value}"))
+    };
+    for (key, value) in &rows {
+        if key.starts_with("listener_heartbeat") {
+            assert!(
+                at(value) <= finished,
+                "{key} is ahead of the generation: {value}"
+            );
+        }
+    }
+    let listener: Vec<_> = rows
+        .iter()
+        .filter(|(k, _)| k.starts_with("listener_"))
+        .collect();
+    assert!(
+        listener.is_empty(),
+        "the demo has no listener: {listener:?}"
+    );
+    let backup = rows
+        .iter()
+        .find(|(k, _)| k == "last_backup_time")
+        .map(|(_, v)| at(v))
+        .expect("the demo keeps a past backup time");
+    assert!(backup < started, "{backup}");
     Ok(())
 }
 
@@ -270,5 +329,78 @@ async fn playable_media() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+// The viewer lists only folders with a reference, and it never migrates.
+#[tokio::test]
+async fn a_migration_has_no_folder_reference_to_add() -> Result<()> {
+    let temp = tempdir()?;
+    let output = generator(temp.path()).env("PATH", "").output()?;
+    assert!(output.status.success(), "{output:?}");
+    let backup = temp.path().join("demo-data/backups");
+    let folders = async || -> Result<Vec<(i64, i64, String)>> {
+        let mut db = open(&backup).await?;
+        let sql = "SELECT account_id,id,ref FROM chat_folders ORDER BY id";
+        Ok(sqlx::query_as(sql).fetch_all(&mut db).await?)
+    };
+    let before = folders().await?;
+    assert_eq!(before.len(), 2);
+    let url = ta_db::sqlite_url(&backup.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    db.migrate().await?;
+    db.close().await;
+    assert_eq!(folders().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn demo_archive_records_backup_database_identity() -> Result<()> {
+    let temp = tempdir()?;
+    let data = temp.path().join("demo");
+    let output = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let backup = data.join("backups");
+    let url = ta_db::sqlite_url(&backup.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    let matches = db.backup_database_matches(&backup).await?;
+    db.close().await;
+    assert_eq!(
+        matches,
+        Some(true),
+        "demo archive must record backup database identity so viewer verifies it without warning"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn regenerating_after_deleting_db_and_media_refreshes_identity_marker() -> Result<()> {
+    let temp = tempdir()?;
+    let data = temp.path().join("demo");
+    let first = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(first.status.success(), "{first:?}");
+
+    let backups = data.join("backups");
+    fs::remove_file(backups.join("telegram_backup.db"))?;
+    fs::remove_dir_all(backups.join("media"))?;
+
+    let second = generator(temp.path())
+        .args(["--data-dir", data.to_str().unwrap()])
+        .output()?;
+    assert!(second.status.success(), "{second:?}");
+
+    let url = ta_db::sqlite_url(&backups.join("telegram_backup.db"))?;
+    let db = ta_db::Database::connect(&url).await?;
+    let matched = db.backup_database_matches(&backups).await?;
+    db.close().await;
+    assert_eq!(
+        matched,
+        Some(true),
+        "regenerated demo must refresh .telegram-archive-database.json for the new file id"
+    );
     Ok(())
 }

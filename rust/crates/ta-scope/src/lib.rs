@@ -1,7 +1,88 @@
 //! Shared visibility rules for HTTP, push and live updates.
 //! An empty grant is a denial. Only the operator's empty display filter is inert.
 
-use std::collections::{BTreeMap, BTreeSet};
+pub mod query;
+
+/// Derive the lookup key for a random 256-bit viewer cookie. The colon
+/// distinguishes a digest from 9.x URL-safe random values. The complete
+/// digest fits the original VARCHAR(64) column on both databases.
+pub fn viewer_session_id(cookie: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    format!(
+        "sha256:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()))
+    )
+}
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
+/// Name of the viewer session cookie.
+pub const SESSION_COOKIE: &str = "viewer_auth";
+
+/// Read one cookie from every `Cookie` header value, in request order, with
+/// the rule the authentication layer uses: an exact name match, surrounding
+/// double quotes removed, and the last occurrence wins. An empty last value
+/// means no cookie. Every handler that reads the session cookie again must
+/// use this, or it can resolve a different session than the one authenticated.
+///
+/// ```
+/// let headers = ["viewer_auth=stale; theme=dark", "viewer_auth=\"fresh\""];
+/// assert_eq!(ta_scope::cookie(headers, "viewer_auth"), Some("fresh"));
+/// assert_eq!(ta_scope::cookie(["viewer_auth=a; viewer_auth="], "viewer_auth"), None);
+/// ```
+pub fn cookie<'a>(headers: impl IntoIterator<Item = &'a str>, name: &str) -> Option<&'a str> {
+    headers
+        .into_iter()
+        .flat_map(|v| v.split(';'))
+        .filter_map(|v| v.trim().split_once('='))
+        .filter(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim_matches('"'))
+        .last()
+        .filter(|v| !v.is_empty())
+}
+
+/// The viewer session key, read with [cookie].
+pub fn session_cookie<'a>(headers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    cookie(headers, SESSION_COOKIE)
+}
+
+// Normalized display filters by their configured ids.
+type Normalized = HashMap<Vec<i64>, Arc<[i64]>>;
+
+/// The operator display filter (`DISPLAY_CHAT_IDS`) after normalization,
+/// shared by every part of the process. A positive id becomes its marked
+/// `-100...` channel id when only that channel is archived. The first
+/// successful `normalize` result is kept for the life of the process, so HTTP
+/// reads, live updates and push all filter on the same ids. A failed
+/// `normalize` is not kept: that caller gets the configured ids unchanged,
+/// which match no more chats than the normalized ids, and the next caller
+/// tries again. An empty configuration never calls `normalize`.
+pub async fn display_filter<E, F>(configured: &[i64], normalize: impl FnOnce() -> F) -> Arc<[i64]>
+where
+    F: Future<Output = Result<Vec<i64>, E>>,
+{
+    // Keyed by the configured ids, so one process holds one entry in practice.
+    static NORMALIZED: OnceLock<Mutex<Normalized>> = OnceLock::new();
+    if configured.is_empty() {
+        return Arc::from([]);
+    }
+    let cache = NORMALIZED.get_or_init(Mutex::default);
+    let lock = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ids) = lock().get(configured) {
+        return ids.clone();
+    }
+    match normalize().await {
+        Ok(ids) => lock()
+            .entry(configured.to_vec())
+            .or_insert_with(|| ids.into())
+            .clone(),
+        Err(_) => configured.into(),
+    }
+}
 
 /// The intersection of the display filter, account grants and chat grants.
 /// An absent grant (`None`) imposes no restriction. A present empty grant
@@ -19,6 +100,39 @@ pub struct ChatScope {
     ids: Option<BTreeSet<i64>>,
     accounts: Option<BTreeSet<i64>>,
     refs: Option<BTreeSet<String>>,
+}
+
+/// Whether a request's grant leaves out part of the archive. Only
+/// [Limited::of] makes one, so every reader decides it the same way. The
+/// operator's display filter is not a grant and does not count: it applies
+/// to unrestricted logins too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Limited(bool);
+
+impl Limited {
+    /// Limited when any of the request's scopes carries a grant. An unreadable
+    /// grant is an empty one, so it counts, and so does having no scope at all.
+    ///
+    /// ```
+    /// use ta_scope::{ChatScope, Limited};
+    /// let limited = |accounts, refs| {
+    ///     Limited::of([&ChatScope::from_columns([7], accounts, refs, false)]).get()
+    /// };
+    /// assert!(!limited(None, None));
+    /// assert!(limited(Some("[1]"), None) && limited(None, Some("not json")));
+    /// assert!(Limited::of([]).get());
+    /// ```
+    pub fn of<'a>(scopes: impl IntoIterator<Item = &'a ChatScope>) -> Self {
+        let mut scopes = scopes.into_iter().peekable();
+        Self(
+            scopes.peek().is_none()
+                || scopes.any(|scope| scope.accounts.is_some() || scope.refs.is_some()),
+        )
+    }
+
+    pub fn get(self) -> bool {
+        self.0
+    }
 }
 
 /// Key for an archived conversation. The same chat id can occur in multiple accounts.
@@ -96,6 +210,11 @@ impl ChatScope {
         self.ids.is_none() && self.accounts.is_none() && self.refs.is_none()
     }
 
+    /// Whether this grant alone leaves out part of the archive.
+    pub fn limited(&self) -> Limited {
+        Limited::of([self])
+    }
+
     /// A row is visible only when every active filter permits it.
     pub fn allows(&self, account_id: i64, chat_id: i64, chat_ref: &str) -> bool {
         self.ids.as_ref().is_none_or(|ids| ids.contains(&chat_id))
@@ -148,6 +267,62 @@ pub struct Principal {
 pub struct VerifiedSession {
     pub username: String,
     pub id: String,
+}
+
+/// The names the configured principals sign in with, read from the same
+/// variables and with the same gates the authentication layer applies, so
+/// push ownership and login never disagree about who is configured:
+///
+/// - `VIEWER_USERNAME`, only when `VIEWER_PASSWORD` is also set;
+/// - `OIDC_ADMIN_USERS`, lowercased as single sign-on compares them, only
+///   when password login and every OIDC setting are configured;
+/// - `AUTH_PROXY_ADMIN_USERS`, only when `AUTH_PROXY_HEADER` is set;
+/// - `anonymous`, only when `ALLOW_ANONYMOUS_VIEWER` is on and neither
+///   password nor proxy login is configured.
+///
+/// `get` returns a variable's value, or an empty string when it is unset.
+///
+/// ```
+/// let env = |k: &str| match k {
+///     "VIEWER_USERNAME" => "admin".to_owned(),
+///     "VIEWER_PASSWORD" => "secret".to_owned(),
+///     "AUTH_PROXY_ADMIN_USERS" => "ops".to_owned(),
+///     _ => String::new(),
+/// };
+/// let names = ta_scope::configured_principals(env);
+/// assert!(names.contains("admin") && !names.contains("ops"));
+/// ```
+pub fn configured_principals(get: impl Fn(&str) -> String) -> HashSet<String> {
+    let value = |key: &str| get(key).trim().to_owned();
+    let list = |key: &str| {
+        value(key)
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let master = value("VIEWER_USERNAME");
+    let passwords = !master.is_empty() && !value("VIEWER_PASSWORD").is_empty();
+    let proxy = !value("AUTH_PROXY_HEADER").is_empty();
+    let mut names = HashSet::new();
+    if passwords {
+        let oidc = !value("OIDC_ISSUER").trim_end_matches('/').is_empty()
+            && ["OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI"]
+                .iter()
+                .all(|key| !value(key).is_empty());
+        if oidc {
+            names.extend(list("OIDC_ADMIN_USERS").iter().map(|n| n.to_lowercase()));
+        }
+        names.insert(master);
+    }
+    if proxy {
+        names.extend(list("AUTH_PROXY_ADMIN_USERS"));
+    }
+    if !passwords && !proxy && get("ALLOW_ANONYMOUS_VIEWER").eq_ignore_ascii_case("true") {
+        names.insert("anonymous".to_owned());
+    }
+    names
 }
 
 #[cfg(test)]
@@ -224,6 +399,64 @@ mod tests {
             refs(&ChatScope::from_columns([], Some("[1,1]"), None, true)),
             ["one", "first"]
         );
+    }
+
+    #[test]
+    fn session_cookie_matches_the_authentication_rule() {
+        for (headers, expected) in [
+            (vec!["viewer_auth=one"], Some("one")),
+            (vec!["viewer_auth=\"quoted\""], Some("quoted")),
+            (vec!["viewer_auth=stale; viewer_auth=fresh"], Some("fresh")),
+            (
+                vec!["viewer_auth=stale", "a=b; viewer_auth=fresh"],
+                Some("fresh"),
+            ),
+            (
+                vec!["viewer_auth=bogus;  viewer_auth=\"fresh\" "],
+                Some("fresh"),
+            ),
+            (vec!["xviewer_auth=x; viewer_authx=y"], None),
+            (vec!["viewer_auth=one; viewer_auth="], None),
+            (vec!["viewer_auth=\"\""], None),
+            (vec!["theme=dark"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(session_cookie(headers.clone()), expected, "{headers:?}");
+        }
+        assert_eq!(cookie(["oidc_session=1"], "oidc_session"), Some("1"));
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("test futures complete at once"),
+        }
+    }
+
+    #[test]
+    fn display_filter_keeps_only_a_successful_normalization() {
+        // Ids unique to this test: the cache is shared by the whole process.
+        let configured = [990_001, -990_002];
+        let calls = std::cell::Cell::new(0);
+        let failing = || {
+            calls.set(calls.get() + 1);
+            async { Err::<Vec<i64>, ()>(()) }
+        };
+        assert_eq!(*ready(display_filter(&configured, failing)), configured);
+        assert_eq!(*ready(display_filter(&configured, failing)), configured);
+        assert_eq!(calls.get(), 2);
+        let marked = [-1_000_000_990_001, -990_002];
+        let working = || {
+            calls.set(calls.get() + 1);
+            async move { Ok::<_, ()>(marked.to_vec()) }
+        };
+        assert_eq!(*ready(display_filter(&configured, working)), marked);
+        assert_eq!(*ready(display_filter(&configured, failing)), marked);
+        assert_eq!(*ready(display_filter(&configured, working)), marked);
+        assert_eq!(calls.get(), 3);
+        assert!(ready(display_filter(&[], failing)).is_empty());
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]

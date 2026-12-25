@@ -10,8 +10,11 @@ fn viewer_defaults_need_no_credentials_or_disk() {
     assert!(c.validate_credentials().is_err());
     assert!(c.accounts[0].api_id.is_none());
     assert_eq!(c.session_name, "telegram_backup");
-    assert_eq!(c.backup_path, Path::new("/data/backups"));
-    assert_eq!(c.session_dir, Path::new("/data/session"));
+    // 9.x takes os.path.abspath of both defaults: unchanged on POSIX, and on
+    // Windows the current drive, such as D:\data\backups.
+    let abspath = |path: &str| std::path::absolute(path).unwrap();
+    assert_eq!(c.backup_path, abspath("/data/backups"));
+    assert_eq!(c.session_dir, abspath("/data/session"));
     assert_eq!(c.media_path, c.backup_path.join("media"));
     assert_eq!(c.database_path, c.backup_path.join("telegram_backup.db"));
     assert_eq!(
@@ -162,7 +165,7 @@ ignored invalid line
         // cannot read the developer's dotenv file. Exercise module discovery
         // from an unrelated working directory and the standalone fallback.
         let executable = root.path().join("synthetic-config-test");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
         if scenario == "valid" {
             let module = root.path().join("telegram_archive");
             fs::create_dir(&module).unwrap();
@@ -188,6 +191,129 @@ ignored invalid line
             .unwrap();
         assert!(status.success());
     }
+}
+
+#[test]
+fn an_installed_capture_snapshot_still_prepares_storage() {
+    // A subprocess, because the snapshot is installed once per process.
+    if let Some(root) = std::env::var_os("TA_CONFIG_INSTALL_CHILD") {
+        let archive = Path::new(&root).join("data/archive");
+        let values = [(
+            "BACKUP_PATH".to_owned(),
+            archive.to_str().unwrap().to_owned(),
+        )];
+        ta_config::v10::Loaded::read(ta_config::v10::Role::Backup, values.into(), None, true)
+            .install()
+            .unwrap();
+        // A backup snapshot is never handed to the viewer.
+        assert!(Config::viewer_from_env().is_err());
+        assert!(!archive.exists());
+        let c = Config::from_env().unwrap();
+        assert!(c.backup_path.is_dir() && c.session_dir.is_dir());
+        assert!(c.database_path.parent().unwrap().is_dir());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("TA_CONFIG_INSTALL_CHILD", root.path())
+        .args([
+            "--exact",
+            "an_installed_capture_snapshot_still_prepares_storage",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn an_installed_viewer_snapshot_is_never_handed_to_the_backup() {
+    // A subprocess, because the snapshot is installed once per process.
+    if let Some(root) = std::env::var_os("TA_CONFIG_VIEWER_CHILD") {
+        let values = [(
+            "BACKUP_PATH".to_owned(),
+            Path::new(&root)
+                .join("archive")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        )];
+        ta_config::v10::Loaded::read(ta_config::v10::Role::Viewer, values.into(), None, true)
+            .install()
+            .unwrap();
+        assert!(Config::from_env().is_err());
+        // Control: the viewer gets its own snapshot.
+        Config::viewer_from_env().unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("TA_CONFIG_VIEWER_CHILD", root.path())
+        .args([
+            "--exact",
+            "an_installed_viewer_snapshot_is_never_handed_to_the_backup",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn a_native_env_only_setup_passes_strict_without_the_dotenv_hint() {
+    // A child in an empty directory, with the binary outside any checkout, so
+    // neither a developer's .env nor a 9.x checkout around it is found.
+    if std::env::var_os("TA_CONFIG_NATIVE_CHILD").is_some() {
+        assert!(!Path::new(".env").exists());
+        let native = |items: &[(&str, &str)]| {
+            ta_config::v10::Loaded::read(
+                ta_config::v10::Role::Backup,
+                items.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+                None,
+                false,
+            )
+        };
+        let hint = |loaded: &ta_config::v10::Loaded| {
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("No local .env found"))
+        };
+        let loaded = native(&[("CHAT_IDS", "1"), ("BATCH_SIZE", "7")]);
+        assert!(!hint(&loaded), "{:?}", loaded.report.warnings);
+        let (mut out, mut err) = (vec![], vec![]);
+        let args = ["check".to_owned(), "--strict".to_owned()];
+        assert_eq!(
+            ta_config::v10::commands::run(&args, &loaded.report, &mut out, &mut err),
+            0,
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(hint(&native(&[])));
+        assert!(hint(&native(&[("PATH", "/usr/bin")])));
+        assert!(hint(&native(&[
+            ("INCLUDE_CHAT_IDS", "1"),
+            ("BATCH_SIZE", "7")
+        ])));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let executable = root.path().join("synthetic-native-test");
+    copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
+    let status = Command::new(executable)
+        .current_dir(&work)
+        .env_clear()
+        .env("TA_CONFIG_NATIVE_CHILD", "1")
+        .args([
+            "--exact",
+            "a_native_env_only_setup_passes_strict_without_the_dotenv_hint",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]
@@ -351,7 +477,7 @@ fn media_validation_and_parallel_thresholds() {
         ("DOWNLOAD_MEDIA_TYPES", "PHOTO, document"),
         (
             "DOWNLOAD_DOCUMENT_MIME_TYPES",
-            "Application/PDF; charset=binary,application/x-synthetic-unknown",
+            "Application/PDF; charset=binary,application/x-synthetic-unknown,application/x-synthetic-other",
         ),
         ("YOUTUBE_VIDEOS_DELETE_EXISTING", "true"),
         ("DOWNLOAD_YOUTUBE_VIDEOS", "true"),
@@ -369,5 +495,126 @@ fn media_validation_and_parallel_thresholds() {
     assert!(!m.document_mime_allowed(None, Some("folder/...pdf")));
     assert!(m.document_mime_allowed(None, Some(".scan.pdf")));
     assert!(!m.should_delete_youtube_videos());
-    assert_eq!(c.warnings.len(), 1);
+    let unknown = "No filename extension is known for application/x-synthetic-other, application/x-synthetic-unknown; documents carrying one of these types are matched by their declared MIME type only";
+    assert_eq!(c.warnings, [unknown]);
+}
+
+#[test]
+fn python_decimal_digits_in_numbers_and_chat_ids() {
+    let config = Config::from_map([
+        ("BATCH_SIZE", "１_٢"),
+        ("DATABASE_TIMEOUT", "१२.５"),
+        ("DISPLAY_CHAT_IDS", "-𝟟,９"),
+    ])
+    .unwrap();
+    assert_eq!(config.batch_size, 12);
+    assert_eq!(config.database_timeout, 12.5);
+    assert_eq!(config.viewer.display_chat_ids, Ids::from([-7, 9]));
+    for invalid in ["１__２", "_١", "1²", "⒑", "１_"] {
+        assert!(Config::from_map([("BATCH_SIZE", invalid)]).is_err());
+    }
+}
+
+// Python's os.path.join keeps a same-drive folder for `C:work`; Path::join
+// would drop it. The string rule itself is tested on every platform.
+#[cfg(windows)]
+#[test]
+fn drive_relative_session_name_stays_in_the_session_folder() {
+    let session = Path::new(r"C:\data\session\work");
+    let c = Config::from_map([
+        ("SESSION_DIR", r"C:\data\session"),
+        ("SESSION_NAME", "C:work"),
+    ])
+    .unwrap();
+    assert_eq!(c.session_path, session);
+    assert_eq!(c.accounts[0].session_path, session);
+    let c = Config::from_map([
+        ("SESSION_DIR", r"C:\data\session"),
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "hash"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "phone"),
+        ("TG_ACCOUNT_1_SESSION_NAME", "C:work"),
+    ])
+    .unwrap();
+    assert_eq!(c.accounts[0].session_path, session);
+}
+
+// The reviewer's drive-relative names, through the real Windows join.
+#[cfg(windows)]
+#[test]
+fn drive_relative_session_names_cannot_reach_the_lock_or_the_folder() {
+    for name in [
+        "C:.tg-archive.lock",
+        "C:.tg-archive.lock.session",
+        "c:.TG-Archive.LOCK",
+        "C:",
+        "C:.",
+        "C:..",
+    ] {
+        let env = [("SESSION_DIR", r"C:\data\session"), ("SESSION_NAME", name)];
+        assert!(Config::from_map(env).is_err(), "{name}");
+        let env = [
+            ("SESSION_DIR", r"C:\data\session"),
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "hash"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "phone"),
+            ("TG_ACCOUNT_1_SESSION_NAME", name),
+        ];
+        assert!(Config::from_map(env).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_created_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let error = |path: &Path| {
+        let config = Config::from_map([
+            ("BACKUP_PATH", path.to_str().unwrap()),
+            ("SESSION_DIR", root.path().to_str().unwrap()),
+        ]);
+        config
+            .unwrap()
+            .ensure_directories()
+            .unwrap_err()
+            .to_string()
+    };
+    let inside = file.join("backups");
+    let message = error(&inside);
+    assert!(message.contains(inside.to_str().unwrap()), "{message}");
+    assert!(!message.contains("chown"), "{message}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        // Root may write anywhere, so this half needs an ordinary user.
+        if fs::create_dir(locked.join("probe")).is_err() {
+            let message = error(&locked.join("backups"));
+            assert!(
+                message.contains("locked/backups: permission denied. "),
+                "{message}"
+            );
+            assert!(
+                message.contains("The backup container expects UID 1000."),
+                "{message}"
+            );
+            assert!(message.contains("sudo chown -R 1000:1000"), "{message}");
+        }
+    }
+}
+
+/// Copy an executable without ever holding a write descriptor on it here.
+/// A child forked by another test thread could inherit that descriptor, and
+/// running the copy would then fail with "Text file busy". `cp` holds it in
+/// its own process instead, and closes it before it exits.
+fn copy_outside_this_process(from: &Path, to: &Path) {
+    if cfg!(unix) {
+        let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+        assert!(status.success(), "cp exited with {status}");
+    } else {
+        fs::copy(from, to).unwrap();
+    }
 }

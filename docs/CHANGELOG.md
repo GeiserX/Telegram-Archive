@@ -2,9 +2,31 @@
 
 All notable changes to this project are documented here.
 
-For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
+See [Upgrading](operations/upgrading.md) for the steps for each release.
 
 ## [Unreleased]
+
+## [10.0.0]
+
+[Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)
+
+Archive-TG runs the backup and viewer as one native program. The Docker images keep their names, `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer`. SQLite and PostgreSQL stay at archive revision 044.
+
+**Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`.
+
+**Image tags:** `latest` stays on 9.x at first and moves to 10.x in a later step. To get 10.0, use the `10` or `10.0.0` tag.
+
+The Community Applications templates now pin `:9`, but Unraid keeps each installed container's saved template, so that change only affects new installs. See [Unraid](operations/upgrading.md#unraid-100).
+
+### Changed
+
+- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. It takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
+- Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
+- Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
+- The viewer returns UTC timestamps and JSON booleans (`edit_hide` stays `0`, `1` or `null` on message routes and is a boolean in the `/ws/updates` `edit` frame). Update API clients before switching the server.
+- `POST /api/push/subscribe` now refuses subscription keys that cannot encrypt with HTTP 400 `Invalid subscription keys`. Scripts that previously sent placeholder keys must send real browser keys.
+- Requests to an event webhook, a transcription server, a single sign-on provider or a push service carry `User-Agent: Archive-TG/<version>`. 9.x sent the name of its Python library, so change any firewall rule that allows only that name.
+- The PyPI package `telegram-archive` now holds the native CLI and viewer, with both command names. Upgrade it in place. The new package `archive-tg` has no files of its own and installs the same version of `telegram-archive`. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
 
 ## [9.16.2] - 2026-12-22
 
@@ -40,7 +62,7 @@ A backup to PostgreSQL no longer stops at a single message it cannot store. No d
 An automation can start when a message arrives: the event webhook can now fire for new messages. No database migration is needed.
 
 ### Added
-- **The event webhook can fire for new messages.** Add `message_new` to `EVENT_WEBHOOK_EVENTS`, and it fires when the listener archives a new message. It is off by default: a webhook that names no events still fires only for edits and deletions. Delivery is best effort (3 attempts, no redelivery), and messages that only the scheduled backup stored do not fire it. See [Act on new messages in one chat](configuration/event-webhook.md#act-on-new-messages-in-one-chat). (#1040)
+- **The event webhook can fire for new messages.** Add `message_new` to `EVENT_WEBHOOK_EVENTS`, and it fires when the listener archives a new message. It is off by default: a webhook that names no events still fires only for edits and deletions. The list replaces the default, so name every event you want. Delivery is best effort (3 attempts, no redelivery), and messages that only the scheduled backup stored do not fire it. See [Act on new messages in one chat](configuration/event-webhook.md#act-on-new-messages-in-one-chat). (#1040)
 - **Webhook bodies can tell your own messages apart.** The new `{is_outgoing}` placeholder is `1` for a message the archive's own account sent and `0` otherwise, for all three events. (#1040)
 
 ### Changed
@@ -457,14 +479,14 @@ The viewer looks like Telegram. It follows the system light or dark setting by d
 
 ## [8.17.0] - 2026-09-29
 
-Telegram Archive is on PyPI, transcription works with any provider, and the documentation moved to [its own site](https://geiserx.github.io/Telegram-Archive/). Upgrading runs migration 033 automatically. Docker deployments need no changes, and the old `python -m src` name keeps working.
+Telegram Archive is on PyPI, transcription works with any provider, and the documentation moved to [its own site](https://geiserx.github.io/Archive-TG/). Upgrading runs migration 033 automatically. Docker deployments need no changes, and the old `python -m src` name keeps working.
 
 ### Added
 - **Install with pip.** `pip install telegram-archive` gives the `telegram-archive` command and `python -m telegram_archive`. The templates, static files and every database migration ship inside the package. ([#492](https://github.com/GeiserX/Telegram-Archive/issues/492))
 - **`telegram-archive migrate`** runs `alembic upgrade head` to create or upgrade the database schema. It is meant for pip installs and fresh databases. Run it before the first backup and after each upgrade. The Docker image still migrates on start and still detects older schemas.
 - **A small Python API.** `from telegram_archive import Config, TelegramBackup, run_backup`, then `asyncio.run(run_backup(Config()))` runs one backup of every configured account. The names load lazily, so the viewer image, which has no telethon, can still import the package.
 - **Transcription with any provider.** `TRANSCRIPTION_PROVIDER` picks akou, any OpenAI-compatible endpoint, Deepgram, AssemblyAI or ElevenLabs. The default, `auto`, behaves as before. `TRANSCRIPTION_MODEL` replaces the fixed `whisper-1` model name, and `TRANSCRIPTION_HOTWORDS` now fills the prompt field. ([#489](https://github.com/GeiserX/Telegram-Archive/pull/489))
-- **A documentation site** at [geiserx.github.io/Telegram-Archive](https://geiserx.github.io/Telegram-Archive/), written from the code: every setting with its default, every command, the viewer, upgrading and troubleshooting. The README is now a short overview. ([#494](https://github.com/GeiserX/Telegram-Archive/pull/494), [#495](https://github.com/GeiserX/Telegram-Archive/pull/495))
+- **A documentation site** at [geiserx.github.io/Archive-TG](https://geiserx.github.io/Archive-TG/), written from the code: every setting with its default, every command, the viewer, upgrading and troubleshooting. The README is now a short overview. ([#494](https://github.com/GeiserX/Telegram-Archive/pull/494), [#495](https://github.com/GeiserX/Telegram-Archive/pull/495))
 - **PyPI publishing.** Each release tag builds the package, checks that the tag matches the version, and uploads it with PyPI trusted publishing. A new Package check builds and installs the wheel on every pull request.
 
 ### Changed

@@ -1,10 +1,10 @@
 blank_issues_enabled: false
 contact_links:
   - name: Documentation
-    url: https://geiserx.github.io/Telegram-Archive/
+    url: https://geiserx.github.io/Archive-TG/
     about: Setup, every setting, the viewer, upgrading and troubleshooting
   - name: Roadmap
-    url: https://geiserx.github.io/Telegram-Archive/roadmap/
+    url: https://geiserx.github.io/Archive-TG/roadmap/
     about: See planned features before requesting
   - name: Docker Hub
     url: https://hub.docker.com/r/drumsergio/telegram-archive

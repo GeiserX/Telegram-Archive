@@ -1,0 +1,268 @@
+//! The one table of v10 settings.
+//!
+//! Every setting the backup or the viewer reads has one row here. The row
+//! drives validation, redaction, `config show`, `config docs` and typo hints.
+//! The per-account settings `TG_ACCOUNT_<N>_*` have one template row each;
+//! [`lookup`] maps any valid index to its template.
+//!
+//! The five renamed 9.x names (`INCLUDE_CHAT_IDS`, `EXCLUDE_CHAT_IDS`,
+//! `INCLUDE_FOLDER_IDS`, `DATABASE_PATH`, `DATABASE_DIR`) are not rows here.
+//! The legacy translation owns them and maps them to the rows they become.
+
+mod table;
+#[cfg(test)]
+mod tests;
+
+use std::fmt::Write as _;
+
+use table::{ACCOUNT_SETTINGS, SETTINGS};
+
+/// One setting. `name` is the environment variable, or a template such as
+/// `TG_ACCOUNT_<N>_API_HASH` for per-account settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setting {
+    pub name: &'static str,
+    /// The value an unset variable means. `None` when unset differs from any
+    /// fixed value: the value is derived from other settings, depends on the
+    /// role, or the setting has no value at all until the user writes one.
+    pub default: Option<&'static str>,
+    /// Never print the value. Show only that it is set and where it came from.
+    pub secret: bool,
+    /// A list of identifiers. Show a count, not the entries.
+    pub list: bool,
+    /// `NAME_FILE=/absolute/path` may supply the value.
+    pub file: bool,
+    /// Only the backup reads it. A viewer that receives it can warn.
+    pub backup_only: bool,
+    /// Only the viewer reads it.
+    pub viewer_only: bool,
+    /// Accepted and reported, never read. A bad value never stops startup.
+    pub ignored: bool,
+    /// Holds a URL whose userinfo (`user:password@`) must be stripped when shown.
+    pub url: bool,
+    pub description: &'static str,
+}
+
+impl Setting {
+    const fn new(
+        name: &'static str,
+        default: Option<&'static str>,
+        description: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            default,
+            secret: false,
+            list: false,
+            file: false,
+            backup_only: false,
+            viewer_only: false,
+            ignored: false,
+            url: false,
+            description,
+        }
+    }
+
+    /// A credential that is masked separately or public in direct form.
+    const fn input_file(mut self) -> Self {
+        self.file = true;
+        self
+    }
+
+    /// A secret value, which may also come from `NAME_FILE`.
+    const fn hidden(mut self) -> Self {
+        self.secret = true;
+        self.file = true;
+        self
+    }
+
+    /// A chat or folder id list, which may also come from `NAME_FILE`.
+    const fn ids(mut self) -> Self {
+        self.list = true;
+        self.file = true;
+        self
+    }
+
+    /// A URL whose userinfo (`user:password@`) is stripped when shown.
+    const fn url(mut self) -> Self {
+        self.url = true;
+        self
+    }
+
+    /// A list of identifiers that stays in the environment only.
+    const fn listed(mut self) -> Self {
+        self.list = true;
+        self
+    }
+
+    const fn backup(mut self) -> Self {
+        self.backup_only = true;
+        self
+    }
+
+    const fn viewer(mut self) -> Self {
+        self.viewer_only = true;
+        self
+    }
+
+    const fn unused(mut self) -> Self {
+        self.ignored = true;
+        self
+    }
+}
+
+const ACCOUNT_PREFIX: &str = "TG_ACCOUNT_";
+const ACCOUNT_TEMPLATE: &str = "TG_ACCOUNT_<N>_";
+
+/// Find the row for a variable name. Names are case-sensitive.
+///
+/// `TG_ACCOUNT_<N>_<SUFFIX>` returns the template row for any `N` from 1
+/// upward without leading zeros, and for the literal `<N>`. Any other account
+/// name returns `None`, as the account parser rejects it.
+pub fn lookup(name: &str) -> Option<Setting> {
+    if let Some(found) = SETTINGS.iter().find(|s| s.name == name) {
+        return Some(*found);
+    }
+    let rest = name.strip_prefix(ACCOUNT_PREFIX)?;
+    let suffix = match rest.strip_prefix("<N>_") {
+        Some(suffix) => suffix,
+        None => {
+            let (number, suffix) = rest.split_once('_')?;
+            let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+            if !digits || number.starts_with('0') || number.parse::<usize>().is_err() {
+                return None;
+            }
+            suffix
+        }
+    };
+    ACCOUNT_SETTINGS
+        .iter()
+        .find(|s| s.name.strip_prefix(ACCOUNT_TEMPLATE) == Some(suffix))
+        .copied()
+}
+
+/// Every row: the fixed settings sorted by name, then the per-account
+/// templates sorted by name.
+pub fn settings() -> impl Iterator<Item = Setting> {
+    SETTINGS.iter().chain(ACCOUNT_SETTINGS).copied()
+}
+
+/// The reference page in Markdown, generated from the table.
+pub fn docs() -> String {
+    let mut out = String::new();
+    out.push_str(
+        "# Environment variables\n\
+         \n\
+         <!-- Generated by `archive-tg config docs`. Do not edit by hand. -->\n\
+         \n\
+         ## How settings are read\n\
+         \n\
+         Settings come from the process environment. A native command also reads \
+         `.env` in its working directory, or the file selected by `--env-file PATH`. \
+         Existing process values win. Compose passes shared settings to both services \
+         and reads `telegram.env` for the backup only. Recreate containers after changes.\n\
+         \n\
+         Run `archive-tg config check` for the backup and `archive-tg viewer config check` \
+         for the viewer. Review all errors and warnings. Use `config show --all` to check where \
+         values came from. Use `config migrate` to preview both environment files without writing them.\n\
+         \n\
+         Separate list entries with commas or new lines. For settings marked `_FILE` you can \
+         supply `NAME_FILE=/absolute/path`. Setting both names to non-empty values stops startup. \
+         The commands omit secret values. The **Used by** column identifies the service.\n\
+         \n\
+         The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the five \
+         names accepted until v11 and explains how to keep the 9.x database selection.\n",
+    );
+    section(
+        &mut out,
+        "Settings",
+        "",
+        SETTINGS.iter().filter(|s| !s.ignored),
+    );
+    section(
+        &mut out,
+        "Per-account settings",
+        "Replace `<N>` with the account number, starting at 1 and continuing in order, with no gaps and \
+         no leading zeros. Filter settings that are unset or empty use the global \
+         value. The literal `none` clears it for that account.",
+        ACCOUNT_SETTINGS.iter(),
+    );
+    section(
+        &mut out,
+        "Ignored names",
+        "These names are accepted and reported at startup, then ignored. Delete them.",
+        SETTINGS.iter().filter(|s| s.ignored),
+    );
+    out
+}
+
+fn section<'a>(
+    out: &mut String,
+    title: &str,
+    intro: &str,
+    rows: impl Iterator<Item = &'a Setting>,
+) {
+    let _ = writeln!(out, "\n## {title}\n");
+    if !intro.is_empty() {
+        let _ = writeln!(out, "{intro}\n");
+    }
+    out.push_str("| Name | Default | Used by | Kind | Description |\n");
+    out.push_str("|---|---|---|---|---|\n");
+    for s in rows {
+        // Preserve incoming links to the old settings table and topic headings.
+        let name = s.name.replace("<N>", "n").to_ascii_lowercase();
+        let extra = match s.name {
+            "GLOBAL_INCLUDE_CHAT_IDS" => "include_chat_ids",
+            "GLOBAL_INCLUDE_FOLDER_IDS" => "include_folder_ids",
+            "GLOBAL_EXCLUDE_CHAT_IDS" => "exclude_chat_ids",
+            "TELEGRAM_PROXY_TYPE" => "proxy",
+            "DOWNLOAD_MEDIA" => "media",
+            "TRANSCRIPTION_ENABLED" => "transcription",
+            _ => "",
+        };
+        let anchor = |id: &str| format!("<span id=\"{id}\"></span>");
+        let mut anchors = anchor(&name);
+        if !extra.is_empty() {
+            anchors.push_str(&anchor(extra));
+        }
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {anchors}{} |",
+            s.name,
+            cell(&default_text(s)),
+            used_by(s),
+            kind(s),
+            cell(s.description),
+        );
+    }
+}
+
+fn default_text(s: &Setting) -> String {
+    match s.default {
+        _ if s.ignored => "—".into(),
+        None => "unset".into(),
+        Some("") => "empty".into(),
+        Some(v) => format!("`{v}`"),
+    }
+}
+
+fn used_by(s: &Setting) -> &'static str {
+    match (s.ignored, s.backup_only, s.viewer_only) {
+        (true, _, _) => "—",
+        (false, true, _) => "backup",
+        (false, false, true) => "viewer",
+        (false, false, false) => "backup, viewer",
+    }
+}
+
+fn kind(s: &Setting) -> String {
+    let parts: Vec<&str> = [(s.secret, "secret"), (s.list, "list"), (s.file, "`_FILE`")]
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect();
+    parts.join(", ")
+}
+
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
+}

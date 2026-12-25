@@ -1,4 +1,4 @@
-"""Telegram Archive: incremental Telegram backups you can browse.
+"""Archive-TG: incremental Telegram backups you can browse.
 
 The Python API is small on purpose::
 
@@ -18,11 +18,11 @@ The names load on first use. The viewer image installs no telethon, and
 
 import importlib
 
-__version__ = "9.16.2"
+__version__ = "10.0.0"
 
 # Where an operator is sent when the session is not authorized. One copy, because
 # the message is printed from several modules.
-LOGIN_DOCS_URL = "https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/"
+LOGIN_DOCS_URL = "https://geiserx.github.io/Archive-TG/getting-started/telegram-login/"
 
 __all__ = ["Config", "TelegramBackup", "run_backup", "__version__"]
 

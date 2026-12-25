@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use ta_db::Database;
-use ta_import::{ChatKey, Error, Storage, media};
+use ta_import::{ChatKey, ChatPatch, Error, Storage, media};
 use ta_import_store::{
     ImportStore, Options, backfill_is_outgoing, ensure_account, import, reset_chat_sync_cursor,
 };
@@ -107,7 +107,7 @@ async fn exercise(url: &str) {
     assert_eq!(count, 2);
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     let progress: Value = serde_json::from_str(&marker).unwrap();
     assert_eq!(progress["completed"], json!([4]));
@@ -129,7 +129,7 @@ async fn exercise(url: &str) {
     );
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     assert!(marker.is_empty());
     let (chat_ref,): (String,) = one!(db, "SELECT ref FROM chats WHERE account_id=2 AND id=-5");
@@ -143,7 +143,10 @@ async fn exercise(url: &str) {
     assert_eq!(outgoing, 1);
     assert!(matches!(
         import(&db, dir, &root, &opts).await,
-        Err(Error::AlreadyImported)
+        Err(Error::AlreadyImported {
+            chat_id: 4,
+            count: 1
+        })
     ));
 
     run!(db, "UPDATE messages SET is_pinned=1,is_deleted=1,reply_to_top_id=7,reply_to_msg_id=6,
@@ -195,6 +198,10 @@ async fn exercise(url: &str) {
     assert_eq!(
         serde_json::from_str::<Value>(&current.9).unwrap(),
         json!({"poll":{"id":3},"forward_from_name":"source","grouped_id":123})
+    );
+    assert_eq!(
+        current.9,
+        r#"{"forward_from_name": "source", "grouped_id": 123, "poll": {"id": 3}}"#
     );
     let (poll,): (String,) = one!(
         db,
@@ -258,6 +265,37 @@ async fn exercise(url: &str) {
         assert_eq!(loaded.mime_type.as_deref(), Some("test/data"));
         assert!(loaded.download_date.is_some());
         assert_eq!((loaded.height, loaded.duration), (Some(22), Some(8)));
+        // Backup reclassifies the row after the import verified it. The
+        // refresh must not write the verified type and path back.
+        let mut verified = loaded.clone();
+        verified.message_id = 4;
+        verified.id = "import_-5_4".into();
+        store.upsert_media(key, verified.clone()).unwrap();
+        let mut moved = verified.clone();
+        moved.kind = "document".into();
+        moved.file_path = "elsewhere/item.bin".into();
+        store.upsert_media(key, moved).unwrap();
+        assert!(!store.refresh_media(key, verified.clone()).unwrap());
+        let rows = store.media_rows(key, 4).unwrap();
+        assert_eq!(
+            (rows[0].kind.as_str(), rows[0].file_path.as_str()),
+            ("document", "elsewhere/item.bin")
+        );
+        // A repair requeues the verified row but keeps its type and path.
+        // The refresh must leave it pending for backup to fetch again.
+        let verified = rows[0].clone();
+        assert!(verified.downloaded);
+        store
+            .upsert_media(
+                key,
+                media::Media {
+                    downloaded: false,
+                    ..verified.clone()
+                },
+            )
+            .unwrap();
+        assert!(!store.refresh_media(key, verified).unwrap());
+        assert!(!store.media_rows(key, 4).unwrap()[0].downloaded);
         // Simulate another writer committing between preflight and publish.
         assert!(store.media_rows(key, 3).unwrap().is_empty());
         let mut competing = loaded.clone();
@@ -286,10 +324,151 @@ async fn exercise(url: &str) {
     );
     assert_eq!(retained, ("keep".into(), "opaque".into(), None));
 
-    // A rejected version rolls back even earlier writes in the same batch.
+    // A verification repair commits a replacement at the same path after
+    // the import read the row. The refresh must not write the size and
+    // metadata the import verified onto the new file.
+    let key = ChatKey {
+        account_id: 2,
+        chat_id: -5,
+    };
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let (mut store, seen) = tokio::task::spawn_blocking(move || {
+        let seen = store.media_rows(key, 1).unwrap().remove(0);
+        (store, seen)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (seen.file_size, seen.content_hash.as_deref()),
+        (9, Some("keep"))
+    );
     run!(
         db,
-        "CREATE UNIQUE INDEX fail_history ON message_versions(account_id)"
+        "UPDATE media SET file_size=12,content_hash='replaced' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let mut stale = seen.clone();
+    stale.mime_type = Some("stale/type".into());
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, stale).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(!refreshed);
+    let replaced: (i64, String, String) = one!(
+        db,
+        "SELECT file_size,content_hash,mime_type FROM media WHERE id='import_-5_1' AND account_id=2"
+    );
+    assert_eq!(replaced, (12, "replaced".into(), "test/data".into()));
+    // Same size, new bytes: the hash alone tells the versions apart.
+    run!(
+        db,
+        "UPDATE media SET file_size=9,content_hash='same size' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let stale = seen.clone();
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, stale).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(!refreshed);
+    // The version the import verified still refreshes.
+    run!(
+        db,
+        "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let mut gone = seen.clone();
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, seen).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(refreshed);
+    // Cleanup removed the verified row: the refresh must not recreate it.
+    run!(
+        db,
+        "DELETE FROM media WHERE id='import_-5_4' AND account_id=2"
+    );
+    gone.id = "import_-5_4".into();
+    gone.message_id = 4;
+    let refreshed = tokio::task::spawn_blocking(move || store.refresh_media(key, gone).unwrap())
+        .await
+        .unwrap();
+    assert!(!refreshed);
+    let (rows,): (i64,) = one!(
+        db,
+        "SELECT count(*) FROM media WHERE id='import_-5_4' AND account_id=2"
+    );
+    assert_eq!(rows, 0);
+
+    // New bytes over the row the import read as reusable replace it and
+    // drop its old hash. A row changed or removed since stays as it is.
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let replaced = tokio::task::spawn_blocking(move || {
+        let seen = store.media_rows(key, 1).unwrap().remove(0);
+        let new = media::Media {
+            content_hash: None,
+            ..seen.clone()
+        };
+        let first = store.replace_media(key, &seen, new.clone()).unwrap();
+        let again = store.replace_media(key, &seen, new).unwrap();
+        let mut gone = seen;
+        gone.id = "import_-5_4".into();
+        gone.message_id = 4;
+        let removed = store.replace_media(key, &gone.clone(), gone).unwrap();
+        (first, again, removed)
+    })
+    .await
+    .unwrap();
+    assert_eq!(replaced, (true, false, false));
+    let (hash, rows): (Option<String>, i64) = one!(
+        db,
+        "SELECT (SELECT content_hash FROM media WHERE id='import_-5_1' AND account_id=2),
+            (SELECT count(*) FROM media WHERE id='import_-5_4' AND account_id=2)"
+    );
+    assert_eq!((hash, rows), (None, 0));
+    run!(
+        db,
+        "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
+    );
+
+    // A later HTML header replaces only the placeholder title, in one
+    // statement. A title another writer set first is kept.
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let titles = tokio::task::spawn_blocking(move || {
+        let (placeholder, named) = (
+            ChatKey {
+                account_id: 2,
+                chat_id: -77,
+            },
+            ChatKey {
+                account_id: 2,
+                chat_id: -78,
+            },
+        );
+        for (key, name) in [(placeholder, "Unknown"), (named, "Renamed")] {
+            let patch = ChatPatch {
+                title: Some(name.into()),
+                ..Default::default()
+            };
+            store.upsert_chat(key, patch).unwrap();
+            store
+                .replace_placeholder_title(key, "Unknown", "Room")
+                .unwrap();
+        }
+        [placeholder, named].map(|key| store.chat_names(key).unwrap().unwrap().title)
+    })
+    .await
+    .unwrap();
+    assert_eq!(titles, [Some("Room".into()), Some("Renamed".into())]);
+
+    // A rejected message rolls back even earlier writes in the same batch.
+    run!(
+        db,
+        "CREATE UNIQUE INDEX fail_batch ON messages(account_id)
+            WHERE text IN ('also rolled back','latest')"
     );
     fs::write(
         dir.join("result.json"),
@@ -313,13 +492,13 @@ async fn exercise(url: &str) {
     assert_eq!(count, 4);
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     assert_eq!(
         serde_json::from_str::<Value>(&marker).unwrap()["started"],
         -5
     );
-    run!(db, "DROP INDEX fail_history");
+    run!(db, "DROP INDEX fail_batch");
     opts.merge = false;
     import(&db, dir, &root, &opts).await.unwrap();
     let (latest, raw): (String, String) = one!(
@@ -425,7 +604,87 @@ async fn exercise(url: &str) {
     if let Database::Postgres(pool) = &db {
         concurrent_recount(pool).await;
     }
+    stored_texts_name_only_whom_the_export_names(&db).await;
     db.close().await;
+}
+
+// Two accounts import the same group. Only the second one's export names the
+// people, and that fills the shared `users` row. What the first one stores
+// before and after it names nobody.
+async fn stored_texts_name_only_whom_the_export_names(db: &Database) {
+    let plain = ensure_account(db, 611, 4, "plain").await.unwrap();
+    let named = ensure_account(db, 612, 5, "named").await.unwrap();
+    let export = |chat: i64, name: Option<&str>| {
+        let origin = if name.is_some() {
+            json!(name)
+        } else {
+            json!("")
+        };
+        json!({"id":chat,"type":"private_group","name":"Group","messages":[
+            {"id":1,"type":"message","from_id":"user31","from":name,"date_unixtime":"3","text":"hello"},
+            {"id":2,"type":"message","from_id":"user32","from":null,"forwarded_from":origin,
+             "date_unixtime":"4","text":"passed on"},
+            {"id":3,"type":"service","actor_id":"user31","actor":name,"action":"join_group_by_link",
+             "date_unixtime":"5","text":""}
+        ]})
+        .to_string()
+    };
+    for (account, chat, name) in [
+        (plain, 61, None),
+        (named, 61, Some("Known Person")),
+        (plain, 62, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("result.json"), export(chat, name)).unwrap();
+        let opts = Options {
+            account_id: account,
+            ..Default::default()
+        };
+        let media = dir.path().join("media");
+        let summary = import(db, dir.path(), &media, &opts).await.unwrap();
+        assert_eq!(summary.total_messages, 3);
+    }
+    let (shared,): (String,) = one!(db, "SELECT first_name FROM users WHERE id=31");
+    assert_eq!(shared, "Known Person");
+    type Row = (i64, Option<String>, Option<String>, Option<String>);
+    const ROWS: &str = "SELECT id,sender_name,text,raw_data FROM messages
+        WHERE account_id=$1 ORDER BY chat_id DESC,id";
+    let stored = async |account: i64| {
+        let rows: Vec<Row> = match db {
+            Database::Sqlite(p) => sqlx::query_as(ROWS).bind(account).fetch_all(p).await,
+            Database::Postgres(p) => sqlx::query_as(ROWS).bind(account).fetch_all(p).await,
+        }
+        .unwrap();
+        rows.into_iter()
+            .map(|(_, sender, text, raw)| {
+                let raw: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}")).unwrap();
+                (
+                    sender.filter(|s| !s.is_empty()),
+                    text.unwrap_or_default(),
+                    raw["forward_from_name"].as_str().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let name = || Some("Known Person".to_owned());
+    assert_eq!(
+        stored(named).await,
+        [
+            (name(), "hello".into(), None),
+            (None, "passed on".into(), name()),
+            (
+                name(),
+                "Known Person joined the group via invite link".into(),
+                None
+            ),
+        ]
+    );
+    let nobody = [
+        (None, "hello".into(), None),
+        (None, "passed on".into(), None),
+        (None, "joined the group via invite link".into(), None),
+    ];
+    assert_eq!(stored(plain).await, [nobody.clone(), nobody].concat());
 }
 
 // The import has backfilled ids 1 through 5. Hold the backup commit for
@@ -484,6 +743,57 @@ async fn concurrent_recount(pool: &sqlx::PgPool) {
     .await
     .unwrap();
     assert_eq!(status, (6, 6));
+}
+
+/// The archive can store one version per account here, so the second never is.
+async fn a_version_that_fails_costs_only_itself(db: Database) {
+    db.migrate().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = Options {
+        merge: true,
+        ..Default::default()
+    };
+    run!(
+        db,
+        "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES(4,'stable','private',0);
+        INSERT INTO messages(chat_id,id,text,date,is_pinned,is_outgoing) VALUES
+            (4,1,'old','2000-01-01 00:00:00',0,0),(4,2,'old','2000-01-01 00:00:00',0,0),
+            (4,3,'old','2000-01-01 00:00:00',0,0);
+        CREATE UNIQUE INDEX one_version ON message_versions(account_id)"
+    );
+    fs::write(
+        dir.path().join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[
+        {"id":1,"date":"2000-01-01T00:00:00","edited":"2000-01-01T00:00:09","text":"new"},
+        {"id":2,"date":"2000-01-01T00:00:00","edited":"2000-01-01T00:00:09","text":"new"},
+        {"id":3,"date":"2000-01-01T00:00:00","edited":"2000-01-01T00:00:09","text":"new"},
+        {"id":4,"date":"2000-01-01T00:00:00","text":"new"}
+    ]}"#,
+    )
+    .unwrap();
+    import(&db, dir.path(), &dir.path().join("media"), &opts)
+        .await
+        .unwrap();
+    let state: (i64, i64) = one!(
+        db,
+        "SELECT (SELECT COUNT(*) FROM messages WHERE text='new'),
+            (SELECT COUNT(*) FROM message_versions)"
+    );
+    assert_eq!(state, (4, 1));
+}
+
+#[tokio::test]
+async fn a_failed_message_version_costs_only_itself() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    a_version_that_fails_costs_only_itself(db).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn a_failed_message_version_costs_only_itself_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    a_version_that_fails_costs_only_itself(db).await;
 }
 
 #[tokio::test]
@@ -604,4 +914,104 @@ async fn unchanged_text_advances_edit_time_without_versioning_or_dropping_metada
     );
     assert_eq!((versions, title), (0, "Existing".into()));
     db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_import_preserves_creation_microseconds() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    ensure_account(&db, 9, 1, "Synthetic").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("result.json"), EXPORT).unwrap();
+    fs::write(dir.path().join("file.bin"), "synthetic").unwrap();
+    import(
+        &db,
+        dir.path(),
+        &dir.path().join("media"),
+        &Options {
+            account_id: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    for sql in [
+        "SELECT created_at FROM messages",
+        "SELECT created_at FROM chats",
+        "SELECT created_at FROM users",
+    ] {
+        let values: Vec<String> = sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap();
+        assert!(!values.is_empty(), "{sql}");
+        for stamp in values {
+            assert_eq!(
+                stamp.split_once('.').map(|(_, fraction)| fraction.len()),
+                Some(6),
+                "{sql}: {stamp}"
+            );
+        }
+    }
+}
+
+#[path = "../../ta-db/tests/people/mod.rs"]
+mod people;
+
+/// An export knows only an id and one display name. It names a person without
+/// a name, adds a missing one, and empties or replaces nothing.
+async fn people_of_an_export(db: Database) {
+    let phone = Some("+10000000000");
+    let full = [Some("First"), Some("Last"), Some("handle"), phone];
+    let mut wrong = Vec::new();
+    for (stored, kept) in [
+        (Some(full), full),
+        (
+            Some([None, None, Some("handle"), phone]),
+            [Some("Export"), None, Some("handle"), phone],
+        ),
+        (
+            Some([Some(" "), None, Some("handle"), None]),
+            [Some("Export"), None, Some("handle"), None],
+        ),
+        (
+            Some([Some("\u{a0}"), None, Some("handle"), None]),
+            [Some("Export"), None, Some("handle"), None],
+        ),
+        (None, [Some("Export"), None, None, None]),
+    ] {
+        people::seed(&db, 8, stored, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("result.json"),
+            r#"{"id":5,"type":"private_group","name":"Group","messages":[
+            {"id":1,"date_unixtime":"3","from_id":"user8","from":"Export","text":"x"}]}"#,
+        )
+        .unwrap();
+        let options = Options {
+            account_id: 1,
+            ..Default::default()
+        };
+        import(&db, dir.path(), &dir.path().join("media"), &options)
+            .await
+            .unwrap();
+        let row = people::read(&db, "users", 8).await;
+        if row != (kept.map(|f| f.map(str::to_owned)), false) {
+            wrong.push(format!("{stored:?}: {row:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_import_empties_no_field_of_a_stored_user() {
+    people_of_an_export(people::sqlite().await).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn an_import_empties_no_field_of_a_stored_user_on_postgres() {
+    let (_cluster, db) = people::postgres().await;
+    people_of_an_export(db).await;
 }

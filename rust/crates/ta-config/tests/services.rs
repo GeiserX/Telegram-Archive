@@ -1,5 +1,40 @@
 use std::collections::BTreeMap;
-use ta_config::{Config, Ids};
+use ta_config::{Config, Ids, LogLevel};
+
+fn text(lines: Vec<(LogLevel, String)>) -> String {
+    let lines: Vec<_> = lines.into_iter().map(|(_, line)| line).collect();
+    lines.join(" ")
+}
+
+/// 9.16.0 shows these at LOG_LEVEL=WARNING too.
+#[test]
+fn start_lines_about_deletion_are_warnings() {
+    let c = Config::from_map([
+        ("SYNC_DELETIONS_EDITS", "true"),
+        ("SYNC_DELETIONS_EDITS_DAYS", "7"),
+        ("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", "5"),
+        ("LOG_CHAT_TITLES", "true"),
+        ("EXCLUDE_DELETE_EXISTING", "true"),
+        ("DOWNLOAD_YOUTUBE_VIDEOS", "true"),
+        ("YOUTUBE_VIDEOS_DELETE_EXISTING", "true"),
+        ("LISTEN_DELETIONS", "true"),
+    ])
+    .unwrap();
+    let lines = c.summary().into_iter().chain(c.listener_summary());
+    let (warnings, other): (Vec<_>, Vec<_>) = lines.partition(|l| l.0 == LogLevel::Warning);
+    let names = [
+        "SYNC_DELETIONS_EDITS checks",
+        "SYNC_DELETIONS_EDITS_OLDER_PER_RUN",
+        "LOG_CHAT_TITLES",
+        "EXCLUDE_DELETE_EXISTING",
+        "YOUTUBE_VIDEOS_DELETE_EXISTING ignored",
+        "LISTEN_DELETIONS enabled",
+    ];
+    let shown = text(warnings.clone());
+    assert!(names.iter().all(|name| shown.contains(name)), "{shown}");
+    assert_eq!(warnings.len(), names.len(), "{shown}");
+    assert!(other.iter().all(|l| l.0 == LogLevel::Info));
+}
 
 #[test]
 fn webhook_validation_is_conditional_ordered_and_redacted() {
@@ -40,8 +75,8 @@ fn webhook_validation_is_conditional_ordered_and_redacted() {
     assert_eq!(hook.headers["content-TYPE"], "custom");
     assert_eq!(hook.chat_ids, Ids::from([-2, 1]));
     assert_eq!(hook.events.len(), 1);
-    assert!(!c.summary().join(" ").contains("EVENT_WEBHOOK"));
-    let summary = c.listener_summary().join(" ");
+    assert!(!text(c.summary()).contains("EVENT_WEBHOOK"));
+    let summary = text(c.listener_summary());
     assert!(summary.contains("LISTEN_EDITS=false"));
     assert!(!summary.contains("secret") && !summary.contains("private.invalid"));
 }
@@ -93,10 +128,57 @@ fn webhook_new_messages_are_opt_in_and_need_their_listener_switch() {
         c.event_webhook.events.iter().collect::<Vec<_>>(),
         ["message_new"]
     );
-    assert!(!c.listener_summary().join(" ").contains("cannot fire"));
+    assert!(!text(c.listener_summary()).contains("cannot fire"));
     env.insert("LISTEN_NEW_MESSAGES", "false");
-    let summary = Config::from_map(&env).unwrap().listener_summary().join(" ");
+    let summary = text(Config::from_map(&env).unwrap().listener_summary());
     assert!(summary.contains("message_new webhooks cannot fire with LISTEN_NEW_MESSAGES=false"));
+}
+
+/// The start line of 9.x, without the URL.
+#[test]
+fn the_webhook_start_line_names_the_method_events_and_chat_count() {
+    let mut env = BTreeMap::from([
+        ("EVENT_WEBHOOK_ENABLED", "true"),
+        ("EVENT_WEBHOOK_URL", "https://private.invalid/secret"),
+    ]);
+    let line = |env: &BTreeMap<_, _>| {
+        let lines = Config::from_map(env).unwrap().listener_summary();
+        assert!(!text(lines.clone()).contains("private.invalid"));
+        let mut lines = lines.into_iter().map(|(_, line)| line);
+        lines.find(|l| l.starts_with("EVENT_WEBHOOK enabled"))
+    };
+    let all = "EVENT_WEBHOOK enabled - POST on message_deleted, message_edited";
+    assert_eq!(line(&env).unwrap(), all);
+    env.insert("EVENT_WEBHOOK_METHOD", "put");
+    env.insert("EVENT_WEBHOOK_EVENTS", "message_new,message_deleted");
+    env.insert("EVENT_WEBHOOK_CHAT_IDS", "-2,1,-2");
+    let some =
+        "EVENT_WEBHOOK enabled - PUT on message_deleted, message_new, restricted to 2 chat(s)";
+    assert_eq!(line(&env).unwrap(), some);
+}
+
+#[test]
+fn each_bad_webhook_setting_says_that_the_event_webhook_is_disabled() {
+    for (key, bad) in [
+        ("EVENT_WEBHOOK_URL", "ftp://private.invalid/secret"),
+        ("EVENT_WEBHOOK_METHOD", "secret"),
+        ("EVENT_WEBHOOK_HEADERS", "secret"),
+        ("EVENT_WEBHOOK_EVENTS", "secret"),
+        ("EVENT_WEBHOOK_CHAT_IDS", "secret"),
+    ] {
+        let mut env = BTreeMap::from([
+            ("EVENT_WEBHOOK_ENABLED", "true"),
+            ("EVENT_WEBHOOK_URL", "https://private.invalid/secret"),
+        ]);
+        env.insert(key, bad);
+        let warnings = Config::from_map(&env).unwrap().warnings;
+        let [warning] = &warnings[..] else {
+            panic!("{warnings:?}")
+        };
+        assert!(warning.starts_with(key), "{warning}");
+        assert!(warning.ends_with(" - event webhook disabled"), "{warning}");
+        assert!(!warning.contains("secret") && !warning.contains("private.invalid"));
+    }
 }
 
 #[test]

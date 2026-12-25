@@ -1,0 +1,1 @@
+- Fail the PostgreSQL integration step when the merge round trip through two PostgreSQL databases did not run.

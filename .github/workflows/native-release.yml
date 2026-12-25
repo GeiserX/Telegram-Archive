@@ -1,0 +1,42 @@
+name: Native release checks
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Commit selected by the caller for testing and publication
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Test locked Rust workspace and media encoders
+        shell: bash
+        env:
+          REPUBLISH: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
+        run: |
+          # A manual republish of a historical Python release builds that
+          # checkout's original Dockerfiles and runs its Python suite.
+          if [[ "$REPUBLISH" == true ]] && ! grep -q '^FROM rust:' Dockerfile; then
+            echo 'Rebuilding a pre-cutover Python release.'
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ffmpeg
+          rustup update stable --no-self-update
+          cd rust
+          cargo +stable test --locked --workspace
+          cargo +stable test --locked -p ta-demo --test generator playable_media -- --ignored --exact

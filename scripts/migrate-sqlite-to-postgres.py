@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-SQLite to PostgreSQL Migration Script for Telegram Archive.
+SQLite to PostgreSQL Migration Script for Archive-TG.
 
-This script migrates your Telegram Archive data from SQLite to PostgreSQL.
+This script migrates your Archive-TG data from SQLite to PostgreSQL.
 It can be run standalone or via Docker.
 
 Stop the backup container for the duration of the copy: the batched read is
@@ -12,9 +12,10 @@ read are not copied, rows written behind the cursor are not re-read, and the
 final count verification compares against a source that has moved on.
 
 Usage:
-    # Via Docker (recommended)
+    # Via Docker (recommended). Mount the folder and keep it writable: SQLite
+    # creates two helper files beside the database, even to read it.
     docker run --rm -it \
-        -v /path/to/sqlite/db:/data/db:ro \
+        -v /path/to/sqlite/db:/data/db \
         -e POSTGRES_HOST=your-postgres-host \
         -e POSTGRES_PORT=5432 \
         -e POSTGRES_USER=telegram \
@@ -25,10 +26,10 @@ Usage:
 
     # Or with explicit paths
     docker run --rm -it \
-        -v /path/to/sqlite/telegram_backup.db:/sqlite.db:ro \
+        -v /path/to/sqlite/db:/data/db \
         -e DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/dbname \
         drumsergio/telegram-archive:9.16.2 \
-        python scripts/migrate-sqlite-to-postgres.py --sqlite /sqlite.db
+        python scripts/migrate-sqlite-to-postgres.py --sqlite /data/db/telegram_backup.db
 
 Environment Variables:
     SQLITE_PATH or DATABASE_DIR or DB_PATH: Path to SQLite database
@@ -139,7 +140,7 @@ def _safe_postgres_description() -> str:
 async def run_migration(sqlite_path: str, postgres_url: str, batch_size: int, dry_run: bool) -> bool:
     """Run the migration."""
     logger.info("=" * 60)
-    logger.info("Telegram Archive: SQLite to PostgreSQL Migration")
+    logger.info("Archive-TG: SQLite to PostgreSQL Migration")
     logger.info("=" * 60)
     logger.info(f"Source: {sqlite_path}")
     logger.info(f"Target: {_safe_postgres_description()}")
@@ -224,7 +225,7 @@ async def run_verification(sqlite_path: str, postgres_url: str) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Migrate Telegram Archive from SQLite to PostgreSQL",
+        description="Migrate Archive-TG from SQLite to PostgreSQL",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )

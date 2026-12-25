@@ -14,7 +14,7 @@
     <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
     <link rel="manifest" href="/static/manifest.json">
-    <title>Telegram Archive</title>
+    <title>Archive-TG</title>
     <!-- Third-party assets are vendored under /static/vendor (exact versions,
          origin URLs and hashes in VENDOR-MANIFEST.txt there). They run in the
          same origin as the archive session, so they load from this server and
@@ -2382,6 +2382,9 @@
            the title and the date on line one, what the chat is on line two.
            On a phone a little larger for the thumb: 68px and a 52px avatar. */
         .chat-row {
+            /* Hidden names for screen readers are positioned absolutely. Keep
+               them in their row, or they make the whole page scroll. */
+            position: relative;
             min-height: 62px;
             padding: 8px 10px;
             gap: 12px;
@@ -2432,6 +2435,13 @@
         }
         .chat-row .chat-row-line .account-tag {
             min-width: 0;
+        }
+        /* The "+N" after the first account's chip (#999): never cut, in the
+           line's muted colour, since it stands for several accounts. */
+        .chat-row .chat-row-line .account-more {
+            flex-shrink: 0;
+            color: rgb(var(--tg-muted));
+            background: rgb(var(--tg-muted) / 0.10);
         }
         /* The preview's sender ("Esme:", "You:") in the title's colour, the
            text after it in the line's muted one, as Telegram's list draws it. */
@@ -2897,6 +2907,16 @@
         .sidebar-icon-btn svg {
             width: 20px;
             height: 20px;
+        }
+        .changes-dot.changes-warning {
+            top: 1px;
+            right: 0;
+            width: 14px;
+            height: 14px;
+            color: rgb(var(--tg-on-accent));
+            background: rgb(var(--tg-accent-strong));
+            font: bold 11px/14px sans-serif;
+            text-align: center;
         }
         /* New entries in What changed since it was last opened. */
         .changes-dot {
@@ -6321,6 +6341,13 @@
         .media-open:focus {
             outline: none;
         }
+        /* The play button over a video's still fills its frame (#967). */
+        .video-open:focus {
+            outline: none;
+        }
+        .video-open:focus-visible {
+            box-shadow: inset 0 0 0 3px rgb(var(--tg-focus)), inset 0 0 0 5px rgb(var(--tg-bubble-fill, var(--tg-bg)));
+        }
         .media-open:focus-visible::after {
             content: '';
             position: absolute;
@@ -7051,7 +7078,7 @@
                     </div>
                 </div>
 
-                <h1 class="text-3xl font-bold mb-2 text-center text-tg-ink">{{ t('Telegram Archive') }}</h1>
+                <h1 class="text-3xl font-bold mb-2 text-center text-tg-ink">{{ t('Archive-TG') }}</h1>
                 <p class="text-sm text-tg-warning mb-8 text-center" v-if="authCheckFailed">
                     {{ t('Could not verify authentication. Try opening in your browser instead of in-app.') }}
                 </p>
@@ -7126,7 +7153,7 @@
                     <div class="sidebar-bar flex items-center gap-0.5">
                         <div class="min-w-0 flex-1 mr-1">
                             <!-- One line at any sidebar width: the title yields, never wraps. -->
-                            <h1 class="sidebar-title">{{ t('Telegram Archive') }}</h1>
+                            <h1 class="sidebar-title">{{ t('Archive-TG') }}</h1>
                             <!-- The archive's own status, where Telegram writes
                                  "Connecting…": live sync, a backup running, when the last
                                  one ran, and for the owner, a backup that did not finish,
@@ -7151,9 +7178,10 @@
                              it was opened. -->
                         <button @click="openChangesFeed" type="button" class="sidebar-icon-btn"
                             :class="{ 'is-on': showChangesFeed }"
-                            :title="t('What changed')" :aria-label="t('What changed')"
-                            :aria-description="changesUnseen ? t('New changes since your last visit') : null">
+                            :title="changesBadgeError || t('What changed')" :aria-label="t('What changed')"
+                            :aria-description="changesBadgeError || (changesUnseen ? t('New changes since your last visit') : null)">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
+                            <span v-if="changesBadgeError" class="changes-dot changes-warning" aria-hidden="true">!</span>
                             <span v-if="changesUnseen" class="changes-dot" aria-hidden="true"></span>
                         </button>
                         <!-- The main menu, Telegram Desktop's three lines: who is signed
@@ -7185,7 +7213,8 @@
                                     <button type="button" class="tg-row menu-row" @click="closeMainMenu(false); openChangesFeed(true)">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="tg-row-label">{{ t('What changed') }}</span>
-                                        <span v-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ plural(changesUnseenCount, 'new change', 'new changes') }}</span></span>
+                                        <span v-if="changesBadgeError" class="tg-badge" role="status" :title="changesBadgeError">!<span class="sr-only">{{ changesBadgeError }}</span></span>
+                                        <span v-else-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ plural(changesUnseenCount, 'new change', 'new changes') }}</span></span>
                                     </button>
                                     <button v-if="showStatsUI" type="button" class="tg-row menu-row" @click="openMainMenuPage('stats')">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-4"/><path d="M12 16V8"/><path d="M17 16v-7"/></svg>
@@ -7203,6 +7232,14 @@
                                         <span class="tg-row-label">{{ t('Language') }}</span>
                                         <span class="tg-row-value">{{ currentLanguageName }}</span>
                                         <svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                                    </button>
+                                    <!-- Install to the home screen, on a phone only (#992). -->
+                                    <button v-if="installAppRow" type="button" class="tg-row menu-row" @click="installApp()"
+                                        :aria-expanded="installPromptEvent ? null : (installHintOpen ? 'true' : 'false')">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 7v7"/><path d="m9 11 3 3 3-3"/></svg>
+                                        <span class="tg-row-label">{{ t('Install app') }}
+                                            <span v-if="installHintOpen" class="tg-row-sub">{{ t('In the browser, tap Share or the menu, then Add to Home Screen.') }}</span>
+                                        </span>
                                     </button>
                                     <!-- Notifications: one switch, on subscribes and off
                                          unsubscribes. A browser that blocked them says so here
@@ -7277,7 +7314,7 @@
                                         </button>
                                         <h2 class="menu-page-title">{{ t('Tools & discounts') }}</h2>
                                     </div>
-                                    <p class="tg-note">{{ t('If you run Telegram Archive yourself, these tools and discounts pair well with it.') }}</p>
+                                    <p class="tg-note">{{ t('If you run Archive-TG yourself, these tools and discounts pair well with it.') }}</p>
                                     <h3 class="tg-section-title">{{ t('Useful tools') }}</h3>
                                     <div role="group" :aria-label="t('Useful tools')">
                                         <a href="https://partner.pcloud.com/r/159820" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg><span class="tg-row-label">pCloud<span class="tg-row-sub">{{ t('Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the session files.') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
@@ -7314,13 +7351,14 @@
                                         <div v-if="row.heading" class="theme-group-title" role="presentation">{{ t(row.heading) }}</div>
                                         <button v-else type="button" @click="setTheme(row.theme.id)"
                                             :aria-pressed="currentTheme === row.theme.id ? 'true' : 'false'"
+                                            :aria-label="row.theme.id === 'system' ? t('Match system, now {theme}', { theme: t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }) : null"
                                             class="sheet-row menu-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-sm text-left transition hover:bg-tg-n700"
                                             :class="[currentTheme === row.theme.id ? 'bg-tg-n700/70 text-tg-ink' : 'text-tg-n300', row.theme.id === 'system' ? 'theme-row-system' : '']">
                                             <span class="theme-swatch" aria-hidden="true"
                                                 :style="{ '--sw-pane': row.theme.swatch.pane, '--sw-in': row.theme.swatch.in, '--sw-out': row.theme.swatch.out }"></span>
                                             <span class="theme-row-label flex-1 min-w-0">
                                                 <span class="block truncate">{{ t(row.theme.label) }}</span>
-                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') }} </span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
+                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') + ' ' }}</span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
                                             </span>
                                             <svg v-if="currentTheme === row.theme.id" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
                                         </button>
@@ -7488,11 +7526,11 @@
                         <!-- No number beside the name: that is where Telegram puts the
                              unread count, and an archive has none. The chat count is in
                              the tooltip, and in the button's name for a screen reader. -->
-                        <button v-for="folder in folders" :key="folder.id" type="button"
-                            @click="selectFolder(folder.id)"
-                            :aria-pressed="activeTab === 'folder_' + folder.id ? 'true' : 'false'"
+                        <button v-for="folder in folders" :key="folderTab(folder)" type="button"
+                            @click="selectFolder(folder)"
+                            :aria-pressed="activeTab === folderTab(folder) ? 'true' : 'false'"
                             :title="plural(folder.chat_count, '{count} chat', '{count} chats')"
-                            class="folder-tab" :class="{ 'is-active': activeTab === 'folder_' + folder.id }">
+                            class="folder-tab" :class="{ 'is-active': activeTab === folderTab(folder) }">
                             <span v-if="folder.emoticon" class="mr-1" aria-hidden="true">{{ folder.emoticon }}</span>{{ folder.title }}<span class="sr-only">, {{ plural(folder.chat_count, '{count} chat', '{count} chats') }}</span>
                         </button>
                     </div>
@@ -7606,8 +7644,14 @@
                         <!-- Empty state. A viewer restricted to archived chats has an
                              empty main list, so the Archived Chats row below must still
                              be reachable; the empty note yields to it. -->
-                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex justify-center py-10" role="status">
+                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex flex-col items-center gap-2 px-6 py-10 text-center" role="status">
                             <span class="pane-note-plain">{{ currentNav.filter === 'archived' ? t('No archived chats') : t('No chats yet') }}</span>
+                            <!-- An archive with no backup yet: the first chat appears only
+                                 after the backup service signs in to Telegram (#1009). -->
+                            <template v-if="currentNav.filter !== 'archived' && sidebarStatus.kind === 'never'">
+                                <span class="pane-note-plain">{{ t('Sign in to Telegram on the backup service to start the first backup.') }}</span>
+                                <a :href="FIRST_BACKUP_DOCS_URL" target="_blank" rel="noopener noreferrer" class="text-tg-accent-soft underline">{{ t('First backup guide') }}</a>
+                            </template>
                         </div>
                         <template v-else>
                             <!-- The first-run notifications prompt, shaped like a chat row as
@@ -7714,11 +7758,19 @@
                                         <p v-if="chat.preview" class="chat-row-sub text-tg-muted truncate flex-1 min-w-0" dir="auto"
                                             :title="chatListLine(chat)"><span v-if="chat.preview.sender" class="chat-preview-sender">{{ chat.preview.sender }}: </span>{{ chatPreviewText(chat.preview) }}</p>
                                         <p v-else class="chat-row-sub text-tg-muted truncate flex-1 min-w-0">{{ chatListLine(chat) }}</p>
-                                        <!-- At most 40% of the line, each chip yielding with an
-                                             ellipsis, so the subtitle keeps its room on a phone. -->
-                                        <span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips">
-                                            <span v-for="chip in chatAccountLabels(chat)" :key="chip.id"
-                                                class="account-tag" :style="accountTagStyle(chip.id)" :title="chip.label">{{ chip.label }}</span>
+                                        <!-- At most 40% of the line, so the subtitle keeps its room
+                                             on a phone. The first account's chip, and "+N" for the
+                                             others (#999): on a 360px phone three chips in that 40%
+                                             each cut to two letters. The tooltip and screen readers
+                                             get every name; the chat header and the info panel list
+                                             them all. -->
+                                        <span v-if="multiAccount && chatAccountLabels(chat).length" class="chat-row-chips"
+                                            :title="chatAccountLabels(chat).map((chip) => chip.label).join(', ')">
+                                            <span class="account-tag" :style="accountTagStyle(chatAccountLabels(chat)[0].id)">{{ chatAccountLabels(chat)[0].label }}</span>
+                                            <template v-if="chatAccountLabels(chat).length > 1">
+                                                <span class="account-tag account-more" aria-hidden="true">+{{ chatAccountLabels(chat).length - 1 }}</span>
+                                                <span class="sr-only">{{ chatAccountLabels(chat).slice(1).map((chip) => chip.label).join(', ') }}</span>
+                                            </template>
                                         </span>
                                     </div>
                                 </div>
@@ -7764,6 +7816,10 @@
                                             <span v-if="row.chat.is_forum" :title="t('Forum')"><svg class="forum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/></svg><span class="sr-only">{{ t('Forum:') }} </span></span>{{ getChatName(row.chat) }}<span v-if="row.topic_title" class="text-tg-muted font-normal"> › {{ row.topic_title }}</span>
                                         </h3>
                                         <span v-if="isKeptDeletedAccount(row.chat)" class="chat-row-sub deleted-account-tag" :title="t('Deleted account')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke-width="2"/><path d="M4 21a8 8 0 0 1 12.5-6.6" stroke-width="2" stroke-linecap="round"/><path d="m17 17 4 4m0-4-4 4" stroke-width="2" stroke-linecap="round"/></svg><span class="truncate">{{ t('Deleted account') }}</span></span>
+                                        <!-- Which account the hit came from, as the chat rows say it,
+                                             only on an archive of more than one account (#996). -->
+                                        <span v-if="multiAccount && row.chat.account_id != null" class="account-tag shrink-0"
+                                            :style="accountTagStyle(Number(row.chat.account_id))" :title="accountLabel(row.chat.account_id)">{{ accountLabel(row.chat.account_id) }}</span>
                                         </div>
                                         <span class="text-xs text-tg-muted shrink-0" :title="formatDateTitle(row.date)">{{ formatDate(row.date) }}</span>
                                     </div>
@@ -8166,6 +8222,10 @@
                                         class="info-action">
                                         <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="flex-1 text-left">{{ t('What changed in this chat') }}</span>
+                                    </button>
+                                    <button type="button" @click="copyChatLink()" class="info-action">
+                                        <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                                        <span class="flex-1 text-left">{{ t('Copy chat link') }}</span>
                                     </button>
                                     <button v-if="!noDownload" type="button" @click="chatMenuOpen = false; exportChat()"
                                         class="info-action">
@@ -9139,9 +9199,7 @@
                                              round video, and the text opens under the player. -->
                                         <div v-else-if="msg.media?.type === 'video'">
                                             <div class="relative group media-frame"
-                                                :class="msg.mediaLoadFailed ? '' : 'cursor-pointer'"
-                                                :style="mediaFrameStyle(msg, index)"
-                                                @click="msg.mediaLoadFailed || openMedia(msg)">
+                                                :style="mediaFrameStyle(msg, index)">
                                                 <!-- A clip that fails to load flags its row (handleMediaError)
                                                      and the shared placeholder above takes its place. -->
                                                 <template v-if="!msg.mediaLoadFailed">
@@ -9152,14 +9210,18 @@
                                                         loading="lazy" class="pointer-events-none"
                                                         @load="noteNaturalSize(msg, $event.target.naturalWidth, $event.target.naturalHeight)"
                                                         @error="failVideoStill(msg)">
-                                                    <!-- Play overlay -->
-                                                    <div class="absolute inset-0 flex items-center justify-center bg-tg-scrim/20 group-hover:bg-tg-scrim/40 transition rounded-lg">
-                                                        <div class="w-14 h-14 bg-tg-on-scrim/90 rounded-full flex items-center justify-center shadow-lg">
+                                                    <!-- Play overlay: the frame's own button, so Tab reaches it,
+                                                         Enter and Space open the lightbox, and a screen reader
+                                                         names it. The transcript button stays its sibling. -->
+                                                    <button type="button" class="video-open absolute inset-0 w-full h-full flex items-center justify-center bg-tg-scrim/20 group-hover:bg-tg-scrim/40 transition rounded-lg cursor-pointer"
+                                                        :aria-label="t('Play video') + (isBubbleDeleted(msg) ? t(', deleted in Telegram') : '')"
+                                                        @click="openMedia(msg)">
+                                                        <div class="w-14 h-14 bg-tg-on-scrim/90 rounded-full flex items-center justify-center shadow-lg" aria-hidden="true">
                                                             <svg class="w-8 h-8 text-tg-scrim/80 ml-1" fill="currentColor" viewBox="0 0 24 24">
                                                                 <path d="M8 5v14l11-7z"/>
                                                             </svg>
                                                         </div>
-                                                    </div>
+                                                    </button>
                                                 </template>
                                                 <button v-if="!msg.mediaLoadFailed && hasTranscriptButton(msg)" type="button"
                                                     class="transcript-btn transcript-btn--overlay hit-40"
@@ -10512,9 +10574,10 @@
                                     :aria-checked="adminViewerForm.no_download ? 'false' : 'true'"
                                     @click="adminViewerForm.no_download = !adminViewerForm.no_download"></button>
                             </div>
+                            <p v-if="adminEditingId" id="admin-viewer-save-note" class="tg-note">{{ t('Save signs this viewer out on every device.') }}</p>
                             <div class="tg-dialog-actions !px-1">
                                 <button type="button" @click="cancelEdit" class="tg-text-btn">{{ t('Cancel') }}</button>
-                                <button type="submit" class="tg-text-btn">{{ adminEditingId ? t('Save') : t('Create') }}</button>
+                                <button type="submit" class="tg-text-btn" :aria-describedby="adminEditingId ? 'admin-viewer-save-note' : null">{{ adminEditingId ? t('Save') : t('Create') }}</button>
                             </div>
                         </form>
 
@@ -10541,7 +10604,9 @@
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
                             <span class="tg-row-label font-semibold">{{ t('Add share token') }}</span>
                         </button>
-                        <form v-else class="admin-form" @submit.prevent="createToken">
+                        <!-- novalidate: createToken reports a bad expiry in the reader's language;
+                             the browser's own bubble would stop the submit first. -->
+                        <form v-else class="admin-form" novalidate @submit.prevent="createToken">
                             <h3 class="tg-section-title !mt-1">{{ t('New share token') }}</h3>
                             <p v-if="adminTokenError" class="warning-row rounded-lg mx-3 mb-2" role="alert">{{ adminTokenError }}</p>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-2 px-3">
@@ -10551,7 +10616,7 @@
                                 </label>
                                 <label class="admin-field-label">
                                     <span>{{ t('Expires (optional)') }}</span>
-                                    <input v-model="adminTokenForm.expires_at" type="datetime-local" class="admin-field" />
+                                    <input v-model="adminTokenForm.expires_at" type="datetime-local" :min="localDateTimeNow()" class="admin-field" />
                                 </label>
                             </div>
                             <h4 class="tg-section-title">{{ t('Allowed chats') }}</h4>
@@ -10640,7 +10705,7 @@
                                 <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.4 3.6a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                             </span>
                             <span class="min-w-0 flex-1">
-                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}</span>
+                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ auditWords(log.action) }}<template v-if="auditSubject(log.action)">: <bdi>{{ auditSubject(log.action) }}</bdi></template></span>
                                 <span class="block truncate text-[13px] leading-[18px] text-tg-muted" :title="formatStamp(log.created_at, true)"><bdi>{{ auditWho(log) }}</bdi><template v-for="part in [t(AUDIT_ROLES[log.role] || log.role), auditRest(log)].filter(Boolean)" :key="part"> · {{ part }}</template></span>
                             </span>
                         </div>
@@ -11479,6 +11544,7 @@
                 const openAvatarAt = (list, index) => {
                     if (!list[index]) return
                     lightboxList.value = list
+                    lightboxTotal.value = 0
                     lightboxIndex.value = index
                     lightboxMedia.value = list[index]
                     showLightbox()
@@ -11652,6 +11718,29 @@
                     }
                 }
                 takeLinkFromUrl()
+                // An open chat has its own address (#952): /?chat=<ref>, and
+                // /?chat=<ref>&msg=<id> while the message link the page opened
+                // with stays on its chat, the form Copy message link writes. Only
+                // the current history entry changes (replaceState, with its
+                // state), so the Back guard still keeps a single entry. A reload,
+                // Back from another site and a copied address bring the chat back
+                // through takeLinkFromUrl above.
+                let addressLink = heldLink
+                const writeChatAddress = (chatRef) => {
+                    if (addressLink && addressLink.chat !== chatRef) addressLink = null
+                    const url = new URL(window.location.href)
+                    url.searchParams.delete('chat')
+                    url.searchParams.delete('msg')
+                    if (chatRef) {
+                        url.searchParams.set('chat', chatRef)
+                        if (addressLink?.msg) url.searchParams.set('msg', addressLink.msg)
+                    }
+                    if (url.href === window.location.href) return
+                    try {
+                        history.replaceState(history.state, '', url)
+                    } catch (e) { /* The address is a convenience; the chat stays open. */ }
+                }
+                watch(() => selectedChat.value?.ref, writeChatAddress)
                 const loginForm = ref({ username: '', password: '' })
                 const loginError = ref('')
                 const userRole = ref('')
@@ -12029,6 +12118,7 @@
                 const loadingNewer = ref(false)
                 const newerLoadError = ref('')
                 let newestMessageId = null
+                let newestMessageCursor = null
                 let newerLoadRequestSeq = 0
                 // True while the view is a detached jump-to-message window (loadMessagesAroundId)
                 // that does NOT contain the live tail. The realtime poll fetches the latest page
@@ -12099,14 +12189,16 @@
                     }
                 }
 
-                const newestLoadedMessageId = () => {
-                    let newestId = null
+                const newestLoadedMessage = () => {
+                    let newest = null
                     for (const msg of messages.value) {
-                        const id = Number(msg?.id)
-                        if (Number.isFinite(id) && (newestId === null || id > newestId)) newestId = id
+                        if (!messageCursor(msg)) continue
+                        if (newest === null || compareMessagesDesc(msg, newest) < 0) newest = msg
                     }
-                    return newestId
+                    return newest
                 }
+
+                const newestLoadedMessageId = () => newestLoadedMessage()?.id ?? null
 
                 const resetCalendarAvailability = () => {
                     calendarAvailabilityRequestSeq++
@@ -12131,6 +12223,7 @@
                     loadingNewer.value = false
                     newerLoadError.value = ''
                     newestMessageId = null
+                    if (typeof newestMessageCursor !== 'undefined') newestMessageCursor = null
                     newerLoadRequestSeq++
                     resetCalendarAvailability()
                     // Every openChat/openTopic/search entry loads a tail-inclusive view through
@@ -12319,6 +12412,9 @@
                 const lightboxMedia = ref(null)  // Current media being viewed
                 const lightboxIndex = ref(0)    // Index in lightboxList array
                 const lightboxList = ref([])    // Current set of items for prev/next navigation
+                // The chat's total when the lightbox opened from the gallery: the
+                // counter says "1 of 120", not the 50 loaded so far (#988). 0 otherwise.
+                const lightboxTotal = ref(0)
 
                 // Get all viewable media messages (photos, videos, animations) for lightbox navigation
                 const mediaMessages = computed(() => {
@@ -12337,14 +12433,15 @@
                     return msg.media?.type === 'photo' || (msg.media?.type === 'document' && isImageDocument(msg))
                 }
 
-                // Check if media should show as video in lightbox
-                // Deliberately NOT video_note: round videos play in place in the
-                // message list and never open fullscreen, in this viewer as in every
-                // official client. Adding one to a lightbox ENTRY POINT without also
-                // adding an arm here renders a black modal, because the overlay is
-                // `<img v-if>` / `<video v-else-if>` with no `v-else`.
+                // Check if media should show as video in lightbox. A round video
+                // (video_note) plays here too, in the same square player, when the
+                // Photos & Videos tab opens it (#988): the tab counts it, so the
+                // viewer must reach it. In the message list it still plays in place.
+                // A lightbox ENTRY POINT needs an arm here, or it renders a black
+                // modal: the overlay is `<img v-if>` / `<video v-else-if>` with no
+                // `v-else`.
                 const isLightboxVideo = (msg) => {
-                    return msg.media?.type === 'video' || msg.media?.type === 'animation'
+                    return msg.media?.type === 'video' || msg.media?.type === 'animation' || msg.media?.type === 'video_note'
                 }
 
                 const loadChats = async (append = false) => {
@@ -12373,8 +12470,16 @@
                         } else if (nav.filter === 'all') {
                             url += '&archived=false'
                         }
-                        if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
-                            url += `&folder_id=${nav.filter.folderId}`
+                        if (nav.filter && typeof nav.filter === 'object') {
+                            if (nav.filter.folderRef) {
+                                url += `&folder=${encodeURIComponent(nav.filter.folderRef)}`
+                            } else if (nav.filter.folderId) {
+                                // A 9.x server only knows the numeric form.
+                                url += `&folder_id=${nav.filter.folderId}`
+                                if (nav.filter.folderAccountId != null) {
+                                    url += `&folder_account_id=${nav.filter.folderAccountId}`
+                                }
+                            }
                         }
 
                         const res = await fetch(url, {
@@ -12993,8 +13098,18 @@
                     if (nav) loadTopics(nav.chatRef)
                 }
 
-                const selectFolder = (folderId) => {
-                    navigateTo({ type: 'chatList', filter: { folderId } })
+                // Folder refs are opaque and stable. Keep the numeric fallback for
+                // a single-account 9.x server and old deep links.
+                const folderTab = (folder) => {
+                    return `folder_${folder?.ref || folder?.id}`
+                }
+
+                const selectFolder = (folder) => {
+                    navigateTo({ type: 'chatList', filter: {
+                        folderRef: folder?.ref || null,
+                        folderId: folder?.id || null,
+                        folderAccountId: folder?.account_id ?? null,
+                    } })
                 }
 
                 const showChangesFeed = ref(false)
@@ -13154,7 +13269,10 @@
                 // How many entries are new, for the badge in the main menu: up to a
                 // page of them, "99+" past that.
                 const changesUnseenCount = ref(0)
+                const changesBadgeError = ref('')
+                let changesBadgeGeneration = 0
                 const checkNewChanges = async () => {
+                    const generation = ++changesBadgeGeneration
                     try {
                         let seen = null
                         try { seen = localStorage.getItem(changesSeenKey()) } catch (e) { /* private mode */ }
@@ -13162,8 +13280,9 @@
                         if (seen) params.set('since', seen)
                         if (changesKinds.value.reaction) params.set('reactions', 'true')
                         const resp = await fetch(`/api/changes?${params}`, { credentials: 'same-origin' })
-                        if (!resp.ok) return
+                        if (!resp.ok) throw new Error(String(resp.status))
                         const data = await resp.json()
+                        if (generation !== changesBadgeGeneration) return
                         const rows = data.changes || []
                         const latest = rows[0]?.date || null
                         changesLatestDate.value = laterIso(changesLatestDate.value, latest)
@@ -13174,9 +13293,12 @@
                         const entries = new Set(fresh
                             .filter(row => changesKinds.value[row.kind] !== false)
                             .map(row => `${row.kind}:${row.chat?.ref}:${row.message_id}`))
+                        changesBadgeError.value = ''
                         changesUnseenCount.value = entries.size
                         changesUnseen.value = entries.size > 0
                     } catch (e) {
+                        if (generation !== changesBadgeGeneration) return
+                        changesBadgeError.value = t('Could not load the changes.')
                         changesUnseen.value = false
                         changesUnseenCount.value = 0
                     }
@@ -13185,6 +13307,8 @@
                 // the date read at sign-in, whichever is later. A change that arrived
                 // while the page was open and was read in the feed stays read.
                 const markChangesSeen = () => {
+                    ++changesBadgeGeneration
+                    changesBadgeError.value = ''
                     changesUnseen.value = false
                     changesUnseenCount.value = 0
                     const newest = laterIso(changesLatestDate.value, changesFeed.value[0]?.date)
@@ -13712,7 +13836,7 @@
                     if (nav.filter === 'all') return 'all'
                     if (nav.filter === 'archived') return 'archived'
                     if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
-                        return `folder_${nav.filter.folderId}`
+                        return `folder_${nav.filter.folderRef || nav.filter.folderId}`
                     }
                     return 'all'
                 })
@@ -13878,6 +14002,44 @@
                 const mainMenuOpen = ref(false)
                 const mainMenuPage = ref('main')
                 const mainMenuButton = ref(null)
+
+                // Install to the home screen (#992). The viewer ships a manifest,
+                // but nothing said so. On a phone the main menu offers it: Chrome
+                // and Edge on Android fire beforeinstallprompt, and the row opens
+                // that prompt; Safari on iOS never does, and the row shows the
+                // Share, then Add to Home Screen hint. A viewer already running
+                // as an installed app (display-mode: standalone) shows no row.
+                const installPromptEvent = ref(null)
+                const installHintOpen = ref(false)
+                const viewerInstalled = ref(
+                    !!window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true
+                )
+                const viewerOnPhone = !!window.matchMedia?.('(pointer: coarse) and (max-width: 767px)').matches
+                const installAppRow = computed(() => viewerOnPhone && !viewerInstalled.value)
+                const onBeforeInstallPrompt = (event) => {
+                    // Keep the browser's own mini bar away; the menu row asks instead.
+                    event.preventDefault()
+                    installPromptEvent.value = event
+                }
+                const installApp = async () => {
+                    const event = installPromptEvent.value
+                    if (!event) {
+                        installHintOpen.value = !installHintOpen.value
+                        return
+                    }
+                    // A prompt event works once.
+                    installPromptEvent.value = null
+                    installHintOpen.value = false
+                    try {
+                        await event.prompt()
+                        await event.userChoice
+                    } catch (e) { /* the browser refused: the hint still helps */ }
+                }
+                window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt)
+                window.addEventListener('appinstalled', () => {
+                    installPromptEvent.value = null
+                    viewerInstalled.value = true
+                })
 
                 // --- Color themes. A tiny script in <head> already set
                 // data-theme from localStorage/?theme= before first paint;
@@ -14410,6 +14572,19 @@
                     }
                 }
 
+                // The chat header's More actions: the chat's own address (#952).
+                const copyChatLink = async () => {
+                    chatMenuOpen.value = false
+                    if (!selectedChat.value) return
+                    const url = `${window.location.origin}/?chat=${encodeURIComponent(selectedChat.value.ref)}`
+                    try {
+                        await navigator.clipboard.writeText(url)
+                        showToast(t('Link copied'))
+                    } catch (e) {
+                        showToast(url)  // clipboard unavailable (http origin): show it instead
+                    }
+                }
+
                 // A notification click can arrive before initialization has loaded the
                 // chat list (the listener is registered before the first await below,
                 // so it hears clicks from the very start). Until the app can act on a
@@ -14603,6 +14778,93 @@
                     await link
                 }
 
+                // The page's session is now the one this sign-in's cookie names. The
+                // live-update socket keeps the session it opened with, so a sign-in
+                // over a live session needs a new one; the first sign-in opens it
+                // through the isAuthenticated watch.
+                const startSession = (data, role) => {
+                    const replaced = isAuthenticated.value
+                    isAuthenticated.value = true
+                    userRole.value = data.role || role
+                    currentUsername.value = data.username || ''
+                    noDownload.value = !!data.no_download
+                    if (replaced) initWebSocket()
+                }
+
+                // Auto-login via a share link. It runs on load and again when the
+                // address of an open page changes to #token= (#998), so a link
+                // pasted into an open sign-in page works without a reload. Prefer
+                // #token= so bearer-equivalent share tokens are not sent to
+                // servers/proxies in request logs.
+                // One link is exchanged at a time, so the cookie is the one of the
+                // last exchange. A link pasted meanwhile waits here, and a newer one
+                // takes its place. Resolves true for the one caller that signed in.
+                let waitingLinkToken = null
+                let exchangingLink = false
+                const signInWithLinkToken = async () => {
+                    if (!isAuthenticated.value && authRequired.value) {
+                        const urlParams = new URLSearchParams(window.location.search)
+                        const hashParams = window.location.hash.startsWith('#')
+                            ? new URLSearchParams(window.location.hash.slice(1))
+                            : new URLSearchParams()
+                        const urlToken = hashParams.get('token') || urlParams.get('token')
+                        if (!urlToken) return false
+                        // Out of the address first, so it never leaks into browser
+                        // history and clearing it cannot drop a newer link.
+                        const cleanUrl = new URL(window.location)
+                        cleanUrl.searchParams.delete('token')
+                        cleanUrl.hash = ''
+                        window.history.replaceState({}, '', cleanUrl)
+                        waitingLinkToken = urlToken
+                        if (exchangingLink) return false
+                        exchangingLink = true
+                        // The session the cookie holds after the last exchange, and
+                        // what the last refused link said.
+                        let session = null
+                        let refusal = ''
+                        while (waitingLinkToken) {
+                            const token = waitingLinkToken
+                            waitingLinkToken = null
+                            refusal = ''
+                            try {
+                                const tokenRes = await fetch('/auth/token', {
+                                    method: 'POST', credentials: 'include',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ token }),
+                                })
+                                if (tokenRes.ok) {
+                                    const tokenData = await tokenRes.json()
+                                    if (tokenData.success) session = tokenData
+                                } else if (tokenRes.status === 403) {
+                                    refusal = t('Share login is unavailable in this setup')
+                                } else if (tokenRes.status === 401) {
+                                    // The link reached a server that no longer takes it.
+                                    refusal = t('This link has expired or was revoked.')
+                                } else if (tokenRes.status === 429) {
+                                    refusal = t('Too many attempts. Try again later.')
+                                }
+                            } catch (e) { console.error('Token auto-login failed:', e) }
+                        }
+                        exchangingLink = false
+                        if (session) {
+                            startSession(session, 'token')
+                            return true
+                        }
+                        if (refusal) loginError.value = refusal
+                    }
+                    return false
+                }
+
+                const onLinkTokenHashChange = async () => {
+                    const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : ''
+                    if (!new URLSearchParams(hash).get('token') || isAuthenticated.value) return
+                    loginError.value = ''
+                    if (await signInWithLinkToken()) {
+                        await openInitialView()
+                        await initNotifications()
+                    }
+                }
+
                 // Auth check on mount
                 onMounted(async () => {
                     // Listen for notification clicks when app is already open.
@@ -14634,6 +14896,12 @@
                         navigator.serviceWorker.startMessages?.()
                     }
 
+                    // A #token= pasted into this open page signs in like a load does,
+                    // also while the load itself is exchanging a link.
+                    window.addEventListener('hashchange', onLinkTokenHashChange)
+
+                    // Taken on every load, shown only on the sign-in page (below).
+                    const sessionEnded = takeSessionEndedNotice()
                     try {
                         const res = await fetch('/api/auth/check', {
                             credentials: 'include'
@@ -14669,38 +14937,7 @@
                                 }
                             }
 
-                            // Auto-login via token URL. Prefer #token= so bearer-equivalent
-                            // share tokens are not sent to servers/proxies in request logs.
-                            if (!isAuthenticated.value && authRequired.value) {
-                                const urlParams = new URLSearchParams(window.location.search)
-                                const hashParams = window.location.hash.startsWith('#')
-                                    ? new URLSearchParams(window.location.hash.slice(1))
-                                    : new URLSearchParams()
-                                const urlToken = hashParams.get('token') || urlParams.get('token')
-                                if (urlToken) {
-                                    try {
-                                        const tokenRes = await fetch('/auth/token', {
-                                            method: 'POST', credentials: 'include',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ token: urlToken }),
-                                        })
-                                        if (tokenRes.ok) {
-                                            const tokenData = await tokenRes.json()
-                                            if (tokenData.success) {
-                                                isAuthenticated.value = true
-                                                userRole.value = tokenData.role || 'token'
-                                                currentUsername.value = tokenData.username || ''
-                                                noDownload.value = !!tokenData.no_download
-                                            }
-                                        }
-                                    } catch (e) { console.error('Token auto-login failed:', e) }
-                                    // Remove token from URL to prevent leaking in browser history
-                                    const cleanUrl = new URL(window.location)
-                                    cleanUrl.searchParams.delete('token')
-                                    cleanUrl.hash = ''
-                                    window.history.replaceState({}, '', cleanUrl)
-                                }
-                            }
+                            await signInWithLinkToken()
 
                             checkingSession.value = false
                             if (isAuthenticated.value) {
@@ -14718,13 +14955,17 @@
                         authCheckFailed.value = true
                         // Show login form so user can try
                     } finally {
+                        // A link or single sign-on error is newer, so it stays.
+                        if (sessionEnded && !isAuthenticated.value && !loginError.value) {
+                            loginError.value = t('Your session ended. Sign in again.')
+                        }
                         checkingSession.value = false
                         loadingAuth.value = false
                     }
 
-                    // Initialize WebSocket and notifications (v5.0)
+                    // Notifications (v5.0). The live-update socket follows the
+                    // session through its own watcher, so it is not opened here.
                     await initNotifications()
-                    initWebSocket()
 
                     // Initialization is far enough along to act on notification clicks:
                     // replay any click that arrived while the app was still loading.
@@ -14735,7 +14976,7 @@
                 })
 
                 // WebSocket initialization for real-time updates
-                const initWebSocket = () => {
+                const stopWebSocket = () => {
                     if (wsReconnectTimer) {
                         clearTimeout(wsReconnectTimer)
                         wsReconnectTimer = null
@@ -14745,6 +14986,30 @@
                         ws.close()
                         ws = null
                     }
+                }
+
+                // A handshake refused before it opened is most often a session
+                // that ended (the server answers 403). Ask once: an ended session
+                // goes back to sign-in instead of retrying every 5 seconds. A
+                // server that cannot answer keeps the retry, as before.
+                const sessionStillLive = async () => {
+                    try {
+                        const res = await fetch('/api/auth/check', { credentials: 'include' })
+                        if (!res.ok) return true
+                        const data = await res.json()
+                        if (data.authenticated) return true
+                        isAuthenticated.value = false
+                        return false
+                    } catch (e) {
+                        return true
+                    }
+                }
+
+                const initWebSocket = () => {
+                    stopWebSocket()
+                    // The server refuses /ws/updates before sign-in, so the
+                    // sign-in page opens no socket.
+                    if (!isAuthenticated.value) return
 
                     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
                     const wsUrl = `${protocol}//${window.location.host}/ws/updates`
@@ -14752,8 +15017,10 @@
                     try {
                         const socket = new WebSocket(wsUrl)
                         ws = socket
+                        let opened = false
 
                         socket.onopen = () => {
+                            opened = true
                             console.log('[WS] Connected to real-time updates')
                             // Subscribe to current chat if selected
                             if (selectedChat.value) {
@@ -14773,8 +15040,10 @@
                             }
                         }
 
-                        socket.onclose = () => {
+                        socket.onclose = async () => {
                             if (ws !== socket) return
+                            if (!opened && !(await sessionStillLive())) return
+                            if (ws !== socket || !isAuthenticated.value) return
                             console.log('[WS] Connection closed, reconnecting in 5s...')
                             wsReconnectTimer = setTimeout(initWebSocket, 5000)
                         }
@@ -14786,6 +15055,14 @@
                         console.warn('[WS] Failed to connect:', e)
                     }
                 }
+
+                // Signing in opens the socket once, without a reload; the
+                // session ending closes it.
+                const followSessionForLiveUpdates = (signedIn) => {
+                    if (signedIn) initWebSocket()
+                    else stopWebSocket()
+                }
+                watch(isAuthenticated, followSessionForLiveUpdates)
 
                 let deferredArrival = null
                 const recheckEditedMedia = async (row) => {
@@ -14868,10 +15145,16 @@
                             // a search, a filter and a pinned jump window included, which the
                             // 3 s refresh of the newest 50 never reaches) and the pinned list.
                             const editRows = new Set([...messages.value, ...pinnedMessages.value].filter(m => m.id === data.message_id))
+                            // The name of a sender the first event could not name. The
+                            // message was not edited, so the row takes the name alone.
+                            if (data.sender_name) {
+                                for (const row of editRows) row.sender_name = data.sender_name
+                                break
+                            }
                             for (const editMsg of editRows) {
                                 editMsg.text = data.new_text
                                 editMsg.edit_date = data.edit_date
-                                editMsg.edit_hide = data.edit_hide ? 1 : 0
+                                editMsg.edit_hide = data.edit_hide ?? null
                                 // An edit of the formatting only keeps the text; the frame
                                 // carries the new entities (none when the text was cut).
                                 if ('entities' in data) {
@@ -15358,7 +15641,8 @@
                 const TRANSCRIPT_MIN_LOADING_MS = 350
                 const AKOU_URL = 'https://github.com/GeiserX/akou'
                 // How to set up transcription, for Archive status when no server is set.
-                const TRANSCRIPTION_DOCS_URL = 'https://geiserx.github.io/Telegram-Archive/configuration/transcription/'
+                const TRANSCRIPTION_DOCS_URL = 'https://geiserx.github.io/Archive-TG/configuration/transcription/'
+                const FIRST_BACKUP_DOCS_URL = 'https://geiserx.github.io/Archive-TG/getting-started/first-backup/'
                 const transcriptPlaceholderBars = [6, 10, 14, 9, 16, 12, 7, 13, 18, 11, 8, 15, 10, 6, 12, 16, 9, 13, 7, 11]
                 const readTranscriptMap = (key) => {
                     try {
@@ -16361,12 +16645,31 @@
                 // instead of reloading without end.
                 const SESSION_END_RELOAD_KEY = 'session_end_reload_at'
                 const SESSION_END_RELOAD_GUARD_MS = 10000
+                // The sign-in page then says that the session ended (#976). The
+                // reload drops every message on screen, so the notice crosses it in
+                // session storage, and the next load takes it out: it shows once.
+                // Leaving on purpose (signingOut) says nothing.
+                const SESSION_ENDED_NOTICE_KEY = 'session_ended_notice'
+                let signingOut = false
+                const takeSessionEndedNotice = () => {
+                    try {
+                        const ended = sessionStorage.getItem(SESSION_ENDED_NOTICE_KEY) !== null
+                        sessionStorage.removeItem(SESSION_ENDED_NOTICE_KEY)
+                        return ended
+                    } catch (e) { return false /* no storage: no notice */ }
+                }
                 const reloadWhenSessionEnds = (now, before) => {
                     if (!before || now) return
+                    const onPurpose = signingOut
+                    signingOut = false
                     try {
                         const last = Number(sessionStorage.getItem(SESSION_END_RELOAD_KEY) || 0)
-                        if (Date.now() - last < SESSION_END_RELOAD_GUARD_MS) return
+                        if (Date.now() - last < SESSION_END_RELOAD_GUARD_MS) {
+                            if (!onPurpose) loginError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         sessionStorage.setItem(SESSION_END_RELOAD_KEY, String(Date.now()))
+                        if (!onPurpose) sessionStorage.setItem(SESSION_ENDED_NOTICE_KEY, '1')
                     } catch (e) { /* no storage: reload anyway */ }
                     window.location.reload()
                 }
@@ -16404,15 +16707,31 @@
                                 loginError.value = t('Too many attempts. Try again later.')
                                 return
                             }
+                            // The server refuses a share token when its session could not sign in here.
+                            if (res.status === 403 && loginMode.value === 'token') {
+                                loginError.value = t('Share login is unavailable in this setup')
+                                return
+                            }
+                            if (res.status === 503) {
+                                const errData = await res.json().catch(() => null)
+                                const known503 = {
+                                    'Viewer authentication is not configured': t('Viewer authentication is not configured'),
+                                    'Password sign-in is not configured': t('Password sign-in is not configured'),
+                                    'Database temporarily unavailable': t('Database temporarily unavailable'),
+                                    'Database temporarily unavailable, please try again later': t('Database temporarily unavailable, please try again later'),
+                                }
+                                const detail = errData?.detail
+                                loginError.value = (typeof detail === 'string' && Object.hasOwn(known503, detail))
+                                    ? known503[detail]
+                                    : (detail || t('Unexpected error, please try again'))
+                                return
+                            }
                             throw new Error('Login failed')
                         }
 
                         const data = await res.json()
                         if (data.success) {
-                            isAuthenticated.value = true
-                            userRole.value = data.role || 'master'
-                            currentUsername.value = data.username || ''
-                            noDownload.value = !!data.no_download
+                            startSession(data, 'master')
                             await openInitialView()
                             await initNotifications()
                         } else {
@@ -16427,6 +16746,9 @@
                 }
 
                 const performLogout = async () => {
+                    // From here a 401 (a poll the server refuses meanwhile) is this
+                    // sign-out, not a session that ended on its own.
+                    signingOut = true
                     // Signing out is a view change: a jump on its way stops. A held link
                     // belongs to this session, so it goes too, and the next sign-in on
                     // this tab does not open it. A session that ends on its own keeps
@@ -16546,6 +16868,11 @@
                                 voice: (data.voice || 0) + (data.audio || 0),
                                 files: data.document || 0,
                             }
+                            // A viewer the tab opened before this answer counted the
+                            // loaded tiles; one opened elsewhere has no total (0).
+                            if (lightboxTotal.value) {
+                                lightboxTotal.value = Math.max(mediaGalleryCounts.value.photos, lightboxList.value.length)
+                            }
                         }
                     } catch (e) {
                         console.error('Failed to load media counts:', e)
@@ -16607,40 +16934,46 @@
                     return (ext || 'file').slice(0, 3).toUpperCase()
                 }
 
+                // The Photos & Videos tab's loaded tiles in the media viewer's own
+                // shape, every one of them, round videos included: the viewer
+                // steps through exactly what the tab counts (#988).
+                const galleryLightboxList = () => {
+                    const viewable = mediaGalleryItems.value.filter(m =>
+                        m.type === 'photo' || m.type === 'video' || m.type === 'animation' || m.type === 'video_note'
+                    )
+                    return viewable.map(m => ({
+                        galleryItem: m,
+                        media: {
+                            type: m.type,
+                            // The server-built URL is the only way to the bytes now;
+                            // file_path stays as display data (getMediaDisplayName).
+                            url: m.media_url || null,
+                            file_path: m.file_path,
+                            file_name: m.file_name,
+                            width: m.width,
+                            height: m.height,
+                            mime_type: m.mime_type,
+                        },
+                        id: m.message_id,
+                        date: m.message_date,
+                        sender_name: m.sender_name,
+                        // The caption and the "deleted" tag with its date, as the chat shows them.
+                        text: m.text || '',
+                        is_deleted: !!m.is_deleted,
+                        deleted_at: m.deleted_at || null,
+                    }))
+                }
+
                 const openMediaItem = (item) => {
-                    // A round video has no fullscreen form, so the tile goes where the
-                    // voice tab's tiles go: to the message it belongs to. Before this
-                    // the click did nothing at all.
-                    if (item.type === 'video_note') {
-                        jumpToMessage(item)
-                        return
-                    }
-                    if (item.type === 'photo' || item.type === 'video' || item.type === 'animation') {
-                        const mediaList = mediaGalleryItems.value.filter(m =>
-                            m.type === 'photo' || m.type === 'video' || m.type === 'animation'
-                        )
-                        const idx = mediaList.indexOf(item)
-                        const mapped = mediaList.map(m => ({
-                            media: {
-                                type: m.type,
-                                // The server-built URL is the only way to the bytes now;
-                                // file_path stays as display data (getMediaDisplayName).
-                                url: m.media_url || null,
-                                file_path: m.file_path,
-                                file_name: m.file_name,
-                                width: m.width,
-                                height: m.height,
-                                mime_type: m.mime_type,
-                            },
-                            id: m.message_id,
-                            date: m.message_date,
-                            sender_name: m.sender_name,
-                            // The caption and the "deleted" tag with its date, as the chat shows them.
-                            text: m.text || '',
-                            is_deleted: !!m.is_deleted,
-                            deleted_at: m.deleted_at || null,
-                        }))
+                    // A round video opens in the viewer like any clip (#988): the tab
+                    // counts it, so the viewer's "of N" must reach it too.
+                    if (item.type === 'photo' || item.type === 'video' || item.type === 'animation' || item.type === 'video_note') {
+                        const mapped = galleryLightboxList()
+                        const idx = mapped.findIndex(entry => entry.galleryItem === item)
                         lightboxList.value = mapped
+                        // The chat's total from the tab's counts, not the pages loaded so
+                        // far; Next loads the next page at the last loaded item (#988).
+                        lightboxTotal.value = Math.max(mediaGalleryCounts.value.photos || 0, mapped.length)
                         const startIdx = idx >= 0 ? idx : 0
                         lightboxIndex.value = startIdx
                         lightboxMedia.value = mapped[startIdx]
@@ -16655,7 +16988,7 @@
                     if (!ticket) startViewJump()
                     galleryReturnState = null  // the jump repositions the view itself
                     showMediaGallery.value = false
-                    await loadMessagesAroundId(item.message_id)
+                    await loadMessagesAroundDate(item.message_id, item.message_date)
                 }
 
                 // A gallery row's day: "Sep 29" this year, "Sep 29, 2025" before.
@@ -16691,7 +17024,15 @@
                     stopMessageRefresh()
                 }
 
+                const jumpDateById = new Map()
+                const loadMessagesAroundDate = (messageId, date, externalGuard = null, instant = false, hold = false) => {
+                    if (date) jumpDateById.set(messageId, date)
+                    return loadMessagesAroundId(messageId, externalGuard, instant, hold)
+                }
+
                 const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) => {
+                    const messageDate = typeof jumpDateById !== 'undefined' ? (jumpDateById.get(messageId) || null) : null
+                    if (typeof jumpDateById !== 'undefined') jumpDateById.delete(messageId)
                     if (!selectedChat.value) return false
                     // Same stale-response idiom as selectChat/selectTopic: bump chatVersion so
                     // in-flight polls/loads for the previous view discard themselves, and re-check
@@ -16721,10 +17062,16 @@
                             const data = await response.json()
                             return data.messages || data
                         }
+                        // A date+id cursor has one ordering in both directions. The
+                        // numeric fallback remains for old links that carry only an id.
+                        const cursorDate = messageDate ? `&before_date=${encodeURIComponent(messageDate)}` : ''
+                        const afterCursor = messageDate
+                            ? `after_date=${encodeURIComponent(messageDate)}&after_id=${messageId}`
+                            : `after_id=${messageId}`
                         // The history page includes the target. Newer context is optional.
                         const [windowRows, newer] = await Promise.all([
-                            fetchWindow(`before_id=${messageId + 1}`),
-                            fetchWindow(`after_id=${messageId}`).catch(() => null)
+                            fetchWindow(`before_id=${messageId + 1}${cursorDate}`),
+                            fetchWindow(afterCursor).catch(() => null)
                         ])
                         if (!isCurrentIntent()) return
                         const afterFetchComplete = newer !== null
@@ -16745,6 +17092,10 @@
                         // resetMessagePagination, which clears the flag by design.
                         messageWindowIsContiguous.value = topicId == null && !searchFilters
                         newestMessageId = newestLoadedMessageId()
+                        if (typeof newestMessageCursor !== 'undefined') {
+                            newestMessageCursor = typeof newestLoadedMessage === 'function'
+                                ? messageCursor(newestLoadedMessage()) : null
+                        }
                         hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit
                         // A short after-page proves the window already reaches the newest
                         // message — stay live. Otherwise (full page, or the after-fetch
@@ -17396,7 +17747,9 @@
                         await loadPinnedMessages(chat.ref)  // Load pinned messages for this chat
                         await nextTick()
                         if (chatVersion !== myVersion) return
-                        if (view.current()) scrollToBottom()
+                        // The rows were on screen while the stats and pins loaded. A
+                        // reader who already scrolled up keeps their place (#909).
+                        if (view.current() && isNearMessageBottom(messagesContainer.value)) scrollToBottom()
                         // Setup observer for auto-loading older messages
                         setupMessagesScrollObserver()
                         // Start auto-refresh for new messages
@@ -17743,8 +18096,12 @@
                     loadingNewer.value = true
                     try {
                         const limit = 50
+                        const cursor = newestMessageCursor || messageCursor(newestLoadedMessage())
+                        const cursorParams = cursor
+                            ? `after_date=${encodeURIComponent(cursor.date)}&after_id=${cursor.id}`
+                            : `after_id=${newestMessageId}`
                         const res = await fetch(
-                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}${viewerFilterParams()}`,
+                            `/api/chats/${encodeURIComponent(chatRef)}/messages?${cursorParams}&limit=${limit}${topicParam}${viewerFilterParams()}`,
                             { credentials: 'include' }
                         )
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
@@ -17763,13 +18120,21 @@
                         const newMessages = data.messages || data
                         newerLoadError.value = ''
                         upsertMessages(newMessages)
-                        const newest = newMessages.reduce((latest, msg) => {
+                        // A page by date comes newest first, so its first row is the next
+                        // position: an import can give a later message a lower id. A page
+                        // by id goes on from the highest id.
+                        const next = cursor && messageCursor(newMessages[0])
+                        const newest = next || newMessages.reduce((latest, msg) => {
                             const id = Number(msg?.id)
                             if (!Number.isFinite(id)) return latest
                             return latest === null || id > latest.id ? { id } : latest
                         }, null)
                         if (newest) {
                             newestMessageId = newest.id
+                            const newestRow = newMessages.find(msg => Number(msg?.id) === newest.id)
+                            if (typeof newestMessageCursor !== 'undefined') {
+                                newestMessageCursor = messageCursor(newestRow) || newestMessageCursor
+                            }
                         }
 
                         if (newMessages.length < limit) {
@@ -18287,7 +18652,7 @@
                     if (!loadedHit) {
                         // The hit is beyond the pages worth walking in one step: load
                         // its window and land instantly, without a visible sweep.
-                        await loadMessagesAroundId(hit.id, current, true)
+                        await loadMessagesAroundDate(hit.id, hit.date, current, true)
                         if (!current()) return
                         await scrollToMessage(hit.id, true)
                         return
@@ -18575,14 +18940,23 @@
                         }
                     }
 
+                    // The later snaps catch rows that grow as their media loads. They
+                    // follow the bottom only while the pane is still near it: a reader
+                    // who scrolled up in the meantime keeps their place (#909).
+                    const followBottom = () => {
+                        if (!isNearMessageBottom(messagesContainer.value)) return false
+                        doScroll()
+                        return true
+                    }
+
                     if (immediate) {
                         doScroll()
                     } else {
                         // Multiple scroll attempts to handle dynamic content (images loading)
                         doScroll()
-                        requestAnimationFrame(doScroll)
-                        setTimeout(doScroll, 100)
-                        setTimeout(() => { doScroll(); primeMobileScroll(); }, 300)
+                        requestAnimationFrame(followBottom)
+                        setTimeout(followBottom, 100)
+                        setTimeout(() => { if (followBottom()) primeMobileScroll() }, 300)
                     }
                 }
 
@@ -18646,7 +19020,7 @@
 
                     // Check explicit flag first (available in v2.0+)
                     if (msg.is_outgoing !== undefined && msg.is_outgoing !== null) {
-                        return msg.is_outgoing === 1
+                        return msg.is_outgoing === true || msg.is_outgoing === 1
                     }
 
                     // Fallback for private chats (legacy)
@@ -19807,7 +20181,7 @@
                     editedOnly.value = false
                     messageSearchQuery.value = ''
                     chatSearchOpen.value = false
-                    await loadMessagesAroundId(msg.id)
+                    await loadMessagesAroundDate(msg.id, msg.date)
                 }
                 // The pencil in the meta row. A message counts as edited when Telegram
                 // marks it or the archive kept an earlier version, the same rule as the
@@ -20949,6 +21323,7 @@
                         (msg.media?.type === 'document' && isImageDocument(msg))) {
                         lightboxList.value = []
                         lightboxMedia.value = msg
+                        lightboxTotal.value = 0
                         lightboxIndex.value = mediaMessages.value.findIndex(m => m.id === msg.id && m.chat_id === msg.chat_id)
                         showLightbox()
                     } else {
@@ -20974,6 +21349,7 @@
                     lightboxOpen.value = false
                     lightboxMedia.value = null
                     lightboxList.value = []
+                    lightboxTotal.value = 0
                     lightboxZoom.value = 1
                     lightboxPanX.value = 0
                     lightboxPanY.value = 0
@@ -20999,16 +21375,43 @@
                     }
                 }
 
-                const lightboxNext = () => {
+                // Past the last tile the viewer took from the gallery, Next takes the
+                // ones the grid loaded since, then loads its next page (#988). A page
+                // that adds nothing is followed by another, up to three; one that
+                // fails ends the press, and the next press asks again. A press while
+                // a page is on its way does nothing: the grid may be loading it.
+                const lightboxNext = async () => {
                     const list = lightboxList.value.length > 0 ? lightboxList.value : mediaMessages.value
                     if (lightboxIndex.value < list.length - 1) {
                         lightboxIndex.value++
                         lightboxMedia.value = list[lightboxIndex.value]
                         resetLightboxZoom()
+                        return
                     }
+                    if (!lightboxTotal.value) return
+                    const shown = lightboxMedia.value
+                    let longer = galleryLightboxList()
+                    if (longer.length <= list.length && lightboxTotal.value <= list.length) return
+                    for (let page = 0; page < 3 && longer.length <= list.length && mediaGalleryHasMore.value; page++) {
+                        if (mediaGalleryLoading.value) return
+                        await loadMediaGallery(true)
+                        if (!lightboxOpen.value || lightboxMedia.value !== shown) return
+                        if (mediaGalleryError.value) return
+                        longer = galleryLightboxList()
+                    }
+                    if (longer.length <= list.length) {
+                        // The server said there is no more, and the counts promised
+                        // more than the gallery holds: say what is there.
+                        if (!mediaGalleryHasMore.value) lightboxTotal.value = list.length
+                        return
+                    }
+                    lightboxList.value = longer
+                    lightboxIndex.value++
+                    lightboxMedia.value = longer[lightboxIndex.value]
+                    resetLightboxZoom()
                 }
 
-                const lightboxCount = computed(() => (lightboxList.value.length || mediaMessages.value.length))
+                const lightboxCount = computed(() => Math.max(lightboxTotal.value, lightboxList.value.length || mediaMessages.value.length))
 
                 // ---- Media viewer zoom -----------------------------------------
                 // Pictures zoom, pan and pinch. Videos keep their native controls,
@@ -21162,7 +21565,7 @@
                     await nextTick()
                     if (!jump.current()) return
                     const row = findMessageElement(messageId)
-                    const target = row?.querySelector('.media-open') || row
+                    const target = row?.querySelector('.media-open, .video-open') || row
                     if (!target) return
                     if (target === row && !row.hasAttribute('tabindex')) row.setAttribute('tabindex', '-1')
                     target.focus({ preventScroll: true })
@@ -23236,6 +23639,7 @@
                         // than ~1000 messages never got their gap filled, and the realtime
                         // poll's near-bottom autoscroll could snap the view back to the
                         // tail mid-fill.
+                        jumpDateById.set(message.id, message.date)
                         await loadMessagesAroundId(
                             message.id,
                             () => jump.current() && jumpRequestSeq === dateJumpRequestSeq
@@ -23287,6 +23691,7 @@
                 const loadAdminViewers = async () => {
                     try {
                         const res = await fetch('/api/admin/viewers', { credentials: 'include' })
+                        if (adminSessionEnded(res)) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (res.ok) { const data = await res.json(); adminViewers.value = data.viewers }
                     } catch (e) { console.error('Failed to load viewers:', e) }
                 }
@@ -23297,6 +23702,7 @@
                 const loadAdminChats = async () => {
                     try {
                         const res = await fetch('/api/admin/chats', { credentials: 'include' })
+                        if (adminSessionEnded(res)) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (res.ok) { const data = await res.json(); adminChats.value = data.chats }
                     } catch (e) { console.error('Failed to load chats:', e) }
                 }
@@ -23316,16 +23722,23 @@
                 const loadAdminAudit = async () => {
                     const seq = ++adminAuditSeq
                     const actions = AUDIT_ACTIONS[adminAuditFilter.value] || AUDIT_ACTIONS.all
+                    let ended = false
                     try {
-                        const pages = await Promise.all(actions.map(async (action) => {
+                        // Every answer is in before any is judged, so a 401 is never
+                        // hidden by another request that failed first.
+                        const answers = await Promise.allSettled(actions.map(async (action) => {
                             let url = `/api/admin/audit?limit=${AUDIT_LIMIT}`
                             if (action) url += `&action=${encodeURIComponent(action)}`
                             const res = await fetch(url, { credentials: 'include' })
+                            if (adminSessionEnded(res)) { ended = true; return [] }
                             if (!res.ok) throw new Error(`HTTP ${res.status}`)
                             return (await res.json()).logs || []
                         }))
+                        if (ended) { adminError.value = t('Your session ended. Sign in again.'); return }
                         if (seq !== adminAuditSeq) return
-                        const rows = pages.flat().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id)
+                        const failed = answers.find((answer) => answer.status === 'rejected')
+                        if (failed) throw failed.reason
+                        const rows = answers.flatMap((answer) => answer.value).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id)
                         adminAuditLogs.value = rows.slice(0, AUDIT_LIMIT)
                         adminAuditCapped.value = rows.length >= AUDIT_LIMIT
                     } catch (e) { console.error('Failed to load audit logs:', e) }
@@ -23400,6 +23813,22 @@
                 // the words come from the part before it.
                 const auditAction = (action) => String(action || '').split(':')[0]
                 const auditWords = (action) => t(AUDIT_WORDS[auditAction(action)] || auditAction(action).replace(/_/g, ' '))
+                // What a change was about (#972): a viewer's username, a setting's
+                // key, or a share token, which reads as its label while the token
+                // still exists and as its id after. An archived name: never
+                // translated. Other actions (sessions_ended_all:kept_current) keep
+                // only their words.
+                const auditSubject = (action) => {
+                    const text = String(action || '')
+                    const at = text.indexOf(':')
+                    if (at < 0) return ''
+                    const base = text.slice(0, at)
+                    const subject = text.slice(at + 1)
+                    if (base.startsWith('token_')) {
+                        return adminTokens.value.find((token) => String(token.id) === subject)?.label || subject
+                    }
+                    return base.startsWith('viewer_') || base.startsWith('setting_') ? subject : ''
+                }
                 const auditFamily = (action) => {
                     const base = auditAction(action)
                     if (base === 'login_failed' || base === 'token_auth_failed') return 'failed'
@@ -23492,6 +23921,17 @@
                     await Promise.all([loadAccounts(), loadAdminViewers(), loadAdminChats(), loadAdminAudit(), loadAdminTokens()])
                 }
 
+                // A 401 from an admin call means this session ended: another
+                // sign-in pushed it out, or a logout in another tab ended it. Go
+                // back to sign-in like every other 401 (see the isAuthenticated
+                // watch); the form says so too, in case that reload is held back.
+                // A 403 ("Admin access required") keeps the server's own words.
+                const adminSessionEnded = (res) => {
+                    if (res.status !== 401) return false
+                    isAuthenticated.value = false
+                    return true
+                }
+
                 const saveViewer = async () => {
                     adminError.value = ''
                     const chatRefs = adminViewerForm.value.allowed_chat_refs
@@ -23521,6 +23961,10 @@
                                 headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify(body)
                             })
+                        }
+                        if (adminSessionEnded(res)) {
+                            adminError.value = t('Your session ended. Sign in again.')
+                            return
                         }
                         if (!res.ok) {
                             const err = await res.json()
@@ -23556,9 +24000,13 @@
                     const sure = await askConfirm({ title: t('Delete viewer'), body: t('Delete viewer {name}? Their sessions end.', { name: viewer.username }), action: t('Delete') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
+                        const res = await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminViewers()
                     } catch (e) { adminError.value = t('Failed to delete') }
                 }
@@ -23575,11 +24023,20 @@
                 const loadAdminTokens = async () => {
                     try {
                         const res = await fetch('/api/admin/tokens', { credentials: 'include' })
+                        if (adminSessionEnded(res)) { adminTokenError.value = t('Your session ended. Sign in again.'); return }
                         if (res.ok) { const data = await res.json(); adminTokens.value = data.tokens }
                     } catch (e) { console.error('Failed to load tokens:', e) }
                 }
 
-                const createToken = async () => {
+                // The expiry field's earliest time: now, in the local
+                // "YYYY-MM-DDTHH:MM" form a datetime-local input reads.
+                const localDateTimeNow = () => {
+                    const d = new Date()
+                    const pad = (n) => String(n).padStart(2, '0')
+                    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+                }
+
+                const createToken = async (event) => {
                     adminTokenError.value = ''
                     adminNewToken.value = ''
                     const chatRefs = adminTokenForm.value.allowed_chat_refs
@@ -23588,8 +24045,21 @@
                         return
                     }
                     // Convert local datetime to UTC ISO for consistent expiry handling
+                    // A past time is stopped here, in the user's language; the
+                    // server's 400 stays as the backstop (#966).
+                    // A half-typed one reads as an empty value, which would create a
+                    // link that never expires.
                     let expiresUtc = null
+                    if (event?.target?.querySelector('input[type="datetime-local"]')?.validity.badInput) {
+                        adminTokenError.value = t('Enter both the date and the time, or clear the field.')
+                        return
+                    }
                     if (adminTokenForm.value.expires_at) {
+                        // Written so that a date the browser cannot read is refused too.
+                        if (!(new Date(adminTokenForm.value.expires_at).getTime() > Date.now())) {
+                            adminTokenError.value = t('Pick an expiry time in the future.')
+                            return
+                        }
                         expiresUtc = new Date(adminTokenForm.value.expires_at).toISOString()
                     }
                     const body = {
@@ -23604,6 +24074,10 @@
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify(body)
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         if (!res.ok) {
                             const err = await res.json()
                             adminTokenError.value = err.detail || t('Failed to create token')
@@ -23621,11 +24095,15 @@
                     const sure = await askConfirm({ title: t('Revoke share token'), body: t('Revoke {name}? The link stops working; the token stays in the list.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Revoke') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
+                        const res = await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
                             method: 'PUT', credentials: 'include',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ is_revoked: true })
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminTokens()
                     } catch (e) { console.error('Failed to revoke token:', e) }
                 }
@@ -23634,9 +24112,13 @@
                     const sure = await askConfirm({ title: t('Delete share token'), body: t('Delete {name} for good? The link stops working.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Delete') })
                     if (!sure) return
                     try {
-                        await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
+                        const res = await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
+                        if (adminSessionEnded(res)) {
+                            adminTokenError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         await loadAdminTokens()
                     } catch (e) { console.error('Failed to delete token:', e) }
                 }
@@ -23653,10 +24135,18 @@
                     if (!sure) return
                     adminSessionsError.value = ''
                     adminSessionsMessage.value = ''
+                    // Ending this session too is leaving on purpose, unless the
+                    // server refuses.
+                    signingOut = !keepCurrent
                     try {
                         const res = await fetch(`/api/admin/sessions/end-all?keep_current=${keepCurrent ? 'true' : 'false'}`, {
                             method: 'POST', credentials: 'include'
                         })
+                        if (!res.ok) signingOut = false
+                        if (adminSessionEnded(res)) {
+                            adminSessionsError.value = t('Your session ended. Sign in again.')
+                            return
+                        }
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}))
                             adminSessionsError.value = err.detail || t('Failed to end sessions')
@@ -23679,9 +24169,13 @@
                             showAdminPanel.value = false
                             return
                         }
+                        signingOut = false
                         adminSessionsMessage.value = plural(data.ended, 'Ended {count} session.', 'Ended {count} sessions.')
                         await loadAdminAudit()
-                    } catch (e) { adminSessionsError.value = t('Network error') }
+                    } catch (e) {
+                        signingOut = false
+                        adminSessionsError.value = t('Network error')
+                    }
                 }
 
                 // ---- App Back / browser history ---------------------------------
@@ -24276,7 +24770,7 @@
                     adminNewToken,
                     adminNewTokenUrl,
                     loadAdminTokens,
-                    createToken,
+                    createToken, localDateTimeNow,
                     revokeToken,
                     deleteToken,
                     adminSessionsError,
@@ -24298,6 +24792,7 @@
                     adminAuditFilter,
                     adminAuditRows,
                     auditWords,
+                    auditSubject,
                     auditFamily,
                     auditWho,
                     auditRest,
@@ -24477,8 +24972,10 @@
                     topicsError,
                     retryLoadTopics,
                     selectFolder,
+                    folderTab,
                     showArchived,
                     copyMessageLink,
+                    copyChatLink,
                     getForwardOriginChat,
                     openForwardOrigin,
                     showChangesFeed,
@@ -24520,6 +25017,10 @@
                     chatMenuOpen,
                     mainMenuOpen,
                     mainMenuPage,
+                    installAppRow,
+                    installHintOpen,
+                    installPromptEvent,
+                    installApp,
                     mainMenuButton,
                     toggleMainMenu,
                     closeMainMenu,
@@ -24545,8 +25046,10 @@
                     formatClock,
                     transcriptionEngineLink,
                     TRANSCRIPTION_DOCS_URL,
+                    FIRST_BACKUP_DOCS_URL,
                     statusDiskTotal,
                     changesUnseenCount,
+                    changesBadgeError,
                     notificationsAvailable,
                     notificationsOn,
                     notificationsBlockedByBrowser,

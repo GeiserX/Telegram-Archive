@@ -1,0 +1,14 @@
+[package]
+name = "ta-say"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+# Lets the tests of another crate read the lines it logs.
+test-log = []
+
+[dependencies]
+chrono = "0.4"
+log = "0.4"

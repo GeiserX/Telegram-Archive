@@ -1,0 +1,33 @@
+[package]
+name = "ta-viewer-media"
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-export = { path = "../ta-export" }
+ta-scope = { path = "../ta-scope" }
+ta-thumbnails = { path = "../ta-thumbnails" }
+async-stream = "0.3"
+axum = "0.8"
+chrono = "0.4"
+futures-core = "0.3"
+getrandom = "0.4"
+hex = "0.4"
+httpdate = "1"
+md-5 = "0.11"
+percent-encoding = "2"
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "derive"] }
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+ta-say = { path = "../ta-say", features = ["test-log"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }

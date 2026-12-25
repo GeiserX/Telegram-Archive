@@ -169,7 +169,8 @@ fn metadata_key_account(key: &str) -> Option<(&str, i64)> {
         "followed_migrations"
         | "whitelist_unresolved_ids"
         | "reaction_resweep_cycle_done"
-        | "import_progress" => (),
+        | "import_progress"
+        | "import_progress_v10" => (),
         _ => {
             let id = base.strip_prefix("message_failures_")?;
             let digits = id.strip_prefix('-').unwrap_or(id);
@@ -190,7 +191,10 @@ pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
 }
 
 async fn clashes(target: &mut Db, table: &str, field: &str, rows: &[Record]) -> Result<usize> {
-    let args: Vec<_> = rows.iter().filter_map(|r| r[field].as_str()).collect();
+    // PostgreSQL has no value with a zero to compare, and refuses the row itself.
+    let pg = matches!(target, Db::Postgres(_));
+    let args = rows.iter().filter_map(|r| r[field].as_str());
+    let args: Vec<_> = args.filter(|s| !(pg && s.contains('\0'))).collect();
     if args.is_empty() {
         return Ok(0);
     }

@@ -65,7 +65,10 @@ async fn postgres_legacy_keys() {
 
     assert!(std::path::Path::new(&dir).join("fixture-marker").is_file());
     external_user_table(&dir).await;
+    other_schemas_on_search_path(&dir).await;
+    beside_other_objects(&dir).await;
     caller_timezone(&dir).await;
+    folder_refs_need_the_owner_and_bad_refs_are_repaired(&dir).await;
     // Control: a 020 archive without the reaction FK still drops orphans.
     let name = "pgkeys_020_absent";
     let (db, pool) = copy(&dir, "legacy020", name, "020").await;
@@ -158,6 +161,79 @@ async fn postgres_legacy_keys() {
     }
 }
 
+/// A 9.x archive at the head: v10 adds chat_folders.ref, which only the
+/// table's owner may do, and repairs NULL, malformed and repeated refs.
+async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
+    let name = "pgkeys_folder_ref";
+    let (owner, pool) = copy(dir, "alembic", name, HEAD).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO accounts (id,label) VALUES (2,'second') ON CONFLICT (id) DO NOTHING;
+           INSERT INTO chat_folders (account_id,id,title) VALUES (1,2,'a'),(1,3,'b'),(1,4,'c'),(2,2,'d');
+           CREATE ROLE folder_dml LOGIN;
+           GRANT CONNECT ON DATABASE "{name}" TO folder_dml;
+           GRANT USAGE ON SCHEMA public TO folder_dml;
+           GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO folder_dml;
+           GRANT USAGE,SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA public TO folder_dml"#
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dml = Database::connect(&format!(
+        "postgresql+asyncpg:///{name}?host={dir}&user=folder_dml"
+    ))
+    .await
+    .unwrap();
+    let error = dml.migrate().await.unwrap_err();
+    assert_eq!(error, Error::FolderRefNotOwner);
+    assert!(error.to_string().contains("OWNER TO"), "{error}");
+    dml.close().await;
+    let has_ref = "SELECT count(*) FROM information_schema.columns
+        WHERE table_name='chat_folders' AND column_name='ref'";
+    assert_eq!(count(&pool, has_ref).await, 0);
+    owner.migrate().await.unwrap();
+    assert_eq!(count(&pool, has_ref).await, 1);
+    // Plant a repeated pair, a malformed ref and a good one.
+    let good = "g".repeat(22);
+    let pair = "p".repeat(22);
+    for (account, id, value) in [
+        (1, 2, &pair),
+        (2, 2, &pair),
+        (1, 3, &"bad!".to_string()),
+        (1, 4, &good),
+    ] {
+        sqlx::query("UPDATE chat_folders SET ref=$1 WHERE account_id=$2 AND id=$3")
+            .bind(value)
+            .bind(account)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    owner.migrate().await.unwrap();
+    let refs: Vec<(i32, i32, String)> =
+        sqlx::query_as("SELECT account_id,id,ref FROM chat_folders ORDER BY account_id,id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        refs[0],
+        (1, 2, pair.clone()),
+        "the first of a pair keeps it"
+    );
+    assert_eq!(refs[2], (1, 4, good), "a good ref stays");
+    let distinct: std::collections::HashSet<_> = refs.iter().map(|r| r.2.clone()).collect();
+    assert_eq!(distinct.len(), refs.len(), "{refs:?}");
+    for (_, _, value) in &refs {
+        assert_eq!(value.len(), 22, "{refs:?}");
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+    }
+    owner.close().await;
+}
+
 async fn external_user_table(dir: &str) {
     let (db, pool) = copy(dir, "legacy021", "pgkeys_external", "021").await;
     db.migrate().await.unwrap();
@@ -182,6 +258,131 @@ async fn external_user_table(dir: &str) {
             .has_table("alembic_version")
     );
     db.close().await;
+}
+
+async fn other_schemas_on_search_path(dir: &str) {
+    let name = "pgkeys_search_path";
+    let (setup, pool) = copy(dir, "legacy021", name, "021").await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"CREATE SCHEMA aux; CREATE TABLE aux.notes (id INT);
+           CREATE SCHEMA extra; CREATE TABLE extra.drafts (id INT);
+           ALTER DATABASE "{name}" SET search_path = public, aux, extra"#
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    setup.close().await;
+    // A new session sees the database's search_path. The two tables have
+    // different names: a table hidden by a same-named one earlier on the
+    // search_path is not visible, so it would not be listed.
+    let db = Database::connect(&url(dir, name)).await.unwrap();
+    let error = db.migrate().await.unwrap_err();
+    assert_eq!(error, Error::OtherSchemas("aux, extra".into()));
+    assert!(error.to_string().contains("9.14.2"), "{error}");
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    let stamp: String = sqlx::query_scalar("SELECT version_num FROM alembic_version")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(stamp, "021");
+    db.close().await;
+}
+
+/// The tables of an extension never block. A table or view of the user does,
+/// and the error names it.
+async fn beside_other_objects(dir: &str) {
+    const STATS: &str = "CREATE EXTENSION pg_stat_statements;";
+    const OWNED: &str = "CREATE TABLE places (id INT PRIMARY KEY);
+        ALTER EXTENSION pg_stat_statements ADD TABLE places;";
+    const AWAY: &str = "CREATE SCHEMA extensions;
+        CREATE EXTENSION pg_stat_statements SCHEMA extensions;";
+    const HALF: &str = "CREATE TABLE messages (id INT); CREATE TABLE media (id INT);";
+    let stamp = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT version_num FROM alembic_version")
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or_default()
+    };
+    // The template, its revision, what is beside it, and what the error names.
+    for (n, (template, rev, setup, named)) in [
+        ("template1", None, vec![STATS], None),
+        ("template1", None, vec![STATS, OWNED], None),
+        ("template1", None, vec![AWAY], None),
+        ("legacy021", Some("021"), vec![STATS, OWNED], None),
+        ("legacy021", Some("021"), vec![AWAY], None),
+        ("early", Some("022"), vec![STATS, OWNED], None),
+        ("alembic", Some(HEAD), vec![STATS, OWNED], None),
+        (
+            "template1",
+            None,
+            vec![STATS, "CREATE TABLE \"my\nnotes\" (id INT)"],
+            Some("table public.\"my notes\""),
+        ),
+        (
+            "template1",
+            None,
+            vec!["CREATE VIEW totals AS SELECT 1 AS n"],
+            Some("view public.totals"),
+        ),
+        (
+            "template1",
+            None,
+            vec![AWAY, "CREATE TABLE extensions.notes (id INT)"],
+            Some("table extensions.notes"),
+        ),
+        (
+            "template1",
+            None,
+            vec![HALF],
+            Some("table public.media, table public.messages"),
+        ),
+        (
+            "legacy021",
+            Some("021"),
+            vec![STATS, "CREATE TABLE notes (id INT)"],
+            Some("table public.notes"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("pgkeys_beside_{n}");
+        let admin = Database::connect(&url(dir, "postgres")).await.unwrap();
+        let Database::Postgres(pool) = &admin else {
+            unreachable!()
+        };
+        for sql in [
+            format!(r#"CREATE DATABASE "{name}" TEMPLATE "{template}""#),
+            format!(r#"ALTER DATABASE "{name}" SET search_path = public, extensions"#),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        admin.close().await;
+        let db = Database::connect(&url(dir, &name)).await.unwrap();
+        let Database::Postgres(pool) = db.clone() else {
+            unreachable!()
+        };
+        assert_eq!(stamp(pool.clone()).await.as_deref(), rev, "{setup:?}");
+        for sql in &setup {
+            sqlx::raw_sql(*sql).execute(&pool).await.unwrap();
+        }
+        let result = db.migrate().await;
+        if let Some(named) = named {
+            assert_eq!(result, Err(Error::Foreign(named.into())), "{setup:?}");
+            assert_eq!(stamp(pool).await.as_deref(), rev, "nothing is written");
+        } else {
+            assert_eq!(result, Ok(()), "{template} {setup:?}");
+            // An archive of v10 keeps opening beside the extension.
+            assert_eq!(db.migrate().await, Ok(()), "{template} {setup:?}");
+            assert_eq!(stamp(pool).await.as_deref(), Some(HEAD), "{setup:?}");
+        }
+        db.close().await;
+    }
 }
 
 async fn caller_timezone(dir: &str) {

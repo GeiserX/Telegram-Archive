@@ -85,6 +85,16 @@ pub(crate) struct Bridge {
     pub(crate) padded: bool,
     pub(crate) url: String,
     task: JoinHandle<()>,
+    failure: Failure,
+}
+
+impl Bridge {
+    /// Stop the accept loop and wait until it has ended, so no stream it ran
+    /// still holds the store.
+    pub(crate) async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for Bridge {
@@ -94,12 +104,17 @@ impl Drop for Bridge {
     }
 }
 
+/// Why the last failed connection to the proxy was not made. grammers only sees
+/// its loopback connection close.
+type Failure = Arc<std::sync::Mutex<Option<String>>>;
+
 type Resolve = dyn Fn(SocketAddr) -> Option<i32> + Send + Sync;
 
 struct Adapter {
     endpoint: Route,
     password: String,
     resolve: Box<Resolve>,
+    failure: Failure,
 }
 
 impl Bridge {
@@ -116,10 +131,12 @@ impl Bridge {
         let password = format!("{:032x}", u128::from_be_bytes(token));
         let url = format!("socks5://ta:{password}@{addr}");
         let padded = matches!(endpoint, Route::Mt(_));
+        let failure = Failure::default();
         let adapter = Arc::new(Adapter {
             endpoint,
             password,
             resolve: Box::new(resolve),
+            failure: failure.clone(),
         });
         let task = tokio::spawn(async move {
             let mut streams = JoinSet::new();
@@ -134,7 +151,16 @@ impl Bridge {
                 }
             }
         });
-        Ok(Self { url, task, padded })
+        Ok(Self {
+            url,
+            task,
+            failure,
+            padded,
+        })
+    }
+
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.lock().ok()?.clone()
     }
 }
 
@@ -173,14 +199,16 @@ impl Adapter {
     }
 
     async fn serve(&self, mut local: TcpStream) -> io::Result<()> {
-        let (mut remote, ciphers) = timeout(Duration::from_secs(15), async {
-            let (dc, target) = self.negotiate(&mut local).await?;
+        let text = |e: io::Error| crate::io_text(&e);
+        let connected = timeout(Duration::from_secs(15), async {
+            let (dc, target) = self.negotiate(&mut local).await.map_err(text)?;
             let connection = match &self.endpoint {
                 Route::Mt(endpoint) => {
-                    let (header, send, receive) = initialize(dc, &endpoint.secret)?;
-                    let mut remote =
-                        TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
-                    remote.write_all(&header).await?;
+                    let (header, send, receive) = initialize(dc, &endpoint.secret).map_err(text)?;
+                    let mut remote = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+                        .await
+                        .map_err(|e| crate::proxy_text(&e))?;
+                    remote.write_all(&header).await.map_err(text)?;
                     (remote, Some((send, receive)))
                 }
                 Route::Socks(endpoint) => {
@@ -191,14 +219,26 @@ impl Adapter {
                         &endpoint.password,
                     )
                     .await
-                    .map_err(|_| INVALID)?;
+                    .map_err(|e| crate::socks_text(&e))?;
                     (remote.into_inner(), None)
                 }
             };
-            local.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            Ok::<_, io::Error>(connection)
+            let connected = local.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            connected.map_err(text).map(|()| connection)
         })
-        .await??;
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.to_string()));
+        let (mut remote, ciphers) = match connected {
+            Ok(connection) => connection,
+            Err(cause) => {
+                // Every failure is recorded, and the loopback connection is
+                // still open: grammers never reads the cause of an earlier one.
+                if let Ok(mut failure) = self.failure.lock() {
+                    *failure = Some(cause);
+                }
+                return Err(INVALID.into());
+            }
+        };
         let Some((send, receive)) = ciphers else {
             tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
             return Ok(());

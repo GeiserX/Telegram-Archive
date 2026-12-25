@@ -10,9 +10,12 @@ import asyncio
 import importlib.util
 import json
 import os
+import subprocess
 import time
 import unittest.mock
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -132,12 +135,41 @@ class TestHeartbeatLoop:
 
 
 class TestImageWiring:
-    def test_both_dockerfiles_declare_healthchecks(self):
-        backup = (REPO / "Dockerfile").read_text()
-        viewer = (REPO / "Dockerfile.viewer").read_text()
-        assert "HEALTHCHECK" in backup and "healthcheck_backup.py" in backup
-        assert "HEALTHCHECK" in viewer and "healthcheck_viewer.py" in viewer
-        assert "COPY scripts/healthcheck_viewer.py" in viewer
+    def test_each_native_and_rollback_target_has_its_own_healthcheck(self):
+        dockerfile = (REPO / "Dockerfile").read_text()
+
+        def target(stage):
+            section = dockerfile.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
+            assert section.count("HEALTHCHECK ") == 1, stage
+            return section
+
+        assert "healthcheck_backup.py" in target("python-rollback")
+        assert "COPY scripts/healthcheck_viewer.py" in target("python-viewer-rollback")
+        assert 'CMD ["python3", "/app/scripts/healthcheck_viewer.py"]' in target("python-viewer-rollback")
+        assert 'CMD ["archive-tg", "check-health"]' in target("backup")
+        assert 'CMD ["/usr/local/bin/check-viewer"]' in target("viewer")
+        assert 'CMD ["archive-tg", "viewer"]' in target("viewer")
+
+    @pytest.mark.parametrize(
+        ("port", "url", "expected"),
+        [
+            (None, None, "http://127.0.0.1:8000/api/health"),
+            ("", None, "http://127.0.0.1:8000/api/health"),
+            ("  ", None, "http://127.0.0.1:8000/api/health"),
+            (" 9000 ", None, "http://127.0.0.1:9000/api/health"),
+            ("  ", "http://viewer:1/health", "http://viewer:1/health"),
+        ],
+    )
+    def test_native_viewer_check_reads_the_port_as_the_viewer_does(self, tmp_path, port, url, expected):
+        script = (REPO / "Dockerfile").read_text().split("/usr/local/bin/check-viewer\n", 1)[1].split("\nEOF\n", 1)[0]
+        for name, body in {"curl": 'for url; do :; done; echo "$url" >"$SEEN"', "jq": "cat >/dev/null"}.items():
+            (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tmp_path / name).chmod(0o755)
+        seen = tmp_path / "seen"
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "SEEN": str(seen)}
+        env |= {k: v for k, v in {"VIEWER_PORT": port, "HEALTHCHECK_URL": url}.items() if v is not None}
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        assert seen.read_text() == f"{expected}\n"
 
     def test_scheduler_starts_the_heartbeat_before_connecting(self):
         src = (REPO / "telegram_archive" / "scheduler.py").read_text()

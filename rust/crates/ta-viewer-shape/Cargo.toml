@@ -1,0 +1,22 @@
+[package]
+name = "ta-viewer-shape"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ta-clock = { path = "../ta-clock" }
+ta-say = { path = "../ta-say" }
+axum = "0.8"
+chrono = "0.4"
+# Re-serialising a payload must keep key order and every float digit. The viewer
+# binary already gets both features through ta-viewer-export; declare them here
+# so the guarantee does not depend on feature unification.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+chrono-tz = "0.10"
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt"] }

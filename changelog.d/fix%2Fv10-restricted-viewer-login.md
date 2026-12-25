@@ -1,0 +1,1 @@
+- The optional restricted viewer uses its own password file and chat list. It no longer inherits the main password or backup credentials from a 9.x .env file.

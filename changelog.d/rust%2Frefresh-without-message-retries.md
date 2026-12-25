@@ -1,0 +1,1 @@
+- When refreshing a media reference finds no message, the download is tried again within `MEDIA_REFRESH_MAX_ATTEMPTS`, as in 9.x. It no longer stops after the first attempt.

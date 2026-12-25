@@ -1,0 +1,42 @@
+[package]
+name = "ta-listener"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ta-capture = { path = "../ta-capture" }
+ta-media = { path = "../ta-media" }
+ta-media-db = { path = "../ta-media-db" }
+ta-assets = { path = "../ta-assets" }
+base64 = "0.23"
+chrono = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+indexmap = "2"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+ta-backup = { path = "../ta-backup" }
+ta-clock = { path = "../ta-clock" }
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-jobs = { path = "../ta-jobs" }
+ta-notify = { path = "../ta-notify" }
+ta-messages = { path = "../ta-messages" }
+ta-say = { path = "../ta-say" }
+ta-telegram = { path = "../ta-telegram" }
+ta-thumbnails = { path = "../ta-thumbnails" }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time", "fs"] }
+
+[dev-dependencies]
+ta-say = { path = "../ta-say", features = ["test-log"] }
+ta-clock = { path = "../ta-clock", features = ["test-clock"] }
+grammers-session = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["test-util"] }
+wiremock = "0.6"

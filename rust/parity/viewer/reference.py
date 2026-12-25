@@ -2,6 +2,7 @@
 """Isolated, test-only Python reference process. Run from the repository root."""
 
 import json
+import mimetypes
 import os
 import time
 from datetime import datetime
@@ -30,7 +31,19 @@ def discover(app):
     return routes
 
 
+def builtin_mime_types():
+    """Guess media types only from Python's own table, as the 9.x viewer image does.
+
+    That image installs no mime.types file. Without this, the expected types
+    follow the host: a Mac's /etc/apache2/mime.types answers image/x-icon for
+    .ico, a Debian /etc/mime.types answers image/vnd.microsoft.icon.
+    """
+    mimetypes.knownfiles = []
+    mimetypes.init()
+
+
 def main():
+    builtin_mime_types()
     from telegram_archive import message_utils
     from telegram_archive.web import main as viewer
 

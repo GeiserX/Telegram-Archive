@@ -27,7 +27,7 @@ impl Formatting {
 
 // Match json.dumps defaults, including escaping both halves of astral
 // characters. Keys retain insertion order, unlike the version hash.
-pub(super) fn archive_json(value: &Value) -> String {
+pub fn archive_json(value: &Value) -> String {
     match value {
         Value::Array(items) => format!(
             "[{}]",

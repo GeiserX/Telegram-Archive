@@ -1,5 +1,5 @@
 """
-Unified CLI entry point for Telegram Archive.
+Unified CLI entry point for Archive-TG.
 
 Provides a single interface for all backup operations including authentication,
 backup execution, scheduling, and data export.
@@ -18,42 +18,42 @@ from pathlib import Path
 def create_parser() -> argparse.ArgumentParser:
     """Create the main argument parser with all subcommands."""
     parser = argparse.ArgumentParser(
-        prog="telegram-archive",
-        description="Telegram Archive - Automated Telegram Backup",
+        prog="archive-tg",
+        description="Archive-TG - Automated Telegram Backup (also available as telegram-archive)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 GETTING STARTED:
 
   1. First time setup (authenticate with Telegram):
-     telegram-archive auth
-     telegram-archive auth --qr      # When the code never arrives
+     archive-tg auth
+     archive-tg auth --qr      # When the code never arrives
 
   2. Installed with pip? Create the database schema, and again after upgrades
      (the Docker image does this itself on start):
-     telegram-archive migrate
+     archive-tg migrate
 
   3. Run backup:
-     telegram-archive backup       # One-time manual backup
-     telegram-archive schedule     # Continuous scheduled backups (recommended)
+     archive-tg backup       # One-time manual backup
+     archive-tg schedule     # Continuous scheduled backups (recommended)
 
   4. View and export data:
-     telegram-archive list-chats   # List all backed up chats
-     telegram-archive stats        # Show backup statistics
-     telegram-archive status       # Is the archive healthy? (exit code 1 if not)
-     telegram-archive check-media  # Any media file missing? (--repair fixes them)
-     telegram-archive export -o file.json  # Export to JSON
-     telegram-archive export-chat --chat @name --format html --media photo,video  # One chat, as the viewer exports it
+     archive-tg list-chats   # List all backed up chats
+     archive-tg stats        # Show backup statistics
+     archive-tg status       # Is the archive healthy? (exit code 1 if not)
+     archive-tg check-media  # Any media file missing? (--repair fixes them)
+     archive-tg export -o file.json  # Export to JSON
+     archive-tg export-chat --chat @name --format html --media photo,video  # One chat, as the viewer exports it
 
   5. Import Telegram Desktop exports:
-     telegram-archive import -p /path/to/export              # JSON (full account export)
-     telegram-archive import -p /path/to/export -c -1001234567890 --merge
-     telegram-archive import -p /path/to/chat_folder -c 123  # HTML (per-chat export)
+     archive-tg import -p /path/to/export              # JSON (full account export)
+     archive-tg import -p /path/to/export -c -1001234567890 --merge
+     archive-tg import -p /path/to/chat_folder -c 123  # HTML (per-chat export)
 
 LOCAL DEVELOPMENT:
 
   Use --data-dir to specify an alternative data location (default: /data):
-    telegram-archive --data-dir ./data list-chats
-    telegram-archive --data-dir ~/telegram-data backup
+    archive-tg --data-dir ./data list-chats
+    archive-tg --data-dir ~/telegram-data backup
 
   Or use the Python module directly:
     python -m telegram_archive --data-dir ./data list-chats
@@ -72,7 +72,7 @@ DOCKER USAGE:
       drumsergio/telegram-archive:<version> \\
       python -m telegram_archive schedule
 
-For more information, visit: https://github.com/GeiserX/Telegram-Archive
+For more information, visit: https://github.com/GeiserX/Archive-TG
 """,
     )
 
