@@ -1262,7 +1262,8 @@ def test_media_error_handlers_log_the_event_without_the_media_url() -> None:
             """
 const logged = [];
 const console = { error: (...args) => { logged.push(args.join(' ')); } };
-const getMediaUrl = () => { throw new Error('the handler built the media URL'); };
+const flagged = [];
+const flagFailedMedia = (row) => { flagged.push(row); };
 const msg = { id: 5, chat_id: -1001234567890, media: { type: 'video' } };
 const img = { onerror: () => {}, style: {}, onclick: () => {} };
 const video = { parentElement: { set innerHTML(value) { throw new Error('wrote innerHTML'); } } };
@@ -1276,6 +1277,7 @@ const getComputedStyle = () => ({ getPropertyValue: () => ' 55 65 81' });
 handleImageError({ target: img }, msg);
 handleMediaError({ target: video }, msg);
 assert.equal(logged.length, 2);
+assert.deepEqual(flagged, [msg, msg]);
 for (const line of logged) {
     assert.equal(/\\d/.test(line), false, `console line carries an identifier: ${line}`);
     assert.equal(line.includes('/media/'), false, line);
@@ -1302,7 +1304,7 @@ def test_media_error_placeholder_is_rendered_by_vue_not_written_into_the_dom() -
 
     handler = _extract_const_arrow_function(html, "handleMediaError", asynchronous=False)
     assert "innerHTML" not in _without_comments(handler)
-    assert "msg.mediaLoadFailed = true" in handler
+    assert "flagFailedMedia(msg)" in handler
 
     # ...and the placeholder is a real branch of the template: one shared
     # placeholder the flag selects (mediaPlaceholder), which the media block
@@ -1324,7 +1326,7 @@ def test_media_error_placeholder_is_rendered_by_vue_not_written_into_the_dom() -
     assert video_block.index('<template v-if="!msg.mediaLoadFailed">') < video_block.index("<video")
     # A broken picture takes the same route: a flag, never a picture drawn into the <img>.
     image_handler = _extract_const_arrow_function(html, "handleImageError", asynchronous=False)
-    assert "msg.mediaLoadFailed = true" in image_handler
+    assert "flagFailedMedia(msg)" in image_handler
     assert "data:image/svg+xml" not in image_handler
 
     # The handler must flag the row and touch nothing else (the stub throws on a write).
@@ -1334,13 +1336,15 @@ def test_media_error_placeholder_is_rendered_by_vue_not_written_into_the_dom() -
             "const assert = require('node:assert/strict');",
             """
 const console = { error: () => {} };
+const flagged = [];
+const flagFailedMedia = (row) => { flagged.push(row); };
 const msg = { id: 9, chat_id: -100, media: { type: 'video' } };
 const parent = { set innerHTML(value) { throw new Error('handleMediaError wrote innerHTML'); } };
 """,
             _extract_const_arrow_function(html, "handleMediaError", asynchronous=False),
             """
 handleMediaError({ target: { parentElement: parent } }, msg);
-assert.equal(msg.mediaLoadFailed, true, 'the row was not flagged, so Vue cannot render the placeholder');
+assert.deepEqual(flagged, [msg], 'the row was not flagged, so Vue cannot render the placeholder');
 """,
         ]
     )

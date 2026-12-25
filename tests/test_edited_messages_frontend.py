@@ -531,11 +531,13 @@ handle({json.dumps(frame)})
             "version_count": 0,
             "media": self._OLD_MEDIA,
             "mediaLoadFailed": True,
+            "mediaPreviewFailed": True,
             "mapLoadFailed": True,
         }
         out = self._handle(msg, self._MEDIA_FRAME)
         self.assertEqual(out["media"], self._NEW_MEDIA)
         self.assertFalse(out["mediaLoadFailed"])
+        self.assertFalse(out["mediaPreviewFailed"])
         self.assertFalse(out["mapLoadFailed"])
         self.assertEqual(out["version_count"], 1)
 

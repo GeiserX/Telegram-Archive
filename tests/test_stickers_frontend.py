@@ -400,7 +400,7 @@ class TestStickerTemplate(unittest.TestCase):
         self.assertTrue(image.startswith("<img"), image)
 
     def test_the_label_only_stays_as_the_fallback_and_downloads_when_allowed(self) -> None:
-        branch = HTML[HTML.index("<div v-else-if=\"msg.media?.type === 'sticker'\"") :]
+        branch = HTML[HTML.index("<div v-else-if=\"msg.media?.type === 'sticker' ") :]
         branch = branch[: branch.index("<!-- Documents that are actually images")]
         self.assertNotIn("Animated sticker", branch)
         self.assertEqual(branch.count("{{ stickerLabel(msg) }}"), 2)

@@ -45,7 +45,11 @@ def _audio_bubble(html: str) -> str:
 
 
 def _round_video(html: str) -> str:
-    return _between(html, "<div v-else-if=\"msg.media?.type === 'video_note'\">", "<!-- Videos - click to open")
+    return _between(
+        html,
+        "<div v-else-if=\"msg.media?.type === 'video_note' && !msg.mediaPreviewFailed\">",
+        "<!-- Videos - click to open",
+    )
 
 
 def _video(html: str) -> str:

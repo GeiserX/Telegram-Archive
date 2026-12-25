@@ -8933,7 +8933,15 @@
                                                         :aria-label="(albumMsg.media?.type === 'video' ? t('Play video') : t('Open photo')) + (albumMsg.is_deleted ? t(', deleted in Telegram') : '')"
                                                         :class="{ 'jump-target': isJumpTarget(albumMsg.id) }"
                                                         :data-album-message-id="albumMsg.id" @click="openMedia(albumMsg)">
-                                                        <img v-if="albumMsg.media?.type === 'photo'"
+                                                        <!-- A picture the browser cannot show: the tile still opens
+                                                             the lightbox, which has the download. -->
+                                                        <div v-if="albumMsg.media?.type === 'photo' && albumMsg.mediaPreviewFailed" class="w-full h-full bg-tg-n700 flex items-center justify-center"
+                                                            :title="`${getDocumentDisplayName(albumMsg)} · ${mediaSummaryLine(albumMsg.media)}`">
+                                                            <span class="media-placeholder-disc gallery-tile-disc" aria-hidden="true">
+                                                                <svg data-glyph="image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>
+                                                            </span>
+                                                        </div>
+                                                        <img v-else-if="albumMsg.media?.type === 'photo'"
                                                             :src="getMediaUrl(albumMsg)"
                                                             loading="lazy"
                                                             class="w-full h-full object-cover"
@@ -8962,7 +8970,7 @@
                                              because the edge block clips anything outside. The
                                              button is the picture's box (mediaFrame), sized before
                                              the file loads. -->
-                                        <button v-else-if="msg.media?.type === 'photo' && !msg.raw_data?.grouped_id" type="button"
+                                        <button v-else-if="msg.media?.type === 'photo' && !msg.raw_data?.grouped_id && !msg.mediaPreviewFailed" type="button"
                                             class="media-open media-frame cursor-pointer hover:opacity-90 transition"
                                             :style="mediaFrameStyle(msg, index)"
                                             :aria-label="isBubbleDeleted(msg) ? t('Open photo, deleted in Telegram') : t('Open photo')" @click="openMedia(msg)">
@@ -9091,9 +9099,9 @@
                                         <!-- GIFs / Animations - autoplay when visible. The box is
                                              set before the clip loads (mediaFrame, 320px at most), and
                                              it is a button, so the keyboard opens it too. A clip that
-                                             fails to load flags its row (handleMediaError) and the
-                                             shared placeholder above takes its place. -->
-                                        <button v-else-if="msg.media?.type === 'animation'" type="button"
+                                             fails to load flags its row (handleMediaError): the shared
+                                             placeholder above takes its place, or the file row below. -->
+                                        <button v-else-if="msg.media?.type === 'animation' && !msg.mediaPreviewFailed" type="button"
                                             class="media-open media-frame cursor-pointer hover:opacity-90 transition"
                                             :style="mediaFrameStyle(msg, index)"
                                             :aria-label="isBubbleDeleted(msg) ? t('Open GIF, deleted in Telegram') : t('Open GIF')" @click="openMedia(msg)">
@@ -9113,7 +9121,7 @@
                                              a click toggles the sound. The circle hides with v-show,
                                              not v-if, when its transcript opens: the observer holds
                                              the element, and hiding it lets the observer pause it. -->
-                                        <div v-else-if="msg.media?.type === 'video_note'">
+                                        <div v-else-if="msg.media?.type === 'video_note' && !msg.mediaPreviewFailed">
                                             <!-- The player carries no native controls, so the sound
                                                  toggle needs its own affordance: focusable, named, and
                                                  reachable with Enter or Space, not click alone. -->
@@ -9268,7 +9276,7 @@
                                              play the format, or a row whose file is no sticker (a video
                                              an older release filed as one), keeps the label, which
                                              downloads the file when the login may download. -->
-                                        <div v-else-if="msg.media?.type === 'sticker'" class="max-w-[200px]">
+                                        <div v-else-if="msg.media?.type === 'sticker' && !msg.mediaPreviewFailed" class="max-w-[200px]">
                                             <div v-if="stickerKind(msg) === 'image'" class="sticker-box" :style="stickerBoxStyle(msg)">
                                                 <img :src="getMediaUrl(msg)" :alt="t('Sticker')" loading="lazy"
                                                     class="sticker-media"
@@ -9295,7 +9303,7 @@
                                         <!-- Documents that are actually images: show inline preview + filename.
                                              The preview takes the same box as a photo in a bubble
                                              (mediaFrame) and is a button, so the keyboard opens it. -->
-                                        <div v-else-if="msg.media?.type === 'document' && isImageDocument(msg)"
+                                        <div v-else-if="msg.media?.type === 'document' && isImageDocument(msg) && !msg.mediaPreviewFailed"
                                             class="space-y-1">
                                             <button type="button"
                                                 class="media-open media-frame rounded-lg cursor-pointer hover:opacity-90 transition"
@@ -9318,7 +9326,9 @@
 
                                         <!-- Other documents / files -->
                                         <!-- A video sent as a file carries the transcript button beside
-                                             its name; an audio file takes the audio bubble above. -->
+                                             its name; an audio file takes the audio bubble above. A
+                                             picture or a clip the browser cannot show lands here too
+                                             (mediaPreviewFailed), with its size. -->
                                         <div v-else>
                                             <div class="flex items-center gap-2">
                                                 <a :href="noDownload ? '#' : mediaDownloadUrl(getMediaUrl(msg))" :download="!noDownload"
@@ -9335,7 +9345,7 @@
                                                             {{ getDocumentDisplayName(msg) }}
                                                         </span>
                                                         <span class="text-[10px] text-tg-meta" v-if="msg.media?.type">
-                                                            {{ t(MEDIA_TYPE_WORDS[msg.media?.type] || 'File') }}
+                                                            {{ t(MEDIA_TYPE_WORDS[msg.media?.type] || 'File') }}{{ msg.mediaPreviewFailed && Number(msg.media.file_size) > 0 ? ` · ${formatBytes(msg.media.file_size)}` : '' }}
                                                         </span>
                                                     </div>
                                                 </a>
@@ -15172,6 +15182,7 @@
                                     // The earlier file's load failure says nothing about this one,
                                     // and neither does its map picture's.
                                     editMsg.mediaLoadFailed = false
+                                    editMsg.mediaPreviewFailed = false
                                     editMsg.mapLoadFailed = false
                                     // The <video> elements are keyed by their URL, which the
                                     // replacement changes (?v=), so the new clip gets a new
@@ -16671,9 +16682,20 @@
                         sessionStorage.setItem(SESSION_END_RELOAD_KEY, String(Date.now()))
                         if (!onPurpose) sessionStorage.setItem(SESSION_ENDED_NOTICE_KEY, '1')
                     } catch (e) { /* no storage: reload anyway */ }
+                    // The views that close with the session would drop the Back guard
+                    // next, and its history.back() cancels a reload that has started.
+                    // The page loaded next steps off the guard entry (settleAppGuard).
+                    appGuardActive = false
                     window.location.reload()
                 }
                 watch(isAuthenticated, reloadWhenSessionEnds)
+                // The sign-in inputs are empty after a sign-in and when a session ends.
+                // The form leaves the page in the same render, still filled in, so a
+                // password manager reads what was typed.
+                watch(isAuthenticated, () => {
+                    loginForm.value = { username: '', password: '' }
+                    tokenInput.value = ''
+                })
 
                 const performLogin = async () => {
                     loginError.value = ''
@@ -17431,7 +17453,7 @@
                 // failed load, not an open or failed transcript (the circle then gives
                 // way to text, which needs a bubble under it).
                 const rendersAsPicture = (msg) => {
-                    if (mediaUnavailable(msg)) return false
+                    if (mediaUnavailable(msg) || msg.mediaPreviewFailed) return false
                     // A sticker this browser cannot play shows a small label, which
                     // needs a bubble under it.
                     if (msg.media?.type === 'sticker') return canPlaySticker(msg)
@@ -17444,7 +17466,7 @@
                 // text and keeps the padding.
                 const EDGE_MEDIA_TYPES = ['photo', 'video', 'animation']
                 const isEdgeMedia = (msg) => {
-                    if (!msg.media?.file_path || mediaUnavailable(msg)) return false
+                    if (!msg.media?.file_path || mediaUnavailable(msg) || msg.mediaPreviewFailed) return false
                     return EDGE_MEDIA_TYPES.includes(msg.media.type)
                 }
 
@@ -21036,6 +21058,24 @@
                     return byExtension || byMime
                 }
 
+                // Flags the row, and the template draws the rest: the shared placeholder
+                // for a file that is gone (mediaLoadFailed), the file row with its
+                // download for any other failure (mediaPreviewFailed). A jump may have
+                // replaced the row while the answer was on its way, so every row that
+                // shows this file now is flagged, and an edited one is not.
+                const flagFailedMedia = async (msg) => {
+                    const url = getMediaUrl(msg)
+                    // A row the server gives no address for has nothing to download.
+                    if (!url) {
+                        msg.mediaLoadFailed = true
+                        return
+                    }
+                    const flag = await fileIsGone(url) ? 'mediaLoadFailed' : 'mediaPreviewFailed'
+                    for (const row of [msg, ...messages.value]) {
+                        if (getMediaUrl(row) === url) row[flag] = true
+                    }
+                }
+
                 const handleImageError = (event, msg) => {
                     // Log the event, never the URL: it is /media/<chat ref>/<message id>_
                     // <type> — the message id is PII, and the console buffer travels in
@@ -21046,10 +21086,10 @@
                         event.target.style.display = 'none'
                         return
                     }
-                    // Flag the row and let the template draw the shared placeholder,
+                    // Flag the row and let the template draw what stands in for it,
                     // the same route as handleMediaError. A picture drawn into the
                     // <img> could not follow a theme change and did not fit its box.
-                    if (msg) msg.mediaLoadFailed = true
+                    if (msg) flagFailedMedia(msg)
                 }
 
                 // What stands in for media the bubble cannot show (see the template's
@@ -21060,7 +21100,7 @@
                 // A no-download login keeps the voice row, its play disc dimmed and
                 // "playback off for this login" (or "this link") beside the duration:
                 // a chat of voice notes still reads like one.
-                // A file the bubble does not try to load: one that failed to load,
+                // A file the bubble does not try to load: one the server does not have,
                 // or one the row says is not downloaded, such as a file
                 // check-media marked to download again. Its old bytes may still
                 // be on disk, cut short, so nothing fetches them: the
@@ -21091,7 +21131,7 @@
                     pending: 'not downloaded yet',
                     get hidden() { return t(sessionWord.value === 'link' ? 'hidden for this link' : 'hidden for this login') },
                 }
-                // A file that would not load is missing. A row the archive will
+                // A file the server answers 404 for is missing. A row the archive will
                 // download again (check-media marked a file cut short or gone)
                 // is not missing: it reads by its skip reason, or "not
                 // downloaded yet" with the clock.
@@ -21243,18 +21283,27 @@
                 const failedVideoStills = ref(new Set())
                 const videoStillUrl = (msg, size = 320) => getMediaUrl(msg).replace(/^\/media\//, `/media/thumb/${size}/`)
                 const videoStillFailed = (msg) => failedVideoStills.value.has(getMediaUrl(msg))
+                // A preview fails to load for many reasons: a format the browser cannot
+                // draw (SVG, HEIC), an ended session, a server error, no network. Only
+                // a 404 for the file itself says that it is gone, so one byte of it is
+                // asked for, once per file and only after a failure.
+                const goneFiles = new Map()
+                const fileIsGone = (url) => {
+                    if (!goneFiles.has(url)) {
+                        goneFiles.set(url, fetch(url, { headers: { Range: 'bytes=0-0' } }).then(async (res) => {
+                            await res.body?.cancel()
+                            return res.status === 404
+                        }).catch(() => false))
+                    }
+                    return goneFiles.get(url)
+                }
                 const failVideoStill = async (msg) => {
                     const url = getMediaUrl(msg)
                     if (!url || failedVideoStills.value.has(url)) return
                     // Replaced, not mutated: a Set mutated in place is not a reactive read.
                     failedVideoStills.value = new Set([...failedVideoStills.value, url])
-                    try {
-                        const res = await fetch(url, { headers: { Range: 'bytes=0-0' } })
-                        await res.body?.cancel()
-                        if (res.status === 404) msg.mediaLoadFailed = true
-                    } catch (e) {
-                        // Offline or aborted: the still stays a play mark.
-                    }
+                    // Any other answer, or none: the still stays a play mark.
+                    if (await fileIsGone(url)) msg.mediaLoadFailed = true
                 }
                 const noteNaturalSize = (msg, width, height) => {
                     const media = msg.media
@@ -21315,7 +21364,7 @@
                     // the placeholder in with innerHTML destroyed the <video>, its <source>
                     // and the play overlay that Vue still held vnode.el pointers to, so the
                     // bubble stayed detached from the render tree for the rest of its life.
-                    msg.mediaLoadFailed = true
+                    flagFailedMedia(msg)
                 }
 
                 const openMedia = (msg) => {
