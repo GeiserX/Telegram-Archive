@@ -49,6 +49,8 @@ class ReleaseArchives(test_wheel.Fixture):
                 if name.endswith(".zip"):
                     with zipfile.ZipFile(path) as z:
                         files = {n: z.read(n) for n in z.namelist()}
+                        modes = {i.filename: i.external_attr >> 16 for i in z.infolist()}
+                    self.assertEqual({n: m for n, m in modes.items() if m != 0o100644}, {exe: 0o100755})
                 else:
                     with tarfile.open(path) as tar:
                         files = {m.name: tar.extractfile(m).read() for m in tar}
@@ -73,6 +75,12 @@ class ReleaseArchives(test_wheel.Fixture):
 
     def test_a_release_candidate_has_its_own_names(self):
         self.assertTrue((self.build(tag="v10.0.0-rc.1") / "archive-tg-10.0.0-rc.1-linux-amd64.tar.gz").is_file())
+
+    def test_refuse_a_tag_of_another_version(self):
+        for tag in ("v9.9.9", "10.0.0", "v10.0.0/../../escaped", "v10.0.0-rc.1/x"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.build(tag=tag)
+        self.assertFalse((self.tmp / "out").exists())
 
     def test_refuse_an_incomplete_set(self):
         for missing in (0, -1):

@@ -62,6 +62,7 @@ class ReleaseNotes(unittest.TestCase):
             "#9162": "https://github.com/GeiserX/Archive-TG/blob/v10.0.1/docs/CHANGELOG.md#9162",
             "https://example.org/a.md": "https://example.org/a.md",
             "mailto:a@example.org": "mailto:a@example.org",
+            "HTTPS://example.org": "HTTPS://example.org",
         }.items():
             with self.subTest(link=link):
                 self.assertEqual(
@@ -69,8 +70,34 @@ class ReleaseNotes(unittest.TestCase):
                     f"One [a]({url}), two [b]({url}).",
                 )
 
+    def test_a_reference_link_is_absolute(self):
+        self.assertEqual(
+            release_notes.absolute_links("See [it][up].\n\n[up]: operations/upgrading.md#x\n", "v10.0.1", ROOT),
+            "See [it][up].\n\n[up]: https://geiserx.github.io/Archive-TG/operations/upgrading/#x\n",
+        )
+
+    def test_code_stays_as_it_is(self):
+        for code in ("`handlers[0](event)`", "``a ` [b](c.md)``", "```sh\n[a](b.md)\n```", "~~~\n[a]: b.md\n~~~"):
+            with self.subTest(code=code):
+                url = "https://geiserx.github.io/Archive-TG/viewer/themes/"
+                self.assertEqual(
+                    release_notes.absolute_links(f"{code}\n[a](viewer/themes.md)", "v10.0.1", ROOT),
+                    f"{code}\n[a]({url})",
+                )
+        # A lone backtick does not hide the links of the next paragraph.
+        with self.assertRaises(ValueError):
+            release_notes.absolute_links("A ` here.\n\n[a](no.md) and ` there.", "v10.0.1", ROOT)
+
+    def test_only_a_page_named_index_loses_its_name(self):
+        (self.root / "zensical.toml").write_text('[project]\nnav = [{ A = ["search-index.md"] }]\n')
+        (self.root / "docs/search-index.md").write_text("x")
+        self.assertEqual(
+            release_notes.absolute_links("[a](search-index.md)", "v10.0.0", self.root),
+            "[a](https://geiserx.github.io/Archive-TG/search-index/)",
+        )
+
     def test_refuse_a_link_to_a_missing_file(self):
-        for link in ("operations/no-such-page.md", "../../outside.md"):
+        for link in ("operations/no-such-page.md", "../../outside.md", "/etc/hosts"):
             with self.subTest(link=link), self.assertRaises(ValueError):
                 release_notes.absolute_links(f"[a]({link})", "v10.0.1", ROOT)
 

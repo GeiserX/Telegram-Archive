@@ -9,6 +9,22 @@ from pathlib import Path
 
 SITE = "https://geiserx.github.io/Archive-TG/"
 REPOSITORY = "https://github.com/GeiserX/Archive-TG"
+# Code comes first, so that a link inside it stays as it is.
+LINK = re.compile(
+    r"""
+    ^[ ]{0,3}(?P<fence>`{3,}|~{3,}).*?^[ ]{0,3}(?P=fence)
+    | (?<!`)(?P<ticks>`+)(?!`)(?:(?!\n\s*\n).)+?(?<!`)(?P=ticks)(?!`)
+    | (?P<start>\]\(|^[ ]{0,3}\[[^\]\n]+\]:[ \t]*)(?![a-zA-Z][a-zA-Z0-9+.-]*:)(?P<link>[^)\s]+)
+    """,
+    re.DOTALL | re.MULTILINE | re.VERBOSE,
+)
+
+
+def site_pages(nav) -> set[str]:
+    """Every page in the site's navigation, which nests lists and tables."""
+    if isinstance(nav, str):
+        return {nav}
+    return set().union(*map(site_pages, nav.values() if isinstance(nav, dict) else nav))
 
 
 def absolute_links(text: str, tag: str, root: Path) -> str:
@@ -17,28 +33,35 @@ def absolute_links(text: str, tag: str, root: Path) -> str:
     A page of the documentation site links there, because many of its anchors exist only
     there. Any other file links to its copy at the release tag.
     """
-    nav = (root / "zensical.toml").read_text(encoding="utf-8").partition("\nnav = [")[2].partition("\n]")[0]
-    pages = set(re.findall(r'"([^"]+\.md)"', nav))
+    pages = site_pages(tomllib.loads((root / "zensical.toml").read_text(encoding="utf-8"))["project"]["nav"])
 
     def absolute(match: re.Match) -> str:
-        path, hash_, anchor = match[1].partition("#")
+        if not match["link"]:
+            return match[0]
+        path, hash_, anchor = match["link"].partition("#")
         path = posixpath.normpath(posixpath.join("docs", path or "CHANGELOG.md"))
-        if path.startswith("../") or not (root / path).is_file():
-            raise ValueError(f"the release notes link to {match[1]}, which is not in the repository")
+        if path.startswith(("../", "/")) or not (root / path).is_file():
+            raise ValueError(f"the release notes link to {match['link']}, which is not in the repository")
         page = path.removeprefix("docs/")
         if page in pages:
-            url = SITE + (page.removesuffix("index.md") if page.endswith("index.md") else f"{page[:-3]}/")
+            url = SITE + re.sub(r"(^|/)index/$", r"\1", f"{page[:-3]}/")
         else:
             url = f"{REPOSITORY}/blob/{tag}/{path}"
-        return f"]({url}{hash_}{anchor}"
+        return f"{match['start']}{url}{hash_}{anchor}"
 
-    return re.sub(r"\]\((?![a-z][a-z0-9+.-]*:)([^)\s]+)", absolute, text)
+    return LINK.sub(absolute, text)
 
 
-def notes(tag: str, root: Path) -> str:
+def check_tag(tag: str, root: Path) -> str:
+    """The package version, if the tag names it or one of its release candidates."""
     version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     if not re.fullmatch(rf"v{re.escape(version)}(?:-rc\.[1-9][0-9]*)?", tag):
         raise ValueError("release tag must match the package version or its numbered release candidate")
+    return version
+
+
+def notes(tag: str, root: Path) -> str:
+    version = check_tag(tag, root)
     log = (root / "docs/CHANGELOG.md").read_text(encoding="utf-8")
     sections = re.split(r"^## ", log, flags=re.MULTILINE)
     entries = [s for s in sections[1:] if s.partition("\n")[0].partition(" ")[0] == f"[{version}]"]

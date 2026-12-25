@@ -23,6 +23,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import release_notes
 import wheel
 
 PLATFORMS = {
@@ -78,8 +79,10 @@ def write(path, root, files):
     """Write the archive under one top folder. The same inputs give the same bytes."""
     if path.suffix == ".zip":
         with zipfile.ZipFile(path, "w") as z:
-            for name, data, _ in files:
+            for name, data, executable in files:
                 entry = zipfile.ZipInfo(f"{root}/{name}", wheel.ZIP_DATE)
+                entry.create_system = 3
+                entry.external_attr = (0o100755 if executable else 0o100644) << 16
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 z.writestr(entry, data, compresslevel=9)
         return
@@ -95,6 +98,7 @@ def write(path, root, files):
 
 
 def build(tag, wheels, repo, out, unchecked=False):
+    release_notes.check_tag(tag, repo)
     wheel.check_set(wheels, repo, unchecked, all_targets=True)
     version = tag.removeprefix("v")
     out.mkdir(parents=True, exist_ok=True)
@@ -150,7 +154,7 @@ def main(argv=None):
             build(args.tag, args.wheels, wheel.DEFAULT_REPO, args.out)
         else:
             smoke(args.archive, wheel.DEFAULT_REPO)
-    except wheel.PackagingError as e:
+    except (wheel.PackagingError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     return 0
