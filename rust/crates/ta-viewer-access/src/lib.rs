@@ -53,6 +53,9 @@ const STALE_SECS: f64 = 30.0;
 /// bound a lookup during an outage would fail only after STALE_SECS and the
 /// cached session could no longer answer.
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(5);
+/// The same wait on PostgreSQL for a session that the cache can answer for, so
+/// a lock on the login tables holds up no page for long.
+const CACHED_WAIT: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 struct CachedSession {
@@ -340,16 +343,27 @@ impl Auth {
         }
     }
 
-    /// Read a session, giving up with `Failure::DB` after LOOKUP_DEADLINE.
+    /// Read a session, giving up with `Failure::DB` after LOOKUP_DEADLINE, or
+    /// on PostgreSQL after CACHED_WAIT when the cache can answer.
     async fn lookup(&self, key: &str) -> Result<(Identity, f64), Failure> {
+        let cached = matches!(self.reader, Database::Postgres(_)) && self.answers_for(key);
+        let wait = if cached { CACHED_WAIT } else { LOOKUP_DEADLINE };
         let read = async {
             #[cfg(test)]
             before_lookup().await;
-            store::session(&self.reader, key, &self.cfg).await
+            store::session(&self.reader, key, &self.cfg, wait).await
         };
-        tokio::time::timeout(LOOKUP_DEADLINE, read)
+        tokio::time::timeout(wait, read)
             .await
             .unwrap_or_else(|_| Err(Failure::db_cause("LookupTimeout")))
+    }
+
+    /// Whether the cache can answer for this session without the database: it
+    /// was confirmed within STALE_SECS, or ended here.
+    fn answers_for(&self, key: &str) -> bool {
+        self.sessions.lock().unwrap().get(key).is_some_and(|entry| {
+            entry.revoked || (0.0..=STALE_SECS).contains(&(now() - entry.verified_at))
+        })
     }
 
     fn evict_sessions(&self, sessions: &mut HashMap<String, CachedSession>, at: f64) {
