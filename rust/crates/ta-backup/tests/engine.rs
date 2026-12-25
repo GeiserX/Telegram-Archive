@@ -2062,6 +2062,60 @@ async fn a_file_that_the_disk_refuses_is_one_line_with_its_kind() {
     }
 }
 
+/// The line names the folder that this user cannot write, never the file or
+/// the chat id in the path of a chat folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_refuses_a_file_is_named_once() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let bucket = format!("_shared/{}", &hex::encode(Sha256::digest([1, 2, 3]))[..2]);
+    for (locked, place) in [
+        ("", ""),
+        ("_shared", "/_shared"),
+        (bucket.as_str(), &format!("/{bucket}")),
+        ("44", ""),
+    ] {
+        let (_, _, dir, archive) = setup().await;
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(locked)).unwrap();
+        let mode = |n| {
+            std::fs::set_permissions(root.join(locked), std::fs::Permissions::from_mode(n)).unwrap()
+        };
+        mode(0o555);
+        let probe = root.join(locked).join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::remove_file(probe).unwrap();
+            eprintln!("skipped: root can write every folder");
+            return;
+        }
+        let mut client = Transport::new(vec![attachment(7, 71)]);
+        client.metadata = Some(metadata(71, None));
+        let log = ta_say::capture();
+        let swept = archive
+            .sweep(&mut client, time(), 1.try_into().unwrap())
+            .await;
+        mode(0o755);
+        swept.unwrap();
+        let mut said = log.take();
+        said.retain(|line| line.contains("downloading"));
+        let place = format!("{}{place}", root.display());
+        let place = if locked == "44" {
+            format!("a folder in {place}")
+        } else {
+            place
+        };
+        let uid = root.metadata().unwrap().uid();
+        assert_eq!(
+            said,
+            [format!(
+                "ERROR - telegram_archive.telegram_backup - Error downloading media: I/O error (PermissionDenied) in {place}. This program runs as UID {uid}, and that user must be able to read and write this folder and its files."
+            )],
+            "{locked}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cancellation_during_download_rolls_back_the_batch() {
     let (_, pool, _dir, archive) = setup().await;

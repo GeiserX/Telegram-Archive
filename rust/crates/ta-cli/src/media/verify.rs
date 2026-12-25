@@ -259,7 +259,7 @@ async fn transfer(
         let download = &*current.insert(download);
         let dir = match tempfile::tempdir_in(&cfg.media_path) {
             Ok(dir) => dir,
-            Err(e) => return lost(e.into()),
+            Err(e) => return lost(ta_media::denied(&cfg.media_path, e).into()),
         };
         let path = dir.path().join("media");
         let options = DownloadOptions {
@@ -1277,6 +1277,37 @@ mod tests {
         let done = transfer(&db, &source, &cfg, &refresh, &video(), message).await;
         assert!(source.0.lock().unwrap().is_empty(), "a request is missing");
         (log.take(), done.map(|r| r.err()))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_names_a_media_folder_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(&cfg.media_path).unwrap();
+        let mode = |n| {
+            let mode = std::fs::Permissions::from_mode(n);
+            std::fs::set_permissions(&cfg.media_path, mode).unwrap();
+        };
+        mode(0o555);
+        if tempfile::tempdir_in(&cfg.media_path).is_ok() {
+            eprintln!("skipped: root can write every folder");
+            return;
+        }
+        let source = Answers(std::sync::Mutex::new(vec![good()].into()));
+        let refresh = RefreshPolicy::from_lookup(|_| None);
+        let log = ta_say::capture();
+        let done = transfer(&db, &source, &cfg, &refresh, &video(), 1).await;
+        mode(0o755);
+        assert!(matches!(done, Ok(Err(Fetch::Failed))));
+        let start = format!(
+            "Error downloading media: I/O error (PermissionDenied) in {}. This program runs as UID ",
+            cfg.media_path.display()
+        );
+        let said = log.take();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains(&start), "{said:?}");
     }
 
     // 9.16.2 verifies through `_process_media`, so each attempt has the lines

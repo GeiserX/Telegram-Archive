@@ -85,11 +85,13 @@ pub enum DownloadError {
     MissingHash,
     #[error("media I/O failed ({0:?})")]
     Io(io::ErrorKind),
+    #[error(transparent)]
+    Denied(ta_files::Denied),
 }
 
 impl From<io::Error> for DownloadError {
     fn from(e: io::Error) -> Self {
-        Self::Io(e.kind())
+        ta_files::Denied::of(&e).map_or(Self::Io(e.kind()), Self::Denied)
     }
 }
 
@@ -150,7 +152,7 @@ fn accept_identical(result: io::Result<()>, dest: &Path, hash: Option<&str>) -> 
             // The winner may have published just before its directory sync failed.
             sync_parents(dest)
         }
-        other => other,
+        other => other.map_err(|e| ta_files::denied(dest.parent().unwrap_or(dest), e)),
     }
 }
 
@@ -224,9 +226,11 @@ pub fn store_download(
     let mut missing = None;
     let mut short = None;
 
-    if let Some(meta) = entry(&path)? {
+    if let Some(meta) = entry(&path).map_err(|e| ta_files::denied(&chat, e))? {
         let target = if meta.is_symlink() {
-            let Some(target) = read_shared_target(&path, &shared)? else {
+            let Some(target) =
+                read_shared_target(&path, &shared).map_err(|e| ta_files::denied(&shared, e))?
+            else {
                 return Ok(DownloadOutcome::Kept);
             };
             Some(target)
@@ -234,7 +238,7 @@ pub fn store_download(
             None
         };
         let real = target.as_deref().unwrap_or(&path);
-        match entry(real)? {
+        match entry(real).map_err(|e| ta_files::denied(real.parent().unwrap_or(real), e))? {
             None => missing = target,
             Some(entry) => {
                 let Ok(file) = real.metadata() else {
@@ -259,7 +263,7 @@ pub fn store_download(
     // Only the requested chat entry can identify a managed target here.
     // Unrelated shared names are resolved after transfer using the digest.
     let dir = if request.deduplicate { &shared } else { &chat };
-    let tmp = Staged::receive(dir, transfer)?;
+    let tmp = Staged::receive(dir, transfer).map_err(|e| ta_files::denied(dir, e))?;
     let actual = tmp.path.metadata()?.len();
     if actual < minimum {
         return Err(DownloadError::Short {
