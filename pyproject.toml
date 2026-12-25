@@ -62,11 +62,8 @@ ignore = [
     "UP042",  # replace-str-enum (keep existing pattern for consistency)
 ]
 
-[tool.ruff.lint.per-file-ignores]
-# Test mocks are assigned for patching side effects
-"tests/*" = ["F841"]
-
 [tool.ruff.lint.isort]
+# The released 9.x package, which the migration and rollback tests import.
 known-first-party = ["telegram_archive"]
 
 [tool.ruff.format]
