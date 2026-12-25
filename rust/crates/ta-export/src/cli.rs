@@ -185,12 +185,17 @@ fn atomic<T>(
             // The owner comes last: nobody gains access before the mode is
             // right, and a process may not set the mode of another's file.
             let _ = fchown(file, Some(m.uid()), None);
+            // Should the copy fail, as on a full disk, the new file takes the
+            // place of the old one all the same.
             if in_place
                 && !(kept && file.metadata()?.uid() == m.uid())
-                && let Ok(mut old) = existing(path)
+                && let Ok(mut old) = fs::File::options().write(true).open(path)
+                && let Ok(opened) = old.metadata()
+                && (opened.dev(), opened.ino()) == (m.dev(), m.ino())
+                && old.set_len(0).is_ok()
+                && file.rewind().is_ok()
+                && io::copy(&mut file, &mut old).is_ok()
             {
-                file.rewind()?;
-                io::copy(&mut file, &mut old)?;
                 return Ok(Ok(result));
             }
         }

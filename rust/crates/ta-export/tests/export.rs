@@ -1055,14 +1055,17 @@ fn a_mounted_file_is_written_even_in_a_full_folder() {
 }
 
 /// An export by root leaves another user's file to that user. Where the system
-/// refuses to give the new file away, `export` writes into the old one.
+/// refuses to give the new file away, `export` writes into the old one. If the
+/// disk has no room for that copy, the new file replaces the old one.
 #[cfg(target_os = "linux")]
 #[test]
 fn replaced_exports_keep_their_owner() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let test = "replaced_exports_keep_their_owner";
+    let mut long = chat();
+    long["title"] = json!("x".repeat(100_000));
     let mut db = Fixture {
-        chats: vec![chat()],
+        chats: vec![long],
         ..Default::default()
     };
     let refused = "TA_TEST_WITHOUT_CHOWN";
@@ -1074,7 +1077,16 @@ fn replaced_exports_keep_their_owner() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    for case in ["export", "export-chat", "refused"] {
+    let mount = |args: &[&str]| {
+        let mut run = std::process::Command::new(args[0]);
+        let run = run.args(&args[1..]).arg(dir.path()).status();
+        assert!(run.unwrap().success(), "{args:?}");
+    };
+    for case in ["export", "export-chat", "refused", "full"] {
+        // Room for the old file and one export, not for two.
+        if case == "full" {
+            mount(&["mount", "-t", "tmpfs", "-o", "size=160k", "tmpfs"]);
+        }
         let output = dir.path().join(case);
         fs::write(&output, "x".repeat(10_000)).unwrap();
         fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1094,13 +1106,15 @@ fn replaced_exports_keep_their_owner() {
             }
         }
         let after = output.metadata().unwrap();
+        let owner = if case == "full" { 0 } else { 1000 };
         assert_eq!(
             (after.uid(), after.gid(), after.mode() & 0o7777),
-            (1000, 1000, 0o600),
+            (owner, owner, 0o600),
             "{case}"
         );
         assert_eq!(after.ino() == inode, case == "refused", "{case}");
         let text = fs::read_to_string(&output).unwrap();
         assert!(serde_json::from_str::<Value>(&text).is_ok(), "{case}");
     }
+    mount(&["umount"]);
 }
