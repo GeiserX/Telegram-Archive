@@ -444,15 +444,14 @@ struct Intake {
 }
 
 impl Intake {
-    /// `complete`: every captured update is still queued. The first one of a
-    /// channel without a position then gives the start of its next replay.
-    async fn retire_guards(&self, store: &Store, complete: bool) -> Result<()> {
-        let ids: Vec<_> = self.heads.channels.keys().copied().collect();
+    /// The first queued update of each channel gives the start of its next
+    /// replay, for a channel without a position.
+    async fn starts(&self, store: &Store) -> Result<BTreeSet<(i64, i32)>> {
         // In order, so the lowest position of a channel comes first.
         // UpdateChannelTooLong gives none: from 1, the replay of a busy channel is
         // too long and skips even more. The backup stores what its head hides.
         let mut starts = BTreeSet::new();
-        for original in self.queue.iter().filter(|_| complete) {
+        for original in &self.queue {
             let update = match original {
                 Original::Memory(update) => &**update,
                 Original::Spilled(id) => &Original::read(store, *id).await?,
@@ -466,10 +465,7 @@ impl Intake {
             let start = |u| Some((crate::receiver::channel(u)?, replay_order(u).max(1)));
             starts.extend(events.iter().filter_map(start));
         }
-        store
-            .finish_startup(self.heads.account > 0, &ids, complete, starts)
-            .await
-            .map_err(|_| Error::Store)
+        Ok(starts)
     }
 }
 
@@ -674,27 +670,13 @@ fn add_channels(state: &mut UpdatesState, channels: &[ChannelState]) -> Result<H
     Ok(added)
 }
 
-// Keep the task across listen cancellation. The durable guard precedes the
-// scan. Only a second snapshot taken AFTER SQLite commits can include every
-// send accepted during that commit, even if the pump has not run yet.
+// Keep the task across listen cancellation. Only a second snapshot taken
+// AFTER SQLite commits can include every send accepted during that commit,
+// even if the pump has not run yet.
 fn start_commit(store: &Arc<Store>, channels: &[ChannelState], relay: Relay) -> Commit {
     let store = Arc::clone(store);
     let channels = channels.to_vec();
     tokio::spawn(async move {
-        let ids: Vec<_> = channels
-            .iter()
-            .filter(|c| valid_channel(c))
-            .map(|c| c.id)
-            .collect();
-        if ids.len() != channels.len() {
-            // Only known IDs and later duplicates may have unusable heads.
-            // Check those cases before exchanging discovery for per-ID guards.
-            let mut state = store.updates_state().await.map_err(|_| Error::Store)?;
-            add_channels(&mut state, &channels)?;
-        }
-        // Guard before reading the heads to adopt. Interrupted discovery
-        // may install recovery checkpoints in this transaction.
-        store.guard_channels(&ids).await.map_err(|_| Error::Store)?;
         let mut state = store.updates_state().await.map_err(|_| Error::Store)?;
         let added = Baseline {
             account: 0,
@@ -819,7 +801,7 @@ impl Inbox {
     // Called only for accounts with no checkpoint before the pool started.
     pub(crate) async fn initialize(&mut self, backup: Backup<'_>) -> Result<()> {
         if let Some(store) = &self.store {
-            store.begin_capture(true).await.map_err(|_| Error::Store)?;
+            store.begin_capture().await.map_err(|_| Error::Store)?;
         }
         let mut state = backup
             .session
@@ -917,8 +899,8 @@ impl Inbox {
             prefix
         };
         let drain = match (&self.relay, prefix) {
-            (Some(relay), Ok(count)) => relay.wait_for(count).await.map(|()| count),
-            (_, result) => result,
+            (Some(relay), Ok(count)) => relay.wait_for(count).await,
+            (_, result) => result.map(|_| ()),
         };
 
         // Join every task even on seed, runner or persistence failure.
@@ -930,20 +912,25 @@ impl Inbox {
         {
             joined = joined.and(task.await);
         }
-        if let (Some(store), Err(_)) = (&self.store, self.check()) {
-            store.lost_updates().await.map_err(|_| Error::Store)?;
-        }
-        runner?;
-        seed?;
-        let captured = drain?;
-        joined.map_err(|_| Error::Stopped)?;
-        self.check()?;
+        let joined = joined.map_err(|_| Error::Stopped);
+        let stopped = runner.and(seed).and(drain).and(joined).and(self.check());
         if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
+            // Also after a loss: what was captured still names its channels.
+            // A listener took updates out of the queue and can have lost them.
+            // What is left then starts no channel, as after a crash.
             let intake = relay.intake.lock().await;
-            let complete = captured == 0 || self.forwarder.is_none();
-            intake.retire_guards(store, complete).await?;
+            let account = stopped.is_ok() && intake.heads.account > 0;
+            let starts = match self.forwarder {
+                None => intake.starts(store).await,
+                Some(_) => Ok(BTreeSet::new()),
+            };
+            let saved = match starts {
+                Ok(starts) => store.finish_startup(account, starts).await,
+                Err(_) => Err(crate::store::StoreError),
+            };
+            return stopped.and(saved.map_err(|_| Error::Store));
         }
-        Ok(())
+        stopped
     }
 
     pub(crate) async fn seed(
@@ -1204,7 +1191,9 @@ impl Listener<'_> {
                             // writer cannot take another one under this lock.
                             && relay.capture.lock().unwrap().caught_up()? == Some(captured)
                         {
-                            intake.retire_guards(store, captured == 0).await?;
+                            let account = intake.heads.account > 0;
+                            let done = store.finish_startup(account, []).await;
+                            done.map_err(|_| Error::Store)?;
                             self.startup = None;
                         }
                         if std::mem::take(&mut self.check_writer)
@@ -1223,8 +1212,8 @@ impl Listener<'_> {
             // when grammers suppresses the only event on the live connection.
             let mut next = pin!(self.receiver.next());
             let mut late = self.late.lock().await;
-            // The guards can wait for the writer. On a quiet account nothing
-            // else wakes this loop once it is done.
+            // The account's mark can wait for the writer. On a quiet account
+            // nothing else wakes this loop once it is done.
             let mut check = tokio::time::interval(std::time::Duration::from_secs(1));
             check.reset();
             let result = poll_fn(|cx| {
@@ -1444,7 +1433,6 @@ mod tests {
             .await
             .unwrap();
         }
-        db.begin_capture(false).await.unwrap();
         let (tx, rx) = mpsc::channel(4);
         let mut inbox = Inbox::durable(rx, db.clone());
         inbox.start_relay();
@@ -1503,7 +1491,7 @@ mod tests {
         let dir = root.path().join("check");
         {
             let db = Arc::new(store::open(&dir, true).await.unwrap());
-            db.begin_capture(true).await.unwrap();
+            db.begin_capture().await.unwrap();
             let session = erase(db.clone());
             let (tx, rx) = mpsc::channel(4);
             let mut inbox = Inbox::durable(rx, db);
@@ -1555,6 +1543,89 @@ mod tests {
                 ChannelState { id: 3, pts: 9 },
             ]
         );
+    }
+
+    /// A full or read-only disk. The next start is the one after a crash.
+    #[tokio::test]
+    async fn a_stop_that_cannot_save_the_starts_leaves_a_store_like_after_a_crash() {
+        use sqlx::Connection;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("disk");
+        let file = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("session.sqlite"));
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            db.set_update_state(UpdateState::Channel { id: 2, pts: 3 })
+                .await
+                .unwrap();
+            let session = erase(db.clone());
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(local_backup(&*session)).await.unwrap();
+            tx.try_send(envelope(vec![channel_deletion(3, 7)])).unwrap();
+            let mut sql = sqlx::SqliteConnection::connect_with(&file).await.unwrap();
+            sqlx::query("CREATE TRIGGER full BEFORE INSERT ON channel BEGIN SELECT RAISE(ABORT,'test'); END")
+                .execute(&mut sql).await.unwrap();
+            let stopped = inbox.shutdown_after(Ok(())).await;
+            assert!(matches!(stopped, Err(Error::Store)));
+            sqlx::query("DROP TRIGGER full")
+                .execute(&mut sql)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 3 },
+                ChannelState { id: 3, pts: 9 },
+            ]
+        );
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().pts, 1);
+    }
+
+    /// The marks of 10.0.0 sent these channels back to their beginning.
+    #[tokio::test]
+    async fn a_store_with_the_marks_of_an_older_version_starts_at_the_heads() {
+        let root = tempfile::tempdir().unwrap();
+        for (i, pts) in [0, 42].into_iter().enumerate() {
+            let dir = root.path().join(i.to_string());
+            {
+                let db = store::open(&dir, true).await.unwrap();
+                let state = UpdatesState {
+                    pts,
+                    channels: vec![ChannelState { id: 2, pts: 3 }],
+                    ..Default::default()
+                };
+                db.set_update_state(UpdateState::All(state)).await.unwrap();
+                let marks = "CREATE TABLE IF NOT EXISTS seed_guard (id INTEGER PRIMARY KEY);
+                    INSERT INTO seed_guard VALUES (2), (3);
+                    INSERT INTO startup_guard VALUES ('discovering'), ('interrupted'), ('account')";
+                sqlx::raw_sql(marks)
+                    .execute(&mut *db.db.lock().await)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                reopen_and_seed(&dir).await,
+                [
+                    ChannelState { id: 2, pts: 3 },
+                    ChannelState { id: 3, pts: 9 },
+                ]
+            );
+            // The mark of the account still counts, once.
+            let db = store::open(&dir, false).await.unwrap();
+            assert_eq!(db.updates_state().await.unwrap().pts, 1);
+            db.set_update_state(UpdateState::Primary {
+                pts: 50,
+                date: 1,
+                seq: 0,
+            })
+            .await
+            .unwrap();
+            drop(db);
+            let db = store::open(&dir, false).await.unwrap();
+            assert_eq!(db.updates_state().await.unwrap().pts, 50);
+        }
     }
 
     /// A login that ends between its first position and the channel list.
@@ -1627,11 +1698,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_shutdown_cannot_clear_an_earlier_capture_failure() {
+    async fn a_loss_before_the_channel_list_keeps_the_captured_starts() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("failed");
         {
-            let (_db, _tx, mut inbox) = resume_discovery(&dir, true).await;
+            let (_db, tx, mut inbox) = resume_discovery(&dir, true).await;
+            tx.try_send(envelope(vec![channel_deletion(3, 7)])).unwrap();
+            let relay = inbox.relay.clone().unwrap();
+            let received = inbox.capture.lock().unwrap().snapshot().unwrap();
+            relay.wait_for(received).await.unwrap();
             inbox.capture.lock().unwrap().stop();
             assert!(matches!(
                 inbox.shutdown_after(Ok(())).await,
@@ -1645,14 +1720,14 @@ mod tests {
         assert_eq!(
             reopen_and_seed(&dir).await,
             [
-                ChannelState { id: 2, pts: 1 },
-                ChannelState { id: 3, pts: 1 },
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 6 },
             ]
         );
     }
 
     #[tokio::test]
-    async fn interrupted_discovery_recovers_unseen_channels_without_replacing_known_pts() {
+    async fn a_crash_before_the_account_position_starts_unseen_channels_at_the_heads() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("discovery");
         {
@@ -1660,12 +1735,11 @@ mod tests {
             db.set_update_state(UpdateState::Channel { id: 1, pts: 8 })
                 .await
                 .unwrap();
-            db.begin_capture(true).await.unwrap();
+            db.begin_capture().await.unwrap();
             // Stop before GetState or the first list of channel IDs.
         }
         {
             let db = Arc::new(store::open(&dir, false).await.unwrap());
-            db.begin_capture(false).await.unwrap();
             let session = erase(db.clone());
             let (_tx, rx) = mpsc::channel(4);
             let mut inbox = Inbox::durable(rx, db);
@@ -1688,7 +1762,7 @@ mod tests {
             state.channels,
             [
                 ChannelState { id: 1, pts: 8 },
-                ChannelState { id: 2, pts: 1 },
+                ChannelState { id: 2, pts: 4 },
             ]
         );
     }
@@ -1738,7 +1812,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loss_wakes_pending_attach_and_rewinds_even_after_successful_seed() {
+    async fn loss_wakes_pending_attach_and_rewinds_only_the_account() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("attach");
         {
@@ -1776,7 +1850,7 @@ mod tests {
         let db = store::open(&dir, false).await.unwrap();
         let state = db.updates_state().await.unwrap();
         assert_eq!(state.pts, 1);
-        assert_eq!(state.channels, [ChannelState { id: 2, pts: 1 }]);
+        assert_eq!(state.channels, [ChannelState { id: 2, pts: 4 }]);
     }
 
     #[tokio::test]
@@ -1889,8 +1963,54 @@ mod tests {
         assert!(db.pending().await.unwrap().is_some());
     }
 
+    /// Nobody stored what the listener took. A later update of the same new
+    /// channel gives no start, because that would skip it for good.
     #[tokio::test]
-    async fn cancelled_drain_leaves_both_guards_armed() {
+    async fn a_listener_that_stops_before_ack_leaves_no_start_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("unacknowledged");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(8);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(backup).await.unwrap();
+            let relay = inbox.relay.clone().unwrap();
+            // The listener takes the first one. At most two more leave the queue.
+            for pts in 7..=10 {
+                let update = channel_deletion(3, pts);
+                let short = types::UpdateShort { update, date: 123 };
+                tx.try_send(UpdatesLike::Updates(short.into())).unwrap();
+            }
+            relay.wait_for(4).await.unwrap();
+            let mut slot = Some(inbox);
+            let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+                let wire = NothingMissed(Arc::default());
+                let config = UpdatesConfiguration { catch_up: true };
+                UpdatesReceiver::create(wire, session.clone(), rx, config)
+            })
+            .await
+            .unwrap();
+            loop {
+                let batch = tokio::time::timeout(Duration::from_secs(60), listener.batch());
+                if let Some((update, _)) = batch.await.unwrap().unwrap().0.first() {
+                    assert!(matches!(update, Update::DeleteChannelMessages(d) if d.pts == 7));
+                    break;
+                }
+                listener.ack().await.unwrap();
+            }
+            drop(listener);
+            let stopped = slot.as_mut().unwrap().shutdown_after(Ok(()));
+            stopped.await.unwrap();
+            assert!(!relay.intake.lock().await.queue.is_empty());
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().channels, []);
+    }
+
+    #[tokio::test]
+    async fn cancelled_drain_rewinds_only_the_account() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("cancel-drain");
         {
@@ -1920,7 +2040,7 @@ mod tests {
         let db = store::open(&dir, false).await.unwrap();
         let state = db.updates_state().await.unwrap();
         assert_eq!(state.pts, 1);
-        assert_eq!(state.channels, [ChannelState { id: 2, pts: 1 }]);
+        assert_eq!(state.channels, [ChannelState { id: 2, pts: 4 }]);
     }
 
     #[tokio::test]
@@ -2031,7 +2151,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_after_checkpoint_before_journal_wake_rewinds_only_new_heads() {
+    async fn restart_after_checkpoint_before_journal_wake_keeps_the_new_heads() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("interrupted");
         {
@@ -2062,7 +2182,7 @@ mod tests {
             state.channels,
             [
                 ChannelState { id: 1, pts: 8 },
-                ChannelState { id: 2, pts: 1 }
+                ChannelState { id: 2, pts: 4 }
             ]
         );
         let (_, bytes) = db.pending().await.unwrap().unwrap();
@@ -2157,7 +2277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_snapshot_sender_loss_rewinds_on_reopen() {
+    async fn post_snapshot_sender_loss_keeps_the_new_heads() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("lost");
         {
@@ -2183,7 +2303,6 @@ mod tests {
             .unwrap();
             resume.notify_one();
             assert!(matches!(inbox.finish_seed().await, Err(Error::Stopped)));
-            // The transaction committed, but its guard must outlive loss.
             assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 4);
             assert!(matches!(
                 inbox.shutdown_after(Ok(())).await,
@@ -2191,7 +2310,7 @@ mod tests {
             ));
         }
         let db = store::open(&dir, false).await.unwrap();
-        assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 1);
+        assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 4);
     }
 
     #[tokio::test]
@@ -2451,7 +2570,7 @@ mod tests {
         let reopened = store::open(&root.path().join("full"), false).await.unwrap();
         let state = reopened.updates_state().await.unwrap();
         assert_eq!(state.pts, 1);
-        assert_eq!(state.channels, [ChannelState { id: 2, pts: 1 }]);
+        assert!(state.channels.is_empty());
     }
 
     #[tokio::test]
@@ -2745,7 +2864,7 @@ mod tests {
             inbox.seed(backup, &channels).await.unwrap();
             inbox.seed(backup, &channels).await.unwrap();
             let relay = inbox.relay.as_ref().unwrap();
-            assert_eq!(relay.intake.lock().await.queue.len(), 1);
+            assert!(!relay.intake.lock().await.queue.is_empty());
             inbox.shutdown_after(Ok(())).await.unwrap();
         }
         let db = store::open(&dir, false).await.unwrap();
@@ -3267,13 +3386,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_crash_before_the_startup_updates_were_stored_replays_them() {
+    async fn a_crash_before_the_startup_updates_were_stored_rewinds_only_the_account() {
         for crash in [Crash::BeforeAck, Crash::BeforeJournal, Crash::DuringCheck] {
             assert_eq!(
                 crash_first_run(crash).await,
                 (
                     1,
-                    vec![ChannelState { id: 2, pts: 1 }],
+                    vec![ChannelState { id: 2, pts: 4 }],
                     crash == Crash::BeforeAck
                 ),
                 "{crash:?}"

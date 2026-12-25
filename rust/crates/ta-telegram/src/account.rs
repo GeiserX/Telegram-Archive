@@ -604,10 +604,9 @@ impl Account {
         // Snapshot before any connection can receive updates or login can
         // replace an empty checkpoint with a more recent server head.
         let needs_baseline = session.updates_state().await.map_err(|_| Error::Store)?.pts == 0;
-        session
-            .begin_capture(needs_baseline)
-            .await
-            .map_err(|_| Error::Store)?;
+        if needs_baseline {
+            session.begin_capture().await.map_err(|_| Error::Store)?;
+        }
         let SenderPool {
             runner,
             updates,
@@ -741,7 +740,7 @@ impl Account {
             .await
             .map_err(|_| Error::Stopped);
         // Even a failed runner must release the relay's store references.
-        // Only a clean stop permits retirement of the recovery guards.
+        // Only a clean stop permits it to drop the account's recovery mark.
         let inbox = self.updates.get_mut().as_mut().ok_or(Error::Stopped)?;
         inbox.shutdown_after(runner).await
     }

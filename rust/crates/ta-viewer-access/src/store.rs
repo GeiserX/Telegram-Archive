@@ -406,29 +406,50 @@ type Stored = (
     f64,
     Option<i32>,
 );
+/// Read a session within `wait`. PostgreSQL ends the read itself just before.
+/// Dropped here instead, a read that waits for a lock would keep its connection
+/// of the pool until the lock ends.
 pub(super) async fn session(
     db: &Database,
     key: &str,
     cfg: &Config,
+    wait: Duration,
 ) -> Result<(Identity, f64), Failure> {
     // The session is the grant snapshot. Expiry of a share link prevents
     // further exchanges only. Explicit revocation ends its sessions too.
     let stored_key = ta_scope::viewer_session_id(key);
-    let row: Option<Stored> = on_pool!(
-        db,
-        pool,
-        sqlx::query_as(
-            "SELECT username,role,allowed_accounts,allowed_chat_refs,allowed_chat_ids,
-         no_download,created_at,source_token_id FROM viewer_sessions s WHERE token=$1 AND
+    macro_rules! sql {
+        ($key:literal) => {
+            concat!(
+                "SELECT username,role,allowed_accounts,allowed_chat_refs,allowed_chat_ids,
+         no_download,created_at,source_token_id FROM viewer_sessions s WHERE token=",
+                $key,
+                " AND
          (role='master' OR (role='viewer' AND EXISTS
            (SELECT 1 FROM viewer_accounts a WHERE a.username=s.username AND a.is_active=1))
          OR (role='token' AND EXISTS
            (SELECT 1 FROM viewer_tokens t WHERE t.id=s.source_token_id AND t.is_revoked=0)))"
-        )
-        .bind(&stored_key)
-        .fetch_optional(pool)
-        .await
-    )?;
+            )
+        };
+    }
+    let row: Option<Stored> = match db {
+        Database::Sqlite(pool) => {
+            let read = sqlx::query_as(sql!("$1")).bind(&stored_key);
+            read.fetch_optional(pool).await?
+        }
+        Database::Postgres(pool) => {
+            // One message is one transaction and one round trip, but takes no
+            // parameters. The stored key is a digest: it needs no quoting.
+            let limit = wait.saturating_sub(Duration::from_millis(50)).as_millis();
+            let read = format!(
+                concat!("SET LOCAL statement_timeout={}; ", sql!("'{}'")),
+                limit, stored_key
+            );
+            let read = sqlx::raw_sql(sqlx::AssertSqlSafe(read));
+            let row = read.fetch_optional(pool).await?;
+            row.as_ref().map(sqlx::FromRow::from_row).transpose()?
+        }
+    };
     let (username, role, accounts, refs, legacy, no_download, created, source) =
         row.ok_or(Failure::DENIED)?;
     let timestamp = now();

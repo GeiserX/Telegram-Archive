@@ -47,13 +47,14 @@ pub(super) async fn search(
             } else {
                 fts_match_query(q).expect("search has words")
             };
-            let chats = Chats::granted(&db, &user.scope, q).await?;
+            let transcripts = transcripts && !user.no_download;
+            let chats = Chats::granted(&db, &user.scope, q, transcripts).await?;
             let query = Search {
                 pg,
                 term,
                 grants: Grants::from(&user.scope),
                 chats,
-                transcripts: transcripts && !user.no_download,
+                transcripts,
                 history,
             };
             let mut dense = false;
@@ -186,7 +187,7 @@ impl Search {
             // otherwise it can read every message of a chat, or of the archive.
             let (found, rest) = if let Some(chats) = &self.chats {
                 // For a common word PostgreSQL would unpack every transcript of all chats.
-                let hits = if chats.few_media {
+                let hits = if chats.by_media {
                     format!(
                         "{owners} CROSS JOIN LATERAL (SELECT 1 FROM media_transcripts t
                         WHERE {own} AND {predicate} OFFSET 0) t WHERE {voice}TRUE"
@@ -427,7 +428,7 @@ impl Hit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::{FEW, FEW_MEDIA};
+    use crate::sql::{FEW, FEW_HITS, FEW_MEDIA};
     use ta_scope::ChatScope;
 
     #[test]
@@ -492,7 +493,7 @@ mod tests {
 
     #[test]
     fn postgres_chat_grants_bound_both_hit_sets_by_the_chats() {
-        for (accounts, ids, account, chat, few_media) in [
+        for (accounts, ids, account, chat, by_media) in [
             (
                 vec![1],
                 vec![-123_456_789],
@@ -524,7 +525,7 @@ mod tests {
                     accounts,
                     ids,
                     query: "'hello':*".into(),
-                    few_media,
+                    by_media,
                 }),
                 transcripts: true,
                 history: true,
@@ -547,7 +548,7 @@ mod tests {
                 assert!(!sql.contains("to_tsquery"));
                 // The transcripts are found before their messages are read.
                 // With few media, each is looked up from its file.
-                let steps = if few_media { 3 } else { 2 };
+                let steps = if by_media { 3 } else { 2 };
                 assert_eq!(sql.matches("OFFSET 0").count(), steps);
                 // Only the text side walks from the newest message.
                 assert!(sql.matches("LIMIT ($5 + $6)").count() <= 1);
@@ -763,13 +764,13 @@ mod tests {
                 .filter(|r| shown.contains(&(r.0.into(), r.1)))
                 .map(|r| (r.0, r.1, r.2))
                 .collect();
-            let chats = Chats::granted(db, &scope, "lantern").await.unwrap();
+            let chats = Chats::granted(db, &scope, "lantern", true).await.unwrap();
             let refs = scope.allowed_chat_refs();
             assert_eq!(chats.is_some(), refs.is_some_and(|r| r.len() <= FEW));
             // Both ways to the transcripts, whichever the login would take.
-            let mut turned = Chats::granted(db, &scope, "lantern").await.unwrap();
+            let mut turned = Chats::granted(db, &scope, "lantern", true).await.unwrap();
             if let Some(chats) = &mut turned {
-                chats.few_media = !chats.few_media;
+                chats.by_media = !chats.by_media;
             }
             let mut answers = Vec::new();
             for chats in [chats, turned, None] {
@@ -840,8 +841,8 @@ mod tests {
             rows.split_once(' ').unwrap().0.parse().unwrap()
         };
         assert!(expected(&common) > 10 * expected(&rare), "{common}\n{rare}");
-        // Several chats are read from their media up to the limit, one chat
-        // always. Media of other chats do not count, and no hit changes.
+        // For a common word several chats are read from their media up to the
+        // limit, one chat always. Media of other chats do not count, and no hit changes.
         let two = refs(r#"["quiet","only1"]"#);
         let page = Page {
             limit: 100,
@@ -863,8 +864,8 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-            let chats = Chats::granted(db, &two, "lantern").await.unwrap();
-            assert_eq!(chats.as_ref().unwrap().few_media, few, "{files}");
+            let chats = Chats::granted(db, &two, "lantern", true).await.unwrap();
+            assert_eq!(chats.as_ref().unwrap().by_media, few, "{files}");
             let query = Search {
                 pg: true,
                 term: "lantern".into(),
@@ -888,8 +889,9 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let one = Chats::granted(db, &refs(r#"["only1"]"#), "x").await;
-        assert!(one.unwrap().unwrap().few_media);
+        let one = Chats::granted(db, &refs(r#"["only1"]"#), "lantern", true).await;
+        assert!(one.unwrap().unwrap().by_media);
+        rare_words_start_from_the_text_index(db, pool).await;
         // When the text alone reaches the cap, no transcript is read, for a
         // short list of chats and for a long one.
         let long: Vec<_> = (0..FEW)
@@ -938,7 +940,7 @@ mod tests {
             pg: true,
             term: "lantern".into(),
             grants: Grants::from(&scope),
-            chats: Chats::granted(db, &scope, "lantern").await.unwrap(),
+            chats: Chats::granted(db, &scope, "lantern", true).await.unwrap(),
             transcripts: true,
             history: true,
         };
@@ -968,6 +970,112 @@ mod tests {
         .unwrap();
     }
 
+    // A rare word is found through the text index, whatever the chats hold. A
+    // common one is found through their media, also when the first transcripts
+    // hold none of it.
+    async fn rare_words_start_from_the_text_index(db: &Database, pool: &sqlx::PgPool) {
+        // Chat "big" has more media than a login may have to skip the choice.
+        sqlx::query(
+            "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id,is_forum)
+             SELECT 1,-20-n,(ARRAY['big','small'])[n],'channel',0,0 FROM generate_series(1,2) n",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted)
+             SELECT 1,-20-c,n,timestamp '2025-01-01'+n*interval '1 hour',0,0,0
+             FROM generate_series(1,2) c, generate_series(1,20) n",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media(account_id,id,message_id,chat_id,downloaded)
+             SELECT 1,'big'||n,1+n%20,-21,1 FROM generate_series(1,$1) n
+             UNION ALL SELECT 1,'small'||n,1+n%20,-22,1 FROM generate_series(1,20) n",
+        )
+        .bind(FEW_MEDIA as i64 / 10 + 1)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut hits = 0;
+        let mut before = None;
+        for (total, rare) in [(20, true), (FEW_HITS, true), (FEW_HITS + 1, false)] {
+            sqlx::query(
+                "INSERT INTO media_transcripts(account_id,media_id,text,status,requested_at,created_at)
+                 SELECT 1,'big'||1+n%20,'heron','done',now(),now() FROM generate_series($1,$2) n",
+            )
+            .bind(hits + 1)
+            .bind(total as i64)
+            .execute(pool)
+            .await
+            .unwrap();
+            hits = total as i64;
+            // One chat and several; a login with few media never chooses.
+            for (refs, by_media) in [
+                (r#"["big"]"#, !rare),
+                (r#"["big","small"]"#, !rare),
+                (r#"["small","quiet"]"#, true),
+            ] {
+                let scope = ChatScope::from_columns([], None, Some(refs), false);
+                let chats = Chats::granted(db, &scope, "heron", true).await.unwrap();
+                let chose = chats.as_ref().unwrap().by_media;
+                assert_eq!(chose, by_media, "{refs} with {total} hits");
+                if !refs.contains("big") {
+                    continue;
+                }
+                let query = Search {
+                    pg: true,
+                    term: "heron".into(),
+                    grants: Grants::from(&scope),
+                    chats,
+                    transcripts: true,
+                    history: true,
+                };
+                let page = Page {
+                    limit: 50,
+                    offset: 0,
+                };
+                let rows = query.rows(db, &page, false).await.unwrap();
+                let ids: Vec<_> = rows.iter().map(|h| (h.chat_id, h.id)).collect();
+                let answer = (query.count(db).await.unwrap(), ids);
+                assert_eq!(answer.0, 20);
+                assert_eq!(before.get_or_insert_with(|| answer.clone()), &answer);
+            }
+        }
+        // Without a transcript search nothing reads the transcripts.
+        let scope = ChatScope::from_columns([], None, Some(r#"["big"]"#), false);
+        sqlx::raw_sql("ALTER TABLE media_transcripts RENAME TO media_transcripts_kept")
+            .execute(pool)
+            .await
+            .unwrap();
+        let chats = Chats::granted(db, &scope, "heron", false).await;
+        sqlx::raw_sql("ALTER TABLE media_transcripts_kept RENAME TO media_transcripts")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!chats.unwrap().unwrap().by_media);
+        // Five of the first 200 transcripts are enough, without the count, and
+        // an archive with fewer transcripts than that works too.
+        for (hits, by_media) in [(0, false), (4, false), (5, true)] {
+            sqlx::raw_sql("DELETE FROM media_transcripts")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO media_transcripts(account_id,media_id,text,status,requested_at,created_at)
+                 SELECT 1,'big'||n,'heron','done',now(),now() FROM generate_series(1,$1) n",
+            )
+            .bind(hits)
+            .execute(pool)
+            .await
+            .unwrap();
+            let chats = Chats::granted(db, &scope, "heron", true).await.unwrap();
+            assert_eq!(chats.unwrap().by_media, by_media, "{hits} of {hits}");
+        }
+    }
+
     // The plan of one statement of a search by a login with `refs`.
     async fn plan(
         db: &Database,
@@ -981,7 +1089,7 @@ mod tests {
             pg: true,
             term: word.into(),
             grants: Grants::from(&scope),
-            chats: Chats::granted(db, &scope, word).await.unwrap(),
+            chats: Chats::granted(db, &scope, word, true).await.unwrap(),
             transcripts: true,
             history: true,
         };

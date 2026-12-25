@@ -200,6 +200,16 @@ def _hash(data):
     return f"sha256={digest}"
 
 
+def _packed(path):
+    """The bytes a wheel holds for a source file: text gets LF whatever the checkout has."""
+    data = Path(path).read_bytes()
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    return data if b"\0" in data else data.replace(b"\r\n", b"\n")
+
+
 def _files_under(root):
     out = []
     for path in sorted(Path(root).rglob("*")):
@@ -242,7 +252,7 @@ def _wheel_file(tags, pure=False):
 
 
 def _license_entries(repo, data, info):
-    return [(f"{info}/licenses/{n}", (Path(repo) / n).read_bytes(), False) for n in data.get("license-files", [])]
+    return [(f"{info}/licenses/{n}", _packed(Path(repo) / n), False) for n in data.get("license-files", [])]
 
 
 def _write(path, info, files):
@@ -295,7 +305,7 @@ def entries(repo, binary, target, unchecked=False):
     if (SHIM / "_version.py").exists():
         raise PackagingError(f"{SHIM / '_version.py'} must not exist; the build generates it")
 
-    out = [(f"{PACKAGE}/{rel}", (SHIM / rel).read_bytes(), False) for rel in SHIM_FILES]
+    out = [(f"{PACKAGE}/{rel}", _packed(SHIM / rel), False) for rel in SHIM_FILES]
     out.append((f"{PACKAGE}/_version.py", f'__version__ = "{version}"\n'.encode(), False))
     out.append((f"{PACKAGE}/_bin/{_exe(target)}", program, True))
     web = Path(repo) / "telegram_archive" / "web"
@@ -303,7 +313,7 @@ def entries(repo, binary, target, unchecked=False):
         raise PackagingError(f"{web}/templates/index.html is missing; the viewer cannot start without it")
     for sub in WEB_SUBDIRS:
         for rel, path in _files_under(web / sub):
-            out.append((f"{PACKAGE}/web/{sub}/{rel}", path.read_bytes(), False))
+            out.append((f"{PACKAGE}/web/{sub}/{rel}", _packed(path), False))
 
     info = f"{PACKAGE}-{version}.dist-info"
     readme = (Path(repo) / data.get("readme", "README.md")).read_text(encoding="utf-8")
@@ -425,15 +435,16 @@ def check(path, repo, unchecked=False):
 
     with zipfile.ZipFile(path) as z:
         names = _verify_record(z, path.name, info)
-        allowed = {f"{PACKAGE}/{rel}" for rel in SHIM_FILES} | {f"{PACKAGE}/_version.py", exe}
-        allowed |= {f"{info}/{n}" for n in ("METADATA", "WHEEL", "entry_points.txt", "RECORD")}
-        allowed |= {f"{info}/licenses/{n}" for n in data.get("license-files", [])}
+        sources = {f"{PACKAGE}/{rel}": SHIM / rel for rel in SHIM_FILES}
+        sources |= {f"{info}/licenses/{n}": Path(repo) / n for n in data.get("license-files", [])}
         for sub in WEB_SUBDIRS:
             for rel, source in _files_under(Path(repo) / "telegram_archive" / "web" / sub):
-                asset = f"{PACKAGE}/web/{sub}/{rel}"
-                allowed.add(asset)
-                if asset in names and z.read(asset) != source.read_bytes():
-                    raise PackagingError(f"{path.name}: {asset} differs from the release source")
+                sources[f"{PACKAGE}/web/{sub}/{rel}"] = source
+        for name, source in sources.items():
+            if name in names and z.read(name) != _packed(source):
+                raise PackagingError(f"{path.name}: {name} differs from the release source")
+        allowed = set(sources) | {f"{PACKAGE}/_version.py", exe}
+        allowed |= {f"{info}/{n}" for n in ("METADATA", "WHEEL", "entry_points.txt", "RECORD")}
         for name in names:
             if name not in allowed:
                 raise PackagingError(f"{path.name}: unexpected file {name}")

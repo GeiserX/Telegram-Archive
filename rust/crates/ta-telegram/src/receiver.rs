@@ -493,6 +493,13 @@ impl UpdatesReceiver {
             // already drops them for a channel that waited before.
             let channels = self.keep_positions(updates);
             updates.retain(|u| channel(u).is_none_or(|id| !channels.contains(&id)));
+            // A new channel starts at its first update. That one can still wait
+            // behind this answer, and the newest position would skip it.
+            for update in updates {
+                if let Update::ChannelTooLong(u) = update {
+                    u.pts = None;
+                }
+            }
         }
         self.boxes.apply_difference(answer)
     }

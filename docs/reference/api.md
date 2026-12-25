@@ -708,7 +708,7 @@ End every session but your own, for example after changing `VIEWER_PASSWORD`:
 curl -s -b jar.txt -X POST "http://localhost:8000/api/admin/sessions/end-all?keep_current=true"
 ```
 
-Only `POST /api/admin/sessions/end-all` ends a session of the master login. Changing `VIEWER_PASSWORD` does not. A second viewer on the same database drops the ended sessions within 60 seconds. See [A second viewer](../viewer/access.md#a-second-viewer).
+Only `POST /api/admin/sessions/end-all` ends a session of the master login. Changing `VIEWER_PASSWORD` does not. A second viewer on the same database refuses the ended sessions at their next request. See [A second viewer](../viewer/access.md#a-second-viewer).
 
 ### Audit log and settings
 
