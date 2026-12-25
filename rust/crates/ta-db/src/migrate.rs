@@ -23,8 +23,21 @@ pub async fn migrate(db: &Database) -> Result<()> {
 /// What a successful migration left undone.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Migrated {
-    /// Optional indexes not created because the archive is read-only.
+    /// Optional indexes not created because the archive is read-only, or
+    /// because of [Migrated::rights].
     pub skipped_indexes: Vec<&'static str>,
+    /// What the PostgreSQL role lacks to build them on `media_transcripts`.
+    pub rights: Option<MissingRights>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingRights {
+    /// The role owns the table.
+    pub owner: bool,
+    /// The role can create objects in the table's schema.
+    pub create: bool,
+    /// That schema, quoted where SQL needs it.
+    pub schema: String,
 }
 
 impl Migrated {
@@ -33,9 +46,22 @@ impl Migrated {
         (!self.skipped_indexes.is_empty()).then(|| {
             let count = self.skipped_indexes.len();
             let noun = if count == 1 { "index" } else { "indexes" };
+            let names = self.skipped_indexes.join(", ");
+            let skipped = format!(
+                "skipping {count} optional {noun}; queries on the change feed will be slower ({names})"
+            );
+            let Some(MissingRights { owner, create, schema }) = &self.rights else {
+                return format!("read-only archive: {skipped}");
+            };
+            let grant = format!("GRANT CREATE ON SCHEMA {schema} TO <this role>");
+            if *owner {
+                return format!(
+                    "the PostgreSQL role cannot create an index in the schema {schema}: {skipped}. Run {grant}, then run migrate again"
+                );
+            }
+            let grant = if *create { String::new() } else { format!(" and {grant}") };
             format!(
-                "read-only archive: skipping {count} optional {noun}; queries on the change feed will be slower ({})",
-                self.skipped_indexes.join(", ")
+                "the PostgreSQL role does not own the table media_transcripts: {skipped}. Run migrate once as the role that owns the tables, or run ALTER TABLE media_transcripts OWNER TO <this role>{grant}, then run migrate again"
             )
         })
     }
@@ -61,6 +87,7 @@ pub async fn migrate_report_with_progress(
     db: &Database,
     progress: Option<Progress>,
 ) -> Result<Migrated> {
+    let mut rights = None;
     let skipped_indexes = match db {
         Database::Sqlite(pool) => {
             let mut conn = pool.acquire().await?;
@@ -149,12 +176,39 @@ pub async fn migrate_report_with_progress(
             crate::counters::advance_id_counters(&mut conn).await;
             // CONCURRENTLY needs autocommit. Release the Alembic lock and
             // all schema locks before waiting for any existing writers.
-            Session::Postgres(&mut conn)
+            let skipped = Session::Postgres(&mut conn)
                 .extend(true, true, progress)
-                .await?
+                .await?;
+            if !skipped.is_empty() {
+                rights = missing_rights(&mut conn).await?;
+            }
+            skipped
         }
     };
-    Ok(Migrated { skipped_indexes })
+    Ok(Migrated {
+        skipped_indexes,
+        rights,
+    })
+}
+
+/// Why this role could not build an index on `media_transcripts`. None on a
+/// standby and in a read-only session, where no right would help.
+async fn missing_rights(conn: &mut PgConnection) -> Result<Option<MissingRights>> {
+    let found: Option<(bool, bool, String)> = sqlx::query_as(
+        "SELECT pg_has_role(c.relowner, 'USAGE'), has_schema_privilege(c.relnamespace, 'CREATE'),
+                c.relnamespace::regnamespace::text
+         FROM pg_class c WHERE c.oid = to_regclass('media_transcripts')
+           AND current_setting('transaction_read_only') = 'off'",
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(found
+        .filter(|(owner, create, _)| !(*owner && *create))
+        .map(|(owner, create, schema)| MissingRights {
+            owner,
+            create,
+            schema,
+        }))
 }
 
 async fn drain_wal_readers(pool: &sqlx::SqlitePool) -> Result<()> {
@@ -1057,6 +1111,7 @@ mod tests {
         let warning = |names: &[&'static str]| {
             Migrated {
                 skipped_indexes: names.to_vec(),
+                rights: None,
             }
             .warning()
         };
@@ -1068,6 +1123,37 @@ mod tests {
         assert_eq!(
             warning(&["a", "b"]).unwrap(),
             "read-only archive: skipping 2 optional indexes; queries on the change feed will be slower (a, b)"
+        );
+    }
+
+    #[test]
+    fn the_warning_names_the_right_the_role_lacks() {
+        let warning = |owner, create| {
+            Migrated {
+                skipped_indexes: vec!["a"],
+                rights: Some(MissingRights {
+                    owner,
+                    create,
+                    schema: "public".into(),
+                }),
+            }
+            .warning()
+            .unwrap()
+        };
+        let skipped =
+            "skipping 1 optional index; queries on the change feed will be slower (a). Run";
+        let table = format!(
+            "the PostgreSQL role does not own the table media_transcripts: {skipped} migrate once as the role that owns the tables, or run ALTER TABLE media_transcripts OWNER TO <this role>"
+        );
+        let grant = "GRANT CREATE ON SCHEMA public TO <this role>";
+        let again = ", then run migrate again";
+        assert_eq!(warning(false, true), format!("{table}{again}"));
+        assert_eq!(warning(false, false), format!("{table} and {grant}{again}"));
+        assert_eq!(
+            warning(true, false),
+            format!(
+                "the PostgreSQL role cannot create an index in the schema public: {skipped} {grant}{again}"
+            )
         );
     }
 

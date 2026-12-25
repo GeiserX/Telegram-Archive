@@ -44,8 +44,9 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
   stopped. After commit PostgreSQL builds a partial index on completion
   time and id for finished transcripts with `CREATE INDEX CONCURRENTLY`.
   Writes can continue during this step. The next migration retries an
-  interrupted build. A role without permission to create this index can
-  continue without it. A read-only SQLite archive already at the head revision still
+  interrupted build. A role that does not own `media_transcripts`, or cannot
+  create in its schema, can continue without it: `Migrated::rights` holds what
+  the role lacks, and `Migrated::warning()` says how to give it. A read-only SQLite archive already at the head revision still
   migrates: `migrate_report()` lists the optional change feed indexes it could
   not create, and `Migrated::warning()` gives the line to show. A read-only
   archive that needs a required migration fails. Empty databases get all 24 tables, indexes, search objects,
