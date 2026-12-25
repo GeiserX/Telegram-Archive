@@ -8,6 +8,7 @@ on:
     paths:
       - 'rust/**'
       - 'telegram_archive/**'
+      - 'web/**'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/rust.yml'

@@ -47,7 +47,7 @@ fn default_web_dir() -> PathBuf {
             Some(bin.parent()?.join("web"))
         })
         .filter(|root| root.join("templates/index.html").is_file())
-        .unwrap_or_else(|| PathBuf::from("telegram_archive/web"))
+        .unwrap_or_else(|| PathBuf::from("web"))
 }
 
 impl ViewerConfig {

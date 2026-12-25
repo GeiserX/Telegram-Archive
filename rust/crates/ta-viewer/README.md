@@ -11,7 +11,7 @@ work=$(mktemp -d)
 cargo run --locked --manifest-path rust/Cargo.toml --bin generate-dummy-db -- --data-dir "$work/sample"
 PYTHON_DOTENV_DISABLED=1 ALLOW_ANONYMOUS_VIEWER=true \
   BACKUP_PATH="$work/sample/backups" SESSION_DIR="$work/session" \
-  VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000 VIEWER_WEB_DIR=telegram_archive/web \
+  VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000 VIEWER_WEB_DIR=web \
   cargo run --locked --manifest-path rust/Cargo.toml --bin telegram-archive-viewer
 ```
 

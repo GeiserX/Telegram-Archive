@@ -15,7 +15,7 @@ remove either package.
 | Path | Purpose |
 | --- | --- |
 | `telegram_archive/_bin/telegram-archive[.exe]` | The program, built for one platform. Static on Linux. |
-| `telegram_archive/web/templates/`, `web/static/` | The viewer page and assets, copied from `telegram_archive/web/`. |
+| `telegram_archive/web/templates/`, `web/static/` | The viewer page and assets, copied from `web/`. |
 | `telegram_archive/__init__.py` | `__version__`, `run_backup()`, `LOGIN_DOCS_URL`, `UPGRADE_URL`. |
 | `telegram_archive/_binary.py` | Both console scripts and `python -m telegram_archive`. |
 | `config.py`, `telegram_backup.py`, `web/main.py` | Raise `ImportError` with the upgrade link. |

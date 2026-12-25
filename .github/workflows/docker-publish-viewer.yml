@@ -18,6 +18,7 @@ on:
       - 'uv.lock'
       - 'telegram_archive/__init__.py'
       - 'telegram_archive/web/**'
+      - 'web/**'
       - 'telegram_archive/config.py'
       - 'telegram_archive/realtime.py'
       - 'telegram_archive/status.py'

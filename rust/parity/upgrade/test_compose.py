@@ -412,7 +412,7 @@ class IgnoreFilesTest(unittest.TestCase):
         for path in (
             "rust/Cargo.toml",
             "rust/crates/ta-config/src/lib.rs",
-            "telegram_archive/web/static/app.js",
+            "web/static/app.js",
         ):
             self.assertFalse(ignored(root, path), path)
 

@@ -11,7 +11,7 @@ use ta_viewer::{DatabaseProbe, ViewerConfig, ViewerError, router};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-const WEB: &str = "../../../telegram_archive/web";
+const WEB: &str = "../../../web";
 
 fn app(config: ViewerConfig) -> Router {
     router(config, Router::new())

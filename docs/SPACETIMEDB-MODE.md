@@ -159,7 +159,7 @@ There is no Python SDK. The adapter is a thin HTTP client plus SATS-JSON decodin
 
 The Vue page gets a second data layer, active only in this mode.
 
-- **Bundle.** Generate TypeScript bindings with `spacetime generate`, bundle them with the SDK's browser build into one IIFE file, and vendor it next to the Vue bundle under [`telegram_archive/web/static/vendor/`](../telegram_archive/web/static/vendor/) with the app version in the name. The SDK ships ESM only, so this bundling step is new. Every module publish that changes tables ships a matching bundle in the same release.
+- **Bundle.** Generate TypeScript bindings with `spacetime generate`, bundle them with the SDK's browser build into one IIFE file, and vendor it next to the Vue bundle under [`web/static/vendor/`](../web/static/vendor/) with the app version in the name. The SDK ships ESM only, so this bundling step is new. Every module publish that changes tables ships a matching bundle in the same release.
 - **Connection.** `GET /api/stdb/token` on the viewer returns a one-hour token for the logged-in principal. The page connects with it and re-fetches before expiry. Nothing is written to local storage.
 - **Subscriptions.** `my_chats`, then per open chat `my_open_chat` plus the filtered `media`, `reaction`, `message_version` and `tg_user` queries. Row callbacks push into the existing `ref()`s; the page's rendering code does not change.
 - **What goes away in this mode:** the relay socket client and its reconnect, the 3-second poll and its reconciliation, the `after_id` newer-messages fetch, and the server-side connection manager and internal push route.
