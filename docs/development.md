@@ -88,6 +88,7 @@ The database and media tests need PostgreSQL. `ci/integration.sh` starts a priva
 
 ```bash
 bash ci/integration.sh
+cd ..
 ```
 
 A second CI job checks, lints and tests the workspace on Windows. The [workspace README](https://github.com/GeiserX/Archive-TG/blob/main/rust/README.md) describes the comparison of search queries with Python.

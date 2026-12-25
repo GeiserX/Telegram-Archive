@@ -57,12 +57,12 @@ def test_item3_troubleshooting_does_not_claim_9x_default_prints_help():
     assert "In 9.x the image's default command has no subcommand" not in ts
 
 
-def test_api_page_names_every_path_and_query_parameter_of_the_openapi_document():
+def _missing_from_the_api_page(page):
     def plain(text):
         return re.sub(r"\{[^{}]*\}", "{}", text)  # `{id}` here, `{viewer_id}` in the document
 
     # Blank fenced examples, so a ``` line cannot pair with an inline backtick.
-    page = re.sub(r"^```.*?^```", "", API.read_text(encoding="utf-8"), flags=re.M | re.S)
+    page = re.sub(r"^```.*?^```", "", page, flags=re.M | re.S)
     sections = re.split(r"^## ", page, flags=re.M)
     missing = []
     for path, operations in json.loads(OPENAPI.read_text(encoding="utf-8"))["paths"].items():
@@ -71,6 +71,11 @@ def test_api_page_names_every_path_and_query_parameter_of_the_openapi_document()
         if not about:
             missing.append(path)
             continue
+        # A table row speaks for its own route. The text of the section speaks for all of them.
+        rows = [line for line in about.splitlines() if line.startswith("|")]
+        own = [line for line in rows if route.search(plain(line))]
+        if own:
+            about = "\n".join(own + [line for line in about.splitlines() if not line.startswith("|")])
         words = set(re.findall(r"\w+", " ".join(re.findall(r"`([^`\n]+)`", about))))
         shared = operations.get("parameters", [])
         for method, operation in operations.items():
@@ -78,7 +83,18 @@ def test_api_page_names_every_path_and_query_parameter_of_the_openapi_document()
                 for parameter in shared + operation.get("parameters", []):
                     if parameter["in"] == "query" and parameter["name"] not in words:
                         missing.append(f"{method} {path} {parameter['name']}")
+    return missing
+
+
+def test_api_page_names_every_path_and_query_parameter_of_the_openapi_document():
+    page = API.read_text(encoding="utf-8")
+    missing = _missing_from_the_api_page(page)
     assert not missing, f"docs/reference/api.md does not name: {missing}"
+    # The messages route beside it names `limit` too, and must not hide the gap.
+    row = next(line for line in page.splitlines() if "/messages/{message_id}/versions` |" in line)
+    assert any(
+        "versions limit" in gap for gap in _missing_from_the_api_page(page.replace(row, row.replace("`limit`", "")))
+    )
 
 
 def test_item5_openapi_has_request_bodies_and_api_doc_matches():

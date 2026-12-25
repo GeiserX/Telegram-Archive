@@ -321,7 +321,7 @@ fn denied(file: &Path) -> impl Fn(std::io::Error) -> std::io::Error {
 }
 
 fn directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(denied(path))?;
+    fs::create_dir_all(path).map_err(|e| ta_files::denied(path, e))?;
     if !path.symlink_metadata()?.is_dir() {
         return Err(Error::Storage);
     }
@@ -333,7 +333,7 @@ fn directory(path: &Path) -> Result<()> {
 /// and its buckets must be real folders, as 9.x confines links into it
 /// (message_utils.py:330-338).
 fn dir_or_link(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(denied(path))?;
+    fs::create_dir_all(path).map_err(|e| ta_files::denied(path, e))?;
     if !path.is_dir() {
         return Err(Error::Storage);
     }

@@ -29,6 +29,7 @@ cargo build --locked --bin telegram-archive
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
+cd ..
 ```
 
 ### Python: 9.x and the comparison tests

@@ -269,7 +269,7 @@ A message whose file the viewer cannot show keeps its place: a placeholder in th
 | skipped by the media filter | Skip reason `filtered`. Relax `DOWNLOAD_MEDIA_TYPES` or `DOWNLOAD_DOCUMENT_MIME_TYPES`, or remove the chat from `SKIP_MEDIA_CHAT_IDS`. |
 | hidden for this login, hidden for this link | The viewer account or share token has downloads off. A share-link session reads "link". The file may be archived. See [No-download logins](../viewer/access.md#no-download-logins). |
 | not downloaded yet | The row is pending. The retry pass picks it up, until it gives up. Archive status counts the files that gave up. A file `check-media --repair` marked to download again, such as one cut short, reads this way too, even while its old bytes are still on disk. The viewer does not load those bytes. |
-| missing from the archive disk | The row says the file was downloaded, but the server has no such file: it was moved or deleted outside the archive. A file that your browser cannot draw does not read this way. It shows as a normal file row with a download. |
+| missing from the archive disk | The row says the file was downloaded, but the server could not open such a file. It was moved or deleted outside the archive, or the viewer has no right to read it. A file that your browser cannot draw does not read this way. It shows as a normal file row with a download. In an album it stays a tile, and you download it after you open it. |
 
 ![The four reasons in one chat](../images/screenshots/media-missing.png)
 

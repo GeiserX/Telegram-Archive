@@ -57,14 +57,17 @@ impl std::error::Error for Denied {}
 impl fmt::Display for Denied {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
-        let (inside, folder) = match self.0.parent() {
+        // A download is staged in a folder of its own inside the chat folder.
+        let staged = name(&self.0).is_some_and(|n| n.starts_with(".download-"));
+        let dir = self.0.parent().filter(|_| staged).unwrap_or(&self.0);
+        let (inside, folder) = match dir.parent() {
             Some(parent)
-                if name(&self.0).is_some_and(|n| n.parse::<i64>().is_ok())
+                if name(dir).is_some_and(|n| n.parse::<i64>().is_ok())
                     && name(parent).as_deref() != Some("_shared") =>
             {
                 ("a folder in ", parent)
             }
-            _ => ("", self.0.as_path()),
+            _ => ("", dir),
         };
         write!(
             f,
@@ -358,7 +361,12 @@ mod tests {
     fn a_refused_folder_is_named_without_a_file_or_a_chat() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        for dir in ["-1001234567890", "_shared/12", "_shared/ab"] {
+        for dir in [
+            "-1001234567890/.download-x.part",
+            "_shared/12",
+            "_shared/ab",
+            "_shared/.download-x.part",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let system = || io::Error::new(io::ErrorKind::PermissionDenied, "the system");
@@ -379,6 +387,11 @@ mod tests {
             ("_shared/cd", format!("{}", shared.display())),
             ("7", format!("{shown}")),
             ("-1001234567890", format!("a folder in {shown}")),
+            (
+                "-1001234567890/.download-x.part",
+                format!("a folder in {shown}"),
+            ),
+            ("_shared/.download-x.part", format!("{}", shared.display())),
         ] {
             let error = denied(&root.join(dir), system());
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

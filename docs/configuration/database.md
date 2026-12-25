@@ -134,6 +134,7 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
 !!! warning "Read this before the first step"
     - **Earlier profile photos do not move.** The mover skips the table `avatar_history`. The photo files stay on disk and the current photo carries over, but the viewer no longer lists the earlier ones.
     - **Chat folders get a new `ref`.** The folders, their names and their chats move. Only the id that the API uses for a folder changes. A script that stored a folder's `ref` gets an empty list, so read `GET /api/folders` again. The folder tabs in the viewer work after a reload.
+    - PostgreSQL refuses some values that SQLite accepts. The mover replaces NUL characters in a text and shortens a text that is too long for its column. It compares only the number of rows, so a successful check does not prove that every text is unchanged. The SQLite file keeps the original text.
     - Everything else moves: messages, edits, reactions, media records, transcripts, viewer accounts, login sessions, share links and settings. A share link names chats, not folders, so it opens the same chats as before.
     - Point the mover only at an empty PostgreSQL database.
     - Keep the backup and the viewer stopped for the whole copy. Rows written or deleted during the copy can be missed.
@@ -145,23 +146,31 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
     docker compose stop telegram-backup telegram-viewer
     ```
 
-2. Back up `data/`. See [Backing up the archive](../operations/backup-and-restore.md). Copy `telegram_backup.db`, `telegram_backup.db-wal` and `telegram_backup.db-shm` together, while both containers are stopped.
+2. Find your SQLite file. The steps below use the default, `./data/backups/telegram_backup.db` on the host. Your file is somewhere else if `.env` or the Compose file sets `DATABASE_PATH`, `DATABASE_DIR`, `DB_PATH` or `BACKUP_PATH`. On 10.0, this command lists the settings that you changed:
+
+    ```bash
+    docker compose run --rm --no-deps telegram-backup config show
+    ```
+
+    If the file is somewhere else, use its folder and its name in steps 3 and 6. With the wrong path, the mover copies an old or empty file and still reports success.
+
+3. Back up `data/`. See [Backing up the archive](../operations/backup-and-restore.md). Copy `telegram_backup.db`, `telegram_backup.db-wal` and `telegram_backup.db-shm` together, while both containers are stopped.
 
     On 10.0, a `-wal` file that still holds data after a clean stop is normal. It holds your newest changes. Never delete it, and keep the three files in one folder. The mover reads all of them.
 
-3. Turn on PostgreSQL as in [PostgreSQL with the stock compose file](#postgresql-with-the-stock-compose-file), steps 1 to 4: uncomment the service, the volume and `depends_on`, and set `DB_TYPE=postgresql`, `POSTGRES_HOST`, `POSTGRES_DB` and `POSTGRES_PASSWORD` in `.env`. Then start only the database. It must be empty.
+4. Turn on PostgreSQL as in [PostgreSQL with the stock compose file](#postgresql-with-the-stock-compose-file), steps 1 to 4: uncomment the service, the volume and `depends_on`, and set `DB_TYPE=postgresql`, `POSTGRES_HOST`, `POSTGRES_DB` and `POSTGRES_PASSWORD` in `.env`. Then start only the database. It must be empty.
 
     ```bash
     docker compose up -d --wait postgres
     ```
 
-4. Find the compose network. By default it is named after the project directory, for example `telegram-archive_telegram-network`:
+5. Find the compose network. By default it is named after the project directory, for example `telegram-archive_telegram-network`:
 
     ```bash
     docker network ls
     ```
 
-5. Run the mover from the `9.16.2` image, also when you run an older 9.x. Older movers stop at a value that only SQLite accepts. Supply your network name and password. Mount the folder, not only the file, and keep it writable. SQLite can need to create a helper file beside the database, even to read it.
+6. Run the mover from the `9.16.2` image, also when you run an older 9.x. Older movers stop at a value that only SQLite accepts. Supply your network name and password. Mount the folder, not only the file, and keep it writable. SQLite can need to create a helper file beside the database, even to read it.
 
     ```bash
     docker run --rm -it \
@@ -174,20 +183,20 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
 
     The image first creates the tables in PostgreSQL at the newest revision. The script then copies every table except `avatar_history` and compares the row counts. Go on only when it ends with `All tables match! Migration verified successfully.`
 
-6. Start the backup first. On 10.0, this start creates the new folder ids and moves the id sequences that the mover left behind.
+7. Start the backup first. On 10.0, this start creates the new folder ids and moves the id sequences that the mover left behind.
 
     ```bash
     docker compose up -d --wait telegram-backup
     docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode'
     ```
 
-7. When both lines appear in the log, start the viewer. With `LOG_LEVEL=WARNING` or higher, wait only for `Database schema is up to date.` On 9.x the log has other lines, so check instead that `docker compose exec telegram-backup alembic current` prints `044 (head)`.
+8. When both lines appear in the log, start the viewer. With `LOG_LEVEL=WARNING` or higher, wait only for `Database schema is up to date.` On 9.x the log has other lines, so check instead that `docker compose exec telegram-backup alembic current` prints `044 (head)`.
 
     ```bash
     docker compose up -d telegram-viewer
     ```
 
-8. Check the result. Compare the counts with your old archive and open sample chats, a search and a media file in the viewer. Verify [live updates](../viewer/live-updates.md) if you use the listener. On 10.0 also run:
+9. Check the result. Compare the counts with your old archive and open sample chats, a search and a media file in the viewer. Verify [live updates](../viewer/live-updates.md) if you use the listener. On 10.0 also run:
 
     ```bash
     docker compose run --rm --no-deps telegram-backup config check
@@ -202,7 +211,7 @@ Search differs in one point: PostgreSQL does not ignore accents. See [Search](#s
 
 The SQLite file in `data/backups` stays complete up to the moment of the move. To go back, stop both containers, set `DB_TYPE=sqlite` in `.env` and remove any `DATABASE_URL`. Comment out `depends_on` and the `postgres` service again. Then start the backup first and the viewer after it. Do not remove the `postgres_data` volume until you are sure that you do not need it.
 
-Messages, viewer accounts and other changes saved after the move stay in PostgreSQL. No tool copies them back. The next backup fetches those messages from Telegram again if they still exist there.
+Messages, viewer accounts and other changes saved after the move stay in PostgreSQL. No tool copies them back. Viewer accounts, share links and sessions are again as they were at the move. A share link that you revoked later, or an account that you deleted later, works again. Revoke or delete it again as soon as the viewer runs, and use "End every session" in the admin settings. The next backup fetches those messages from Telegram again if they still exist there.
 
 ### Mover options
 
