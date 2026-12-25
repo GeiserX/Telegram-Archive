@@ -2,7 +2,9 @@
 
 This page covers one-off jobs on an archive that is already running.
 
-For the [Rust services](../getting-started/docker.md#rust-services), pass the [command](../reference/cli.md#rust-commands) directly, for example `docker compose run --rm telegram-backup check-media`. The entrypoint can migrate the database before the command runs. Use a copy for dry runs. The Python examples and repository scripts below require the Python installation.
+The commands below are for 10.x. With `docker compose run`, pass the [command](../reference/cli.md#rust-commands) directly, for example `docker compose run --rm telegram-backup check-media`. The entrypoint can migrate the database before the command runs. Use a copy for dry runs. With `docker compose exec`, write `archive-tg` before the command.
+
+On 9.x, write `python -m telegram_archive` before the command in both forms, for example `docker compose run --rm telegram-backup python -m telegram_archive check-media`. The [maintenance scripts](#maintenance-scripts) at the end of this page are for 9.x only.
 
 ## Ground rules
 
@@ -43,9 +45,9 @@ Always start with a dry run. It parses and checks the export without writing to 
 
     ```bash
     docker compose run --rm telegram-backup \
-      python -m telegram_archive import -p /data/import/<folder> --dry-run
+      import -p /data/import/<folder> --dry-run
     docker compose run --rm telegram-backup \
-      python -m telegram_archive import -p /data/import/<folder>
+      import -p /data/import/<folder>
     ```
 
 === "Without Docker"
@@ -82,7 +84,7 @@ A Telegram Desktop export has no forum topic data, so imported messages from a f
 
 ```bash
 docker compose stop telegram-backup
-docker compose run --rm telegram-backup python -m telegram_archive backfill-topics -c -1001234567890
+docker compose run --rm telegram-backup backfill-topics -c -1001234567890
 docker compose start telegram-backup
 ```
 
@@ -98,7 +100,7 @@ This example stops the backup service, scans one chat for gaps larger than 20 id
 
 ```bash
 docker compose stop telegram-backup
-docker compose run --rm telegram-backup python -m telegram_archive fill-gaps -c -1001234567890 -t 20
+docker compose run --rm telegram-backup fill-gaps -c -1001234567890 -t 20
 docker compose start telegram-backup
 ```
 
@@ -124,8 +126,8 @@ Archives captured before 8.5.0 stored round video messages as ordinary videos. `
 
 ```bash
 docker compose stop telegram-backup
-docker compose run --rm telegram-backup python -m telegram_archive reclassify-round-videos --dry-run
-docker compose run --rm telegram-backup python -m telegram_archive reclassify-round-videos
+docker compose run --rm telegram-backup reclassify-round-videos --dry-run
+docker compose run --rm telegram-backup reclassify-round-videos
 docker compose start telegram-backup
 ```
 
@@ -146,8 +148,8 @@ It is a dry run unless you add `--apply`:
 
 ```bash
 docker compose stop telegram-backup
-docker compose run --rm telegram-backup python -m telegram_archive backfill-details
-docker compose run --rm telegram-backup python -m telegram_archive backfill-details --apply
+docker compose run --rm telegram-backup backfill-details
+docker compose run --rm telegram-backup backfill-details --apply
 docker compose start telegram-backup
 ```
 
@@ -169,8 +171,8 @@ See [Media downloads](../configuration/media.md) for what it checks.
 To check the files without downloading anything, run [`check-media`](../reference/cli.md#check-media). It counts broken links and missing files and, with `--repair`, puts back the ones with a copy on disk and marks the rest to download again at the next backup run. It also marks downloaded again a file that is back at its path, after an outage of the media volume left its row not downloaded. It finds a video or audio file whose download stopped early and, with `--repair`, marks it to download again. It finds photos stored without their size and, with `--repair`, reads the size from each file's header so the viewer draws them at their real shape. With the media folder not mounted it changes nothing and exits 1:
 
 ```bash
-docker compose exec telegram-backup python -m telegram_archive check-media
-docker compose exec telegram-backup python -m telegram_archive check-media --repair
+docker compose exec telegram-backup archive-tg check-media
+docker compose exec telegram-backup archive-tg check-media --repair
 ```
 
 ## Export to JSON
@@ -179,7 +181,7 @@ docker compose exec telegram-backup python -m telegram_archive check-media --rep
 
 ```bash
 docker compose exec telegram-backup \
-  python -m telegram_archive export -o /data/backups/export.json -c -1001234567890 -s 2024-01-01 -e 2025-01-01
+  archive-tg export -o /data/backups/export.json -c -1001234567890 -s 2024-01-01 -e 2025-01-01
 ```
 
 `-o` names the output file, which must be under `/data`. `-c` exports one chat's messages. `-s` is the first day to include. `-e` is the first day to exclude: the command compares it as midnight at the start of that day. To include a whole last day, pass the day after it. The example above covers all of 2024. For every flag, see [export](../reference/cli.md#export).
@@ -259,7 +261,7 @@ Two installs, each with one Telegram account. The target is the install you keep
 
     ```bash
     docker compose run --rm telegram-backup \
-      python -m telegram_archive merge --source /data/incoming/telegram_backup.db --dry-run
+      merge --source /data/incoming/telegram_backup.db --dry-run
     ```
 
     ```text
@@ -304,7 +306,7 @@ A source in PostgreSQL is named by its URL, and its media folder with `--source-
 
 ```bash
 docker compose run --rm telegram-backup \
-  python -m telegram_archive merge --source postgresql://telegram:change-me@other-db:5432/telegram_backup \
+  merge --source postgresql://telegram:change-me@other-db:5432/telegram_backup \
   --source-media /data/incoming/media --dry-run
 ```
 
@@ -325,9 +327,11 @@ A SQLite archive can hold rows whose parent row is gone: a message whose chat ro
 
 The rows that point at them are then copied as they are. The report and the dry run list the placeholders per table under `Placeholder parent rows added`. The option works with a SQLite target too. Without it, a SQLite target takes the rows without parents, as the source held them.
 
-## Maintenance scripts
+## Maintenance scripts (9.x only) { #maintenance-scripts }
 
-The repository's `scripts/` folder ships in the Python backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
+These scripts are for a 9.x archive. They ship in the 9.x backup image, `drumsergio/telegram-archive:9.16.2`, under `/app/scripts`. The 10.0 image has no Python and refuses them. They are not part of the PyPI package.
+
+Run a script from the folder of your 9.x Compose file, with the backup image pinned to `9.16.2`. When a script has `--dry-run`, always run it with that flag first:
 
 ```bash
 docker compose run --rm telegram-backup python scripts/detect_albums.py --dry-run
@@ -364,4 +368,4 @@ The app images contain no `psql` or `sqlite3` client. Run a SQL helper from a ch
 docker exec -i telegram-postgres psql -U telegram -d telegram_backup < scripts/fix_reactions_sequence.sql
 ```
 
-To move an archive from SQLite to PostgreSQL, see [SQLite and PostgreSQL](../configuration/database.md).
+To move an archive from SQLite to PostgreSQL, on 9.x or on 10.0, see [SQLite and PostgreSQL](../configuration/database.md#move-an-existing-sqlite-archive-to-postgresql).
