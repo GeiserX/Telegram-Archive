@@ -12,9 +12,9 @@ REPOSITORY = "https://github.com/GeiserX/Archive-TG"
 # Code comes first, so that a link inside it stays as it is.
 LINK = re.compile(
     r"""
-    ^[ ]{0,3}(?P<fence>`{3,}|~{3,}).*?^[ ]{0,3}(?P=fence)
-    | (?<!`)(?P<ticks>`+)(?!`)(?:(?!\n\s*\n).)+?(?<!`)(?P=ticks)(?!`)
-    | (?P<start>\]\(|^[ ]{0,3}\[[^\]\n]+\]:[ \t]*)(?!<?[a-zA-Z][a-zA-Z0-9+.-]*:)(?P<link>[^)\s]+)
+    ^[ ]{0,3}(?P<fence>`{3,}|~{3,})[^`\n]*\n.*?^[ ]{0,3}(?P=fence)[ \t]*$
+    | (?<!`)(?P<ticks>`+)(?!`)(?:(?!\n\s*(?:\n|[-*][ ])).)+?(?<!`)(?P=ticks)(?!`)
+    | (?P<start>\]\(\s*|^[ ]{0,3}\[[^\]\n]+\]:\s*)(?!<?[a-zA-Z][a-zA-Z0-9+.-]*:)(?P<link>[^)\s]+)
     """,
     re.DOTALL | re.MULTILINE | re.VERBOSE,
 )
@@ -44,7 +44,7 @@ def absolute_links(text: str, tag: str, root: Path) -> str:
         if path.startswith(("../", "/")) or not (root / path).is_file():
             raise ValueError(f"the release notes link to {match['link']}, which is not in the repository")
         page = path.removeprefix("docs/")
-        if page in pages:
+        if path.startswith("docs/") and page in pages:
             url = SITE + re.sub(r"(^|/)index/$", r"\1", f"{page[:-3]}/")
         else:
             url = f"{REPOSITORY}/blob/{tag}/{path}"

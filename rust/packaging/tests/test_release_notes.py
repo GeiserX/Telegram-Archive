@@ -80,16 +80,31 @@ class ReleaseNotes(unittest.TestCase):
         )
 
     def test_code_stays_as_it_is(self):
-        for code in ("`handlers[0](event)`", "``a ` [b](c.md)``", "```sh\n[a](b.md)\n```", "~~~\n[a]: b.md\n~~~"):
+        for code in (
+            "`handlers[0](event)`",
+            "``a ` [b](c.md)``",
+            "```sh\n[a](b.md)\n```",
+            "~~~\n[a]: b.md\n~~~",
+            "```a```",
+        ):
             with self.subTest(code=code):
                 url = "https://geiserx.github.io/Archive-TG/viewer/themes/"
                 self.assertEqual(
                     release_notes.absolute_links(f"{code}\n[a](viewer/themes.md)", "v10.0.1", ROOT),
                     f"{code}\n[a]({url})",
                 )
-        # A lone backtick does not hide the links of the next paragraph.
+        # A lone backtick does not hide the links of the next paragraph or list item.
+        for gap in ("\n\n", "\n- "):
+            with self.subTest(gap=gap), self.assertRaises(ValueError):
+                release_notes.absolute_links(f"- A ` here.{gap}[a](no.md) and ` there.", "v10.0.1", ROOT)
+        # Triple backticks inside a line do not open a block.
         with self.assertRaises(ValueError):
-            release_notes.absolute_links("A ` here.\n\n[a](no.md) and ` there.", "v10.0.1", ROOT)
+            release_notes.absolute_links("```a```\n[a](no.md)\n```sh\nb\n```", "v10.0.1", ROOT)
+
+    def test_a_space_before_the_address_does_not_hide_a_link(self):
+        for text in ("[a]( no.md)", "[a](\nno.md)", "[a]:\n  no.md"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                release_notes.absolute_links(text, "v10.0.1", ROOT)
 
     def test_only_a_page_named_index_loses_its_name(self):
         (self.root / "zensical.toml").write_text('[project]\nnav = [{ A = ["search-index.md"] }]\n')
