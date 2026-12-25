@@ -14,7 +14,7 @@ LINK = re.compile(
     r"""
     ^[ ]{0,3}(?P<fence>`{3,}|~{3,}).*?^[ ]{0,3}(?P=fence)
     | (?<!`)(?P<ticks>`+)(?!`)(?:(?!\n\s*\n).)+?(?<!`)(?P=ticks)(?!`)
-    | (?P<start>\]\(|^[ ]{0,3}\[[^\]\n]+\]:[ \t]*)(?![a-zA-Z][a-zA-Z0-9+.-]*:)(?P<link>[^)\s]+)
+    | (?P<start>\]\(|^[ ]{0,3}\[[^\]\n]+\]:[ \t]*)(?!<?[a-zA-Z][a-zA-Z0-9+.-]*:)(?P<link>[^)\s]+)
     """,
     re.DOTALL | re.MULTILINE | re.VERBOSE,
 )
@@ -38,7 +38,8 @@ def absolute_links(text: str, tag: str, root: Path) -> str:
     def absolute(match: re.Match) -> str:
         if not match["link"]:
             return match[0]
-        path, hash_, anchor = match["link"].partition("#")
+        link = match["link"].removeprefix("<").removesuffix(">")
+        path, rest = re.fullmatch(r"([^?#]*)(.*)", link).groups()
         path = posixpath.normpath(posixpath.join("docs", path or "CHANGELOG.md"))
         if path.startswith(("../", "/")) or not (root / path).is_file():
             raise ValueError(f"the release notes link to {match['link']}, which is not in the repository")
@@ -47,7 +48,7 @@ def absolute_links(text: str, tag: str, root: Path) -> str:
             url = SITE + re.sub(r"(^|/)index/$", r"\1", f"{page[:-3]}/")
         else:
             url = f"{REPOSITORY}/blob/{tag}/{path}"
-        return f"{match['start']}{url}{hash_}{anchor}"
+        return f"{match['start']}{url}{rest}"
 
     return LINK.sub(absolute, text)
 

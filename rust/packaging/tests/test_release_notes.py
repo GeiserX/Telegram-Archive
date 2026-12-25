@@ -59,6 +59,9 @@ class ReleaseNotes(unittest.TestCase):
             # Files that the site does not publish.
             "VIEWER-THEMES.md": "https://github.com/GeiserX/Archive-TG/blob/v10.0.1/docs/VIEWER-THEMES.md",
             "../docker-compose.yml": "https://github.com/GeiserX/Archive-TG/blob/v10.0.1/docker-compose.yml",
+            "<operations/upgrading.md#x>": "https://geiserx.github.io/Archive-TG/operations/upgrading/#x",
+            "operations/upgrading.md?x=1#y": "https://geiserx.github.io/Archive-TG/operations/upgrading/?x=1#y",
+            "<https://example.org>": "<https://example.org>",
             "#9162": "https://github.com/GeiserX/Archive-TG/blob/v10.0.1/docs/CHANGELOG.md#9162",
             "https://example.org/a.md": "https://example.org/a.md",
             "mailto:a@example.org": "mailto:a@example.org",
@@ -97,7 +100,7 @@ class ReleaseNotes(unittest.TestCase):
         )
 
     def test_refuse_a_link_to_a_missing_file(self):
-        for link in ("operations/no-such-page.md", "../../outside.md", "/etc/hosts"):
+        for link in ("operations/no-such-page.md", "../../outside.md", "/etc/hosts", "a>b>c"):
             with self.subTest(link=link), self.assertRaises(ValueError):
                 release_notes.absolute_links(f"[a]({link})", "v10.0.1", ROOT)
 
