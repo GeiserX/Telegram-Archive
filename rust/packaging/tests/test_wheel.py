@@ -232,7 +232,8 @@ class BuildAndCheck(Fixture):
             for root in (self.repo, self.tmp / "shim"):
                 for path in root.rglob("*"):
                     if path.is_file():
-                        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+                        lf = path.read_bytes().replace(b"\r\n", b"\n")
+                        path.write_bytes(lf.replace(b"\n", b"\r\n"))
             self.assertIn(b"\r\n", (self.repo / "LICENSE").read_bytes())
             self.assertEqual(self.build(out="crlf").read_bytes(), wheel.read_bytes())
             self.assertEqual(W.build_wrapper(self.repo, self.tmp / "crlf").read_bytes(), wrapper.read_bytes())
