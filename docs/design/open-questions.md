@@ -8,7 +8,7 @@ The pictures are the real viewer on the demo archive, with a small script per op
 
 ## 1. Earlier media in the exports
 
-**Today.** Neither export lists media at all, current or earlier. The viewer's **Export chat** never passes `include_media` to `get_messages_for_export` in [`db/adapter.py`](../../telegram_archive/db/adapter.py). `telegram-archive export` writes `_message_to_dict`, which dropped media in 6.0. Each message's `versions` holds `text`, `date` and `captured_at` only. Transcripts of a replaced audio do stay in search and in both exports, as the [changelog](../CHANGELOG.md) says, through `_transcribed_media_owners`.
+**Today.** Neither export lists media at all, current or earlier. The viewer's **Export chat** never passes `include_media` to `get_messages_for_export` in [`db/adapter.py`](https://github.com/GeiserX/Archive-TG/blob/v9.16.2/telegram_archive/db/adapter.py). `telegram-archive export` writes `_message_to_dict`, which dropped media in 6.0. Each message's `versions` holds `text`, `date` and `captured_at` only. Transcripts of a replaced audio do stay in search and in both exports, as the [changelog](../CHANGELOG.md) says, through `_transcribed_media_owners`.
 
 A voice note whose audio was replaced, with a transcript of each audio, as `telegram-archive export` writes it:
 
@@ -228,7 +228,7 @@ In B and C the preview reads through the same restrictions as the chat's message
 
 ## How the pictures were made
 
-Seed the demo archive with [`scripts/generate_dummy_db.py`](../../scripts/generate_dummy_db.py), run the viewer on it, then run [`rig/shoot.mjs`](rig/shoot.mjs) once per option with [`open-questions/shared.js`](open-questions/shared.js) first, the question's shared script if it has one, and the option's `override.js`:
+Seed the demo archive with [`scripts/generate_dummy_db.py`](https://github.com/GeiserX/Archive-TG/blob/v9.16.2/scripts/generate_dummy_db.py), run the viewer on it, then run [`rig/shoot.mjs`](rig/shoot.mjs) once per option with [`open-questions/shared.js`](open-questions/shared.js) first, the question's shared script if it has one, and the option's `override.js`:
 
 ```bash
 node docs/design/rig/shoot.mjs --only 35 --port 8131 --out /tmp/q4-c \
