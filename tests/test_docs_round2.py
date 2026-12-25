@@ -57,6 +57,30 @@ def test_item3_troubleshooting_does_not_claim_9x_default_prints_help():
     assert "In 9.x the image's default command has no subcommand" not in ts
 
 
+def test_api_page_names_every_path_and_query_parameter_of_the_openapi_document():
+    def plain(text):
+        return re.sub(r"\{[^{}]*\}", "{}", text)  # `{id}` here, `{viewer_id}` in the document
+
+    # Blank fenced examples, so a ``` line cannot pair with an inline backtick.
+    page = re.sub(r"^```.*?^```", "", API.read_text(encoding="utf-8"), flags=re.M | re.S)
+    sections = re.split(r"^## ", page, flags=re.M)
+    missing = []
+    for path, operations in json.loads(OPENAPI.read_text(encoding="utf-8"))["paths"].items():
+        route = re.compile(re.escape(plain(path)) + r"(?![\w/{-])")
+        about = "".join(section for section in sections if route.search(plain(section)))
+        if not about:
+            missing.append(path)
+            continue
+        words = set(re.findall(r"\w+", " ".join(re.findall(r"`([^`\n]+)`", about))))
+        shared = operations.get("parameters", [])
+        for method, operation in operations.items():
+            if method != "parameters":
+                for parameter in shared + operation.get("parameters", []):
+                    if parameter["in"] == "query" and parameter["name"] not in words:
+                        missing.append(f"{method} {path} {parameter['name']}")
+    assert not missing, f"docs/reference/api.md does not name: {missing}"
+
+
 def test_item5_openapi_has_request_bodies_and_api_doc_matches():
     spec = json.loads(OPENAPI.read_text(encoding="utf-8"))
     with_body = sum(

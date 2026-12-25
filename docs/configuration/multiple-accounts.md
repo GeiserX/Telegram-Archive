@@ -54,7 +54,7 @@ Account 1 follows the same chain as single-account mode, so an existing install 
 
 2. In `.env`, copy the three `TELEGRAM_*` values to `TG_ACCOUNT_1_*`. Do not set `TG_ACCOUNT_1_SESSION_NAME`. If you had set `SESSION_NAME`, keep it. The backup then reuses the existing session file.
 
-    You can delete the three old `TELEGRAM_*` lines. If you kept the 9.x Compose file, leave them in `.env`. Without them, that file warns that `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and `TELEGRAM_PHONE` are not set. You can ignore the warnings, because indexed mode uses these variables for no account.
+    You can delete the three old `TELEGRAM_*` lines. If you kept the 9.x Compose file, leave them in `.env`. Without them, that file warns that `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and `TELEGRAM_PHONE` are not set. You can ignore the warnings, because 10.0 uses these variables for no account in indexed mode. A 9.x backup still needs them: without `TELEGRAM_PHONE` it stops with `No phone number or bot token provided.` Keep all three while you run `:9` or may go back to it.
 
 3. Add the `TG_ACCOUNT_2_*` variables.
 

@@ -36,6 +36,9 @@ UPGRADING-8.0.md
 # The docs build dependencies. The workflow reads them from docs/; they are
 # not a page.
 requirements-docs.txt
+# Acceptance notes for the 10.0 tests: a checklist for contributors, not a guide
+# for users. A docs test reads the file, so it stays here.
+user-journeys.md
 # Viewer design proposals, mockups and the screenshot rig, read on GitHub.
 design/
 # Publish the API contract while keeping planning documents on GitHub.
@@ -84,7 +87,6 @@ nav = [
   { Development = [
       { Development = "development.md" },
       { Roadmap = "roadmap/index.md" },
-      { "User journeys" = "user-journeys.md" },
     ] },
   { "Tools & Discounts" = "tools.md" },
 ]
