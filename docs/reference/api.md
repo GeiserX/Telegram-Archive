@@ -103,7 +103,7 @@ A share link in the browser carries the token as `#token=<value>`. The web app r
 {"authenticated": true, "auth_required": true, "role": "viewer", "username": "alice", "no_download": false}
 ```
 
-Proxy users also get `"proxy_auth": true`. When no login mode is configured, the answer carries `"setup_required": true`. A caller with no session gets `"oidc_enabled": true` or `false` when password login is on and the request did not come through the auth proxy.
+Proxy users also get `"proxy_auth": true`. When no login mode is configured, the answer carries `"setup_required": true`. A caller with no session gets `"oidc_enabled": true` or `false` when password login is on and the request did not come through the auth proxy. The provider sends the browser back to `GET /api/oidc/callback` with `code` and `state`, or with `error`. A script never calls that route itself.
 
 ### Log out
 
@@ -200,8 +200,8 @@ All of these need any login.
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
 | `GET /api/accounts` | None | `{accounts: [{id, label}]}`. `label` is `TG_ACCOUNT_<N>_LABEL` when set; otherwise `default` for the first account and `account<N>` for the others. |
-| `GET /api/chats` | `limit` default 50, 1 to 1000. `offset`. `search` matches the title, the first or last name, the full "first last" name, or the username with or without a leading `@`. `archived` true or false. `folder_id`. | `{chats, total, limit, offset, has_more}`, ordered newest `last_message_date` first (chats with no messages last). Each chat carries `ref`, `avatar_url`, `accounts`, `account_deleted_at` and `preview`, its newest message for the list's second line. See [The chat list preview](#the-chat-list-preview) and [Deleted accounts](#deleted-accounts). |
-| `GET /api/chats/{chat_ref}` | None | One chat in the shape of a list row, without `preview` |
+| `GET /api/chats` | `limit` default 50, 1 to 1000. `offset`. `search` matches the title, the first or last name, the full "first last" name, or the username with or without a leading `@`. `archived` true or false. `folder` is the `ref` of a folder from `GET /api/folders`. `folder_id` is the older numeric form: add `folder_account_id` when two accounts have a folder with the same id. | `{chats, total, limit, offset, has_more}`, ordered newest `last_message_date` first (chats with no messages last). Each chat carries `ref`, `avatar_url`, `accounts`, `account_deleted_at` and `preview`, its newest message for the list's second line. See [The chat list preview](#the-chat-list-preview) and [Deleted accounts](#deleted-accounts). |
+| `GET /api/chats/{chat_ref}` | None | One chat, with these fields: `ref`, `id`, `account_id`, `accounts`, `type`, `title`, `username`, `first_name`, `last_name`, `phone`, `description`, `participants_count`, `is_forum`, `is_archived`, `avatar_photo_id`, `avatar_url` and `account_deleted_at`. A field with no value is `null`. Four fields of a list row are not here: `last_message_date`, `last_synced_message_id`, `created_at` and `updated_at`. `preview` is not here either |
 | `GET /api/folders` | None | `{folders}` with chat counts limited to what the caller can see |
 | `GET /api/archived/count` | None | `{count}` |
 
@@ -246,7 +246,8 @@ All of these need a login that can see the chat.
 
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
-| `GET /api/chats/{chat_ref}/messages` | `limit` default 50, 1 to 500. `offset`. `search`. `topic_id`. `deleted_only` and `edited_only`, default false. Cursor: `before_date` plus `before_id`, `after_date` (paired with `after_id` for later pages), `before_id` alone, or `after_id` alone. See [Paging through messages](#paging-through-messages). | A JSON array of messages, newest first |
+| `GET /api/chats/{chat_ref}/messages` | `limit` default 50, 1 to 500. `offset`. `search`. `topic_id`. `deleted_only`, `edited_only`, `hide_service` and `hide_pending_media`, default false. Cursor: `before_date` plus `before_id`, `after_date` (paired with `after_id` for later pages), `before_id` alone, or `after_id` alone. See [Paging through messages](#paging-through-messages). | A JSON array of messages, newest first |
+| `GET /api/chats/{chat_ref}/messages/search-count` | `q`, up to 500 characters. `topic_id`. `deleted_only`, `edited_only`, `hide_service` and `hide_pending_media`, default false. | `{count}`, the number of messages that match. Without `q`, it counts every message that passes the filters |
 | `GET /api/chats/{chat_ref}/messages/{message_id}/versions` | `limit` default 100, up to 500 | Earlier versions of an edited message, newest first: `[{chat_id, message_id, text, date, captured_at, source, entities, rich_message}]`, with `media` on a version whose photo or file an edit replaced. See [Message versions](#message-versions) |
 | `GET /api/chats/{chat_ref}/pinned` | None | Pinned messages, newest first, each with the `snapshots`, `reactions`, `removed_reactions`, `reaction_history` and `reaction_history_omitted` the messages route gives it |
 | `GET /api/chats/{chat_ref}/messages/by-date` | `date` as `YYYY-MM-DD`. `timezone` as an IANA name, optional; defaults to the viewer's configured timezone. `topic_id`. | The first message on or after local midnight of that day; if none, the last message before that day. Answers 404 only when the chat (or topic) has no messages |
@@ -279,6 +280,8 @@ curl -s -b jar.txt \
 curl -s -b jar.txt \
   'http://localhost:8000/api/chats/<ref>/messages?limit=50&offset=0&edited_only=true'
 ```
+
+`hide_service=true` leaves out service messages, such as "joined the group". `hide_pending_media=true` leaves out messages whose file the backup will still try to download. When the chat has such messages, the messages route also sends the response header `X-Viewer-Pending-Media-Hidden: 1`. `/api/tags/{tag}` takes both parameters too, but uses them only with `scope=chat`.
 
 Each message nests its media. `media.id` is the media key, `{message_id}_{type}`, and `media.url` is `/media/{chat_ref}/{key}`. `media.downloaded` is false for a row waiting for a download, such as a file `check-media --repair` marked to download again; such a row can keep its `file_path`. A kind with no file (`geo`, `contact`, `poll`, `venue`, `geo_live` and the others in [Media](../configuration/media.md)) has `media.url` null, even when an older release left a `file_path` on it. The one exception is a location, a venue or a live location whose row holds its map picture (`file_name` of the form `map_<16 hex>.jpg` or `.png`): its `media.url` is the picture, served by the media route under the chat's rules, and `file_name`, `file_size`, `mime_type`, `width` and `height` describe it. A login whose downloads are off still gets null. A location Telegram served no picture for has `skip_reason` `map_not_served`. What it holds is in `raw_data` under a key named after the kind:
 
@@ -336,7 +339,7 @@ All of these need any login. Results cover only chats the caller can see.
 | Method and path | Parameters | Response |
 |-----------------|-----------|----------|
 | `GET /api/search/messages` | `q` required, 1 to 500 characters. `limit` default 20, up to 100. `offset` up to 5000. | `{query, limit, offset, has_more, indexed, total, total_capped, results}` (`total` and `total_capped` appear on the first page, `offset=0`, and are `null` after it) |
-| `GET /api/tags/{tag}` | `scope` is `chat`, `mine` or `all`, default `all`. `chat_ref`, required with `scope=chat`. `limit` default 50, up to 200. `offset`. | `{tag, results, has_more, truncated, total, total_capped}` (`total` and `total_capped` appear on the first page, `offset=0`, and are `null` after it) |
+| `GET /api/tags/{tag}` | `scope` is `chat`, `mine` or `all`, default `all`. `chat_ref`, required with `scope=chat`. `hide_service` and `hide_pending_media`, default false, only with `scope=chat`. `limit` default 50, up to 200. `offset`. | `{tag, results, has_more, truncated, total, total_capped}` (`total` and `total_capped` appear on the first page, `offset=0`, and are `null` after it) |
 | `GET /api/changes` | `since` ISO, inclusive. `cursor` from `next_cursor`, to page older. `before` ISO, exclusive (older date-only bound). `limit` default 50, up to 200. `chat_ref` for one chat. `reactions=true` adds reactions taken back. | `{changes, next_cursor, next_before}` |
 
 `/api/search/messages` is a word-prefix full-text search across chats, newest first. Each result has `id`, `date`, `text`, `sender_name`, `sender_account_id`, `is_deleted`, `topic_title`, `matched_in` and a `chat` object with `ref`, `title`, `first_name`, `last_name`, `username`, `type`, `is_forum`, `account_deleted_at`, `avatar_url` and `account_id`, the archived account the chat belongs to (the same number `GET /api/chats` gives as `account_id`). 9.x sent no `account_id` in a hit.
