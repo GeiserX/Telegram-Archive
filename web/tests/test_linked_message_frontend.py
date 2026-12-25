@@ -13,20 +13,17 @@ in-memory renderer, so "the form stays mounted" is checked on real vnodes.
 import json
 import re
 import unittest
-from pathlib import Path
 
+from page import STATIC
 from test_frontend_bootstrap import (
     INDEX_HTML,
-    NODE,
     _producer_prelude,
     _run_setup_program,
     _setup_function,
     _setup_slice,
 )
 
-VUE = (
-    Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "static" / "vendor" / "vue-3.5.41.global.prod.js"
-)
+VUE = STATIC / "vendor" / "vue-3.5.41.global.prod.js"
 
 # The vendored Vue on a renderer whose nodes are plain objects. Each node keeps
 # its props, so a test reads the class Vue computed. REMOVED lists every node
@@ -176,7 +173,6 @@ def _directive(tag: str) -> str:
     return "v-else"
 
 
-@unittest.skipUnless(NODE, "node is required to execute the template")
 class TestTheSignInFormStaysMounted(unittest.TestCase):
     """A sign-in attempt keeps the form. Only the first session check shows the loading screen."""
 
@@ -323,7 +319,6 @@ const openingLink = { value: Boolean(linkParams.get('chat')) }
 """
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -463,7 +458,6 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
         self.assertIsNone(out["held"])
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestOneOutlineForEveryJump(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -606,7 +600,6 @@ const describe = (id) => ({ tag: item(id).tag, cls: String(item(id).props.class 
         self.assertNotIn("message-flash", self.html)
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestOnlyTheLinkSpeaksForTheLink(unittest.TestCase):
     """A gallery, date, Show in chat or audio jump never says "Linked message unavailable"."""
 
@@ -733,7 +726,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 """
 
 
-@unittest.skipUnless(NODE, "node is required to execute the session check")
 class TestTheFirstSessionCheckEndsTheLoadingScreen(unittest.TestCase):
     """The loading screen belongs to the first /api/auth/check only, whatever it answers."""
 
@@ -775,7 +767,6 @@ class TestTheFirstSessionCheckEndsTheLoadingScreen(unittest.TestCase):
         self.assertEqual(out, {"checking": False, "failed": False, "loading": False, "seen": []})
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helper")
 class TestTheLinkRecordOutlivesThePage(unittest.TestCase):
     """A held link survives a reload and a single sign-on, which returns to the site root."""
 
@@ -1164,7 +1155,6 @@ const chatSearchScopeIsCrossChat = () => false
 """
 
 
-@unittest.skipUnless(NODE, "node is required to execute the navigation chain")
 class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
     """A late answer for the link never pulls the reader back to the linked chat."""
 
@@ -2167,7 +2157,6 @@ const clearTimeout = () => {}
 """
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestALinkHoldsItsTargetCentered(unittest.TestCase):
     """A link lands on its target at once and keeps it centered while the page settles."""
 

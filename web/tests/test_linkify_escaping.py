@@ -16,7 +16,6 @@ rather than source text.
 
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from functools import cache
@@ -25,8 +24,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-
-INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
+from page import INDEX_HTML, NODE
 
 # ``escapeHtml`` round-trips through the DOM (``div.textContent`` in,
 # ``div.innerHTML`` out). This stub reproduces the HTML fragment serializer for
@@ -116,10 +114,6 @@ def _setup_slice(html: str, declaration: str) -> str:
 @cache
 def _rendered() -> dict[str, str]:
     """Run the template's real linkifier over every payload and return its markup."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
-
     html = INDEX_HTML.read_text(encoding="utf-8")
     program = "\n".join(
         [
@@ -143,7 +137,7 @@ def _rendered() -> dict[str, str]:
         script.write_text(program, encoding="utf-8")
         # SECURITY-REVIEW: the executable path is resolved locally and no
         # untrusted input is ever passed to a shell.
-        result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=60)
+        result = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
 
     assert result.returncode == 0, result.stderr + "\n----\n" + program
     return json.loads(result.stdout)
@@ -303,10 +297,6 @@ def test_ordinary_link_resolves_exactly_as_before() -> None:
 
 def test_message_without_a_url_is_plain_escaped_text() -> None:
     """Text outside a url is escaped once and linked to nothing."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
-
     html = INDEX_HTML.read_text(encoding="utf-8")
     program = "\n".join(
         [
@@ -330,7 +320,7 @@ def test_message_without_a_url_is_plain_escaped_text() -> None:
         script.write_text(program, encoding="utf-8")
         # SECURITY-REVIEW: the executable path is resolved locally and no
         # untrusted input is ever passed to a shell.
-        result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=60)
+        result = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     plain, empty, missing = json.loads(result.stdout)
 
@@ -365,10 +355,6 @@ def test_tags_become_anchors_without_breaking_escaping() -> None:
     non-digit, a cashtag is 1-8 uppercase letters), never inside a URL (the
     linkifier's URL branch wins), and markup around a tag is still escaped.
     """
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
-
     html = INDEX_HTML.read_text(encoding="utf-8")
     cases = {
         "plain_hashtag": "launch day #news arrived",
@@ -402,7 +388,7 @@ def test_tags_become_anchors_without_breaking_escaping() -> None:
         script.write_text(program, encoding="utf-8")
         # SECURITY-REVIEW: the executable path is resolved locally and no
         # untrusted input is ever passed to a shell.
-        result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=60)
+        result = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     rendered = json.loads(result.stdout)
 

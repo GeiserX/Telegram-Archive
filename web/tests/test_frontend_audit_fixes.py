@@ -7,14 +7,11 @@ a race, a failure, or a hostile CDN.
 """
 
 import re
-import shutil
 import subprocess
-from pathlib import Path
 
-import pytest
+from page import INDEX_HTML, NODE, STATIC
 
-INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
-SERVICE_WORKER = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "static" / "sw.js"
+SERVICE_WORKER = STATIC / "sw.js"
 
 
 def _const_line(html: str, name: str) -> str:
@@ -134,14 +131,11 @@ def with_i18n_stubs(script: str) -> str:
 
 
 def _run_node(script: str) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
     script = with_i18n_stubs(script)
 
     # SECURITY-REVIEW: The executable path is resolved locally and untrusted input is never passed to a shell.
     result = subprocess.run(
-        [node, "-e", script],
+        [NODE, "-e", script],
         capture_output=True,
         text=True,
         timeout=30,

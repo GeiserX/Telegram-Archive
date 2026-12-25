@@ -10,7 +10,7 @@ import json
 import re
 import unittest
 
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
@@ -21,7 +21,6 @@ def _sticker(**media) -> str:
     return json.dumps({"media": {"type": "sticker", **media}})
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestStickerKind(unittest.TestCase):
     def test_the_kind_follows_the_mime_type_and_then_the_name(self) -> None:
         cases = {
@@ -95,7 +94,6 @@ class TestStickerKind(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestStickerPlayback(unittest.TestCase):
     CHROME_MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     SAFARI_MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
@@ -130,7 +128,6 @@ class TestStickerPlayback(unittest.TestCase):
         self.assertEqual(self._playback(userAgent=self.FIREFOX_LINUX, webm=False), {"tgs": True, "webm": False})
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestStickerBox(unittest.TestCase):
     def test_the_box_fits_the_file_into_200_by_192(self) -> None:
         program = (
@@ -161,7 +158,6 @@ class TestStickerBox(unittest.TestCase):
 _TGS_DECLARATIONS = ("const TGS_MAX_PACKED = ", "const TGS_MAX_UNPACKED = ", "const readTgsText = async (response) =>")
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestTgsReader(unittest.TestCase):
     def _read(self, make_bytes: str) -> dict:
         program = (
@@ -207,7 +203,6 @@ class TestTgsReader(unittest.TestCase):
 _SANITIZE = ("const LOTTIE_REFUSED_LAYERS = ", "const sanitizeLottie = (data) =>")
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestSanitizeLottie(unittest.TestCase):
     """Nothing in a sender's Lottie file may make lottie-web load a font, a script or a picture."""
 
@@ -272,7 +267,6 @@ class TestSanitizeLottie(unittest.TestCase):
         self.assertEqual(_run_setup_program(HTML, _SANITIZE, "", program), ["refused"] * 4)
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestTgsCache(unittest.TestCase):
     """The text cache is bounded by bytes, drops the oldest first, and forgets a failed load."""
 
@@ -315,7 +309,6 @@ const step = (fn) => { log.length = 0; fn(); return { log: log.slice(), playing:
 """
 
 
-@unittest.skipUnless(NODE, "node is required to run the sticker helpers")
 class TestStickerBudget(unittest.TestCase):
     def _run(self, epilogue: str):
         return _run_setup_program(

@@ -6,12 +6,10 @@ query) is checked as text, next to the behaviour it enables.
 """
 
 import re
-from pathlib import Path
 
+from page import INDEX_HTML
 from test_frontend_audit_fixes import _run_node
 from test_frontend_bootstrap import _setup_function, _setup_slice
-
-INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 
 
 def _html() -> str:

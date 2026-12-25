@@ -1,27 +1,15 @@
 """Regression tests for frontend boot-time failures."""
 
-import inspect
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
+from page import CRATES, INDEX_HTML, NODE
 from test_frontend_audit_fixes import _search_predicates, with_i18n_stubs
-
-from telegram_archive.message_utils import service_action_type, service_message_text
-
-INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
-
-NODE = shutil.which("node")
-
-try:  # Telethon is archived; keep the cross-check optional rather than a hard dep.
-    from telethon.tl import types as telethon_types
-except Exception:  # pragma: no cover - exercised only where telethon is absent
-    telethon_types = None
 
 
 def _setup_slice(html: str, declaration: str) -> str:
@@ -130,7 +118,6 @@ class TestSenderPresentation(unittest.TestCase):
         self.assertIn("return index > 0 && isRunEnd(index)", self.html)
         self.assertIn("isSenderBreak,", self.html)
 
-    @unittest.skipUnless(NODE, "node is required to run the run-position helper")
     def test_runs_skip_unpainted_rows_and_end_at_a_break(self) -> None:
         """Index 0 is the newest row. A null key (an album duplicate) is skipped,
         so the album row keeps the run's top and its sender's avatar at the bottom;
@@ -154,7 +141,6 @@ class TestSenderPresentation(unittest.TestCase):
             ],
         )
 
-    @unittest.skipUnless(NODE, "node is required to run the run helpers")
     def test_a_pause_of_more_than_15_minutes_starts_a_new_run(self) -> None:
         """Index 0 is the newest row. The same sender after a pause of more than
         15 minutes starts a new run, so its name, avatar and tail come back;
@@ -180,7 +166,6 @@ class TestSenderPresentation(unittest.TestCase):
             ],
         )
 
-    @unittest.skipUnless(NODE, "node is required to run the run-position helpers")
     def test_a_run_that_opens_frameless_names_its_sender_on_the_next_bubble(self) -> None:
         """A sticker or a round video stands with no bubble to hold a name, so the
         name moves to the run's first framed bubble; a run of only frameless rows
@@ -235,7 +220,7 @@ class TestSenderPresentation(unittest.TestCase):
         stored filename. That only ever matched imported files, and only while
         media.id still WAS the storage id — i.e. only while #423 was unfixed.
         media.id is now the chat-free URL key, so the prefix is matched on its
-        own shape, mirroring _MEDIA_STORAGE_PREFIX_RE in telegram_archive/message_utils.py so
+        own shape, mirroring PREFIX in rust/crates/ta-export/src/media.rs so
         the visible label and the saved download name agree.
         """
         start = self.html.index("const getMediaDisplayName = (media) =>")
@@ -249,25 +234,23 @@ class TestSenderPresentation(unittest.TestCase):
     def test_media_display_name_matches_the_server_download_name(self) -> None:
         """One rule, two places: the viewer's label and the server's saved
         filename must strip the same prefixes, or a download lands under a name
-        the gallery never showed. Asserted against the real Python function."""
-        import re as _re
-
-        from telegram_archive.message_utils import media_display_filename
+        the gallery never showed."""
 
         start = self.html.index("const getMediaDisplayName = (media) =>")
         end = self.html.index("const getDocumentDisplayName = (msg) =>", start)
-        js_pattern = _re.search(r"name\.replace\(/\^(.+?)/, ''\)", self.html[start:end]).group(1)
-        for stored in (
-            "import_-1002176572213_1453_holiday.mp4",  # imported, negative chat
-            "import_7654321_7_holiday.mp4",  # imported, positive chat
-            "5551234_holiday.jpg",  # swept
-            "holiday.jpg",  # no prefix at all
-            "5551234_",  # prefix and nothing else: both sides keep the original
+        js_pattern = re.search(r"name\.replace\(/\^(.+?)/, ''\)", self.html[start:end]).group(1)
+        # The names display_filename gives (rust/crates/ta-export/src/media.rs).
+        for stored, shown in (
+            ("import_-1002176572213_1453_holiday.mp4", "holiday.mp4"),  # imported, negative chat
+            ("import_7654321_7_holiday.mp4", "holiday.mp4"),  # imported, positive chat
+            ("5551234_holiday.jpg", "holiday.jpg"),  # swept
+            ("holiday.jpg", "holiday.jpg"),  # no prefix at all
+            ("5551234_", "5551234_"),  # prefix and nothing else: both sides keep the original
         ):
             with self.subTest(stored=stored):
                 self.assertEqual(
-                    media_display_filename(stored),
-                    _re.sub("^" + js_pattern, "", stored, count=1) or stored,
+                    shown,
+                    re.sub("^" + js_pattern, "", stored, count=1) or stored,
                 )
 
 
@@ -1996,7 +1979,6 @@ class TestAudioQueueHoleGuard(unittest.TestCase):
         # ...but the loop still ends here, so F4's infinite-walk risk stays closed.
         self.assertIn("break", branch)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_walk_outcomes_executed_against_both_kinds_of_empty_page(self) -> None:
         """The EXECUTED counterpart: two walks that differ only in has_more.
 
@@ -2132,7 +2114,6 @@ const scenario = async (pages) => {
             body.index("scrollToMessage(track.id)"),
         )
 
-    @unittest.skipUnless(NODE, "node is required to execute the navigation chain")
     def test_playbar_jump_lands_in_the_forum_tracks_own_topic(self) -> None:
         """selectChat short-circuits a forum chat into its topics list without
         touching selectedChat, so the old jump windowed WHATEVER pane was left
@@ -2405,7 +2386,6 @@ class TestAudioQueueExtendsInTheDirectionOfTravel(unittest.TestCase):
         self.assertNotIn("page++", newer_body)
         self.assertNotIn("attempts", newer_body)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_forward_extension_executed(self) -> None:
         """Four walks over the REAL helper, distinguishable only by execution."""
         epilogue = """
@@ -2480,7 +2460,6 @@ const scenario = async (pages, repeat) => {
         self.assertFalse(out["stuck"]["hasNewer"])
         self.assertEqual(out["stuck"]["requested"], [["m10", "newer"], ["m11", "newer"]])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_seeding_is_anchored_on_the_playing_track_executed(self) -> None:
         """The backward direction is anchored too, so nothing walks by depth.
 
@@ -2598,7 +2577,6 @@ const scenario = async (track, pages) => {
         self.assertIn("return `${msg.id}_${type}`", built)
         self.assertIn("if (msg?.id == null || !type) return null", built)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_rebuilt_media_id_executed(self) -> None:
         out = _run_setup_helpers(
             self.html,
@@ -2621,7 +2599,6 @@ const cases = [
         )
         self.assertEqual(out, ["12_voice", None, "12_voice"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_delivered_media_id_wins_over_the_rebuild_executed(self) -> None:
         """#268: the authoritative cursor is already in the payload — use it.
 
@@ -2659,7 +2636,6 @@ const cases = [
         )
         self.assertEqual(out, ["import_-100_12", "-100_12_voice", "4242", "12_voice"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_forward_walk_stops_on_a_cursor_it_has_already_asked_from(self) -> None:
         """The forward loop is unbounded by design, so it needs a real progress rule.
 
@@ -2821,7 +2797,6 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         reset = _setup_slice(self.html, "const resetMessagePagination = () =>")
         self.assertIn("messageWindowIsContiguous.value = false", reset)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_load_messages_declares_only_the_unfiltered_chat_page(self) -> None:
         """Text search keeps the timeline; filtered and topic pages are sparse.
 
@@ -2879,7 +2854,6 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         self.assertIn("deleted_only=true", out["filtered"]["url"])
         self.assertIn("topic_id=4", out["topic"]["url"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_jump_window_is_contiguous_unless_it_is_topic_scoped(self) -> None:
         """Both halves of a jump window are pages hinged on the same id.
 
@@ -2988,7 +2962,6 @@ class TestAudioQueueForwardCursorContiguity(unittest.TestCase):
         # sortedMessages is a projection of that pair — not a second, driftable branch.
         self.assertIn("const sortedMessages = computed(() => messageView.value.rows)", self.html)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_playback_never_skips_a_track_from_any_sparse_view(self) -> None:
         """Auto-advance over a REAL 12-track chat, entered from each sparse view.
 
@@ -3244,7 +3217,6 @@ class TestSparseQueueKeepsMakingProgress(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = INDEX_HTML.read_text(encoding="utf-8")
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_track_that_fails_while_its_seed_is_in_flight_still_auto_advances(self) -> None:
         """``playNextAudio`` collapsed 'pending' — a page ON ITS WAY — into false.
 
@@ -3381,7 +3353,6 @@ const scenario = async (duringHold) => {
         self.assertEqual(out["halted"]["played"], [2])
         self.assertEqual(out["halted"]["requested"], [["m2", "older"]])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_an_unplayable_seed_page_does_not_park_the_cursor_on_the_playing_track(self) -> None:
         """The older-cursor fixup could move the cursor BACKWARDS.
 
@@ -3766,7 +3737,6 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
             _APPEND_EPILOGUE_HELPERS + epilogue,
         )
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_burst_bigger_than_one_page_leaves_the_window_sparse(self) -> None:
         """More arrivals than one page fit: the poll cannot reach back, so playback must not either.
 
@@ -3802,7 +3772,6 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
         self.assertEqual(out["playback"]["seeded"]["queue"], [1, 2, 3])
         self.assertEqual(out["playback"]["armedFrom"], "m3")
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_burst_smaller_than_one_page_keeps_the_optimisation(self) -> None:
         """The ordinary case must stay cheap: the poll's page still overlaps the window.
 
@@ -3830,7 +3799,6 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
         self.assertEqual(out["playback"]["armedFrom"], "m7")
         self.assertEqual(out["playback"]["played"], [3, 4, 5, 6, 7])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_removal_only_tick_leaves_the_flag_alone(self) -> None:
         """A deleted message is not a hole — the timeline no longer has it.
 
@@ -3861,7 +3829,6 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
         self.assertEqual(out["afterArrival"]["visible"], [4, 3, 1])
         self.assertTrue(out["afterArrival"]["contiguous"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_the_socket_frame_is_checked_at_the_same_chokepoint(self) -> None:
         """The WS append is a different caller, not a different rule.
 
@@ -3893,7 +3860,6 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
         self.assertEqual(out["live"]["visible"], [4, 3, 2, 1])
         self.assertTrue(out["live"]["contiguous"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_later_page_cannot_re_declare_a_holed_window(self) -> None:
         """Scrolling up after a burst must not undo what the append proved.
 
@@ -4009,7 +3975,6 @@ class TestReplyQuoteNamesItsSender(unittest.TestCase):
         self.assertIn("\n                    replyToLabel,\n", self.html)
         self.assertIn("\n                    replyToSnippet,\n", self.html)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_label_and_snippet_executed(self) -> None:
         """Named when the backend names it, silent when it cannot.
 
@@ -4191,7 +4156,6 @@ class TestServiceMessageFallback(unittest.TestCase):
         # The dead emptiness predicate is gone from the whole template.
         self.assertNotIn("isBlankMessageRow", self.html)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_rendered_row_predicate_executed_against_real_row_shapes(self) -> None:
         """The EXECUTED counterpart of the guard above.
 
@@ -4293,7 +4257,6 @@ class TestServiceMessageFallback(unittest.TestCase):
         self.assertIn("return !!(view.actor || view.tail)", rendered)
         self.assertIn('<div v-if="view.tail || view.actor"', self.html)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_a_service_row_with_reactions_but_no_wording_does_not_orphan_a_divider(self) -> None:
         """#T3 EXECUTED, end to end through the real ``showDateSeparator``.
 
@@ -4398,26 +4361,30 @@ class TestServiceMessageSenderTrigger(unittest.TestCase):
         self.assertNotIn(".replace(", body)
 
 
-def _stub_action(class_name: str) -> Any:
-    """An object whose CLASS NAME is ``class_name``.
+# The server's sentence for each service action, from service_message_text in
+# rust/crates/ta-messages/src/message.rs. "{who}" is the actor, "{title}" the
+# new title. The type is the class name without its "MessageAction" prefix, in
+# snake case (service_action_type, same file).
+_SERVICE_RS = CRATES / "ta-messages" / "src" / "message.rs"
+_SERVER_WORDING = {
+    "chat_joined_by_link": ("MessageActionChatJoinedByLink", "{who} joined the group via invite link"),
+    "chat_joined_by_request": ("MessageActionChatJoinedByRequest", "{who} joined the group"),
+    "chat_add_user": ("MessageActionChatAddUser", "{who} was added to the group"),
+    "chat_delete_user": ("MessageActionChatDeleteUser", "{who} was removed from the group"),
+    "chat_edit_title": ("MessageActionChatEditTitle", '{who} changed the group name to "{title}"'),
+    "chat_edit_photo": ("MessageActionChatEditPhoto", "{who} changed the group photo"),
+    "chat_delete_photo": ("MessageActionChatDeletePhoto", "{who} removed the group photo"),
+    "chat_create": ("MessageActionChatCreate", '{who} created the group "{title}"'),
+    "channel_create": ("MessageActionChannelCreate", '{who} created the channel "{title}"'),
+}
+# The two sentences the server writes when the affected user acted alone.
+_SERVER_JOINED_SELF = "{who} joined the group"
+_SERVER_LEFT = "{who} left the group"
 
-    ``service_message_text`` and ``service_action_type`` branch on
-    ``type(action).__name__`` and read only ``.title``, so a bare stub drives
-    the real backend wording without pinning Telethon constructor signatures.
-    ``test_every_mapped_action_names_a_real_telethon_action`` is what proves the
-    names are not invented.
-    """
-    return type(class_name, (), {})()
 
+def _server_sentence(action_type: str, *, who: str = "Someone", title: str = "") -> str:
+    return _SERVER_WORDING[action_type][1].format(who=who, title=title)
 
-# The backend's curated wording set, read out of the function itself: every
-# ``if name == "MessageAction..."`` branch in ``service_message_text``. Parsed
-# rather than hand-listed so ADDING a branch server-side without mirroring it in
-# index.html fails this file instead of silently drifting.
-_SERVER_ACTION_CLASSES = tuple(
-    dict.fromkeys(re.findall(r'name == "(MessageAction[A-Za-z]+)"', inspect.getsource(service_message_text)))
-)
-_SERVER_ACTION_TYPES = {service_action_type(_stub_action(name)): name for name in _SERVER_ACTION_CLASSES}
 
 _SERVICE_WORDING_DECLARATIONS = (
     "const SERVICE_PREDICATES = {",
@@ -4527,12 +4494,11 @@ console.log(JSON.stringify({{ rendered }}))
 """
         return _run_setup_program(self.html, _SERVICE_WORDING_DECLARATIONS, "", epilogue)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_client_covers_exactly_the_backend_wording_set(self) -> None:
         """Neither side may gain (or lose) an action without the other."""
         result = self._render_client(())
         client_types = set(result["named"]) | set(result["titled"]) | set(result["unknown"])
-        self.assertEqual(client_types, set(_SERVER_ACTION_TYPES))
+        self.assertEqual(client_types, set(_SERVER_WORDING))
         # The three client maps are disjoint: an action rendered both with and
         # without its actor would resolve by lookup order, not by intent.
         self.assertEqual(
@@ -4540,28 +4506,24 @@ console.log(JSON.stringify({{ rendered }}))
             len(client_types),
         )
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_every_rendered_sentence_matches_the_backend_verbatim(self) -> None:
-        result = self._render_client(tuple(_SERVER_ACTION_TYPES))
+        result = self._render_client(tuple(_SERVER_WORDING))
         unknown_subject = set(result["unknown"])
 
-        for action_type, class_name in _SERVER_ACTION_TYPES.items():
+        for action_type in _SERVER_WORDING:
             with self.subTest(action_type=action_type):
-                action = _stub_action(class_name)
-                action.title = _NEW_TITLE
                 if action_type in unknown_subject:
                     # DELIBERATE DIVERGENCE (see the class docstring): the
                     # affected user is not persisted, so the client renders the
                     # backend's unknown-actor form with the default flags.
-                    expected = service_message_text(action, actor_name=None)
+                    expected = _server_sentence(action_type, title=_NEW_TITLE)
                 else:
-                    expected = service_message_text(action, actor_name=_ACTOR_NAME)
+                    expected = _server_sentence(action_type, who=_ACTOR_NAME, title=_NEW_TITLE)
                 self.assertEqual(result["rendered"][action_type], expected)
                 # Only a sentence whose subject IS the sender may open the
                 # sender popup.
                 self.assertEqual(result["clickable"][action_type], action_type not in unknown_subject)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_title_bearing_actions_render_empty_quotes_when_new_title_is_missing(self) -> None:
         """The ONE place client and backend are DELIBERATELY allowed to differ.
 
@@ -4569,19 +4531,14 @@ console.log(JSON.stringify({{ rendered }}))
         ``raw_data.new_title`` and falls back to ``''`` whenever it is absent
         or not a string — ``created the group ""``.
 
-        Backend (``service_message_text``, message_utils.py): does
-        ``title = getattr(action, "title", None)`` with no guard against
-        ``None`` before interpolating it into the f-string, so a title-less
-        action would render the literal Python stringification ``"None"``
-        inside the quotes — ``created the group "None"``.
+        Backend (``service_message_text``, rust/crates/ta-messages/src/message.rs)
+        writes the title Telegram sent. ``MessageActionChatEditTitle`` /
+        ``MessageActionChatCreate`` / ``MessageActionChannelCreate`` all carry
+        ``title`` as a REQUIRED field, so a live event always has one. A
+        stringified null inside the quotes (``created the group "None"``) is
+        never right.
 
-        Verified against the real telethon types (see
-        ``test_every_mapped_action_names_a_real_telethon_action``):
-        ``MessageActionChatEditTitle`` / ``MessageActionChatCreate`` /
-        ``MessageActionChannelCreate`` all declare ``title`` as a REQUIRED
-        constructor field, so the backend's ``None``-title branch can never
-        actually fire from a live Telethon event — it is unreachable in
-        production. The client's branch IS reachable: ``new_title`` is read
+        The client's branch IS reachable: ``new_title`` is read
         out of the persisted ``raw_data`` JSON blob, and a historical or
         otherwise incomplete row can simply lack that key. The client's
         empty-quotes rendering is therefore the correct behaviour, not a gap
@@ -4600,26 +4557,16 @@ console.log(JSON.stringify({{ rendered }}))
         for (action_type, override), sentence in zip(cases, rendered, strict=True):
             variant = "new_title absent" if not override else "new_title: null"
             with self.subTest(action_type=action_type, variant=variant):
-                class_name = _SERVER_ACTION_TYPES[action_type]
+                # The client's fallback is an empty string, and the backend
+                # writes an empty title the same way: the two sides agree here.
+                self.assertEqual(sentence, _server_sentence(action_type, who=_ACTOR_NAME, title=""))
 
-                # The client's actual fallback is an empty string, and an empty
-                # string IS a str, so the backend's own type-check leaves it
-                # untouched too — the two sides genuinely agree here.
-                action = _stub_action(class_name)
-                action.title = ""
-                self.assertEqual(sentence, service_message_text(action, actor_name=_ACTOR_NAME))
-
-                # The forbidden variant: the backend's OWN behaviour when title
-                # is actually None (unreachable in production, per the
-                # docstring above, but that's exactly what must never leak
-                # into the client's rendering).
-                action.title = None
-                self.assertNotEqual(sentence, service_message_text(action, actor_name=_ACTOR_NAME))
+                # The forbidden variant: a stringified null in the quotes.
+                self.assertNotEqual(sentence, _server_sentence(action_type, who=_ACTOR_NAME, title="None"))
                 self.assertNotIn('"None"', sentence)
                 self.assertNotIn('"null"', sentence)
                 self.assertNotIn('"undefined"', sentence)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_unknown_subject_actions_never_render_the_stored_variant_wording(self) -> None:
         """``affected_left`` / ``affected_joined_self`` are NOT persisted.
 
@@ -4629,34 +4576,45 @@ console.log(JSON.stringify({{ rendered }}))
         and this pins that the client did not pick the variant wording instead.
         """
         result = self._render_client(("chat_add_user", "chat_delete_user"))
-        added = _stub_action("MessageActionChatAddUser")
-        removed = _stub_action("MessageActionChatDeleteUser")
 
         self.assertEqual(
             result["rendered"]["chat_add_user"],
-            service_message_text(added, actor_name=None, affected_joined_self=False),
+            _server_sentence("chat_add_user"),
         )
         self.assertNotEqual(
             result["rendered"]["chat_add_user"],
-            service_message_text(added, actor_name=None, affected_joined_self=True),
+            _SERVER_JOINED_SELF.format(who="Someone"),
         )
         self.assertEqual(
             result["rendered"]["chat_delete_user"],
-            service_message_text(removed, actor_name=None, affected_left=False),
+            _server_sentence("chat_delete_user"),
         )
         self.assertNotEqual(
             result["rendered"]["chat_delete_user"],
-            service_message_text(removed, actor_name=None, affected_left=True),
+            _SERVER_LEFT.format(who="Someone"),
         )
         # And the sender is never named in either sentence.
         for action_type in ("chat_add_user", "chat_delete_user"):
             self.assertNotIn(_ACTOR_NAME, result["rendered"][action_type])
 
-    @unittest.skipUnless(telethon_types, "telethon is required for the class-name cross-check")
-    def test_every_mapped_action_names_a_real_telethon_action(self) -> None:
-        """The tags are derived from Telethon class names, so they must exist."""
-        for class_name in _SERVER_ACTION_CLASSES:
-            self.assertTrue(hasattr(telethon_types, class_name), class_name)
+    def test_the_wording_table_is_the_servers(self) -> None:
+        """The table above is the server's: every action class it handles, no other.
+
+        Read out of the Rust source, so an action added there without a sentence
+        here fails this test instead of drifting.
+        """
+        source = _SERVICE_RS.read_text(encoding="utf-8")
+        body = source[source.index("pub fn service_message_text(") :]
+        body = body[: body.index("\n}\n")]
+        classes = {class_name for class_name, _ in _SERVER_WORDING.values()}
+        self.assertEqual(set(re.findall(r'"(MessageAction[A-Za-z]+)"', body)), classes)
+        # And every sentence, the two self-inflicted variants included.
+        sentences = {sentence for _, sentence in _SERVER_WORDING.values()} | {_SERVER_JOINED_SELF, _SERVER_LEFT}
+        written = {text.replace('\\"', '"') for text in re.findall(r'format!\("((?:[^"\\]|\\.)*)"\)', body)}
+        self.assertEqual(written, sentences)
+        for action_type, (class_name, _) in _SERVER_WORDING.items():
+            snake = re.sub(r"(?<!^)(?=[A-Z])", "_", class_name.removeprefix("MessageAction")).lower()
+            self.assertEqual(action_type, snake)
 
 
 class TestPlaybarDate(unittest.TestCase):
@@ -4703,7 +4661,6 @@ class TestAudioBubbleDownload(unittest.TestCase):
         self.assertIn(':href="mediaDownloadUrl(getMediaUrl(msg))"', bubble)
         self.assertIn(':download="getDocumentDisplayName(msg)"', bubble)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_the_download_flag_joins_a_url_that_has_a_query(self) -> None:
         """The current media's URL carries ``?v=`` once an edit replaced the
         media, so ``download=1`` must join it with ``&``, not start a second query."""
@@ -4722,7 +4679,6 @@ class TestAudioBubbleDownload(unittest.TestCase):
             ],
         )
 
-    @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_the_url_term_of_the_guard_is_load_bearing(self) -> None:
         """``getMediaUrl(msg)`` in the ``v-if`` is NOT a dead term.
 
@@ -5111,7 +5067,6 @@ def _load_stats(payload: dict) -> dict:
     return json.loads(result.stdout)
 
 
-@unittest.skipIf(NODE is None, "node executable is not installed")
 class TestStatsPopupMediaRows(unittest.TestCase):
     def test_absent_media_figures_load_as_null_not_zero(self):
         """A restricted viewer on a pre-change blob gets no media keys: the rows hide, no false 0."""
@@ -5150,7 +5105,6 @@ def test_disk_use_has_one_home():
     assert "{{ t('Media size') }}" in html
 
 
-@unittest.skipIf(NODE is None, "node executable is not installed")
 class TestFormatBytes(unittest.TestCase):
     """Every size in the viewer, as Telegram labels storage: B, KB, MB, GB, TB.
 
@@ -5320,7 +5274,6 @@ def _bubble_chip_labels(
     )
 
 
-@unittest.skipUnless(NODE, "node is required to run the chip helpers")
 def test_bubble_account_chip_runs_for_holders_and_speakers():
     """Executes the label rule for the shapes a chat can take."""
     html = INDEX_HTML.read_text(encoding="utf-8")
@@ -5334,7 +5287,6 @@ def test_bubble_account_chip_runs_for_holders_and_speakers():
     assert _bubble_chip_labels(html, [1, 2], [1], [1, 2]) == ["Account 1", "Account 2"]
 
 
-@unittest.skipUnless(NODE, "node is required to run the chip helpers")
 def test_a_private_chat_between_two_archived_accounts_has_no_label():
     """Each row of the pair is one account's copy; the side says who speaks.
 
@@ -5367,7 +5319,6 @@ def _private_speakers(html: str, accounts: list[int], chat: dict, messages: list
     )
 
 
-@unittest.skipUnless(NODE, "node is required to run the speaker helper")
 def test_a_private_chat_tells_a_screen_reader_who_spoke():
     """On screen only the side says who spoke in a private chat; a screen reader hears it.
 
@@ -5729,7 +5680,6 @@ def test_a_media_only_picture_keeps_its_top_edge():
     assert html.index(".message-bubble .media-block.is-edge:first-child {") < rule_start
 
 
-@unittest.skipUnless(NODE, "node is required to run the frame helpers")
 def test_only_a_drawn_picture_stands_without_a_frame():
     """A round video with its transcript open or failed, a clip that failed to
     load, and a sticker the browser cannot play (a text label) all keep a bubble.
@@ -5945,7 +5895,6 @@ def test_a_deleted_gallery_tile_uses_the_photo_pill():
     assert "deleted_at: m.deleted_at || null," in html
 
 
-@unittest.skipIf(NODE is None, "node executable is not installed")
 class TestArchivedChatsEntry(unittest.TestCase):
     """A viewer restricted to archived chats has an empty main list.
 

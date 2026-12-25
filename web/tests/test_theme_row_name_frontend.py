@@ -8,10 +8,9 @@ evaluated under node, so this asserts the name a screen reader gets.
 
 import json
 import re
-import shutil
 import subprocess
 
-import pytest
+from page import NODE
 from test_frontend_audit_fixes import INDEX_HTML
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
@@ -35,10 +34,7 @@ def _name(theme_id: str, label: str, dark: bool) -> object:
         f"const systemIsDark = {json.dumps(dark)};\n"
         f"process.stdout.write(JSON.stringify(({expression}) ?? null));\n"
     )
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
-    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 

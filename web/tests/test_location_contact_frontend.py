@@ -9,10 +9,25 @@ import json
 import re
 import unittest
 
+from page import CRATES
 from test_deleted_messages_frontend import _MOMENT
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
-from telegram_archive.message_utils import METADATA_ONLY_MEDIA_TYPES
+# METADATA_ONLY_MEDIA_TYPES in rust/crates/ta-messages/src/media.rs.
+METADATA_ONLY_MEDIA_TYPES = (
+    "contact",
+    "dice",
+    "game",
+    "geo",
+    "geo_live",
+    "giveaway",
+    "giveaway_results",
+    "invoice",
+    "poll",
+    "story",
+    "unsupported",
+    "venue",
+)
 
 _PRELUDE = (
     _MOMENT
@@ -55,7 +70,6 @@ def _ms(iso: str) -> str:
     return f"Date.parse({json.dumps(iso + 'Z')})"
 
 
-@unittest.skipUnless(NODE, "node is required to run the card helpers")
 class TestCards(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -313,9 +327,12 @@ class TestCards(unittest.TestCase):
     def test_the_metadata_only_list_mirrors_the_backend(self):
         js = self._run("[...METADATA_ONLY_TYPES].sort()")
         self.assertEqual(js, sorted(METADATA_ONLY_MEDIA_TYPES))
+        # The list above is still the server's.
+        rust = (CRATES / "ta-messages" / "src" / "media.rs").read_text(encoding="utf-8")
+        body = rust.split("pub const METADATA_ONLY_MEDIA_TYPES: &[&str] = &[", 1)[1].split("];", 1)[0]
+        self.assertEqual(re.findall(r'"(\w+)"', body), list(METADATA_ONLY_MEDIA_TYPES))
 
 
-@unittest.skipUnless(NODE, "node is required to run the placeholder helper")
 class TestNoFileForAMetadataOnlyRow(unittest.TestCase):
     """An old row with a .bin path draws its card, never a file or a "Not downloaded yet"."""
 

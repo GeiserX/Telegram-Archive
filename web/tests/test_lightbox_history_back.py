@@ -8,12 +8,10 @@ Using an in-app close button mutates state as before, and the watcher drops the
 guard when the last view closes.
 """
 
-from pathlib import Path
-
+from page import INDEX_HTML
 from test_frontend_audit_fixes import _run_node, _search_predicates
 from test_frontend_bootstrap import _setup_slice
 
-INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 GUARD_START = "                // ---- App Back / browser history"
 GUARD_END = "                return {"
 

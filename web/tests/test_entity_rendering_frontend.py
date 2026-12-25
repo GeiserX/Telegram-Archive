@@ -1,14 +1,11 @@
 """Executable regressions for the viewer's entity-formatting renderer (9t6.10.1)."""
 
+import json
 import re
-import shutil
 import subprocess
-from pathlib import Path
 
-import pytest
+from page import INDEX_HTML, NODE
 from test_frontend_audit_fixes import with_i18n_stubs
-
-INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 
 
 def _extract_between(html: str, start: str, end: str) -> str:
@@ -44,14 +41,11 @@ def _renderer_bundle(html: str) -> str:
 
 
 def _run_node(script: str) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
     script = with_i18n_stubs(script)
 
     # SECURITY-REVIEW: The executable path is resolved locally and untrusted input is never passed to a shell.
     result = subprocess.run(
-        [node, "-e", script],
+        [NODE, "-e", script],
         capture_output=True,
         text=True,
         timeout=10,
@@ -237,42 +231,16 @@ def test_template_uses_entity_renderer_for_message_text() -> None:
 
 def test_rich_text_editor_output_renders_through_the_same_path() -> None:
     """A Rich Text Editor message (#470) is rendered from the entities the archiver derives; no viewer change."""
-    import json
-    import sys
-
-    sys.path.insert(0, str(INDEX_HTML.parents[3]))
-    from telethon.tl.types import (
-        PageBlockBlockquote,
-        PageBlockHeading3,
-        PageBlockParagraph,
-        PageBlockPreformatted,
-        RichMessage,
-        TextConcat,
-        TextEmpty,
-        TextPlain,
-        TextUrl,
-    )
-
-    from telegram_archive.message_utils import render_rich_message
-
-    rich = RichMessage(
-        blocks=[
-            PageBlockHeading3(text=TextPlain("Plan")),
-            PageBlockParagraph(
-                text=TextConcat(
-                    texts=[
-                        TextPlain("see "),
-                        TextUrl(text=TextPlain("docs"), url="https://example.com/x", webpage_id=0),
-                    ]
-                )
-            ),
-            PageBlockBlockquote(text=TextPlain("quoted"), caption=TextEmpty()),
-            PageBlockPreformatted(text=TextPlain("x = 1"), language="py"),
-        ],
-        photos=[],
-        documents=[],
-    )
-    text, entities = render_rich_message(rich)
+    # What render_rich_message (rust/crates/ta-messages/src/rich.rs) makes of a
+    # heading, a paragraph with a link, a quote and a code block; the crate's
+    # tests/rich.rs pins the same shape.
+    text = "Plan\nsee docs\nquoted\nx = 1"
+    entities = [
+        {"type": "bold", "offset": 0, "length": 4},
+        {"type": "text_url", "offset": 9, "length": 4, "url": "https://example.com/x"},
+        {"type": "blockquote", "offset": 14, "length": 6},
+        {"type": "pre", "offset": 21, "length": 5, "language": "py"},
+    ]
     _run_renderer_asserts(
         f"""
 assert.equal(

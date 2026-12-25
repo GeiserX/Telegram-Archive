@@ -16,7 +16,7 @@ import re
 import unittest
 
 from test_deleted_messages_frontend import _MOMENT
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
@@ -68,7 +68,6 @@ def _run(expression: str) -> object:
     return _run_setup_program(HTML, _DECLARATIONS, _PRELUDE, f"console.log(JSON.stringify({expression}))")
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheChipAndItsList(unittest.TestCase):
     def test_the_row_shows_for_live_or_removed_reactions(self) -> None:
         rows = [
@@ -154,7 +153,6 @@ class TestTheChipAndItsList(unittest.TestCase):
         self.assertEqual(out, [False, True, False, False])
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestALiveFrame(unittest.TestCase):
     def _apply(self, msg: dict, reactions: object) -> dict:
         return _run(

@@ -13,7 +13,7 @@ import json
 import re
 import unittest
 
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
@@ -37,7 +37,6 @@ def _wh(box: dict) -> tuple:
     return (box["width"], box["height"], box["fit"], box["known"])
 
 
-@unittest.skipUnless(NODE, "node is required to run the media size helpers")
 class TestMediaBox(unittest.TestCase):
     def test_a_picture_is_scaled_down_to_430_and_never_up(self) -> None:
         out = _boxes(
@@ -171,7 +170,6 @@ def _frame(epilogue: str):
     return _run_setup_program(HTML, _FRAME, _FRAME_PRELUDE, epilogue)
 
 
-@unittest.skipUnless(NODE, "node is required to run the media size helpers")
 class TestMediaFrame(unittest.TestCase):
     def test_the_style_carries_the_width_the_shape_and_the_fit(self) -> None:
         out = _frame(
@@ -392,7 +390,6 @@ _PLACEHOLDER = (
 )
 
 
-@unittest.skipUnless(NODE, "node is required to run the media size helpers")
 class TestStandInFrame(unittest.TestCase):
     """The real isMediaOnlyMessage and mediaPlaceholder decide the stand-in's box."""
 

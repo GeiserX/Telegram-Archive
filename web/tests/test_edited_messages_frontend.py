@@ -19,7 +19,6 @@ from test_deleted_messages_frontend import _MOMENT
 from test_entity_rendering_frontend import _renderer_bundle
 from test_frontend_bootstrap import (
     INDEX_HTML,
-    NODE,
     _producer_prelude,
     _run_setup_program,
     _setup_slice,
@@ -109,7 +108,6 @@ def _block(start: str, end: str) -> str:
     return HTML[first : HTML.index(end, first)]
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheCountAndItsName(unittest.TestCase):
     """A: the pencil, the number of earlier versions, and a name with the edit time."""
 
@@ -236,7 +234,6 @@ class TestTheMarkInTheMetaRow(unittest.TestCase):
         self.assertIn("@media (hover: hover) {\n            .message-meta .meta-edited:hover", HTML)
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheTimeline(unittest.TestCase):
     """E: Sent, Edit 1, Edit 2 current, each with its time and the gap before it."""
 
@@ -386,7 +383,6 @@ messageVersionsByMessage.value = {{ '7:5': {json.dumps(kept)} }}
         )
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestEarlierMedia(unittest.TestCase):
     """b2v: a version whose photo or file an edit replaced shows it, and the current
     entry shows the current media beside it; a version kept only as media has no
@@ -488,7 +484,6 @@ messageVersionsByMessage.value = {{ '7:{msg["id"]}': {json.dumps(kept)} }}
         self.assertEqual(item.count("v-html"), 1)
 
 
-@unittest.skipUnless(NODE, "node is required to execute the handler")
 class TestTheLiveEditFrame(unittest.TestCase):
     """An "edit" frame updates the open chat at once, a formatting-only edit too."""
 
@@ -693,7 +688,6 @@ class TestThePanelAndTheSheet(unittest.TestCase):
         self.assertIn("closeEditPeek()", watcher)
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestThePanelKeyboard(unittest.TestCase):
     """Focus moves into the panel; Escape closes it and returns focus to the pencil."""
 
@@ -823,7 +817,6 @@ def _peek(epilogue: str, kept: list[dict] | None = None) -> dict:
     )
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestThePeek(unittest.TestCase):
     """C: the text before the last edit, without flicker, inside the screen."""
 
@@ -1074,7 +1067,6 @@ class TestTheEditedOnlyMode(unittest.TestCase):
         # A deleted and edited message keeps its deleted head, with the way to the chat.
         self.assertEqual(HTML.count('<template v-if="deletedOnly || editedOnly">'), 2)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helpers")
     def test_the_list_asks_the_server_for_edits_only(self) -> None:
         epilogue = """
 (async () => {
@@ -1117,7 +1109,6 @@ class TestTheEditedOnlyMode(unittest.TestCase):
         self.assertIn("search=north", out["narrowed"]["url"])
         self.assertIn("&edited_only=true", out["narrowed"]["url"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helpers")
     def test_open_close_and_show_in_chat(self) -> None:
         prelude = """
 const chatMenuOpen = { value: true }

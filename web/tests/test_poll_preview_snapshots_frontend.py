@@ -15,7 +15,7 @@ import re
 import unittest
 
 from test_deleted_messages_frontend import _MOMENT
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
@@ -83,7 +83,6 @@ def _run(expression: str) -> object:
     return _run_setup_program(HTML, _DECLARATIONS, _PRELUDE, f"console.log(JSON.stringify({expression}))")
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheNewestState(unittest.TestCase):
     def test_the_poll_shows_its_newest_results_and_reads_final_once_closed(self) -> None:
         msg = json.dumps(_MSG)
@@ -117,7 +116,6 @@ class TestTheNewestState(unittest.TestCase):
         self.assertIsNone(_run("currentPreview({raw_data: {}, snapshots: {}})"))
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheQuietNote(unittest.TestCase):
     def test_the_note_names_when_the_archive_saw_the_state(self) -> None:
         msg = json.dumps(_MSG)

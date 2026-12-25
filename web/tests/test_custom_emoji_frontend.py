@@ -10,7 +10,7 @@ import json
 import re
 import unittest
 
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
@@ -35,7 +35,6 @@ def _build(info: dict, calls: str, support: dict | None = None):
     return _run_setup_program(HTML, _BUILDER, prelude, _STRIP + f"console.log(JSON.stringify({calls}))")
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestCustomEmojiHtml(unittest.TestCase):
     INFO = {
         SUN: {"kind": "image", "alt": "☀️", "text_color": False, "ready": True},
@@ -115,7 +114,6 @@ class TestCustomEmojiHtml(unittest.TestCase):
         self.assertEqual(alone, "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&amp;")
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestTheBatcher(unittest.TestCase):
     def test_each_id_is_asked_once_and_a_hundred_per_request(self) -> None:
         program = (
@@ -144,7 +142,6 @@ class TestTheBatcher(unittest.TestCase):
         self.assertEqual(result["last"], ["5000000000000000002"])
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestReactionChip(unittest.TestCase):
     def test_the_chip_draws_a_custom_emoji_and_escapes_any_other(self) -> None:
         prelude = (
@@ -183,7 +180,6 @@ class TestReactionChip(unittest.TestCase):
         self.assertNotIn("{{ formatReactionEmoji(", HTML)
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestTheEmojiBudget(unittest.TestCase):
     def test_twenty_emoji_play_three_and_leave_the_stickers_their_four(self) -> None:
         prelude = (
@@ -241,7 +237,6 @@ class TestTheEmojiBudget(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestCustomEmojiInText(unittest.TestCase):
     """renderEntityHtml draws a custom emoji entity, with the bubble's own renderer."""
 
@@ -330,7 +325,6 @@ _MARKING = (
 )
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestTheCharacterGivesWayToThePicture(unittest.TestCase):
     """The picture starts invisible; only its own load shows it, and a failure brings the character back."""
 
@@ -410,7 +404,6 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
 )
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestMovingEmojiPlayers(unittest.TestCase):
     def test_a_tgs_emoji_shows_on_its_first_frame_and_its_character_comes_back_when_freed(self) -> None:
         program = (
@@ -477,7 +470,6 @@ class TestMovingEmojiPlayers(unittest.TestCase):
         self.assertEqual(result["back"], ["/media/emoji/3", "is-ready"])
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestTheFailedRequest(unittest.TestCase):
     def test_ids_of_a_failed_request_are_asked_again_on_the_next_chat(self) -> None:
         prelude = (
@@ -527,7 +519,6 @@ class TestTheFailedRequest(unittest.TestCase):
         self.assertTrue(result["info"][SUN]["ready"])
 
 
-@unittest.skipUnless(NODE, "node is required to run the custom emoji helpers")
 class TestTheHistoryPanel(unittest.TestCase):
     def test_emoji_outside_the_list_load_on_their_own_observer(self) -> None:
         prelude = """

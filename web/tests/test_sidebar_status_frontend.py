@@ -10,10 +10,9 @@ for each state rather than the source text.
 """
 
 import json
-import shutil
 import subprocess
 
-import pytest
+from page import NODE
 from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function
 
 LAST = "2026-01-15T03:00:05Z"
@@ -46,11 +45,8 @@ console.log(JSON.stringify(sidebarStatusNow()));
 
 
 def _run_node_output(script: str) -> str:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node executable is not installed")
     # SECURITY-REVIEW: The executable path is resolved locally and untrusted input is never passed to a shell.
-    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     return result.stdout
 

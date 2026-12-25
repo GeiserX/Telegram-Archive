@@ -8,9 +8,9 @@ PUSH_NOTIFICATIONS=off registers no worker.
 """
 
 import json
-from pathlib import Path
 
-WEB = Path(__file__).resolve().parents[1] / "telegram_archive" / "web"
+from page import WEB
+
 TEMPLATE = WEB / "templates" / "index.html"
 MANIFEST = WEB / "static" / "manifest.json"
 SERVICE_WORKER = WEB / "static" / "sw.js"

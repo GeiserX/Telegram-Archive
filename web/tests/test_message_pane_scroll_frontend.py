@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
+from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
 # flex-col-reverse: scrollTop 0 is the newest message, negative is scrolled up.
 _PRELUDE = """
@@ -21,7 +21,6 @@ _DECLARATIONS = (
 )
 
 
-@unittest.skipUnless(NODE, "node is required to execute the scroll helpers")
 class TestTheBottomSnapsLeaveAReaderInPlace(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

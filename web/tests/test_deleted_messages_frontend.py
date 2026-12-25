@@ -11,17 +11,16 @@ real vendored moment, so a broken rule fails here and not only in a browser.
 
 import json
 import unittest
-from pathlib import Path
 
+from page import STATIC
 from test_frontend_bootstrap import (
     INDEX_HTML,
-    NODE,
     _producer_prelude,
     _run_setup_program,
     _setup_slice,
 )
 
-VENDOR = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "static" / "vendor"
+VENDOR = STATIC / "vendor"
 
 # The real moment and moment-timezone, loaded in a sandbox: their UMD wrappers
 # would otherwise ask node for a "moment" package.
@@ -150,7 +149,6 @@ class TestTheFoldedPill(unittest.TestCase):
         self.assertNotIn("isBubbleDeleted", meta)
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestTheFoldingRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -311,7 +309,6 @@ console.log(JSON.stringify({{ afterShow, afterHide: [isDeletedFolded(msg), isDel
         self.assertEqual(out["focused"], [".deleted-hide", ".deleted-hide", ".deleted-pill"])
 
 
-@unittest.skipUnless(NODE, "node is required to execute the helpers")
 class TestAJumpOpensItsTarget(unittest.TestCase):
     """Every jump (a reply quote, a search hit, a link, Show in chat) ends in
     scrollToMessage, so the target opens there, before the scroll measures it."""
@@ -427,7 +424,6 @@ class TestTheDeletedOnlyMode(unittest.TestCase):
             self.assertIn("deletedOnly.value = false", body, declaration)
         self.assertIn("'No deleted messages in this chat'", self.html)
 
-    @unittest.skipUnless(NODE, "node is required to execute the helpers")
     def test_the_list_asks_the_server_for_deletions_only(self) -> None:
         epilogue = """
 (async () => {
@@ -469,7 +465,6 @@ class TestTheDeletedOnlyMode(unittest.TestCase):
         self.assertIn("search=north", out["narrowed"]["url"])
         self.assertIn("&deleted_only=true", out["narrowed"]["url"])
 
-    @unittest.skipUnless(NODE, "node is required to execute the helpers")
     def test_open_and_show_in_chat(self) -> None:
         prelude = """
 const chatMenuOpen = { value: true }

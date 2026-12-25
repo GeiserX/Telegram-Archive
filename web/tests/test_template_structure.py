@@ -16,17 +16,13 @@ the exact 8.3.0 template.
 """
 
 import json
-import os
 import re
-import sys
 from html.parser import HTMLParser
-from pathlib import Path
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
+from page import INDEX_HTML
 from test_frontend_audit_fixes import _run_node
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
+TEMPLATE = INDEX_HTML
 
 VOID_ELEMENTS = {
     "area",
