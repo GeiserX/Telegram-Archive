@@ -1,0 +1,2 @@
+- `export -o` works again for a mounted file in a folder without free space. In 10.0.0 it stopped with `No space left on device`. A mounted file now takes the export itself, as in 9.16.2.
+- `export -o` and `export-chat --force` keep the owner of the file they replace, where the system allows it. In 10.0.0, an export by root gave a private file (mode `0600`) to root, and its owner could no longer read it. Where the owner or the group cannot be kept, `export` writes into the old file if it may.

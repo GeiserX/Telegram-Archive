@@ -111,6 +111,12 @@ fn os_error_type(e: &io::Error) -> &'static str {
     }
 }
 
+/// Open and empty a file that exists. Linux can refuse `File::create` for
+/// another user's file in a sticky folder.
+fn existing(path: &Path) -> io::Result<fs::File> {
+    fs::File::options().write(true).truncate(true).open(path)
+}
+
 /// An open file, or a path that the first bytes open and empty, as in 9.x: an
 /// export that fails before them leaves the old content.
 struct Output<'a>(Option<fs::File>, &'a Path);
@@ -119,7 +125,7 @@ impl Write for Output<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match &mut self.0 {
             Some(file) => file,
-            none => none.insert(fs::File::create(self.1)?),
+            none => none.insert(existing(self.1).or_else(|_| fs::File::create(self.1))?),
         }
         .write(bytes)
     }
@@ -139,10 +145,10 @@ fn written<T>(
 }
 
 /// Write through a staging file, then publish it at `path`. The staging file is
-/// owner-only while it is written. A replaced file keeps its own mode and
-/// group; a new file gets 0o666 less the umask. With `in_place`, an existing
-/// file takes the bytes itself where its folder takes no staging file or the
-/// file cannot be replaced, such as one that is mounted.
+/// owner-only while it is written. A replaced file keeps its own mode, group
+/// and owner; a new file gets 0o666 less the umask. With `in_place`, an
+/// existing file takes the bytes itself where its folder takes no staging file,
+/// or where the file cannot be replaced (it is mounted) or would change hands.
 fn atomic<T>(
     path: &Path,
     force: bool,
@@ -150,8 +156,16 @@ fn atomic<T>(
     write: impl FnOnce(&mut BufWriter<Output<'_>>) -> io::Result<T>,
 ) -> io::Result<Result<T, Exists>> {
     use io::ErrorKind as K;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
     let dir = path.parent().unwrap_or(Path::new("."));
     let in_place = in_place && path.is_file();
+    // A file on another device than its folder is mounted there: no rename can
+    // replace it, and the folder may have no room.
+    #[cfg(unix)]
+    if in_place && path.metadata()?.dev() != dir.join(".").metadata()?.dev() {
+        return written(Output(None, path), write).map(Ok);
+    }
     let temp = match staged(dir, ".part", 0o600) {
         Err(e) if in_place && matches!(e.kind(), K::PermissionDenied | K::ReadOnlyFilesystem) => {
             return written(Output(None, path), write).map(Ok);
@@ -160,24 +174,33 @@ fn atomic<T>(
     };
     let result = written(Output(Some(temp.as_file().try_clone()?), path), write)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = match fs::symlink_metadata(path) {
-            Ok(m) if force && m.is_file() => {
-                // The group bits belong to the replaced file's group.
-                let file = temp.as_file();
-                let kept = std::os::unix::fs::fchown(file, None, Some(m.gid())).is_ok()
-                    && file.metadata()?.gid() == m.gid();
-                fs::Permissions::from_mode(replaced_mode(m.permissions().mode(), kept))
+    match fs::symlink_metadata(path) {
+        Ok(m) if force && m.is_file() => {
+            // The group bits belong to the replaced file's group.
+            let mut file = temp.as_file();
+            let kept =
+                fchown(file, None, Some(m.gid())).is_ok() && file.metadata()?.gid() == m.gid();
+            let mode = replaced_mode(m.permissions().mode(), kept);
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            // The owner comes last: nobody gains access before the mode is
+            // right, and a process may not set the mode of another's file.
+            let _ = fchown(file, Some(m.uid()), None);
+            if in_place
+                && !(kept && file.metadata()?.uid() == m.uid())
+                && let Ok(mut old) = existing(path)
+            {
+                file.rewind()?;
+                io::copy(&mut file, &mut old)?;
+                return Ok(Ok(result));
             }
-            // An empty probe created 0o666 shows the umask without ever
-            // widening the staging file or touching the process umask.
-            _ => staged(dir, ".mode", 0o666)?
-                .as_file()
-                .metadata()?
-                .permissions(),
-        };
-        temp.as_file().set_permissions(mode)?;
+        }
+        // An empty probe created 0o666 shows the umask without ever
+        // widening the staging file or touching the process umask.
+        _ => {
+            let probe = staged(dir, ".mode", 0o666)?;
+            let mode = probe.as_file().metadata()?.permissions();
+            temp.as_file().set_permissions(mode)?;
+        }
     }
     if force {
         if let Err(mut e) = temp.persist(path) {
@@ -186,9 +209,8 @@ fn atomic<T>(
             if !in_place || !kinds.contains(&e.error.kind()) {
                 return Err(e.error);
             }
-            let mut file = fs::File::options().write(true).open(path)?;
+            let mut file = existing(path)?;
             e.file.rewind()?;
-            file.set_len(0)?;
             io::copy(e.file.as_file_mut(), &mut file)?;
         }
     } else if let Err(e) = temp.persist_noclobber(path) {
