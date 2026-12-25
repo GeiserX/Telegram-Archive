@@ -225,6 +225,46 @@ class BuildAndCheck(Fixture):
         with self.assertRaisesRegex(W.PackagingError, "differs from the release source"):
             W.check(wheel, self.repo, unchecked=True)
 
+    def test_a_crlf_checkout_builds_and_checks_the_same_wheels(self):
+        shutil.copytree(W.SHIM, self.tmp / "shim", ignore=shutil.ignore_patterns("__pycache__"))
+        with mock.patch.object(W, "SHIM", self.tmp / "shim"):
+            wheel, wrapper = self.build(), W.build_wrapper(self.repo, self.tmp / "dist")
+            for root in (self.repo, self.tmp / "shim"):
+                for path in root.rglob("*"):
+                    if path.is_file():
+                        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+            self.assertIn(b"\r\n", (self.repo / "LICENSE").read_bytes())
+            self.assertEqual(self.build(out="crlf").read_bytes(), wheel.read_bytes())
+            self.assertEqual(W.build_wrapper(self.repo, self.tmp / "crlf").read_bytes(), wrapper.read_bytes())
+            W.check(wheel, self.repo, unchecked=True)
+            W.check_wrapper(wrapper, self.repo)
+
+    def test_binary_assets_keep_their_bytes(self):
+        static = self.repo / "telegram_archive/web/static"
+        assets = {"icon.png": b"\x89PNG\r\n\x1a\n", "nul.bin": b"a\r\n\0"}
+        for name, data in assets.items():
+            (static / name).write_bytes(data)
+        wheel = self.build()
+        W.check(wheel, self.repo, unchecked=True)
+        with zipfile.ZipFile(wheel) as z:
+            for name, data in assets.items():
+                self.assertEqual(z.read(f"telegram_archive/web/static/{name}"), data)
+
+    def test_a_wheel_with_crlf_text_is_refused(self):
+        version, info, files = W.entries(self.repo, self.program, "x86_64-unknown-linux-musl", unchecked=True)
+        for name in (
+            "telegram_archive/web/templates/index.html",
+            "telegram_archive/_binary.py",
+            f"{info}/licenses/LICENSE",
+        ):
+            with self.subTest(name=name):
+                changed = [(n, d.replace(b"\n", b"\r\n") if n == name else d, mode) for n, d, mode in files]
+                # RECORD is right, so only the comparison with the source can refuse it.
+                path = self.tmp / "crlf" / W.wheel_name(version, "x86_64-unknown-linux-musl")
+                wheel = W._write(path, info, changed)
+                with self.assertRaisesRegex(W.PackagingError, f"{name} differs from the release source"):
+                    W.check(wheel, self.repo, unchecked=True)
+
     def test_the_wrapper_holds_only_metadata_and_one_exact_dependency(self):
         wheel = W.build_wrapper(self.repo, self.tmp / "dist")
         self.assertEqual(wheel.name, f"archive_tg-{VERSION}-py3-none-any.whl")
