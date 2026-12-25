@@ -1,0 +1,1 @@
+- The documentation now covers a move from SQLite to PostgreSQL on 10.0, the supported versions, how to build and test the Rust program, and every parameter of the HTTP API.

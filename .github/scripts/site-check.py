@@ -35,6 +35,9 @@ Exit 1 on any of these, each printed as one ERROR line:
     <plaintext>, in a page's article outside inline SVG and MathML: a browser's HTML parser
     treats everything after it as text, so the rest of the page disappears (Markdown passes
     `<title>` written in prose through as a real tag; Archive-TG shipped that way);
+  - a list item left as text: a line in a page's article, outside <pre>, that starts with
+    "- " or "* ". Markdown needs a blank line before a list that follows an indented
+    paragraph; without it, the items run into one paragraph with the marks showing;
   - a "Copy as Markdown" button (data-md-copy-url) whose Markdown copy does not exist in the
     site: the llmstxt plugin writes the copies, and only for pages its `sections` globs match.
   - a link that cannot be resolved to a file (a %00 in its path): an error, not a traceback;
@@ -70,6 +73,7 @@ SWALLOW = {"title", "textarea", "xmp", "plaintext", "noembed", "noframes"}
 # HTML ignores the slash in <x/> except on these and in SVG/MathML: <textarea/> opens a textarea.
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 TOKEN = re.compile(r"<!--\s*n:(?:proyectos|categorias|retirados)\s*-->")
+GLUED = re.compile(r"\n[ \t]*[-*] +(.{0,40})")
 STUB = "Redirecting..."  # the <title> of a Zensical redirect stub
 
 # Keys of _PLUGIN_UNSUPPORTED_OPTIONS in zensical/config.py (0.1.3): every other name is
@@ -120,6 +124,8 @@ class Page(HTMLParser):
         self.content = False  # carries the theme's md-content block: a page, not a copied asset
         self.swallowed: list[str] = []  # raw tags that hide the rest of the page
         self.tokens: list[str] = []
+        self.glued: list[str] = []  # list items that Markdown left as text
+        self.verbatim = 0  # inside <pre>, <script> or <style>, where a "- " line is content
         self.in_head = True
         self.article = 0
         self.template = 0
@@ -152,6 +158,8 @@ class Page(HTMLParser):
                 self.article += 1
             elif tag == "template":
                 self.template += 1
+            elif tag in ("pre", "script", "style"):
+                self.verbatim += 1
             elif tag in ("svg", "math"):
                 self.context.append("foreign")
             elif tag == "foreignobject" and self.context[-1] == "foreign":
@@ -186,9 +194,11 @@ class Page(HTMLParser):
                 self.open.append(tag)
 
     def handle_data(self, data):
-        """Collect the <head> title text."""
+        """Collect the <head> title text, and list items left as text in the article."""
         if self.in_title:
             self.title += data
+        if self.article and not self.verbatim:
+            self.glued += GLUED.findall(data)
 
     def handle_endtag(self, tag):
         """Close what the matching start tag opened."""
@@ -198,6 +208,8 @@ class Page(HTMLParser):
             self.article -= 1
         elif tag == "template" and self.template:
             self.template -= 1
+        elif tag in ("pre", "script", "style") and self.verbatim:
+            self.verbatim -= 1
         elif len(self.context) > 1 and self.context[-1] == {"svg": "foreign", "math": "foreign", "foreignobject": "html"}.get(tag):
             self.context.pop()
         if tag in self.open:
@@ -378,6 +390,8 @@ def main(site_dir: str, config_path: str) -> int:
             pages.append(page)
         for tag in doc.swallowed:
             errors.add(f"{rel}: raw <{tag}> in the page body hides everything after it in a browser")
+        for item in doc.glued:
+            errors.add(f"{rel}: list item left as text, add a blank line before the list: {item!r}")
         for tok in doc.tokens:
             errors.add(f"{rel}: build token {tok} was not filled in (extension not loaded?)")
         for tag, url, in_head in doc.urls:

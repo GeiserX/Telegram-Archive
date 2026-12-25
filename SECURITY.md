@@ -2,13 +2,15 @@
 
 ## Supported Versions
 
-**Only the latest release is supported.** That is the newest tag on the releases page; see
-[Releases](https://github.com/GeiserX/Archive-TG/releases) for the current one.
+| Version | Supported |
+| --- | --- |
+| 10.x (branch `main`) | Yes. This is the current supported release line: every fix lands there. |
+| 9.x (branch `release/9.x`, Docker tag `:9`) | Critical and security fixes only, and no new features. This is the Python maintenance and rollback line for people who are moving from 9.x. It has no end date, and none is promised. |
+| Below 9 | No. |
 
-There are no maintenance branches and nothing is backported. Every fix lands on
-`main` and ships as a new tag, so the remedy for any advisory is always "upgrade
-to the newest release". If you are pinned to an older tag — including an older
-7.x — you are not receiving fixes, however recent that tag looks.
+A fix ships in a new release of its line, never in an old tag. Update to the newest
+release of your line to get it. The [Releases](https://github.com/GeiserX/Archive-TG/releases)
+page lists them all.
 
 ## Reporting a Vulnerability
 

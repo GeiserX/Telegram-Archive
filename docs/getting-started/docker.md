@@ -77,7 +77,7 @@ docker compose run --rm --no-deps telegram-backup config check
 docker compose run --rm --no-deps telegram-viewer config check
 ```
 
-Resolve errors before continuing. The viewer cannot check the database location against the backup until the first run.
+Resolve errors before continuing. The viewer check compares its database settings with those of the last backup, so it cannot confirm them before the first backup. With PostgreSQL it does not connect to the server.
 
 ### 4. Log in to Telegram
 
