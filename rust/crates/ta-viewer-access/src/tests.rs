@@ -3148,6 +3148,8 @@ async fn postgres_lock_on_the_login_tables_holds_up_no_signed_in_page() {
         "UPDATE viewer_sessions SET no_download=1 WHERE username='reader'"
     );
 
+    page("/private", &master, 200).await;
+    let confirmed = ta_clock::now();
     let lock = lock_logins(&locker).await;
     for cookie in [&master, &reader, &elsewhere] {
         for path in ["/private", "/ws/updates", CHECK] {
@@ -3192,6 +3194,12 @@ async fn postgres_lock_on_the_login_tables_holds_up_no_signed_in_page() {
     );
     for (_, took) in [waited.0, waited.1, waited.2] {
         assert!(took > LOOKUP_DEADLINE - Duration::from_secs(1));
+    }
+    // The memory could end during a short wait: PostgreSQL gets the full time.
+    {
+        let _clock = ta_clock::fix(confirmed + chrono::Duration::milliseconds(29_500));
+        let (_, took) = page("/private", &master, 200).await;
+        assert!(took > LOOKUP_DEADLINE - Duration::from_secs(1), "{took:?}");
     }
     // Nor one it confirmed longer ago.
     {

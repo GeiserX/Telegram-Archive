@@ -359,10 +359,10 @@ impl Auth {
     }
 
     /// Whether the cache can answer for this session without the database: it
-    /// was confirmed within STALE_SECS, or ended here.
+    /// ended here, or was confirmed within STALE_SECS and stays so for the wait.
     fn answers_for(&self, key: &str) -> bool {
         self.sessions.lock().unwrap().get(key).is_some_and(|entry| {
-            entry.revoked || (0.0..=STALE_SECS).contains(&(now() - entry.verified_at))
+            entry.revoked || (0.0..STALE_SECS - 1.0).contains(&(now() - entry.verified_at))
         })
     }
 
