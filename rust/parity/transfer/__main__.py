@@ -94,8 +94,8 @@ def v10_progress(row, export):
 
     10.x keeps its own checkpoint under ``import_progress_v10`` and names the
     fingerprint's hash ``sha256:`` instead of the file length. 9.x and 10.x do
-    not read each other's progress (changelog.d/rust%2Fimport-resume.md:1,
-    docs/operations/maintenance.md:65). The chats it records must still match.
+    not read each other's progress (docs/operations/maintenance.md,
+    "What the importer does"). The chats it records must still match.
     """
     if row["key"] == "import_progress":
         raise ValueError("candidate wrote the 9.x import checkpoint")
@@ -209,8 +209,8 @@ def snapshot(root, case, step, result, start, end, generated, exports, *, recoun
 
 
 # 10.x does not mark a refused chat as started, so rerunning a finished import
-# stays refused until --merge (changelog.d/rust%2Fimport-resume.md:1,
-# docs/operations/maintenance.md:65). 9.14.2 records the refused chat in its
+# stays refused until --merge (docs/operations/maintenance.md,
+# "What the importer does"). 9.14.2 records the refused chat in its
 # checkpoint, resumes it on the next run and succeeds on the third rerun.
 REFUSALS = ("refuse", "retry-first", "retry-second")
 REFUSED = (b"chat 101 already has 1 message.", b"--merge")
