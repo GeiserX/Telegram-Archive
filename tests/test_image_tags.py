@@ -388,9 +388,11 @@ def test_manifest_check(index, args, ok):
 def test_publish_workflow_shape(publish):
     name, workflow = publish
     assert workflow_env(workflow) == {"DOCKER_IMAGE": PUBLISH[name]}
-    build = workflow.split("  build-and-push:\n", 1)[1].split("    steps:", 1)[0]
-    if "    if:" in build:
-        assert "github.ref == 'refs/heads/main'" in build
+    build = workflow.split("  build:\n", 1)[1].split("    steps:", 1)[0]
+    assert re.findall(r"^    if: (.*)$", build, re.M) == [
+        "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')"
+        " || github.ref == 'refs/heads/main'"
+    ]
     metadata = workflow.split("id: meta\n", 1)[1].split("\n      - name:", 1)[0]
     assert "images: ${{ env.DOCKER_IMAGE }}\n" in metadata
     assert "flavor: latest=false" in metadata
@@ -420,9 +422,98 @@ def test_publish_workflow_shape(publish):
     assert workflow.index("Verify every pushed tag") < workflow.index("Promote the verified digest")
 
 
+def test_each_architecture_builds_on_its_own_runner_without_a_tag(workflow):
+    build, join = workflow.split("  build:\n", 1)[1].split("  build-and-push:\n", 1)
+    join = join.split("  promote:\n", 1)[0]
+    assert re.findall(r"- arch: (\S+)\n\s+runner: (\S+)", build) == [
+        ("amd64", "ubuntu-latest"),
+        ("arm64", "ubuntu-24.04-arm"),
+    ]
+    assert "runs-on: ${{ matrix.runner }}\n" in build
+    assert "setup-qemu-action" not in workflow
+    assert workflow.count("uses: docker/build-push-action@") == 1
+    push = build.split("uses: docker/build-push-action@", 1)[1].split("\n      - name:", 1)[0]
+    assert "platforms: linux/${{ matrix.arch }}\n" in push
+    assert (
+        "outputs: type=image,name=${{ env.DOCKER_IMAGE }},push-by-digest=true,name-canonical=true,push=true\n" in push
+    )
+    assert "labels: ${{ steps.meta.outputs.labels }}\n" in push
+    # Only the joined manifest list gets a tag.
+    assert "tags:" not in push and "steps.meta.outputs.tags" not in build
+    assert push.count("scope=publish-${{ matrix.arch }}") == 2
+    # Both jobs read one set of tag rules.
+    assert "- &metadata\n" in build and "- *metadata\n" in join
+    assert "needs: [test, build]\n" in join
+
+
+def run_join(workflow, tmp_path, digests, tags):
+    runner = tmp_path / "runner"
+    (runner / "digests").mkdir(parents=True)
+    for arch, digest in digests.items():
+        (runner / "digests" / arch).write_text(digest + "\n")
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$CALLS"\n'
+        '[ "$4" = --metadata-file ] || exit 1\n'
+        'printf \'{"containerimage.descriptor":{"digest":"%s"}}\' "$JOINED" > "$5"\n'
+    )
+    docker.chmod(0o755)
+    calls, output = tmp_path / "calls", tmp_path / "output"
+    calls.write_text("")
+    output.write_text("")
+    result = subprocess.run(
+        ["/bin/bash", "-c", run_block(workflow, "Join both architectures")],
+        env={
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "RUNNER_TEMP": str(runner),
+            "GITHUB_OUTPUT": str(output),
+            "TAGS": "\n".join(tags),
+            "CALLS": str(calls),
+            "JOINED": DIGEST,
+            **workflow_env(workflow),
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, calls.read_text().splitlines(), output.read_text()
+
+
+AMD64, ARM64 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+
+
+def test_all_tags_get_one_list_of_the_two_built_digests(publish, tmp_path):
+    name, workflow = publish
+    image = PUBLISH[name]
+    result, calls, output = run_join(
+        workflow, tmp_path, {"amd64": AMD64, "arm64": ARM64}, [f"{image}:10.0.1", f"{image}:v10.0.1"]
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [
+        f"buildx imagetools create --metadata-file {tmp_path}/runner/index.json"
+        f" --tag {image}:10.0.1 --tag {image}:v10.0.1 {image}@{AMD64} {image}@{ARM64}"
+    ]
+    assert output == f"digest={DIGEST}\n"
+
+
+@pytest.mark.parametrize(
+    ("digests", "tags"),
+    [
+        ({"amd64": AMD64}, ["repo/image:edge"]),
+        ({"arm64": ARM64}, ["repo/image:edge"]),
+        ({"amd64": AMD64, "arm64": ""}, ["repo/image:edge"]),
+        ({"amd64": AMD64, "arm64": "edge"}, ["repo/image:edge"]),
+        ({"amd64": AMD64, "arm64": ARM64}, []),
+    ],
+)
+def test_nothing_is_tagged_without_both_digests_and_a_tag(workflow, digests, tags, tmp_path):
+    result, calls, output = run_join(workflow, tmp_path, digests, tags)
+    assert result.returncode != 0 and calls == [] and output == ""
+
+
 def test_both_publish_workflows_share_the_registry_steps():
     texts = [(WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8") for name in PUBLISH]
-    for step in ("Verify every pushed tag", "Promote the verified digest"):
+    for step in ("Join both architectures", "Verify every pushed tag", "Promote the verified digest"):
         assert len({run_block(text, step) for text in texts}) == 1
 
 
