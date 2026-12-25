@@ -2,14 +2,12 @@
 * @GeiserX
 
 # Core application
-/telegram_archive/ @GeiserX
+/rust/ @GeiserX
 /web/ @GeiserX
-/src/ @GeiserX
 
 # Infrastructure and CI
 /.github/ @GeiserX
 /Dockerfile @GeiserX
-/Dockerfile.viewer @GeiserX
 /docker-compose.yml @GeiserX
 
 # Documentation
