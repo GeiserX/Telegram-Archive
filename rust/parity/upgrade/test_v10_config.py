@@ -61,6 +61,10 @@ IGNORED = ["LISTEN_ALBUMS", "AVATAR_REFRESH_HOURS", "MASS_OPERATION_BUFFER_DELAY
 STRICT_BOOLEANS = ["ALLOW_ANONYMOUS_VIEWER", "TRUST_PROXY_HEADERS", "DB_ECHO"]
 
 MISMATCH = "Viewer and backup database locations or revisions differ."
+MATCHES = (
+    "notice: The PostgreSQL host, port, database and schema revision match those the backup recorded. "
+    "This check does not connect to PostgreSQL."
+)
 UNVERIFIED = "The backup database location could not be verified."
 LEGACY_PYTHON = "Running the legacy Python command as archive-tg."
 LEGACY_UVICORN = "Running the legacy Uvicorn command as archive-tg viewer."
@@ -435,6 +439,16 @@ class RoleDifferences(Case):
             "missing: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI",
             result.text,
         )
+        # The 9.x Compose file passes every name, and gives three optional ones a default.
+        stock = dict.fromkeys(
+            ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI"]
+            + ["OIDC_ADMIN_USERS", "OIDC_USER_MAP"],
+            "",
+        )
+        stock |= {"OIDC_SCOPES": "openid email profile", "OIDC_USERNAME_CLAIM": "email", "OIDC_DEFAULT_ACCESS": "none"}
+        result = self.config(["check"], self.viewer_env(**stock), role="viewer")
+        self.assertEqual(result.code, 0, result.text)
+        self.assertNotIn("OIDC", result.text)
         session = self.root / "data" / "session"
         session.mkdir()
         empty = self.config(["check"], self.viewer_env(), role="viewer")
@@ -1126,16 +1140,26 @@ class DatabaseIdentity(Case):
         same = self.check(dict(base, POSTGRES_DB="archive_a"))
         self.assertEqual(same.code, 0, same.text)
         self.assertNotIn(MISMATCH, same.out)
-        # Offline, the schema cannot be read, so the same database stays unverified.
-        self.assertIn(UNVERIFIED, same.out)
+        # Offline, the schema cannot be read. Everything else agrees, and the check says so once.
+        self.assertEqual(same.out.count(MATCHES), 1)
+        self.assertNotIn(UNVERIFIED, same.out)
         other = self.check(dict(base, POSTGRES_DB="archive_b"))
         self.assertIn(MISMATCH, other.out)
+        self.assertNotIn(MATCHES, other.out)
         url = self.viewer_env(DATABASE_URL=f"postgresql://synthetic:{CANARY}@db.invalid:5432/archive_a")
         by_url = self.check(url)
         self.assertEqual(by_url.code, 0, by_url.text)
         self.assertNotIn(MISMATCH, by_url.out)
-        self.assertIn(UNVERIFIED, by_url.out)
-        for result in (same, other):
+        self.assertIn(MATCHES, by_url.out)
+        self.marker(dict(marker, revision="043"))
+        old = self.check(dict(base, POSTGRES_DB="archive_a"))
+        self.assertIn(MISMATCH, old.out)
+        (self.backup_path / MARKER).unlink()
+        missing = self.check(dict(base, POSTGRES_DB="archive_a"))
+        self.assertIn(UNVERIFIED, missing.out)
+        for result in (old, missing):
+            self.assertNotIn(MATCHES, result.out)
+        for result in (same, other, by_url, old, missing):
             self.assertNotIn(CANARY, result.text)
 
     @unittest.skipIf(IS_ROOT, "root ignores directory modes")
