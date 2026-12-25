@@ -21,13 +21,13 @@ def workflow(request):
     [
         ("push", "refs/heads/main", []),
         ("push", "refs/tags/v9.9.1", ["9.9"]),
-        ("push", "refs/tags/v9.10.0", ["latest", "9", "9.10"]),
+        ("push", "refs/tags/v9.10.0", ["9", "9.10"]),
         ("push", "refs/tags/v9.14.4", ["9.14"]),
-        # A 9.x release after 10.0 still gets latest.
-        ("push", "refs/tags/v9.15.0", ["latest", "9", "9.15"]),
+        # A 9.x release after 10.0 does not take latest back.
+        ("push", "refs/tags/v9.15.0", ["9", "9.15"]),
         ("push", "refs/tags/v9.14.2", []),
         ("push", "refs/tags/v10.0.0-rc.1", []),
-        ("push", "refs/tags/v10.0.0", ["10", "10.0"]),
+        ("push", "refs/tags/v10.0.0", ["latest", "10", "10.0"]),
         ("workflow_dispatch", "refs/tags/v10.0.0", []),
         ("workflow_dispatch", "refs/heads/main", []),
     ],

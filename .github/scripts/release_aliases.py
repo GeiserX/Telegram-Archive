@@ -5,9 +5,9 @@ import os
 import re
 import subprocess
 
-# The major that owns `latest`. 10.0 is new, so `latest` stays on 9.x at first.
-# main holds the same constant. Change this branch first when `latest` moves.
-LATEST_MAJOR = 9
+# The major that owns `latest`. A 9.x fix must not take it back from 10.x.
+# main holds the same constant.
+LATEST_MAJOR = 10
 
 NUMBER = r"(0|[1-9][0-9]*)"
 STABLE = re.compile(rf"refs/tags/v{NUMBER}\.{NUMBER}\.{NUMBER}")
